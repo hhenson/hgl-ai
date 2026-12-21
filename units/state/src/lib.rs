@@ -147,10 +147,13 @@ impl<'a> Event<'a> {
     fn task(&self) -> Option<Task> {
         self.tasks().next()
     }
-    fn pr(&self) -> Option<(String, u64)> {
-        let repo = self.about["repo"]
+    fn repo(&self) -> Option<&str> {
+        self.about["repo"]
             .as_str()
-            .or_else(|| self.field("repo").as_str())?;
+            .or_else(|| self.field("repo").as_str())
+    }
+    fn pr(&self) -> Option<(String, u64)> {
+        let repo = self.repo()?;
         let pr = self.about["pr"]
             .as_u64()
             .or_else(|| self.field("pr").as_u64())?;
@@ -401,6 +404,12 @@ fn directed(kind: &str) -> bool {
     )
 }
 
+// The coordinator owns these kinds even when the bridge no longer
+// has the original envelope to supply the sender.
+fn coordinator_note(kind: &str) -> bool {
+    directed(kind) || matches!(kind, "closed" | "landed")
+}
+
 // A control seat's name is also its legacy address. Never parse the
 // written names of workers or topics to infer their parts.
 fn control_name(parts: &Value) -> Option<&str> {
@@ -540,7 +549,9 @@ impl Picture {
             if decision && let Some(delivery) = delivery {
                 delivery.check_decision(e, kind)?;
             }
-            if delivery.is_some_and(|d| d.moved) && note["from"] == "coordinator" {
+            if delivery.is_some_and(|d| d.moved)
+                && (coordinator_note(kind) || note["from"] == "coordinator")
+            {
                 return None;
             }
             if kind.is_empty() || directed(kind) {

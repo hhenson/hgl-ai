@@ -3912,3 +3912,206 @@ async fn coordinator_move_cannot_authorize_a_different_worker() {
         assert_eq!(task["state"]["for"], "turn");
     }
 }
+
+#[tokio::test]
+async fn headless_reopen_defers_the_ready_choice_until_a_head_is_confirmed() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for head in [&a, &b] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut reopen = forge_pr_at("opened", &a);
+        reopen["env"]["about"]
+            .as_object_mut()
+            .unwrap()
+            .remove("head");
+        for (i, event) in [
+            forge_pr_at("opened", &a),
+            ready_for(17, &a),
+            close_at(&a),
+            ready_for(17, &a),
+            reopen,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert!(get(&c, "task.demo.17").await.get("waits").is_none());
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, forge_pr_at("read", head), 6).await;
+            let task = get(&c, "task.demo.17").await;
+            assert_eq!(task["pr"]["head"], *head);
+            assert_eq!(task["state"]["for"] == "review", head == &a);
+        }
+        if head == &b {
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, forge_pr_at("synchronized", &a), 7).await;
+                assert!(get(&c, "task.demo.17").await.get("waits").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn anonymous_move_cannot_admit_coordinator_only_kinds() {
+    let mut moved = example("evt.bridge.note.v1", "ended-move");
+    let mut start = example("evt.bridge.turn.v2", "started");
+    start["env"].as_object_mut().unwrap().remove("seat");
+    start["body"].as_object_mut().unwrap().remove("note");
+    moved["env"]["about"] = start["env"]["about"].clone();
+    moved["body"]["task"] = start["body"]["task"].clone();
+    moved["body"]["seat"] = start["body"]["seat"].clone();
+    moved["body"]["note"] = start["body"]["notes"][0]["id"].clone();
+    moved["body"].as_object_mut().unwrap().remove("sender");
+    moved["body"].as_object_mut().unwrap().remove("kind");
+    start["body"]["notes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("from");
+    start["body"]["seat"]["role"] = json!("review");
+    start["body"]["role"] = json!("reviewer");
+    moved["body"]["moved_to"] = start["body"]["seat"].clone();
+    for kind in [
+        "assign",
+        "review",
+        "signoff",
+        "sendback",
+        "landed",
+        "closed",
+        "pin",
+        "debug",
+        "write-tests",
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut named = moved.clone();
+        named["body"]["kind"] = json!(format!("note.{kind}"));
+        start["body"]["notes"][0]["kind"] = json!(kind);
+        assert!(
+            matches!(p.handle(&c, &msg(named, 1)).await, Handled::Refused(_)),
+            "{kind} move"
+        );
+        apply(&p, &c, moved.clone(), 1).await;
+        let before = picture(&c).await;
+        for handler in [&p, &Projector::default()] {
+            assert!(
+                matches!(
+                    handler.handle(&c, &msg(start.clone(), 2)).await,
+                    Handled::Refused(_)
+                ),
+                "{kind} admission"
+            );
+            assert_eq!(picture(&c).await, before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn replaced_result_cannot_take_a_pr_or_settle_an_unrelated_test() {
+    let mut test = example("evt.tester.not_run.v1", "no-tester");
+    test["env"]["about"]["issue"] = json!(12);
+    let mut late = example("evt.builder.not_run.v1", "no-builder");
+    late["env"]["about"]["issue"] = json!(17);
+    let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
+    replacement["env"]["about"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pr");
+    replacement["body"]["replaces"] = late["body"]["id"].clone();
+    for reverse in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, test.clone(), 1).await;
+        let (first, second) = if reverse {
+            ((3, &late), (2, &replacement))
+        } else {
+            ((2, &replacement), (3, &late))
+        };
+        apply(&p, &c, first.1.clone(), first.0).await;
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, second.1.clone(), second.0).await;
+            assert_eq!(get(&c, "pr.hgl-ai.2420").await["task"]["issue"], 12);
+            let task = get(&c, "task.hgl-ai.12").await;
+            assert_eq!(task["pr"]["number"], 2420);
+            assert_eq!(task["state"]["for"], "test");
+            assert_eq!(task["state"]["place"], 1);
+            assert!(get(&c, "task.hgl-ai.17").await.get("pr").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn replaced_result_cannot_supply_an_orphan_review_link_in_discovery() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let review = example("evt.forge.review.v1", "changes-with-text");
+    let mut late = example("evt.builder.not_run.v1", "no-builder");
+    let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
+    for event in [&mut late, &mut replacement] {
+        event["env"]["about"] = review["env"]["about"].clone();
+        event["body"]["repo"] = json!("demo");
+        event["body"]["head"] = review["env"]["about"]["head"].clone();
+    }
+    late["env"]["about"]["issue"] = json!(17);
+    replacement["env"]["about"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pr");
+    replacement["body"]["replaces"] = late["body"]["id"].clone();
+    apply(&p, &c, review, 1).await;
+    apply(&p, &c, replacement, 2).await;
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, late.clone(), 3).await;
+        assert!(get(&c, "pr.demo.18").await.get("task").is_none());
+        assert!(
+            c.hub
+                .doc_get("doc.state.thread.demo.17")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let ready = ready_for(12, &"a".repeat(40));
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, ready.clone(), 4).await;
+        assert_eq!(get(&c, "thread.demo.12").await["reviews"][0]["id"], 45);
+        assert!(
+            c.hub
+                .doc_get("doc.state.thread.demo.17")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn headless_reopen_prefers_a_newer_ready_before_confirmation() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let a = "a".repeat(40);
+    let mut reopen = forge_pr_at("opened", &a);
+    reopen["env"]["about"]
+        .as_object_mut()
+        .unwrap()
+        .remove("head");
+    for (i, event) in [
+        forge_pr_at("opened", &a),
+        ready_for(17, &a),
+        close_at(&a),
+        ready_for(12, &a),
+        reopen,
+        ready_for(17, &a),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        apply(&p, &c, event, i as u64 + 1).await;
+    }
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, forge_pr_at("read", &a), 7).await;
+        assert_eq!(get(&c, "pr.demo.18").await["task"]["issue"], 17);
+        assert_eq!(get(&c, "task.demo.17").await["state"]["for"], "review");
+        assert!(get(&c, "task.demo.12").await.get("pr").is_none());
+    }
+}

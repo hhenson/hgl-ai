@@ -60,8 +60,9 @@ impl Picture {
         };
         let destination = if end == "move" { &b["moved_to"] } else { seat };
         let moved = end == "move" || prior.is_some_and(|old| old.moved);
-        let mut coordinator =
-            b["sender"] == "coordinator" || prior.is_some_and(|old| old.coordinator);
+        let mut coordinator = kind.is_some_and(coordinator_note)
+            || b["sender"] == "coordinator"
+            || prior.is_some_and(|old| old.coordinator);
         if let Some(known) = task
             .as_ref()
             .and_then(|t| self.work.get(t))

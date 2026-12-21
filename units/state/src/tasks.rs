@@ -62,7 +62,7 @@ pub(super) type Admissions = BTreeMap<String, NoteEvidence>;
 
 impl NoteEvidence {
     pub(super) fn observe(&mut self, note: &Value, kind: &str, admission: bool) {
-        self.coordinator |= !admission || note["from"] == "coordinator";
+        self.coordinator |= !admission || coordinator_note(kind) || note["from"] == "coordinator";
         if let Some(seq) = note["seq"].as_u64().filter(|&s| s > 0) {
             self.seq = Some(seq);
         }

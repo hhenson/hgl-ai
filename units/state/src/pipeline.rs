@@ -6,7 +6,6 @@ use crate::redact::single_line;
 #[derive(Default)]
 pub struct Table {
     rows: BTreeMap<(String, u64), Row>,
-    replaced: BTreeMap<String, Vec<Value>>,
     links: BTreeMap<(String, u64), Task>,
     history: BTreeMap<((String, u64), String), Task>,
     pending_ready: BTreeMap<(String, u64), BTreeMap<String, Task>>,
@@ -53,12 +52,35 @@ fn names_head(e: &Event) -> bool {
 // Follow the same head transitions during discovery and publication.
 #[derive(Default)]
 pub struct Heads {
+    replaced: BTreeMap<String, Vec<Value>>,
     current: BTreeMap<(String, u64), String>,
     seen: BTreeSet<((String, u64), String)>,
     unmerged: BTreeSet<(String, u64)>,
     pushes: BTreeSet<((String, u64), u64)>,
 }
 impl Heads {
+    // Discovery and publication must see the same replacements in EVT
+    // order. A replacement can identify its work without naming a PR.
+    fn record_replacement(&mut self, e: &Event) -> Option<&[Value]> {
+        if !is_result(e) || !e.b["replaces"].is_string() {
+            return None;
+        }
+        let ids = self.replaced.entry(e.repo()?.into()).or_default();
+        if ids.contains(&e.b["replaces"]) {
+            return None;
+        }
+        ids.push(e.b["replaces"].clone());
+        Some(ids)
+    }
+
+    fn obsolete(&self, e: &Event, repo: &str) -> bool {
+        is_result(e)
+            && self
+                .replaced
+                .get(repo)
+                .is_some_and(|ids| ResultWork::read(e).replaced(ids))
+    }
+
     fn observe(&mut self, key: &(String, u64), e: &Event) -> bool {
         let action = forge_action(e);
         if action == "pull-request-closed" {
@@ -102,7 +124,8 @@ impl Heads {
 }
 impl Table {
     pub fn replaced(&self, repo: &str) -> &[Value] {
-        self.replaced
+        self.heads
+            .replaced
             .get(repo)
             .map(Vec::as_slice)
             .unwrap_or_default()
@@ -117,8 +140,9 @@ impl Table {
     // A link can arrive after comments or reviews. Discover it before
     // replay, subject to the same forge head that was known at its place.
     pub fn discover(&mut self, e: &Event, heads: &mut Heads) {
+        heads.record_replacement(e);
         let Some(key) = e.pr() else { return };
-        if !heads.observe(&key, e) {
+        if heads.obsolete(e, &key.0) || !heads.observe(&key, e) {
             return;
         }
         if let Some(h) = e.head() {
@@ -219,13 +243,38 @@ impl Table {
     }
     pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
-        let repo = e.about["repo"]
-            .as_str()
-            .or_else(|| e.field("repo").as_str())?;
+        let repo = e.repo()?;
         if !hgl_ai_kit::hub::is_repo(repo) {
             return None;
         }
         let pr = e.pr();
+        if let Some(replaced) = self.heads.record_replacement(e) {
+            for ((r, _), row) in &mut self.rows {
+                if r == repo {
+                    row.items.retain(|i| {
+                        !replaced.contains(&i["id"]) && !replaced.contains(&i["build"])
+                    });
+                    row.publish(e, replaced, out);
+                }
+            }
+        }
+        if self.heads.obsolete(e, repo) {
+            // Keep the replacement list visible even on first sight of
+            // the PR. A replaced result cannot establish a task link or
+            // constrain the first live head.
+            if let (Some(key), Some(head)) = (pr, e.head())
+                && !self.closed.contains(&key)
+                && !self.rows.contains_key(&key)
+            {
+                let mut row = Row {
+                    doc: json!({"repo":repo,"number":key.1,"head":head}),
+                    ..Default::default()
+                };
+                row.publish(e, self.replaced(repo), out);
+                self.rows.insert(key, row);
+            }
+            return None;
+        }
         if let Some(key) = &pr
             && !self.heads.observe(key, e)
         {
@@ -244,26 +293,6 @@ impl Table {
                 self.historical_task(key, e)
             }
         });
-        let replaced = self.replaced.entry(repo.into()).or_default();
-        if matches!(
-            e.kind,
-            "evt.builder.built"
-                | "evt.builder.not_run"
-                | "evt.tester.verdict"
-                | "evt.tester.not_run"
-        ) && b["replaces"].is_string()
-            && !replaced.contains(&b["replaces"])
-        {
-            replaced.push(b["replaces"].clone());
-            for ((r, _), row) in &mut self.rows {
-                if r == repo {
-                    row.items.retain(|i| {
-                        !replaced.contains(&i["id"]) && !replaced.contains(&i["build"])
-                    });
-                    row.publish(e, replaced, out);
-                }
-            }
-        }
         let key = pr?;
         let repo = key.0.as_str();
         let pr = key.1;
@@ -281,7 +310,8 @@ impl Table {
             self.closed.remove(&key);
         }
         let stale = self.rows.get(&key).is_some_and(|row| {
-            e.head().is_some_and(|h| row.doc["head"] != h)
+            row.opened != 0
+                && e.head().is_some_and(|h| row.doc["head"] != h)
                 && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"))
         });
         if (was_closed && !opens && !closes) || stale {
@@ -307,21 +337,23 @@ impl Table {
         if closes {
             self.closed.insert(key.clone());
             self.pending_ready.remove(&key);
-        } else if authoritative && let Some(h) = e.head() {
-            e.confirmed_ready = self
-                .pending_ready
-                .get_mut(&key)
-                .and_then(|heads| heads.remove(h))
-                .filter(|t| e.task().is_none_or(|named| &named == t));
-        }
-        // The old head's chance to reopen has passed. Keep any unseen
-        // head whose first push can still arrive after this snapshot.
-        if opens
-            && was_closed
-            && let Some(old) = self.rows.get(&key)
+        } else if let Some(h) = e.head()
             && let Some(heads) = self.pending_ready.get_mut(&key)
         {
-            heads.remove(text(&old.doc["head"]));
+            if authoritative {
+                // A headless reopen leaves the choice pending. A headed
+                // confirmation settles the old head, leaving unseen
+                // pushes eligible for a later confirmation.
+                e.confirmed_ready = heads
+                    .remove(h)
+                    .filter(|t| e.task().is_none_or(|named| &named == t));
+                if let Some(old) = self.rows.get(&key) {
+                    heads.remove(text(&old.doc["head"]));
+                }
+            } else if e.kind == "evt.roles.ready" {
+                // A newer Ready for the same head already took effect.
+                heads.remove(h);
+            }
         }
         let head = e.head();
         if let Some(t) = e
@@ -337,13 +369,18 @@ impl Table {
             self.history.insert((key.clone(), h.into()), t.clone());
         }
         let task = self.link(&key).cloned();
-        let replaced = &self.replaced[repo];
+        let replaced = self
+            .heads
+            .replaced
+            .get(repo)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if task.is_none() {
             self.orphans.insert(key.clone());
         }
         if let Some(head) = head {
             let row = self.rows.entry(key.clone()).or_default();
-            if row.doc["head"] != head || (opens && was_closed) {
+            if row.opened == 0 || row.doc["head"] != head || (opens && was_closed) {
                 let opened = if row.opened == 0 || opens {
                     e.msg.place.seq
                 } else {
@@ -396,7 +433,7 @@ impl Table {
             | "evt.tester.verdict"
                 if head.is_some() =>
             {
-                row.result(e, replaced)
+                row.result(e)
             }
             _ => {}
         }
@@ -404,6 +441,13 @@ impl Table {
         historical.or(task)
     }
 }
+fn is_result(e: &Event) -> bool {
+    matches!(
+        e.kind,
+        "evt.builder.built" | "evt.builder.not_run" | "evt.tester.verdict" | "evt.tester.not_run"
+    )
+}
+
 // Restatements identify the original work. A test also depends on
 // the build that supplied its artifacts, even without a known base.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -479,14 +523,13 @@ impl Row {
         }
         self.wait = Some(wait);
     }
-    fn result(&mut self, e: &Event, replaced: &[Value]) {
+    fn result(&mut self, e: &Event) {
         let b = e.b;
         let test = e.unit == "tester";
-        let result = ResultWork::read(e);
-        if !gate_result(e) || result.replaced(replaced) {
+        if !gate_result(e) {
             return;
         }
-        let id = result.id;
+        let id = ResultWork::read(e).id;
         let main = &b["base_sha"];
         let platform = format!(
             "{}-{}",
