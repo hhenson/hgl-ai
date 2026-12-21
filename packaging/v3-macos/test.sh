@@ -55,7 +55,7 @@ account() {
     echo "UniqueID: $2" > "$state/$1.UniqueID"
     echo 'PrimaryGroupID: 77' > "$state/$1.PrimaryGroupID"
     echo 77 > "$state/$1.gid"
-    echo "IsHidden: 1" > "$state/$1.IsHidden"
+    echo 'dsAttrTypeNative:IsHidden: 1' > "$state/$1.IsHidden"
     echo "UserShell: /usr/bin/false" > "$state/$1.UserShell"
     echo "NFSHomeDirectory: $parent/$3" > "$state/$1.NFSHomeDirectory"
 }
@@ -115,10 +115,20 @@ pass() {
     [ "$rc" -eq 0 ] || fail
 }
 
+# Both roles use the native IsHidden label on macOS 27.
 pass plan
 [ "$(cat "$state/git-probes")" = "$(printf "471\n472")" ] || fail
 grep -q 'pending tester definition' "$out" || fail
 [ ! -e "$parent/a/work" ] && [ ! -e "$state/writes" ] || fail
+echo 'IsHidden: 1' > "$state/_v3seat.IsHidden"
+pass plan
+for hidden in 'dsAttrTypeNative:IsHidden: 0' 'IsHidden: 0' '' 'foo: 1' 'IsHidden: 1
+dsAttrTypeNative:IsHidden: 1'; do
+    printf '%s\n' "$hidden" > "$state/_v3seat.IsHidden"
+    before_writes "IsHidden $hidden"
+    grep -q '^failed seat account and home$' "$out" || fail
+done
+account _v3seat 471 a
 echo 501 > "$state/root"; before_writes authority; echo 0 > "$state/root"
 echo wrong > "$state/host"; before_writes host; echo fixture > "$state/host"
 chmod 644 "$stage/profile"; before_writes profile; chmod 600 "$stage/profile"
