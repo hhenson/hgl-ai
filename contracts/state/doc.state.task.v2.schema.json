@@ -1,0 +1,653 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.state.task.<repo>.<n> is one task folded from events. It carries v2's NotesIndex and trees (crates/gh/src/tasks.rs), queue, priority, assignments and slot, plus state, review, worker, cost and progress facts. Level: the task's. Every seq comes from NOTE. Read it from evt.coordinator.decision.note or an admitted note in evt.bridge.turn, joining by note id. A binding, evt.bridge.note taken or an id alone supplies no sequence. Never copy an EVT place into seq. Readers verify the sequence against note evidence even when the numbers coincide. Preserve seat-parts.v1 through seat-ref.v1 and keep legacy names opaque. Never infer a seat from a task, key, role, sender unit or printed name.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "last": {
+      "type": "object",
+      "description": "The latest note by NOTE sequence (v2 LastNote). Keep the previous note until the endpoints, time and sequence are known. Ready, blocked, receipt and done events and the land request supply no note.",
+      "properties": {
+        "stream": {
+          "const": "NOTE"
+        },
+        "place": {
+          "enum": []
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The note's place: its number in NOTE (note.>), never in EVT."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "assign",
+            "question",
+            "answer",
+            "review",
+            "sendback",
+            "landed",
+            "closed",
+            "note",
+            "build",
+            "tick",
+            "unknown",
+            "signoff",
+            "pin",
+            "debug",
+            "write-tests",
+            "moved",
+            "report",
+            "said",
+            "test"
+          ],
+          "description": "The note kind without its prefix."
+        },
+        "sender": {
+          "$ref": "../bridge/seat-ref.v1.schema.json",
+          "description": "The recorded sender. A unit name such as coordinator stays a string and supplies no seat."
+        },
+        "recipient": {
+          "$ref": "../bridge/seat-ref.v1.schema.json",
+          "description": "The addressed seat. Preserve a legacy broadcast as all."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "stream",
+        "seq",
+        "kind",
+        "sender",
+        "recipient",
+        "at"
+      ]
+    },
+    "seats": {
+      "type": "array",
+      "description": "NotesIndex.by_seat as one row per distinct seat, using full parts for identity. Index the latest note under each known sending and receiving seat. Keep the legacy all entry for broadcasts. A unit sender has no seat entry.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "seat": {
+            "$ref": "../bridge/seat-ref.v1.schema.json"
+          },
+          "last": {
+            "$ref": "#/properties/last"
+          }
+        },
+        "required": [
+          "seat",
+          "last"
+        ]
+      }
+    },
+    "trees": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "The host and first observation of this tree. Only a legacy TreeRecord or an observed turn in the tree supplies a seat. Keep the inventory key on seatless rows and the per-seat history on turn rows. Never use the current worker as a default.",
+        "properties": {
+          "host": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+            "description": "A host label: v2's host rule."
+          },
+          "seat": {
+            "$ref": "../bridge/seat-ref.v1.schema.json"
+          },
+          "review": {
+            "type": "boolean",
+            "description": "v2's implement|review column."
+          },
+          "created_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "last": {
+            "$ref": "#/properties/last",
+            "description": "The newer of this seat's last note and the last broadcast, when either exists (NotesIndex.get_seat)."
+          },
+          "handoff": {
+            "type": "object",
+            "description": "The most recent assign or sendback admitted in this tree, otherwise the note whose turn made it. Keep its NOTE sequence and timestamp for the assignment age (#2399).",
+            "properties": {
+              "stream": {
+                "const": "NOTE"
+              },
+              "place": {
+                "enum": []
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The note's place: its number in NOTE (note.>), never in EVT."
+              },
+              "at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "The note's time, v2's Note.created_at, as the turn's trigger has it."
+              }
+            },
+            "required": [
+              "stream",
+              "seq",
+              "at"
+            ]
+          },
+          "path": {
+            "enum": []
+          },
+          "key": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}(=(test|debug|gate))?$",
+            "description": "The seatless inventory key from evt.bridge.host. Readers check its host, task and suffix."
+          }
+        },
+        "required": [
+          "host",
+          "created_at"
+        ],
+        "oneOf": [
+          {
+            "description": "A seat's tree as in v2 render, or a tree identified by an observed turn.",
+            "required": [
+              "seat",
+              "review"
+            ],
+            "properties": {
+              "key": {
+                "enum": []
+              }
+            }
+          },
+          {
+            "description": "A keyed inventory row with no known seat.",
+            "required": [
+              "key"
+            ],
+            "properties": {
+              "seat": {
+                "enum": []
+              },
+              "last": {
+                "enum": []
+              },
+              "handoff": {
+                "enum": []
+              }
+            }
+          }
+        ]
+      },
+      "description": "Keep distinct trees of the task. Main trees appear only on the host. A tree without seat evidence has no seat history."
+    },
+    "queue": {
+      "type": "object",
+      "description": "Added (#2391: the backlog fold, the queue of tasks that can be claimed, moves to state; workflow 1: an issue labelled ready reaches the coordinator through this document): v2's QueueRow (crates/forge/src/forge/backlog.rs) of this task. Present while the task can be claimed: open, with the repository's priority or ready label and none of claimed, blocked, needs-owner or PR-ready (v2's Backlog, crates/gh/src/backlog.rs); absent otherwise. A note does not change it. The coordinator orders the queue as v2 does (backlog.rs order, then prioritise at :220, #2391): priority first; within each class, the repositories of doc.rules queue_priority first, in list order, and the others after them; then created_at oldest first; ties in the configured repository order, then by number. So with queue_priority [hgl-ai], a ready hgl-ai issue opened on the 15th comes before a ready hgl-compiler issue opened on the 10th. Left out: repo and number (the document's), title (no event that state folds carries it).",
+      "properties": {
+        "priority": {
+          "type": "boolean",
+          "description": "v2's QueueRow.priority: the repository's priority label is present; false, its ready label. While the row is present it equals `priority`."
+        },
+        "created_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "v2's QueueRow.created: when the issue was opened, from the created_at of the evt.forge.issue issue-labelled folded, the forge's own time as that event has it (v2 writes it compact)."
+        }
+      },
+      "required": [
+        "priority",
+        "created_at"
+      ]
+    },
+    "priority": {
+      "type": "boolean",
+      "description": "Added (#2399: v2's fleet_priority.rs join, which finds an idle seat that holds an owner-priority task, moves to this document): the open issue carries its repository's priority label (v2 WorkLabel::Priority), as the names of the last evt.forge.issue issue-labelled folded have it; absent, false. It does not follow claimability, as `queue` does: a claim, a block, an assignment, a note or a handoff leaves it, and only the next issue-labelled changes it. join counts it only while the task is open (no closed_at). v2's other source, a task sequence's priority (crates/gh/src/sequence.rs recorded_priority), has no event in v3: not folded."
+    },
+    "pending": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "One assignment for this task.",
+        "properties": {
+          "stream": {
+            "const": "NOTE"
+          },
+          "place": {
+            "enum": []
+          },
+          "seat": {
+            "$ref": "../bridge/seat-ref.v1.schema.json"
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The place in NOTE of the assign or sendback note: v2's Assignment.seq, the seq of that note in its notes stream, which cap.rs fold keys the row by. The decision that issued the note names it as `note.seq`, and the evt.bridge.turn that admitted it names the same place in its `notes`: one row, whichever is folded first."
+          },
+          "class": {
+            "type": "string",
+            "enum": [
+              "simple",
+              "standard",
+              "complex"
+            ],
+            "description": "v2's TaskClass (crates/proto/src/kinds.rs), as the note set it: the decision's note.class (v2's fold reads note.class). Absent on a row that a turn created until that decision is folded."
+          },
+          "branch": {
+            "type": "string",
+            "description": "v2's branch: the head branch the note names, the decision's note.branch (v2's fold reads note.branch). Absent on a row that a turn created until that decision is folded."
+          },
+          "in_flight": {
+            "type": "boolean",
+            "description": "v2's in_flight: a note not yet admitted at its seat; absent, false. True only on a row that the decision created, until an evt.bridge.turn of that seat names the note. A row that a turn created is admitted (v2's Work::read row for an admitted turn, in_flight false), and its late decision leaves it so."
+          }
+        },
+        "required": [
+          "stream",
+          "seat",
+          "seq"
+        ]
+      },
+      "description": "Open assign and sendback notes keyed by NOTE sequence (v2 Snapshot.pending, crates/proto/src/capacity.rs). Use the decision's worker, binding.worker or legacy to, or the admitting turn's seat. Omit a row until both seat and sequence are known. A decision creates an in-flight row with class and branch. A turn admits it, or creates it admitted until the decision supplies those fields. Merge either order once. Ended work stays retired through late evidence and closing. Only slot determines cap occupancy."
+    },
+    "closed_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+      "description": "Added (#2391: the backlog's open and closed issues move to state): the closed_at of the evt.forge.issue issue-closed folded, the forge's own time as that event has it. Absent while the task is open. A note does not change it."
+    },
+    "ended_early": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "The note's place: its number in NOTE (note.>), never in EVT."
+      },
+      "description": "Keep the NOTE sequences of assignments that ended before both decision and admission were folded. Closing retires outstanding assignments and preserves these sequences. A late counterpart removes its sequence without reopening the assignment or taking a slot."
+    },
+    "waits": {
+      "type": "object",
+      "description": "Added (the card: each waiting item says what it waits for).",
+      "properties": {
+        "on": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "description": "What the item waits for: a seat, a review, a build, a gate, a landing, the owner, a change."
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "on",
+        "since"
+      ]
+    },
+    "folded": {
+      "type": "object",
+      "description": "Added (the card: a document names the last event folded).",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The place in EVT (evt.>) of the last event folded, a number that only rises there; never a note's NOTE place."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "seq": {
+          "enum": []
+        },
+        "stream": {
+          "const": "EVT"
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    },
+    "slot": {
+      "type": "object",
+      "description": "A repository slot starts with the first assign or sendback, whichever of decision or admission is folded first. It lasts through seat ends, Ready, review and gate or landing waits. Landing, a closed note or issue closing (closed_at) ends it. Retained trees hold no slot. A fresh assign or sendback after that end takes a new slot with its own NOTE seq, even with landed still present (#2391). After issue closing this requires reopening. Late evidence of an ended note never retakes a slot.",
+      "properties": {
+        "stream": {
+          "const": "NOTE"
+        },
+        "place": {
+          "enum": []
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The place in NOTE of the assign or sendback note that took the slot, as `pending` has it."
+        }
+      },
+      "required": [
+        "stream",
+        "seq"
+      ]
+    },
+    "landed": {
+      "type": "object",
+      "description": "Added (workflow 5: the units that read evt.lander.landed do what follows a merge; issue #2268: a slot is held until landing): the evt.lander.landed of this task that state folded, its about naming the task. A landed fact that its reader refuses (a merged head of 40 zeros, F28) is not folded. Absent before the task lands. A note does not change it.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The place in EVT of the evt.lander.landed message."
+        },
+        "seq": {
+          "enum": []
+        },
+        "stream": {
+          "const": "EVT"
+        }
+      },
+      "required": [
+        "place"
+      ]
+    },
+    "state": {
+      "type": "object",
+      "description": "Added (state card; #2449): the task's one state, since when, and for a task that waits for what. A reading of events, and no fact of its own: state publishes no event for a change.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "QUEUED",
+            "CODING",
+            "FIXING",
+            "REVIEWING",
+            "DEBUGGING",
+            "BUILDING",
+            "TESTING",
+            "LANDING",
+            "WAITING",
+            "DONE"
+          ],
+          "description": "The task's one state (page 2, the fleet seen by task): where more than one thing of it runs, the first by the fixed order: a landing, a turn (an implementor's or a control seat's own work, then a reviewer's, a debugger's, a test writer's), a build, a test run."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Since when: the time at which the hub took the event that caused the change. A duration is between two such times."
+        },
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "That event's place in EVT; its row in doc.state.timeline names the change."
+        },
+        "for": {
+          "type": "string",
+          "enum": [
+            "review",
+            "signoff",
+            "build",
+            "test",
+            "queue",
+            "owner",
+            "hold",
+            "room",
+            "allowance",
+            "family",
+            "push",
+            "change",
+            "turn"
+          ],
+          "description": "WAITING only, while nothing runs for the task. It waits for a review, a sign-off, a build or a test run that was not run, its turn in the lander's queue, the owner, a hold, room in the count or in a limit, an allowance, a family that can review, the push of an owed round end, another change, or the start of a turn. Use `turn` only when no more specific reason applies. In particular, `hold`, `allowance` and `push` take precedence, and a pending review or sign-off keeps `review` or `signoff`."
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "For `turn`, the note kind without the `note.` prefix, such as `assign`, `sendback` or `test`. Otherwise, a detail for a person, such as the change it waits on."
+        }
+      },
+      "required": [
+        "name",
+        "since",
+        "place"
+      ],
+      "oneOf": [
+        {
+          "description": "WAITING for a specific reason.",
+          "properties": {
+            "name": {
+              "const": "WAITING"
+            },
+            "for": {
+              "enum": [
+                "review",
+                "signoff",
+                "build",
+                "test",
+                "queue",
+                "owner",
+                "hold",
+                "room",
+                "allowance",
+                "family",
+                "push",
+                "change"
+              ]
+            }
+          },
+          "required": [
+            "for"
+          ]
+        },
+        {
+          "description": "Outside WAITING there is nothing to wait for.",
+          "properties": {
+            "name": {
+              "enum": [
+                "QUEUED",
+                "CODING",
+                "FIXING",
+                "REVIEWING",
+                "DEBUGGING",
+                "BUILDING",
+                "TESTING",
+                "LANDING",
+                "DONE"
+              ]
+            },
+            "for": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "description": "WAITING for a turn (#2509). The first binding (evt.bridge.seat bound) ends QUEUED and starts the wait at that event's place, even before the assign decision. For later turns the wait starts when a note for one of the task's seats is decided (evt.coordinator.decision) or taken (evt.bridge.note taken), whichever comes first. It ends when that turn starts (evt.bridge.turn started). A late decision cannot restart the wait.",
+          "properties": {
+            "name": {
+              "const": "WAITING"
+            },
+            "for": {
+              "const": "turn"
+            },
+            "detail": {
+              "pattern": "^[a-z][a-z0-9_-]*$"
+            }
+          },
+          "required": [
+            "for",
+            "detail"
+          ]
+        }
+      ]
+    },
+    "pr": {
+      "type": "object",
+      "description": "Added (state card): the task's pull request and its head.",
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The pull request."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "Its head."
+        }
+      },
+      "required": [
+        "number"
+      ]
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Added (state card): the round of review: 0 before the first review, then the round of the latest review asked."
+    },
+    "workers": {
+      "type": "array",
+      "items": {
+        "$ref": "../common/binding.v1.schema.json",
+        "description": "One worker of the task (binding.v1: its binding in force, with its account, its model and its host), with what it has cost so far under every binding, as usage stated (evt.usage.cost). Shown as `model@account`.",
+        "properties": {
+          "worker": {
+            "$ref": "../bridge/seat-parts.v1.schema.json",
+            "description": "The worker, by its parts: a worker, never a control seat or a topic.",
+            "properties": {
+              "kind": {
+                "const": "worker"
+              }
+            }
+          },
+          "cost": {
+            "$ref": "../usage/figure.v1.schema.json",
+            "description": "What it has cost so far, under all its bindings."
+          }
+        },
+        "required": [
+          "worker"
+        ],
+        "oneOf": [
+          {
+            "description": "The pin updater's worker: its binding is of the host alone.",
+            "properties": {
+              "worker": {
+                "properties": {
+                  "role": {
+                    "const": "pin"
+                  }
+                }
+              },
+              "account": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "model": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            }
+          },
+          {
+            "description": "A worker whose role runs a model: its account and its model.",
+            "properties": {
+              "worker": {
+                "properties": {
+                  "role": {
+                    "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$"
+                  }
+                }
+              }
+            },
+            "required": [
+              "account",
+              "model"
+            ]
+          }
+        ]
+      },
+      "description": "Added (state card; #2449): the task's workers, each with its account, its model, its host, its binding and what it has cost so far. A control seat that works the task itself is no worker and is not here."
+    },
+    "cost": {
+      "$ref": "../usage/figure.v1.schema.json",
+      "description": "Added (#2449): what the task has cost so far, as usage stated it (evt.usage.cost); state counts nothing."
+    },
+    "progress": {
+      "type": "array",
+      "items": {
+        "$ref": "../common/progress.v1.schema.json",
+        "description": "The latest progress that a unit stated for work of the task (progress.v1), copied as it was stated: state reads no field of it. Dropped at the work's end (its result or not-run).",
+        "properties": {
+          "unit": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "The unit that stated it: its kind is evt.<unit>.progress."
+          },
+          "place": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Its place in EVT."
+          }
+        },
+        "required": [
+          "unit",
+          "place"
+        ]
+      },
+      "description": "Added (state card; #2449): the progress of what runs, one entry for each piece of work."
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "folded"
+  ],
+  "oneOf": [
+    {
+      "description": "An open task: no closed_at.",
+      "properties": {
+        "closed_at": {
+          "enum": [],
+          "description": "Absent (no value passes an empty enum)."
+        }
+      }
+    },
+    {
+      "description": "While closed, the task has neither pending assignments nor a slot.",
+      "required": [
+        "closed_at"
+      ],
+      "properties": {
+        "pending": {
+          "enum": [],
+          "description": "Absent: closing retired every row."
+        },
+        "slot": {
+          "enum": [],
+          "description": "Absent: closing ended the slot."
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "host": "host-a",
+  "trees": [
+    {
+      "key": "host-a=demo=40=gate",
+      "kind": "test",
+      "task": {
+        "repo": "demo",
+        "issue": 40
+      },
+      "review": true,
+      "size_bytes": 455000000,
+      "build_bytes": null
+    }
+  ],
+  "folded": {
+    "place": 88410,
+    "id": "evt-0040-7c1e"
+  }
+}

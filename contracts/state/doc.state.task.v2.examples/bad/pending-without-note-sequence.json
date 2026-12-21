@@ -1,0 +1,22 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "pending": [
+    {
+      "stream": "NOTE",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "in_flight": true,
+      "class": "standard",
+      "branch": "codex/q2448"
+    }
+  ],
+  "folded": {
+    "place": 121190,
+    "id": "coord-sendback-impl-hgl-ai-2448-r2"
+  }
+}

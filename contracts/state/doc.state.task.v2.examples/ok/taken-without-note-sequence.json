@@ -1,0 +1,14 @@
+{
+  "repo": "demo",
+  "issue": 12,
+  "folded": {
+    "place": 120753,
+    "id": "evt-0301-7c1e"
+  },
+  "state": {
+    "name": "WAITING",
+    "since": "20261219T100000Z",
+    "place": 120753,
+    "for": "review"
+  }
+}

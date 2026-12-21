@@ -1,0 +1,21 @@
+{
+  "host": "host-a",
+  "trees": [
+    {
+      "key": "host-a=demo=12",
+      "kind": "task",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": false,
+      "size_bytes": 912000000,
+      "build_bytes": 456000000,
+      "path": "local"
+    }
+  ],
+  "folded": {
+    "place": 88410,
+    "id": "evt-0040-7c1e"
+  }
+}

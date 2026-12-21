@@ -1,0 +1,29 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "folded": {
+    "place": 120752,
+    "id": "coord-bind-impl-hgl-ai-2448-1"
+  },
+  "state": {
+    "name": "WAITING",
+    "since": "20261218T172001Z",
+    "place": 120752,
+    "for": "turn",
+    "detail": "assign"
+  },
+  "workers": [
+    {
+      "worker": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5"
+    }
+  ]
+}

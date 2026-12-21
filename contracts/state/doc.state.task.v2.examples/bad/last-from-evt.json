@@ -1,0 +1,21 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "last": {
+    "stream": "EVT",
+    "seq": 121186,
+    "kind": "sendback",
+    "sender": "coordinator",
+    "recipient": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "at": "20261219T145037Z"
+  },
+  "folded": {
+    "place": 121190,
+    "id": "coord-sendback-impl-hgl-ai-2448-r2"
+  }
+}
