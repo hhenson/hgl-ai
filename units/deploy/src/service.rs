@@ -429,14 +429,6 @@ impl Proof<'_> {
         }
         for (id, unit) in p.retries.clone() {
             if unit == "tester" {
-                // A replaced verdict is already indexed. A not-run attempt
-                // has no verdict, so use its live record to find its build.
-                if let Some(op) = signed
-                    && p.verdicts.contains_key(&id)
-                    && p.runs.get(&op.build) != Some(&id)
-                {
-                    continue;
-                }
                 // Older queues also contain custom runs and rehearsals, even
                 // after the set stopped naming them. Again replays the live run.
                 let run = self.hub.doc_get(&format!("doc.tester.run.{id}")).await?;
@@ -449,7 +441,23 @@ impl Proof<'_> {
                     p.retries.remove(&id);
                     continue;
                 };
-                if signed.is_some_and(|op| run.value["build"] != op.build) {
+                let build = string(&run.value["build"]);
+                // A different selected attempt supersedes this retry, even
+                // when the old attempt never produced a verdict. The service
+                // and agent still validate the selected proof before use.
+                // Older plans may still point at a retried verdict while
+                // its not-run successor is waiting in the queue.
+                if let Some(current) = p.runs.get(build)
+                    && current != &id
+                    && !p.retried.contains_key(current)
+                {
+                    p.retries.remove(&id);
+                    if !p.verdicts.contains_key(&id) {
+                        p.superseded_runs.insert(id);
+                    }
+                    continue;
+                }
+                if signed.is_some_and(|op| build != op.build) {
                     continue;
                 }
             } else if signed.is_some_and(|op| id != op.build && !packed.contains(&id)) {

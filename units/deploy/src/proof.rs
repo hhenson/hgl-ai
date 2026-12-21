@@ -27,8 +27,14 @@ pub struct Plan {
     pub main_versions: Map<String, String>,
     pub release_inputs: Map<String, Map<String, String>>,
     pub builds: Map<String, Artifact>,
+    // Latest release attempt per build, including attempts awaiting retry.
+    // Only a verdict can supply evidence for the selected attempt.
     pub runs: Map<String, String>,
     pub verdicts: Map<String, String>,
+    // Unlike a verdict or a dispatched retry, a superseded not-run has
+    // no other durable record to prevent its replay from promoting it.
+    #[serde(skip_serializing_if = "Set::is_empty")]
+    pub superseded_runs: Set<String>,
     pub retries: Map<String, String>,
     pub retried: Map<String, String>,
     pub up: Map<String, Map<String, Value>>,
@@ -168,7 +174,14 @@ impl Plan {
             "evt.tester.not_run"
                 if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
             {
-                self.retries.insert(id.into(), "tester".into());
+                if !self.verdicts.contains_key(id)
+                    && !self.retries.contains_key(id)
+                    && !self.retried.contains_key(id)
+                    && !self.superseded_runs.contains(id)
+                {
+                    self.runs.insert(string(&b["build"]).into(), id.into());
+                    self.retries.insert(id.into(), "tester".into());
+                }
             }
             "evt.bridge.drain" => {
                 self.drains
@@ -257,6 +270,7 @@ impl Plan {
                 let run = self
                     .runs
                     .get(id)
+                    .filter(|run| self.verdicts.contains_key(*run))
                     .with_context(|| format!("waiting for release tests of {id}"))?;
                 e.builds.insert(platform.clone(), id.into());
                 e.runs.insert(platform.clone(), run.clone());

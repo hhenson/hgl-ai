@@ -1495,17 +1495,21 @@ async fn retry_of_reused_tests_names_the_artifact_run_and_waits_for_its_answer()
     assert_eq!(retry.body["id"], RUN);
     assert!(p.retries.is_empty());
     assert_eq!(f.tick().await.retried[RUN], new);
-    let mut missing = example("tester/evt.tester.not_run.v1.examples/ok/no-tester")["body"].clone();
-    missing["id"] = json!(new);
-    missing["purpose"] = json!("artifact");
-    missing["build"] = json!(BUILD);
-    let mut record = missing.clone();
-    record["asked"] = f.work("tester", "run", RUN).await["asked"].clone();
-    f.check("doc.tester.run.v1", &record);
-    h.doc_create(&format!("doc.tester.run.{new}"), record)
-        .await
-        .unwrap();
-    f.publish("tester", "not_run", missing).await;
+    queue_not_run(&f, new).await;
+    let (mut pending, retry) = tokio::join!(
+        f.tick(),
+        f.reply("tester", "req.tester.again", Reply::refused("unavailable"))
+    );
+    assert_eq!(retry.body["id"], new);
+    assert_eq!(pending.runs[BUILD], new);
+    assert!(pending.flight.is_none());
+
+    // Before not-run attempts were indexed, this retry survived a restart
+    // with runs[BUILD] still pointing at the replaced original verdict.
+    pending.runs.insert(BUILD.into(), RUN.into());
+    let deploy = f.hub("deploy");
+    let rev = deploy.doc_get(SET).await.unwrap().unwrap().revision;
+    pending.save(deploy, rev).await.unwrap();
     let (p, retry) = tokio::join!(
         f.tick(),
         f.answer(
@@ -1517,6 +1521,22 @@ async fn retry_of_reused_tests_names_the_artifact_run_and_waits_for_its_answer()
     assert_eq!(retry.body["id"], new);
     assert!(p.retries.is_empty());
     running.stop().await.unwrap();
+}
+
+async fn queue_not_run(f: &Fleet, id: &str) {
+    let mut missing = example("tester/evt.tester.not_run.v1.examples/ok/no-tester")["body"].clone();
+    missing["id"] = json!(id);
+    missing["head"] = json!(MAIN);
+    missing["purpose"] = json!("artifact");
+    missing["build"] = json!(BUILD);
+    let mut record = missing.clone();
+    record["asked"] = f.work("tester", "run", RUN).await["asked"].clone();
+    f.check("doc.tester.run.v1", &record);
+    f.hub("tester")
+        .doc_create(&format!("doc.tester.run.{id}"), record)
+        .await
+        .unwrap();
+    f.publish("tester", "not_run", missing).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1891,20 +1911,70 @@ async fn defer_unrelated_retry(unit: &str, kind: &str, unrelated: &str) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn signed_roll_uses_the_new_pass_after_a_refused_not_run_retry() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    let missing = "20261218-181000-010101";
+    queue_not_run(&f, missing).await;
+    let signed = request_signed_roll(&f, &key, "builder", BUILD).await;
+    let refuse = || f.reply("tester", "req.tester.again", Reply::refused("unavailable"));
+    let (blocked, retry) = tokio::join!(f.tick(), refuse());
+    assert_eq!(retry.body["id"], missing);
+    assert!(blocked.flight.is_none() && blocked.retries.contains_key(missing));
+
+    let newer = "20261218-181500-101010";
+    let mut pass = f.work("tester", "run", RUN).await;
+    pass["id"] = json!(newer);
+    f.result(pass).await;
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = refuse() => panic!("retried obsolete not-run attempt"),
+    };
+    assert_eq!(p.blocked, None);
+    assert_eq!(p.flight.as_ref().unwrap().op(), &signed.order.operation);
+    assert_eq!(p.release.units["builder"].runs["linux-x86_64"], newer);
+    assert!(!p.retries.contains_key(missing));
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+    let mut replay = f.work("tester", "run", missing).await;
+    replay.as_object_mut().unwrap().remove("asked");
+    f.publish("tester", "not_run", replay).await;
+    let next = tokio::select! {
+        p = f.tick() => p,
+        _ = refuse() => panic!("obsolete retry survived the signed roll"),
+    };
+    assert!(next.asks.is_empty() && next.retries.is_empty());
+    assert_eq!(next.runs[BUILD], newer);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn signed_roll_still_retries_its_own_replaced_release_run() {
     let key = Credential::generate("signer").unwrap();
     let (f, running) = signed_memory(&key).await;
     f.seed().await;
-    replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
-    assert_eq!(f.tick().await.retries[RUN], "tester");
+    queue_not_run(&f, "20261218-181000-010101").await;
+    let newer = "20261218-181500-101010";
+    let mut pass = f.work("tester", "run", RUN).await;
+    pass["id"] = json!(newer);
+    f.result(pass).await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{newer}")).await;
+    let queued = tokio::select! {
+        p = f.tick() => p,
+        _ = f.reply("tester", "req.tester.again", Reply::refused("unavailable")) =>
+            panic!("older retry masked the replacement"),
+    };
+    assert!(queued.flight.is_none());
+    assert_eq!(queued.retries.keys().collect::<Vec<_>>(), [newer]);
     request_signed_roll(&f, &key, "builder", BUILD).await;
     let (p, retry) = tokio::join!(
         f.tick(),
         f.reply("tester", "req.tester.again", Reply::refused("unavailable"))
     );
-    assert_eq!(retry.body["id"], RUN);
+    assert_eq!(retry.body["id"], newer);
     assert_eq!(p.blocked.as_deref(), Some("req.tester.again refused"));
-    assert!(p.flight.is_none() && p.retries.contains_key(RUN));
+    assert!(p.flight.is_none() && p.retries.contains_key(newer));
     running.stop().await.unwrap();
 }
 
