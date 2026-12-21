@@ -39,13 +39,18 @@ fn owner_key(key: &str) -> bool {
             .any(|f| key == *f || key.strip_prefix(f).is_some_and(|r| r.starts_with('.')))
 }
 
-pub fn authorize(m: &Message) -> Result<()> {
-    let b = &m.body;
+pub fn check_attribution(b: &Value) -> Result<()> {
     check_reason(b["reason"].as_str().unwrap_or_default())?;
     ensure!(line(b["by"].as_str().unwrap_or_default(), 64), "invalid by");
     if let Some(t) = b.get("thread") {
         ensure!(line(t.as_str().unwrap_or_default(), 128), "invalid thread")
     }
+    Ok(())
+}
+
+pub fn authorize(m: &Message) -> Result<()> {
+    let b = &m.body;
+    check_attribution(b)?;
     let key = b["key"].as_str().unwrap_or_default();
     if owner(m) {
         return Ok(());

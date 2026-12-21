@@ -42,11 +42,11 @@ For #2410 and #2658, compare `doc.rules.rules` at positive revision N
 with `hgl-ai rules show --json` under the reader's identity. Require
 success, the same `revision`, an identical `document` and present
 `review` rows. The command validates the rows and checks the entire
-snapshot against the immutable archive, including its writer's check
-and the revision in the retained `evt.rules.changed.v1` body. This
-works after the live notification expires. Missing, unreadable or
-inconsistent evidence leaves required review unproved. Repeat before
-dispatch and judge again if N changed.
+snapshot against the immutable archive. It requires the writer's check,
+attribution and a decision line matching the retained `evt.rules.changed.v1`
+body and revision. This works after the live notification expires.
+Missing, unreadable or inconsistent evidence leaves required review
+unproved. Repeat before dispatch and judge again if N changed.
 
 Only the rules writer records `review_checked` after authorization and
 validation. Startup stops on a legacy pending plan that adds, carries or

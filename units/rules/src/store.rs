@@ -74,6 +74,23 @@ fn check_archive(n: u64, document: &Value, archive: Option<&Doc>) -> Result<()> 
                 && schema::accepts("evt.rules.changed.v1", event),
             "invalid review history"
         );
+        // The contract permits older events without by or line. This
+        // writer always supplies both, even for expiry and recovery.
+        edit::check_attribution(event)?;
+        let verbs: &[&str] = if event.get("reverted_to").is_some() {
+            &["revert"]
+        } else if event.get("request").is_some() {
+            // The event does not include the request's value.
+            &["set", "unset"]
+        } else {
+            &["ended"]
+        };
+        ensure!(
+            verbs
+                .iter()
+                .any(|verb| event["line"] == decision_line(event, verb, Revision(n))),
+            "inconsistent review decision line"
+        );
     }
     ensure!(
         archive.is_none_or(|d| d.value["document"] == *document),

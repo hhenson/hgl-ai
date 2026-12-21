@@ -283,7 +283,7 @@ async fn hold_commands_and_review_history() {
     let original = run(&["rules", "show"]);
     published(&lander, &a, &first).await;
     let b = set(&second);
-    published(&coordinator, &b, &second).await;
+    let previous = published(&coordinator, &b, &second).await;
     let n = a["revision"].to_string();
     let restored = run(&[
         "rules",
@@ -329,22 +329,29 @@ async fn hold_commands_and_review_history() {
     assert_eq!(checked.value["revision"], rev);
     assert_eq!(checked.value["document"], original["document"]);
 
-    // Damage just the archive. Both readers must refuse the unchanged
-    // bucket entry, first on disagreement and then on loss.
+    // Each case damages just one part of the retained evidence.
     let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
     let key = hgl_ai_rules::runbook::revision_key(rev);
-    let mut archive = writer.doc_get(&key).await.unwrap().unwrap();
-    archive.value["document"]["review"] = second["review"].clone();
-    let damaged = writer
-        .doc_update(&key, archive.value, archive.revision)
-        .await
-        .unwrap();
-    assert!(
-        hgl_ai_rules::command::run(&fresh, &args, None)
-            .await
-            .is_err()
-    );
-    writer.doc_delete(&key, damaged).await.unwrap();
+    let archive = writer.doc_get(&key).await.unwrap().unwrap();
+    let mut revision = archive.revision;
+    for defect in ["by", "line", "document"] {
+        let mut damaged = archive.value.clone();
+        match defect {
+            "by" => {
+                damaged["event"].as_object_mut().unwrap().remove("by");
+            }
+            "line" => damaged["event"]["line"] = previous["line"].clone(),
+            _ => damaged["document"]["review"] = second["review"].clone(),
+        }
+        revision = writer.doc_update(&key, damaged, revision).await.unwrap();
+        assert!(
+            hgl_ai_rules::command::run(&fresh, &args, None)
+                .await
+                .is_err(),
+            "{defect}"
+        );
+    }
+    writer.doc_delete(&key, revision).await.unwrap();
     assert!(
         hgl_ai_rules::command::run(&coordinator, &args, None)
             .await

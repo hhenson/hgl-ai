@@ -140,6 +140,9 @@ async fn malformed_review_is_refused_on_set_and_revert() {
         refuse(&ctx, &set(&format!("set-{i}"), "review", rows.clone())).await;
         let n = 1000 + i as u64;
         event["revision"] = json!(n);
+        event["line"] = json!(format!(
+            "20261218T000000Z rules set review (revision {n}): adjust"
+        ));
         h.doc_create(
             &revision_key(n),
             json!({"event":event,"document":{"review":rows},"review_checked":true}),
@@ -248,6 +251,39 @@ async fn review_history_must_agree_with_its_key_and_bucket_value() {
         assert!(store::at(h, n).await.is_err());
         refuse(&ctx, &revert("bad", &first["revision"])).await;
         assert_eq!(current(&ctx).await["review"], dec19());
+    }
+}
+
+#[tokio::test]
+async fn public_read_requires_attribution_and_a_consistent_decision_line() {
+    let (bus, ctx) = fixture();
+    ok(&ctx, &set("first", "review", dec14())).await;
+    ok(&ctx, &set("second", "review", dec19())).await;
+    let reader = bus.connect("lander");
+    let doc = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert!(proved(&reader, &doc).await);
+    let h = ctx.hub.as_ref();
+    let key = revision_key(doc.revision.0);
+    let archive = h.doc_get(&key).await.unwrap().unwrap();
+    // Same stamp, verb, key and reason. Only the revision differs.
+    let previous = store::log(h).await.unwrap().remove(0);
+    let mut revision = archive.revision;
+    for field in ["by", "line", "blank", "reason", "keys"] {
+        let mut damaged = archive.value.clone();
+        let event = &mut damaged["event"];
+        match field {
+            "by" => {
+                event.as_object_mut().unwrap().remove("by");
+            }
+            "line" => event["line"] = previous["line"].clone(),
+            "blank" => event["by"] = json!(" "),
+            "reason" => event["reason"] = json!("different"),
+            _ => event["keys"] = json!(["tasks_in_hand"]),
+        }
+        assert!(schema::accepts("evt.rules.changed.v1", event));
+        revision = h.doc_update(&key, damaged, revision).await.unwrap();
+        assert!(!proved(&reader, &doc).await, "{field}");
+        assert!(store::at(h, doc.revision.0).await.is_err());
     }
 }
 
