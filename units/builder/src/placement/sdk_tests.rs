@@ -526,3 +526,29 @@ run = "true"
     assert_eq!(hard(&j), keys(&["suite"]));
     assert_eq!(crate::request::handoff(&body), None);
 }
+
+/// hgl-ai#2913: an unbased iteration skips a strict base marker on the lane,
+/// so placement requires none of its SDKs. A fallback step still runs.
+#[test]
+fn an_unbased_iteration_needs_no_sdk_of_a_strict_comparison() {
+    let r = Recipe::parse(
+        "repo='demo'\n\
+         [[step]]\nname='compare'\nrun='true'\nneeds=['sdk:strict']\nenv={HGL_AI_REQUIRES_BASE='1'}\n\
+         [[step]]\nname='fallback'\nrun='true'\nneeds=['sdk:loose']\nenv={HGL_AI_REQUIRES_BASE='fallback'}\n",
+    )
+    .unwrap();
+    let mut j = Plan {
+        trigger: Trigger::PullRequest {
+            base: None,
+            full: false,
+        },
+        unbased: true,
+        ..Default::default()
+    };
+    assert_eq!(sdk_needs(&r, Platform::Linux, &j), needs(&["loose"], &[]));
+    j.unbased = false;
+    assert_eq!(
+        sdk_needs(&r, Platform::Linux, &j),
+        needs(&["loose", "strict"], &[])
+    );
+}

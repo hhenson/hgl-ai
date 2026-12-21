@@ -89,6 +89,9 @@ pub struct Options {
     pub gate: bool,
     /// A build run retrying a failed gate needs each selected step's whole suite.
     pub gate_rerun: bool,
+    /// A Ready build: its pass is proof a gate can reuse, so it runs every
+    /// base guard (hgl-ai#2913).
+    pub ready: bool,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
@@ -100,13 +103,19 @@ pub struct Options {
 }
 
 impl Options {
-    /// An implicit iteration without a comparison base: no verdict, no gate
-    /// rerun, no explicit steps and no prepared or local base.
+    /// An implicit iteration without a comparison base: no prepared base
+    /// and no proof (see [`Self::implicit_iteration`]).
     pub(crate) fn unbased_iteration(&self, ws: &Workspace) -> bool {
+        ws.base_sha.is_none() && self.implicit_iteration()
+    }
+
+    /// No verdict, gate rerun, Ready proof, explicit or full steps, and no
+    /// local base. Only such a build may skip a strict base marker.
+    pub(crate) fn implicit_iteration(&self) -> bool {
         !self.gate
             && !self.gate_rerun
+            && !self.ready
             && self.only.is_none()
-            && ws.base_sha.is_none()
             && matches!(
                 self.trigger,
                 Trigger::PullRequest {
@@ -800,7 +809,7 @@ fn drive_at_width<const WIDTH: usize>(
         for (step, plan) in &mut planned {
             if step.skip_without_base() && !plan.is_skipped() {
                 plan.selection = None;
-                plan.trigger_skip = Some(crate::build::TriggerSkip::TriggerMismatch);
+                plan.unbased = true;
             }
         }
     }

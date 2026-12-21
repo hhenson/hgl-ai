@@ -19,6 +19,9 @@ pub struct Plan {
     pub generated_checks: Vec<String>,
     /// Only one recipe was available to check omission approvals.
     pub pending_omissions: bool,
+    /// An implicit iteration without a base: the lane skips its strict
+    /// base markers, so their needs are no requirement (hgl-ai#2913).
+    pub unbased: bool,
 }
 
 impl Plan {
@@ -93,6 +96,7 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
                 .into_iter()
                 .filter(|(s, plan)| {
                     !plan.is_skipped()
+                        && !(job.unbased && s.skip_without_base())
                         && job.without.as_ref() != Some(&s.name)
                         && (include_pending
                             || !crate::lane::omitted(

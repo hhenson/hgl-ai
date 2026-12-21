@@ -138,10 +138,7 @@ impl<'a> Schedule<'a> {
                     }
                     .into(),
                 );
-            } else if step.skip_without_base()
-                && ctx.opts.unbased_iteration(ctx.ws)
-                && step.trigger_skip(&ctx.opts.trigger).is_none()
-            {
+            } else if slot.plan.unbased {
                 st.reason = Some("iteration build has no comparison base".into());
             }
         } else if let Some(why) = &self.stop_rest {

@@ -1,6 +1,6 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
-mod compare;
+pub(crate) mod compare;
 mod placement;
 mod site;
 use crate::{
@@ -26,6 +26,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// The Ready reuse policy a stored `ready_key` was written under.
+const READY_POLICY: &str = "ready.v2";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -587,7 +590,14 @@ impl Lane {
 
     // A Ready result can pre-empt a gate checkout only when the merge
     // would keep the exact tree that passed, against this exact base.
+    // The policy version keeps a key written before base markers bound
+    // Ready reuse (hgl-ai#2913) from answering a gate.
     pub(crate) fn ready_key(&self, b: &Value, base: &str) -> Option<String> {
+        let input = json!([READY_POLICY, self.ready_input(b, base)?]);
+        Some(hex::encode(Sha256::digest(input.to_string())))
+    }
+
+    pub(crate) fn ready_input(&self, b: &Value, base: &str) -> Option<Value> {
         if b["unit"] == "release"
             || b["cold"] == true
             || b["measurement"] == true
@@ -595,7 +605,7 @@ impl Lane {
         {
             return None;
         }
-        let input = json!([
+        Some(json!([
             b["repo"],
             b["unit"],
             b["head"],
@@ -609,8 +619,7 @@ impl Lane {
             self.cfg.rust_default,
             self.exec.hgraph_inventory(),
             b["keep_going"] == true
-        ]);
-        Some(hex::encode(Sha256::digest(input.to_string())))
+        ]))
     }
 
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
@@ -724,17 +733,10 @@ impl Lane {
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":self.checks()?,
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
-        let asked: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let trigger = request::trigger(b);
-        // A marked step's result follows its exact comparison base, never
+        // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
-        let planning = Options {
-            gate: purpose == "gate",
-            only: asked.clone(),
-            trigger: trigger.clone(),
-            ..Default::default()
-        };
-        if let Some(c) = compare::comparison(&recipe, &ws, &planning) {
+        let planning = compare::planning(b, purpose)?;
+        if let Some(c) = compare::comparison(&recipe, &ws, &planning, head, &fetched_main) {
             inputs["compare"] = c;
         }
         let lane = LaneFacts {
@@ -800,9 +802,9 @@ impl Lane {
             let checks = self.exec.step_dialect().quote(self.checks()?);
             add_checks(&mut recipe, purpose, main, &checks)?;
         }
-        let mut only = asked;
+        let mut only = planning.only.clone();
         if let Some(only) = &mut only {
-            if trigger != crate::build::Trigger::Manual {
+            if planning.trigger != crate::build::Trigger::Manual {
                 only.extend(
                     recipe
                         .steps
@@ -822,14 +824,12 @@ impl Lane {
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
-            gate: purpose == "gate",
             // Explicit steps are no implicit iteration: a guard among them runs.
             only,
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),
                 active: matches!(purpose, "artifact" | "release"),
             }),
-            trigger,
             env,
             log_dir,
             git_urls: self.cfg.git_urls.clone(),
@@ -840,7 +840,7 @@ impl Lane {
             } else {
                 Default::default()
             },
-            ..Default::default()
+            ..planning
         };
         Ok(Prepared {
             checked_base: main.to_owned(),

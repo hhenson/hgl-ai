@@ -2214,6 +2214,25 @@ fn an_unbased_iteration_skips_a_strict_comparison_and_runs_a_fallback() {
         Some("iteration build has no comparison base")
     );
     assert_eq!(ran, seen(&[("fallback", Some("none")), ("ordinary", None)]));
+    // No trigger excluded the guard: the build did not run in full.
+    assert_eq!(s.steps[0].trigger_skip, None);
+    assert!(!s.ran_full());
+}
+
+#[test]
+fn a_ready_build_is_proof_and_runs_a_strict_comparison_without_a_base() {
+    let mut build = marker_build();
+    build.opts.ready = true;
+    let (s, ran) = run_markers(&build, None, false);
+    assert_eq!(statuses(&s), [StepStatus::Pass; 3]);
+    assert_eq!(
+        ran,
+        seen(&[
+            ("compare", Some("none")),
+            ("fallback", Some("none")),
+            ("ordinary", None),
+        ])
+    );
 }
 
 #[test]

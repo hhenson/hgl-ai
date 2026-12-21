@@ -89,11 +89,14 @@ also retries after 30 seconds if a wake fails or tree removal is busy.
 A step with `HGL_AI_REQUIRES_BASE` in its env receives the job's
 prepared base as `HGL_AI_BASE_SHA`, or `none` without one. The recipe
 and caller cannot set that variable. An implicit iteration with no base
-skips a strict step (any other value). A `fallback` step still runs its
-own comparison. Gates, reruns and explicit or full steps run both. A
-marked recipe adds the base to the work and admission identity. Its
-Ready result answers a gate only when the Ready job had a prepared base,
-and only for that exact base (#2913).
+skips a strict step (any other value), and placement needs none of that
+step's SDKs. Such a build has not run in full. A `fallback` step still
+runs its own comparison. Ready, gates, reruns and explicit or full steps
+run both. A marked recipe adds the base to the work and admission
+identity. Without a base, it adds the head and fetched main instead.
+Its Ready result answers a gate only when the Ready job had a prepared
+base, and only for that exact base. Ready keys carry a policy version,
+so older passes answer no gate (#2913).
 
 ## Compiler cache
 
