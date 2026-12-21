@@ -82,8 +82,13 @@ const UNATTENDED: &[(&str, &str)] = &[
 pub struct Settings {
     /// Name of the single native login on this OS user.
     pub account: Option<String>,
+    /// The OS user's home, which holds the native login and toolchain: an
+    /// absolute path spelled as cap's service HOME. Default `$HOME`. Set it
+    /// where a confined launch replaces `HOME` with a scratch directory
+    /// (macOS Seatbelt, #2793).
+    pub home: Option<String>,
     /// Where the adaptor keeps bindings. `~/` is the home
-    /// directory. Default `$HOME`'s `.config/hgl-ai/seat-agy/logins`.
+    /// directory. Default the home's `.config/hgl-ai/seat-agy/logins`.
     pub logins: Option<String>,
     /// The CLI; default `agy` on `PATH`.
     pub program: Option<String>,
@@ -140,11 +145,25 @@ impl Config {
     }
 
     pub fn resolve(s: &Settings, ctx: &Ctx) -> anyhow::Result<Self> {
-        let home = ctx
-            .env
-            .get(OsStr::new("HOME"))
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from);
+        let home = match &s.home {
+            Some(h) => {
+                let h = PathBuf::from(h);
+                // Cap compares login link targets byte for byte with the service
+                // HOME, so `/.`, `//` or a trailing `/` would grant no token read.
+                anyhow::ensure!(
+                    hgl_ai_kit::adaptor::login::plain_absolute(&h)
+                        && h.components().collect::<PathBuf>().as_os_str() == h.as_os_str(),
+                    "[{UNIT}] home: expected an absolute path with no `.`, `..`, \
+                     repeated or trailing `/`"
+                );
+                Some(h)
+            }
+            None => ctx
+                .env
+                .get(OsStr::new("HOME"))
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from),
+        };
         let expand = |p: &str| -> anyhow::Result<PathBuf> {
             if p == "~" || p.starts_with("~/") {
                 let dir = home
@@ -182,8 +201,12 @@ impl Config {
                 .is_none_or(hgl_ai_kit::adaptor::binding::account_ok),
             "invalid account"
         );
+        // Every child, Cargo's path and the native login see the same home.
+        let mut env = LOGIN_ENV.inherited(ctx);
+        env.retain(|(key, _)| key != "HOME");
+        env.push(("HOME".into(), home.clone().into()));
         Ok(Config {
-            env: LOGIN_ENV.inherited(ctx),
+            env,
             account: s.account.clone(),
             home: home.clone(),
             logins: Logins {
@@ -363,5 +386,55 @@ mod tests {
         assert!(Config::load(&host, &ctx).is_err());
         std::fs::write(&host, "[seat-agy]\nhost = \"\"\n").unwrap();
         assert!(Config::load(&host, &ctx).is_err(), "an empty host");
+        for bad in [
+            "~", "~/u", "u", "/u/../v", "", "/u/.", "/u/./v", "/u/", "//u", "/u//v",
+        ] {
+            std::fs::write(&host, format!("[seat-agy]\nhome = \"{bad}\"\n")).unwrap();
+            assert!(Config::load(&host, &ctx).is_err(), "home {bad:?}");
+        }
+        std::fs::write(&host, "[seat-agy]\nhome = \"/u/v\"\n").unwrap();
+        let c = Config::load(&host, &ctx).unwrap();
+        assert_eq!(c.home.as_os_str(), "/u/v");
+        assert_eq!(
+            c.logins.native.unwrap().as_os_str(),
+            "/u/v/.gemini/antigravity-cli"
+        );
+    }
+
+    /// #2793: Seatbelt's scratch HOME must not move the native home.
+    #[test]
+    fn the_home_setting_replaces_a_scratch_home_everywhere() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("user");
+        let scratch = d.path().join("seatbelt-x/home");
+        let at = |home: &std::path::Path, setting: Option<&std::path::Path>| {
+            let mut ctx = Ctx::default();
+            ctx.env.insert("HOME".into(), home.into());
+            let s = Settings {
+                home: setting.map(|p| p.to_str().unwrap().into()),
+                program: Some("~/bin/agy".into()),
+                host: Some("h".into()),
+                ..Settings::default()
+            };
+            Config::resolve(&s, &ctx).unwrap()
+        };
+        let outside = at(&user, None);
+        let inside = at(&scratch, Some(&user));
+        assert_eq!(at(&scratch, None).home, scratch, "default: HOME");
+        for c in [&outside, &inside] {
+            assert_eq!(c.home, user);
+            assert_eq!(c.logins.native, Some(user.join(auth::NATIVE)));
+            assert_eq!(c.logins.root, user.join(".config/hgl-ai/seat-agy/logins"));
+            assert_eq!(c.program, user.join("bin/agy"));
+            let homes: Vec<_> = c.env.iter().filter(|(k, _)| k == "HOME").collect();
+            assert_eq!(homes, [&("HOME".into(), user.clone().into_os_string())]);
+        }
+        // With no HOME at all, the setting is the home.
+        let s = Settings {
+            home: Some(user.to_str().unwrap().into()),
+            host: Some("h".into()),
+            ..Settings::default()
+        };
+        assert_eq!(Config::resolve(&s, &Ctx::default()).unwrap().home, user);
     }
 }
