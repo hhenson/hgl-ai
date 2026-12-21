@@ -431,6 +431,23 @@ impl Launch {
         self.env.push((key.into(), val.as_ref().to_owned()));
     }
 
+    // prepare resolves writable roots again. A changed parent must not
+    // replace the session selected when checking the login links.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_seat_roots(&self, work: &Path, state: Option<&Path>) -> io::Result<()> {
+        for (key, value) in &self.params {
+            let expected = match key.as_str() {
+                "WORK" | "CACHE" => Some(work),
+                "CLI_STATE" => state,
+                _ => None,
+            };
+            if expected.is_some_and(|path| path.as_os_str() != value) {
+                return Err(io::Error::other("redirected seat directory"));
+            }
+        }
+        Ok(())
+    }
+
     /// A read-only grant of `path` as given, already canonical: an absolute path with no
     /// `.` or `..`. The sandbox matches resolved paths, so a link put in it later
     /// grants nothing.
@@ -478,12 +495,12 @@ impl Launch {
     /// Match only the checked login path, without resolving a replacement link.
     #[cfg(target_os = "macos")]
     pub(crate) fn grant_login_file(&mut self, path: &Path) {
-        self.params
-            .push(("LOGIN_FILE".into(), path.as_os_str().into()));
-        self.profile.push_str(
-            "(allow file-read* (literal (param \"LOGIN_FILE\")))\n\
-             (allow file-read-metadata (path-ancestors (param \"LOGIN_FILE\")))\n",
-        );
+        let key = format!("LOGIN_FILE{}", self.params.len());
+        self.params.push((key.clone(), path.as_os_str().into()));
+        self.profile.push_str(&format!(
+            "(allow file-read* (literal (param \"{key}\")))\n\
+             (allow file-read-metadata (path-ancestors (param \"{key}\")))\n",
+        ));
     }
 
     /// Open a directory itself and stat its entries, without reading any entry's
