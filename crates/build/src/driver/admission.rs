@@ -60,6 +60,9 @@ struct State {
     waiter_dirty: bool,
     peaks: Peaks,
     wakes: BTreeMap<u64, Wake>,
+    // A coordinator can be blocked by width before requesting any permit.
+    // Keep its mode subscription across one-shot capacity notifications.
+    mode_wakes: BTreeMap<u64, Wake>,
 }
 
 type Deadline = (Duration, Duration);
@@ -153,7 +156,6 @@ impl WaitTime {
 
 struct Waiting {
     key: (u64, usize),
-    wake: Wake,
     minimum: u64,
     since: Duration,
     suspended_at: Option<Duration>,
@@ -527,16 +529,13 @@ impl Host {
             }
             *self.serial.lock().unwrap() = None;
             *self.reprobe.lock().unwrap() = (1, 1, None);
-            // A profiled sibling can run again before the last permit
-            // drains. Fallback may already have consumed its one-shot wake.
+            // A profiled sibling can run again before the last permit drains.
             let before = state.protection(self.backfill);
             let now = self.now(monotonic);
-            let State { queue, wakes, .. } = &mut *state;
-            for waiter in queue {
+            for waiter in &mut state.queue {
                 waiter.resume(now);
-                wakes.insert(waiter.key.0, waiter.wake.clone());
             }
-            self.waiters_changed(&mut state, before);
+            self.mode_changed(&mut state, before);
             Ok(())
         });
         if let Err(e) = &result {
@@ -610,7 +609,7 @@ impl Host {
                 }
                 true
             });
-            self.waiters_changed(&mut state, before);
+            self.mode_changed(&mut state, before);
             drop(state);
             self.report_mode();
         }
@@ -797,6 +796,14 @@ impl Host {
         }
     }
 
+    fn mode_changed(&self, state: &mut State, before: Option<Protection>) {
+        // Coalesce a mode change and a capacity wake for the same client.
+        for (&id, wake) in &state.mode_wakes {
+            state.wakes.insert(id, wake.clone());
+        }
+        self.waiters_changed(state, before);
+    }
+
     fn waiters_changed(&self, state: &mut State, before: Option<Protection>) {
         if self.ledger.is_some() && state.protection(self.backfill) != before {
             state.waiter_dirty = true;
@@ -920,11 +927,15 @@ impl BuildAdmission {
         let mut state = self.host.state.lock().unwrap();
         let id = state.next_id;
         state.next_id += 1;
+        let wake: Wake = Arc::new(wake);
+        if self.host.profiles {
+            state.mode_wakes.insert(id, wake.clone());
+        }
         Client {
             host: self.host.clone(),
             serial: self.serial.clone(),
             id,
-            wake: Arc::new(wake),
+            wake,
         }
     }
 }
@@ -1141,7 +1152,6 @@ impl Client {
             } else if queue {
                 state.queue.push_back(Waiting {
                     key,
-                    wake: self.wake.clone(),
                     minimum,
                     since: requested,
                     prior: state.paused.remove(&key).unwrap_or_default(),
@@ -1427,6 +1437,7 @@ impl SliceRegistration {
 impl Drop for Client {
     fn drop(&mut self) {
         let mut state = self.host.state.lock().unwrap();
+        state.mode_wakes.remove(&self.id);
         state.wakes.remove(&self.id);
         self.host.remove_waiters(&mut state, |k| k.0 == self.id);
         state.paused.retain(|(id, _), _| *id != self.id);
@@ -2161,6 +2172,7 @@ mod tests {
         let step = step("");
         let wide = policy.width();
         host.fall_back("census abort");
+        assert_eq!(rx.try_recv(), Ok(()));
         // Preparation raced fallback. Neither a stale request nor a wait
         // for memory commits the build to an unprofiled launch.
         assert!(
@@ -2176,6 +2188,7 @@ mod tests {
         assert!(host.reprobe().unwrap().is_ok());
         assert_eq!(policy.width(), 8);
         assert!(rx.try_recv().is_ok());
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         drop(busy);
         assert!(
             client
@@ -2963,6 +2976,35 @@ mod tests {
         assert!(peer.take(20, false).is_some());
         time(1020);
         assert!(peer.take(20, false).is_none());
+    }
+
+    #[test]
+    fn recovery_wakes_a_coordinator_waiting_only_for_width() {
+        let mut host = Host::new(80 << 30, 12, false);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.probe = Some(Box::new(|| Ok(())));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = host.build().client(move || tx.send(()).unwrap());
+        let step = step("");
+        let first = client.admit(0, "demo", &step, 1).unwrap().unwrap();
+        assert!(first.track_profile);
+        host.fall_back("census abort");
+        // A sibling becomes ready, but the occupied slot stops choose
+        // before it requests a permit. Consume the fallback notification.
+        assert_eq!(client.width(), 1);
+        assert!(host.state.lock().unwrap().queue.is_empty());
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(host.reprobe().unwrap().is_ok());
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(client.width(), 8);
+        let sibling = client.admit(1, "demo", &step, 1).unwrap().unwrap();
+        assert!(sibling.track_profile);
+        drop((first, sibling, client));
+        assert_eq!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
     }
 
     #[test]
