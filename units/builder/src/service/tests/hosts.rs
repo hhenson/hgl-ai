@@ -4,6 +4,7 @@ use crate::{build::Platform, exec::local::Local};
 use hgl_ai_kit::{Answer, Running, clock::ScriptedClock};
 use std::{fs, path::Path};
 
+mod admission;
 mod election;
 #[cfg(feature = "integration")]
 use crate::integration::examples;
@@ -629,7 +630,11 @@ async fn release_follows_complete_inputs_even_on_a_draining_peer() {
     input["version"] = "b".repeat(40).into();
     input["head"] = b["head"].clone();
     h.doc_create(&key(FIRST), input.clone()).await.unwrap();
-    assert!(pair.select(h, &b, None, None).await.is_err());
+    // An unknown index leaves package resolution to checkout.
+    assert_eq!(
+        pair.select(h, &b, None, None).await.unwrap().as_deref(),
+        Some(MAC)
+    );
     fs::create_dir_all(linux.worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
     linux.worker.refresh_presence(h, FIRST).await.unwrap();
     let exact = dir.join("a".repeat(40));
@@ -650,7 +655,14 @@ async fn release_follows_complete_inputs_even_on_a_draining_peer() {
     );
     input["replaced"] = json!({"by":THIRD});
     owner::replace(h, &key(FIRST), input).await.unwrap();
-    assert_eq!(pair.select(h, &b, None, None).await.unwrap(), None);
+    let mut ask = placement::gate();
+    ask.body = b;
+    pair.request(other.h.clone(), &ask).await.unwrap();
+    let missing = get(h, SECOND).await.unwrap().value;
+    assert_eq!(missing["status"], "not-run");
+    assert_eq!(missing["reason"], "release input unavailable");
+    assert!(missing["not_run_cause"].is_null());
+    assert!(missing["published"] == true);
 }
 
 #[cfg(feature = "integration")]

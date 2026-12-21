@@ -79,8 +79,7 @@ impl Worker {
             for entry in fs::read_dir(dir.path())? {
                 let entry = entry?;
                 let unit = entry.file_name().to_string_lossy().into_owned();
-                if unit == "packages.json"
-                    || !crate::recipe::name_ok(&unit)
+                if !crate::recipe::unit_ok(&unit)
                     || only.is_some_and(|u| u != unit)
                     || !entry.file_type()?.is_file()
                 {
@@ -139,7 +138,7 @@ impl Worker {
 
     pub(super) async fn placement_data(&self, h: &dyn Hub, b: &Value) -> Result<PlacementData> {
         let unit = field(b, "unit")?;
-        ensure!(crate::recipe::name_ok(unit), "bad unit");
+        ensure!(crate::recipe::unit_ok(unit), "bad unit");
         let repo = field(b, "repo")?;
         let head = field(b, "head")?;
         crate::check_head(head)?;
@@ -177,11 +176,17 @@ impl Worker {
                 head.to_owned(),
                 unit.to_owned(),
             );
-            let (candidate, versions) =
-                tokio::task::spawn_blocking(move || lane.gate_metadata(&src, &base, &head, &unit))
-                    .await??;
-            merged = Some(candidate);
-            packages = versions;
+            // A conflict, a bad candidate or a missing object belongs to
+            // checkout. Keep routing by the known base and platform.
+            match tokio::task::spawn_blocking(move || lane.gate_metadata(&src, &base, &head, &unit))
+                .await?
+            {
+                Ok((candidate, versions)) => {
+                    merged = Some(candidate);
+                    packages = versions;
+                }
+                Err(error) => tracing::debug!(%error, "deferring gate comparison to checkout"),
+            }
         }
 
         let mut pending_omissions = false;
@@ -196,7 +201,7 @@ impl Worker {
             if check_omissions && !matches!(purpose, "artifact" | "release") {
                 let other = match purpose {
                     "iterate" | "custom" => main()?,
-                    "gate" if merged.is_some() => merged,
+                    "gate" if base != Some(head) => merged,
                     _ => self.exact_recipe(h, repo, unit, head).await?,
                 };
                 if let Some(other) = other {

@@ -184,6 +184,10 @@ pub(crate) fn task_issue(r: &Value) -> Option<u64> {
     .filter(|&n| n > 0)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
+
 pub struct Prepared {
     pub checked_base: String,
     pub work_key: String,
@@ -700,6 +704,12 @@ impl Lane {
             step.cwd = format!("{dir}/{}", step.cwd);
             step.paths = None;
         }
+        if recipe.steps.is_empty() && b["steps"].is_array() {
+            return Err(InvalidSteps(crate::recipe::RecipeError::Invalid(
+                "no requested step runs on this platform".into(),
+            ))
+            .into());
+        }
         ensure!(!recipe.steps.is_empty(), "no build steps for platform");
         // Checks read the whole candidate tree, including other units,
         // the root lock and every contract owner. Tree IDs also cover
@@ -780,7 +790,7 @@ impl Lane {
                         .map(|s| s.name.clone()),
                 );
             }
-            recipe.plan(platform, Some(&only))?;
+            recipe.plan(platform, Some(&only)).map_err(InvalidSteps)?;
             recipe.steps.retain(|s| only.contains(&s.name));
         }
         let identity = Identity::of(b, &inputs, &recipe, &lane, without, &packed);

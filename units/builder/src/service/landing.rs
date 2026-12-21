@@ -19,6 +19,47 @@ fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
 }
 
 impl Worker {
+    // Wait without holding the main tree, an execution slot or a queue
+    // entry. An elected producer may not have projected its build yet.
+    pub(super) async fn awaiting_packages(
+        h: &dyn Hub,
+        body: &Value,
+        packages: &Value,
+        rows: &[Value],
+    ) -> Result<bool> {
+        let platform = format!("{}-{}", field(body, "platform")?, field(body, "arch")?);
+        let required = packages[platform].as_object();
+        let producer = |b: &Value| {
+            b["purpose"] == "artifact"
+                && b["unit"] != "release"
+                && b["repo"] == body["repo"]
+                && b["platform"] == body["platform"]
+                && b["arch"] == body["arch"]
+                && b["without"].is_null()
+                && required.is_none_or(|units| {
+                    b["unit"].as_str().is_some_and(|u| {
+                        units.get(u).is_some_and(|version| {
+                            b["version"].is_null() || b["version"] == *version
+                        })
+                    })
+                })
+        };
+        if rows.iter().any(|r| pending(r) && producer(r)) {
+            return Ok(true);
+        }
+        let submitted: BTreeSet<_> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        for name in h.doc_keys(CLAIMS).await? {
+            if let Some(id) = name.strip_prefix(CLAIMS)
+                && !submitted.contains(id)
+                && let Some(d) = h.doc_get(&name).await?
+                && producer(asked_body(&d.value["asked"]))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn place_artifact(
         &self,
         h: Bus,
@@ -141,11 +182,14 @@ impl Worker {
                     .await?
                     .is_none()
             {
-                let selected = if unplaced {
-                    self.select(h.as_ref(), body, None, None).await?
-                } else {
-                    self.recheck_claim(h.as_ref(), body, owner).await?
-                };
+                let placement = self
+                    .recheck_claim(h.as_ref(), body, (!unplaced).then_some(owner))
+                    .await?;
+                if matches!(placement, routing::Placement::AwaitingPackages(_)) {
+                    self.retry_claim(name);
+                    return Ok(());
+                }
+                let selected = placement.host();
                 let next = selected.as_ref().unwrap_or(here);
                 if next != owner || claim.value["unsupported"] != selected.is_none() {
                     claim.value["host"] = next.clone().into();

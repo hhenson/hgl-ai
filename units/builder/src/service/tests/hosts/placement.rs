@@ -1,6 +1,6 @@
 use super::*;
 
-fn gate() -> Message {
+pub(super) fn gate() -> Message {
     Message::decode(
         include_bytes!(
             "../../../../../../contracts/builder/req.builder.run.v2.examples/ok/gate-task.json"
@@ -251,6 +251,27 @@ mod git_cases {
     use crate::integration::git;
 
     #[tokio::test]
+    async fn checkout_can_be_the_first_to_find_an_invalid_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = execution::origin(dir.path());
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.checkout(dir.path(), true);
+        let mut ask = gate();
+        ask.body = ready(FIRST).body;
+        ask.body["purpose"] = "iterate".into();
+        ask.body["steps"] = json!(["unknown"]);
+        ask.body["head"] = head.clone().into();
+        ask.env.about.as_mut().unwrap().head = Some(head);
+        site.worker.request(site.h.clone(), &ask).await.unwrap();
+        site.worker.drained().await;
+        let row = get(site.h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+        assert_eq!(row["status"], "not-run");
+        assert_eq!(row["published"], true);
+    }
+
+    #[tokio::test]
     async fn ready_checks_the_pending_omission_against_the_actual_checkout() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
@@ -324,6 +345,109 @@ mod git_cases {
     }
 
     #[tokio::test]
+    async fn unavailable_gate_comparison_keeps_the_platform_and_reports_checkout_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        release(repo, "'demo','release'");
+        let path = repo.join("units/demo/recipe.toml");
+        let (_, approved) = target_recipes();
+        fs::write(&path, &approved).unwrap();
+        git(repo, &["commit", "-am", "approval"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "-b", "topic"]);
+        fs::write(&path, "invalid").unwrap();
+        git(repo, &["commit", "-am", "bad recipe"]);
+        let bad = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "main"]);
+        fs::write(&path, approved.replace("unavailable", "updated")).unwrap();
+        git(repo, &["commit", "-am", "conflicting approval"]);
+        let conflict = git(repo, &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let mac = Site::new(&memory, MAC).await;
+        let linux = Site::new(&memory, LINUX).await;
+        linux.checkout(repo, true);
+        let mut cfg = mac.worker.lane.cfg.clone();
+        cfg.placement_sources
+            .insert("demo".into(), repo.to_str().unwrap().into());
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.exec = mac.worker.lane.exec.clone();
+        lane.arch = "aarch64".into();
+        let passer = Worker::new(lane);
+        let worker = with_source(&linux, repo).await;
+        let missing = "f".repeat(40);
+        for (unit, main, head, id) in [
+            ("demo", &base, &bad, FIRST),
+            ("demo", &conflict, &bad, SECOND),
+            ("release", &base, &missing, THIRD),
+        ] {
+            let mut ask = gate();
+            ask.body["id"] = id.into();
+            ask.body["unit"] = unit.into();
+            ask.body["base"] = main.clone().into();
+            ask.body["head"] = head.clone().into();
+            ask.env.about.as_mut().unwrap().head = Some(head.clone());
+            assert_eq!(
+                passer.route(mac.h.as_ref(), &ask).await.unwrap().as_deref(),
+                Some(LINUX)
+            );
+            ask.env.host = Some(LINUX.into());
+            worker.request(linux.h.clone(), &ask).await.unwrap();
+            worker.drained().await;
+            let row = get(linux.h.as_ref(), id).await.unwrap().value;
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert_eq!(row["host"], LINUX);
+            assert!(row["not_run_cause"].is_null());
+            assert_eq!(row["published"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn release_listed_first_waits_for_its_sibling_and_packs_it_before_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        release(repo, "'demo','release'");
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.checkout(repo, false);
+        let worker = &site.worker;
+        worker.lane.refresh_recipe("release").unwrap();
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let mut evt = landed(&head);
+        evt.body["units"] = json!([
+            {"unit":"release","platforms":["linux-x86_64"]},
+            {"unit":"demo","platforms":["linux-x86_64"]}
+        ]);
+        let producer = next_id(&evt, "demo-linux-x86_64");
+        let pack = next_id(&evt, "release-linux-x86_64");
+        worker.handle(site.h.clone(), &evt).await.unwrap();
+        worker
+            .record_landing(h, "demo", 1007, json!({"ended":true}))
+            .await
+            .unwrap();
+        assert_eq!(get(h, &producer).await.unwrap().value["status"], "queued");
+        assert!(h.doc_get(&key(&pack)).await.unwrap().is_none());
+        assert!(!site.root.path().join("removed").exists());
+        site.control("active").await;
+        worker.drained().await;
+        let input = get(h, &producer).await.unwrap().value;
+        assert_eq!(input["status"], "pass", "{input}");
+        assert!(!site.root.path().join("removed").exists());
+        worker
+            .resume_artifacts(site.h.clone(), false)
+            .await
+            .unwrap();
+        worker.drained().await;
+        let result = get(h, &pack).await.unwrap().value;
+        assert_eq!(result["status"], "pass", "{result}");
+        assert_eq!(result["packed"][0]["build"], producer);
+        assert!(site.root.path().join("removed").exists());
+    }
+
+    #[tokio::test]
     async fn gate_uses_the_merged_release_list_and_first_parent_versions() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
@@ -359,7 +483,13 @@ mod git_cases {
             )
         };
         let before = objects();
-        assert!(worker.route(h, &ask).await.unwrap().is_none());
+        assert!(
+            worker
+                .validate_local(h, &json!({"request":ask.to_json()}), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
         let mut input = record(FIRST, "pass");
         input["purpose"] = "artifact".into();
         input["version"] = base.into();

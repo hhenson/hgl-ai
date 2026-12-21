@@ -12,6 +12,28 @@ enum Target<'a> {
     Claim(&'a str),
 }
 
+// A request may have a perfectly good destination even when the
+// requested steps or package inputs prevent a run there.
+pub(super) enum Placement {
+    Run(String),
+    MissingInputs(String),
+    AwaitingPackages(String),
+    InvalidSteps(String, String),
+    Unsupported,
+}
+
+impl Placement {
+    pub(super) fn host(self) -> Option<String> {
+        match self {
+            Self::Run(host)
+            | Self::MissingInputs(host)
+            | Self::AwaitingPackages(host)
+            | Self::InvalidSteps(host, _) => Some(host),
+            Self::Unsupported => None,
+        }
+    }
+}
+
 impl Worker {
     pub(super) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
         ensure!(
@@ -61,18 +83,25 @@ impl Worker {
         sender: Option<&str>,
         destination: Option<&str>,
     ) -> Result<Option<String>> {
-        self.select_plan(h, b, sender, Target::Request(destination), None, None)
-            .await
+        Ok(
+            match self
+                .select_plan(h, b, sender, Target::Request(destination), None, None)
+                .await?
+            {
+                Placement::InvalidSteps(..) => None,
+                other => other.host(),
+            },
+        )
     }
 
     pub(super) async fn recheck_claim(
         &self,
         h: &dyn Hub,
         b: &Value,
-        owner: &str,
-    ) -> Result<Option<String>> {
-        self.select_plan(h, b, None, Target::Claim(owner), None, None)
-            .await
+        owner: Option<&str>,
+    ) -> Result<Placement> {
+        let target = owner.map_or(Target::Request(None), Target::Claim);
+        self.select_plan(h, b, None, target, None, None).await
     }
 
     async fn select_plan(
@@ -83,7 +112,7 @@ impl Worker {
         target: Target<'_>,
         without: Option<&str>,
         task: Option<u64>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Placement> {
         self.check_identity(h)?;
         let mut pin = b["host"].as_str().map(String::from);
         let mut require = |host: &str| -> Result<()> {
@@ -130,7 +159,7 @@ impl Worker {
                     .is_none_or(|a| Some(a) == r.arch.as_deref())
         });
         if rows.is_empty() {
-            return Ok(None);
+            return Ok(Placement::Unsupported);
         }
         let inventory::PlacementData {
             mut recipe,
@@ -170,24 +199,51 @@ impl Worker {
             without: without.map(String::from),
         };
         if let Some(recipe) = &recipe {
+            if let Some(only) = &plan.steps {
+                // Reject the selection only if no candidate matches it.
+                // An eligible CPU on another host still takes precedence.
+                let errors = rows
+                    .iter()
+                    .map(|row| match recipe.plan(row.platform, Some(only)) {
+                        Err(e) => Some(e.to_string()),
+                        Ok(steps) => steps
+                            .iter()
+                            .find(|s| !s.on_arch(row.arch.as_deref()))
+                            .map(|s| format!("step {:?} does not run on this CPU", s.name)),
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(errors) = errors {
+                    return Ok(Placement::InvalidSteps(
+                        rows[0].label.clone(),
+                        errors[0].clone(),
+                    ));
+                }
+            }
             rows.retain(|r| sdk::can_serve(recipe, &plan, r));
         }
         if rows.is_empty() {
-            return Ok(None);
+            return Ok(Placement::Unsupported);
         }
+        let mut missing = false;
         // Only a choice among several candidates needs the saved load
         // and slot history. In particular, named validation is local.
         if rows.len() > 1 || b["unit"] == "release" {
             let saved = records(h).await?;
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {
-                self.prefer_packages(b, &mut rows, &saved, &packages)?;
+                missing = !self.prefer_packages(b, &mut rows, &saved, &packages)?;
             }
             // Keep a still-eligible owner with the best package affinity.
             // Load changes alone must not bounce an election between peers.
             if let Target::Claim(owner) = target
                 && rows.iter().any(|r| r.label == owner)
             {
-                return Ok(Some(owner.to_owned()));
+                if b["unit"] == "release"
+                    && (missing || packages.is_null())
+                    && Self::awaiting_packages(h, b, &packages, &saved).await?
+                {
+                    return Ok(Placement::AwaitingPackages(owner.to_owned()));
+                }
+                return Ok(Placement::Run(owner.to_owned()));
             }
             for r in saved {
                 let Some(row) = rows.iter_mut().find(|row| r["host"] == row.label) else {
@@ -206,14 +262,14 @@ impl Worker {
             }
         }
         let Some(first) = rows.first() else {
-            return Ok(None);
+            return Ok(Placement::Unsupported);
         };
         let change = ChangeSlot::of(
             field(b, "repo")?,
             task.or_else(|| b["issue"].as_u64()).unwrap_or(0),
             field(b, "head")?,
         );
-        if rows
+        let selected = if rows
             .iter()
             .all(|r| r.platform == first.platform && r.arch == first.arch)
         {
@@ -222,18 +278,18 @@ impl Worker {
                 .as_ref()
                 .map(|recipe| sdk::sdk_needs(recipe, first.platform, &plan))
                 .unwrap_or_default();
-            return Ok(choose_serving(
-                &rows,
-                first.platform,
-                pin.as_deref(),
-                Some(&change),
-                &needs,
-            )
-            .ok()
-            .flatten()
-            .map(|r| r.label));
-        }
-        Ok(sdk::ranked(&rows, recipe.as_ref(), &plan, Some(&change)).map(|r| r.label.clone()))
+            choose_serving(&rows, first.platform, pin.as_deref(), Some(&change), &needs)
+                .ok()
+                .flatten()
+                .map(|r| r.label)
+        } else {
+            sdk::ranked(&rows, recipe.as_ref(), &plan, Some(&change)).map(|r| r.label.clone())
+        };
+        Ok(match selected {
+            Some(host) if missing => Placement::MissingInputs(host),
+            Some(host) => Placement::Run(host),
+            None => Placement::Unsupported,
+        })
     }
 
     fn prefer_packages(
@@ -242,7 +298,7 @@ impl Worker {
         rows: &mut Vec<BuilderRecord>,
         saved: &[Value],
         packages: &Value,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let head = field(b, "head")?;
         // Keep artifacts together, but never guess a release's inputs
         // from unrelated builds or their relative age.
@@ -252,10 +308,10 @@ impl Worker {
             let os = row.platform.as_str();
             let arch = row.arch.as_deref().context("missing arch")?;
             let required = packages[format!("{os}-{arch}")].as_object();
-            ensure!(
-                !release || required.is_some(),
-                "missing release inputs for {head}, activate release or configure placement_sources"
-            );
+            if release && required.is_none() {
+                // Checkout resolves a gate whose merge could not be read.
+                return Ok(true);
+            }
             let mut current = BTreeSet::new();
             let mut available = BTreeSet::new();
             for v in saved {
@@ -303,9 +359,11 @@ impl Worker {
             }
             scores.insert(row.label.clone(), (current.len(), available.len()));
         }
-        let best = scores.values().copied().max();
-        rows.retain(|r| best.is_some() && scores.get(&r.label).copied() == best);
-        Ok(())
+        let Some(best) = scores.values().copied().max() else {
+            return Ok(false);
+        };
+        rows.retain(|r| scores.get(&r.label).copied() == Some(best));
+        Ok(true)
     }
 
     pub(super) async fn route(&self, h: &dyn Hub, m: &Message) -> Result<Option<String>> {
@@ -330,9 +388,79 @@ impl Worker {
                     None,
                     task,
                 )
-                .await;
+                .await
+                .map(Placement::host);
+        }
+        if m.env.kind == "req.builder.again" {
+            let retry = next_id(m, "again");
+            if let Some(existing) = h.doc_get(&key(&retry)).await? {
+                return Ok(Some(field(&existing.value, "host")?.into()));
+            }
+            let old = get(h, id).await?.value;
+            if old["not_run_cause"] == "no-builder" {
+                let ask = &old["asked"];
+                return self
+                    .select_plan(
+                        h,
+                        asked_body(ask),
+                        ask["request"]["env"]["sender"].as_str(),
+                        Target::Request(None),
+                        old["without"].as_str(),
+                        task_issue(&old),
+                    )
+                    .await
+                    .map(Placement::host);
+            }
         }
         Ok(Some(saved_host(h, id, true).await?))
+    }
+
+    pub(super) async fn admit_request(
+        &self,
+        h: &dyn Hub,
+        m: &Message,
+        r: &mut Value,
+    ) -> Result<()> {
+        let Some(here) = h.host() else { return Ok(()) };
+        self.refresh_inputs(h, &m.body).await?;
+        let local = self
+            .select_plan(
+                h,
+                &m.body,
+                Some(&m.env.sender),
+                Target::Request(Some(here)),
+                None,
+                None,
+            )
+            .await?;
+        if matches!(local, Placement::Run(_)) {
+            return Ok(());
+        }
+        // Do not turn a stale or misaddressed delivery into a durable
+        // result if another destination could execute the request.
+        let global = self
+            .select_plan(
+                h,
+                &m.body,
+                Some(&m.env.sender),
+                Target::Request(None),
+                None,
+                None,
+            )
+            .await?;
+        match (local, global) {
+            (Placement::MissingInputs(_), Placement::MissingInputs(_)) => {
+                not_run(h, r, "release input unavailable", None)
+            }
+            (Placement::InvalidSteps(_, reason), Placement::InvalidSteps(..)) => {
+                not_run(h, r, &reason, Some("invalid-request"))
+            }
+            (Placement::Unsupported, Placement::Unsupported) if m.env.host.is_none() => {
+                unsupported(h, r)
+            }
+            _ => bail!("builder no longer eligible"),
+        }
+        Ok(())
     }
 
     pub(super) async fn validate_local(
@@ -347,13 +475,16 @@ impl Worker {
                 .select_plan(
                     h,
                     asked_body(asked),
-                    None,
+                    asked["request"]["env"]["sender"].as_str(),
                     Target::Request(Some(here)),
                     without,
                     None,
                 )
                 .await?;
-            ensure!(selected.is_some(), "builder no longer eligible");
+            ensure!(
+                matches!(selected, Placement::Run(_)),
+                "builder no longer eligible"
+            );
         }
         Ok(())
     }

@@ -261,7 +261,7 @@ impl Worker {
                 );
                 if old.value["status"] == "queued" {
                     self.dispatch(h, id.into());
-                } else if old.value["not_run_cause"] == "no-builder" {
+                } else if old.value["status"] == "not-run" {
                     publish(h.as_ref(), &old.value).await?;
                 }
                 reply.repeated = true;
@@ -281,7 +281,7 @@ impl Worker {
         tokio::spawn(async move {
             if let Err(error) = worker.run_job(h.clone(), &id, &cancel).await {
                 tracing::warn!(%id,%error,"builder could not finish");
-                if let Err(e) = worker.recover(h.as_ref(), &id, &error.to_string()).await {
+                if let Err(e) = worker.recover(h.as_ref(), &id, Some(error)).await {
                     tracing::error!(%id,%e,"publication needs recovery");
                 }
             }
@@ -579,7 +579,7 @@ impl Worker {
             if d.value["status"] == "queued" {
                 self.dispatch(h.clone(), id.into());
             } else {
-                self.recover(h.as_ref(), id, "builder restarted").await?;
+                self.recover(h.as_ref(), id, None).await?;
             }
         }
         if h.host().is_some() {
@@ -589,7 +589,7 @@ impl Worker {
         }
         self.resume_landings(h.as_ref()).await
     }
-    async fn recover(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
+    async fn recover(&self, h: &dyn Hub, id: &str, error: Option<anyhow::Error>) -> Result<()> {
         let mut d = get(h, id).await?;
         ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if pending(&d.value) {
@@ -603,7 +603,15 @@ impl Worker {
                 let user = id.to_owned();
                 tokio::task::spawn_blocking(move || lane.free_owned(&user)).await??;
             }
-            finish(h, d, Some(why)).await
+            // Checkout can be the first time we see the requested steps.
+            if let Some(error) = error {
+                if error.is::<crate::lane::InvalidSteps>() {
+                    d.value["not_run_cause"] = "invalid-request".into();
+                }
+                finish(h, d, Some(&error.to_string())).await
+            } else {
+                finish(h, d, Some("builder restarted")).await
+            }
         } else {
             publish(h, &d.value).await
         }
@@ -749,14 +757,20 @@ fn unsupported(h: &dyn Hub, r: &mut Value) {
         .as_str()
         .unwrap_or(if os == "macos" { "aarch64" } else { "x86_64" })
         .to_owned();
-    if let Some(test) = b.get("test").cloned() {
-        r["test"] = test;
-    }
     r["platform"] = os;
     r["arch"] = cpu.into();
+    not_run(h, r, "no eligible builder", Some("no-builder"));
+}
+
+fn not_run(h: &dyn Hub, r: &mut Value, reason: &str, cause: Option<&str>) {
+    if let Some(test) = asked_body(&r["asked"]).get("test").cloned() {
+        r["test"] = test;
+    }
     r["status"] = "not-run".into();
-    r["not_run_cause"] = "no-builder".into();
-    r["reason"] = "no eligible builder".into();
+    if let Some(cause) = cause {
+        r["not_run_cause"] = cause.into();
+    }
+    r["reason"] = crate::redact::single_line(reason, 240).into();
     r["ended_at"] = utc_stamp(h.clock().now()).into();
 }
 
@@ -889,7 +903,7 @@ pub(crate) fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result
                 .filter_map(Value::as_str)
             {
                 if unit != "release" && seen.insert(unit) {
-                    ensure!(crate::recipe::name_ok(unit), "invalid release unit");
+                    ensure!(crate::recipe::unit_ok(unit), "invalid release unit");
                     units.push(unit);
                 }
             }
@@ -1028,7 +1042,8 @@ impl Worker {
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
         let mut leader = get(h.as_ref(), work(old)).await?;
         ensure!(
-            leader.value["host"] == self.lane.cfg.host,
+            leader.value["host"] == self.lane.cfg.host
+                || (way == "again" && old["not_run_cause"] == "no-builder"),
             "different builder"
         );
         if way == "without" {
@@ -1147,28 +1162,13 @@ impl Worker {
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
                 let mut r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
-                if let Some(here) = h.host() {
+                if h.host().is_some() {
                     if h.doc_get(&key(id)).await?.is_some() {
                         return self.submit(h, r).await;
                     }
-                    if m.env.host.is_some() {
-                        self.validate_local(h.as_ref(), &r["asked"], None).await?;
-                    } else {
-                        // The kit has already pinned this delivery here. Recheck
-                        // eligibility, never make load a second admission test.
-                        self.refresh_inputs(h.as_ref(), &m.body).await?;
-                        if self
-                            .select(h.as_ref(), &m.body, Some(&m.env.sender), Some(here))
-                            .await?
-                            .is_none()
-                        {
-                            ensure!(
-                                self.route(h.as_ref(), m).await?.is_none(),
-                                "builder no longer eligible"
-                            );
-                            unsupported(h.as_ref(), &mut r);
-                            return self.submit(h, r).await;
-                        }
+                    self.admit_request(h.as_ref(), m, &mut r).await?;
+                    if !pending(&r) {
+                        return self.submit(h, r).await;
                     }
                 }
                 if let Some(tree) = m.body["tree"].as_str() {
@@ -1196,7 +1196,12 @@ impl Worker {
             let repo = change.repo.as_deref().context("no repository")?;
             let issue = change.issue.or(change.pr).context("no landing task")?;
             let mut builds = Vec::new();
-            for unit in b["units"].as_array().context("no units")? {
+            let mut units: Vec<_> = b["units"].as_array().context("no units")?.iter().collect();
+            if h.host().is_some() {
+                // Register all producers before their release, in either delivery order.
+                units.sort_by_key(|u| u["unit"] == "release");
+            }
+            for unit in units {
                 let name = field(unit, "unit")?;
                 for platform in unit["platforms"]
                     .as_array()
@@ -1264,6 +1269,16 @@ impl Worker {
                 return Ok(changed);
             }
             "recipe" => {
+                ensure!(
+                    item.get("host").is_none() || item["host"] == self.lane.cfg.host,
+                    "different recipe host"
+                );
+                if let Some(here) = h.host() {
+                    ensure!(
+                        m.env.host.as_deref() == Some(here),
+                        "address recipe activation to a builder host"
+                    );
+                }
                 let unit = field(item, "id")?;
                 let admin = self.admin.clone();
                 let unit = unit.to_owned();

@@ -48,7 +48,7 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
     };
     let steps: Vec<_> = steps
         .into_iter()
-        .filter(|s| s.on_arch(job.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
+        .filter(|s| s.on_arch(job.arch.as_deref()))
         .collect();
     let trigger = job.trigger.clone();
     let keys =
@@ -56,17 +56,21 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
             // The upper bound includes steps whose omission still needs
             // confirmation. Prefer their SDKs without requiring them.
             let include_pending = job.pending_omissions && paths == StepSelection::Matched;
-            let selected = steps
-                .iter()
-                .copied()
-                .filter(|s| {
-                    include_pending
-                        || !crate::lane::omitted(&recipe.left_out, s, platform, job.arch.as_deref())
-                })
-                .collect();
-            crate::client::selection::plan_by(selected, trigger, |_| paths)
+            // Match driver::drive. Dependencies have already selected
+            // their prerequisites when an omission takes effect.
+            crate::client::selection::plan_by(steps.clone(), trigger, |_| paths)
                 .into_iter()
-                .filter(|(_, plan)| !plan.is_skipped())
+                .filter(|(s, plan)| {
+                    !plan.is_skipped()
+                        && job.without.as_ref() != Some(&s.name)
+                        && (include_pending
+                            || !crate::lane::omitted(
+                                &recipe.left_out,
+                                s,
+                                platform,
+                                job.arch.as_deref(),
+                            ))
+                })
                 .flat_map(|(step, _)| step.needs())
                 .filter_map(|need| match need {
                     Need::Sdk(name) => Some(name),
@@ -121,17 +125,20 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     let mut any = false;
     let steps = steps
         .into_iter()
-        .filter(|s| s.on_arch(b.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
+        .filter(|s| s.on_arch(b.arch.as_deref()))
         .collect();
     let plan = crate::client::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
     for (step, selected) in plan {
+        if job.without.as_ref() == Some(&step.name)
+            || crate::lane::omitted(&recipe.left_out, step, b.platform, b.arch.as_deref())
+        {
+            any = true;
+            continue;
+        }
         if selected.is_skipped() {
             continue;
         }
         any = true;
-        if crate::lane::omitted(&recipe.left_out, step, b.platform, b.arch.as_deref()) {
-            continue;
-        }
         if step
             .needs()
             .iter()

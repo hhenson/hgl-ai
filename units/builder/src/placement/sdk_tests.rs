@@ -320,7 +320,7 @@ fn a_release_declaration_makes_only_what_both_plans_need_hard_for_a_pull_request
 /// reason it might not run.
 #[test]
 fn a_step_a_running_step_needs_is_required() {
-    let r = Recipe::parse(
+    let mut r = Recipe::parse(
         r#"
 repo = "demo"
 [[step]]
@@ -345,6 +345,13 @@ needs = ["step:smoke"]
         base: None,
         full: false,
     };
+    assert_eq!(sdk_needs(&r, Platform::Macos, &j), needs(&["runtime"], &[]));
+    j.without = Some("smoke".into());
+    assert_eq!(sdk_needs(&r, Platform::Macos, &j), needs(&["runtime"], &[]));
+    j.without = None;
+    r.steps[1].package = Some("sample".into());
+    r.left_out
+        .push(serde_json::json!({"what":"package","package":"sample"}));
     assert_eq!(sdk_needs(&r, Platform::Macos, &j), needs(&["runtime"], &[]));
 }
 /// A missing-SDK result is retried on another builder that advertises the key; not
