@@ -61,17 +61,14 @@ fn contract_paths(tree: &dyn Source) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Git stores a link's target as blob text, which can itself be valid JSON.
-/// Use the base tree's modes without resolving links on the checkout host.
-fn base_links(input: &Input) -> Result<BTreeSet<String>> {
+/// A base link can hide a schema root or change how a reference path resolves.
+/// Detect links from Git's tree modes without following them on the checkout host.
+fn base_has_links(input: &Input) -> Result<bool> {
     let Some((root, commit)) = &input.git else {
-        return Ok(BTreeSet::new());
+        return Ok(false);
     };
     let entries = git(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
-    Ok(nul_fields(&entries)
-        .filter(|entry| entry.starts_with("120000 "))
-        .filter_map(|entry| entry.split_once('\t').map(|(_, path)| path.to_owned()))
-        .collect())
+    Ok(nul_fields(&entries).any(|entry| entry.starts_with("120000 ")))
 }
 
 /// What is in the first list and not in the second, what is in the second and not in the
@@ -246,18 +243,19 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         .chain(&before)
         .map(|(&path, schema)| (path, schema))
         .collect();
-    // Only contract roots need the schema suffix. Follow their references
-    // through any file in the base, reading each reachable alias once.
+    // Follow references through files of any suffix when the base tree's
+    // paths are sufficient to resolve them.
+    let mut unresolved = base_has_links(input)?;
     let mut pending = Vec::new();
-    for (path, schema) in &old_schemas {
-        schema::referenced_files(path, schema, &mut pending);
+    if !unresolved {
+        for (path, schema) in &old_schemas {
+            schema::referenced_files(path, schema, &mut pending);
+        }
     }
     let mut aliases = Vec::new();
     let mut seen = BTreeSet::new();
-    let links = base_links(input)?;
-    let mut unresolved = false;
     while let Some(path) = pending.pop() {
-        if !was.contains(path.as_str()) || links.contains(&path) {
+        if !was.contains(path.as_str()) {
             unresolved = true;
             break;
         }

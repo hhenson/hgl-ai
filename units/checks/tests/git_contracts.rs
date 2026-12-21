@@ -186,44 +186,85 @@ fn a_schema_replaced_by_a_link_to_the_same_text_is_refused() {
 #[test]
 fn a_tracked_symlink_cannot_hide_an_old_field_from_one_of() {
     for destination in ["target.v1.schema.json", "true"] {
-        check_link_to_target(destination);
+        check_one_of_with_link(|repo, caller| {
+            repo.write(caller, r#"{"$ref":"alias","required":["b"]}"#);
+            // The link text can itself parse as JSON.
+            if destination == "true" {
+                repo.write("contracts/demo/true", r#"{"$ref":"target.v1.schema.json"}"#);
+            }
+            std::os::unix::fs::symlink(destination, repo.root().join("contracts/demo/alias"))
+                .unwrap();
+        });
     }
 }
 
 #[cfg(unix)]
-fn check_link_to_target(destination: &str) {
+#[test]
+fn a_symlink_at_a_schema_root_disables_the_one_of_exception() {
+    check_one_of_with_link(|repo, caller| {
+        repo.write(
+            "contracts/demo/true",
+            r#"{"$ref":"target.v1.schema.json","required":["b"]}"#,
+        );
+        std::os::unix::fs::symlink("true", repo.root().join(caller)).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_before_a_parent_component_disables_the_one_of_exception() {
+    check_one_of_with_link(|repo, caller| {
+        repo.write(caller, r#"{"$ref":"alias/../entry","required":["b"]}"#);
+        repo.write("contracts/demo/sub/dir/keep", "");
+        repo.write("contracts/demo/entry", "{}");
+        repo.write(
+            "contracts/demo/sub/entry",
+            r#"{"$ref":"../target.v1.schema.json"}"#,
+        );
+        std::os::unix::fs::symlink("sub/dir", repo.root().join("contracts/demo/alias")).unwrap();
+    });
+}
+
+#[cfg(unix)]
+fn check_one_of_with_link(write_caller: impl FnOnce(&Fixture, &str)) {
+    use hgl_ai_kit::testing::schema::Schemas;
+    use serde_json::json;
+
     let repo = Fixture::new();
     repo.init();
     let target = "contracts/demo/target.v1.schema.json";
+    let caller = "contracts/demo/caller.v1.schema.json";
     repo.write(target, r#"{"type":"object","properties":{"a":{}}}"#);
     repo.write("contracts/demo/target.v1.examples/ok/one.json", "{}");
     repo.write("contracts/demo/target.v1.examples/bad/one.json", "1");
-    repo.write(
-        "contracts/demo/caller.v1.schema.json",
-        r#"{"$ref":"alias","required":["b"]}"#,
-    );
+    write_caller(&repo, caller);
     repo.write(
         "contracts/demo/caller.v1.examples/ok/one.json",
         r#"{"b":"y"}"#,
     );
     repo.write("contracts/demo/caller.v1.examples/bad/one.json", "{}");
-    // The link text can even parse as JSON while the file it names is a reference.
-    if destination == "true" {
-        repo.write("contracts/demo/true", r#"{"$ref":"target.v1.schema.json"}"#);
-    }
-    std::os::unix::fs::symlink(destination, repo.root().join("contracts/demo/alias")).unwrap();
     repo.commit();
+    let validate_old_value = || {
+        Schemas::new(&[repo.root().join("contracts")])
+            .validate(&repo.root().join(caller), &json!({"a": "x", "b": "y"}))
+    };
+    assert_eq!(validate_old_value(), Vec::<String>::new());
+
     repo.git(&["checkout", "-q", "-b", "change"]);
     repo.write(
         "contracts/demo/target.v1.examples/ok/two.json",
         r#"{"b":"y"}"#,
     );
-    // The unresolved reference only rules out the new oneOf exception.
+    // Ordinary property growth still passes.
     repo.write(target, r#"{"type":"object","properties":{"a":{},"b":{}}}"#);
     run(&repo, 0, &["contracts: pass"]);
     repo.write(
         target,
         r#"{"type":"object","properties":{"a":{},"b":{}},"oneOf":[{},{"required":["a","b"]}]}"#,
+    );
+    assert_eq!(
+        validate_old_value(),
+        ["/: matches 2 of oneOf, not exactly one"]
     );
     run(&repo, 3, &[target, "stricter", "oneOf"]);
 }
