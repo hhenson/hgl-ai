@@ -1889,6 +1889,92 @@ async fn owner_wait_keeps_ready_when_a_forge_read_displaces_a_provisional_head()
     }
 }
 
+#[tokio::test]
+async fn owner_wait_accepts_a_fresh_ready_for_a_displaced_provisional_head() {
+    check_ready_after_restoring_a(false).await;
+}
+
+#[tokio::test]
+async fn owner_wait_updates_a_pre_park_ready_for_a_displaced_provisional_head() {
+    check_ready_after_restoring_a(true).await;
+}
+
+async fn check_ready_after_restoring_a(earlier_ready: bool) {
+    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    for (competing, confirmed) in [
+        (None, false),
+        (Some(&c), false),
+        (Some(&b), true),
+        (Some(&b), false),
+    ] {
+        let mut events = vec![ready_for(12, &a), findings_at(&a)];
+        if earlier_ready {
+            events.push(head_only_ready(12, &b));
+        }
+        events.push(park());
+        if let Some(head) = competing {
+            events.push(ready_for(17, head));
+        }
+        if confirmed {
+            let mut read = forge_pr_at("read", &b);
+            read["env"]["about"]["issue"] = json!(17);
+            events.push(read);
+        }
+        let mut restore = forge_pr_at("read", &a);
+        restore["env"]["about"]["issue"] = json!(12);
+        events.extend([restore, head_only_ready(12, &b)]);
+
+        let (_, ctx) = context();
+        let p = Projector::default();
+        let place = events.len() as u64 + 1;
+        for (i, event) in events.into_iter().enumerate() {
+            apply(&p, &ctx, event, i as u64 + 1).await;
+        }
+        assert_eq!(get(&ctx, "task.demo.12").await["state"]["for"], "owner");
+        let mut push = forge_pr_at("synchronized", &b);
+        push["env"]["about"]["issue"] = json!(12);
+        let mut states = Vec::new();
+        for (i, event) in [push, findings_at(&b)].into_iter().enumerate() {
+            let seq = place + i as u64;
+            apply(&p, &ctx, event.clone(), seq).await;
+            let task = get(&ctx, "task.demo.12").await;
+            assert_eq!(task["pr"]["head"], b);
+            apply(&Projector::default(), &ctx, event, seq).await;
+            assert_eq!(get(&ctx, "task.demo.12").await, task);
+            states.push(task["state"].clone());
+        }
+        if confirmed {
+            assert_eq!(states[0]["for"], "owner");
+            assert_eq!(states[1]["for"], "owner");
+        } else {
+            assert_eq!(states[0]["for"], "review");
+            assert_eq!(states[1]["name"], "QUEUED");
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_does_not_repeat_a_settled_ready_when_forge_confirms_the_current_head() {
+    let a = "a".repeat(40);
+    let (_, ctx) = context();
+    let p = Projector::default();
+    for (i, event) in [
+        ready_for(12, &a),
+        head_only_ready(12, &a),
+        findings_at(&a),
+        park(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        apply(&p, &ctx, event, i as u64 + 1).await;
+    }
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &ctx, forge_pr_at("read", &a), 5).await;
+        assert_eq!(get(&ctx, "task.demo.12").await["state"]["for"], "owner");
+    }
+}
+
 async fn assert_confirmed_ready(events: Vec<Value>, push: Value, issue: u64, parked_first: bool) {
     let (_, ctx) = context();
     let p = Projector::default();

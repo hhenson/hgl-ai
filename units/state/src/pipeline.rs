@@ -101,7 +101,9 @@ struct Head {
 pub struct Heads {
     replaced: BTreeMap<String, Vec<Value>>,
     current: BTreeMap<(String, u64), Head>,
-    seen: BTreeSet<((String, u64), String)>,
+    // Any displaced head rules out a delayed opening comparison. The
+    // value records whether Forge confirmed it before a later Ready.
+    seen: BTreeMap<((String, u64), String), bool>,
     unmerged: BTreeSet<(String, u64)>,
     merged: BTreeSet<(String, u64)>,
     pushes: BTreeSet<((String, u64), u64)>,
@@ -167,7 +169,7 @@ impl Heads {
                 // Forge also used "opened" for Ready head moves (#2791) and
                 // uses it for reopens. Only a distinct push can return to an old head.
                 let opening = action == "pull-request-opened"
-                    && !self.seen.contains(&head)
+                    && !self.seen.contains_key(&head)
                     && (!current.authoritative || closed || e.task().is_some());
                 if self.merged.contains(key) || !(supplement || push.is_some() || opening) {
                     return false;
@@ -176,7 +178,7 @@ impl Heads {
             // A close alone still permits the first opening at that head.
             // Once displaced, even a close-only or provisional head is old.
             if authoritative && action != "pull-request-closed" {
-                self.seen.insert(head);
+                self.seen.insert(head, true);
             }
             let next = Head {
                 sha: h.into(),
@@ -186,7 +188,7 @@ impl Heads {
             if let Some(old) = self.current.insert(key.clone(), next)
                 && old.sha != h
             {
-                self.seen.insert((key.clone(), old.sha));
+                *self.seen.entry((key.clone(), old.sha)).or_default() |= old.authoritative;
             }
         }
         // Open and close can also arrive without a head.
@@ -386,12 +388,17 @@ impl Table {
         let Some(key) = pr.or_else(|| self.ready_target(&task, h)) else {
             return;
         };
-        let inherited = (self.closed(&key) || self.reopening(&key))
-            && self.heads.current.get(&key).is_some_and(|c| c.sha == h);
-        let head = (key.clone(), h.to_owned());
-        if self.heads.merged.contains(&key)
-            || (!inherited && (self.heads.seen.contains(&head) || self.history.contains_key(&head)))
-        {
+        if self.heads.merged.contains(&key) {
+            return;
+        }
+        if self.heads.current.get(&key).is_some_and(|c| c.sha == h) {
+            // Ready on the current open head takes effect immediately.
+            if !self.closed(&key) && !self.reopening(&key) {
+                return;
+            }
+        } else if self.heads.seen.get(&(key.clone(), h.into())) == Some(&true) {
+            // A provisional move may have preceded the first real push.
+            // Only a previously confirmed head makes this a stale Ready.
             return;
         }
         self.pending_ready
