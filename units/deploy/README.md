@@ -29,6 +29,21 @@ work before and after staging. The host report journals each transition
 and the event still owed. The service waits for completion before signing
 the next order. Rollback pins the prior build.
 
+Deploy retries a replaced packed input or the build behind a reused test
+before it can use dependent evidence. A new input cannot repair an old
+package or verdict. When the parent is still in force, deploy waits for a
+new package or release verdict. In deploy status, `waiting` maps the held
+build or run to the retry that caused the wait. An ID mapped to itself
+records a permanent still-in-force refusal. Other units can roll meanwhile.
+
+After the dependency passes, the operator can run
+`hgl-ai deploy recover ID --reason TEXT` with the held package or run ID.
+Use an operator host file with the archived manifests. This requests the
+builder's or tester's audited `fresh` override for that ID. It invalidates
+the producer's prior result, including other uses of that work. Deploy
+cannot invoke this override under its service identity. An accepted retry
+never changes a signed order's build. A replacement needs its own proof.
+
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a

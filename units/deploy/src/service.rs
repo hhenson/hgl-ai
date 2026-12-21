@@ -29,6 +29,26 @@ impl Options {
         }
         Ok(options)
     }
+
+    // Only an operator can request fresh work for a still-current parent.
+    // Use that caller's hub directly. The service never holds this right.
+    pub async fn recover(&self, h: &dyn Hub, id: &str, reason: &str) -> Result<Value> {
+        ensure!(h.identity() == "operator", "operator required");
+        ensure!(
+            build_id(id) && !reason.trim().is_empty(),
+            "expected ID and reason"
+        );
+        let (p, _) = Plan::load(h).await?;
+        let schemas = Schemas::open(self.contracts.clone())?;
+        let proof = Proof {
+            hub: h,
+            schemas: &schemas,
+            repo: &self.repo,
+            manifests: &self.manifests,
+        };
+        let draft = proof.fresh_request(&p, id, reason).await?;
+        ask(h, draft).await
+    }
 }
 
 pub struct Deploy {
@@ -148,10 +168,8 @@ impl Deploy {
         if m.env.kind == "evt.scheduler.tick"
             && let Err(e) = self.round(h, &mut p).await
         {
-            if let Some(r) = e.downcast_ref::<Replaced>()
-                && !p.retried.contains_key(&r.id)
-            {
-                p.retries.insert(r.id.clone(), r.kind.clone());
+            if let Some(r) = e.downcast_ref::<Replaced>() {
+                r.recover(&mut p);
             }
             p.blocked = Some(e.to_string());
         }
@@ -221,11 +239,21 @@ impl Deploy {
             }
             p.flight = None;
         }
+        let mut held_packages = proof.refresh_waits(p).await;
+        // A signed order and an override pin exact builds. Once a retry
+        // was accepted for a replaced build, only a new order can name
+        // the successor. Keep the original pin out of scheduling.
+        let pinned = |id: &str, tests| !p.retried.contains_key(id) && !p.waiting_for(id, tests);
         let request = p
             .asks
             .iter()
-            .find(|(_, r)| r.force.is_some())
-            .or_else(|| p.asks.iter().next())
+            .filter(|(_, r)| {
+                r.builds.values().all(|id| pinned(id, false))
+                    && r.signed
+                        .as_ref()
+                        .is_none_or(|s| pinned(&s.order.operation.build, true))
+            })
+            .min_by_key(|(_, r)| r.force.is_none())
             .map(|(id, r)| (id.clone(), r.clone()));
         let override_roll = request
             .as_ref()
@@ -236,8 +264,15 @@ impl Deploy {
             .as_ref()
             .and_then(|(_, r)| r.signed.as_ref())
             .map(|s| &s.order.operation);
-        if forced || signed_target.is_some() {
-            proof.retry_pending(p, signed_target, override_roll).await?;
+        let queued = !p.retries.is_empty();
+        if let Some(roll) = override_roll {
+            proof
+                .retry_pending(p, roll.builds.values().cloned().collect(), false)
+                .await?;
+        } else if queued && let Some(op) = signed_target {
+            proof
+                .retry_pending(p, Set::from([op.build.clone()]), true)
+                .await?;
         }
         p.blocked = None;
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
@@ -286,10 +321,24 @@ impl Deploy {
                     p.wanted.insert(r.unit.clone(), r.version.clone());
                 }
             }
-            if signed_target.is_none() {
-                proof.retry_pending(p, None, None).await?;
+            if signed_target.is_none() && (queued || !held_packages.is_empty()) {
+                if queued {
+                    held_packages.extend(p.wanted_builds());
+                }
+                proof.retry_pending(p, held_packages, true).await?;
             }
-            let candidate = p.candidate(signed_target)?;
+            let candidate = match p.candidate(signed_target) {
+                // A gap anywhere prevents the normal proof walk, even for a
+                // package with a verdict. Check the selected work once and
+                // account for any new holds before admitting other units.
+                Err(_) if !queued && p.retries.is_empty() => {
+                    let selected = signed_target
+                        .map_or_else(|| p.wanted_builds(), |op| Set::from([op.build.clone()]));
+                    proof.retry_pending(p, selected, true).await?;
+                    p.candidate(signed_target)?
+                }
+                result => result?,
+            };
             for (name, host) in &hosts {
                 if signed_target.is_some_and(|op| op.host != *name) {
                     continue;
@@ -309,7 +358,12 @@ impl Deploy {
             proof.check(p).await?;
         }
         let mut stalled = None;
-        let mut targets = p.wanted.clone();
+        let mut targets: Map<_, _> = p
+            .release
+            .units
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.version.clone()))
+            .collect();
         if (forced || signed_target.is_some())
             && let Some((_, r)) = &request
         {
@@ -429,80 +483,55 @@ impl Proof<'_> {
 
     // Select retries without requiring a complete candidate: a missing
     // build or verdict can itself be the reason we need a retry.
-    async fn retry_pending(
-        &self,
-        p: &mut Plan,
-        signed: Option<&Operation>,
-        override_roll: Option<&Roll>,
-    ) -> Result<()> {
-        if p.retries.is_empty() {
-            return Ok(());
-        }
-        let mut selected = Set::new();
-        if let Some(op) = signed {
-            selected.insert(op.build.clone());
-        } else if let Some(roll) = override_roll {
-            selected.extend(roll.builds.values().cloned());
-        } else {
-            for (unit, version) in &p.wanted {
-                let Some(platforms) = p.landed.get(unit).and_then(|v| v.get(version)) else {
-                    continue;
-                };
-                for platform in platforms {
-                    if let Some((id, _)) = p.latest_attempt(unit, version, platform, None) {
-                        selected.insert(id.clone());
-                    }
-                }
-            }
-        }
-        // Old plans could queue a replacement without indexing it as a
-        // later build. Follow dispatches from the selected roots only.
-        let mut needed = Set::new();
-        let mut include_chain = |root: &str| {
-            let mut id = root;
-            while needed.insert(id.to_owned()) {
-                let Some(next) = p.retried.get(id) else { break };
-                id = next;
-            }
-        };
-        if p.retries.values().any(|unit| unit == "builder") {
-            for build in &selected {
-                include_chain(build);
-                if !p
-                    .builds
-                    .get(build)
-                    .is_some_and(|a| a.unit == "release" && a.passed)
-                {
-                    continue;
-                }
-                let key = format!("doc.builder.build.{build}");
-                let package = self
-                    .schemas
-                    .doc(self.hub, &key, "doc.builder.build.v2")
-                    .await?;
-                for row in package.value["packed"].as_array().into_iter().flatten() {
-                    let Some(input) = self.packed_artifact(p, row).await? else {
+    async fn retry_pending(&self, p: &mut Plan, selected: Set<String>, tests: bool) -> Result<()> {
+        // Recompute the invalid dependency from live proof. Older queues
+        // can name a still-current package or verdict instead.
+        let mut needed = Map::new();
+        let mut side_roots = Set::new();
+        let queued = p.retries.clone();
+        for build in &selected {
+            let run = p.runs.get(build).filter(|_| tests).cloned();
+            let root = match self.retry_root(p, build, run.as_ref()).await {
+                Ok(root) => root,
+                Err(e) => {
+                    let Some(r) = e.downcast_ref::<Replaced>() else {
+                        // Proof admission reports the error. No retry is justified.
                         continue;
                     };
-                    // Once a replacement exists, packed() requests a repack.
-                    // Until then even a retry of this input can need a retry.
-                    if p.artifact(
-                        string(&row["unit"]),
-                        string(&row["version"]),
-                        &proof::platform(row),
-                        None,
-                    )
-                    .is_ok_and(|(latest, _)| latest != input)
-                    {
-                        continue;
+                    // A missing verdict can prevent candidate construction
+                    // from reaching this replaced build.
+                    r.recover(p);
+                    if r.side_build() {
+                        side_roots.insert(r.id.clone());
                     }
-                    include_chain(&input);
+                    r.retry().then(|| r.id.clone())
+                }
+            };
+            for id in
+                std::iter::once(build).chain(run.as_ref().filter(|id| p.verdicts.contains_key(*id)))
+            {
+                if root.as_ref() != Some(id) {
+                    p.retries.remove(id);
                 }
             }
+            let Some(root) = root else { continue };
+            // Older plans may only identify the next not-run attempt
+            // through a prior dispatch, even for historical packed inputs.
+            let mut id = &root;
+            while !needed.contains_key(id) {
+                needed.insert(id.clone(), root.clone());
+                let Some(next) = p.retried.get(id) else {
+                    break;
+                };
+                id = next;
+            }
         }
-        for (id, unit) in p.retries.clone() {
+        for (id, unit) in queued {
+            if !p.retries.contains_key(&id) {
+                continue;
+            }
             let tested = if unit == "tester" {
-                if override_roll.is_some() {
+                if !tests {
                     continue;
                 }
                 let Some(build) = proof::retry_build(self.hub, self.repo, &id).await? else {
@@ -513,24 +542,58 @@ impl Proof<'_> {
                     p.retries.remove(&id);
                     continue;
                 }
-                if !selected.contains(&build) {
+                if !selected.contains(&build) || !needed.contains_key(&id) {
                     continue;
                 }
                 Some(build)
-            } else if needed.contains(&id) {
+            } else if needed.contains_key(&id) {
                 None
             } else {
+                // A producer can supersede an input between discovery and
+                // dispatch. Keep deferred pins and unsequenced legacy work.
+                if let Some(a) = p.builds.get(&id)
+                    && a.seq != 0
+                    && a.without.is_empty()
+                    && p.latest_attempt(&a.unit, &a.version, &a.platform, None)
+                        .is_some_and(|(_, latest)| latest.seq > a.seq)
+                    && !p.pinned_build(&id)
+                {
+                    p.retries.remove(&id);
+                }
                 continue;
             };
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
                 .v(if unit == "builder" { 2 } else { 1 })
                 .id(digest((&p.tick, &id, &unit)));
-            let reply = ask(self.hub, draft).await?;
+            let reply = request_reply(self.hub, draft).await?;
+            if reply.state == hgl_ai_kit::State::Refused {
+                if matches!(
+                    reply.reason.as_deref(),
+                    Some("build is still in force" | "run is still in force")
+                ) {
+                    p.retries.remove(&id);
+                    // A legacy selection can still point at the start of
+                    // the chain. It must yield on the same refusal.
+                    let root = &needed[&id];
+                    p.waiting.insert(root.clone(), root.clone());
+                    p.waiting.insert(id.clone(), id);
+                    continue;
+                }
+                bail!("req.{unit}.again refused");
+            }
+            let reply = reply.value.unwrap_or_default();
             let new = reply["id"]
                 .as_str()
                 .filter(|s| build_id(s))
                 .context("missing retry id")?;
             p.retried.insert(id.clone(), new.into());
+            if unit == "builder" {
+                if side_roots.contains(&needed[&id]) {
+                    p.side_attempts.entry(new.into()).or_default();
+                } else if !p.builds.contains_key(new) {
+                    p.build_dispatches.entry(new.into()).or_insert(p.seq);
+                }
+            }
             p.retries.remove(&id);
             if let Some(build) = tested
                 && !p.verdicts.contains_key(new)

@@ -55,7 +55,7 @@ async fn put(h: &dyn Hub, key: &str, value: Value, revision: Revision) -> Result
     })
 }
 
-async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
+async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
     let kind = draft.kind.clone();
     let Answer::Reply(msg) = h
         .request(draft, h.clock().now() + chrono::Duration::seconds(30))
@@ -64,6 +64,12 @@ async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
         bail!("no answer from {kind}")
     };
     let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
+    Ok(reply)
+}
+
+async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
+    let kind = draft.kind.clone();
+    let reply = request_reply(h, draft).await?;
     ensure!(reply.state != hgl_ai_kit::State::Refused, "{kind} refused");
     let value = reply.value.unwrap_or_default();
     if kind == "req.rules.set" {
