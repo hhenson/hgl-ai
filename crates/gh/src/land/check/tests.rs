@@ -156,6 +156,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
         review_chain: Ok(None),
         same_patch: Ok(None),
         bases_on_main: BTreeSet::new(),
+        bases_unread: None,
         verdicts: Ok(if case.verdicts.is_empty() {
             Verdicts::NoneRequired
         } else {

@@ -735,6 +735,17 @@ async fn a_copy_of_a_sequence_without_a_review_gives_no_record() {
         copy.recipient = r.s.coord_seat.clone();
         let mut body = crate::state::parse_receipt(&copy.body).unwrap();
         body.verdict = verdict;
+        if !finding {
+            // An independent live reviewer, so the copy alone would qualify
+            // if the fold took it (r16 review 11749 item 7).
+            let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+            let mut r9 = host.seats[0].clone();
+            r9.seat = Seat::new("r9").unwrap();
+            host.seats.push(r9);
+            r.b.host_put(&host).await.unwrap();
+            body.reviewer = Seat::new("r9").unwrap();
+            copy.sender = body.reviewer.clone();
+        }
         copy.body = serde_json::to_string(&body).unwrap();
         r.b.send_with_id(&copy, &format!("coord-routing-{bare}"))
             .await
@@ -766,7 +777,7 @@ async fn a_copy_of_a_sequence_without_a_review_gives_no_record() {
             assert!(!record.contains("clean receipt from"), "{text}");
             assert!(
                 record.contains(&format!(
-                    "copy of seq {bare} (r3): no bound original review backs it"
+                    "copy of seq {bare} (r9): no bound original review backs it"
                 )),
                 "{text}"
             );
@@ -799,7 +810,16 @@ async fn a_shared_inbox_original_keeps_its_record_whatever_its_copies_name() {
         inbox.issue = 0;
         let seq = r.seat.send(&inbox).await.unwrap().seq;
         if pinned_copy {
+            // A live, pinned r9 and its copy with the task envelope, so the
+            // copy reaches the facts check (r16 review 11749 item 6).
+            let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+            let mut r9 = host.seats[0].clone();
+            r9.seat = Seat::new("r9").unwrap();
+            host.seats.push(r9);
+            r.b.host_put(&host).await.unwrap();
             copy_of(&r, seq, |copy, body| {
+                copy.repo = Some("alpha".into());
+                copy.issue = 7;
                 body.reviewer = Seat::new("r9").unwrap();
                 copy.sender = body.reviewer.clone();
             })
@@ -831,6 +851,14 @@ async fn a_shared_inbox_original_keeps_its_record_whatever_its_copies_name() {
                 .contains(&format!("copy of seq {seq} (r3)")),
             "{text}"
         );
+        if pinned_copy {
+            assert!(
+                read.lines[1].record.contains(&format!(
+                    "copy of seq {seq} (r9): it does not match its original"
+                )),
+                "{text}"
+            );
+        }
     }
 }
 
@@ -867,5 +895,102 @@ async fn a_refused_original_keeps_its_sequence_from_an_altered_copy() {
             .contains(&format!("copy of seq {seq} (r3): ")),
         "{}",
         read.text()
+    );
+}
+
+// A receipt naming its repository in another case, in its envelope and its
+// body, is the original the evidence fold keys to this pull request: it keeps
+// its record, never a copy's, and only the strict match of the stronger
+// proofs refuses it (r16 review 11749 item 1).
+#[tokio::test]
+async fn a_receipt_naming_its_repository_in_another_case_keeps_its_record() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    let mut note = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, "cased");
+    let mut body = crate::state::parse_receipt(&note.body).unwrap();
+    body.repo = "Alpha".into();
+    note.body = serde_json::to_string(&body).unwrap();
+    note.repo = Some("Alpha".into());
+    let seq = r.seat.send(&note).await.unwrap().seq;
+    authored_by(&r, Family::Claude).await;
+    let read = report(&r).await;
+    let text = read.text();
+    let [fact] = read.receipts.as_slice() else {
+        panic!("{text}");
+    };
+    assert_eq!((fact.seq, fact.seat.as_str()), (seq, "r3"), "{text}");
+    let ProofFact::Proven {
+        kind: Proof::Stamp,
+        note: Some(why),
+    } = &fact.proof
+    else {
+        panic!("{:?}", fact.proof);
+    };
+    assert!(why.contains("does not match its pull request"), "{why}");
+    assert_eq!(read.lines[1].status, Status::Holds, "{text}");
+    assert!(!read.lines[1].record.contains("copy of seq"), "{text}");
+    assert!(read.refused.iter().all(|r| !r.copy), "{text}");
+}
+
+// An original the evidence fold read that is gone by its reread keeps one
+// record, refused and unread; its copy is named apart, and a sequence of
+// copies alone has no record (r16 review 11749 item 3).
+#[tokio::test]
+async fn an_original_gone_by_its_reread_keeps_an_unread_record() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    let review = |seq: u64, reviewer: &str| check::Review {
+        seq,
+        reviewer: reviewer.into(),
+        family: Family::Gemini,
+        model: MODEL.into(),
+        head: r.head.clone(),
+        clean: true,
+        waiver_reason: None,
+        review_base: None,
+    };
+    // Sequences past the end of the stream: gone from the review inboxes.
+    let (gone, alone) = (1_000_000, 1_000_001);
+    let source = review(gone, "r3");
+    let copy = review(gone, "r9");
+    let unbacked = review(alone, "r3");
+    let checked = forge::test_transport::CURRENT
+        .scope(r.fx.fake.clone(), async {
+            let gh = crate::exec::GhCli::no_github();
+            let forge = forge::for_repo(&gh, &r.s, "alpha")
+                .unwrap()
+                .with_hub(Some(&r.lander));
+            Box::pin(crate::gate::policy::VerifiedReviews::check(
+                &r.lander,
+                &r.s,
+                &forge,
+                "alpha",
+                7,
+                (&r.head, &r.fx.repos.base),
+                (
+                    std::slice::from_ref(&source),
+                    &[source.clone(), copy.clone(), unbacked.clone()],
+                    &std::collections::BTreeSet::from([(gone, "r3".to_owned())]),
+                ),
+            ))
+            .await
+        })
+        .await
+        .unwrap();
+    let [fact] = checked.receipts.as_slice() else {
+        panic!("{:?}", checked.receipts);
+    };
+    assert_eq!((fact.seq, fact.seat.as_str()), (gone, "r3"));
+    let ProofFact::Refused(why) = &fact.proof else {
+        panic!("{:?}", fact.proof);
+    };
+    assert!(why.starts_with("not verified: "), "{why}");
+    assert!(checked.verified.is_none());
+    assert_eq!(
+        checked.copies,
+        [
+            (copy, "its original was not read"),
+            (unbacked, "no bound original review backs it"),
+        ]
     );
 }

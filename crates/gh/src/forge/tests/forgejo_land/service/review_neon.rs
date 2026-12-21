@@ -842,8 +842,21 @@ async fn verified_review_requires_exact_recorded_effort() {
     }));
     for effort in [None, Some("low")] {
         final_note.receipt_effort = effort.map(str::to_owned);
-        r.b.send(&final_note).await.unwrap();
-        assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+        let seq = r.b.send(&final_note).await.unwrap().seq;
+        let read = report(&r).await;
+        assert_eq!(read.lines[1].status, Status::Missing);
+        // A stamped effort the live seat does not serve is no stamp proof
+        // (r16 review 11749 item 4).
+        if effort.is_some() {
+            let fact = read.receipts.iter().find(|f| f.seq == seq).unwrap();
+            let hgl_ai_proto::review_facts::ProofFact::Refused(why) = &fact.proof else {
+                panic!("{:?}", fact.proof);
+            };
+            assert!(
+                why.starts_with("the stamped effort is not the effort of the live seat; "),
+                "{why}"
+            );
+        }
     }
     final_note.receipt_effort = Some("high".into());
     r.seat.send(&final_note).await.unwrap();

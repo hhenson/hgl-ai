@@ -177,3 +177,116 @@ fn an_unread_proof_records_the_original_delivery_never_a_copy() {
         (10, "r3", "clean")
     );
 }
+
+// With no base ancestry read, a delta base is not known to be off main: item
+// 2 says so, not that the base is not on main (r16 review 11749 item 5).
+#[test]
+fn an_unread_base_ancestry_is_not_a_base_off_main() {
+    let r = merge_cases();
+    let c = case(&r, "hgl_core", 430);
+    let mut f = merge_only(&r, c);
+    let mut delta = f.evidence.reviews.iter().find(|r| r.clean).unwrap().clone();
+    delta.head = f.head().unwrap().to_owned();
+    delta.seq = 901;
+    delta.family = Family::Kimi;
+    delta.review_base = Some(c.head.clone());
+    f.evidence.reviews.push(delta);
+    f.bases_unread = Some("git fetch failed".into());
+    let report = alone(&f);
+    let item = &line(&report, 2).record;
+    let base = &c.head[..12];
+    assert!(
+        item.contains(&format!(
+            "delta base {base}: ancestry not read: git fetch failed"
+        )),
+        "{}",
+        report.text()
+    );
+    assert!(!item.contains("is not on main"), "{}", report.text());
+}
+
+// Under an owner request, a clean original at the target head on an earlier
+// main keeps its record and the exact-main refusal, with or without a
+// routing copy of it; it is no eligible review and leaves the dispatch
+// digest unchanged (r16 review 11749 item 2).
+#[test]
+fn an_owner_request_keeps_an_earlier_main_original_for_its_record() {
+    let cases = merge_cases();
+    let c = case(&cases, "hgl_core", 430);
+    let mut f = merge_only(&cases, c);
+    let head = f.head().unwrap().to_owned();
+    let target = crate::land::owner::Target {
+        repo: c.repo.clone(),
+        pr: c.pr,
+        head: head.clone(),
+        main: c.main.clone(),
+        tree: "a".repeat(40),
+        task: 421,
+        author: Seat::owner(),
+        family: Family::Claude,
+    };
+    let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+    r.repo = c.repo.clone();
+    r.pr = c.pr;
+    r.head = head.clone();
+    r.main = "d".repeat(40);
+    r.review_base = None;
+    r.reviewer = Seat::new("r5").unwrap();
+    r.family = Family::Gpt;
+    r.model = "gpt-6.3-astra".into();
+    r.verdict = Verdict::Clean;
+    let mut note = Note::new(
+        r.reviewer.clone(),
+        Seat::new("controller").unwrap(),
+        Kind::Receipt,
+        serde_json::to_string(&r).unwrap(),
+    );
+    note.repo = Some(c.repo.clone());
+    note.issue = c.pr;
+    note.head = Some(head.clone());
+    let original = StreamNote::new(10, note.clone());
+    // Its routing copy, as a finding.
+    let mut copy = note;
+    copy.recipient = Seat::new("coord").unwrap();
+    r.verdict = Verdict::Findings;
+    copy.body = serde_json::to_string(&r).unwrap();
+    let copy = StreamNote::with_meta(11, copy.subject(), Some("coord-routing-10".into()), copy);
+    let mut seats = Seats::default();
+    seats.insert("r5", Role::Reviewer, Family::Gpt);
+    let controller = Seat::new("controller").unwrap();
+    let fold = |notes: Vec<StreamNote>| {
+        scoped_evidence(notes, &cases.owner, &controller, &seats, Some(&target))
+            .remove(&(c.repo.clone(), c.pr))
+            .unwrap_or_default()
+    };
+    let why = "the owner request needs a review of its exact head and main";
+    let alone_original = fold(vec![original.clone()]);
+    let with_copy = fold(vec![original, copy.clone()]);
+    for evidence in [&alone_original, &with_copy] {
+        assert!(evidence.reviews.is_empty(), "{evidence:?}");
+        assert!(evidence.clean_at_head(&head).next().is_none());
+        let (sources, _) = deliveries_at(evidence, &head);
+        assert_eq!(
+            sources
+                .iter()
+                .map(|s| (s.seq, s.reviewer.as_str(), s.clean))
+                .collect::<Vec<_>>(),
+            [(10, "r5", true)]
+        );
+        let refused: Vec<_> = evidence.refused.iter().map(|r| (r.seq, r.why)).collect();
+        assert!(refused.contains(&(10, why)), "{refused:?}");
+        f.evidence = evidence.clone();
+        let report = alone(&f);
+        assert!(
+            line(&report, 2)
+                .record
+                .contains(&format!("seq 10 (r5): {why}")),
+            "{}",
+            report.text()
+        );
+    }
+    // The dispatch digest serializes neither the original nor its refusal.
+    let encode = |e: &Evidence| serde_json::to_value(e).unwrap();
+    assert_eq!(encode(&alone_original), encode(&Evidence::default()));
+    assert_eq!(encode(&with_copy), encode(&fold(vec![copy])));
+}

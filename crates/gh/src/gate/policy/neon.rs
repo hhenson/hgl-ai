@@ -469,6 +469,8 @@ struct Seen {
     source: bool,
     /// Every live record of the seat is a reviewer of that family and model.
     live: bool,
+    /// The bridge stamped an effort the live seat does not serve.
+    effort_conflict: bool,
 }
 
 /// One fact record for each original receipt at the head, for every author
@@ -659,6 +661,11 @@ impl VerifiedReviews {
     /// from that source. Eligibility, such as an author seat, is the
     /// caller's and never changes a proof.
     ///
+    /// `sources`: the original deliveries the evidence fold read, of which
+    /// `deliveries` holds every one with its copies. An original that is gone
+    /// by its reread keeps an unread, refused record; a sequence of copies
+    /// alone has none.
+    ///
     /// `rule`: the (source, reviewer) pairs [`Self::read`] is given for the
     /// unchanged rule. `verified` is what it gives for them, so the rule, its
     /// dispatch digest and the gate decide the same source. A copy that does
@@ -670,10 +677,14 @@ impl VerifiedReviews {
         repo: &str,
         pr: u64,
         (head, main): (&str, &str),
-        (originals, rule): (&[crate::land::check::Review], &BTreeSet<(u64, String)>),
+        (sources, deliveries, rule): (
+            &[crate::land::check::Review],
+            &[crate::land::check::Review],
+            &BTreeSet<(u64, String)>,
+        ),
     ) -> Result<Checked> {
         let mut by_seq = BTreeMap::<u64, Vec<&crate::land::check::Review>>::new();
-        for c in originals {
+        for c in deliveries {
             by_seq.entry(c.seq).or_default().push(c);
         }
         // One candidate per source, verified as its own reviewer's: no copy's
@@ -702,8 +713,24 @@ impl VerifiedReviews {
                 None => "not verified".to_owned(),
             };
             // Only an original review of this pull request and head has a
-            // record here; a delivery it does not back is a copy.
+            // record here; a delivery it does not back is a copy. An
+            // original the fold read but its reread did not find keeps its
+            // record, refused and unread.
+            let source = sources.iter().find(|c| c.seq == *seq);
             let unbacked = match found.seen.get(seq) {
+                None if let Some(source) = source => {
+                    receipts.push(unread_fact(
+                        source,
+                        ProofFact::Refused(format!("not verified: {}", why())),
+                    ));
+                    conflicting.extend(
+                        copies
+                            .iter()
+                            .filter(|c| **c != source)
+                            .map(|c| ((*c).clone(), "its original was not read")),
+                    );
+                    continue;
+                }
                 None => Some("no bound original review backs it"),
                 Some(seen) if !seen.ours => {
                     Some("its original is not a review of this pull request and head")
@@ -761,6 +788,11 @@ impl VerifiedReviews {
             } else if !seen.live {
                 ProofFact::Refused(format!(
                     "the live seat record does not match the stamp; {}",
+                    why()
+                ))
+            } else if seen.effort_conflict {
+                ProofFact::Refused(format!(
+                    "the stamped effort is not the effort of the live seat; {}",
                     why()
                 ))
             } else {
@@ -859,12 +891,16 @@ impl VerifiedReviews {
             let reviewer = if own { r.reviewer.as_str() } else { reviewer };
             let pin = keys.and_then(|k| k.get(r.reviewer.as_str()));
             let shared = !item.signed_sender() && pin.is_none();
+            // Fact ownership and stamp reporting take the repository as the
+            // evidence fold keys it; credit keeps the strict match below.
+            let same_repo = repo_key(&r.repo) == repo_key(repo);
             if gate {
+                let live_effort = binding(&hosts, &r).map(|(_, effort, _)| effort);
                 seen.insert(
                     seq,
                     Seen {
                         ours: r.kind == ReceiptKind::Review
-                            && r.repo == repo
+                            && same_repo
                             && r.pr == pr
                             && r.head == head
                             && crate::state::forwarded_from(item.msg_id.as_deref()).is_none(),
@@ -875,12 +911,15 @@ impl VerifiedReviews {
                         // A stamp proves nothing of another delivery,
                         // pull request or head.
                         source: Seats::review_stamp_matches(note, &r)
-                            && r.repo == repo
+                            && same_repo
                             && r.pr == pr
                             && r.head == head
                             && item.msg_id.as_ref() == Some(&note.msg_id())
                             && crate::state::forwarded_from(item.msg_id.as_deref()).is_none(),
                         live: seats.live_reviewer(&r),
+                        effort_conflict: note.receipt_effort.as_ref().is_some_and(|stamped| {
+                            live_effort.is_some_and(|live| live.as_ref() != Some(stamped))
+                        }),
                     },
                 );
             }

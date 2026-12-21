@@ -494,6 +494,25 @@ fn scoped_evidence(
                     || r.main != t.main
                     || crate::state::forwarded_from(item.msg_id.as_deref()).is_some())
             {
+                // The original at the target head keeps its record and this
+                // refusal, apart from the eligible reviews and the digest; a
+                // copy of it never stands in (hgl-ai#2588).
+                if first && r.head.eq_ignore_ascii_case(&t.head) {
+                    out.entry((repo_key(&r.repo), r.pr))
+                        .or_default()
+                        .refused
+                        .push(Refused {
+                            seq,
+                            reviewer: r.reviewer.to_string(),
+                            family: r.family,
+                            model: r.model,
+                            head: r.head.to_ascii_lowercase(),
+                            clean: true,
+                            review_base: r.review_base.map(|b| b.to_ascii_lowercase()),
+                            forwarded: false,
+                            why: "the owner request needs a review of its exact head and main",
+                        });
+                }
                 continue;
             }
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
@@ -732,6 +751,8 @@ pub struct Facts {
     pub same_patch: Read<Option<carry::SamePatch>>,
     /// The review bases of delta receipts that are on `main`.
     pub bases_on_main: BTreeSet<String>,
+    /// Why no base ancestry was read, so none is known not to be on main.
+    pub(crate) bases_unread: Option<String>,
     pub verdicts: Read<Verdicts>,
     /// The forge's review threads (item 4).
     pub threads: Read<Threads>,
@@ -1027,14 +1048,15 @@ fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<
             .as_ref()
             .filter(|b| !f.bases_on_main.contains(*b))
         {
+            let base = base.get(..12).unwrap_or(base);
             add(
                 r.seq,
                 false,
                 &r.reviewer,
-                format!(
-                    "delta base {} is not on main",
-                    base.get(..12).unwrap_or(base)
-                ),
+                match &f.bases_unread {
+                    Some(why) => format!("delta base {base}: ancestry not read: {why}"),
+                    None => format!("delta base {base} is not on main"),
+                },
             );
         }
     }
@@ -2246,7 +2268,7 @@ impl<F: Forge> Gather<'_, F> {
             .get(&(repo_key(repo), pr))
             .cloned()
             .unwrap_or_default();
-        let (changes, merges, bases_on_main) = match (&self.git, &self.main, &head) {
+        let (changes, merges, bases_on_main, bases_unread) = match (&self.git, &self.main, &head) {
             (Ok(dir), Ok(main), Some(head)) => {
                 let dir = *dir;
                 let start = tokio::time::Instant::now();
@@ -2267,13 +2289,19 @@ impl<F: Forge> Gather<'_, F> {
                 };
                 let bases = bases_on_main(dir, main, &evidence).await;
                 self.phases.add("local git", start.elapsed());
-                (changes, merges, bases)
+                (changes, merges, bases, None)
             }
-            (Err(e), _, _) | (_, Err(e), _) => (Err(e.clone()), Err(e.clone()), BTreeSet::new()),
+            (Err(e), _, _) | (_, Err(e), _) => (
+                Err(e.clone()),
+                Err(e.clone()),
+                BTreeSet::new(),
+                Some(e.clone()),
+            ),
             (_, _, None) => (
                 Err("no head".to_string()),
                 Err("no head".to_string()),
                 BTreeSet::new(),
+                Some("no head".to_string()),
             ),
         };
         let rest = if scope.include_gate() {
@@ -2345,7 +2373,7 @@ impl<F: Forge> Gather<'_, F> {
                             repo,
                             pr,
                             (head, main),
-                            (&originals, &rule),
+                            (&sources, &originals, &rule),
                         ),
                     ))
                     .await;
@@ -2562,7 +2590,7 @@ impl<F: Forge> Gather<'_, F> {
                         repo,
                         pr,
                         (source, main),
-                        (&originals, &BTreeSet::new()),
+                        (&originals, &originals, &BTreeSet::new()),
                     ),
                 ))
                 .await;
@@ -2614,6 +2642,7 @@ impl<F: Forge> Gather<'_, F> {
             review_chain,
             same_patch,
             bases_on_main,
+            bases_unread,
             verdicts,
             threads,
             owner_question,
