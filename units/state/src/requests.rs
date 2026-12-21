@@ -68,14 +68,89 @@ struct Pending {
     request: Request,
     wait: Value,
     custom: bool,
-    build: Option<String>,
     place: u64,
+}
+
+struct Build {
+    // Tester reports the handed-off ID. Fresh replaces the original work.
+    id: String,
+    work: String,
+}
+
+// The builder can publish a not-run after its retry has already finished.
+// Keep the judged work past settlement. Only a fresh replacement can
+// reopen it, irrespective of timestamps or the spelling of the IDs.
+#[derive(Default)]
+struct Attempts {
+    build: Option<Build>,
+    verdict: Option<String>,
+    replaced: BTreeSet<String>,
+}
+
+impl Attempts {
+    fn accepts(&self, e: &Event, pending: Option<&Pending>) -> bool {
+        let b = e.b;
+        let work = pipeline::ResultWork::read(e);
+        if self.replaced.iter().any(|id| work.uses(id)) {
+            return false;
+        }
+        if e.unit == "builder" {
+            return match &self.build {
+                Some(build) => b["replaces"] == build.work,
+                None => pending.is_some_and(|p| p.wait["on"] == "build"),
+            };
+        }
+        if self
+            .build
+            .as_ref()
+            .is_some_and(|build| b["build"] != build.id)
+        {
+            return false;
+        }
+        match pending {
+            Some(p) => p.wait["on"] == "test" && p.custom == (b["kind"] == "custom"),
+            None => self.verdict.as_ref().is_some_and(|id| b["replaces"] == *id),
+        }
+    }
+
+    fn record(&mut self, e: &Event) {
+        let b = e.b;
+        if let Some(id) = b["replaces"].as_str() {
+            self.replaced.insert(id.into());
+        }
+        if e.unit == "builder" {
+            if let Some(old) = &self.build {
+                self.replaced.insert(old.id.clone());
+            }
+            self.verdict = None;
+            // Again carries the same replaces as a fresh build that did
+            // not run. Keep requiring that link until the retry runs.
+            if e.kind == "evt.builder.built" {
+                self.build = Some(Build {
+                    id: text(&b["id"]).into(),
+                    work: pipeline::ResultWork::read(e).id,
+                });
+            }
+        } else {
+            if self.build.is_none()
+                && let Some(id) = b["build"].as_str()
+            {
+                self.build = Some(Build {
+                    id: id.into(),
+                    work: id.into(),
+                });
+            }
+            self.verdict =
+                (e.kind == "evt.tester.verdict").then(|| pipeline::ResultWork::read(e).id);
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Requests {
     by_seat: BTreeMap<String, Vec<Pending>>,
-    replaced: BTreeMap<Request, Vec<Value>>,
+    attempts: BTreeMap<Request, Attempts>,
+    admitted_tests: BTreeSet<String>,
 }
 
 impl Requests {
@@ -103,60 +178,38 @@ impl Requests {
     }
 
     pub fn admit(&mut self, seat: &str, e: &Event) {
-        let Some(waits) = self.by_seat.get_mut(seat) else {
-            return;
-        };
         let task = e.task();
-        waits.retain(|p| {
-            !p.custom
-                || p.request.task != task
-                || !e
-                    .admitted
-                    .iter()
-                    .any(|n| n["kind"] == "test" && n["ask"] == p.request.ask)
-        });
+        for note in &e.admitted {
+            // A restart can first reveal an admission at turn end. A
+            // repeated admission must never settle a later handoff.
+            if note["kind"] == "test"
+                && self.admitted_tests.insert(text(&note["id"]).into())
+                && let Some(waits) = self.by_seat.get_mut(seat)
+            {
+                waits.retain(|p| {
+                    !p.custom || p.request.task != task || note["ask"] != p.request.ask
+                });
+            }
+        }
     }
 
     pub fn result(&mut self, request: Request, e: &Event) -> bool {
         let b = e.b;
+        let waits = self.by_seat.entry(request.seat.clone()).or_default();
+        let previous = waits.iter().position(|p| p.request == request);
         if self
-            .replaced
+            .attempts
             .get(&request)
-            .is_some_and(|ids| pipeline::ResultWork::read(e).replaced(ids))
+            .is_some_and(|a| !a.accepts(e, previous.map(|i| &waits[i])))
         {
             return false;
         }
-        let waits = self.by_seat.entry(request.seat.clone()).or_default();
-        let previous = waits.iter().position(|p| p.request == request);
+        self.attempts.entry(request.clone()).or_default().record(e);
         let test = e.unit == "tester";
         let retry = e.kind.ends_with("not_run");
         let handoff = !test && b["status"] == "pass" && b["test"].is_object();
         if let Some(i) = previous {
-            let old = &waits[i];
-            // A late build cannot settle a test. A verdict belongs to the
-            // build handed off, never to another attempt of the same ask.
-            let matches = if old.wait["on"] == "build" {
-                !test
-            } else if test {
-                old.custom == (b["kind"] == "custom")
-                    && old
-                        .build
-                        .as_deref()
-                        .zip(b["build"].as_str())
-                        .is_none_or(|(a, b)| a == b)
-            } else {
-                old.build.as_ref().is_some_and(|id| b["replaces"] == *id)
-            };
-            if !matches {
-                return false;
-            }
             waits.remove(i);
-        }
-        if b["replaces"].is_string() {
-            self.replaced
-                .entry(request.clone())
-                .or_default()
-                .push(b["replaces"].clone());
         }
         if !retry && !handoff {
             return previous.is_some();
@@ -181,12 +234,6 @@ impl Requests {
             } else {
                 handoff && b["test"]["release"] != true
             },
-            build: if handoff {
-                b["id"].as_str()
-            } else {
-                b["build"].as_str()
-            }
-            .map(str::to_owned),
         });
         true
     }

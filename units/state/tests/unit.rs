@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 fn example(id: &str, name: &str) -> Value {
-    let owner = if id.starts_with("evt.") {
+    let owner = if id.starts_with("evt.") || id.starts_with("req.") {
         id.split('.').nth(1).unwrap()
     } else if id.starts_with("override.state") {
         "state"

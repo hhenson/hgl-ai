@@ -51,6 +51,7 @@ impl NotesIndex {
 pub(super) struct NoteEvidence {
     pub(super) coordinator: bool,
     seq: Option<u64>,
+    ask: Option<String>,
     from: Value,
     kind: String,
     seat: String,
@@ -73,11 +74,15 @@ impl NoteEvidence {
         if admission && !note["from"].is_null() {
             self.from = note["from"].clone();
         }
+        if admission && let Some(ask) = note["ask"].as_str() {
+            self.ask = Some(ask.into());
+        }
     }
 
     pub(super) fn complete(&self, note: &mut Value) -> Option<()> {
         for (key, known) in [
             ("seq", json!(self.seq)),
+            ("ask", json!(self.ask)),
             ("kind", json!((!self.kind.is_empty()).then_some(&self.kind))),
             ("from", self.from.clone()),
         ] {

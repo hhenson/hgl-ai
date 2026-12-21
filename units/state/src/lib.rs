@@ -137,6 +137,13 @@ impl<'a> Event<'a> {
             &Value::Null
         }
     }
+    // req.builder.run.v2 uses issue for a gate's PR, and for a role's
+    // task otherwise. The builder copies it to either result summary.
+    fn gate_pr(&self) -> Option<u64> {
+        (self.unit == "builder" && pipeline::is_result(self.kind) && self.b["purpose"] == "gate")
+            .then(|| self.b["issue"].as_u64())
+            .flatten()
+    }
     fn tasks(&self) -> impl Iterator<Item = Task> + '_ {
         let forge_issue = self.kind == "evt.forge.issue"
             || (self.kind == "evt.forge.comment" && self.about["pr"].is_null());
@@ -161,7 +168,7 @@ impl<'a> Event<'a> {
                 .filter_map(Task::read),
             )
             .chain(
-                pipeline::is_result(self.kind)
+                (pipeline::is_result(self.kind) && self.gate_pr().is_none())
                     .then(|| Task::read(self.b))
                     .flatten(),
             )
@@ -178,6 +185,7 @@ impl<'a> Event<'a> {
         let repo = self.repo()?;
         let pr = self.about["pr"]
             .as_u64()
+            .or_else(|| self.gate_pr())
             .or_else(|| self.field("pr").as_u64())?;
         Some((repo.into(), pr))
     }
@@ -209,6 +217,13 @@ impl<'a> Event<'a> {
                 || rows(self.field("workers"))
                     .iter()
                     .any(|w| Task::read(&w["worker"]).is_some_and(|worker| worker != t)))
+        {
+            return false;
+        }
+        if self
+            .gate_pr()
+            .zip(self.about["pr"].as_u64())
+            .is_some_and(|(a, b)| a != b)
         {
             return false;
         }

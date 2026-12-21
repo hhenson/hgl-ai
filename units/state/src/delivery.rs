@@ -75,8 +75,9 @@ impl Picture {
             .as_ref()
             .and_then(|t| self.work.get(t))
             .and_then(|work| work.evidence.get(id))
+            .or_else(|| self.inbox.get(id).map(|(_, evidence)| evidence))
         {
-            known.complete(&mut json!({"kind":kind}))?;
+            known.complete(&mut json!({"kind":kind,"ask":ask}))?;
             coordinator |= known.coordinator;
         }
         if (moved && coordinator)
