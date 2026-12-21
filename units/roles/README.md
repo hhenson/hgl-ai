@@ -51,6 +51,30 @@ The role checks the receipt against the request, binding and clean checkout.
 It returns the event only after a successful run and a final checkout check.
 The bridge publishes it and the forge posts it. No task round end runs.
 
+## End of a task
+
+The coordinator's `note.landed` or `note.closed` for a worker starts its
+last turn. The note comes alone, names the task by repository and issue
+(a landing's PR number is its own) and the coordinator as sender. A
+control seat, another task or another sender is refused. The turn runs
+no model or seat adaptor and starts no checkout. A pin worker's binding
+names its host alone.
+
+An owed round end, in the request or the handoff record, fails the turn
+and keeps the place: a closing note cannot erase it. Otherwise the role
+asks `hgl-ai tree remove HOST=REPO=ISSUE --json` on the bound host, never
+with `--salvage`. A removal, or a place already `gone`, gives
+`place_removed` true. A refusal such as `in-use` or `not-on-forge`, or
+an answer for another place, fails the turn with `place_removed` false.
+
+Only a removed place sends the model part's layer lines: one checked
+`note.distil` to the architect control seat per layer with a line, in
+the order core, project, role. Each keeps the record's order and
+`rests_on`, and a repeated line goes once. A project note names the
+task's repository, a role note the worker's role, and none names an
+issue. A refused turn sends none, so a retry sends each line once. The
+bridge publishes, forgets and clears (#2489).
+
 ## Source
 
 Moved from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543` for #2487.
@@ -82,6 +106,26 @@ creation (one PR and delivery), detached merge creation and removal
 (tree and #2655), wide audit and controller routing (separate roles),
 publication and retry (bridge), and writer branch reuse (implementor).
 Invalid stamps fail before launch. A missing earlier commit widens the review.
+
+For #2655 the closing turn comes from v2 at
+`564092aba6cbcb1e934fbae7079941e4eb86914e`: `Service::remove` in
+`crates/roles/src/service.rs` becomes the turn. `plan` stays with the
+bridge. Tree owns the removal lock and the in-use check of `cleanup.rs`;
+builder and tester stop their own runs. The host report's clean-only
+removal goes to the watcher. Distillation and the two-part handoff have
+no v2 source.
+
+Of the 28 tests in `crates/roles/src/tests/ends.rs`, two are cases here:
+an end for an absent tree (`gone`) and only the coordinator ends a task.
+Three need per-PR trees of one issue (one branch's landing keeps another,
+a branchless landing, a tree on another branch). v3 has one place per
+task, and tree refuses work not on the forge. The set-aside removal
+record is tree's. The other 22 test bridge delivery, end records,
+restart and replay order, duplicate assigns and v2 legacy records
+(#2489, #2665). Of the 14 in `crates/roles/src/tests/registry.rs`,
+retrying a failed removal is a case here. The other 13 test bridge
+cursors, the hub tree registry and the host report. `service.rs` and
+`cleanup.rs` have no inline tests.
 
 Run `sh ci/v3-gate.sh roles` from the repository root. Integration tests
 run the built command against real Git and a bare remote with the kit

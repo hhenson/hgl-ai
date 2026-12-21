@@ -3,6 +3,7 @@ use hgl_ai_kit::clock::{Clock, UtcClock, utc_stamp};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+mod close;
 mod endpoint;
 mod git;
 mod job;
@@ -241,7 +242,15 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             .build()?;
         let args = ctx.args.as_slice();
         if args == ["roles", "turn"] || args == ["turn"] {
-            let j = job::Job::parse(ctx.request.as_ref().context("missing request")?)?;
+            let request = ctx.request.as_ref().context("missing request")?;
+            // A closing note never reaches a model's turn.
+            let closing = close::is_closing(request)
+                .then(|| close::Closing::parse(request))
+                .transpose()?;
+            let j = closing
+                .is_none()
+                .then(|| job::Job::parse(request))
+                .transpose()?;
             // The kit consumed --host-file. Give each child the same
             // override, ahead of the inherited host file and XDG defaults.
             let mut env = std::borrow::Cow::Borrowed(env);
@@ -251,6 +260,11 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
                     path.as_os_str().to_owned(),
                 );
             }
+            if let Some(c) = &closing {
+                let result = rt.block_on(close::turn(&env, c));
+                return Ok(hgl_ai_kit::command::Done::new(result, ""));
+            }
+            let j = j.expect("a task turn");
             let result = rt.block_on(async {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
                 let turn = turn::turn(&env, &j, out, rx);
