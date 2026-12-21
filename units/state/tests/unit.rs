@@ -3228,10 +3228,16 @@ async fn confirming_read_reopens_the_same_head_only_after_unmerged_close() {
         apply(&p, &c, close, 3).await;
         apply(&p, &c, forge_pr_at("opened-with-files", &a), 4).await;
         assert_eq!(get(&c, "pr.demo.18").await["closed"], true);
+        apply(&p, &c, ready_for(17, &a), 5).await;
+        assert!(get(&c, "task.demo.17").await.get("waits").is_none());
         for handler in [&p, &Projector::default()] {
-            apply(handler, &c, forge_pr_at("read", &a), 5).await;
+            apply(handler, &c, forge_pr_at("read", &a), 6).await;
             assert_eq!(get(&c, "pr.demo.18").await["closed"] == true, merged);
             assert_eq!(get(&c, "task.demo.17").await.get("pr").is_none(), merged);
+            assert_eq!(
+                get(&c, "task.demo.17").await["state"]["for"] == "review",
+                !merged
+            );
         }
     }
 }
@@ -3442,18 +3448,32 @@ async fn moved_note_can_wait_for_its_destination() {
     let mut taken = moved.clone();
     taken["body"]["state"] = json!("taken");
     taken["body"].as_object_mut().unwrap().remove("end");
+    let mut source = taken.clone();
+    source["body"].as_object_mut().unwrap().remove("moved_to");
+    apply(&p, &c, source, 1).await;
     taken["body"]["seat"] = taken["body"]
         .as_object_mut()
         .unwrap()
         .remove("moved_to")
         .unwrap();
-    apply(&p, &c, moved, 1).await;
+    apply(&p, &c, moved, 2).await;
+    assert_eq!(get(&c, "task.demo.16").await["state"]["for"], "turn");
     for handler in [&p, &Projector::default()] {
-        apply(handler, &c, taken.clone(), 2).await;
+        apply(handler, &c, taken.clone(), 3).await;
         let task = get(&c, "task.demo.16").await;
         assert_eq!(task["state"]["for"], "turn");
         assert_eq!(task["state"]["detail"], "build");
+        assert_eq!(task["state"]["place"], 1);
+        let history = get(&c, "timeline.demo.16").await;
+        for i in [1, 2] {
+            assert!(history["rows"][i].get("change").is_none());
+        }
     }
+    taken["body"]["state"] = json!("ended");
+    taken["body"]["end"] = json!("drop");
+    taken["body"]["reason"] = json!("cleared");
+    apply(&Projector::default(), &c, taken, 4).await;
+    assert_eq!(get(&c, "task.demo.16").await["state"]["name"], "QUEUED");
 }
 
 #[tokio::test]
@@ -3513,22 +3533,168 @@ async fn matching_gate_result_settles_wait_with_distinct_work_id() {
 
 #[tokio::test]
 async fn matching_gate_replacement_without_a_pr_refreshes_the_task() {
+    for with_base in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut blocked = example("evt.builder.not_run.v1", "no-builder");
+        let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
+        if with_base {
+            blocked["body"]["base_sha"] = replacement["body"]["base_sha"].clone();
+        }
+        blocked["env"]["about"]["issue"] = json!(17);
+        replacement["body"]["replaces"] = blocked["body"]["id"].clone();
+        replacement["env"]["about"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pr");
+        apply(&p, &c, blocked, 1).await;
+        assert_eq!(get(&c, "task.hgl-ai.17").await["state"]["for"], "build");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, replacement.clone(), 2).await;
+            assert!(get(&c, "pr.hgl-ai.2420").await.get("waits").is_none());
+            assert_eq!(get(&c, "task.hgl-ai.17").await["state"]["name"], "QUEUED");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pending_ready_waits_for_its_exact_forge_head() {
+    for previous in [12, 17] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        apply(&p, &c, forge_pr_at("opened", &a), 1).await;
+        apply(&p, &c, ready_for(previous, &a), 2).await;
+        apply(&p, &c, ready_for(17, &b), 3).await;
+        apply(&p, &c, forge_pr_at("read", &a), 4).await;
+        assert_eq!(get(&c, "pr.demo.18").await["head"], a);
+        assert_eq!(get(&c, "pr.demo.18").await["task"]["issue"], previous);
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, forge_pr_at("synchronized", &b), 5).await;
+            let task = get(&c, "task.demo.17").await;
+            assert_eq!(task["pr"]["head"], b);
+            assert_eq!(task["state"]["for"], "review");
+            if previous != 17 {
+                assert!(get(&c, "task.demo.12").await.get("pr").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn bridge_notices_bind_review_to_the_recorded_seat_and_turn() {
     let (_, c) = context();
     let p = Projector::default();
-    let mut blocked = example("evt.builder.not_run.v1", "no-builder");
-    let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
-    blocked["body"]["base_sha"] = replacement["body"]["base_sha"].clone();
-    blocked["env"]["about"]["issue"] = json!(17);
-    replacement["body"]["replaces"] = blocked["body"]["id"].clone();
-    replacement["env"]["about"]
-        .as_object_mut()
-        .unwrap()
-        .remove("pr");
-    apply(&p, &c, blocked, 1).await;
-    assert_eq!(get(&c, "task.hgl-ai.17").await["state"]["for"], "build");
+    let taken = example("evt.bridge.note.v1", "taken");
+    let notice = example("evt.bridge.note.v1", "ended-turn");
+    let mut end = example("evt.bridge.turn.v2", "ended");
+    end["body"]["notes"][0]["id"] = taken["body"]["note"].clone();
+    end["body"]["notes"][0]["kind"] = json!("review");
+    end["body"]["trigger"][0]["kind"] = json!("review");
+    end["body"]["role"] = json!("reviewer");
+    end["body"]["seat"] = taken["body"]["seat"].clone();
+    end["body"]["id"] = notice["body"]["turn"].clone();
+    apply(&p, &c, taken, 1).await;
+    for seq in [2, 3] {
+        if seq == 3 {
+            apply(&p, &c, notice.clone(), 2).await;
+        }
+        let before = picture(&c).await;
+        for (wrong_seat, wrong_turn) in [(true, false), (true, true), (false, true)] {
+            if seq == 2 && !wrong_seat {
+                continue;
+            }
+            let mut wrong = end.clone();
+            if wrong_seat {
+                wrong["body"]["seat"]["role"] = json!("review-final");
+            }
+            if wrong_turn {
+                wrong["body"]["id"] = json!("20261219T100000Z-another");
+            }
+            for handler in [&p, &Projector::default()] {
+                assert!(matches!(
+                    handler.handle(&c, &msg(wrong.clone(), seq)).await,
+                    Handled::Refused(_)
+                ));
+                assert_eq!(picture(&c).await, before);
+            }
+        }
+    }
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "review");
     for handler in [&p, &Projector::default()] {
-        apply(handler, &c, replacement.clone(), 2).await;
-        assert!(get(&c, "pr.hgl-ai.2420").await.get("waits").is_none());
-        assert_eq!(get(&c, "task.hgl-ai.17").await["state"]["name"], "QUEUED");
+        apply(handler, &c, end.clone(), 3).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn bridge_notices_prevent_conflicting_decisions_in_both_orders() {
+    let notice = example("evt.bridge.note.v1", "taken");
+    for (kind, issue) in [("closed", 12), ("review", 17)] {
+        let mut decision = decision(kind, 115923);
+        decision["body"]["note"]["id"] = notice["body"]["note"].clone();
+        decision["env"]["about"]["issue"] = json!(issue);
+        for (first, second) in [
+            (notice.clone(), decision.clone()),
+            (decision.clone(), notice.clone()),
+        ] {
+            let (_, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, first, 1).await;
+            let before = picture(&c).await;
+            for handler in [&p, &Projector::default()] {
+                assert!(matches!(
+                    handler.handle(&c, &msg(second.clone(), 2)).await,
+                    Handled::Refused(_)
+                ));
+                assert_eq!(picture(&c).await, before);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn bridge_notices_invalidate_a_later_admission_on_ordered_replay() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let notice = example("evt.bridge.note.v1", "ended-turn");
+    let mut turn = example("evt.bridge.turn.v2", "ended");
+    turn["body"]["notes"][0]["id"] = notice["body"]["note"].clone();
+    turn["body"]["notes"][0]["kind"] = json!("review");
+    turn["body"]["trigger"][0]["kind"] = json!("review");
+    turn["body"]["role"] = json!("reviewer");
+    turn["body"]["seat"] = notice["body"]["seat"].clone();
+    apply(&p, &c, example("evt.bridge.note.v1", "taken"), 1).await;
+    apply(&p, &c, turn, 3).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, notice.clone(), 2).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "review");
+        assert_eq!(
+            get(&c, "timeline.demo.12").await["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn pending_ready_does_not_revive_a_stale_wait_on_a_return_push() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    apply(&p, &c, forge_pr_at("opened", &a), 1).await;
+    apply(&p, &c, ready_for(17, &a), 2).await;
+    apply(&p, &c, forge_pr_at("synchronized", &b), 3).await;
+    apply(&p, &c, ready_for(12, &a), 4).await;
+    let mut push = forge_pr_at("synchronized", &a);
+    push["body"]["push"] = json!(78);
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, push.clone(), 5).await;
+        assert_eq!(get(&c, "pr.demo.18").await["task"]["issue"], 17);
+        assert_eq!(get(&c, "task.demo.17").await["state"]["name"], "QUEUED");
+        assert!(get(&c, "task.demo.12").await.get("pr").is_none());
     }
 }

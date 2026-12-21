@@ -285,6 +285,32 @@ impl Work {
         self.waiting
             .retain(|k, _| !matches!(k,Wait::Note(note,_) if note==id));
     }
+    fn move_note(&mut self, id: &str, to: &Value) {
+        // The decision and taken notice can name one wait using different
+        // seat representations. Move both to the same destination.
+        let mut wait = None;
+        self.waiting.retain(|key, value| {
+            if matches!(key, Wait::Note(note, _) if note == id) {
+                wait = Some(value.clone());
+                return false;
+            }
+            true
+        });
+        if let Some(wait) = wait {
+            self.waiting
+                .insert(Wait::Note(id.into(), fleet::address(to)), wait);
+        }
+    }
+    pub fn waiting_on(&self, unit: &str, replaced: &str) -> bool {
+        self.waiting.keys().any(|key| {
+            matches!(key,
+            Wait::Work { unit: u, id, .. } if u == unit && id == replaced)
+        })
+    }
+    fn ready(&mut self) {
+        self.fixing = false;
+        self.wait(Wait::Ready, "review", "");
+    }
     fn decision(&mut self, e: &Event) {
         let b = e.b;
         if b["state"] != "applied" {
@@ -460,19 +486,13 @@ impl Work {
                 let id = text(&b["note"]);
                 match text(&b["end"]) {
                     "drop" => self.retire_note(id),
-                    "move" => {
-                        self.waiting
-                            .remove(&Wait::Note(id.into(), fleet::address(&b["seat"])));
-                    }
+                    "move" => self.move_note(id, &b["moved_to"]),
                     // The bridge publishes end=turn before the turn starts.
                     // Only the admission itself retires the wait.
                     _ => {}
                 }
             }
-            "evt.roles.ready" => {
-                self.fixing = false;
-                self.wait(Wait::Ready, "review", "");
-            }
+            "evt.roles.ready" => self.ready(),
             "evt.roles.blocked" => self.wait(Wait::Owner, "owner", "blocked"),
             "evt.roles.limit" => self.wait(Wait::Allowance(String::new()), "allowance", ""),
             "evt.roles.receipt" | "evt.roles.signoff" => {
@@ -682,6 +702,9 @@ impl Work {
         }
         self.update_pr(t, table);
         let current = table.current(t, e);
+        if current && e.confirmed_ready.as_ref() == Some(t) {
+            self.ready();
+        }
         // Occupancy follows NOTE places even if the PR is closed. A
         // completion settles the original work, even after a push or rebind.
         let assignment = e.kind == "evt.coordinator.decision"

@@ -9,6 +9,7 @@ pub struct Table {
     replaced: BTreeMap<String, Vec<Value>>,
     links: BTreeMap<(String, u64), Task>,
     history: BTreeMap<((String, u64), String), Task>,
+    pending_ready: BTreeMap<(String, u64), BTreeMap<String, Task>>,
     first_link: BTreeMap<(String, u64), Task>,
     first_head_link: BTreeMap<((String, u64), String), Task>,
     review_tasks: BTreeMap<((String, u64), u64), Task>,
@@ -28,7 +29,7 @@ struct Row {
     active: Option<Value>,
     wait: Option<Value>,
 }
-fn forge_action<'a>(e: &'a Event) -> &'a str {
+fn forge_action<'a>(e: &Event<'a>) -> &'a str {
     if e.kind == "evt.forge.pr" {
         text(&e.b["kind"])
     } else {
@@ -210,7 +211,7 @@ impl Table {
         e.head().is_none_or(|h| row.doc["head"] == h)
             && self.task_pr(t).is_some_and(|pr| pr["number"] == key.1)
     }
-    pub fn fold(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
+    pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
         let repo = e.about["repo"]
             .as_str()
@@ -258,8 +259,8 @@ impl Table {
             }
         }
         let key = pr?;
+        let repo = key.0.as_str();
         let pr = key.1;
-        let head = e.head();
         let action = forge_action(e);
         // An open snapshot can confirm a same-head reopen after a file
         // comparison. Neither it nor a late close can undo a merge.
@@ -273,23 +274,46 @@ impl Table {
         if opens {
             self.closed.remove(&key);
         }
-        if was_closed && !opens && !closes {
+        let stale = self.rows.get(&key).is_some_and(|row| {
+            e.head().is_some_and(|h| row.doc["head"] != h)
+                && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"))
+        });
+        if (was_closed && !opens && !closes) || stale {
+            // Ready can outrun a push or the confirmation of a reopen.
+            // Never carry an old head's Ready across a later return push.
+            if !merged
+                && e.kind == "evt.roles.ready"
+                && let (Some(h), Some(t)) = (e.head(), e.task())
+                && ((was_closed && self.heads.current.get(&key).is_some_and(|s| s == h))
+                    || (!self.heads.seen.contains(&(key.clone(), h.into()))
+                        && !self.history.contains_key(&(key.clone(), h.into()))))
+            {
+                self.pending_ready
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(h.into(), t);
+            }
             if self.link(&key).is_none() {
                 self.orphans.insert(key.clone());
             }
             return historical.or_else(|| self.link(&key).cloned());
         }
-        if let Some(row) = self.rows.get(&key) {
-            let stale = head.is_some_and(|h| row.doc["head"] != h)
-                && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"));
-            if stale {
-                return historical.or_else(|| self.link(&key).cloned());
-            }
-        }
         if closes {
             self.closed.insert(key.clone());
+            self.pending_ready.remove(&key);
+        } else if authoritative && let Some(h) = e.head() {
+            e.confirmed_ready = self
+                .pending_ready
+                .get_mut(&key)
+                .and_then(|heads| heads.remove(h))
+                .filter(|t| e.task().is_none_or(|named| &named == t));
         }
-        if let Some(t) = e.task().filter(|t| t.repo == repo) {
+        let head = e.head();
+        if let Some(t) = e
+            .task()
+            .or_else(|| e.confirmed_ready.clone())
+            .filter(|t| t.repo == repo)
+        {
             self.links.insert(key.clone(), t);
         }
         // A push carries the existing task onto the new head even when

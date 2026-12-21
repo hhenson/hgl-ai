@@ -1,6 +1,7 @@
 //! State is a single writer. The stream position orders all folds, including
 //! a delivery restored by unskip. There is no subscription to NOTE.
 pub mod command;
+mod delivery;
 mod fleet;
 mod pipeline;
 mod rebuild;
@@ -97,6 +98,7 @@ struct Event<'a> {
     stamp: String,
     folded: Value,
     admitted: Vec<Value>,
+    confirmed_ready: Option<Task>,
 }
 impl<'a> Event<'a> {
     fn new(m: &'a Message, at: String) -> Self {
@@ -110,6 +112,7 @@ impl<'a> Event<'a> {
             stamp: utc_stamp(m.env.time),
             folded: json!({"id":m.env.id,"place":m.place.seq}),
             admitted: Vec::new(),
+            confirmed_ready: None,
         }
     }
     fn field(&self, name: &str) -> &Value {
@@ -287,7 +290,7 @@ fn valid_turn(b: &Value) -> bool {
 }
 
 fn has_note_evidence(msg: &Message) -> bool {
-    msg.env.kind == "evt.bridge.turn"
+    matches!(msg.env.kind.as_str(), "evt.bridge.turn" | "evt.bridge.note")
         || (msg.env.kind == "evt.coordinator.decision"
             && msg.body["state"] == "applied"
             && msg.body["note"].is_object())
@@ -307,6 +310,7 @@ fn admitted_notes(
     e: &Event,
     prior: Option<&tasks::Admissions>,
     start: Option<&tasks::Admissions>,
+    deliveries: &BTreeMap<String, delivery::Delivery>,
 ) -> Option<Vec<Value>> {
     let b = e.b;
     let mut notes: Vec<_> = rows(&b["notes"])
@@ -321,6 +325,9 @@ fn admitted_notes(
     let mut ids = BTreeSet::new();
     for note in &mut notes {
         let id = text(&note["id"]).to_owned();
+        if let Some(delivery) = deliveries.get(&id) {
+            delivery.check_turn(e, note)?;
+        }
         if let Some(start) = start {
             start.get(&id)?.complete(note)?;
         }
@@ -402,7 +409,7 @@ fn control_name(parts: &Value) -> Option<&str> {
         .filter(|_| parts["kind"] == "control")
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Recipient {
     name: Option<String>,
     parts: Option<String>,
@@ -461,6 +468,7 @@ struct Picture {
     note_places: BTreeMap<u64, String>,
     inbox: BTreeMap<String, (TurnKey, tasks::NoteEvidence)>,
     recipients: BTreeMap<String, Recipient>,
+    deliveries: BTreeMap<String, delivery::Delivery>,
     turn_starts: BTreeMap<TurnKey, tasks::Admissions>,
     table: pipeline::Table,
     fleet: fleet::Fleet,
@@ -473,6 +481,10 @@ fn turn_key(e: &Event) -> TurnKey {
 
 impl Picture {
     fn admissions(&self, e: &Event) -> Option<Vec<Value>> {
+        if e.kind == "evt.bridge.note" {
+            self.notice(e)?;
+            return Some(Vec::new());
+        }
         let task = e.task();
         let prior = task
             .as_ref()
@@ -486,7 +498,12 @@ impl Picture {
             }
             vec![note]
         } else {
-            admitted_notes(e, prior, self.turn_starts.get(&turn_key(e)))?
+            admitted_notes(
+                e,
+                prior,
+                self.turn_starts.get(&turn_key(e)),
+                &self.deliveries,
+            )?
         };
         // NOTE has one stream across all tasks. An ID can be admitted
         // before its place is known, so check both identities independently.
@@ -509,12 +526,21 @@ impl Picture {
                 return None;
             }
             let kind = text(&note["kind"]);
+            let delivery = self.deliveries.get(id);
+            let decision = e.kind == "evt.coordinator.decision";
+            if decision && let Some(delivery) = delivery {
+                delivery.check_decision(e, kind)?;
+            }
             if kind.is_empty() || directed(kind) {
                 let recipient = Recipient::read(e, note)?;
-                if self
-                    .recipients
-                    .get(id)
-                    .is_some_and(|known| !known.agrees(&recipient))
+                if decision && delivery.is_some_and(|d| !d.origin.agrees(&recipient)) {
+                    return None;
+                }
+                if (decision || !delivery.is_some_and(|d| d.moved))
+                    && self
+                        .recipients
+                        .get(id)
+                        .is_some_and(|known| !known.agrees(&recipient))
                 {
                     return None;
                 }
@@ -554,6 +580,15 @@ impl Picture {
                 self.note_places.insert(seq, id.into());
             }
             let kind = text(&note["kind"]);
+            if e.kind == "evt.bridge.turn"
+                && let Some(delivery) = self.deliveries.get_mut(id)
+            {
+                delivery.turn = Some(text(&e.b["id"]).into());
+                if delivery.moved {
+                    // The original decision still names the source seat.
+                    continue;
+                }
+            }
             if (kind.is_empty() || directed(kind))
                 && let Some(recipient) = Recipient::read(e, note)
             {
@@ -627,7 +662,12 @@ impl Picture {
                 self.fleet.skip(e, aside.place.seq, aside.message);
             }
         }
-        if has_note_evidence(e.msg) {
+        if e.kind == "evt.bridge.note" {
+            let Some(delivery) = self.notice(e) else {
+                return Ok(false);
+            };
+            self.deliveries.insert(text(&e.b["note"]).into(), delivery);
+        } else if has_note_evidence(e.msg) {
             // Earlier evidence may become visible on out-of-order replay.
             // Reject contradictions before changing either the seat or task.
             let Some(notes) = self.admissions(e) else {
@@ -675,6 +715,17 @@ impl Picture {
             | "evt.builder.not_run"
             | "evt.tester.verdict"
             | "evt.tester.not_run" => {
+                // A not-run attempt is no longer running. An explicit
+                // replacement still identifies its outstanding work wait
+                // even if neither a PR nor a base commit was supplied.
+                if let Some(id) = e.b["replaces"].as_str() {
+                    let repo = e.about["repo"].as_str().or(e.b["repo"].as_str());
+                    for (t, work) in &self.work {
+                        if repo == Some(t.repo.as_str()) && work.waiting_on(e.unit, id) {
+                            tasks.insert(t.clone());
+                        }
+                    }
+                }
                 for id in [&e.b["id"], &e.b["replaces"]]
                     .into_iter()
                     .filter_map(Value::as_str)
