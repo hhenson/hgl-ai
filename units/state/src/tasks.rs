@@ -89,10 +89,6 @@ impl NoteEvidence {
         }
         Some(())
     }
-
-    pub(super) fn place(&self) -> Option<u64> {
-        self.seq
-    }
 }
 
 #[derive(Default)]

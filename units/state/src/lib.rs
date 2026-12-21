@@ -387,6 +387,50 @@ fn admitted_notes(
     Some(notes)
 }
 
+// The old seat name and v3 seat parts are separate identifiers. A turn
+// can supply both, but only like representations can be compared.
+#[derive(Default)]
+struct Recipient {
+    name: Option<String>,
+    parts: Option<String>,
+}
+
+impl Recipient {
+    fn read(e: &Event, note: &Value) -> Option<Self> {
+        let (name, parts) = if e.kind == "evt.coordinator.decision" {
+            (e.b["to"].as_str(), &e.b["worker"])
+        } else {
+            let legacy = e.msg.env.seat.as_deref();
+            let to = &note["to"];
+            let seat = &e.b["seat"];
+            if (to.is_object() && fleet::address(to) != fleet::address(seat))
+                || (to.is_string() && legacy.is_some_and(|s| to != s))
+            {
+                return None;
+            }
+            (to.as_str().or(legacy), seat)
+        };
+        Some(Self {
+            name: name.map(str::to_owned),
+            parts: parts.is_object().then(|| fleet::address(parts)),
+        })
+    }
+
+    fn agrees(&self, other: &Self) -> bool {
+        self.name
+            .as_ref()
+            .zip(other.name.as_ref())
+            .is_none_or(|(a, b)| a == b)
+            && self
+                .parts
+                .as_ref()
+                .zip(other.parts.as_ref())
+                .is_none_or(|(a, b)| a == b)
+    }
+}
+
+type TurnKey = (String, String);
+
 #[derive(Default)]
 struct Picture {
     through: u64,
@@ -398,13 +442,15 @@ struct Picture {
     work: BTreeMap<Task, tasks::Work>,
     note_tasks: BTreeMap<String, Task>,
     note_places: BTreeMap<u64, String>,
-    turn_starts: BTreeMap<(String, String), tasks::Admissions>,
+    inbox: BTreeMap<String, (TurnKey, tasks::NoteEvidence)>,
+    recipients: BTreeMap<String, Recipient>,
+    turn_starts: BTreeMap<TurnKey, tasks::Admissions>,
     table: pipeline::Table,
     fleet: fleet::Fleet,
     threads: BTreeMap<Task, thread::Thread>,
     running: BTreeMap<(String, String), Task>,
 }
-fn turn_key(e: &Event) -> (String, String) {
+fn turn_key(e: &Event) -> TurnKey {
     (fleet::address(&e.b["seat"]), text(&e.b["id"]).into())
 }
 
@@ -413,9 +459,9 @@ impl Picture {
         let task = e.task();
         let prior = task
             .as_ref()
-            .and_then(|task| self.work.get(task))
+            .and_then(|t| self.work.get(t))
             .map(|work| &work.evidence);
-        let notes = if e.kind == "evt.coordinator.decision" {
+        let mut notes = if e.kind == "evt.coordinator.decision" {
             let mut note = pick(&e.b["note"], &["id", "seq"]);
             note["kind"] = e.b["action"].clone();
             if let Some(known) = prior.and_then(|p| p.get(text(&note["id"]))) {
@@ -428,12 +474,32 @@ impl Picture {
         // NOTE has one stream across all tasks. An ID can be admitted
         // before its place is known, so check both identities independently.
         let mut places = BTreeSet::new();
-        for note in &notes {
+        for note in &mut notes {
+            // Only the matching seat and turn can complete inbox evidence.
+            // An unrelated end must not borrow the original admissions.
+            if let Some((key, evidence)) = self.inbox.get(text(&note["id"])) {
+                if task.is_some() || *key != turn_key(e) {
+                    return None;
+                }
+                evidence.complete(note)?;
+            }
             let id = text(&note["id"]);
-            if let Some(task) = &task
-                && self.note_tasks.get(id).is_some_and(|owner| owner != task)
+            if self
+                .note_tasks
+                .get(id)
+                .is_some_and(|owner| Some(owner) != task.as_ref())
             {
                 return None;
+            }
+            if matches!(text(&note["kind"]), "assign" | "sendback" | "") {
+                let recipient = Recipient::read(e, note)?;
+                if self
+                    .recipients
+                    .get(id)
+                    .is_some_and(|known| !known.agrees(&recipient))
+                {
+                    return None;
+                }
             }
             if let Some(seq) = note["seq"].as_u64()
                 && (!places.insert(seq)
@@ -443,6 +509,44 @@ impl Picture {
             }
         }
         Some(notes)
+    }
+
+    fn reserve_notes(&mut self, e: &Event) {
+        let task = e.task();
+        for note in &e.admitted {
+            let id = text(&note["id"]);
+            if let Some(t) = &task {
+                // Only the task fold knows which binding admitted this NOTE.
+                if !self
+                    .work
+                    .get(t)
+                    .is_some_and(|w| w.evidence.contains_key(id))
+                {
+                    continue;
+                }
+                self.note_tasks.insert(id.into(), t.clone());
+            } else {
+                self.inbox
+                    .entry(id.into())
+                    .or_insert_with(|| (turn_key(e), tasks::NoteEvidence::default()))
+                    .1
+                    .observe(note, text(&note["kind"]), true);
+            }
+            if let Some(seq) = note["seq"].as_u64() {
+                self.note_places.insert(seq, id.into());
+            }
+            if matches!(text(&note["kind"]), "assign" | "sendback" | "")
+                && let Some(recipient) = Recipient::read(e, note)
+            {
+                let known = self.recipients.entry(id.into()).or_default();
+                if let Some(name) = recipient.name {
+                    known.name = Some(name);
+                }
+                if let Some(parts) = recipient.parts {
+                    known.parts = Some(parts);
+                }
+            }
+        }
     }
 
     // Retain the start for this seat and turn, including taskless inboxes.
@@ -571,19 +675,6 @@ impl Picture {
         for t in tasks {
             let work = self.work.entry(t.clone()).or_default();
             work.fold(&t, e, &self.fleet, &self.table, &mut changes);
-            // Record only evidence accepted by the task fold. A displaced
-            // binding must not reserve a NOTE for its old worker.
-            if !e.admitted.is_empty() && e.task().as_ref() == Some(&t) {
-                for note in &e.admitted {
-                    let id = text(&note["id"]);
-                    if let Some(evidence) = work.evidence.get(id) {
-                        self.note_tasks.insert(id.into(), t.clone());
-                        if let Some(seq) = evidence.place() {
-                            self.note_places.insert(seq, id.into());
-                        }
-                    }
-                }
-            }
             if matches!(
                 e.kind,
                 "evt.forge.issue" | "evt.forge.comment" | "evt.forge.review"
@@ -593,6 +684,9 @@ impl Picture {
                     .or_default()
                     .fold(&t, e, &mut changes);
             }
+        }
+        if !e.admitted.is_empty() && self.fleet.current(e) {
+            self.reserve_notes(e);
         }
         for (key, doc) in changes {
             let kind = key.split('.').nth(2).context("invalid projection key")?;
@@ -790,10 +884,13 @@ async fn repair_partial(
     picture: &mut Picture,
     excluded: &BTreeMap<String, Value>,
 ) -> Result<()> {
-    let Some(last_excluded) = excluded.values().max_by_key(|v| v["place"].as_u64()) else {
-        return Ok(());
-    };
+    let last_excluded = excluded.values().max_by_key(|v| v["place"].as_u64());
     for kind in ["thread", "timeline", "task", "pr", "seat", "host", "unit"] {
+        // A more precise PR link can move a review and its comments even
+        // when no event was skipped. Retire obsolete parts in the same pass.
+        if last_excluded.is_none() && !matches!(kind, "thread" | "timeline") {
+            continue;
+        }
         for key in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
             if picture.docs.contains_key(&key) {
                 continue;
@@ -813,7 +910,7 @@ async fn repair_partial(
             {
                 continue;
             }
-            let folded = excluded.get(id).unwrap_or(last_excluded);
+            let folded = excluded.get(id).or(last_excluded).unwrap_or(previous);
             let mut v = pick(
                 &old.value,
                 match kind {
@@ -925,8 +1022,7 @@ impl Projector {
                 if created
                     && msg.place.seq > p.through
                     && disposition(msg).is_none()
-                    && !(e.task().is_some()
-                        && e.pr().is_some_and(|k| p.table.orphans.contains(&k))) =>
+                    && !p.table.needs_discovery(&e) =>
             {
                 ensure!(
                     p.fold(hub, &mut e).await?,

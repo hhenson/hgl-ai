@@ -15,7 +15,8 @@ pub struct Table {
     comment_tasks: BTreeMap<((String, u64), u64), Task>,
     heads: Heads,
     closed: BTreeSet<(String, u64)>,
-    pub orphans: BTreeSet<(String, u64)>,
+    orphans: BTreeSet<(String, u64)>,
+    unresolved_heads: BTreeSet<((String, u64), String)>,
 }
 #[derive(Default)]
 struct Row {
@@ -42,6 +43,7 @@ fn names_head(e: &Event) -> bool {
             "pull-request-read"
                 | "pull-request-synchronized"
                 | "pull-request-opened"
+                | "pull-request-closed"
                 | "pull-request-merged"
         )
 }
@@ -81,8 +83,10 @@ impl Heads {
         if repeated && e.b["files"].is_array() {
             return false;
         }
-        if matches!(action, "pull-request-opened" | "pull-request-merged")
-            || e.kind == "evt.lander.landed"
+        if matches!(
+            action,
+            "pull-request-opened" | "pull-request-merged" | "pull-request-read"
+        ) || e.kind == "evt.lander.landed"
         {
             self.unmerged.remove(key);
         }
@@ -92,6 +96,13 @@ impl Heads {
     }
 }
 impl Table {
+    pub fn needs_discovery(&self, e: &Event) -> bool {
+        let Some(key) = e.pr() else { return false };
+        e.task().is_some()
+            && (self.orphans.contains(&key)
+                || e.head()
+                    .is_some_and(|h| self.unresolved_heads.contains(&(key, h.into()))))
+    }
     // A link can arrive after comments or reviews. Discover it before
     // replay, subject to the same forge head that was known at its place.
     pub fn discover(&mut self, e: &Event, heads: &mut Heads) {
@@ -134,6 +145,15 @@ impl Table {
             .or_else(|| self.links.get(key))
             .or_else(|| head.as_ref().and_then(|k| self.first_head_link.get(k)))
             .cloned();
+        // A review joined only by PR number can still acquire an exact
+        // head link later. Resolve it again even after the PR has an owner.
+        if history.is_none()
+            && e.task().is_none()
+            && matches!(e.kind, "evt.forge.review" | "evt.forge.comment")
+            && let Some(head) = head
+        {
+            self.unresolved_heads.insert(head);
+        }
         let owner = || {
             e.task()
                 .or_else(|| history.clone())
@@ -205,6 +225,10 @@ impl Table {
                 // Picture folds the named task. Reconcile the displaced
                 // task's current PR from the actual row, even without discovery.
                 Task::read(&self.rows.get(key)?.doc["task"])
+            } else if e.kind == "evt.forge.pr" && names_head(e) {
+                // A push back to a previous commit still follows the
+                // current PR owner, regardless of the old head's history.
+                None
             } else {
                 self.historical_task(key, e)
             }
@@ -233,13 +257,15 @@ impl Table {
         let pr = key.1;
         let head = e.head();
         let action = forge_action(e);
-        // A second opened event can supply comparison files after merge.
-        let opens =
-            action == "pull-request-opened" && !self.rows.get(&key).is_some_and(|row| row.merged);
-        let closes = matches!(action, "pull-request-closed" | "pull-request-merged")
+        // An open snapshot can confirm a same-head reopen after a file
+        // comparison. Neither it nor a late close can undo a merge.
+        let was_closed = self.closed.contains(&key);
+        let merged = self.rows.get(&key).is_some_and(|row| row.merged);
+        let opens = !merged
+            && (action == "pull-request-opened" || (was_closed && action == "pull-request-read"));
+        let closes = (!merged && matches!(action, "pull-request-closed" | "pull-request-merged"))
             || e.kind == "evt.lander.landed";
         let authoritative = names_head(e);
-        let was_closed = self.closed.contains(&key);
         if opens {
             self.closed.remove(&key);
         }
