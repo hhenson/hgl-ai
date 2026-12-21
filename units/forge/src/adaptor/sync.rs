@@ -10,6 +10,7 @@ use super::super::{ForgejoForge, MAX_JSON, MAX_LIST};
 use super::normalize::id;
 
 mod creation;
+pub(super) use creation::activity_position;
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
@@ -103,6 +104,7 @@ pub(super) async fn observe(
         &Progress::default(),
     )
     .await
+    .map(|rows| rows.exact)
 }
 
 // A snapshot can expose a head before the push webhook or even its
@@ -112,12 +114,28 @@ pub(super) async fn observe(
 pub(super) struct Progress {
     pub through: u64,
     pub moves: Vec<String>,
+    /// Lower bound on post-opening ref updates at the published head.
+    #[serde(default)]
+    pub updates: u64,
+    /// A live read has no signed push identity. If another observed move
+    /// overtakes it before either history advances, their eventual common
+    /// prefix cannot identify the visit. Wait for a signed synchronization.
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub needs_sync: bool,
 }
 
 enum Source {
     Hook(i64),
     Snapshot,
-    Ready,
+    Ready { moved: bool },
+}
+
+#[derive(Default)]
+struct PushRows {
+    exact: Vec<(u64, String)>,
+    updates: u64,
 }
 
 // A snapshot can retire older deliveries without asserting which visit
@@ -131,22 +149,25 @@ pub(super) async fn visible_push(
     pushes(repo, pr, pull, Source::Snapshot, progress)
         .await
         .ok()?
+        .exact
         .pop()
         .map(|(id, _)| id)
 }
 
-// Binding a synchronization also requires evidence of the exact visit.
-pub(super) async fn current_push(
+// Both supplements and moves need the same ordering evidence. Only a
+// move requires an unused push and a strictly newer branch position.
+pub(super) async fn ready_position(
     repo: &ForgejoForge,
     pr: u64,
     pull: &Value,
     progress: &Progress,
-) -> Result<u64, StatusCode> {
-    let (push, _) = pushes(repo, pr, pull, Source::Ready, progress)
-        .await?
-        .pop()
-        .ok_or(UPSTREAM)?;
-    Ok(push)
+    moved: bool,
+) -> Result<(Option<u64>, u64), StatusCode> {
+    if progress.needs_sync {
+        return Err(UPSTREAM);
+    }
+    let mut rows = pushes(repo, pr, pull, Source::Ready { moved }, progress).await?;
+    Ok((rows.exact.pop().map(|(id, _)| id), rows.updates))
 }
 
 async fn pushes(
@@ -155,7 +176,7 @@ async fn pushes(
     pull: &Value,
     source: Source,
     progress: &Progress,
-) -> Result<Vec<(u64, String)>, StatusCode> {
+) -> Result<PushRows, StatusCode> {
     let revision = date(&pull["updated_at"]).ok_or(BAD)?;
     let head = sha(&pull["head"]["sha"]).ok_or(BAD)?;
     let opener = actor(&pull["user"]).ok_or(BAD)?;
@@ -199,7 +220,7 @@ async fn pushes(
         if push.is_force_push && push.commit_ids.len() != 2 {
             return Err(UPSTREAM);
         }
-        if matches!(source, Source::Ready) {
+        if matches!(source, Source::Ready { .. }) {
             targets.push(push.commit_ids.last().cloned());
         }
         if row_id > progress.through
@@ -235,10 +256,25 @@ async fn pushes(
     // branch lookup and may already reflect a concurrent push. An omitted
     // target in or beyond the latest matching second leaves this delivery
     // unresolved, even when an older push happened to name the same head.
+    if !pending.is_empty() {
+        return Err(UPSTREAM);
+    }
+    if let Source::Ready { moved } = source {
+        let updates = creation::prove_current(repo, &api, pr, opener, pull, &targets).await?;
+        if updates < progress.updates || (moved && updates == progress.updates) {
+            return Err(UPSTREAM);
+        }
+        match latest {
+            None if updates == 0 && progress.through == 0 => {}
+            Some((id, true)) if id > progress.through || (!moved && id == progress.through) => {}
+            _ => return Err(UPSTREAM),
+        }
+        return Ok(PushRows { exact, updates });
+    }
     let Some((last, true)) = latest else {
         return Err(UPSTREAM);
     };
-    if last <= progress.through || !pending.is_empty() {
+    if last <= progress.through {
         return Err(UPSTREAM);
     }
     // Ready already verified the order across all authors and the
@@ -246,16 +282,13 @@ async fn pushes(
     if matches!(source, Source::Hook(_)) && latest_omitted >= latest_exact {
         return Err(UPSTREAM);
     }
-    if matches!(source, Source::Ready) {
-        creation::prove_current(repo, &api, pr, opener, pull, &targets).await?;
-    }
     if first_by_opener == Some(last) {
         // Opening snapshots and genuine first pushes have the same timeline
         // shape. Corroborate a real ref update using the repository feed.
         creation::prove_first_push(repo, &api, pr, opener, pull, head).await?;
         exact.push((last, head.to_owned()));
     }
-    Ok(exact)
+    Ok(PushRows { exact, updates: 0 })
 }
 
 fn actor(value: &Value) -> Option<i64> {

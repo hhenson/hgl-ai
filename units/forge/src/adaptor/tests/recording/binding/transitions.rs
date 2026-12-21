@@ -37,6 +37,7 @@ fn snapshots(bus: &MemoryHub) -> Vec<Message> {
 #[tokio::test(start_paused = true)]
 async fn delayed_webhook_cannot_replay_a_ready_push_after_another_move() {
     let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().first_push();
     let next = at(&ingress, &state, NEXT);
     let delayed = sync_hook(&state);
     assert_eq!(apply(&ingress, &next).await, Handled::Done);
@@ -60,6 +61,7 @@ async fn delayed_webhook_cannot_replay_a_ready_push_after_another_move() {
 #[tokio::test(start_paused = true)]
 async fn webhook_first_still_allows_ready_to_supply_the_comparison() {
     let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().first_push();
     let next = at(&ingress, &state, NEXT);
     delivery(&ingress, sync_hook(&state)).await.unwrap();
     assert_eq!(apply(&ingress, &next).await, Handled::Done);
@@ -78,6 +80,7 @@ async fn webhook_first_still_allows_ready_to_supply_the_comparison() {
 async fn returning_head_waits_for_a_new_push_after_a_live_read() {
     for webhook in [false, true] {
         let (bus, state, ingress) = opened().await;
+        state.lock().unwrap().first_push();
         let next = at(&ingress, &state, NEXT);
         if webhook {
             delivery(&ingress, sync_hook(&state)).await.unwrap();
@@ -108,6 +111,7 @@ async fn returning_head_waits_for_a_new_push_after_a_live_read() {
 #[tokio::test(start_paused = true)]
 async fn ordered_ready_can_pass_an_earlier_empty_range_in_the_same_second() {
     let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().first_push();
     let next = at(&ingress, &state, NEXT);
     let mut empty = push(82, HEAD);
     empty["body"] = json!(json!({"is_force_push":false,"commit_ids":[]}).to_string());
@@ -145,6 +149,9 @@ async fn expired_legacy_opening_distinguishes_a_supplement_from_a_move() {
             // even when the checked branch hasn't moved.
             state.lock().unwrap().pulls[1]["mergeable"] = json!(true);
         }
+        if head == NEXT {
+            state.lock().unwrap().first_push();
+        }
         let msg = at(&restarted, &state, head);
         assert_eq!(apply(&restarted, &msg).await, Handled::Done);
         let events = snapshots(&bus);
@@ -163,6 +170,7 @@ async fn unseen_older_push_cannot_follow_a_newer_published_push() {
     const THIRD: &str = "dddddddddddddddddddddddddddddddddddddddd";
     for repeated in [false, true] {
         let (bus, state, ingress) = opened().await;
+        state.lock().unwrap().first_push();
         let next = at(&ingress, &state, NEXT);
         let delayed = sync_hook(&state);
         let mut rows = vec![push(81, HEAD), push(82, NEXT)];
@@ -217,6 +225,7 @@ async fn live_reads_without_push_receipts_still_require_a_new_return() {
 
 async fn live_return(earlier_visit: bool) {
     let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().first_push();
     let mut rows = vec![push(81, HEAD), push(82, NEXT)];
     if earlier_visit {
         // Even a complete older B/A pair cannot stand in for the pair
@@ -226,13 +235,17 @@ async fn live_return(earlier_visit: bool) {
     }
     state.lock().unwrap().timeline = json!(rows);
     for head in [NEXT, HEAD] {
+        if head == HEAD {
+            // The activity feed sees the return before the PR timeline.
+            state.lock().unwrap().ref_updates.push(HEAD);
+        }
         at(&ingress, &state, head);
         ingress.reconcile().await.unwrap();
     }
     let before = bus.stored().len();
     let restarted = start(&bus, &state);
     let again = at(&restarted, &state, NEXT);
-    state.lock().unwrap().ref_updates.extend([HEAD, NEXT]);
+    state.lock().unwrap().ref_updates.push(NEXT);
     assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
     assert_eq!(bus.stored().len(), before);
     let id = if earlier_visit { 86 } else { 84 };
@@ -250,11 +263,12 @@ async fn a_lagging_timeline_must_account_for_intervening_live_moves_in_order() {
     let (bus, state, ingress) = opened().await;
     state.lock().unwrap().timeline = json!([]);
     for head in [NEXT, HEAD] {
+        state.lock().unwrap().ref_updates.push(head);
         at(&ingress, &state, head);
         ingress.reconcile().await.unwrap();
     }
     let again = at(&ingress, &state, NEXT);
-    state.lock().unwrap().ref_updates.extend([HEAD, NEXT]);
+    state.lock().unwrap().ref_updates.push(NEXT);
     state.lock().unwrap().timeline = json!([push(81, HEAD), push(82, NEXT)]);
     assert!(matches!(apply(&ingress, &again).await, Handled::Stuck(_)));
     state.lock().unwrap().timeline = json!([
@@ -270,6 +284,7 @@ async fn a_lagging_timeline_must_account_for_intervening_live_moves_in_order() {
 #[tokio::test(start_paused = true)]
 async fn same_head_ready_retires_unseen_intervening_pushes() {
     let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().first_push();
     at(&ingress, &state, NEXT);
     let delayed = sync_hook(&state);
     let mut back = push(83, HEAD);
@@ -306,6 +321,7 @@ async fn partial_timeline_matching_an_earlier_visit_cannot_bind_the_return() {
         f.ref_updates = [NEXT, HEAD].into_iter().cycle().take(live - 81).collect();
         f.timeline = json!(&rows[..visible - 80]);
     };
+    expose(82, 82);
     assert_eq!(
         apply(&ingress, &at(&ingress, &state, NEXT)).await,
         Handled::Done
@@ -338,6 +354,7 @@ async fn partial_timeline_matching_an_earlier_visit_cannot_bind_the_return() {
 #[tokio::test(start_paused = true)]
 async fn ready_waits_for_a_consistent_branch_history_across_activity_pages() {
     let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().first_push();
     let next = at(&ingress, &state, NEXT);
     let before = bus.stored().len();
     // An opening without any later ref activity, and then an update
@@ -350,4 +367,118 @@ async fn ready_waits_for_a_consistent_branch_history_across_activity_pages() {
     state.lock().unwrap().ref_updates = vec![NEXT];
     assert_eq!(apply(&ingress, &next).await, Handled::Done);
     assert_eq!(snapshots(&bus).last().unwrap().body["push"], 82);
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_head_ready_waits_for_the_missing_return_before_retiring_older_hooks() {
+    let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().first_push();
+    at(&ingress, &state, NEXT);
+    let delayed = sync_hook(&state);
+    let fresh = at(&ingress, &state, HEAD);
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline = json!([push(81, HEAD), push(82, NEXT)]);
+        f.ref_updates = vec![NEXT, HEAD];
+    }
+    let before = bus.stored().len();
+    assert!(matches!(apply(&ingress, &fresh).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    let mut back = push(83, HEAD);
+    back["user"]["id"] = json!(9);
+    state.lock().unwrap().timeline = json!([push(81, HEAD), push(82, NEXT), back]);
+    assert_eq!(apply(&ingress, &fresh).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["whole"], true);
+    let before = bus.stored().len();
+    delivery(&start(&bus, &state), delayed).await.unwrap();
+    assert_eq!(bus.stored().len(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn matching_lagging_histories_cannot_reuse_an_earlier_live_visit() {
+    for activity_at_a in [84, 85, 86, 87] {
+        let (bus, state, ingress) = opened().await;
+        let expose = |activity: usize, timeline: usize| {
+            let mut f = state.lock().unwrap();
+            f.ref_updates = [NEXT, HEAD]
+                .into_iter()
+                .cycle()
+                .take(activity - 81)
+                .collect();
+            f.timeline = json!(
+                (81..=timeline as u64)
+                    .map(|id| push(id, if id % 2 == 0 { NEXT } else { HEAD }))
+                    .collect::<Vec<_>>()
+            );
+        };
+        for (id, head) in [(82, NEXT), (83, HEAD)] {
+            expose(id, id);
+            assert_eq!(
+                apply(&ingress, &at(&ingress, &state, head)).await,
+                Handled::Done
+            );
+        }
+        for (activity, head) in [(activity_at_a.min(86), NEXT), (activity_at_a, HEAD)] {
+            expose(activity, 84);
+            at(&ingress, &state, head);
+            ingress.reconcile().await.unwrap();
+        }
+        let stale = signed(
+            "pull_request",
+            json!({"repository":{"full_name":REPO}, "action":"synchronized",
+                "sender":{"id":9}, "pull_request":state.lock().unwrap().pulls[1]}),
+        );
+        let restarted = start(&bus, &state);
+        let again = at(&restarted, &state, NEXT);
+        expose(86, 86);
+        let before = bus.stored().len();
+        assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+        assert_eq!(bus.stored().len(), before);
+        expose(88, 88);
+        state.lock().unwrap().timeline[6]["user"]["id"] = json!(9);
+        if activity_at_a < 87 {
+            // Both histories missed the live reversal. Extra rows with
+            // the same alternating heads cannot identify it retrospectively.
+            assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+            assert_eq!(bus.stored().len(), before);
+            // A hook for A cannot establish the live B. Another scan
+            // must not spend the push that the resolving hook needs.
+            delivery(&restarted, stale).await.unwrap();
+            restarted.reconcile().await.unwrap();
+            assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+            delivery(&restarted, sync_hook(&state)).await.unwrap();
+            assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
+            assert_eq!(apply(&restarted, &again).await, Handled::Done);
+            let events = snapshots(&bus);
+            let supplement = events.last().unwrap();
+            assert_eq!(supplement.body["kind"], "pull-request-opened");
+            assert_eq!(supplement.body["whole"], true);
+            continue;
+        }
+        assert_eq!(apply(&restarted, &again).await, Handled::Done);
+        assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_hook_cannot_move_a_bound_cursor_away_from_the_live_head() {
+    let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().first_push();
+    at(&ingress, &state, NEXT);
+    let delayed = sync_hook(&state);
+    at(&ingress, &state, HEAD);
+    // The original Ready predates both pushes. No newer Ready or
+    // intervening live read supplies a timeline watermark.
+    let mut back = push(83, HEAD);
+    back["user"]["id"] = json!(9);
+    state.lock().unwrap().timeline = json!([push(81, HEAD), push(82, NEXT), back]);
+    state.lock().unwrap().ref_updates.push(HEAD);
+    let before = bus.stored().len();
+    delivery(&start(&bus, &state), delayed).await.unwrap();
+    assert_eq!(bus.stored().len(), before);
+    assert!(
+        bus.writes()
+            .iter()
+            .any(|w| w.value["historical_push"] == 82)
+    );
 }

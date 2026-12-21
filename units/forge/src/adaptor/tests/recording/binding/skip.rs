@@ -217,7 +217,7 @@ async fn unskip_binds_only_the_latest_proved_push_once_after_publish_failure() {
         f.head = NEXT;
         f.pulls[1]["head"]["sha"] = json!(NEXT);
         f.timeline = json!([push(82, NEXT), push(83, HEAD)]);
-        f.ref_updates.extend([HEAD, NEXT]);
+        f.ref_updates = vec![NEXT, HEAD, NEXT];
     }
     let mut moved = ready_note(&ingress);
     moved.env.about.as_mut().unwrap().head = Some(NEXT.into());
@@ -461,6 +461,7 @@ async fn replay_committed_unskip(change: &str) {
             let mut f = state.lock().unwrap();
             f.head = NEXT;
             f.pulls[1]["head"]["sha"] = json!(NEXT);
+            f.first_push();
         }
         let mut restarted = start(&bus, &state);
         reconfigure(&mut restarted, change);

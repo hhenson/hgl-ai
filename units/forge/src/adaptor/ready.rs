@@ -484,21 +484,28 @@ async fn apply(
             .await
             .map_err(|_| retry())?;
     }
-    let fact = if let Some(progress) = record::ready_progress(hub, name, number, &pull)
+    let (moved, progress) = record::ready_progress(hub, name, number, &pull)
         .await
-        .map_err(|_| retry())?
-    {
-        let push = sync::current_push(repo, number, &pull, &progress)
-            .await
-            .map_err(|_| retry())?;
-        ForgeFact::PullRequestSynchronized { push }
+        .map_err(|_| retry())?;
+    let (position, updates) = sync::ready_position(repo, number, &pull, &progress, moved)
+        .await
+        .map_err(|_| retry())?;
+    let fact = if moved {
+        ForgeFact::PullRequestSynchronized {
+            push: position.ok_or_else(retry)?,
+        }
     } else {
         ForgeFact::PullRequestOpened
     };
     let mut snapshot = fact
         .into_event(name, Some(number), Some(head))
         .map_err(|_| retry())?;
-    snapshot.binding = Some(Binding { issue, files });
+    snapshot.binding = Some(Binding {
+        issue,
+        files,
+        position,
+        updates,
+    });
     // Include the current labels and thread count in the same ordered batch.
     let payload = json!({"pull_request":pull});
     let events = ingress

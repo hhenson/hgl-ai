@@ -103,13 +103,18 @@ an opening for a new PR or a supplement at the same head. A head move
 requires a synchronized event with the latest verified timeline push ID.
 Ready and signed webhooks share the push receipt. A return to an older
 head needs a new push ID. If the timeline lags the live PR, Ready retries.
-A Ready opening or supplement and a live read that moves a bound PR
-save the latest matching timeline position as a lower bound for delayed
-hooks. The adaptor records moves still missing from the timeline.
-Before binding a move, Ready checks those moves in order and matches the
-timeline against the branch updates in the repository activity feed
-since PR creation. This distinguishes repeated visits to the same SHA.
-Missing or inconsistent branch history defers the binding for retry.
+Before any Ready publication, including a same-head supplement, the
+adaptor matches the timeline to the branch updates in the repository
+activity feed since PR creation. An opening may have no push row.
+Missing or inconsistent history defers publication. The pending batch
+saves both the timeline position and the branch update count.
+
+Both histories can lag the live branch. A live head change on a bound
+PR raises the minimum update count by at least one and records any
+moves missing from the timeline. Ready must cover that count and those
+moves in order. If consecutive live changes outrun both histories, a
+later matching SHA alone cannot identify the visit. Ready waits for a
+signed synchronization at the live head, then supplies the comparison.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 
@@ -123,7 +128,8 @@ same batch when the corresponding label subscription is enabled.
 Comment edits supersede creation and a delete receipt
 prevents resurrection. A same-repository sync records proved pushes at
 the signed revision followed by the current PR if it differs. If a later
-push, close or merge is already on the stream, a late push goes only in
+push, close or merge is already on the stream, or a bound cursor already
+matches the live head and a late hook names another head, the late push goes only in
 its durable `doc.forge.seen.*` receipt, with the timeline ID and original
 head. Publishing a v1 sync there would restore an obsolete head. For an
 unmerged PR, the close timeline ID distinguishes closures that share a

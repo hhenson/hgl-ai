@@ -28,7 +28,7 @@ pub(in crate::adaptor) async fn ready_progress(
     repo: &str,
     pr: u64,
     pull: &Value,
-) -> Outcome<Option<sync::Progress>> {
+) -> Outcome<(bool, sync::Progress)> {
     let head = crate::sha_at(pull, "/head/sha").ok_or(BAD)?;
     let about = About {
         repo: Some(repo.into()),
@@ -41,29 +41,25 @@ pub(in crate::adaptor) async fn ready_progress(
         .await
         .map_err(lookup_error)?
     else {
-        return Ok(None);
+        return Ok((false, sync::Progress::default()));
     };
     let cursor = last.value;
     if cursor.get("closed_head").is_some() {
-        return Ok(None);
+        return Ok((false, sync::Progress::default()));
     }
     if let Some(previous) = crate::sha_at(&cursor, "/open_head") {
-        return if previous == head {
-            Ok(None)
-        } else {
-            Ok(Some(progress(&cursor)?))
-        };
+        return Ok((previous != head, progress(&cursor)?));
     }
     // An unchanged startup scan can leave a legacy cursor in place
     // beyond stream retention. Its digest still proves an exact match.
     if cursor["value"] == open_value(&about, pull) {
-        return Ok(None);
+        return Ok((false, sync::Progress::default()));
     }
     let id = cursor["id"].as_str().ok_or(BAD)?;
     let Some(event) = hub.fetch(id).await.map_err(lookup_error)? else {
         // A different snapshot alone cannot prove a move. Require a
         // verified, unused timeline push before publishing the binding.
-        return Ok(Some(sync::Progress::default()));
+        return Ok((true, sync::Progress::default()));
     };
     let previous = event.env.about.ok_or(BAD)?;
     if event.env.sender != "forge"
@@ -73,7 +69,10 @@ pub(in crate::adaptor) async fn ready_progress(
     {
         return Err(BAD);
     }
-    Ok((previous.head.as_deref().ok_or(BAD)? != head).then(sync::Progress::default))
+    Ok((
+        previous.head.as_deref().ok_or(BAD)? != head,
+        sync::Progress::default(),
+    ))
 }
 
 pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
@@ -87,6 +86,7 @@ impl Record {
     pub(super) async fn stage_push(
         &mut self,
         hub: &dyn Hub,
+        pull: &Value,
         staged: &mut BTreeMap<String, Value>,
     ) -> Outcome<()> {
         let key = push_key(&self.about);
@@ -95,7 +95,22 @@ impl Record {
             None => last_push(hub, &key).await?.0,
         };
         let push = self.body["push"].as_u64().ok_or(BAD)?;
-        if push <= through {
+        // Both histories can have missed an entire return at the time
+        // of a Ready. A delayed delivery for another SHA cannot advance
+        // a bound cursor already at the live head, or resolve a gap that
+        // requires a signed synchronization for the current head.
+        let mut stale = push <= through;
+        if !stale
+            && self.about.issue.is_none()
+            && let Some(state) = &self.state
+            && let Some(head) = crate::sha_at(pull, "/head/sha")
+            && self.about.head.as_deref() != Some(head)
+            && let Some(cursor) = hub.doc_get(&state.key).await.map_err(lookup_error)?
+            && cursor.value.get("progress").is_some()
+        {
+            stale = cursor.value["open_head"] == head || progress(&cursor.value)?.needs_sync;
+        }
+        if stale {
             if self.about.issue.is_some() {
                 return Err(UNAVAILABLE);
             }
@@ -133,6 +148,28 @@ impl Record {
             return Ok(());
         }
         let mut seen = progress(previous)?;
+        // Even if neither feed has caught up, every observed change of
+        // head requires at least one more update. Never lose an earlier
+        // lower bound when a later read returns a shorter history.
+        if let Some(old) = crate::sha_at(previous, "/open_head")
+            && self.about.head.as_deref() != Some(old)
+        {
+            if !self.is_push() && self.about.issue.is_none() {
+                if seen.live
+                    && self.observed_updates <= seen.updates
+                    && self.observed_push.is_none()
+                {
+                    seen.needs_sync = true;
+                }
+                seen.live = true;
+            }
+            seen.updates = seen.updates.checked_add(1).ok_or(BAD)?;
+        }
+        if self.is_push() || self.about.issue.is_some() {
+            seen.live = false;
+            seen.needs_sync = false;
+        }
+        seen.updates = seen.updates.max(self.observed_updates);
         if let Some(push) = self.position() {
             seen.through = push;
             seen.moves.clear();

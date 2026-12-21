@@ -37,11 +37,8 @@ pub(super) async fn prove_current(
     opener: i64,
     pull: &Value,
     targets: &[Option<String>],
-) -> Result<(), StatusCode> {
+) -> Result<u64, StatusCode> {
     let History { initial, updates } = history(repo, api, pr, opener, pull).await?;
-    if updates.is_empty() {
-        return Err(UPSTREAM);
-    }
     // Forgejo can include an opening snapshot as the first pull_push.
     // An empty range occupies a row but supplies no target.
     let targets = match targets {
@@ -61,7 +58,28 @@ pub(super) async fn prove_current(
             return Err(UPSTREAM);
         }
     }
-    Ok(())
+    if pull["head"]["sha"] != tip {
+        return Err(UPSTREAM);
+    }
+    Ok(updates.len() as u64)
+}
+
+// The activity feed and timeline can advance at different rates. Retain
+// the activity position seen at a live read even if the timeline still
+// refers to an earlier visit or has no matching push at all.
+pub(in crate::adaptor) async fn activity_position(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+) -> Result<u64, StatusCode> {
+    let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
+    let opener = super::actor(&pull["user"]).ok_or(UPSTREAM)?;
+    let History { initial, updates } = history(repo, &api, pr, opener, pull).await?;
+    let mut tip = initial;
+    for action in &updates {
+        tip = transition(action, &tip)?;
+    }
+    Ok(updates.len() as u64)
 }
 
 fn transition(action: &Value, previous: &str) -> Result<String, StatusCode> {

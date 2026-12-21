@@ -88,6 +88,8 @@ struct Record {
     historical: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed_push: Option<u64>,
+    #[serde(default)]
+    observed_updates: u64,
     kind: String,
     id: String,
     about: About,
@@ -263,7 +265,7 @@ async fn draft(
     // Only a same-head supplement needs a separate snapshot ID per request.
     let push_id = matches!(event.forge, PullRequestSynchronized { .. })
         .then(|| digest(&(&event.id, &about, None::<&str>)));
-    if let Some(binding) = event.binding {
+    if let Some(binding) = &event.binding {
         about.issue = Some(binding.issue);
         bind_files(&mut body, &binding.files);
     }
@@ -271,7 +273,8 @@ async fn draft(
     Ok(Record {
         kind: format!("evt.forge.{kind}"),
         historical: false,
-        observed_push: None,
+        observed_push: event.binding.as_ref().and_then(|b| b.position),
+        observed_updates: event.binding.map_or(0, |b| b.updates),
         body,
         about,
         id: format!("forge-{id}"),
@@ -361,6 +364,7 @@ pub(super) fn check_binding(
         state: None,
         historical: false,
         observed_push: None,
+        observed_updates: 0,
         kind: "evt.forge.pr".into(),
         id: format!("forge-{}", digest(&head)),
         about: About {
@@ -486,7 +490,7 @@ impl Record {
             return Ok(false);
         }
         if self.is_push() {
-            self.stage_push(hub, staged).await?;
+            self.stage_push(hub, pull, staged).await?;
         }
         if let Some(state) = &self.state {
             if !immutable {
@@ -498,23 +502,22 @@ impl Record {
                         .map_err(|_| UNAVAILABLE)?
                         .map(|d| (d.value, Some(d.revision))),
                 };
-                // A same-head Ready can follow unseen moves away and
-                // back. Commit the visible lower bound with the batch
-                // so recovery never consults a later timeline.
-                if self.body["kind"] == "pull-request-opened" {
-                    let prior = last.as_ref().map(|(v, _)| v).unwrap_or(&Value::Null);
-                    if self.about.issue.is_some()
-                        || (prior.get("progress").is_some()
-                            && prior["open_head"] != pull["head"]["sha"])
-                    {
-                        self.observed_push = sync::visible_push(
-                            repo,
-                            self.about.pr.ok_or(BAD)?,
-                            pull,
-                            &order::progress(prior)?,
-                        )
-                        .await;
+                // Ready already supplied both positions from one checked
+                // observation. A plain live read can see each history at
+                // a different position. Persist both with the batch.
+                if self.body["kind"] == "pull-request-opened"
+                    && self.about.issue.is_none()
+                    && let Some((prior, Some(_))) = &last
+                    && prior.get("progress").is_some()
+                    && prior["open_head"] != pull["head"]["sha"]
+                {
+                    let pr = self.about.pr.ok_or(BAD)?;
+                    let progress = order::progress(prior)?;
+                    // Leave the resolving hook eligible for publication.
+                    if !progress.needs_sync {
+                        self.observed_push = sync::visible_push(repo, pr, pull, &progress).await;
                     }
+                    self.observed_updates = sync::activity_position(repo, pr, pull).await?;
                 }
                 if let Some((mut last, revision)) = last {
                     if !explicit && last["value"] == state.value {

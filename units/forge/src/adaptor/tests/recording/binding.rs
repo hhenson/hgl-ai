@@ -64,8 +64,8 @@ impl Default for Forge {
     fn default() -> Self {
         Self {
             pulls: vec![pull(39, "another")],
-            timeline: json!([push(81, HEAD), push(82, NEXT)]),
-            ref_updates: vec![NEXT],
+            timeline: json!([push(81, HEAD)]),
+            ref_updates: vec![],
             posts: 0,
             lose_reply: false,
             delay_commit: false,
@@ -92,6 +92,13 @@ impl Default for Forge {
 fn push(id: u64, head: &str) -> Value {
     json!({"type":"pull_push","id":id,"user":{"id":8},"created_at":DATE,
         "body":json!({"is_force_push":false,"commit_ids":[head]}).to_string()})
+}
+
+impl Forge {
+    fn first_push(&mut self) {
+        self.timeline = json!([push(81, HEAD), push(82, NEXT)]);
+        self.ref_updates = vec![NEXT];
+    }
 }
 
 fn activities(updates: &[&str]) -> Vec<Value> {
@@ -358,6 +365,7 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
         let mut f = state.lock().unwrap();
         f.head = NEXT;
         f.pulls[1]["head"]["sha"] = json!(NEXT);
+        f.first_push();
         f.path = "units/demo/src/new.rs";
     }
     let restarted = start(&bus, &state);
