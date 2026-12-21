@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     build::{BuildStatus, Summary, Trigger},
-    recipe::{Need, Recipe},
+    recipe::{Need, Recipe, RecipeError, Step},
     request::{missing_hgraph_tag, missing_sdk},
 };
 
@@ -14,11 +14,42 @@ pub struct Plan {
     pub measurement: bool,
     pub arch: Option<String>,
     pub without: Option<String>,
-    /// The lane prepends these SDK-free checks to an applicable unit plan.
-    pub generated_checks: bool,
+    /// SDK-free checks the lane generates for this request, separate from
+    /// any recipe declarations that happen to use the same names.
+    pub generated_checks: Vec<String>,
     /// Only one recipe was available to check omission approvals.
     pub pending_omissions: bool,
 }
+
+impl Plan {
+    pub(crate) fn declared_steps<'a>(
+        &self,
+        recipe: &'a Recipe,
+        platform: Platform,
+        arch: Option<&str>,
+    ) -> Result<Vec<&'a Step>, RecipeError> {
+        let Some(only) = &self.steps else {
+            return recipe.plan(platform, None);
+        };
+        if !only.iter().any(|name| self.generated_checks.contains(name)) {
+            return recipe.plan(platform, Some(only));
+        }
+        // A generated name is valid without a declaration. Where a declared
+        // step does apply, keep its CPU and SDK requirements in the plan.
+        let names: Vec<_> = only
+            .iter()
+            .filter(|name| {
+                !self.generated_checks.contains(name)
+                    || recipe.steps.iter().any(|step| {
+                        step.name == name.as_str() && step.applies(platform) && step.on_arch(arch)
+                    })
+            })
+            .cloned()
+            .collect();
+        recipe.plan(platform, Some(&names))
+    }
+}
+
 pub fn serves_hgraph_tag(b: &BuilderRecord, tag: &str) -> bool {
     b.provisions.contains("hgraph-sdks")
         || b.hgraph_sdk_tags
@@ -43,7 +74,7 @@ pub fn summary_missing_sdks(s: &Summary) -> BTreeSet<String> {
 /// refuses needs nothing: the builder refuses the job itself.
 pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
     use crate::build::StepSelection;
-    let Ok(steps) = recipe.plan(platform, job.steps.as_deref()) else {
+    let Ok(steps) = job.declared_steps(recipe, platform, job.arch.as_deref()) else {
         return SdkNeeds::default();
     };
     let steps: Vec<_> = steps
@@ -107,7 +138,7 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     if job.measurement && !b.measurement_jobs {
         return false;
     }
-    let Ok(steps) = recipe.plan(b.platform, job.steps.as_deref()) else {
+    let Ok(steps) = job.declared_steps(recipe, b.platform, b.arch.as_deref()) else {
         return false;
     };
     let trigger = job.trigger.clone();
@@ -115,14 +146,15 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
         return false;
     }
     // The lane requires an applicable unit step before adding checks.
-    if job.generated_checks
-        && !recipe.steps.iter().any(|s| {
-            !crate::lane::reserved_check(s) && s.applies(b.platform) && s.on_arch(b.arch.as_deref())
-        })
+    if !job.generated_checks.is_empty()
+        && !recipe
+            .steps
+            .iter()
+            .any(|s| s.applies(b.platform) && s.on_arch(b.arch.as_deref()))
     {
         return false;
     }
-    let mut any = false;
+    let mut any = !job.generated_checks.is_empty();
     let steps = steps
         .into_iter()
         .filter(|s| s.on_arch(b.arch.as_deref()))

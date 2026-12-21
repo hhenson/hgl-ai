@@ -991,6 +991,7 @@ mod execution {
         let recipe = format!(
             "{}needs=['sdk:compiler']\n\
              [[step]]\nname='x86-only'\narch=['x86_64']\nrun='true'\n\
+             [[step]]\nname='checks-lint'\narch=['x86_64']\nneeds=['sdk:compiler']\nrun='false'\n\
              [[step]]\nname='checks-units'\narch=['x86_64']\nrun='false'\n",
             RECIPE.replace("repo='demo'", "repo='hgl-ai'")
         );
@@ -1026,7 +1027,11 @@ mod execution {
         }
         let owner = worker(&x86, repo, true).await;
         let peer = worker(&arm, repo, false).await;
-        for (id, step) in [(FIRST, "x86-only"), (SECOND, "lint")] {
+        for (id, step) in [
+            (FIRST, "x86-only"),
+            (SECOND, "lint"),
+            (THIRD, "checks-lint"),
+        ] {
             let mut ask = placement::role_request(id);
             ask.env.id = format!("manual-{step}");
             ask.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
@@ -1057,6 +1062,60 @@ mod execution {
             owner.request(x86.h.clone(), &ask).await.unwrap();
             owner.drained().await;
             let row = get(x86.h.as_ref(), id).await.unwrap().value;
+            assert_eq!(row["host"], LINUX);
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert_eq!(row["reason"], "reserved check name");
+            assert!(row["not_run_cause"].is_null());
+            assert_eq!(row["published"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reserved_only_landing_holds_both_task_places_after_checkout_fails() {
+        for name in ["checks-lint", "checks-units"] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path();
+            origin(repo);
+            fs::write(
+                repo.join("units/demo/recipe.toml"),
+                format!("repo='hgl-ai'\nunit='demo'\n[[step]]\nname='{name}'\nrun='false'\n"),
+            )
+            .unwrap();
+            git(repo, &["commit", "-am", "only a reserved step"]);
+            let head = git(repo, &["rev-parse", "HEAD"]);
+            let (memory, _) = fleet();
+            let linux = Site::new(&memory, LINUX).await;
+            let mut mac = Site::new(&memory, MAC).await;
+            // Only the first consumer has the unactivated recipe.
+            let mut cfg = mac.worker.lane.cfg.clone();
+            cfg.placement_sources
+                .insert("hgl-ai".into(), repo.to_str().unwrap().into());
+            let mut lane = Lane::for_shell(cfg).await.unwrap();
+            lane.exec = mac.worker.lane.exec.clone();
+            lane.arch = mac.worker.lane.arch.clone();
+            mac.worker = Worker::new(lane);
+            let mut event = landed(&head);
+            event.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
+            event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+            let id = next_id(&event, "demo-linux-x86_64");
+            for site in [&mac, &linux] {
+                site.checkout_for(repo, "hgl-ai", false);
+                site.worker.handle(site.h.clone(), &event).await.unwrap();
+                site.worker.drained().await;
+            }
+            for site in [&mac, &linux] {
+                let h = site.h.as_ref();
+                site.worker
+                    .record_landing(h, "hgl-ai", 1007, json!({"ended":true}))
+                    .await
+                    .unwrap();
+                let key = format!("doc.builder.retire.{}.hgl-ai.1007", h.host().unwrap());
+                let task = h.doc_get(&key).await.unwrap().unwrap().value;
+                assert_eq!(task["builds"], json!([id]));
+                assert_ne!(task["done"], true, "{task}");
+                assert!(!site.root.path().join("removed").exists());
+            }
+            let row = get(linux.h.as_ref(), &id).await.unwrap().value;
             assert_eq!(row["host"], LINUX);
             assert_eq!(row["status"], "not-run", "{row}");
             assert_eq!(row["reason"], "reserved check name");

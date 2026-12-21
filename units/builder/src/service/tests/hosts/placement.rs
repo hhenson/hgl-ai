@@ -253,6 +253,50 @@ async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_explicit_artifact_check_uses_the_declared_sdk() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let worker = pair(&site, "aarch64").await;
+    let h = site.h.as_ref();
+    let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
+    fs::create_dir(&dir).unwrap();
+    let mut body = ready(FIRST).body;
+    body["repo"] = "hgl-ai".into();
+    body["purpose"] = "artifact".into();
+    body.as_object_mut().unwrap().remove("arch");
+    fs::write(
+        dir.join("demo"),
+        RECIPE.replace("repo='demo'", "repo='hgl-ai'"),
+    )
+    .unwrap();
+    body["steps"] = json!(["checks-change"]);
+    assert!(worker.select(h, &body, None, None).await.unwrap().is_none());
+    for name in ["checks-change", "checks-lint", "checks-units"] {
+        let recipe = format!(
+            "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='{name}'\nrun='false'\nneeds=['sdk:compiler']\n"
+        );
+        fs::write(dir.join("demo"), recipe).unwrap();
+        body["steps"] = json!([name]);
+        assert_eq!(
+            worker
+                .select(h, &body, None, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(MAC),
+            "{name}"
+        );
+        assert!(
+            worker
+                .select(h, &body, None, Some(LINUX))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;

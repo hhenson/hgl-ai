@@ -173,29 +173,22 @@ impl Worker {
             pending_omissions,
         } = self.placement_data(h, b).await?;
         let trigger = request::trigger(b);
-        let mut steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let generated_checks = b["repo"] == "hgl-ai";
-        let mut reserved = Vec::new();
+        let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
+        let checks = b["repo"] == "hgl-ai";
+        let mut generated_checks = Vec::new();
         if let Some(recipe) = &mut recipe {
             // Like Lane::prepare, the unit runs without path filtering.
             for step in &mut recipe.steps {
                 step.paths = None;
             }
-            if generated_checks {
-                // Plan the real generated checks. Keep conflicting declarations
-                // aside until we know which hosts can run the requested steps.
-                reserved.extend(recipe.steps.extract_if(.., |step| reserved_check(step)));
-                crate::lane::add_checks(recipe, field(b, "purpose")?, "HEAD", "checks")?;
-                if let Some(only) = &mut steps
-                    && trigger != crate::build::Trigger::Manual
-                {
-                    only.extend(
-                        recipe
-                            .steps
-                            .iter()
-                            .filter(|s| reserved_check(s))
-                            .map(|s| s.name.clone()),
-                    );
+            if checks {
+                for check in crate::lane::generated_checks(field(b, "purpose")?) {
+                    let name = format!("checks-{check}");
+                    if trigger != crate::build::Trigger::Manual
+                        || steps.as_ref().is_none_or(|only| only.contains(&name))
+                    {
+                        generated_checks.push(name);
+                    }
                 }
             }
         }
@@ -209,17 +202,19 @@ impl Worker {
             without: without.map(String::from),
         };
         if let Some(recipe) = &recipe {
-            if let Some(only) = &plan.steps {
+            if plan.steps.is_some() {
                 // Reject the selection only if no candidate matches it.
                 // An eligible CPU on another host still takes precedence.
                 let errors = rows
                     .iter()
-                    .map(|row| match recipe.plan(row.platform, Some(only)) {
-                        Err(e) => Some(e.to_string()),
-                        Ok(steps) => steps
-                            .iter()
-                            .find(|s| !s.on_arch(row.arch.as_deref()))
-                            .map(|s| format!("step {:?} does not run on this CPU", s.name)),
+                    .map(|row| {
+                        match plan.declared_steps(recipe, row.platform, row.arch.as_deref()) {
+                            Err(e) => Some(e.to_string()),
+                            Ok(steps) => steps
+                                .iter()
+                                .find(|s| !s.on_arch(row.arch.as_deref()))
+                                .map(|s| format!("step {:?} does not run on this CPU", s.name)),
+                        }
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(errors) = errors {
@@ -235,9 +230,14 @@ impl Worker {
         // is clean, checkout reports the reserved name. A delivery address
         // must not change that choice during admission or retry.
         let conflicts = |row: &BuilderRecord| {
-            reserved
-                .iter()
-                .any(|step| step.applies(row.platform) && step.on_arch(row.arch.as_deref()))
+            checks
+                && recipe.as_ref().is_some_and(|r| {
+                    r.steps.iter().any(|step| {
+                        reserved_check(step)
+                            && step.applies(row.platform)
+                            && step.on_arch(row.arch.as_deref())
+                    })
+                })
         };
         let all_conflict = rows.iter().all(conflicts);
         rows.retain(|row| addressed(row) && (all_conflict || !conflicts(row)));
