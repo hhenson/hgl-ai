@@ -17,7 +17,7 @@ use std::{fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 // deliveries before make, including the interval after the checkout lock
 // drops but before free returns. Use the bridge account's state directory,
 // independent of the invocation's cwd, request path or temporary directory.
-fn claim_lock(env: &Env, key: &str) -> Result<File> {
+pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
     let absolute = |name: &str| {
         env.get(std::ffi::OsStr::new(name))
             .map(PathBuf::from)
