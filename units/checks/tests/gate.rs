@@ -11,7 +11,7 @@ mod support;
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output},
 };
 
@@ -32,10 +32,9 @@ fn corp_host() -> String {
     format!("build01{0}corp{0}com", '.')
 }
 
-fn repo_file(path: &str) -> String {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    fs::read_to_string(root.join(path)).unwrap()
-}
+/// The gate and its list, embedded: a tester has no checkout.
+const GATE: &str = include_str!("../../../ci/v3-gate.sh");
+const HUB_UNITS: &str = include_str!("../../../ci/v3-hub-units.txt");
 
 fn lock(packages: &[(&str, &str)]) -> String {
     let mut text = String::from("version = 4\n");
@@ -69,8 +68,8 @@ impl Gate {
         let repo = Fixture::new();
         repo.init();
         let root = repo.root().canonicalize().unwrap();
-        repo.write("ci/v3-gate.sh", &repo_file("ci/v3-gate.sh"));
-        repo.write("ci/v3-hub-units.txt", &repo_file("ci/v3-hub-units.txt"));
+        repo.write("ci/v3-gate.sh", GATE);
+        repo.write("ci/v3-hub-units.txt", HUB_UNITS);
         repo.write("Cargo.lock", &lock(&[("serde", "1.0.0")]));
         repo.write("README.md", "fixture\n");
         repo.write("units/README.md", "units\n");
@@ -188,7 +187,7 @@ impl Gate {
             .env("TMPDIR", self.bin.path())
             .env("ROOT", &self.root)
             .env("LOG", self.bin.path().join("log"))
-            .env("CHECKS", env!("CARGO_BIN_EXE_hgl-ai-checks"))
+            .env("CHECKS", support::binary())
             .output()
             .unwrap()
     }

@@ -1,35 +1,68 @@
 //! The contract tests of the unit, from its `unit.toml` (kit `testing::contract`): each
 //! `ok` example of `cmd.checks.*.v1` is run and checked, each `bad` one must fail.
 
-use std::path::{Path, PathBuf};
+use std::{fs, path::PathBuf};
 
 use hgl_ai_kit::testing::{contract, schema::Schemas};
 use serde_json::json;
 
-fn contracts() -> Vec<PathBuf> {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    vec![contract::common(), manifest.join("../../contracts/checks")]
+/// What the player reads, written out from the test program: `contracts/common`,
+/// `contracts/checks` (embedded by `build.rs`) and `unit.toml`. A tester has no checkout.
+struct Data(tempfile::TempDir);
+
+impl Data {
+    fn new() -> Self {
+        let data = Self(tempfile::tempdir().unwrap());
+        let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+        assert!(!files.is_empty(), "no contracts embedded");
+        for (name, bytes) in files {
+            let path = data.contracts().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        fs::write(data.unit_toml(), include_bytes!("../unit.toml")).unwrap();
+        data
+    }
+
+    fn contracts(&self) -> PathBuf {
+        self.0.path().join("contracts")
+    }
+
+    fn roots(&self) -> Vec<PathBuf> {
+        vec![
+            self.contracts().join("common"),
+            self.contracts().join("checks"),
+        ]
+    }
+
+    fn unit_toml(&self) -> PathBuf {
+        self.0.path().join("unit.toml")
+    }
 }
 
 #[test]
 fn the_commands_play_their_examples() {
-    contract::command(
-        &contracts(),
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("unit.toml"),
-        &hgl_ai_checks::Checks,
-    )
-    .assert_clean();
+    let data = Data::new();
+    let report = contract::command(&data.roots(), &data.unit_toml(), &hgl_ai_checks::Checks);
+    report.assert_clean();
+    for command in ["change", "contracts", "units", "literals"] {
+        let name = format!("cmd.checks.{command}.v1");
+        assert!(
+            report.played.iter().any(|p| p.contains(&name)),
+            "{name} played no example: {:?}",
+            report.played
+        );
+    }
 }
 
 /// An argument is any text: `--root` takes an absolute path, `.` or `../repo`.
 #[test]
 fn the_arguments_may_be_any_path() {
-    let roots = contracts();
+    let data = Data::new();
+    let roots = data.roots();
     let mut schemas = Schemas::new(&roots);
     for command in ["change", "contracts", "units", "literals"] {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../contracts/checks/cmd.checks.{command}.v1.schema.json"
-        ));
+        let file = roots[1].join(format!("cmd.checks.{command}.v1.schema.json"));
         for root in ["/srv/checkout", ".", "../repo", "~/work/repo", "a b"] {
             let run = json!({"args": [command, "--root", root], "exit": 0});
             let found = schemas.validate(&file, &run);
@@ -41,4 +74,62 @@ fn the_arguments_may_be_any_path() {
             "{command}: an empty argument"
         );
     }
+}
+
+/// The release tests run every test target of `Cargo.toml` once, by Cargo's name for it,
+/// which the pack keeps, with no unstable libtest option: stable libtest refuses
+/// `--format=json`.
+#[test]
+fn release_tests_run_every_test_target() {
+    let recipe: serde_json::Value = toml::from_str(include_str!("../tests.toml")).unwrap();
+    let expected = [
+        ("unit", "tests/hgl_ai_checks", &[][..]),
+        ("contracts", "tests/contracts", &["step:unit"]),
+        (
+            "git_change",
+            "tests/git_change",
+            &["tool:git", "step:contracts"],
+        ),
+        (
+            "git_contracts",
+            "tests/git_contracts",
+            &["tool:git", "step:contracts"],
+        ),
+        (
+            "git_units",
+            "tests/git_units",
+            &["tool:git", "step:contracts"],
+        ),
+        (
+            "git_literals",
+            "tests/git_literals",
+            &["tool:git", "step:contracts"],
+        ),
+        ("gate", "tests/gate", &["tool:git", "step:contracts"]),
+    ];
+    let steps = recipe["step"].as_array().unwrap();
+    assert_eq!(steps.len(), expected.len(), "{steps:?}");
+    for (step, (name, run, needs)) in steps.iter().zip(expected) {
+        assert_eq!(step["name"], name);
+        assert_eq!(step["run"], run, "{name}");
+        assert_eq!(step["parser"], "cargo", "{name}");
+        let found = step["needs"].as_array().cloned().unwrap_or_default();
+        assert_eq!(found, needs, "{name}");
+    }
+    // Each `[[test]]` of the manifest, and the library's own cases, are a step.
+    let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+    let mut targets: Vec<String> = manifest["test"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| format!("tests/{}", t["name"].as_str().unwrap()))
+        .collect();
+    targets.push(format!(
+        "tests/{}",
+        manifest["lib"]["name"].as_str().unwrap()
+    ));
+    targets.sort();
+    let mut runs: Vec<String> = expected.iter().map(|(_, run, _)| run.to_string()).collect();
+    runs.sort();
+    assert_eq!(runs, targets);
 }
