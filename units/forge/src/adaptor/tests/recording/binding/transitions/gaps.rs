@@ -250,3 +250,146 @@ async fn a_hook_seen_before_the_live_return_cannot_confirm_it() {
     assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
     assert_eq!(apply(&restarted, &current).await, Handled::Done);
 }
+
+// Separate authors let the older A hook resolve even after B's row
+// appears in the same second.
+fn authored_histories(state: &StdMutex<Forge>, last: u64) {
+    histories(state, last);
+    let mut f = state.lock().unwrap();
+    for row in f.timeline.as_array_mut().unwrap() {
+        if matches!(row["id"].as_u64(), Some(85 | 87)) {
+            row["user"]["id"] = json!(9);
+        }
+    }
+}
+
+fn a_hook(state: &StdMutex<Forge>) -> Request {
+    let mut pull = state.lock().unwrap().pulls[1].clone();
+    pull["head"]["sha"] = json!(HEAD);
+    signed(
+        "pull_request",
+        json!({"repository":{"full_name":REPO}, "action":"synchronized",
+        "sender":{"id":9}, "pull_request":pull}),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_pending_move_preserves_the_bound_head_for_return_detection() {
+    let (bus, state, ingress, _) = gap_after_83().await;
+    let current = at(&ingress, &state, HEAD);
+    authored_histories(&state, 85);
+    delivery(&ingress, a_hook(&state)).await.unwrap();
+    let restarted = start(&bus, &state);
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+    assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 85));
+    authored_histories(&state, 87);
+    delivery(&restarted, a_hook(&state)).await.unwrap();
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 87);
+    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_pair_cannot_confirm_the_live_return() {
+    delayed_pair(false, 86).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_pair_cannot_confirm_the_scanned_return() {
+    delayed_pair(true, 86).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn extra_matching_rows_in_one_history_do_not_prove_the_return() {
+    delayed_pair(true, 88).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_scan_can_record_a_lagging_prefix_without_spending_the_return() {
+    let (bus, state, ingress, _) = gap_after_83().await;
+    let current = at(&ingress, &state, NEXT);
+    histories(&state, 86);
+    ingress.reconcile().await.unwrap();
+    assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 86));
+    let restarted = start(&bus, &state);
+    histories(&state, 88);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
+    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+}
+
+async fn delayed_pair(scan: bool, lagging: u64) {
+    let (bus, state, ingress, delayed) = gap_after_83().await;
+    let current = at(&ingress, &state, NEXT);
+    authored_histories(&state, lagging);
+    if scan {
+        ingress.reconcile().await.unwrap();
+    }
+    delivery(&ingress, a_hook(&state)).await.unwrap();
+    let restarted = start(&bus, &state);
+    delivery(&restarted, delayed).await.unwrap();
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+    assert!(
+        !snapshots(&bus)
+            .iter()
+            .any(|event| event.body["push"] == lagging)
+    );
+    authored_histories(&state, lagging + 2);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], lagging + 2);
+    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_activity_lookup_does_not_pin_the_next_return() {
+    failed_activity(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_activity_lookup_does_not_pin_the_next_scanned_return() {
+    failed_activity(true).await;
+}
+
+async fn failed_activity(scan: bool) {
+    let (bus, state, ingress, delayed) = gap_after_83().await;
+    authored_histories(&state, 86);
+    delivery(&ingress, delayed).await.unwrap();
+    authored_histories(&state, 87);
+    state.lock().unwrap().ref_updates.pop();
+    assert_eq!(
+        delivery(&ingress, a_hook(&state)).await,
+        Err(StatusCode::BAD_GATEWAY)
+    );
+
+    let current = at(&ingress, &state, NEXT);
+    authored_histories(&state, 88);
+    // A different sender distinguishes the genuine 88 from a retry of
+    // 86 even with identical head SHAs and provider timestamps.
+    state.lock().unwrap().timeline[7]["user"]["id"] = json!(10);
+    let genuine = || {
+        signed(
+            "pull_request",
+            json!({"repository":{"full_name":REPO},
+        "action":"synchronized", "sender":{"id":10},
+        "pull_request":state.lock().unwrap().pulls[1]}),
+        )
+    };
+    if scan {
+        ingress.reconcile().await.unwrap();
+    }
+    delivery(&ingress, a_hook(&state)).await.unwrap();
+    delivery(&ingress, sync_hook(&state)).await.unwrap();
+    assert!(matches!(apply(&ingress, &current).await, Handled::Stuck(_)));
+    delivery(&ingress, genuine()).await.unwrap();
+    let restarted = start(&bus, &state);
+    delivery(&restarted, genuine()).await.unwrap();
+    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.iter().filter(|e| e.body["push"] == 88).count(), 1);
+    assert_eq!(events.last().unwrap().body["whole"], true);
+}

@@ -27,33 +27,28 @@ async fn last_push(hub: &dyn Hub, key: &str) -> Outcome<(u64, Option<Revision>)>
 // creation intent alone does not prove an opening reached the stream.
 pub(in crate::adaptor) async fn ready_progress(
     hub: &dyn Hub,
-    repo: &str,
+    repo: &ForgejoForge,
     pr: u64,
     pull: &Value,
 ) -> Outcome<(bool, sync::Progress)> {
     let head = crate::sha_at(pull, "/head/sha").ok_or(BAD)?;
-    let about = About {
-        repo: Some(repo.into()),
-        pr: Some(pr),
-        head: Some(head.into()),
-        ..Default::default()
-    };
-    let Some(last) = hub
-        .doc_get(&state_key(&about, "open"))
-        .await
-        .map_err(lookup_error)?
-    else {
+    let Some((cursor, seen)) = observe_cursor(hub, repo, pr).await? else {
         return Ok((false, sync::Progress::default()));
     };
-    let cursor = last.value;
     if cursor.get("closed_head").is_some() {
         return Ok((false, sync::Progress::default()));
     }
     if let Some(previous) = crate::sha_at(&cursor, "/open_head") {
-        return Ok((previous != head, progress(&cursor)?));
+        return Ok((previous != head, seen));
     }
     // An unchanged startup scan can leave a legacy cursor in place
     // beyond stream retention. Its digest still proves an exact match.
+    let about = About {
+        repo: Some(repo.repo.clone()),
+        pr: Some(pr),
+        head: Some(head.into()),
+        ..Default::default()
+    };
     if cursor["value"] == open_value(&about, pull) {
         return Ok((false, sync::Progress::default()));
     }
@@ -84,36 +79,31 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
     }
 }
 
-// Under the PR lock, after draining the prior batch. A single signed
-// revision can match several rows. Its newest match is one observation,
-// never independent confirmation of its own earlier matches. Keep it
-// across restart without advancing the publication cursor.
-pub(super) async fn remember_delivery(
+// Ready, scans and signed hooks share the PR lock. Persist the timeline
+// observation before checking activity so a retry can use the same
+// evidence even if the activity read or publication is interrupted.
+pub(super) async fn observe_cursor(
     hub: &dyn Hub,
-    repo: &str,
+    repo: &ForgejoForge,
     pr: u64,
-    push: u64,
-    pull: &Value,
-) -> Outcome<()> {
+) -> Outcome<Option<(Value, sync::Progress)>> {
     let about = About {
-        repo: Some(repo.into()),
+        repo: Some(repo.repo.clone()),
         pr: Some(pr),
         ..Default::default()
     };
     let key = state_key(&about, "open");
     let Some(mut cursor) = hub.doc_get(&key).await.map_err(lookup_error)? else {
-        return Ok(());
+        return Ok(None);
     };
     let mut seen = progress(&cursor.value)?;
-    if seen.needs_sync && push > seen.through && !seen.signed.contains_key(&push) {
-        let moved = cursor.value["open_head"] != pull["head"]["sha"];
-        seen.signed.insert(push, seen.visit(moved));
+    if seen.observe_tip(repo, pr).await? {
         cursor.value["progress"] = json!(seen);
-        hub.doc_update(&key, cursor.value, cursor.revision)
+        hub.doc_update(&key, cursor.value.clone(), cursor.revision)
             .await
             .map_err(|_| UNAVAILABLE)?;
     }
-    Ok(())
+    Ok(Some((cursor.value, seen)))
 }
 
 impl Record {
@@ -153,8 +143,8 @@ impl Record {
                 let pr = self.about.pr.ok_or(BAD)?;
                 match sync::current_position(repo, pr, pull, &seen, moved, Some(push)).await? {
                     (Some(id), updates) if id == push => self.observed_updates = updates,
-                    // Evidence saved by remember_delivery is still
-                    // ambiguous. Do not spend this push on a receipt.
+                    // The saved prefix is still ambiguous. Do not
+                    // spend this push on a receipt.
                     (None, _) => return Ok(false),
                     _ => stale = true,
                 }
@@ -210,11 +200,6 @@ impl Record {
                     && self.observed_updates <= seen.updates.max(seen.activity_length)
                     && self.observed_push.is_none()
                 {
-                    // A visit at through is relevant to a later return
-                    // but cannot be required again after that position.
-                    if seen.moves.is_empty() {
-                        seen.gap_start = Some(old.to_owned());
-                    }
                     seen.needs_sync = true;
                 }
                 seen.live = true;
@@ -224,8 +209,7 @@ impl Record {
         if self.is_push() || self.about.issue.is_some() {
             seen.live = false;
             seen.needs_sync = false;
-            seen.gap_start = None;
-            seen.signed.clear();
+            seen.tips = [0; 2];
             seen.activity_length = 0;
         } else if let Some(length) = self.activity_length {
             seen.activity_length = length;
@@ -234,10 +218,14 @@ impl Record {
         if let Some(push) = self.position() {
             seen.through = push;
             seen.moves.clear();
+            seen.gap_start = None;
         } else if let Some(head) = self.about.head.as_ref()
             && let Some(old) = crate::sha_at(previous, "/open_head")
             && old != head
         {
+            if seen.moves.is_empty() {
+                seen.gap_start = Some(old.to_owned());
+            }
             seen.moves.push(head.clone());
         }
         value["progress"] = json!(seen);

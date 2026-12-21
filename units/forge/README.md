@@ -117,12 +117,14 @@ belongs to a subsequent head. If consecutive live changes outrun both
 histories, Ready waits for a signed synchronization. Its timeline ID
 must be the latest across all authors, and both histories must cover
 the observed visits in order before Ready supplies the comparison.
-A visit already at the saved timeline position counts once. On a return
-to a head within the gap, the adaptor also requires a separate signed
-observation of the preceding visit or intervening head, first seen
-during this return. Only the newest match of a delivery counts. The
-adaptor saves that evidence across restart and leaves ambiguous pushes
-eligible for redelivery. Without corroboration Ready stays deferred.
+The adaptor remembers the head before the first missing move, without
+counting that head again. During a gap, scans, Ready and signed hooks
+save the last two distinct timeline tips across restarts. A return to
+a head in the gap requires an earlier read covering the pending moves
+and a previous visit to that head, then an intervening change and a
+newer signed push. Delayed hooks against one unchanged history cannot
+confirm each other. If only one matching history is ever visible, Ready
+stays deferred. An ambiguous push remains eligible for redelivery.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 
