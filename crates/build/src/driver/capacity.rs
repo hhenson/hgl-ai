@@ -63,6 +63,12 @@ impl<T: Copy> CpuWindow<T> {
         let average = self.average.idle.map_or(cores, |(n, _)| n);
         self.recent.idle.map_or(average, |(n, _)| n.min(average))
     }
+
+    /// Whether the last reading came from a tick delta, not the whole-host
+    /// assumption before the first valid one (hgl-ai#2904).
+    pub fn measured(&self) -> bool {
+        self.average.idle.is_some() || self.recent.idle.is_some()
+    }
 }
 
 impl CpuWindow {
@@ -101,6 +107,9 @@ impl CpuWindow {
 pub(super) struct Capacity {
     pub bytes: u64,
     pub cores: usize,
+    /// `cores` came from a valid idle-tick delta, not a fixed share or the
+    /// whole host before the first delta (hgl-ai#2904).
+    pub idle_measured: bool,
     /// Only grants launched by this tick are covered by the recent delta.
     pub since: Option<Duration>,
 }
@@ -117,6 +126,7 @@ impl Capacity {
         Ok(Self {
             bytes: available.saturating_sub(reserve),
             cores,
+            idle_measured: true,
             since: None,
         })
     }
@@ -161,16 +171,21 @@ pub(super) struct Hold {
     pub resident: Option<u64>,
     /// Charged against MemAvailable, which counted only the smaller read.
     pub growth: u64,
+    /// The larger read that succeeded, 0 without one: the most it is known to
+    /// hold, kept as its peak even when the other read failed.
+    pub seen: u64,
 }
 
 impl Hold {
     pub fn new(reserved: u64, reached: u64, before: Option<u64>, after: Option<u64>) -> Self {
+        let seen = before.max(after).unwrap_or(0);
         let Some((before, after)) = before.zip(after) else {
-            let whole = reserved.max(reached);
+            let whole = reserved.max(reached).max(seen);
             return Self {
                 charged: whole,
                 resident: None,
                 growth: whole,
+                seen,
             };
         };
         let resident = before.max(after);
@@ -178,6 +193,7 @@ impl Hold {
             charged: resident.saturating_add(reserved.saturating_sub(reached.max(resident))),
             resident: Some(resident),
             growth: reserved.max(resident) - before.min(after),
+            seen,
         }
     }
 }
@@ -257,6 +273,18 @@ mod tests {
     }
 
     #[test]
+    fn idle_cores_are_unmeasured_until_the_first_tick_delta() {
+        let mut cpu = CpuWindow::default();
+        let mut read = |ms, line| {
+            let n = cpu.update(128, Duration::from_millis(ms), line).unwrap();
+            (n, cpu.measured())
+        };
+        assert_eq!(read(0, "cpu 0 0 0 0"), (128, false));
+        assert_eq!(read(100, "cpu 12800 0 0 0"), (128, false));
+        assert_eq!(read(251, "cpu 32128 0 0 0"), (0, true));
+    }
+
+    #[test]
     fn live_capacity_counts_rss_once_and_leaves_headroom() {
         let mut free = Capacity::linux(112, 24 << 30, "MemAvailable:   117440512 kB").unwrap();
         let mut pool = 160 << 30;
@@ -295,10 +323,13 @@ mod tests {
         // A read that moved across the sample: MemAvailable pays the difference.
         assert_eq!(parts(hold(12, 12, read(2, 5))), (5, Some(5), 10));
         // A failed read after a good one: no RSS credit and no peak discount,
-        // and at least the most it was seen to hold.
+        // and at least the most it was seen to hold, the good half included.
         assert_eq!(parts(hold(12, 11, (Some(3 * G), None))), (12, None, 12));
         assert_eq!(parts(hold(12, 11, (None, Some(3 * G)))), (12, None, 12));
         assert_eq!(parts(hold(12, 14, (None, None))), (14, None, 14));
+        assert_eq!(parts(hold(12, 11, (Some(16 * G), None))), (16, None, 16));
+        assert_eq!(parts(hold(12, 11, (None, Some(16 * G)))), (16, None, 16));
+        assert_eq!(hold(12, 11, (None, Some(16 * G))).seen, 16 * G);
     }
 
     #[test]

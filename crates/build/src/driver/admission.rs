@@ -111,7 +111,6 @@ impl PoolView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Measures {
     mem_available: bool,
-    idle_cores: bool,
 }
 
 /// Why a step's last request was refused, and the pool it saw.
@@ -278,9 +277,27 @@ struct Running {
     profile: Option<String>,
     #[serde(default)]
     launched: Option<Duration>,
+    /// The protective remainder a pool publishes beyond its steps while it
+    /// cleans up or holds a macOS profile, not a step (hgl-ai#2904).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hold: bool,
+    /// One row for a peer whose step details are unreadable, not a step.
+    #[serde(skip)]
+    stand_in: bool,
 }
 
 impl Running {
+    /// An older pool's remainder carries no flag: a row with no step detail
+    /// in a record that holds the whole pool.
+    fn is_hold(&self, whole: bool) -> bool {
+        self.hold
+            || (whole
+                && self.jobs == 0
+                && self.slice.is_none()
+                && self.profile.is_none()
+                && self.launched.is_none())
+    }
+
     fn rss(&self, read: fn(&str) -> Option<u64>) -> Option<u64> {
         self.slice.as_deref().and_then(read)
     }
@@ -391,8 +408,9 @@ impl Host {
         let sample = move || {
             #[cfg(target_os = "macos")]
             if profiles {
-                let (cores, since) = super::mac_cpu::free(cores, monotonic())?;
+                let (cores, since, idle_measured) = super::mac_cpu::free(cores, monotonic())?;
                 return Ok(Capacity {
+                    idle_measured,
                     since,
                     bytes: total,
                     cores,
@@ -400,6 +418,7 @@ impl Host {
             }
             if let Some(share) = session {
                 return Ok(Capacity {
+                    idle_measured: false,
                     since: None,
                     bytes: total,
                     cores: share,
@@ -411,6 +430,7 @@ impl Host {
             let mut free =
                 Capacity::linux(idle, reserve, &std::fs::read_to_string("/proc/meminfo")?)?;
             free.since = window.since;
+            free.idle_measured = window.measured();
             Ok(free)
         };
         sample()?;
@@ -430,7 +450,6 @@ impl Host {
         let mac_profiles = cfg!(target_os = "macos") && profiles;
         host.measures = Measures {
             mem_available: session.is_none() && !mac_profiles,
-            idle_cores: session.is_none() || mac_profiles,
         };
         host.sdk_jobs = share.min(4);
         host.margin = cfg.step_peak_margin_percent.unwrap_or(10);
@@ -447,6 +466,7 @@ impl Host {
             total,
             move || {
                 Ok(Capacity {
+                    idle_measured: true,
                     since: None,
                     bytes: total,
                     cores,
@@ -511,7 +531,6 @@ impl Host {
             margin: 10,
             measures: Measures {
                 mem_available: true,
-                idle_cores: true,
             },
             backfill: Duration::from_secs(120),
             #[cfg(test)]
@@ -749,7 +768,7 @@ impl Host {
             Some(ledger) => ledger.peers(&mut running, since, now)?,
             None => Peers::default(),
         };
-        let paused = peers.blocked || state.draining;
+        let paused = peers.blocked || peers.held || state.draining;
         if paused {
             pool = 0;
         }
@@ -761,7 +780,7 @@ impl Host {
             total: self.total,
             cores: free.cores,
             mem_available: self.measures.mem_available,
-            idle_cores: self.measures.idle_cores,
+            idle_cores: free.idle_measured,
             paused,
             ..PoolView::default()
         };
@@ -777,10 +796,12 @@ impl Host {
                 .unwrap_or(0);
             let hold = Hold::new(r.bytes, most, first, r.rss(self.rss));
             if let Some(slice) = &r.slice {
-                reached.insert(slice.clone(), most.max(hold.resident.unwrap_or(0)));
+                reached.insert(slice.clone(), most.max(hold.seen));
             }
             view.charged = view.charged.saturating_add(hold.charged);
             match hold.resident {
+                // One stand-in for a peer's unreadable steps is no step.
+                _ if r.stand_in => {}
                 Some(bytes) => {
                     view.resident = view.resident.saturating_add(bytes);
                     view.read += 1;
@@ -1377,6 +1398,8 @@ impl Client {
                 slice: None,
                 profile: None,
                 launched: None,
+                hold: false,
+                stand_in: false,
             },
         );
         state.reserved += bytes;
@@ -1764,6 +1787,8 @@ fn details(path: &std::path::Path) -> std::path::PathBuf {
 #[derive(Default)]
 struct Peers {
     blocked: bool,
+    /// A pool holds the whole of it: cleanup or a macOS profile handover.
+    held: bool,
     #[cfg(target_os = "macos")]
     draining: bool,
     #[cfg(target_os = "macos")]
@@ -1852,6 +1877,8 @@ impl Ledger {
                 slice: None,
                 profile: None,
                 launched: None,
+                hold: true,
+                stand_in: false,
             };
             entries.push(&remainder);
         }
@@ -1958,8 +1985,20 @@ impl Ledger {
                 .filter(|rows| {
                     rows.iter().try_fold(0u64, |n, r| n.checked_add(r.bytes)) == Some(bytes)
                 });
+            // A record that holds the whole pool closes admission as a hold,
+            // not as steps or usage (hgl-ai#2904).
+            #[cfg(target_os = "macos")]
+            let whole = bytes >= MAX_POOL_BYTES;
+            #[cfg(not(target_os = "macos"))]
+            let whole = bytes == u64::MAX;
             if let Some(entries) = entries {
-                running.extend(entries);
+                for row in entries {
+                    if row.is_hold(whole) {
+                        peers.held = true;
+                    } else {
+                        running.push(row);
+                    }
+                }
             } else {
                 #[cfg(target_os = "macos")]
                 {
@@ -1977,14 +2016,20 @@ impl Ledger {
                 {
                     peers.missing_details.insert(pid);
                 }
-                running.push(Running {
-                    client: 0,
-                    bytes,
-                    jobs: 0,
-                    slice: None,
-                    profile: None,
-                    launched: None,
-                });
+                if whole {
+                    peers.held = true;
+                } else {
+                    running.push(Running {
+                        client: 0,
+                        bytes,
+                        jobs: 0,
+                        slice: None,
+                        profile: None,
+                        launched: None,
+                        hold: false,
+                        stand_in: true,
+                    });
+                }
             }
         }
         Ok(peers)
@@ -2044,6 +2089,7 @@ mod tests {
                 32 << 30,
                 || {
                     Ok(Capacity {
+                        idle_measured: true,
                         since: None,
                         bytes: 32 << 30,
                         cores: 32,
@@ -2084,6 +2130,7 @@ mod tests {
             100,
             || {
                 Ok(Capacity {
+                    idle_measured: true,
                     since: None,
                     bytes: 50,
                     cores: 16,
@@ -2110,17 +2157,20 @@ mod tests {
     thread_local! {
         // Admission reads residency on the requesting thread.
         static RESIDENT: std::cell::RefCell<BTreeMap<String, u64>> = Default::default();
-        // Reads left before every read fails, to fail one side of a bracket.
-        static READS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        // Scripted outcomes of the next reads, `false` failing one: either
+        // side of a bracket. Reads past the script succeed.
+        static SCRIPT: std::cell::RefCell<std::collections::VecDeque<bool>> = Default::default();
     }
 
     fn resident(slice: &str) -> Option<u64> {
-        let left = READS_LEFT.get();
-        READS_LEFT.set(left.map(|n| n.saturating_sub(1)));
-        if left == Some(0) {
+        if SCRIPT.with(|s| s.borrow_mut().pop_front()) == Some(false) {
             return None;
         }
         RESIDENT.with(|r| r.borrow().get(slice).copied())
+    }
+
+    fn script(reads: &[bool]) {
+        SCRIPT.with(|s| *s.borrow_mut() = reads.iter().copied().collect());
     }
 
     fn set_resident(slice: &str, bytes: u64) {
@@ -2137,6 +2187,7 @@ mod tests {
             total,
             move || {
                 Ok(Capacity {
+                    idle_measured: true,
                     since: None,
                     bytes: *available.lock().unwrap(),
                     cores: 16,
@@ -2249,7 +2300,8 @@ mod tests {
     }
 
     /// r5 on #2914: a failed read after a good sample, on either side of the
-    /// MemAvailable sample, gets no RSS credit and no peak discount.
+    /// MemAvailable sample, gets no RSS credit and no peak discount; the read
+    /// that succeeded still counts, above the grant too, and stays its peak.
     #[test]
     fn a_failed_read_after_a_good_sample_charges_the_whole_grant() {
         let host = measured_pool(100, Arc::new(Mutex::new(200)));
@@ -2257,29 +2309,34 @@ mod tests {
         let held = a.take(60, false).unwrap();
         held.registration()
             .record_start(Some("flaky".into()), Duration::ZERO);
-        let charged = || {
+        let charged = |reads: &[bool]| {
+            script(reads);
             assert!(b.take(100, false).is_none());
             let view = b.blocked().unwrap().view.unwrap();
             (view.charged, view.unread)
         };
         set_resident("flaky", 55);
-        assert_eq!(charged(), (60, 0));
+        assert_eq!(charged(&[]), (60, 0));
         set_resident("flaky", 10);
-        assert_eq!(charged(), (15, 0));
-        // The read after MemAvailable fails, then the one before it.
-        READS_LEFT.set(Some(1));
-        assert_eq!(charged(), (60, 1));
-        READS_LEFT.set(Some(0));
-        assert_eq!(charged(), (60, 1));
-        READS_LEFT.set(None);
-        // The slice gone, its peak above the grant: the most it held.
-        set_resident("flaky", 70);
-        assert_eq!(charged(), (70, 0));
+        assert_eq!(charged(&[]), (15, 0));
+        // The read after MemAvailable fails, then both.
+        assert_eq!(charged(&[true, false]), (60, 1));
+        assert_eq!(charged(&[false, false]), (60, 1));
+        // Above the grant, either half alone counts and is kept.
+        set_resident("flaky", 80);
+        assert_eq!(charged(&[true, false]), (80, 1));
+        script(&[true, false]);
+        assert!(b.take(40, false).is_none(), "20 left beside the 80");
+        assert_eq!(charged(&[false, false]), (80, 1));
+        set_resident("flaky", 90);
+        assert_eq!(charged(&[false, true]), (90, 1));
+        assert_eq!(charged(&[false, false]), (90, 1));
+        // The slice gone: the most it held.
         unread("flaky");
-        assert_eq!(charged(), (70, 1));
+        assert_eq!(charged(&[]), (90, 1));
         // A good read again keeps the peak it reached.
         set_resident("flaky", 10);
-        assert_eq!(charged(), (10, 0));
+        assert_eq!(charged(&[]), (10, 0));
         drop(held);
     }
 
@@ -2291,6 +2348,7 @@ mod tests {
             100,
             || {
                 Ok(Capacity {
+                    idle_measured: true,
                     since: None,
                     bytes: 200,
                     cores: 16,
@@ -2305,21 +2363,135 @@ mod tests {
         let held = old.take(60, false).unwrap();
         held.registration()
             .record_start(Some("peer-step".into()), Duration::ZERO);
-        let charged = || {
+        let charged = |reads: &[bool]| {
+            script(reads);
             assert!(new.take(100, false).is_none());
             new.blocked().unwrap().view.unwrap().charged
         };
         set_resident("peer-step", 55);
-        assert_eq!(charged(), 60);
+        assert_eq!(charged(&[]), 60);
         set_resident("peer-step", 10);
-        assert_eq!(charged(), 15);
+        assert_eq!(charged(&[]), 15);
+        assert_eq!(charged(&[false, true]), 60);
         unread("peer-step");
-        assert_eq!(charged(), 60);
-        READS_LEFT.set(Some(1));
-        set_resident("peer-step", 10);
-        assert_eq!(charged(), 60);
-        READS_LEFT.set(None);
+        assert_eq!(charged(&[]), 60);
+        set_resident("peer-step", 80);
+        assert_eq!(charged(&[true, false]), 80);
+        script(&[false, true]);
+        assert!(new.take(40, false).is_none(), "20 left beside the 80");
+        assert_eq!(charged(&[false, false]), 80);
+        set_resident("peer-step", 90);
+        assert_eq!(charged(&[false, true]), 90);
+        assert_eq!(charged(&[false, false]), 90);
         drop(held);
+    }
+
+    /// r5 on #2914: a peer's whole-pool hold (cleanup, or a macOS profile
+    /// handover) still closes admission, reported as paused, and is neither a
+    /// step nor usage, flagged or from an older pool without the flag.
+    #[test]
+    fn a_peer_hold_is_paused_not_a_step() {
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let outgoing = shared_pool(dir.path());
+            let mut incoming = Host::with_ledger(
+                100,
+                || {
+                    Ok(Capacity {
+                        idle_measured: true,
+                        since: None,
+                        bytes: 200,
+                        cores: 16,
+                    })
+                },
+                true,
+                Some(Ledger::open(dir.path()).unwrap()),
+            );
+            Arc::get_mut(&mut incoming).unwrap().rss = resident;
+            let old = outgoing.build().client(|| {});
+            let new = incoming.build().client(|| {});
+            let held = old.take(8, false).unwrap();
+            held.registration()
+                .record_start(Some("handover".into()), Duration::ZERO);
+            set_resident("handover", 6);
+            let ledger = outgoing.ledger.as_ref().unwrap();
+            {
+                let mut state = outgoing.state.lock().unwrap();
+                state.draining = true;
+                let _gate = ledger.gate().unwrap();
+                ledger.publish_state(&state).unwrap();
+            }
+            assert_eq!(
+                std::fs::read_to_string(&ledger.path).unwrap(),
+                format!("{}\n", u64::MAX)
+            );
+            if legacy {
+                let path = details(&ledger.path);
+                let mut rows: Vec<serde_json::Value> =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                for row in &mut rows {
+                    row.as_object_mut().unwrap().remove("hold");
+                }
+                std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+            }
+            assert!(new.take(1, false).is_none());
+            let why = new.blocked().unwrap();
+            let view = why.view.unwrap();
+            assert_eq!(why.reason, AdmissionBlock::Paused, "legacy {legacy}");
+            assert_eq!(
+                (
+                    view.charged,
+                    view.resident,
+                    view.read,
+                    view.unread,
+                    view.pool
+                ),
+                (8, 6, 1, 0, 0),
+                "legacy {legacy}"
+            );
+            outgoing.state.lock().unwrap().draining = false;
+            drop(held);
+        }
+    }
+
+    /// r5 on #2914: before its first tick delta a pool assumes every core is
+    /// idle; the wait reports no idle cores until a real reading.
+    #[test]
+    fn idle_cores_show_only_from_the_first_tick_delta() {
+        let reading = Arc::new(Mutex::new(None::<Capacity>));
+        let sampled = reading.clone();
+        let host = Host::with_ledger(
+            100,
+            move || Ok(sampled.lock().unwrap().expect("a scripted reading")),
+            true,
+            None,
+        );
+        let (busy, waiting) = (host.build().client(|| {}), host.build().client(|| {}));
+        let mut cpu = CpuWindow::default();
+        let mut idle_at = |ms, stat| {
+            let cores = cpu.update(128, Duration::from_millis(ms), stat).unwrap();
+            *reading.lock().unwrap() = Some(Capacity {
+                bytes: 100,
+                cores,
+                idle_measured: cpu.measured(),
+                since: cpu.since,
+            });
+            assert!(waiting.take(50, false).is_none());
+            waiting.blocked().unwrap().report("compile").idle_cores
+        };
+        let _held = {
+            *reading.lock().unwrap() = Some(Capacity {
+                bytes: 100,
+                cores: 128,
+                idle_measured: false,
+                since: None,
+            });
+            busy.take(60, false).unwrap()
+        };
+        // Busy ticks only: 128 assumed at first and at 100 ms, 0 measured at 251.
+        assert_eq!(idle_at(0, "cpu 0 0 0 0"), None);
+        assert_eq!(idle_at(100, "cpu 12800 0 0 0"), None);
+        assert_eq!(idle_at(251, "cpu 32128 0 0 0"), Some(0));
     }
 
     #[test]
@@ -2333,6 +2505,7 @@ mod tests {
                     return Err(std::io::Error::other("scripted sample failure"));
                 }
                 Ok(Capacity {
+                    idle_measured: true,
                     since: None,
                     bytes: 100,
                     cores: 16,
@@ -2400,12 +2573,23 @@ mod tests {
             (None, None, None, None, 100)
         );
         fail.store(false, Ordering::SeqCst);
-        // A sampler without MemAvailable or idle cores (macOS): the pool's own
-        // accounting refuses, and neither figure is reported.
-        let mut mac = Host::new(100, 16, true);
+        // A sampler without MemAvailable or idle cores (macOS, a fixed CPU
+        // share): the pool's own accounting refuses, and neither figure shows.
+        let mut mac = Host::with_ledger(
+            100,
+            || {
+                Ok(Capacity {
+                    idle_measured: false,
+                    since: None,
+                    bytes: 100,
+                    cores: 4,
+                })
+            },
+            true,
+            None,
+        );
         Arc::get_mut(&mut mac).unwrap().measures = Measures {
             mem_available: false,
-            idle_cores: false,
         };
         let (busy, waiting) = (mac.build().client(|| {}), mac.build().client(|| {}));
         let _busy = busy.take(60, false).unwrap();
@@ -2539,6 +2723,7 @@ mod tests {
                 80 << 30,
                 || {
                     Ok(Capacity {
+                        idle_measured: true,
                         since: None,
                         bytes: 80 << 30,
                         cores: 12,
@@ -3195,6 +3380,7 @@ mod tests {
                 || {
                     RSS.store(20, Ordering::SeqCst);
                     Ok(Capacity {
+                        idle_measured: true,
                         since: None,
                         bytes: 32,
                         cores: 32,
@@ -3638,6 +3824,7 @@ mod tests {
     fn late_cpu_ramp_limits_local_and_handover_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let measured = Arc::new(Mutex::new(Capacity {
+            idle_measured: true,
             bytes: 128 << 30,
             cores: 32,
             since: None,
@@ -3664,6 +3851,7 @@ mod tests {
         let check = |window: &mut CpuWindow, at, ticks, expected| {
             let cores = window.update(32, Duration::from_secs(at), ticks).unwrap();
             *measured.lock().unwrap() = Capacity {
+                idle_measured: true,
                 bytes: 128 << 30,
                 cores,
                 since: window.since,
@@ -3699,6 +3887,7 @@ mod tests {
         let mut read = |ms, stat| {
             let cores = window.update(128, Duration::from_millis(ms), stat).unwrap();
             Capacity {
+                idle_measured: true,
                 bytes: 128 << 30,
                 cores,
                 since: window.since,
@@ -3731,6 +3920,7 @@ mod tests {
     fn only_unmeasured_launches_reduce_sampled_idle_cores() {
         let dir = tempfile::tempdir().unwrap();
         let measured = Arc::new(Mutex::new(Capacity {
+            idle_measured: true,
             bytes: 64 << 30,
             cores: 32,
             since: None,
@@ -3759,6 +3949,7 @@ mod tests {
         held.registration()
             .record_start(None, Duration::from_secs(1));
         *measured.lock().unwrap() = Capacity {
+            idle_measured: true,
             bytes: 64 << 30,
             cores: 16,
             since: Some(Duration::from_secs(2)),
@@ -3784,6 +3975,7 @@ mod tests {
     #[test]
     fn waiting_steps_sample_again_at_dispatch() {
         let available = Arc::new(Mutex::new(Capacity {
+            idle_measured: true,
             since: None,
             bytes: 5,
             cores: 2,
@@ -3797,12 +3989,14 @@ mod tests {
         assert_eq!(
             small.free,
             Capacity {
+                idle_measured: true,
                 since: None,
                 bytes: 5,
                 cores: 2
             }
         );
         *available.lock().unwrap() = Capacity {
+            idle_measured: true,
             since: None,
             bytes: 89,
             cores: 42,
@@ -3811,6 +4005,7 @@ mod tests {
         assert_eq!(
             admitted.free,
             Capacity {
+                idle_measured: true,
                 since: None,
                 bytes: 88,
                 cores: 42
@@ -3874,6 +4069,7 @@ mod tests {
                 100,
                 || {
                     Ok(Capacity {
+                        idle_measured: true,
                         since: None,
                         bytes: 100,
                         cores: 8,
@@ -3929,6 +4125,7 @@ mod tests {
             100,
             || {
                 Ok(Capacity {
+                    idle_measured: true,
                     since: None,
                     bytes: 100,
                     cores: 8,
