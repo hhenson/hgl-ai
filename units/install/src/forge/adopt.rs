@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{client::digest, files};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -43,7 +43,8 @@ enum ForgeDatabase {
 }
 
 fn name_ok(s: &str) -> bool {
-    !s.is_empty()
+    s != "root"
+        && s.bytes().any(|b| b != b'0')
         && s.len() <= 40
         && s.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
@@ -131,19 +132,27 @@ pub fn check(root: &Path, f: ForgeInstall) -> Result<()> {
     let dir = files::DirectoryLock::acquire(files::directory(&root, false)?)?;
     let text = pinned(&dir, "app.ini", &f.app_ini_sha256)?;
     let unit = pinned(&dir, "forge.service", &f.unit_sha256)?;
-    ensure!(
-        super::service::matches(
-            &unit,
-            &f.binary,
-            &f.server.run_user,
-            &f.server.data_dir,
-            &ini_path(&f.server)
-        ),
-        "cannot confirm service User, WorkingDirectory, filesystem mapping and ExecStart for reviewed profile, review static identity and mount settings manually"
-    );
+    let sandbox = super::service::reviewed_sandbox(
+        &unit,
+        &f.binary,
+        &f.server.run_user,
+        &f.server.data_dir,
+        &ini_path(&f.server),
+    )
+    .context(
+        "cannot confirm service User, WorkingDirectory, filesystem mapping and ExecStart for reviewed profile, review static identity and mount settings manually",
+    )?;
     let ini = Ini::parse(&text)?;
     let drift = problems(&ini, &f);
     ensure!(drift.is_empty(), "app.ini drift: {}", drift.join(", "));
+    if matches!(f.server.database, ForgeDatabase::Sqlite3)
+        && let Some(path) = ini.get("database", "PATH").filter(|v| !v.is_empty())
+    {
+        ensure!(
+            sandbox.sqlite_writable(&f.server.data_dir, path),
+            "cannot confirm SQLite writes for [database] PATH and journals, review mount settings manually"
+        );
+    }
     report!(
         "offline Forgejo settings and ExecStart config path match, distinct external directories in explicit absolute v2 and storage PATH settings to review: {}",
         external_paths(&ini, &f.server).len()
@@ -174,6 +183,13 @@ fn paths<'a>(
         .filter_map(move |(section, key, file)| {
             if file && ini.get("database", "DB_TYPE") != Some("sqlite3") {
                 return None;
+            }
+            if section == "lfs"
+                && ini.get(section, key).is_none_or(str::is_empty)
+                && ini.boolean("server", "LFS_START_SERVER") == Some(true)
+            {
+                let legacy = "LFS_CONTENT_PATH";
+                return Some(("server", legacy, false, ini.get("server", legacy)?));
             }
             Some((section, key, file, ini.get(section, key)?))
         });

@@ -1,6 +1,9 @@
 //! Offline ExecStart checks from v2 forge/install.rs. No manager calls.
 
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 // systemd's WHITESPACE. Other characters, including NBSP, belong to the word.
 const SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
@@ -129,9 +132,10 @@ enum Access {
 }
 
 #[derive(Default)]
-struct Sandbox {
+pub(super) struct Sandbox {
     dynamic_user: bool,
     protect_system: ProtectSystem,
+    directories: BTreeSet<PathBuf>,
     inaccessible: Vec<String>,
     no_exec: Vec<String>,
     exec: Vec<String>,
@@ -143,6 +147,67 @@ struct Sandbox {
 }
 
 impl Sandbox {
+    // systemd v257 exec-invoke.c adds bind mounts for managed directories.
+    // Keep each list separate through drop-in resets. Aliases, specifiers
+    // and overlapping entries need the manager's path resolution.
+    fn managed(&mut self, base: &str, assignments: &[&str]) -> Option<()> {
+        for value in assignments {
+            if value.contains(['%', '\\']) {
+                return None;
+            }
+            for word in exec_words(value)? {
+                let read_only = word.ends_with("::ro");
+                let name = word.strip_suffix("::ro").unwrap_or(&word);
+                if name.contains(':')
+                    || base.len() + 1 + name.len() >= 4096
+                    || name
+                        .split('/')
+                        .any(|p| p.len() > 255 || matches!(p, "" | "." | ".."))
+                    || Path::new(name).starts_with("private")
+                {
+                    return None;
+                }
+                let path = format!("{base}/{name}");
+                if !self.directories.insert(PathBuf::from(&path)) {
+                    return None;
+                }
+                if read_only {
+                    self.read_only.push(path);
+                } else {
+                    self.read_write.push(path);
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn blocks_file(&self, path: &str, access: Access) -> bool {
+        // A managed directory also requires all its parents to be directories.
+        self.directories.iter().any(|dir| dir.starts_with(path)) || self.blocks(path, access)
+    }
+
+    pub(super) fn sqlite_writable(&self, work: &str, value: &str) -> bool {
+        // SQLite can create, replace or remove siblings even when the main
+        // database already exists. A mount may also target one file alone.
+        if value.ends_with('/')
+            || value.ends_with("/.")
+            || value == "."
+            || value.contains(['?', '#'])
+            || value.starts_with("file:")
+            || value == ":memory:"
+        {
+            return false;
+        }
+        let path = Path::new(work).join(value);
+        let Some(parent) = path.parent().and_then(Path::to_str) else {
+            return false;
+        };
+        !self.blocks(parent, Access::Write)
+            && ["", "-journal", "-wal", "-shm"].iter().all(|suffix| {
+                !self.blocks_file(&format!("{}{suffix}", path.display()), Access::Write)
+            })
+    }
+
     // A new assignment appends mounts. An empty assignment clears the list.
     // Resolve only literal absolute paths, never specifiers or optional mounts.
     fn mounts(list: &mut Vec<String>, value: &str) -> Option<()> {
@@ -295,6 +360,7 @@ fn service(unit_text: &str) -> Option<Service> {
     }
     let mut section = String::new();
     let mut sandbox = Sandbox::default();
+    let mut managed = BTreeMap::<&str, Vec<&str>>::new();
     let mut user = String::new();
     let mut working = String::new();
     let mut commands: Vec<String> = Vec::new();
@@ -313,6 +379,18 @@ fn service(unit_text: &str) -> Option<Service> {
         let v = value.trim_matches(SPACE);
         match key.trim_matches(SPACE) {
             "DynamicUser" => sandbox.dynamic_user = boolean(v)?,
+            key @ ("StateDirectory"
+            | "RuntimeDirectory"
+            | "CacheDirectory"
+            | "LogsDirectory"
+            | "ConfigurationDirectory") => {
+                let list = managed.entry(key).or_default();
+                if v.is_empty() {
+                    list.clear();
+                } else {
+                    list.push(v);
+                }
+            }
             "ProtectSystem" => {
                 sandbox.protect_system = match v {
                     "full" => ProtectSystem::Full,
@@ -374,6 +452,29 @@ fn service(unit_text: &str) -> Option<Service> {
     if sandbox.dynamic_user {
         return None;
     }
+    for (key, entries) in managed {
+        if entries.is_empty() {
+            continue;
+        }
+        let base = match key {
+            "StateDirectory" => "/var/lib",
+            "RuntimeDirectory" => "/run",
+            "CacheDirectory" => "/var/cache",
+            "LogsDirectory" => "/var/log",
+            // ConfigurationDirectory has distinct ownership and mount rules.
+            _ => return None,
+        };
+        sandbox.managed(base, &entries)?;
+    }
+    for dir in &sandbox.directories {
+        if dir
+            .ancestors()
+            .skip(1)
+            .any(|p| sandbox.directories.contains(p))
+        {
+            return None;
+        }
+    }
     // A service runs one start command. A list of several (a repeated assignment with no reset
     // between) is a unit the manager would not load as a service, and which of them is the
     // forge cannot be established.
@@ -409,40 +510,47 @@ fn service(unit_text: &str) -> Option<Service> {
 
 /// Only the direct v2 launch can be compared offline. A wrapper or extra
 /// work-path flag might select different settings despite a matching -c.
-pub(super) fn matches(unit: &str, binary: &str, run_user: &str, data_dir: &str, ini: &str) -> bool {
-    let Some(Service {
+pub(super) fn reviewed_sandbox(
+    unit: &str,
+    binary: &str,
+    run_user: &str,
+    data_dir: &str,
+    ini: &str,
+) -> Option<Sandbox> {
+    let Service {
         sandbox,
         user,
         working,
         words,
-    }) = service(unit)
-    else {
-        return false;
-    };
+    } = service(unit)?;
     let [program, verb, args @ ..] = words.as_slice() else {
-        return false;
+        return None;
     };
     if user != run_user
-        || sandbox.blocks(binary, Access::Execute)
+        || sandbox.blocks_file(binary, Access::Execute)
         || sandbox.blocks(&working, Access::Write)
-        || sandbox.blocks(ini, Access::Read)
+        || sandbox.blocks_file(ini, Access::Read)
         || program != binary
         || verb != "web"
         || working.trim_end_matches('/') != data_dir.trim_end_matches('/')
     {
-        return false;
+        return None;
     }
     let direct = match args {
         [flag, _] => matches!(flag.as_str(), "--config" | "-c"),
         [flag] => flag.starts_with("--config=") || flag.starts_with("-c="),
         _ => false,
     };
-    direct && config_from_words(&words).as_deref() == Some(ini)
+    (direct && config_from_words(&words).as_deref() == Some(ini)).then_some(sandbox)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches(unit: &str, binary: &str, user: &str, data: &str, ini: &str) -> bool {
+        reviewed_sandbox(unit, binary, user, data, ini).is_some()
+    }
 
     fn unit_config_path(text: &str) -> Option<String> {
         config_from_words(&service(text)?.words)
@@ -603,6 +711,81 @@ mod tests {
                 "/a"
             ));
         }
+    }
+
+    #[test]
+    fn managed_directories_follow_their_own_resets_and_read_only_flags() {
+        let unit = "[Service]\nUser=svc\nWorkingDirectory=/data\nExecStart=/run/forge web -c=/var/lib/config\n";
+        for conflict in ["RuntimeDirectory=forge", "StateDirectory=config/child"] {
+            assert!(!matches(
+                &format!("{unit}{conflict}"),
+                "/run/forge",
+                "svc",
+                "/data",
+                "/var/lib/config"
+            ));
+        }
+        for (kind, base) in [
+            ("StateDirectory", "/var/lib"),
+            ("CacheDirectory", "/var/cache"),
+            ("LogsDirectory", "/var/log"),
+            ("RuntimeDirectory", "/run"),
+        ] {
+            let data = format!("{base}/forge");
+            let check = |extra: &str| {
+                let unit = format!(
+                    "[Service]\nUser=svc\nWorkingDirectory={data}\nExecStart=/x web -c=/ini\nProtectSystem=strict\n{extra}"
+                );
+                matches(&unit, "/x", "svc", &data, "/ini")
+            };
+            let grant = format!("{kind}=other forge\nReadWritePaths=");
+            assert!(check(&grant));
+            assert!(!check(&format!("{grant}\n[Service]\n{kind}=")));
+            let ro = format!("ReadWritePaths={data}\n{kind}=forge::ro");
+            assert!(!check(&ro));
+            assert!(check(&format!("{ro}\n[Service]\n{kind}=")));
+            for unresolved in [
+                "forge:alias",
+                "%i",
+                "forge::rw",
+                "../forge",
+                "forge forge/sub",
+            ] {
+                assert!(!check(&format!(
+                    "ReadWritePaths={data}\n{kind}={unresolved}"
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_needs_its_file_and_room_for_journals() {
+        let work = "/var/lib/forge";
+        let check = |db: &str, extra: &str| {
+            let unit = format!(
+                "[Service]\nExecStart=/x\nProtectSystem=strict\nStateDirectory=forge\n{extra}"
+            );
+            service(&unit).unwrap().sandbox.sqlite_writable(work, db)
+        };
+        for db in [
+            "data/site.db",
+            "/var/lib/forge/data/site.db",
+            "./data//site.db",
+        ] {
+            assert!(check(db, "ReadOnlyPaths=/var/lib/forge/data-old"));
+            for blocked in [
+                "data",
+                "data/site.db",
+                "data/site.db-shm",
+                "data/site.db-wal",
+                "data/site.db-journal",
+            ] {
+                assert!(!check(db, &format!("ReadOnlyPaths={work}/{blocked}")));
+                assert!(!check(db, &format!("InaccessiblePaths={work}/{blocked}")));
+            }
+        }
+        assert!(!check("/srv/db/site.db", "ReadWritePaths=/srv/db/site.db"));
+        assert!(check("/srv/db/site.db", "ReadWritePaths=/srv/db"));
     }
 
     #[test]

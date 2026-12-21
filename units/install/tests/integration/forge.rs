@@ -8,6 +8,17 @@ fn check(root: &Path, ini: &str, unit: &str, expected: bool) -> String {
 }
 
 fn check_url(root: &Path, ini: &str, unit: &str, expected: bool, url: &str) -> String {
+    check_profile(root, ini, unit, expected, url, "forgejo")
+}
+
+fn check_profile(
+    root: &Path,
+    ini: &str,
+    unit: &str,
+    expected: bool,
+    url: &str,
+    user: &str,
+) -> String {
     let profile = format!(
         r#"
 url = "{url}"
@@ -16,7 +27,7 @@ app_ini_sha256 = "{:x}"
 unit_sha256 = "{:x}"
 [server]
 listen = "127.0.0.1:3000"
-run_user = "forgejo"
+run_user = "{user}"
 data_dir = "/var/lib/forgejo"
 database = "sqlite3"
 "#,
@@ -35,6 +46,41 @@ database = "sqlite3"
     assert_eq!(out.status.success(), expected, "{text}");
     assert_eq!(result["ok"], expected);
     text
+}
+
+#[test]
+fn matching_root_identity_and_legacy_lfs_paths_are_checked() {
+    let dir = OwnedDir::new("forge-identity").unwrap();
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let app = root.join("app.ini");
+    let service = root.join("forge.service");
+    for user in ["root", "0", "000"] {
+        let ini = INI.replace("RUN_USER = forgejo", &format!("RUN_USER = {user}"));
+        let unit = UNIT.replace("User=forgejo", &format!("User={user}"));
+        write(&app, &ini);
+        write(&service, &unit);
+        assert!(
+            check_profile(root, &ini, &unit, false, "https://forge.example", user)
+                .contains("invalid run_user")
+        );
+    }
+    write(&service, UNIT);
+    let lfs = INI.replace(
+        "LFS_START_SERVER = false",
+        "LFS_START_SERVER = true\nLFS_CONTENT_PATH = /srv/private-marker",
+    );
+    for (extra, count) in [
+        ("", 1),
+        ("[lfs]\nPATH =", 1),
+        ("[lfs]\nPATH = /var/lib/forgejo/data/lfs", 0),
+        ("[lfs]\nPATH = /srv/other", 1),
+        ("[storage.lfs]\nPATH = /srv/private-marker/", 1),
+    ] {
+        let ini = format!("{lfs}\n{extra}");
+        write(&app, &ini);
+        assert!(check(root, &ini, UNIT, true).contains(&format!("review: {count}")));
+    }
 }
 
 #[test]
@@ -158,8 +204,17 @@ fn pinned_settings_and_late_overrides_are_checked_together() {
     );
     write(&service, &hardened);
     check(root, &ini, &hardened, true);
+    let managed = format!("{hardened}[Service]\nReadWritePaths=\nStateDirectory=forgejo\n");
+    write(&service, &managed);
+    check(root, &ini, &managed, true);
     for extra in [
         "ReadWritePaths=",
+        "StateDirectory=forgejo::ro",
+        "StateDirectory=forgejo/data/forge.db",
+        "InaccessiblePaths=/var/lib/forgejo/data",
+        "ReadOnlyPaths=/var/lib/forgejo/data",
+        "ReadOnlyPaths=/var/lib/forgejo/data/forge.db",
+        "ReadOnlyPaths=/var/lib/forgejo/data/forge.db-wal",
         "InaccessibleDirectories=/var/lib/forgejo",
         "InaccessiblePaths=/var/lib/forgejo/custom/conf",
         "NoExecPaths=/x",

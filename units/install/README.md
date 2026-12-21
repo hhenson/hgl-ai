@@ -215,15 +215,23 @@ user and direct `ExecStart` (`binary web --config DATA/custom/conf/app.ini`),
 the effective `WorkingDirectory`, INI work path, TCP listener, web URL
 and database type. Set `WorkingDirectory` to `data_dir`. The check refuses
 root changes, bind mounts and other unsupported filesystem mappings.
-Use a static service user. The check considers `PrivateTmp`, `ProtectHome`,
+Use a static service user other than `root` or UID 0.
+The check considers `PrivateTmp`, `ProtectHome`,
 `ProtectSystem` and explicit mounts. The binary must remain executable,
 the config visible and the work directory writable. With the v2
 `ProtectSystem=strict` layout, preserve the `ReadWritePaths` entry for
 the work directory across drop-ins. The check supports literal absolute
 paths in `ReadWritePaths`, `ReadOnlyPaths`, `InaccessiblePaths`,
 `NoExecPaths` and `ExecPaths`, including repeated assignments and empty
-resets. Exceptions must be more specific than the restriction. Review
-other mount forms manually. Use complete percent escapes in URL paths.
+resets. Exceptions must be more specific than the restriction.
+The check also recognizes literal, non-overlapping `StateDirectory`,
+`RuntimeDirectory`, `CacheDirectory` and `LogsDirectory` entries, including
+`::ro`. Review aliases, `ConfigurationDirectory` and other mount forms
+manually. Use complete percent escapes in URL paths.
+
+For an explicit SQLite `[database] PATH`, the check tests the mount rules
+for the file, its parent and the journal, WAL and shared-memory files.
+Relative database paths start at the work directory. Use a plain file path.
 
 The install lock, sign-in and closed registration including OpenID are
 required. Supply each required secret once, either as a nonempty value or
@@ -238,7 +246,9 @@ recursive references fail the check.
 
 The count covers distinct external directories in explicit absolute
 settings for SQLite, repositories, application data, logs, LFS, attachments,
-indexes, pictures and `PATH` in `[storage]` or `[storage.*]`. It excludes
+indexes, pictures and `PATH` in `[storage]` or `[storage.*]`. With LFS
+enabled, an absent or empty `[lfs] PATH` falls back to
+`[server] LFS_CONTENT_PATH`. The count excludes
 implicit defaults, relative settings and backend selection. Review those
 and the unit’s `ReadWritePaths` separately. Output omits field values.
 
