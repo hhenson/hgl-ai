@@ -1009,7 +1009,7 @@ async fn owner_wait_needs_the_sendback_head_when_admission_precedes_the_decision
 
 async fn check_headless_turn(kind: &str) {
     let (a, b) = ("a".repeat(40), "b".repeat(40));
-    for target in [&a, &b] {
+    for target in [Some(&a), Some(&b), None] {
         for decision_place in [5, 7, 8] {
             let (_, c) = context();
             let p = Projector::default();
@@ -1019,13 +1019,20 @@ async fn check_headless_turn(kind: &str) {
             apply(&p, &c, park(), 4).await;
             let [taken, mut start, mut end] = worker_turn(kind, "coordinator");
             // A sendback for A can find B checked out. A reviewer sees the requested head.
-            let checkout = if kind == "sendback" { &b } else { target };
+            let checkout = if kind == "sendback" {
+                &b
+            } else {
+                target.unwrap_or(&a)
+            };
             start["body"]["start_head"] = json!(checkout);
             end["body"]["start_head"] = json!(checkout);
             end["body"]["end_head"] = json!(checkout);
             let mut route = decision(kind, 115923);
             route["body"]["note"]["id"] = taken["body"]["note"].clone();
-            route["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":target});
+            route["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18});
+            if let Some(head) = target {
+                route["env"]["about"]["head"] = json!(head);
+            }
             let mut events = vec![taken, start, end];
             events.insert(decision_place - 5, route);
             let last = events.pop().unwrap();
@@ -1041,7 +1048,7 @@ async fn check_headless_turn(kind: &str) {
                 if kind == "sendback" {
                     assert_eq!(task["slot"]["seq"], 115923);
                 }
-                if target == &a {
+                if target != Some(&b) {
                     assert_eq!(task["state"]["for"], "owner");
                 } else {
                     assert_eq!(task["state"]["name"], "QUEUED");
@@ -1150,6 +1157,54 @@ async fn owner_wait_survives_an_unrelated_custom_test_turn() {
     for handler in [&p, &Projector::default()] {
         apply(handler, &c, end.clone(), 5).await;
         assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_uses_each_coalesced_result_at_its_own_place() {
+    for (request, notice_asks) in [
+        ("first", true),
+        ("first", false),
+        ("second", true),
+        ("second", false),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut block = park();
+        block["env"]["about"]["ask"] = json!(request);
+        let [mut first, mut start, mut end] = worker_turn("test", "tester");
+        let mut second = first.clone();
+        second["body"]["note"] = json!("note-0008-7c1e");
+        if notice_asks {
+            first["env"]["about"]["ask"] = json!("first");
+            second["env"]["about"]["ask"] = json!("second");
+            start["env"]["about"]["ask"] = json!("first");
+        } else {
+            // With only the turn's ask, the cause sequence identifies the result.
+            start["env"]["about"]["ask"] = json!(request);
+            if request == "second" {
+                start["body"]["note"]["seq"] = json!(115924);
+            }
+        }
+        for turn in [&mut start, &mut end] {
+            let notes = turn["body"]["notes"].as_array_mut().unwrap();
+            notes.push(
+                json!({"id":second["body"]["note"],"seq":115924,"kind":"test","from":"tester"}),
+            );
+        }
+        for (i, event) in [first, block, second, start].into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, end.clone(), 5).await;
+            let task = get(&c, "task.demo.12").await;
+            if request == "first" {
+                assert_eq!(task["state"]["for"], "owner");
+            } else {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            }
+        }
     }
 }
 

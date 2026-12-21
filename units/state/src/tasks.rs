@@ -103,7 +103,7 @@ struct Assignment {
 // The decision, delivery and admission can describe the same work.
 // Keep its first EVT place even when the seat changes.
 enum NoteState {
-    Pending(u64),
+    Pending { place: u64, ask: Option<String> },
     Stale,
     // Admission retires the turn wait. A later decision can still
     // confirm the work at the note's original EVT place.
@@ -283,11 +283,14 @@ impl Work {
         self.waiting
             .insert(key, (on.into(), single_line(detail, 200)));
     }
-    fn await_turn(&mut self, kind: &str, id: &str, seat: &str, place: u64) {
+    fn await_turn(&mut self, kind: &str, id: &str, seat: &str, e: &Event) {
         let state = self
             .note_states
             .entry(id.into())
-            .or_insert(NoteState::Pending(place));
+            .or_insert_with(|| NoteState::Pending {
+                place: e.msg.place.seq,
+                ask: e.about["ask"].as_str().map(str::to_owned),
+            });
         if matches!(state, NoteState::Retired { .. }) {
             return;
         }
@@ -350,11 +353,11 @@ impl Work {
             !matches!(key, Wait::Owner { ask: Some(id), place } if id == ask && *place < origin)
         });
     }
-    fn note_origin(&self, id: &str, place: u64) -> Option<u64> {
-        match self.note_states.get(id) {
+    fn take_origin(&mut self, id: &str, place: u64) -> Option<(u64, Option<String>)> {
+        match self.note_states.get_mut(id) {
             Some(NoteState::Retired { .. } | NoteState::Stale) => None,
-            Some(NoteState::Pending(first)) => Some(*first),
-            None => Some(place),
+            Some(NoteState::Pending { place, ask }) => Some((*place, ask.take())),
+            None => Some((place, None)),
         }
     }
     // An assignment or turn may name the head without the PR number.
@@ -362,6 +365,12 @@ impl Work {
         e.head()
             .zip(self.row["pr"]["head"].as_str())
             .is_none_or(|(given, selected)| given == selected)
+    }
+    // The checkout's start_head cannot identify the requested revision.
+    fn missing_target(&self, kind: &str, e: &Event) -> bool {
+        matches!(kind, "sendback" | "review" | "signoff")
+            && self.row["pr"]["head"].is_string()
+            && e.head().is_none()
     }
     fn ready(&mut self, place: u64) {
         self.unblock(place);
@@ -397,26 +406,27 @@ impl Work {
             "unblock" => self.unblock(place),
             action if directed(action) => {
                 let current = current && self.matches_head(e);
+                let confirmed = current && !self.missing_target(action, e);
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
                 if let Some(id) = note["id"].as_str() {
-                    self.await_turn(action, id, &to, place);
+                    self.await_turn(action, id, &to, e);
                     let origin = match self.note_states.get_mut(id) {
-                        Some(NoteState::Retired { unconfirmed }) => unconfirmed.take(),
-                        Some(state @ NoteState::Pending(_)) if !current => {
+                        Some(NoteState::Retired { unconfirmed }) if confirmed => unconfirmed.take(),
+                        Some(state @ NoteState::Pending { .. }) if !current => {
                             *state = NoteState::Stale;
                             None
                         }
-                        Some(NoteState::Pending(first)) => Some(*first),
+                        Some(NoteState::Pending { place, .. }) if confirmed => Some(*place),
                         _ => None,
                     };
-                    if current && let Some(origin) = origin {
+                    if let Some(origin) = origin {
                         self.unblock(origin);
                     }
                     return;
                 }
-                if current {
+                if confirmed {
                     let origin = fleet
                         .binding(&b["binding"]["worker"])
                         .map_or(place, |v| v.place);
@@ -451,7 +461,7 @@ impl Work {
             let kind = text(&n["kind"]);
             let note = text(&n["id"]);
             let mut unconfirmed = None;
-            if starting && let Some(origin) = self.note_origin(note, e.msg.place.seq) {
+            if starting && let Some((origin, ask)) = self.take_origin(note, e.msg.place.seq) {
                 let worker = b["seat"]["kind"] == "worker";
                 match kind {
                     // A binding's assign note follows its decision. Only a
@@ -461,14 +471,16 @@ impl Work {
                         self.unblock(origin.min(bound));
                         unconfirmed = Some(origin);
                     }
-                    // start_head identifies the checkout. The decision supplies the target.
-                    "sendback" | "review" | "signoff"
-                        if self.row["pr"]["head"].is_string() && e.head().is_none() =>
-                    {
-                        unconfirmed = Some(origin)
-                    }
+                    _ if self.missing_target(kind, e) => unconfirmed = Some(origin),
                     "answer" | "report" | "build" | "test" if worker => {
-                        self.resolve_ask(text(&e.about["ask"]), origin)
+                        // The turn envelope describes only its initiating note.
+                        let primary = e.admitted.len() == 1
+                            || (n["seq"].is_u64() && n["seq"] == b["note"]["seq"]);
+                        if let Some(ask) = ask.as_deref() {
+                            self.resolve_ask(ask, origin);
+                        } else if primary && let Some(ask) = e.about["ask"].as_str() {
+                            self.resolve_ask(ask, origin);
+                        }
                     }
                     _ if directed(kind) => self.unblock(origin),
                     _ => {}
@@ -589,12 +601,7 @@ impl Work {
                 if kind == "sendback" && self.sendbacks.insert(text(&b["note"]).into()) {
                     self.fixing = true
                 }
-                self.await_turn(
-                    kind,
-                    text(&b["note"]),
-                    &fleet::address(&b["seat"]),
-                    e.msg.place.seq,
-                );
+                self.await_turn(kind, text(&b["note"]), &fleet::address(&b["seat"]), e);
             }
             "evt.bridge.note" if b["state"] == "ended" => {
                 let id = text(&b["note"]);
