@@ -3,6 +3,9 @@
 Runs the packed programs of a passing unit build. A release run reads
 the whole platform recipe in `artifacts/pack/tests.toml`. Nightly ticks
 select the night-only suites on the newest artifact of each unit.
+Before queuing any run, the tester saves the tick's selections and run
+IDs in a private hub document. Redelivery uses that plan even if newer
+artifacts have arrived.
 Named runs can repeat a test. Only release runs produce verdicts.
 
 Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
@@ -19,7 +22,12 @@ The shared run path uses the landed #2406 port of v2
 | build command | cli and render |
 
 The kit owns delivery. The hub run document holds the frozen ask and
-result. The admission document points at the run that did the work.
+result. During `unskip`, the handler queues the run through the kit's
+fenced hub. After a create conflict or lost acknowledgement, event intake
+retries transient reads on the hub clock and checks the saved ask.
+The worker claims the run by ID on its own connection. Restart
+or redelivery picks up a queued run if the handoff was interrupted.
+The admission document points at the run that did the work.
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock
