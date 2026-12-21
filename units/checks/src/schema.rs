@@ -3,6 +3,8 @@
 //! "Guarantees"). v2 has no code that reads a schema, so this is new and small. It
 //! compares in the words that `contracts/README.md` allows, and nothing else.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::Value;
 
 /// What a rule refuses in a change of one schema.
@@ -43,10 +45,123 @@ pub struct Comparison {
 }
 
 pub fn compare(old: &Value, new: &Value) -> Comparison {
+    // A standalone schema can still have references to its own fragments.
+    let shared = shared_targets(&BTreeMap::from([("", old)]));
+    compare_in_context(old, new, shared.contains(""))
+}
+
+pub(crate) fn compare_in_context(old: &Value, new: &Value, shared: bool) -> Comparison {
     let mut out = Comparison::default();
-    node(old, new, "", &mut out);
+    node(old, new, "", shared, &mut out);
     out.refused.sort();
     out
+}
+
+/// If a caller constrains the same object as a reference, the target's local
+/// fields are incomplete. Decline the exception throughout that file, including
+/// for pointer targets, and follow its references once even in a cycle.
+pub(crate) fn shared_targets(schemas: &BTreeMap<&str, &Value>) -> BTreeSet<String> {
+    let mut shared = BTreeSet::new();
+    let mut pending = Vec::new();
+    for (path, schema) in schemas {
+        references(schemas, path, schema, false, vec![], &mut pending);
+    }
+    while let Some(path) = pending.pop() {
+        if let Some(schema) = schemas.get(path.as_str())
+            && shared.insert(path.clone())
+        {
+            references(schemas, &path, schema, true, vec![], &mut pending);
+        }
+    }
+    shared
+}
+
+/// Resolve a contract-relative path in the input tree (also used for requests).
+fn target_path(path: &str, relative: &str) -> String {
+    if relative.is_empty() {
+        return path.to_owned();
+    }
+    let mut parts: Vec<_> = path.split('/').collect();
+    parts.pop();
+    for part in relative.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    parts.join("/")
+}
+
+fn references<'a>(
+    schemas: &BTreeMap<&str, &'a Value>,
+    path: &str,
+    schema: &'a Value,
+    shared: bool,
+    mut peers: Vec<&'a Value>,
+    pending: &mut Vec<String>,
+) {
+    let Some(map) = schema.as_object() else {
+        return;
+    };
+    if let Some(r) = map.get("$ref").and_then(Value::as_str) {
+        let (file, pointer) = r.split_once('#').unwrap_or((r, ""));
+        let file = target_path(path, file);
+        let target = schemas.get(file.as_str()).and_then(|s| s.pointer(pointer));
+        if shared
+            || !peers.is_empty()
+            || map
+                .keys()
+                .any(|k| !matches!(k.as_str(), "$ref" | "$schema" | "description"))
+        {
+            pending.push(file);
+        }
+        peers.extend(target);
+    }
+    // A branch sees its parent's instance. For a child property, carry only
+    // the constraints on that child (a rule on request.body says nothing
+    // about request.env). Decline when another choice or reference obscures it.
+    if let Some(branches) = map.get("oneOf").and_then(Value::as_array) {
+        for branch in branches {
+            references(schemas, path, branch, true, vec![], pending);
+            peers.push(branch);
+        }
+    }
+    let children_shared = shared
+        || map.contains_key("const")
+        || map.contains_key("enum")
+        || peers.iter().any(|peer| {
+            ["$ref", "oneOf", "const", "enum"]
+                .iter()
+                .any(|k| peer.get(k).is_some())
+        });
+    if let Some(props) = map.get("properties").and_then(Value::as_object) {
+        for (name, child) in props {
+            let constraints = peers
+                .iter()
+                .filter_map(|peer| {
+                    peer.get("properties")
+                        .and_then(|p| p.get(name))
+                        .or_else(|| peer.get("additionalProperties"))
+                })
+                .collect();
+            references(schemas, path, child, children_shared, constraints, pending);
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(child) = map.get(key) {
+            references(
+                schemas,
+                path,
+                child,
+                children_shared || !peers.is_empty(),
+                vec![],
+                pending,
+            );
+        }
+    }
 }
 
 fn join(at: &str, part: &str) -> String {
@@ -69,7 +184,7 @@ fn number(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 
-fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
+fn node(old: &Value, new: &Value, at: &str, shared: bool, out: &mut Comparison) {
     let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else {
         // A boolean schema or a value that is no schema: only a change is told.
         if old != new {
@@ -152,6 +267,10 @@ fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
         .get("properties")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
+    // A reference or an existing choice can constrain the same instance elsewhere.
+    // A literal on an ancestor can also supply fields in any of its children.
+    let shared = shared || old.contains_key("$ref") || old.contains_key("oneOf");
+    let children_shared = shared || old.contains_key("const") || old.contains_key("enum");
     for (name, was) in old_props {
         let here = join(&join(at, "properties"), name);
         match new_props.get(name) {
@@ -160,14 +279,14 @@ fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
                 at: here.clone(),
                 message: format!("property {name} is gone"),
             }),
-            Some(now) => node(was, now, &here, out),
+            Some(now) => node(was, now, &here, children_shared, out),
         }
     }
     for name in new_props.keys().filter(|n| !old_props.contains_key(*n)) {
         out.added.push(join(&join(at, "properties"), name));
     }
     match (old.get("items"), new.get("items")) {
-        (Some(o), Some(n)) => node(o, n, &join(at, "items"), out),
+        (Some(o), Some(n)) => node(o, n, &join(at, "items"), children_shared, out),
         (None, Some(_)) => stricter(out, at, "items", "items is new".into()),
         _ => {}
     }
@@ -175,7 +294,13 @@ fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
         old.get("additionalProperties"),
         new.get("additionalProperties"),
     ) {
-        (Some(o), Some(n)) => node(o, n, &join(at, "additionalProperties"), out),
+        (Some(o), Some(n)) => node(
+            o,
+            n,
+            &join(at, "additionalProperties"),
+            children_shared,
+            out,
+        ),
         (None, Some(_)) => stricter(
             out,
             at,
@@ -198,15 +323,26 @@ fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
                 );
             }
             for (i, (o, n)) in o.iter().zip(n).enumerate() {
-                node(o, n, &join(at, &format!("oneOf[{i}]")), out);
+                node(o, n, &join(at, &format!("oneOf[{i}]")), true, out);
             }
             // A branch that is appended is an addition: what it declares needs an example.
             added_branches(n, o.len(), at, out);
         }
         (None, Some(branches)) => {
-            let is_new = |name: &str| new_props.contains_key(name) && !old_props.contains_key(name);
+            let is_new = |name: &str| {
+                new_props.contains_key(name)
+                    && !old_props.contains_key(name)
+                    && !was.iter().any(|s| s == name)
+                    && !old.get("const").is_some_and(|v| v.get(name).is_some())
+                    && !old
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| values.iter().any(|v| v.get(name).is_some()))
+            };
             // `required` does not exclude non-objects.
-            if old.get("type").and_then(Value::as_str) == Some("object")
+            if !shared
+                && !old.contains_key("additionalProperties")
+                && old.get("type").and_then(Value::as_str) == Some("object")
                 && preserves_old_objects(branches, &is_new)
             {
                 added_branches(branches, 0, at, out);
@@ -484,6 +620,61 @@ mod tests {
                 "{new}"
             );
         }
+    }
+
+    #[test]
+    fn an_existing_field_can_be_known_outside_properties() {
+        for constraints in [
+            json!({"required": ["b"]}),
+            json!({"enum": [{"a": "x", "b": "y"}, {"b": "y"}]}),
+            json!({"const": {"a": "x", "b": "y"}}),
+            json!({"additionalProperties": {"type": "string"}}),
+            json!({"$ref": "other.schema.json"}),
+        ] {
+            let mut old = constraints;
+            old["type"] = json!("object");
+            old["properties"] = json!({"a": {}});
+            let mut new = old.clone();
+            new["properties"]["b"] = json!({"type": "string"});
+            new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+            assert_eq!(
+                kinds(old.clone(), new),
+                [(Kind::Stricter, "oneOf".to_owned())],
+                "{old}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_reference_can_supply_fields_to_its_target() {
+        let mut old = props(json!({
+            "target": props(json!({"a": {}})),
+            "caller": {"$ref": "#/properties/target", "properties": {"b": {}}}
+        }));
+        let mut new = old.clone();
+        new["properties"]["target"]["properties"]["b"] = json!({});
+        new["properties"]["target"]["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+        assert_eq!(
+            kinds(old.clone(), new.clone()),
+            [(Kind::Stricter, "properties.target.oneOf".to_owned())]
+        );
+        for schema in [&mut old, &mut new] {
+            schema["properties"]["caller"] = json!({"$ref": "#/properties/target"});
+        }
+        assert!(kinds(old, new).is_empty());
+    }
+
+    #[test]
+    fn an_existing_branch_shares_the_parents_fields() {
+        let mut old = props(json!({"a": {}, "b": {}}));
+        old["oneOf"] = json!([{"type": "object"}, {"type": "string"}]);
+        let mut new = old.clone();
+        new["oneOf"][0]["properties"] = json!({"b": {}});
+        new["oneOf"][0]["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+        assert_eq!(
+            kinds(old, new),
+            [(Kind::Stricter, "oneOf[0].oneOf".to_owned())]
+        );
     }
 
     #[test]

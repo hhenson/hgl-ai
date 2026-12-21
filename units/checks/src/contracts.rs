@@ -132,17 +132,22 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     let head = input.head.as_ref();
     let head_paths = contract_paths(head)?;
     let present: BTreeSet<&str> = head_paths.iter().map(String::as_str).collect();
+    let mut head_schemas = BTreeMap::new();
     for path in &head_paths {
         if !path.ends_with(".json") {
             continue;
         }
         let text = head.read(path)?.unwrap_or_default();
-        if let Err(error) = serde_json::from_str::<Value>(&text) {
-            report.push(Finding::new(
+        match serde_json::from_str::<Value>(&text) {
+            Ok(schema) if path.ends_with(SCHEMA) => {
+                head_schemas.insert(path.as_str(), schema);
+            }
+            Ok(_) => {}
+            Err(error) => report.push(Finding::new(
                 "not-json",
                 path,
                 format!("does not parse as JSON: {error}"),
-            ));
+            )),
         }
     }
     let ids: Vec<&str> = head_paths
@@ -210,7 +215,26 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         }
     }
     let was: BTreeSet<&str> = base_paths.iter().map(String::as_str).collect();
-    for path in diff.touched() {
+    // Reuse unchanged schemas, but read changed and removed referrers at the base.
+    let touched = diff.touched();
+    let mut before = BTreeMap::new();
+    for &path in &touched {
+        if path.ends_with(SCHEMA)
+            && was.contains(path)
+            && let Some(text) = base.read(path)?
+            && let Ok(schema) = serde_json::from_str::<Value>(&text)
+        {
+            before.insert(path, schema);
+        }
+    }
+    let old_schemas = head_schemas
+        .iter()
+        .filter(|(path, _)| !touched.contains(**path))
+        .chain(&before)
+        .map(|(&path, schema)| (path, schema))
+        .collect();
+    let shared = schema::shared_targets(&old_schemas);
+    for path in touched {
         if !present.contains(path) || !was.contains(path) {
             continue;
         }
@@ -219,16 +243,19 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         };
         // A kept file that the change touched and that differs: whether git shows it as
         // modified, typechanged or the target of a rename over it.
-        if base.read(path)? != head.read(path)? {
-            if kind == "schema" {
-                changed_schema(&mut report, input, path, &id, &new_examples)?;
-            } else {
-                report.push(Finding::new(
-                    "example-changed",
-                    path,
-                    "an example is never changed inside a major version",
-                ));
+        if kind == "schema" {
+            if let (Some(old), Some(new)) = (before.get(path), head_schemas.get(path))
+                && old != new
+            {
+                let found = schema::compare_in_context(old, new, shared.contains(path));
+                changed_schema(&mut report, found, path, &id, &new_examples);
             }
+        } else if base.read(path)? != head.read(path)? {
+            report.push(Finding::new(
+                "example-changed",
+                path,
+                "an example is never changed inside a major version",
+            ));
         }
     }
     Ok(report)
@@ -237,20 +264,11 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
 /// A schema that is in both trees and differs.
 fn changed_schema(
     report: &mut Report,
-    input: &Input,
+    found: schema::Comparison,
     path: &str,
     id: &str,
     new_examples: &[(String, Value)],
-) -> Result<()> {
-    let Some(base) = &input.base else {
-        return Ok(());
-    };
-    let parse = |text: Option<String>| text.and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let (Some(old), Some(new)) = (parse(base.read(path)?), parse(input.head.read(path)?)) else {
-        // A head that does not parse is already a `not-json`; a base that did not is no base.
-        return Ok(());
-    };
-    let found = schema::compare(&old, &new);
+) {
     for change in found.refused {
         report.push(Finding::new(
             change.kind.rule(),
@@ -271,7 +289,6 @@ fn changed_schema(
             ));
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -411,6 +428,63 @@ mod tests {
         );
         assert!(rules(grown, Some(base.clone())).is_empty());
         assert!(rules(base.clone(), Some(base)).is_empty());
+    }
+
+    #[test]
+    fn a_referrer_can_already_declare_the_new_field() {
+        let old = json!({"type": "object", "properties": {"a": {}}});
+        let mut new = old.clone();
+        new["properties"]["b"] = json!({"type": "string"});
+        new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+        let target = "../demo/evt.demo.done.v1.schema.json";
+        let request = |field: &str| {
+            json!({
+                "properties": {"request": {"properties": {"env": {"$ref": target}}}},
+                "oneOf": [{"properties": {"request": {"properties": {
+                    (field): {"properties": {"b": {}}}
+                }}}}]
+            })
+        };
+        for (caller, expected) in [
+            (json!({"$ref": target}), vec![]),
+            (request("body"), vec![]),
+            (request("env"), vec!["stricter"]),
+            (
+                json!({"$ref": target, "properties": {"b": {}}}),
+                vec!["stricter"],
+            ),
+            (json!({"$ref": target, "required": ["b"]}), vec!["stricter"]),
+            (
+                json!({"properties": {"b": {}}, "oneOf": [{"$ref": target}]}),
+                vec!["stricter"],
+            ),
+            (
+                json!({"$ref": "#/properties/alias", "required": ["b"],
+                "properties": {"alias": {"$ref": target}}}),
+                vec!["stricter"],
+            ),
+        ] {
+            let mut base = contract(&old.to_string());
+            base.extend(
+                contract(&caller.to_string())
+                    .into_iter()
+                    .map(|(path, text)| (path.replace(ID, "contracts/other/caller.v1"), text)),
+            );
+            let mut head = with(base.clone(), &format!("{ID}.schema.json"), &new.to_string());
+            // Even if the caller drops its requirement, b was an old field.
+            if caller.get("required").is_some() && caller["$ref"] == target {
+                head = with(
+                    head,
+                    "contracts/other/caller.v1.schema.json",
+                    &json!({"$ref": target}).to_string(),
+                );
+            }
+            head.push((
+                format!("{ID}.examples/ok/two.json"),
+                json!({"b":"y"}).to_string(),
+            ));
+            assert_eq!(rules(head, Some(base)), expected, "{caller}");
+        }
     }
 
     #[test]
