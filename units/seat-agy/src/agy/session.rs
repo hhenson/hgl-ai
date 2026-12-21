@@ -1,5 +1,7 @@
 //! One binding is one CLI home. Only the selected conversation travels.
 //! The vendor file layout and handover levels await #2450 on the real CLI.
+mod transaction;
+
 use super::auth;
 use hgl_ai_kit::adaptor::{
     binding::{Binding, model_ok},
@@ -94,6 +96,7 @@ pub(super) fn directory(login: &Path, b: &Binding) -> io::Result<PathBuf> {
 
 pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
     let dir = directory(login, b)?;
+    transaction::check(&dir)?;
     let conversations = local(&dir, Path::new(CONVERSATIONS))?;
     private_dir(&conversations)?;
     Ok(dir)
@@ -248,6 +251,7 @@ fn conversation(dir: &Path, id: &str) -> io::Result<PathBuf> {
 }
 
 fn selected(dir: &Path, b: &Binding, session: &str) -> Result<Tag, Refusal> {
+    transaction::check(dir).map_err(|e| Refusal::io("session", e))?;
     read_tag(dir, b)
         .filter(|t| {
             (t.id == session || t.name == session)
@@ -370,66 +374,23 @@ pub fn import(
     };
     // Check the encoded size before replacing even an existing conversation.
     let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
-    let dir = prepare(login, b).map_err(|e| Refusal::io("binding", e))?;
     let saving = |e: io::Error| Refusal::io("saving conversation", e);
-    let file = conversation(&dir, &tag.id).map_err(saving)?;
-    let tag_file = dir.join(TAG);
-    // Publish the forgotten record last. Each earlier replacement can be
-    // undone if a later installation fails, including the mark's rename.
-    let staged_data = stage(&file, &data).map_err(saving)?;
-    let staged_tag = stage(&tag_file, &encoded).map_err(saving)?;
-    let mark = stage_forgotten(login, b, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
-    install_then(&file, staged_data, MAX_BUNDLE, || {
-        install_then(&tag_file, staged_tag, MAX_TAG, || {
-            if let Some((path, staged)) = mark {
-                staged.persist(path)?;
-            }
-            Ok(())
-        })
+    let dir = directory(login, b).map_err(saving)?;
+    private_dir(&dir).map_err(saving)?;
+    let _lock = transaction::lock_and_recover(&dir).map_err(saving)?;
+    prepare(login, b).map_err(saving)?;
+    let mark = updated_record(login, b, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let record = mark.as_ref().map_or(&[][..], |(_, text)| text.as_bytes());
+    transaction::install(&dir, &tag.id, &data, &encoded, record, |flag| match &mark {
+        Some((path, _)) => fs::rename(flag, path),
+        None => fs::remove_file(flag),
     })
     .map_err(saving)?;
     Ok(tag)
 }
 
-// Keep the old file available until the replacement is ready. Stream the
-// rollback copy so a large conversation doesn't need another in-memory copy.
-fn install_then(
-    path: &Path,
-    staged: tempfile::NamedTempFile,
-    max: u64,
-    finish: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    let previous = match open_session_file(path, max) {
-        Ok(mut file) => {
-            let mut copy = stage(path, &[])?;
-            if io::copy(&mut file, &mut copy)? > max {
-                return Err(io::Error::other("session too large"));
-            }
-            Some(copy)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    staged.persist(path)?;
-    if let Err(error) = finish() {
-        let restored = match previous {
-            Some(copy) => copy.persist(path).map(|_| ()).map_err(|e| e.error),
-            None => fs::remove_file(path),
-        };
-        restored.map_err(|e| {
-            io::Error::other(format!("{error}. Restoring prior session failed: {e}"))
-        })?;
-        return Err(error);
-    }
-    Ok(())
-}
-
 // Reimport restores this id and name, leaving other entries intact.
-fn stage_forgotten(
-    login: &Path,
-    b: &Binding,
-    tag: &Tag,
-) -> io::Result<Option<(PathBuf, tempfile::NamedTempFile)>> {
+fn updated_record(login: &Path, b: &Binding, tag: &Tag) -> io::Result<Option<(PathBuf, String)>> {
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
     let text = match fs::read_to_string(&mark) {
         Ok(text) => text,
@@ -444,8 +405,7 @@ fn stage_forgotten(
     if kept == text {
         return Ok(None);
     }
-    let staged = stage(&mark, kept.as_bytes())?;
-    Ok(Some((mark, staged)))
+    Ok(Some((mark, kept)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -464,6 +424,7 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     }
+    let _lock = transaction::lock_and_recover(&dir)?;
     let tag = read_tag(&dir, b);
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
     if let Some(parent) = mark.parent() {
@@ -488,23 +449,81 @@ mod tests {
     #[test]
     fn failure_after_both_replacements_restores_the_prior_files() {
         let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("C1.pb");
-        let tag = root.path().join(TAG);
+        let dir = root.path();
+        let data = conversation(dir, "C1").unwrap();
+        private_dir(data.parent().unwrap()).unwrap();
+        let tag = dir.join(TAG);
         fs::write(&data, "original").unwrap();
         fs::write(&tag, "old tag").unwrap();
-        let new_data = stage(&data, b"replacement").unwrap();
-        let new_tag = stage(&tag, b"new tag").unwrap();
-        let result = install_then(&data, new_data, MAX_BUNDLE, || {
-            install_then(&tag, new_tag, MAX_TAG, || {
-                assert_eq!(fs::read(&data)?, b"replacement");
-                assert_eq!(fs::read(&tag)?, b"new tag");
-                Err(io::Error::other("mark installation failed"))
-            })
+        let result = transaction::install(dir, "C1", b"replacement", b"new tag", b"", |_| {
+            assert_eq!(fs::read(&data)?, b"replacement");
+            assert_eq!(fs::read(&tag)?, b"new tag");
+            Err(io::Error::other("mark installation failed"))
         });
         assert_eq!(result.unwrap_err().to_string(), "mark installation failed");
         assert_eq!(fs::read(data).unwrap(), b"original");
         assert_eq!(fs::read(tag).unwrap(), b"old tag");
-        assert_eq!(root.path().read_dir().unwrap().count(), 2);
+        assert_eq!(dir.read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_restore_blocks_selection_until_recovery_or_retry() {
+        let binding = Binding::from_value(&json!({
+            "seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},"number":1
+        }))
+        .unwrap();
+        for forgotten in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let login = root.path();
+            let full =
+                |bytes: &[u8]| import(login, &binding, bytes, Level::Full, "model", "1.6", "model");
+            let original = full(b"C1\noriginal").unwrap();
+            if forgotten {
+                assert!(forget(login, &binding).unwrap());
+            }
+            let dir = prepare(login, &binding).unwrap();
+            let data = conversation(&dir, "C1").unwrap();
+            let parent = data.parent().unwrap();
+            let moved = dir.join("moved");
+            let replacement = Tag {
+                runtime_version: Some("1.7".into()),
+                ..original.clone()
+            };
+            let encoded = encode_tag(&replacement).unwrap();
+            let result = transaction::install(&dir, "C1", b"new", &encoded, b"", |_| {
+                // Obstruct both rename-back and removal, even as a privileged user.
+                fs::rename(parent, &moved)?;
+                fs::write(parent, b"blocked")?;
+                Err(io::Error::other("mark installation failed"))
+            });
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Restoring prior session failed")
+            );
+            fs::remove_file(parent).unwrap();
+            fs::rename(moved, parent).unwrap();
+            assert_eq!(fs::read(&data).unwrap(), b"new");
+            assert_eq!(read_tag(&dir, &binding).unwrap(), replacement);
+            let out = login.join("bundle");
+            for key in ["C1", &original.name] {
+                assert!(resume(login, &binding, key, "model").is_err());
+                let err = export(login, &binding, key, &out).err().unwrap();
+                assert_eq!(err.code, forgotten.then_some("forgotten"));
+                assert!(!out.exists());
+            }
+            assert!(prepare(login, &binding).is_err());
+            if !forgotten {
+                let _lock = transaction::lock_and_recover(&dir).unwrap();
+                assert_eq!(fs::read(&data).unwrap(), b"original");
+                assert_eq!(read_tag(&dir, &binding).unwrap(), original);
+            }
+            full(b"C1\nretry").unwrap();
+            assert_eq!(resume(login, &binding, "C1", "model").unwrap(), "C1");
+            export(login, &binding, &original.name, &out).unwrap();
+            assert_eq!(fs::read(out).unwrap(), b"C1\nretry");
+        }
     }
 
     #[test]

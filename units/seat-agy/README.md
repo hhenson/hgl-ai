@@ -53,6 +53,11 @@ Replay takes only user and assistant text from the stand-in’s message list
 and refuses opaque data. Real CLI layout, refresh and transfer remain for
 #2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
 
+An import keeps the previous conversation and tag in `.hgl-import` under the
+binding until it commits. If rollback fails, export and turns stay blocked.
+Retrying import restores the previous files before installing the new bundle.
+Forget also recovers the previous files before recording the forgotten session.
+
 Run `sh ci/v3-gate.sh seat-agy` from the repository root. The integration
 target embeds the stand-in, manifest and contract examples for relocated
 release tests (#2656). It resolves the packed program at `bin/seat-agy`.
