@@ -1,0 +1,6 @@
+name = "rules"
+job = "Holds what the owner adjusts, and changes it in one step."
+platforms = ["linux-x86_64", "linux-arm64"]
+commands = ["rules", "hold"]
+provides = ["doc.rules.v2", "evt.rules.changed.v1", "req.rules.set.v1"]
+consumes = ["evt.scheduler.tick.v1", "evt.bridge.account.v1"]
