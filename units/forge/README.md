@@ -117,6 +117,12 @@ belongs to a subsequent head. If consecutive live changes outrun both
 histories, Ready waits for a signed synchronization. Its timeline ID
 must be the latest across all authors, and both histories must cover
 the observed visits in order before Ready supplies the comparison.
+A visit already at the saved timeline position counts once. On a return
+to a head within the gap, the adaptor also requires a separate signed
+observation of the preceding visit or intervening head, first seen
+during this return. Only the newest match of a delivery counts. The
+adaptor saves that evidence across restart and leaves ambiguous pushes
+eligible for redelivery. Without corroboration Ready stays deferred.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 
@@ -130,10 +136,11 @@ same batch when the corresponding label subscription is enabled.
 Comment edits supersede creation and a delete receipt
 prevents resurrection. A same-repository sync records proved pushes at
 the signed revision followed by the current PR if it differs. If a later
-push, close or merge is already on the stream, or a bound cursor already
-matches the live head and a late hook names another head, the late push goes only in
+push, close or merge is already on the stream, the late push goes only in
 its durable `doc.forge.seen.*` receipt, with the timeline ID and original
-head. Publishing a v1 sync there would restore an obsolete head. For an
+head. The same applies to a hook for a different head when a bound cursor
+matches the live head or has an unconfirmed live move. Publishing that
+push could restore an obsolete head and count a move twice. For an
 unmerged PR, the close timeline ID distinguishes closures that share a
 `closed_at` timestamp. The adaptor reads `refs/pull/N/head` on first
 observation of a closed PR and reuses the recorded head for that closure.

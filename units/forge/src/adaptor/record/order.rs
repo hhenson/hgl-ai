@@ -84,6 +84,38 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
     }
 }
 
+// Under the PR lock, after draining the prior batch. A single signed
+// revision can match several rows. Its newest match is one observation,
+// never independent confirmation of its own earlier matches. Keep it
+// across restart without advancing the publication cursor.
+pub(super) async fn remember_delivery(
+    hub: &dyn Hub,
+    repo: &str,
+    pr: u64,
+    push: u64,
+    pull: &Value,
+) -> Outcome<()> {
+    let about = About {
+        repo: Some(repo.into()),
+        pr: Some(pr),
+        ..Default::default()
+    };
+    let key = state_key(&about, "open");
+    let Some(mut cursor) = hub.doc_get(&key).await.map_err(lookup_error)? else {
+        return Ok(());
+    };
+    let mut seen = progress(&cursor.value)?;
+    if seen.needs_sync && push > seen.through && !seen.signed.contains_key(&push) {
+        let moved = cursor.value["open_head"] != pull["head"]["sha"];
+        seen.signed.insert(push, seen.visit(moved));
+        cursor.value["progress"] = json!(seen);
+        hub.doc_update(&key, cursor.value, cursor.revision)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
 impl Record {
     pub(super) async fn stage_push(
         &mut self,
@@ -91,7 +123,7 @@ impl Record {
         repo: &ForgejoForge,
         pull: &Value,
         staged: &mut BTreeMap<String, Value>,
-    ) -> Outcome<()> {
+    ) -> Outcome<bool> {
         let key = push_key(&self.about);
         let through = match staged.get(&key) {
             Some(value) => value.as_u64().ok_or(BAD)?,
@@ -113,11 +145,17 @@ impl Record {
             let seen = progress(&cursor.value)?;
             let moved = cursor.value["open_head"] != head;
             if self.about.head.as_deref() != Some(head) {
-                stale = !moved || seen.needs_sync;
+                // A live read may already have counted this intermediate
+                // push in its activity position before its timeline row
+                // arrived. Follow the current snapshot without rewinding.
+                stale = !moved || seen.live || seen.needs_sync;
             } else if seen.needs_sync {
                 let pr = self.about.pr.ok_or(BAD)?;
                 match sync::current_position(repo, pr, pull, &seen, moved, Some(push)).await? {
                     (Some(id), updates) if id == push => self.observed_updates = updates,
+                    // Evidence saved by remember_delivery is still
+                    // ambiguous. Do not spend this push on a receipt.
+                    (None, _) => return Ok(false),
                     _ => stale = true,
                 }
             }
@@ -133,7 +171,7 @@ impl Record {
         } else {
             staged.insert(key, json!(push));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn position(&self) -> Option<u64> {
@@ -172,12 +210,10 @@ impl Record {
                     && self.observed_updates <= seen.updates.max(seen.activity_length)
                     && self.observed_push.is_none()
                 {
-                    // The previous snapshot's matching row was only a
-                    // lower bound. Both live visits must occur after it.
-                    // Otherwise a delayed hook for the first visit could
-                    // spend the row needed to prove the return.
+                    // A visit at through is relevant to a later return
+                    // but cannot be required again after that position.
                     if seen.moves.is_empty() {
-                        seen.moves.push(old.to_owned());
+                        seen.gap_start = Some(old.to_owned());
                     }
                     seen.needs_sync = true;
                 }
@@ -188,6 +224,8 @@ impl Record {
         if self.is_push() || self.about.issue.is_some() {
             seen.live = false;
             seen.needs_sync = false;
+            seen.gap_start = None;
+            seen.signed.clear();
             seen.activity_length = 0;
         } else if let Some(length) = self.activity_length {
             seen.activity_length = length;

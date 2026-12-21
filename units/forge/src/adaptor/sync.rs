@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fact::exact_commit;
 use axum::http::StatusCode;
@@ -127,6 +127,36 @@ pub(super) struct Progress {
     pub live: bool,
     #[serde(default)]
     pub needs_sync: bool,
+    /// The live visit already represented by `through` when a gap began.
+    /// It matters for detecting returns, but is not a missing move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_start: Option<String>,
+    /// Newest match of each signed hook and the live visit at first sight.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signed: BTreeMap<u64, usize>,
+}
+
+impl Progress {
+    // The live snapshot follows the hook in the batch. Count its move
+    // here so replay after the snapshot still identifies the same visit.
+    pub(super) fn visit(&self, moved: bool) -> usize {
+        self.moves.len() + usize::from(moved)
+    }
+
+    // On a return within a gap, the live SHA can also be the target of
+    // a delayed hook for the earlier visit. Identify the intervening head
+    // whether or not a live scan already recorded the return.
+    fn intervening_head(&self, head: &str, moved: bool) -> Option<&str> {
+        let earlier = match self.moves.split_last() {
+            Some((last, earlier)) if !moved && last == head => earlier,
+            _ => &self.moves,
+        };
+        if self.gap_start.as_deref() == Some(head) || earlier.iter().any(|h| h == head) {
+            earlier.last().map(String::as_str)
+        } else {
+            None
+        }
+    }
 }
 
 enum Source {
@@ -196,6 +226,14 @@ async fn pushes(
     let mut latest_exact = None;
     let mut latest_omitted = None;
     let mut pending = progress.moves.as_slice();
+    let intervening = match source {
+        Source::Current {
+            moved,
+            signed: Some(_),
+        } => progress.intervening_head(head, moved),
+        _ => None,
+    };
+    let mut last_intervening = None;
     for row in timeline.as_array().ok_or(UPSTREAM)? {
         if row["type"] != "pull_push" {
             continue;
@@ -225,6 +263,11 @@ async fn pushes(
             return Err(UPSTREAM);
         }
         if matches!(source, Source::Current { .. }) {
+            if row_id > progress.through
+                && intervening.is_some_and(|h| push.commit_ids.last().is_some_and(|tip| tip == h))
+            {
+                last_intervening = Some(row_id);
+            }
             targets.push(push.commit_ids.last().cloned());
         }
         if row_id > progress.through
@@ -279,6 +322,21 @@ async fn pushes(
             None if updates == 0 && progress.through == 0 => {}
             Some((id, true)) if id > progress.through || (!moved && id == progress.through) => {}
             _ => return Err(UPSTREAM),
+        }
+        if intervening.is_some() {
+            // Matching a subsequence only gives a lower bound. Require
+            // separate signed evidence for the preceding visit or the
+            // intervening head, in order, before accepting the return.
+            let prior = exact.iter().rev().nth(1).map(|(id, _)| *id).unwrap_or(0);
+            let visit = progress.visit(moved);
+            if !last_intervening.is_some_and(|between| {
+                between > prior
+                    && [between, prior]
+                        .iter()
+                        .any(|id| progress.signed.get(id) == Some(&visit))
+            }) {
+                return Ok(PushRows::default());
+            }
         }
         return Ok(PushRows { exact, updates });
     }

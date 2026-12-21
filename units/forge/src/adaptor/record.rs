@@ -493,8 +493,8 @@ impl Record {
             }
             return Ok(false);
         }
-        if self.is_push() {
-            self.stage_push(hub, repo, pull, staged).await?;
+        if self.is_push() && !self.stage_push(hub, repo, pull, staged).await? {
+            return Ok(false);
         }
         if let Some(state) = &self.state {
             if !immutable {
@@ -780,6 +780,18 @@ pub(super) async fn publish(
         .ok_or(BAD)?;
     let key = key(&first.repo, number);
     let revision = resume(hub, &key).await?;
+    if read.is_none()
+        && payload["pull_request"]["state"] == "open"
+        && let Some(push) = events
+            .iter()
+            .filter_map(|event| match event.forge {
+                ForgeFact::PullRequestSynchronized { push } => Some(push),
+                _ => None,
+            })
+            .max()
+    {
+        order::remember_delivery(hub, &first.repo, number, push, &payload["pull_request"]).await?;
+    }
     let mut batch = Vec::new();
     let mut staged = BTreeMap::new();
     for event in events {
