@@ -171,7 +171,7 @@ impl Fleet {
                         if !schema::field("doc.state.host.v1", "power", &h["power"]) {
                             remove(h, &["power"]);
                         }
-                        // host.v1's trees arm requires a v2 seat or builder.
+                        // Only main trees can be idle and seatless in host.v1.
                         // Keep the bridge's complete inventory too, without paths.
                         h["tree_inventory"] = Value::Array(inventory);
                         h["trees"] = json!(trees);
@@ -555,16 +555,23 @@ fn host_tree(tree: &Value) -> Option<Value> {
             "build_bytes",
         ],
     );
-    if matches!(text(&tree["user"]["kind"]), "build" | "run") {
+    // A v1 builder task needs a v3 key. Keep legacy seat rows as-is.
+    if v["seat"].is_null() && matches!(text(&tree["user"]["kind"]), "build" | "run") {
         v["user"] = json!("builder");
+    }
+    if v["kind"] == "main" {
+        return Some(v);
+    }
+    if v["seat"].is_null() && v["user"].is_null() {
+        return None;
     }
     if matches!(text(&tree["kind"]), "gate" | "debug" | "test" | "review") {
         v["kind"] = json!("copy");
         v["purpose"] = tree["kind"].clone();
         v["key"] = json!(format!("{}-1", text(&tree["key"])));
-    }
-    if v["seat"].is_null() && v["user"].is_null() {
-        return None;
+    } else if v["review"].is_null() {
+        // The bridge can omit both kind (task) and review.
+        v["review"] = json!(false);
     }
     Some(v)
 }
