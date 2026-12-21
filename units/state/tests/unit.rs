@@ -908,6 +908,37 @@ async fn owner_wait_stays_resolved_when_the_blocked_turn_ends_after_the_answer()
 }
 
 #[tokio::test]
+async fn owner_wait_respects_an_unblock_before_the_anonymous_blocked_turn_ends() {
+    for (unblocked, new_question) in [(false, false), (true, false), (true, true)] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, start, mut end] = worker_turn("assign", "coordinator");
+        end["body"]["outcome"] = json!("blocked");
+        let blocked = example("evt.roles.blocked.v1", "blocked");
+        for (i, event) in [taken, start, blocked].into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        if unblocked {
+            let mut unblock = park();
+            unblock["body"]["action"] = json!("unblock");
+            apply(&p, &c, unblock, 4).await;
+        }
+        if new_question {
+            end["env"]["about"]["ask"] = json!("q-1234abcd");
+        }
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, end.clone(), 5).await;
+            let task = get(&c, "task.demo.12").await;
+            if unblocked && !new_question {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            } else {
+                assert_eq!(task["state"]["for"], "owner");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn owner_wait_does_not_return_after_review() {
     let mut review = decision("review", 115924);
     review["body"]["to"] = json!("seat-r");
@@ -1329,11 +1360,23 @@ async fn owner_wait_uses_each_coalesced_result_at_its_own_place() {
 #[tokio::test]
 async fn owner_wait_checks_each_coalesced_result_against_its_own_head() {
     let (a, b) = ("a".repeat(40), "b".repeat(40));
-    for (primary, secondary) in [(&a, &b), (&b, &b), (&b, &a)] {
+    for (primary, secondary, push_place, parked_first) in [
+        (&a, &b, 3, true),
+        (&b, &b, 3, true),
+        (&b, &a, 3, true),
+        (&a, &b, 5, true),
+        (&a, &b, 6, true),
+        (&a, &b, 6, false),
+        (&a, &b, 7, true),
+    ] {
         let (_, c) = context();
         let p = Projector::default();
         let mut block = park();
-        block["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":b,"ask":"second"});
+        block["env"]["about"]["ask"] = json!("second");
+        if push_place == 3 {
+            block["env"]["about"]["pr"] = json!(18);
+            block["env"]["about"]["head"] = json!(b);
+        }
         let [mut first, mut start, mut end] = worker_turn("test", "tester");
         let mut second = first.clone();
         second["body"]["note"] = json!("note-0008-7c1e");
@@ -1349,15 +1392,16 @@ async fn owner_wait_checks_each_coalesced_result_against_its_own_head() {
                 "id":second["body"]["note"],"seq":115924,"kind":"test","from":"tester"
             }));
         }
-        let events = [
+        let mut events = vec![
             forge_pr_at("opened", &a),
             ready_for(12, &a),
-            forge_pr_at("synchronized", &b),
-            block,
             first,
             second,
             start,
         ];
+        events.insert(if parked_first { 2 } else { 4 }, block);
+        // Push before both deliveries, between them, after both or after admission.
+        events.insert(push_place - 1, forge_pr_at("synchronized", &b));
         for (i, event) in events.into_iter().enumerate() {
             apply(&p, &c, event, i as u64 + 1).await;
         }
@@ -1365,7 +1409,7 @@ async fn owner_wait_checks_each_coalesced_result_against_its_own_head() {
         for handler in [&p, &Projector::default()] {
             apply(handler, &c, end.clone(), 8).await;
             let task = get(&c, "task.demo.12").await;
-            if secondary == &b {
+            if secondary == &b && parked_first && push_place < 7 {
                 assert_eq!(task["state"]["name"], "QUEUED");
             } else {
                 assert_eq!(task["state"]["for"], "owner");

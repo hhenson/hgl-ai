@@ -104,7 +104,11 @@ struct ActiveTurn {
     seat: String,
     legacy: Option<String>,
     state: &'static str,
-    question: Option<String>,
+    reported: Option<ReportedBlock>,
+}
+
+struct ReportedBlock {
+    ask: Option<String>,
 }
 
 struct ResultRequest {
@@ -309,9 +313,8 @@ impl Work {
         self.waiting
             .insert(key, (on.into(), single_line(detail, 200)));
     }
-    fn await_turn(&mut self, kind: &str, id: &str, seat: &str, e: &Event) {
-        let state = self
-            .note_states
+    fn observe_note(&mut self, id: &str, e: &Event) -> &NoteState {
+        self.note_states
             .entry(id.into())
             .or_insert_with(|| NoteState::Pending {
                 place: e.msg.place.seq,
@@ -322,8 +325,10 @@ impl Work {
                         head: e.head().map(str::to_owned),
                     })
                 }),
-            });
-        if matches!(state, NoteState::Retired { .. }) {
+            })
+    }
+    fn await_turn(&mut self, kind: &str, id: &str, seat: &str, e: &Event) {
+        if matches!(self.observe_note(id, e), NoteState::Retired { .. }) {
             return;
         }
         let key = Wait::Note(id.into(), seat.into());
@@ -385,7 +390,7 @@ impl Work {
             if let Some(turn) = turns.next()
                 && turns.next().is_none()
             {
-                turn.question = ask.clone();
+                turn.reported = Some(ReportedBlock { ask: ask.clone() });
             }
         }
         self.wait(Wait::Owner { place, ask }, "owner", detail);
@@ -575,12 +580,12 @@ impl Work {
                         seat,
                         legacy: e.msg.env.seat.clone(),
                         state: name,
-                        question: None,
+                        reported: None,
                     },
                 );
             }
             "ended" | "failed" => {
-                let question = self.turns.remove(&id).and_then(|turn| turn.question);
+                let reported = self.turns.remove(&id).and_then(|turn| turn.reported);
                 if b["forge_has"] == false {
                     self.wait(
                         Wait::Push {
@@ -595,10 +600,10 @@ impl Work {
                 } else if matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent") {
                     self.wait(Wait::Allowance(seat), "allowance", "");
                 } else if b["outcome"] == "blocked" {
-                    // An end confirming the role's block must not recreate it
-                    // if the answer already arrived during this turn.
+                    // The end confirms a block already projected during this
+                    // turn, even if an answer or unblock has since cleared it.
                     let ask = e.about["ask"].as_str();
-                    if question.is_some_and(|q| ask.is_none_or(|id| id == q)) {
+                    if reported.is_some_and(|block| ask.is_none() || ask == block.ask.as_deref()) {
                         return;
                     }
                     let blocked = self
@@ -951,6 +956,10 @@ impl Work {
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
         {
             self.read(e, fleet, current, table.replaced(&t.repo));
+        } else if e.kind == "evt.bridge.note" && e.b["state"] == "taken" {
+            // Delivery can precede the Forge push. Retain its original place
+            // and request for admission without starting a wait on another head.
+            self.observe_note(text(&e.b["note"]), e);
         }
         self.publish(t, e, fleet, current || e.kind != "evt.lander.landed", out);
     }
