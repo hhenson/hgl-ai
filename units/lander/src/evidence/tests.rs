@@ -45,6 +45,8 @@ fn review(seq: u64, final_stage: bool, main: &str) -> Message {
         "gemini-4-neon"
     });
     m.body["family"] = json!("gemini");
+    m.env.account = Some("review-a".into());
+    m.env.model = Some(m.body["model"].as_str().unwrap().into());
     m.body["verdict"] = json!("clean");
     m.body["main"] = json!(main);
     m.body["receipt_checkout"]["main"] = json!(main);
@@ -103,6 +105,7 @@ fn bound_issue_and_each_original_survive_replay() {
     issue.body["number"] = json!(12);
     let mut unrelated = issue.clone();
     unrelated.place.seq += 1;
+    unrelated.env.id = "other-issue".into();
     unrelated.body["number"] = json!(40);
     unrelated.body["names"] = json!(["complexity:simple"]);
     let mut a = review(41, false, MAIN);
@@ -176,9 +179,10 @@ fn missing_or_changed_round_end_breaks_at_the_exact_head() {
 
 #[test]
 fn only_the_first_worker_stamp_can_start_a_carried_chain() {
-    let mut first = evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 1);
+    let mut first = evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 3);
     let mut later = first.clone();
-    later.place.seq = 2;
+    later.place.seq = 4;
+    later.env.id = "later".into();
     later.body["carried"] = json!(BASE);
     later.body["wrote"] = json!(["other"]);
     let chain = |events: &[Message]| Writers::chain(&target(), events, |_| false);
@@ -210,4 +214,118 @@ fn a_pin_worker_wrote_without_a_model() {
         );
     }
     assert!(Writers::chain(&target(), &[], |s| s == BASE).is_err());
+}
+
+#[test]
+fn replay_retains_original_before_findings_and_revocation() {
+    let w = writer();
+    let mut duplicate = w.clone();
+    duplicate.place.seq = 2;
+    let first = review(4, false, MAIN);
+    let mut finding = review(5, false, MAIN);
+    finding.body["verdict"] = json!("findings");
+    let mut replay = first.clone();
+    replay.place.seq = 6;
+    let mut events = vec![replay, duplicate, finding, first, w, review(7, true, MAIN)];
+    let checked = check(&events, true);
+    assert_eq!(
+        checked.receipts.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [4, 5, 7]
+    );
+    assert!(!judge(Ok(&policy(1, DEC19)), &checked.change, &checked.receipts).holds());
+    let revoked = Checked::check(
+        target(),
+        &events,
+        |s| s == BASE,
+        |_| unreachable!(),
+        |_, seq| seq <= 4,
+    )
+    .unwrap();
+    assert_eq!(revoked.receipts[0].seq, 5);
+    assert_eq!(revoked.receipts.len(), 2);
+    events[0].body["evidence"] = json!("changed");
+    assert!(
+        Checked::check(
+            target(),
+            &events,
+            |s| s == BASE,
+            |_| unreachable!(),
+            |_, _| false
+        )
+        .is_err()
+    );
+    events.remove(0);
+    events[0].body["family"] = json!("changed");
+    assert!(Writers::chain(&target(), &events, |s| s == BASE).is_err());
+}
+
+#[test]
+fn only_a_new_label_snapshot_replaces_bound_labels() {
+    let mut labelled = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
+    let mut edit = evt!("forge/evt.forge.issue.v1.examples/ok/edited", 21);
+    let mut cleared = evt!("forge/evt.forge.issue.v1.examples/ok/unlabelled", 22);
+    for m in [&mut labelled, &mut edit, &mut cleared] {
+        m.env.id = format!("issue-{}", m.place.seq);
+        m.env.about.as_mut().unwrap().repo = Some("demo".into());
+        m.body["number"] = json!(12);
+    }
+    let mut events = vec![writer(), labelled, edit];
+    let c = check(&events, true).change;
+    assert_eq!(c.class, Fact::Known("complex".into()));
+    assert_eq!(c.risk, Fact::Known("ordinary".into()));
+    events.push(cleared);
+    let c = check(&events, true).change;
+    assert!(matches!(c.class, Fact::Unknown(_)));
+    assert!(matches!(c.risk, Fact::Unknown(_)));
+}
+
+#[test]
+fn a_topic_writes_as_its_control_seat_only_on_its_binding_and_task() {
+    let mut topic = writer();
+    topic.body["seat"] = json!({"kind":"topic","name":"architect","repo":"demo","issue":12});
+    topic.body["role"] = json!("architect");
+    let mut signoff = evt!("roles/evt.roles.signoff.v2.examples/ok/v3-architect", 5);
+    signoff.env.about.as_mut().unwrap().head = Some(HEAD.into());
+    signoff.body["head"] = json!(HEAD);
+    signoff.env.seat = Some("architect".into());
+    assert_eq!(
+        check(&[writer(), signoff.clone()], true).change.signers,
+        Fact::Known(vec!["claude".into()])
+    );
+    assert_eq!(
+        check(&[topic.clone(), signoff], true).change.signers,
+        Fact::Known(vec![])
+    );
+    topic.body["role"] = json!("designer");
+    topic.body["seat"]["name"] = json!("designer");
+    assert!(Writers::chain(&target(), &[topic.clone()], |s| s == BASE).is_ok());
+    for key in ["repo", "issue"] {
+        let mut wrong = topic.clone();
+        wrong.body["seat"][key] = json!(33);
+        assert!(Writers::chain(&target(), &[wrong], |s| s == BASE).is_err());
+    }
+    topic.body.as_object_mut().unwrap().remove("binding");
+    assert!(Writers::chain(&target(), &[topic.clone()], |s| s == BASE).is_err());
+    topic.body["seat"] = json!({"kind":"control","name":"designer"});
+    assert!(Writers::chain(&target(), &[topic], |s| s == BASE).is_err());
+}
+
+#[test]
+fn neon_requires_binding_and_checkout() {
+    for change in [
+        |m: &mut Message| {
+            m.env.account = None;
+            m.env.model = None;
+        },
+        |m: &mut Message| m.env.model = Some("different".into()),
+        |m: &mut Message| {
+            m.body.as_object_mut().unwrap().remove("receipt_checkout");
+        },
+        |m: &mut Message| m.body["receipt_checkout"]["request"] = json!(0),
+    ] {
+        let mut m = review(4, false, MAIN);
+        change(&mut m);
+        let facts = check(&[writer(), m], true);
+        assert!(!judge(Ok(&policy(1, DEC14)), &facts.change, &facts.receipts).holds());
+    }
 }

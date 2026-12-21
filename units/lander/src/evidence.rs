@@ -21,6 +21,29 @@ pub struct Target<'a> {
     pub main: &'a str,
 }
 
+/// The hub can retain a redelivery beyond its deduplication window. A
+/// replay cannot move evidence past a finding or a revocation cutoff.
+fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
+    let mut places = BTreeMap::new();
+    for m in events.iter().filter(|m| m.place.stream == hub::EVENTS) {
+        if m.place.seq == 0 || places.insert(m.place.seq, m).is_some_and(|old| old != m) {
+            return Err("invalid or conflicting EVT place".into());
+        }
+    }
+    let mut ids = BTreeMap::new();
+    let mut first = Vec::new();
+    for m in places.into_values() {
+        if let Some(old) = ids.insert(&m.env.id, m) {
+            if old.env.fixed() != m.env.fixed() || old.body != m.body {
+                return Err("conflicting EVT identity".into());
+            }
+        } else {
+            first.push(m);
+        }
+    }
+    Ok(first)
+}
+
 fn bridge(m: &Message, kind: &str) -> bool {
     m.place.stream == hub::EVENTS
         && m.place.seq > 0
@@ -66,15 +89,24 @@ fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static 
     let matches = match &s {
         Seat::Worker { role, repo, issue } => {
             !signoff
+                && m.env.account.is_some()
+                && m.env.model.is_some()
+                && b.get("receipt_checkout").is_some()
                 && repo == t.repo
                 && *issue == t.issue
                 && (role == "review" || role.starts_with("review-"))
         }
         Seat::Control { .. } => signoff,
-        Seat::Topic { .. } => false,
+        Seat::Topic { repo, issue, .. } => signoff && repo == t.repo && *issue == t.issue,
     };
     let role = if signoff { "architect" } else { "reviewer" };
+    let schema = if signoff {
+        "evt.roles.signoff.v2"
+    } else {
+        "evt.roles.receipt.v2"
+    };
     if !matches
+        || !crate::schema::accepts(schema, b)
         || m.env.role.as_deref() != Some(role)
         || serde_json::from_value::<Seat>(b["reviewer"].clone())
             .ok()
@@ -108,7 +140,10 @@ fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static 
     {
         return Err("checkout disagrees with receipt");
     }
-    Ok(s)
+    Ok(match s {
+        Seat::Topic { name, .. } => Seat::Control { name },
+        _ => s,
+    })
 }
 
 impl<'a> Checked<'a> {
@@ -121,20 +156,23 @@ impl<'a> Checked<'a> {
         main_fact: impl Fn(&str) -> MainFact,
         revoked: impl Fn(&str, u64) -> bool,
     ) -> Result<Self, String> {
-        let writers = Writers::chain(&t, events, &on_main)?;
+        let events = originals(events)?;
+        let writers = Writers::from_originals(&t, &events, &on_main)?;
         let issue = events
             .iter()
+            .copied()
             .filter(|m| {
                 m.env.sender == "forge"
                     && m.env.kind == "evt.forge.issue"
                     && m.env.v == 1
                     && m.place.stream == hub::EVENTS
+                    && m.body["kind"] == "issue-labelled"
                     && m.body["number"] == t.issue
                     && m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(t.repo)
             })
             .max_by_key(|m| m.place.seq);
         let mut signers = BTreeSet::new();
-        let mut by_seq = BTreeMap::new();
+        let mut receipts = Vec::new();
         for m in events {
             let signoff = bridge(m, "evt.roles.signoff");
             if !(signoff || bridge(m, "evt.roles.receipt")) || revoked(&m.env.sender, m.place.seq) {
@@ -154,16 +192,6 @@ impl<'a> Checked<'a> {
             {
                 continue;
             }
-            if let Some(previous) = by_seq.insert(m.place.seq, m)
-                && previous != m
-            {
-                return Err("conflicting EVT place".into());
-            }
-        }
-        let mut receipts = Vec::new();
-        for (seq, m) in by_seq {
-            let signoff = m.env.kind == "evt.roles.signoff";
-            let b = &m.body;
             let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
             let result = identity(m, t, signoff).and_then(|s| s.key().map_err(|_| "bad seat"));
             let delta = b.get("review_base");
@@ -188,7 +216,7 @@ impl<'a> Checked<'a> {
             };
             let reviewed = text("main");
             receipts.push(Receipt {
-                seq,
+                seq: m.place.seq,
                 seat: result.unwrap_or_default(),
                 family: text("family"),
                 model: text("model"),

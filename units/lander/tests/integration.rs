@@ -180,6 +180,8 @@ fn dispatch_inputs(r: &Rig) -> (LandAsk, Checked<'_>) {
     about.head = Some(r.staged.head.clone());
     let seat = json!({"kind":"worker","role":"review","repo":"demo","issue":34});
     review.env.seat = None;
+    review.env.account = Some("review-a".into());
+    review.env.model = Some("gemini-4-neon".into());
     review.env.seat_parts = Some(serde_json::from_value(seat.clone()).unwrap());
     review.body = json!({"pr":34,"repo":"demo","head":r.staged.head,"main":r.staged.main,
         "reviewer":seat,"family":"gemini","model":"gemini-4-neon","verdict":"clean",

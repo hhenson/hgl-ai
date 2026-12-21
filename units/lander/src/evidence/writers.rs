@@ -25,7 +25,7 @@ fn belongs(m: &Message, t: &Target<'_>) -> bool {
 fn writer(m: &Message, t: &Target<'_>) -> Option<Seat> {
     let b = &m.body;
     let seat: Seat = serde_json::from_value(b["seat"].clone()).ok()?;
-    if !belongs(m, t) || !b["id"].as_str().is_some_and(hub::is_id) {
+    if !belongs(m, t) || !b["id"].as_str().is_some_and(hub::is_id) || b["binding"].as_u64()? == 0 {
         return None;
     }
     let role = b["role"].as_str()?;
@@ -36,7 +36,6 @@ fn writer(m: &Message, t: &Target<'_>) -> Option<Seat> {
             issue,
         } if repo == t.repo
             && *issue == t.issue
-            && b["binding"].as_u64()? > 0
             && matches!(
                 (r.as_str(), role),
                 ("impl", "implementor") | ("pin", "pin-updater")
@@ -44,13 +43,15 @@ fn writer(m: &Message, t: &Target<'_>) -> Option<Seat> {
         {
             Some(seat)
         }
-        Seat::Control { .. }
-            if matches!(
-                role,
-                "controller" | "architect" | "designer" | "triage" | "screen"
-            ) =>
+        Seat::Topic { name, repo, issue }
+            if repo == t.repo
+                && *issue == t.issue
+                && matches!(
+                    role,
+                    "controller" | "architect" | "designer" | "triage" | "screen"
+                ) =>
         {
-            Some(seat)
+            Some(Seat::Control { name: name.clone() })
         }
         _ => None,
     }
@@ -64,6 +65,14 @@ impl Writers {
         events: &[Message],
         on_main: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
+        Self::from_originals(t, &super::originals(events)?, on_main)
+    }
+
+    pub(super) fn from_originals(
+        t: &Target<'_>,
+        events: &[&Message],
+        on_main: impl Fn(&str) -> bool,
+    ) -> Result<Self, String> {
         let mut writers = Self::default();
         let mut links = BTreeMap::new();
         let mut owed = BTreeMap::new();
@@ -71,6 +80,7 @@ impl Writers {
         let mut ends = Vec::new();
         for m in events
             .iter()
+            .copied()
             .filter(|m| bridge(m, "evt.bridge.turn") && belongs(m, t))
         {
             let b = &m.body;
