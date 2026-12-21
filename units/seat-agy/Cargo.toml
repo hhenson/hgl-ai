@@ -23,6 +23,7 @@ hgl-ai-kit = { path = "../../kit" }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
