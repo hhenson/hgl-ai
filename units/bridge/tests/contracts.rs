@@ -2011,6 +2011,120 @@ async fn a_racing_start_supplies_the_winning_binding_on_takeover_and_retirement(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_racing_start_supplies_the_expired_notes_task_before_drain() {
+    let (mut h, start) = inherited_turn(true, true).await;
+    h.change(json!({"dispatch_hold":{"holds":[restart()]}}))
+        .await;
+    let id = start["id"].as_str().unwrap();
+    let claim = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    let mut running = h.start().await;
+    claim.reached().await;
+    h.p.connect("bridge.first")
+        .publish(Draft::new("evt.bridge.turn", start.clone()).v(2).id(id))
+        .await
+        .unwrap();
+    claim.open();
+    h.check_loop(&mut running).await;
+
+    // The minimal notice gives no task evidence. The winning start does.
+    let notices = h.events("evt.bridge.note");
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].body.get("task").is_none());
+    let turns = h.events("evt.bridge.turn");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].body["task"], start["task"]);
+    assert_eq!(turns[1].body["family"], start["family"]);
+    assert_eq!(turns[1].body["ending"]["kind"], "restart");
+    assert!(h.record().await.get("serving").is_none());
+    assert_eq!(h.events("evt.bridge.drain")[0].body["outcome"], "stopped");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+async fn taskless_admission() -> (H, Value) {
+    let (h, start) = inherited_turn(true, true).await;
+    h.p.connect("coordinator")
+        .send_note(
+            "desk",
+            Draft::new("note.assign", json!({"text":"work"})).id("admitted"),
+        )
+        .await
+        .unwrap();
+    (h, start)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_taskless_note_rejects_a_task_on_a_racing_start_even_on_restart() {
+    taskless_race(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_taskless_note_rejects_a_task_on_a_racing_notice_even_on_restart() {
+    taskless_race(true).await;
+}
+
+async fn taskless_race(notice: bool) {
+    let (mut h, start) = taskless_admission().await;
+    let id = start["id"].as_str().unwrap();
+    let first = h.p.connect("bridge.first");
+    let claim = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    let mut running = h.start().await;
+    claim.reached().await;
+    let claimed = first.doc_get(SEAT).await.unwrap().unwrap();
+    let draft = if notice {
+        let ended = json!({"seat":start["seat"],"task":start["task"],"state":"ended",
+            "end":"turn","turn":id,"note":"admitted","kind":"note.assign","sender":"coordinator"});
+        Draft::new("evt.bridge.note", ended).id(format!("note-{id}"))
+    } else {
+        Draft::new("evt.bridge.turn", start.clone()).v(2).id(id)
+    };
+    first.publish(draft).await.unwrap();
+    claim.open();
+    h.check_loop(&mut running).await;
+    assert_eq!(h.record().await["turn"]["id"], id);
+    running.stop().await.unwrap();
+
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    assert_eq!(
+        first.doc_get(SEAT).await.unwrap().unwrap().revision,
+        claimed.revision
+    );
+    assert_eq!(h.events("evt.bridge.turn").len(), usize::from(!notice));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_taskless_note_rejects_a_task_in_the_seat_before_claiming() {
+    for saved_notice in [false, true] {
+        let (mut h, start) = taskless_admission().await;
+        let first = h.p.connect("bridge.first");
+        let mut old = first.doc_get(SEAT).await.unwrap().unwrap();
+        if saved_notice {
+            old.value["turn"]["notice"] = json!({"seat":start["seat"],"note":"admitted",
+                "state":"taken","kind":"note.assign","sender":"coordinator","task":start["task"]});
+        } else {
+            old.value["turn"]["task"] = start["task"].clone();
+        }
+        let revision = first
+            .doc_update(SEAT, old.value, old.revision)
+            .await
+            .unwrap();
+        let mut running = h.start().await;
+        h.check_loop(&mut running).await;
+        assert_eq!(
+            first.doc_get(SEAT).await.unwrap().unwrap().revision,
+            revision
+        );
+        assert!(h.events("evt.bridge.note").is_empty());
+        assert!(h.events("evt.bridge.turn").is_empty());
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_conflicting_start_that_wins_during_claim_does_not_renew_on_retry() {
     let (mut h, mut start) = inherited_turn(true, false).await;
     let first = h.p.connect("bridge.first");

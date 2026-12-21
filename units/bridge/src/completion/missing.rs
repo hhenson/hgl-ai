@@ -83,6 +83,7 @@ impl MissingStart {
             notice_published: published.is_some(),
             seq,
         };
+        plan.check_note_task()?;
         if let Some(body) = published {
             plan.accept_notice(&body)?;
         }
@@ -91,6 +92,15 @@ impl MissingStart {
             plan.check_start(turn, body)?;
         }
         Ok(plan)
+    }
+
+    // A retained note establishes even the absence of a task. A minimal
+    // notice after note expiry cannot establish that absence.
+    fn check_note_task(&self) -> Result<()> {
+        if let Some(msg) = &self.msg {
+            ensure!(self.ended["task"] == dispatch::task(msg), "wrong note task");
+        }
+        Ok(())
     }
 
     fn accept_notice(&mut self, body: &Value) -> Result<()> {
@@ -105,7 +115,7 @@ impl MissingStart {
         for key in ["kind", "sender", "task"] {
             merge(&mut self.ended, body, key)?;
         }
-        Ok(())
+        self.check_note_task()
     }
 
     fn check_start(&self, turn: &Value, start: &Value) -> Result<()> {
@@ -196,6 +206,9 @@ impl MissingStart {
         let winner = retained(bus, "evt.bridge.turn", 2, id)
             .await?
             .context("missing duplicate start")?;
+        if self.msg.is_none() {
+            merge(&mut self.ended, &winner, "task")?;
+        }
         self.check_start(turn, &winner)?;
         Ok(winner)
     }
