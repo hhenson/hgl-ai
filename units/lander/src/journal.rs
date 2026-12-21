@@ -4,8 +4,8 @@ use crate::{
     evidence::Checked,
     landing::{Remotes, Staged},
     queue::LandAsk,
-    review_judge::{Judgement, judge},
-    review_policy::PolicyDoc,
+    review_judge::{Judgement, Outcome, judge},
+    review_policy::{MAX_STAGES, PolicyDoc, check_id},
 };
 use anyhow::{Result, ensure};
 use hgl_ai_kit::{
@@ -13,6 +13,7 @@ use hgl_ai_kit::{
     hub::{self, Revision},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -40,6 +41,28 @@ fn key(repo: &str) -> Result<String> {
 }
 
 impl Record {
+    /// Check the persisted evidence without rerunning a newer policy.
+    fn valid_success(&self) -> bool {
+        let Outcome::Holds { rule, path, stages } = &self.review.outcome else {
+            return false;
+        };
+        let mut names = BTreeSet::new();
+        let mut receipts = BTreeSet::new();
+        self.review.revision.is_some_and(|n| n > 0)
+            && check_id("rule", rule).is_ok()
+            && check_id("path", path).is_ok()
+            && (1..=MAX_STAGES).contains(&stages.len())
+            && stages.iter().all(|s| {
+                check_id("stage", &s.stage).is_ok()
+                    && names.insert(&s.stage)
+                    && s.seq > 0
+                    && receipts.insert(s.seq)
+                    && hub::Seat::from_key(&s.seat).is_ok()
+                    && crate::evidence::family(&s.family)
+                    && hub::is_model(&s.model)
+            })
+    }
+
     fn validate(&self, repo: &str) -> Result<()> {
         let a = &self.ask;
         let s = &self.staged;
@@ -57,8 +80,7 @@ impl Record {
                 && [&s.merge, &s.main, &s.head, &s.tree, &self.mark]
                     .iter()
                     .all(|id| hub::is_head(id) && id.bytes().any(|b| b != b'0'))
-                && self.review.holds()
-                && self.review.revision.is_some_and(|n| n > 0),
+                && self.valid_success(),
             "invalid landing record"
         );
         Ok(())
@@ -82,7 +104,10 @@ impl Journal {
         ensure!(
             doc.value.is_object()
                 && doc.value["ask"].is_object()
-                && doc.value["staged"].is_object(),
+                && doc.value["staged"].is_object()
+                && doc.value["review"]["outcome"]["holds"]["stages"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().all(serde_json::Value::is_object)),
             "invalid journal shape"
         );
         let record: Record = serde_json::from_value(doc.value)?;

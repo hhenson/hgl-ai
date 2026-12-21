@@ -68,7 +68,7 @@ fn bridge(m: &Message, kind: &str) -> bool {
         && m.env.check().is_ok()
 }
 
-fn family(s: &str) -> bool {
+pub(crate) fn family(s: &str) -> bool {
     (1..=23).contains(&s.len())
         && s.as_bytes()[0].is_ascii_lowercase()
         && s.bytes()

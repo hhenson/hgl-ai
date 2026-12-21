@@ -287,6 +287,31 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     drop(saved);
     use hgl_ai_lander::queue::{Queue, Settlement, Withdrawal};
     use serde_json::json;
+    // A real push took place, but that cannot make a broken decision valid.
+    let stage = &doc.value["review"]["outcome"]["holds"]["stages"][0];
+    let mut repeated_seq = stage.clone();
+    repeated_seq["stage"] = json!("another");
+    let mut repeated_stage = stage.clone();
+    repeated_stage["seq"] = json!(99);
+    for (path, bad) in [
+        ("/revision", json!(0)),
+        ("/outcome/holds/rule", json!("")),
+        ("/outcome/holds/path", json!("")),
+        ("/outcome/holds/stages", json!([])),
+        ("/outcome/holds/stages", json!([stage, repeated_seq])),
+        ("/outcome/holds/stages", json!([stage, repeated_stage])),
+        ("/outcome/holds/stages/0/seq", json!(0)),
+        ("/outcome/holds/stages/0/seat", json!("")),
+        ("/outcome/holds/stages/0/family", json!("")),
+        ("/outcome/holds/stages/0/model", json!("")),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let other = hub.connect("lander");
+        let mut corrupt = doc.value.clone();
+        *corrupt["review"].pointer_mut(path).unwrap() = bad;
+        other.doc_create(key, corrupt).await?;
+        assert!(Journal::reload(&other, "demo").await.is_err(), "{path}");
+    }
     let mut active = Queue::restore(
         "demo",
         &json!({
