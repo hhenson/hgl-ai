@@ -55,5 +55,7 @@ nested launches. The same tests exercise live grants on an unconfined Mac.
 `tests.toml` runs `tests/hgl_ai_cap`, `tests/contracts`, `tests/cap` and
 `tests/integration` from an extracted pack, with `bin/hgl-ai` beside `tests/`.
 The test programs embed the contracts (`build.rs`) and `unit.toml`, so they need
-no checkout or compiler. Library cases behind the integration feature belong in
-a module named `integration`: the unit and integration steps select them by it.
+no checkout or compiler. Library cases that start a process or read live OS state
+(the process table, sessions, cgroups or this process's limits) are behind the
+integration feature in a module named `integration`: the unit and integration
+steps select them by it.
