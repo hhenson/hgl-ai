@@ -73,11 +73,27 @@ struct LaunchOptions {
     host: Option<PathBuf>,
 }
 
+// Match the adaptors' verb_of without reading a request file or stdin.
+fn is_seat_run(args: &[OsString]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--json" => {}
+            b"--host-file" | b"--request" => {
+                args.next();
+            }
+            a if a.starts_with(b"--host-file=") || a.starts_with(b"--request=") => {}
+            _ => return arg == "run",
+        }
+    }
+    false
+}
+
 // Derive the grant from the selected binding's parent, never from the link.
 fn login_file(binding: &Path, program: &Path, args: &[OsString]) -> Option<PathBuf> {
     let sessions = binding.parent()?;
     let name = if program.file_name()? == "seat-codex" {
-        if args.first()? != "run" {
+        if !is_seat_run(args) {
             return None;
         }
         "auth.json"
@@ -131,7 +147,7 @@ impl LaunchOptions {
     ) -> io::Result<Self> {
         let role = profile.role();
         let is_agy = role == Role::Seat && program.file_name() == Some(OsStr::new("seat-agy"));
-        let agy_run = is_agy && args.first().is_some_and(|arg| arg == "run");
+        let agy_run = is_agy && is_seat_run(args);
         let session_index = match (profile, writable) {
             (Profile::Reviewer, [_]) => 0,
             _ => 1,
@@ -352,6 +368,78 @@ impl Launch {
 
 #[cfg(test)]
 #[test]
+fn seat_login_grants_follow_the_verb_after_kit_options() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let mine = home.join("sessions/mine");
+    let agy = home.join("seat-agy");
+    let codex = home.join("seat-codex");
+    fs::write(&agy, []).unwrap();
+    fs::write(&codex, []).unwrap();
+    for name in [
+        "auth.json",
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+    ] {
+        let file = home.join(name);
+        let link = mine.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::write(&file, "fixture").unwrap();
+        symlink(file, link).unwrap();
+    }
+
+    for (args, run) in [
+        (&["run"][..], true),
+        (&["--json", "run"], true),
+        (&["--host-file", "host", "run"], true),
+        (&["--host-file=host", "run"], true),
+        (&["--request", "req", "run"], true),
+        (&["--request=req", "run"], true),
+        (
+            &["--request=req", "--host-file", "host", "run", "--json"],
+            true,
+        ),
+        (&["--json", "usage", "run"], false),
+        (&["--request=req", "login"], false),
+        (&["--host-file", "run", "login"], false),
+        (&["--request", "run"], false),
+        (&["--host-file"], false),
+        (&["--json", "--request"], false),
+        (&["--json=true", "run"], false),
+        (&["--", "run"], false),
+        (&["--unknown", "run"], false),
+        (&[], false),
+    ] {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        let options = |program: &Path| {
+            LaunchOptions::with_home(
+                Profile::Reviewer,
+                std::slice::from_ref(&mine),
+                program,
+                &args,
+                Some(home.clone()),
+            )
+            .unwrap()
+        };
+        let opts = options(&agy);
+        assert_eq!(
+            opts.agy.map(|login| login.files.len()),
+            run.then_some(1),
+            "{args:?}"
+        );
+        assert_eq!(
+            options(&codex).credential,
+            run.then(|| home.join("auth.json")),
+            "{args:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn seats_only_read_a_regular_login_file_linked_from_their_binding() {
     check_login_file("seat-example", ".credentials.json");
     check_login_file("seat-codex", "auth.json");
@@ -478,7 +566,12 @@ fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
     let reviewer = matches!(role, Profile::Reviewer);
     let grants = [if reviewer { test } else { task.clone() }, mine.clone()];
     let writable = if with_tree { &grants[..] } else { &grants[1..] };
-    let flags = ["run".into(), "--cwd".into(), task.clone().into_os_string()];
+    let flags = [
+        "--json".into(),
+        "run".into(),
+        "--cwd".into(),
+        task.clone().into_os_string(),
+    ];
     let options =
         || LaunchOptions::with_home(role, writable, &program, &flags, Some(root.clone())).unwrap();
     let mut opts = options();

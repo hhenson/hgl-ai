@@ -187,11 +187,12 @@ mod tests {
                 Profile::Reviewer,
                 std::slice::from_ref(&mine),
                 &program,
-                &["run".into()],
+                &["--host-file=host".into(), "run".into()],
                 Some(root.clone()),
             )
         };
         let opts = prepare().unwrap();
+        assert!(opts.agy.is_some());
         let moved = root.join("other/sessions");
         fs::create_dir_all(moved.join("mine")).unwrap();
         fs::rename(&sessions, root.join("saved")).unwrap();
