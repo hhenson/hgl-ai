@@ -179,6 +179,14 @@ fn unchanged_writer_still_excludes_its_family_across_bindings_and_replay() {
         for facts in [direct, replayed] {
             let result = judge(Ok(&doc), &facts.change, &facts.receipts);
             assert_eq!(result.holds(), independent, "{result}");
+            if !independent {
+                assert!(
+                    result
+                        .to_string()
+                        .contains("writer families [claude, gemini]"),
+                    "{result}"
+                );
+            }
             assert_eq!(
                 facts.change.authors,
                 Fact::Known(vec!["claude".into(), "gemini".into()])
@@ -555,6 +563,160 @@ fn malformed_turn_evidence_reports_the_head_it_would_have_proved() {
     }
 }
 
+fn sol_or_astra(seq: u64, final_stage: bool, family: &str) -> Message {
+    let mut m = review(seq, final_stage, MAIN);
+    let model = if final_stage {
+        "gpt-6.3-astra"
+    } else {
+        "gpt-6.2-sol"
+    };
+    m.env.model = Some(model.into());
+    m.env.account = Some(if final_stage { "review-b" } else { "review-a" }.into());
+    m.body["model"] = json!(model);
+    m.body["family"] = json!(family);
+    m.body["receipt_identity"] = json!(["reviewer", family, model]);
+    m
+}
+
+#[test]
+fn writer_family_cannot_fill_either_december_stage_on_replay() {
+    let doc = policy(1, DEC14);
+    let mut issue = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
+    issue.env.about.as_mut().unwrap().repo = Some("demo".into());
+    issue.body["number"] = json!(12);
+    // The positive cases use independent fixture families for these model selectors.
+    for (first, last, missing) in [
+        ("gpt", "gpt", Some("first")),
+        ("gpt", "test-final", Some("first")),
+        ("test-first", "gpt", Some("final")),
+        ("test-first", "test-final", None),
+    ] {
+        let sol = sol_or_astra(41, false, first);
+        let astra = sol_or_astra(53, true, last);
+        let mut replay = sol.clone();
+        replay.place.seq = 60;
+        let facts = check(&[replay, astra, issue.clone(), sol, writer()], false);
+        assert_eq!(facts.change.class, Fact::Known("complex".into()));
+        assert_eq!(facts.change.risk, Fact::Known("ordinary".into()));
+        assert_eq!(facts.receipts.len(), 2);
+        for (r, seq, seat) in [
+            (&facts.receipts[0], 41, "worker.review.demo.12"),
+            (&facts.receipts[1], 53, "worker.review-final.demo.12"),
+        ] {
+            assert_eq!((r.seq, r.seat.as_str()), (seq, seat));
+            assert_eq!(r.effort, Fact::Known("high".into()));
+            assert!(matches!(r.runtime, Fact::Unknown(_)));
+            assert_eq!(matches!(r.proof, ProofFact::Refused(_)), r.family == "gpt");
+        }
+        let j = judge(Ok(&doc), &facts.change, &facts.receipts);
+        if let Some(expected) = missing {
+            assert!(
+                matches!(&j.outcome, Outcome::Stage { stage, .. } if stage == expected),
+                "{j}"
+            );
+            assert!(j.to_string().contains("writer families [gpt]"), "{j}");
+        } else {
+            assert!(
+                matches!(&j.outcome, Outcome::Holds { path, .. } if path == "sol-then-astra"),
+                "{j}"
+            );
+        }
+    }
+}
+
+#[test]
+fn writer_conflict_projects_the_full_family_list_only_for_a_missing_review() {
+    let mut status: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../contracts/lander/evt.lander.status.v1.examples/ok/review-missing-families-wrote.json"
+    )).unwrap();
+    let mut start = evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 1);
+    start.body["carried"] = json!(BASE);
+    start.body["wrote"] = json!(["claude"]);
+    let mut end = writer();
+    end.place.seq = 2;
+    let mut events = vec![start, end, sol_or_astra(41, false, "gpt")];
+    let assess = |events: &[Message]| {
+        let facts = Checked::check(
+            target(),
+            events,
+            |_| false,
+            |_| unreachable!(),
+            |_, _| false,
+        )
+        .unwrap();
+        facts.require_review(judge(Ok(&policy(1, DEC14)), &facts.change, &facts.receipts))
+    };
+    let error = assess(&events).unwrap_err();
+    let conflict = error.downcast_ref::<WriterConflict>().unwrap();
+    assert_eq!(json!(conflict), status["body"]["review"]);
+    status["body"]["review"] = json!(conflict);
+    status["body"]["lines"][1]["record"] = json!(conflict.to_string());
+    assert!(crate::schema::accepts(
+        "evt.lander.status.v1",
+        &status["body"]
+    ));
+
+    events.push(review(53, false, MAIN));
+    assert!(assess(&events).unwrap().holds());
+    events.pop();
+    events[2].env.account = None;
+    assert!(
+        assess(&events)
+            .unwrap_err()
+            .downcast_ref::<WriterConflict>()
+            .is_none()
+    );
+}
+
+#[test]
+fn only_the_authenticated_original_proves_its_effort() {
+    let sol = sol_or_astra(41, false, "test-first");
+    let mut astra = sol_or_astra(53, true, "test-final");
+    astra.body.as_object_mut().unwrap().remove("receipt_effort");
+    let mut wrong = sol_or_astra(54, true, "test-final");
+    wrong.env.model = Some("another-model".into());
+    let facts = check(&[wrong, astra, sol, writer()], false);
+    assert_eq!(facts.receipts[0].effort, Fact::Known("high".into()));
+    assert!(matches!(facts.receipts[1].effort, Fact::Unknown(_)));
+    assert!(matches!(facts.receipts[2].effort, Fact::Unknown(_)));
+    let j = judge(Ok(&policy(1, DEC14)), &facts.change, &facts.receipts);
+    assert!(
+        matches!(&j.outcome, Outcome::Stage { stage, .. } if stage == "final"),
+        "{j}"
+    );
+}
+
+#[test]
+fn a_writer_family_delta_cannot_request_ancestry_or_count_as_a_standard_review() {
+    let mut issue = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
+    issue.env.about.as_mut().unwrap().repo = Some("demo".into());
+    issue.body["number"] = json!(12);
+    issue.body["names"] = json!(["complexity:standard", "risk:ordinary"]);
+    let mut sol = sol_or_astra(41, false, "gpt");
+    for delta in [false, true] {
+        if delta {
+            sol.body["review_base"] = json!(MAIN);
+        }
+        let facts = Checked::check(
+            target(),
+            &[writer(), issue.clone(), sol.clone()],
+            |s| {
+                assert_ne!(s, MAIN, "writer family requested ancestry");
+                s == BASE
+            },
+            |_| unreachable!(),
+            |_, _| false,
+        )
+        .unwrap();
+        let j = judge(Ok(&policy(1, DEC14)), &facts.change, &facts.receipts);
+        assert!(
+            matches!(&j.outcome, Outcome::Stage { rule, stage, .. } if rule == "gpt-only" && stage == "first"),
+            "{j}"
+        );
+        assert!(j.to_string().contains("writer families [gpt]"), "{j}");
+    }
+}
+
 #[tokio::test]
 async fn retained_complex_policy_never_accepts_sol_alone_on_ambiguous_or_mixed_case_labels() {
     use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
@@ -571,10 +733,7 @@ async fn retained_complex_policy_never_accepts_sol_alone_on_ambiguous_or_mixed_c
         .await
         .unwrap();
     let policy = PolicyDoc::read(&hub.connect("lander")).await.unwrap();
-    let mut sol = review(41, false, MAIN);
-    sol.body["family"] = json!("gpt");
-    sol.body["model"] = json!("gpt-5-sol");
-    sol.env.model = Some("gpt-5-sol".into());
+    let sol = sol_or_astra(41, false, "test-first");
     let mut issue = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
     issue.env.about.as_mut().unwrap().repo = Some("demo".into());
     issue.body["number"] = json!(12);

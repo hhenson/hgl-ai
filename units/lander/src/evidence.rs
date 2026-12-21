@@ -5,6 +5,7 @@ mod writers;
 pub use writers::Writers;
 
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
+use crate::review_judge::{Judgement, Outcome};
 use hgl_ai_kit::{
     Message,
     hub::{self, Seat},
@@ -125,7 +126,25 @@ pub struct Checked<'a> {
     pub(crate) target: Target<'a>,
     pub change: Change,
     pub receipts: Vec<Receipt>,
+    writer_conflict: bool,
 }
+
+/// Serializes as evt.lander.status.v1 body.review. The judgement supplies
+/// item 2 separately, so the coordinator never has to parse its text.
+#[derive(Debug, serde::Serialize)]
+pub struct WriterConflict {
+    pub wrote: Vec<String>,
+    #[serde(skip)]
+    pub judgement: Judgement,
+}
+
+impl std::fmt::Display for WriterConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.judgement, f)
+    }
+}
+
+impl std::error::Error for WriterConflict {}
 
 fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static str> {
     let b = &m.body;
@@ -196,11 +215,15 @@ pub(crate) struct Review<'a> {
     event: &'a Message,
     signoff: bool,
     seat: Result<String, &'static str>,
+    writer_family: bool,
 }
 
 impl<'a> Review<'a> {
     pub(crate) fn base(&self) -> Option<&'a str> {
         self.seat.as_ref().ok()?;
+        if self.writer_family {
+            return None;
+        }
         self.event.body["review_base"].as_str()
     }
 }
@@ -234,16 +257,38 @@ pub(crate) fn reviews<'a>(
         if signoff && seat.as_ref().is_ok_and(|key| writers.seats.contains(key)) {
             continue;
         }
+        // The lander requires independence even when a policy stage omits
+        // family_not_in. Keep the original for the missing-review diagnostic.
+        let writer_family = !signoff
+            && m.body["family"]
+                .as_str()
+                .is_some_and(|f| writers.families.contains(f));
         reviews.push(Review {
             event: m,
             signoff,
             seat,
+            writer_family,
         });
     }
     reviews
 }
 
 impl<'a> Checked<'a> {
+    pub(crate) fn require_review(&self, review: Judgement) -> anyhow::Result<Judgement> {
+        if self.writer_conflict
+            && matches!(review.outcome, Outcome::Stage { .. })
+            && let Fact::Known(authors) = &self.change.authors
+        {
+            return Err(WriterConflict {
+                wrote: authors.clone(),
+                judgement: review,
+            }
+            .into());
+        }
+        anyhow::ensure!(review.holds(), "{review}");
+        Ok(review)
+    }
+
     /// A missing writer link prevents judgement even if a policy does not
     /// name authors. Each proof belongs to its own original, never its seat's latest.
     pub fn check(
@@ -282,8 +327,10 @@ impl<'a> Checked<'a> {
                     && m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(t.repo)
             })
             .max_by_key(|m| m.place.seq);
+        let authors: Vec<_> = writers.families.into_iter().collect();
         let mut signers = BTreeSet::new();
         let mut receipts = Vec::new();
+        let mut writer_conflict = false;
         for review in reviews {
             let m = review.event;
             let b = &m.body;
@@ -300,11 +347,24 @@ impl<'a> Checked<'a> {
             }
             let proof = match &result {
                 Err(e) => ProofFact::Refused((*e).into()),
+                Ok(_) if review.writer_family => {
+                    writer_conflict |= b["verdict"] == "clean";
+                    ProofFact::Refused(format!(
+                        "reviewer family {} is among writer families [{}]",
+                        text("family"),
+                        authors.join(", ")
+                    ))
+                }
                 Ok(_) if !proven => ProofFact::Refused("review base is not on main".into()),
                 Ok(_) => ProofFact::Proven {
                     kind: Proof::Bridge,
                     note: None,
                 },
+            };
+            let effort = match (result.is_ok(), b["receipt_effort"].as_str()) {
+                (true, Some(s)) if !s.trim().is_empty() => Fact::Known(s.into()),
+                (true, _) => Fact::Unknown("not recorded".into()),
+                (false, _) => Fact::Unknown("unauthenticated receipt".into()),
             };
             let reviewed = text("main");
             receipts.push(Receipt {
@@ -312,10 +372,7 @@ impl<'a> Checked<'a> {
                 seat: result.unwrap_or_default(),
                 family: text("family"),
                 model: text("model"),
-                effort: b["receipt_effort"].as_str().map_or_else(
-                    || Fact::Unknown("not recorded".into()),
-                    |s| Fact::Known(s.into()),
-                ),
+                effort,
                 runtime: Fact::Unknown("not recorded by receipt".into()),
                 verdict: text("verdict"),
                 proof,
@@ -333,7 +390,7 @@ impl<'a> Checked<'a> {
         }
         let change = Change {
             repo: Fact::Known(t.repo.into()),
-            authors: Fact::Known(writers.families.into_iter().collect()),
+            authors: Fact::Known(authors),
             contributors: Fact::Known(writers.seats.into_iter().collect()),
             signers: Fact::Known(signers.into_iter().collect()),
             class: label(issue, "complexity", &["simple", "standard", "complex"]),
@@ -350,6 +407,7 @@ impl<'a> Checked<'a> {
             target: t,
             change,
             receipts,
+            writer_conflict,
         }
     }
 }

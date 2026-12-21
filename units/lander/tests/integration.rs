@@ -665,6 +665,67 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
 }
 
 #[tokio::test]
+async fn dispatch_names_writer_families_even_when_the_policy_omits_exclusions() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    let revision = hub
+        .connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h, "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let sol = &mut peers.events[5];
+    sol.env.model = Some("gpt-6.2-sol".into());
+    sol.body["model"] = json!("gpt-6.2-sol");
+    sol.body["family"] = json!("gpt");
+    let mut astra = sol.clone();
+    astra.place.seq = 9;
+    astra.env.id = "final-review".into();
+    astra.env.account = Some("review-b".into());
+    astra.env.model = Some("gpt-6.3-astra".into());
+    astra.body["model"] = json!("gpt-6.3-astra");
+    astra.body["reviewer"]["role"] = json!("review-final");
+    astra.env.seat_parts = Some(serde_json::from_value(astra.body["reviewer"].clone())?);
+    astra.body["receipt_effort"] = json!("high");
+    astra.body["receipt_checkout"]["request"] = json!(21);
+    peers.events.push(astra);
+    let error = journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &peers.gate(),
+            async || Ok(9),
+        )
+        .await
+        .unwrap_err();
+    let conflict = error
+        .downcast_ref::<hgl_ai_lander::evidence::WriterConflict>()
+        .unwrap();
+    assert_eq!(json!(conflict), json!({"wrote":["gpt"]}));
+    let refusal = error.to_string();
+    assert!(
+        refusal.contains(&format!("policy r{revision}")),
+        "{refusal}"
+    );
+    for detail in [
+        "gpt-only-complex",
+        "first missing",
+        "worker.review.demo.12 seq 6",
+        "worker.review-final.demo.12 seq 9",
+        "writer families [gpt]",
+    ] {
+        assert!(refusal.contains(detail), "{refusal}");
+    }
+    assert!(journal.record().is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_independent_signoffs_can_request_git_reads_at_dispatch() -> Result<()> {
     for self_signoff in [false, true] {
         let (hub, _) = MemoryHub::scripted();

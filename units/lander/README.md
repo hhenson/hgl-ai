@@ -26,7 +26,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   writer roots and review delta bases are on the staged main's history.
   Each completed write-capable turn contributes its seat and any model
   family even when the head stays put (#2658). Exclude writers' own
-  signoffs before reading signoff bases.
+  signoffs and writer-family reviews before reading delta bases. This
+  applies to every policy stage. A missing review due to a writer-family
+  receipt carries the writer list for `evt.lander.status.v1` in `review.wrote`.
   The hub authenticates the bridge. Match the envelope role and seat parts,
   never an inferred worker name or a key from a message. No v2 key can
   establish `Proof::Key`. The bridge owns the checkout stamp.

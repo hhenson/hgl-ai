@@ -85,14 +85,13 @@ impl Gate<'_> {
         );
         let assess = async || {
             let policy = PolicyDoc::read(hub).await;
-            judge(
+            facts.require_review(judge(
                 policy.as_ref().map_err(String::as_str),
                 &facts.change,
                 &facts.receipts,
-            )
+            ))
         };
-        let review = assess().await;
-        ensure!(review.holds(), "{review}");
+        let review = assess().await?;
 
         let settings = std::fs::read_to_string(self.settings)?;
         let file: Value =
@@ -160,8 +159,7 @@ impl Gate<'_> {
                 );
             }
         }
-        let current = assess().await;
-        ensure!(current.holds(), "{current}");
+        let current = assess().await?;
         ensure!(current == review, "rules changed during gate ({current})");
         Ok(Decision {
             review,
