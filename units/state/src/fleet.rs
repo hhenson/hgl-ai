@@ -28,7 +28,8 @@ pub struct Fleet {
     trees: BTreeMap<TreeKey, Value>,
     handoffs: BTreeMap<TreeKey, Value>,
     bindings: BTreeMap<String, Value>,
-    waits: BTreeMap<String, Value>,
+    bridge_waits: BTreeMap<String, Value>,
+    work_waits: BTreeMap<String, Value>,
 }
 impl Fleet {
     pub fn skip(&mut self, e: &Event, seq: u64, wire: Value) {
@@ -343,7 +344,8 @@ impl Fleet {
         }
         if e.kind == "evt.bridge.turn" {
             if b["phase"] == "started" {
-                remove(s, &["held", "waits"]);
+                remove(s, &["held"]);
+                self.bridge_waits.remove(&key);
                 self.active_turns.insert(key.clone(), text(&b["id"]).into());
                 s["turn"] = pick(b, &["started_at", "task", "runbook"]);
                 s["state"] = json!("busy");
@@ -356,11 +358,13 @@ impl Fleet {
                 remove(s, &["turn"]);
                 s["state"] = json!("idle");
             }
-            for n in rows(&b["notes"]) {
-                if n["kind"] == "test" && n["ask"].is_string() && s["waits"]["ask"] == n["ask"] {
-                    self.waits.remove(&key);
-                    remove(s, &["waits"]);
-                }
+            if let Some(wait) = self.work_waits.get(&key)
+                && wait["on"] == "test"
+                && rows(&b["notes"])
+                    .iter()
+                    .any(|n| n["kind"] == "test" && n["ask"].is_string() && n["ask"] == wait["ask"])
+            {
+                self.work_waits.remove(&key);
             }
         } else {
             if b["turn"]["started_at"].is_null()
@@ -368,23 +372,26 @@ impl Fleet {
             {
                 self.active_turns.remove(&key);
             }
-            remove(s, &["turn", "held", "waits"]);
+            remove(s, &["turn", "held"]);
             extend(s, pick(b, &["turn", "held"]));
-            match text(&b["state"]) {
-                "held" => {
-                    s["waits"] = json!({"on":"hold","since":e.at,"detail":b["held"]["reason"]})
-                }
-                "waiting" => s["waits"] = json!({"on":"seat","since":e.at}),
-                "cleared" => {
-                    self.waits.remove(&key);
-                }
-                "bound" => remove(s, &["pending"]),
-                _ => {}
+            let state = text(&b["state"]);
+            let wait = match state {
+                "held" => Some(json!({"on":"hold","since":e.at,"detail":b["held"]["reason"]})),
+                "waiting" => Some(json!({"on":"seat","since":e.at})),
+                _ => None,
+            };
+            if let Some(wait) = wait {
+                self.bridge_waits.insert(key.clone(), wait);
+            } else {
+                self.bridge_waits.remove(&key);
+            }
+            if state == "cleared" {
+                self.work_waits.remove(&key);
+            } else if state == "bound" {
+                remove(s, &["pending"]);
             }
         }
-        if let Some(wait) = self.waits.get(&key) {
-            s["waits"] = wait.clone();
-        }
+        project_wait(s, self.work_waits.get(&key), self.bridge_waits.get(&key));
         if let Some(topics) = self.topics.get(&key) {
             s["topics"] = json!(topics);
         }
@@ -406,6 +413,19 @@ impl Fleet {
     }
     fn result(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
         let b = e.b;
+        // A custom test can use a gate build's artifacts. Its purpose is
+        // inherited from the build, while its kind still identifies role work.
+        let seat_work = match (e.unit, text(&b["kind"])) {
+            ("tester", "custom") => true,
+            ("tester", "rehearsal") => false,
+            _ => !matches!(
+                text(&b["purpose"]),
+                "gate" | "release" | "artifact" | "nightly"
+            ),
+        };
+        if !seat_work {
+            return;
+        }
         let Some(ask) = e.about["ask"].as_str() else {
             return;
         };
@@ -413,9 +433,29 @@ impl Fleet {
         // their parts, so results can use the same key before a seat exists.
         let key = match (e.field("notify").as_str(), e.field("notify_parts")) {
             (Some(name), Value::Null) => format!("control.{}", token(name)),
-            (None, parts) if parts.is_object() => address(parts),
+            (None, parts) if parts.is_object() => {
+                let Some(task) = Task::read(parts) else {
+                    return;
+                };
+                if e.repo().is_some_and(|repo| repo != task.repo)
+                    || e.about["issue"]
+                        .as_u64()
+                        .is_some_and(|issue| issue != task.issue)
+                    || e.tasks().any(|other| other != task)
+                {
+                    return;
+                }
+                address(parts)
+            }
             _ => return,
         };
+        if self
+            .seats
+            .get(&key)
+            .is_some_and(|s| s["state"] == "cleared")
+        {
+            return;
+        }
         let (on, id) = if e.unit == "tester" {
             ("test", "run_id")
         } else {
@@ -429,22 +469,18 @@ impl Fleet {
             if let Some(c) = b.get("not_run_cause") {
                 wait["cause"] = c.clone();
             }
-            self.waits.insert(key.clone(), wait);
+            self.work_waits.insert(key.clone(), wait);
         } else if self
-            .waits
+            .work_waits
             .get(&key)
             .is_some_and(|v| v["ask"] == ask && v["on"] == on)
         {
-            self.waits.remove(&key);
+            self.work_waits.remove(&key);
         } else {
             return;
         }
         if let Some(s) = self.seats.get_mut(&key) {
-            if let Some(w) = self.waits.get(&key) {
-                s["waits"] = w.clone()
-            } else {
-                remove(s, &["waits"])
-            }
+            project_wait(s, self.work_waits.get(&key), self.bridge_waits.get(&key));
             emit(s, e, out);
         }
     }
@@ -485,6 +521,14 @@ impl Fleet {
                 json!({"unit":e.unit,"folded":e.folded,"part":n,"withdrawn":true}),
             );
         }
+    }
+}
+
+fn project_wait(seat: &mut Value, work: Option<&Value>, bridge: Option<&Value>) {
+    if let Some(wait) = work.or(bridge) {
+        seat["waits"] = wait.clone();
+    } else {
+        remove(seat, &["waits"]);
     }
 }
 
@@ -642,61 +686,51 @@ mod tests {
         assert!(docs[key].get("waits").is_none());
     }
 
-    #[test]
-    fn legacy_result_names_project_build_and_test_waits_to_control_seats() {
-        let seat = json!({
+    fn control_seat() -> Value {
+        json!({
             "env": {"id":"seat-online","kind":"evt.bridge.seat","v":1,
                 "time":"20261220T020000Z","sender":"bridge.host-a"},
             "body": {"seat":{"kind":"control","name":"seat_a"},"host":"host-a",
                 "role":"controller","runtime":"codex","family":"gpt","model":"gpt-6.2-sol",
                 "state":"idle"}
-        });
-        for (on, blocked, complete) in [
-            (
-                "build",
-                include_str!(
-                    "../../../contracts/builder/evt.builder.not_run.v1.examples/ok/ready-worker.json"
-                ),
-                include_str!(
-                    "../../../contracts/builder/evt.builder.built.v1.examples/ok/ready-pass-asked.json"
-                ),
-            ),
-            (
-                "test",
-                include_str!(
-                    "../../../contracts/tester/evt.tester.not_run.v1.examples/ok/custom-topic.json"
-                ),
-                include_str!(
-                    "../../../contracts/tester/evt.tester.verdict.v1.examples/ok/ready-worker.json"
-                ),
-            ),
-        ] {
-            let mut blocked: Value = serde_json::from_str(blocked).unwrap();
-            let mut complete: Value = serde_json::from_str(complete).unwrap();
-            if on == "test" {
-                blocked["body"]["kind"] = json!("release");
-            }
-            complete["env"]["about"] = blocked["env"]["about"].clone();
-            for event in [&mut blocked, &mut complete] {
-                remove(&mut event["body"], &["notify_parts"]);
-                event["body"]["notify"] = json!("seat_a");
-            }
-            check_result_wait(
-                &seat,
-                "doc.state.seat.control.seat_5fa",
-                &blocked,
-                &complete,
-                on,
-            );
-        }
+        })
     }
 
-    #[test]
-    fn typed_tester_results_project_waits_to_the_named_worker() {
+    const CONTROL: &str = "doc.state.seat.control.seat_5fa";
+    const WORKER: &str = "doc.state.seat.worker.impl.demo.7";
+    const TOPIC: &str = "doc.state.seat.topic.seat_5fa.demo.7";
+
+    fn worker_seat() -> Value {
         let mut seat: Value = serde_json::from_str(include_str!(
             "../../../contracts/bridge/evt.bridge.seat.v1.examples/ok/bound.json"
         ))
         .unwrap();
+        seat["body"]["seat"]["issue"] = json!(7);
+        seat["body"]["task"]["issue"] = json!(7);
+        seat
+    }
+
+    fn topic_seat() -> Value {
+        let mut seat = control_seat();
+        seat["body"]["seat"] = json!({"kind":"topic","name":"seat_a","repo":"demo","issue":7});
+        seat["body"]["task"] = json!({"repo":"demo","issue":7});
+        seat
+    }
+
+    fn builder_results() -> (Value, Value) {
+        let blocked: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/evt.builder.not_run.v1.examples/ok/ready-worker.json"
+        ))
+        .unwrap();
+        let mut complete: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/evt.builder.built.v1.examples/ok/ready-pass-asked.json"
+        ))
+        .unwrap();
+        complete["env"]["about"] = blocked["env"]["about"].clone();
+        (blocked, complete)
+    }
+
+    fn tester_results() -> (Value, Value) {
         let mut blocked: Value = serde_json::from_str(include_str!(
             "../../../contracts/tester/evt.tester.not_run.v1.examples/ok/custom-topic.json"
         ))
@@ -705,17 +739,158 @@ mod tests {
             "../../../contracts/tester/evt.tester.verdict.v1.examples/ok/ready-worker.json"
         ))
         .unwrap();
-        seat["body"]["seat"]["issue"] = json!(7);
-        seat["body"]["task"]["issue"] = json!(7);
         blocked["env"]["about"] = complete["env"]["about"].clone();
         blocked["body"]["notify_parts"] = complete["body"]["notify_parts"].clone();
         blocked["body"]["kind"] = json!("release");
-        check_result_wait(
-            &seat,
-            "doc.state.seat.worker.impl.demo.7",
-            &blocked,
-            &complete,
-            "test",
-        );
+        (blocked, complete)
+    }
+
+    fn notify_control(event: &mut Value) {
+        remove(&mut event["body"], &["notify_parts"]);
+        event["body"]["notify"] = json!("seat_a");
+    }
+
+    #[test]
+    fn legacy_result_names_project_build_and_test_waits_to_control_seats() {
+        for (on, (mut blocked, mut complete)) in
+            [("build", builder_results()), ("test", tester_results())]
+        {
+            notify_control(&mut blocked);
+            notify_control(&mut complete);
+            check_result_wait(&control_seat(), CONTROL, &blocked, &complete, on);
+        }
+    }
+
+    #[test]
+    fn typed_tester_results_project_waits_to_the_named_worker() {
+        let (blocked, complete) = tester_results();
+        check_result_wait(&worker_seat(), WORKER, &blocked, &complete, "test");
+    }
+
+    #[test]
+    fn late_not_run_does_not_restore_retry_after_clear() {
+        let (blocked, _) = builder_results();
+        for (seat, key) in [(worker_seat(), WORKER), (topic_seat(), TOPIC)] {
+            let mut blocked = blocked.clone();
+            blocked["body"]["notify_parts"] = seat["body"]["seat"].clone();
+            let mut cleared = seat.clone();
+            cleared["body"]["state"] = json!("cleared");
+            cleared["body"]["pending"] = json!([]);
+            let mut fleet = Fleet::default();
+            let mut docs = BTreeMap::new();
+            fold(&mut fleet, &mut docs, &seat, 1);
+            fold(&mut fleet, &mut docs, &blocked, 2);
+            assert_eq!(docs[key]["waits"]["on"], "build");
+            fold(&mut fleet, &mut docs, &cleared, 3);
+            assert_eq!(docs[key]["state"], "cleared");
+            assert!(docs[key].get("waits").is_none());
+            fold(&mut fleet, &mut docs, &blocked, 4);
+            assert!(docs[key].get("waits").is_none());
+            fold(&mut fleet, &mut docs, &seat, 5);
+            assert!(docs[key].get("waits").is_none());
+        }
+    }
+
+    #[test]
+    fn contradictory_result_tasks_can_neither_create_nor_clear_a_wait() {
+        let seat = topic_seat();
+        let (mut blocked, mut complete) = tester_results();
+        blocked["body"]["notify_parts"] = seat["body"]["seat"].clone();
+        complete["body"]["notify_parts"] = seat["body"]["seat"].clone();
+        let mut wrong_issue = blocked.clone();
+        wrong_issue["env"]["about"]["issue"] = json!(8);
+        let mut wrong_repo = blocked.clone();
+        remove(&mut wrong_repo["env"]["about"], &["repo", "issue"]);
+        wrong_repo["body"]["repo"] = json!("other");
+        let mut wrong_verdict = complete.clone();
+        wrong_verdict["env"]["about"]["issue"] = json!(8);
+
+        let mut fleet = Fleet::default();
+        let mut docs = BTreeMap::new();
+        fold(&mut fleet, &mut docs, &wrong_issue, 1);
+        fold(&mut fleet, &mut docs, &seat, 2);
+        assert!(docs[TOPIC].get("waits").is_none());
+        fold(&mut fleet, &mut docs, &wrong_repo, 3);
+        assert!(docs[TOPIC].get("waits").is_none());
+        fold(&mut fleet, &mut docs, &blocked, 4);
+        let wait = docs[TOPIC]["waits"].clone();
+        assert_eq!(wait["on"], "test");
+        fold(&mut fleet, &mut docs, &wrong_verdict, 5);
+        assert_eq!(docs[TOPIC]["waits"], wait);
+        fold(&mut fleet, &mut docs, &complete, 6);
+        assert!(docs[TOPIC].get("waits").is_none());
+    }
+
+    #[test]
+    fn build_completion_restores_the_current_bridge_wait() {
+        let (mut blocked, mut complete) = builder_results();
+        notify_control(&mut blocked);
+        notify_control(&mut complete);
+        for state in ["held", "waiting"] {
+            let mut seat = control_seat();
+            seat["body"]["state"] = json!(state);
+            if state == "held" {
+                seat["body"]["held"] = json!({"reason":"requested hold","queued":1});
+            }
+            let mut fleet = Fleet::default();
+            let mut docs = BTreeMap::new();
+            fold(&mut fleet, &mut docs, &seat, 1);
+            let original = docs[CONTROL]["waits"].clone();
+            assert_eq!(
+                original["on"],
+                if state == "held" { "hold" } else { "seat" }
+            );
+            fold(&mut fleet, &mut docs, &blocked, 2);
+            assert_eq!(docs[CONTROL]["waits"]["on"], "build");
+            fold(&mut fleet, &mut docs, &complete, 3);
+            assert_eq!(docs[CONTROL]["waits"], original);
+
+            fold(&mut fleet, &mut docs, &blocked, 4);
+            seat["env"]["time"] = json!("20261220T020100Z");
+            if state == "held" {
+                seat["body"]["held"]["reason"] = json!("updated hold");
+            }
+            fold(&mut fleet, &mut docs, &seat, 5);
+            assert_eq!(docs[CONTROL]["waits"]["on"], "build");
+            fold(&mut fleet, &mut docs, &complete, 6);
+            let mut latest = original;
+            latest["since"] = seat["env"]["time"].clone();
+            if state == "held" {
+                latest["detail"] = seat["body"]["held"]["reason"].clone();
+            }
+            assert_eq!(docs[CONTROL]["waits"], latest);
+        }
+    }
+
+    #[test]
+    fn gate_work_leaves_seat_waits_to_the_roles_own_requests() {
+        let (mut gate_build, _) = builder_results();
+        notify_control(&mut gate_build);
+        gate_build["body"]["purpose"] = json!("gate");
+        let (mut custom, _) = tester_results();
+        notify_control(&mut custom);
+        custom["body"]["kind"] = json!("custom");
+        custom["body"]["purpose"] = json!("gate");
+        let mut gate_test = custom.clone();
+        gate_test["body"]["kind"] = json!("release");
+        let mut gate_verdict: Value = serde_json::from_str(include_str!(
+            "../../../contracts/tester/evt.tester.verdict.v1.examples/ok/gate-pass.json"
+        ))
+        .unwrap();
+        gate_verdict["env"]["about"]["ask"] = custom["env"]["about"]["ask"].clone();
+        notify_control(&mut gate_verdict);
+
+        let mut fleet = Fleet::default();
+        let mut docs = BTreeMap::new();
+        fold(&mut fleet, &mut docs, &gate_build, 1);
+        fold(&mut fleet, &mut docs, &control_seat(), 2);
+        assert!(docs[CONTROL].get("waits").is_none());
+        fold(&mut fleet, &mut docs, &gate_test, 3);
+        assert!(docs[CONTROL].get("waits").is_none());
+        fold(&mut fleet, &mut docs, &custom, 4);
+        let wait = docs[CONTROL]["waits"].clone();
+        assert_eq!(wait["run_id"], custom["body"]["id"]);
+        fold(&mut fleet, &mut docs, &gate_verdict, 5);
+        assert_eq!(docs[CONTROL]["waits"], wait);
     }
 }
