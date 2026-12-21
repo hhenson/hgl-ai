@@ -39,13 +39,96 @@ impl Command for Checks {
     }
 
     fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
-        match ctx.args.first().map(String::as_str) {
+        match options::command_args(ctx).first().map(String::as_str) {
             Some("change") => change::run(ctx),
             Some("contracts") => contracts::run(ctx),
             Some("units") => units::run(ctx),
             Some("literals") => literals::run(ctx),
             Some(other) => bail!("unknown command {other}; {USAGE}"),
             None => bail!("{USAGE}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_NOT_READY, WithValue, exit_code_for};
+    use serde_json::json;
+
+    fn req_ctx(args: &[&str], request: serde_json::Value) -> Ctx {
+        Ctx {
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+            request: Some(request),
+            ..Ctx::default()
+        }
+    }
+
+    #[test]
+    fn request_runs_match_with_or_without_leading_checks_group() {
+        let pass = json!({
+            "tree": { "units/a/src/lib.rs": "b" },
+            "base": { "units/a/src/lib.rs": "a" }
+        });
+        assert_eq!(
+            Checks
+                .run(&req_ctx(&["checks", "change"], pass.clone()))
+                .unwrap(),
+            Checks.run(&req_ctx(&["change"], pass)).unwrap()
+        );
+
+        let fail = json!({
+            "tree": { "units/a/src/lib.rs": "b", "units/b/src/lib.rs": "b" },
+            "base": { "units/a/src/lib.rs": "a", "units/b/src/lib.rs": "a" }
+        });
+        let direct = Checks.run(&req_ctx(&["change"], fail.clone())).unwrap_err();
+        let grouped = Checks
+            .run(&req_ctx(&["checks", "change"], fail))
+            .unwrap_err();
+        assert_eq!(exit_code_for(&direct), EXIT_NOT_READY);
+        assert_eq!(exit_code_for(&grouped), EXIT_NOT_READY);
+        assert_eq!(
+            grouped.downcast_ref::<WithValue>().unwrap().value,
+            direct.downcast_ref::<WithValue>().unwrap().value
+        );
+        assert_eq!(
+            grouped.downcast_ref::<WithValue>().unwrap().text,
+            direct.downcast_ref::<WithValue>().unwrap().text
+        );
+    }
+
+    #[test]
+    fn rejects_missing_malformed_and_repeated_groups() {
+        for (args, needle) in [
+            (&[][..], USAGE),
+            (&["checks"][..], USAGE),
+            (&["checks", "checks"][..], "unknown command checks"),
+            (
+                &["checks", "checks", "change"][..],
+                "unknown command checks",
+            ),
+            (
+                &["checks", "checks", "checks", "change"][..],
+                "unknown command checks",
+            ),
+            (&["checks", "unknown"][..], "unknown command unknown"),
+            (&["checks", "--root", "dir"][..], "unknown command --root"),
+            (&["checks", ""][..], "unknown command "),
+            (&["CHECKS", "change"][..], "unknown command CHECKS"),
+            (&["checks ", "change"][..], "unknown command checks "),
+            (&["checks=change"][..], "unknown command checks=change"),
+            (&["checks", "health"][..], "unknown command health"),
+            (&["checks", "change", "checks"][..], "unknown option checks"),
+            (&["change", "checks"][..], "unknown option checks"),
+        ] {
+            let err = Checks
+                .run(&Ctx {
+                    args: args.iter().map(|s| (*s).to_owned()).collect(),
+                    ..Ctx::default()
+                })
+                .unwrap_err();
+            assert_eq!(exit_code_for(&err), EXIT_FAIL, "{args:?}: {err:#}");
+            assert!(err.to_string().contains(needle), "{args:?}: {err:#}");
         }
     }
 }

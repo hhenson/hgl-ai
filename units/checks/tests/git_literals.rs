@@ -154,3 +154,29 @@ fn a_tracked_link_to_a_host_file_shows_none_of_the_host() {
     );
     assert!(!text.contains("hostdata"), "{text}");
 }
+
+#[test]
+fn leading_checks_group_matches_direct_for_literals() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "units/demo/src/lib.rs",
+        "const SYNTHETIC: &str = \"https://demo.example.net\";\n",
+    );
+    repo.stage();
+    repo.assert_both_forms("literals", &["--json"], 0, &["\"findings\":[]"]);
+    repo.write("units/demo/build.py", "owner = 'new-owner'\n");
+    repo.stage();
+    repo.assert_both_forms(
+        "literals",
+        &["--json"],
+        3,
+        &["deployment-literal", "units/demo/build.py"],
+    );
+    repo.assert_both_forms(
+        "literals",
+        &["--base", "main", "--json"],
+        1,
+        &["unknown option --base"],
+    );
+}
