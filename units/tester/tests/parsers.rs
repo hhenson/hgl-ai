@@ -882,6 +882,16 @@ fn quoted_examples_may_close_elements_opened_before_the_escape() {
     let case = "<testcase name='example'><failure/></testcase>";
     for tag in [
         format!(r#"<detail example="<sample>\"/>{case}</sample>"></detail>"#),
+        format!(r#"<detail example="<sample>\"/>{case}">"quoted body"</detail>"#),
+        format!(r#"<detail example="x < y <sample>\"/>{case}"></detail>"#),
+        format!(r#"<detail example="<sample>\"/>x < y {case}">x < y</detail>"#),
+        format!(r#"<detail example="x < y <sample>\"/>{case}</sample>">"quoted body"</detail>"#),
+        format!(r#"<detail example="x < y <sample>\"/>{case}" kind="demo">"body"</detail>"#),
+        format!(r#"<detail example="x < y <sample>\"/>{case}</sample>"/>"#),
+        format!(
+            r#"<detail example='x < y <sample>\'/>{}'> 'quoted body' </detail>"#,
+            case.replace('\'', "\"")
+        ),
         format!(r#"<detail example="<sample>\"/>{case}</sample> trailing text"></detail>"#),
         format!(r#"<detail example="<sample>\"/>{case}</sample>">body</detail>"#),
         format!(r#"<detail example="<sample>\"/>{case} trailing text"/>"#),
@@ -930,6 +940,13 @@ fn quotes_in_character_data_do_not_reopen_a_self_closing_tag() {
 fn malformed_attribute_ending_in_equals_keeps_the_tag_boundary() {
     for tag in [
         r#"<detail example="<sample attr="/>"#,
+        r#"<detail example="</sample><sample attr="/>"#,
+        r#"<detail example='</sample><sample attr='/>"#,
+        r#"<detail example="</sample><sample attr="/>expected ">""#,
+        r#"<detail example="</sample><testcase name="/>expected ">""#,
+        r#"<detail example="<!-- </detail> --><testcase name="/>expected ">""#,
+        r#"<detail example="<![CDATA[</detail>]]><testcase name="/>expected ">""#,
+        r#"<detail example="x < y </sample><sample attr="/>"#,
         r#"<detail example='<sample attr='/>"#,
         r#"<detail example="<sample attr=" kind='trace'/>"#,
         r#"<detail example="<sample attr=" kind="trace"/>"#,
@@ -944,6 +961,7 @@ fn malformed_attribute_ending_in_equals_keeps_the_tag_boundary() {
 #[test]
 fn unterminated_attribute_cannot_borrow_a_sibling_quote() {
     for tag in [
+        r#"<detail attr="unterminated</detail>"#,
         r#"<detail><part attr="unterminated</detail>"#,
         "<detail><part attr='unterminated</detail>",
     ] {
@@ -958,6 +976,7 @@ fn escaped_attribute_cannot_end_inside_later_xml() {
         r#"expected ">""#,
         r#"expected "/>""#,
         r#"expected " > ""#,
+        r#"">"quoted body"</other>"#,
         r#"<![CDATA[">]]>"#,
         r#"<![CDATA[example > "/>]]>"#,
         r#"<!-- "> -->"#,

@@ -75,7 +75,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let mut suite_id = None;
     let mut parents = Vec::new();
     let mut case: Option<Case> = None;
-    while let Some(tok) = r.next() {
+    while let Some(tok) = r.next(None) {
         // An artifact must be a single document. Only the log can carry
         // unrelated text or multiple independent suite roots.
         if source.is_some() && elements.is_empty() {
@@ -351,6 +351,7 @@ struct Ends {
     backtick: usize,
     xml_single_quote: usize,
     xml_double_quote: usize,
+    line: usize,
 }
 
 enum Metadata<'a> {
@@ -421,7 +422,7 @@ impl<'a> Reader<'a> {
                 b'<' if element_start(rest) => {
                     // Check the candidate's ancestors from the outermost
                     // element, including across line and attribute boundaries.
-                    let Some(token) = self.next() else {
+                    let Some(token) = self.next(None) else {
                         *incomplete = true;
                         break;
                     };
@@ -479,7 +480,7 @@ impl<'a> Reader<'a> {
         // repeated unrelated closes.
         let mut children: Vec<(String, Option<usize>)> = Vec::new();
         let mut nearest = HashMap::new();
-        while let Some(token) = self.next() {
+        while let Some(token) = self.next(Some(root)) {
             let child = match token {
                 Tok::Open { name, empty, .. } => {
                     *incomplete |= matches!(name.as_str(), "testsuite" | "testsuites" | "testcase");
@@ -625,7 +626,7 @@ impl<'a> Reader<'a> {
         closed
     }
 
-    fn next(&mut self) -> Option<Tok> {
+    fn next(&mut self, diagnostic: Option<&str>) -> Option<Tok> {
         loop {
             if self.pos >= self.b.len() {
                 return None;
@@ -641,19 +642,22 @@ impl<'a> Reader<'a> {
                     Metadata::Declaration | Metadata::Opaque => continue,
                 }
             }
+            // A diagnostic can quote plain comparisons between elements.
+            // Only possible markup introduces a token in that bounded span.
+            if self.literal_only && rest.starts_with(b"<") && !element_start(rest) {
+                self.pos += 1;
+                continue;
+            }
             if rest.starts_with(b"<") {
                 let start = self.pos;
                 let closing = rest.starts_with(b"</");
-                let inner = self.consume_tag(closing);
+                let inner = self.consume_tag(closing, diagnostic);
                 let Some(inner) = inner.filter(|tag| !tag.contains(&b'<')) else {
                     if closing || inner.is_some_and(|tag| tag.ends_with(b"/")) {
                         return Some(Tok::Malformed);
                     }
                     let prefix = &self.b[start + 1..self.pos];
-                    let name = prefix
-                        .split(u8::is_ascii_whitespace)
-                        .next()
-                        .unwrap_or_default();
+                    let name = tag_name(prefix);
                     return Some(Tok::BrokenOpen(String::from_utf8_lossy(name).into_owned()));
                 };
                 if let Some(close) = inner.strip_prefix(b"/") {
@@ -687,13 +691,13 @@ impl<'a> Reader<'a> {
 
     /// Only start tags have attributes. An end tag always stops at its
     /// first '>' or before the next '<', even if it contains a stray quote.
-    fn consume_tag(&mut self, closing: bool) -> Option<&'a [u8]> {
+    fn consume_tag(&mut self, closing: bool, diagnostic: Option<&str>) -> Option<&'a [u8]> {
         let start = self.pos + 1;
         self.pos = start;
         while let Some(&c) = self.b.get(self.pos) {
             match c {
                 b'<' => return None,
-                b'"' | b'\'' if !closing => self.consume_attribute(c),
+                b'"' | b'\'' if !closing => self.consume_attribute(start, diagnostic, c),
                 b'>' => {
                     let inner = &self.b[start..self.pos];
                     self.pos += 1;
@@ -708,7 +712,7 @@ impl<'a> Reader<'a> {
     /// XML values span lines and end at the first literal delimiter.
     /// A raw '<' invalidates the value. Only then consider an escaped
     /// diagnostic containing example markup, bounded by its own line.
-    fn consume_attribute(&mut self, quote: u8) {
+    fn consume_attribute(&mut self, tag_start: usize, diagnostic: Option<&str>, quote: u8) {
         let start = self.pos + 1;
         let end = if quote == b'"' {
             &mut self.ends.xml_double_quote
@@ -731,102 +735,127 @@ impl<'a> Reader<'a> {
         let Some(markup) = value.iter().position(|&b| b == b'<') else {
             return;
         };
+        let owner = tag_name(&self.b[tag_start..start - 1]);
         let literal_end = self.pos;
         if literal < self.b.len()
             && value.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
         {
             self.pos = literal;
-            if self.skip_log_quote(quote)
-                && attribute_boundary(&self.b[self.pos..], Some(quote))
-                && matches!(
-                    fragment_end(&self.b[start..self.pos - 1], value.len()),
-                    FragmentEnd::Boundary
-                )
-            {
+            if self.skip_log_quote(quote) && self.complete_diagnostic(owner, literal_end, quote) {
                 return;
             }
         }
-        // Decide ownership using the markup before the delimiter. Quotes
-        // in character data after an explicit tag end are irrelevant.
         let tail = &self.b[literal_end..];
-        let sibling = value.trim_ascii_end().ends_with(b"=")
-            && matches!(
-                fragment_end(value, value.len()),
-                FragmentEnd::SiblingAttribute
-            );
-        self.pos = if sibling || !attribute_boundary(tail, None) {
-            start + markup
-        } else {
-            literal_end
-        };
+        let boundary = diagnostic.map_or(owner, str::as_bytes);
+        self.pos =
+            if attribute_boundary(tail) && !opens_report_attribute(boundary, value, quote, tail) {
+                literal_end
+            } else {
+                start + markup
+            };
     }
-}
 
-enum FragmentEnd {
-    Boundary,
-    SiblingAttribute,
-    Incomplete,
-}
+    /// The contested span and its enclosing diagnostic must both close
+    /// on this line. No parsing or repair of the damaged prefix is needed.
+    fn complete_diagnostic(&mut self, root: &[u8], literal_end: usize, quote: u8) -> bool {
+        if !attribute_boundary(&self.b[self.pos..])
+            || !Reader::literal(&self.b[literal_end..self.pos - 1]).complete_span(None)
+        {
+            return false;
+        }
+        if self.ends.line < self.pos {
+            self.ends.line = self.b[self.pos..]
+                .iter()
+                .position(|b| matches!(b, b'\r' | b'\n'))
+                .map_or(self.b.len(), |n| self.pos + n);
+        }
+        let mut r = Reader::literal(&self.b[self.pos - 1..self.ends.line]);
+        let Some(tail) = r.consume_tag(false, None) else {
+            return false;
+        };
+        if tail.contains(&b'<') {
+            return false;
+        }
+        if tail.ends_with(b"/") {
+            // A quoted '/>' in ordinary text is not an empty element.
+            return r.b[r.pos..].trim_ascii_start().first() != Some(&quote);
+        }
+        r.complete_span(Some(root))
+    }
 
-/// Scan from the attribute start, preserving the ancestry at the first
-/// literal quote. An escaped continuation may close those earlier elements,
-/// but cannot end inside a token or any element it opened itself. There
-/// must be actual element markup to protect beyond the first delimiter.
-fn fragment_end(b: &[u8], literal: usize) -> FragmentEnd {
-    let mut r = Reader {
-        b,
-        literal_only: true,
-        ..Reader::default()
-    };
-    let mut elements = Vec::new();
-    let mut crossed_close = false;
-    let mut last_element_end = 0;
-    while let Some(token) = r.next() {
-        match token {
-            Tok::Open {
-                name, start, empty, ..
-            } => {
-                if !empty {
-                    elements.push((name, start));
-                }
-                last_element_end = r.pos;
-            }
-            Tok::Close { name, .. } => {
-                crossed_close |= elements.pop().is_none_or(|(open, _)| open != name);
-                last_element_end = r.pos;
-            }
-            // Only an unfinished start tag beyond an unmatched close
-            // can introduce a sibling attribute. A balanced example or
-            // a quoted comment containing a close cannot do so.
-            Tok::BrokenOpen(_)
-                if crossed_close && r.pos == b.len() && b.trim_ascii_end().ends_with(b"=") =>
-            {
-                return FragmentEnd::SiblingAttribute;
-            }
-            Tok::Malformed | Tok::BrokenOpen(_) => return FragmentEnd::Incomplete,
-            _ => {}
+    fn literal(b: &'a [u8]) -> Self {
+        Self {
+            b,
+            literal_only: true,
+            ..Self::default()
         }
     }
-    if crossed_close
-        || r.pos != b.len()
-        || last_element_end <= literal
-        || elements
-            .last()
-            .is_some_and(|(_, start)| *start >= literal as u64)
-    {
-        FragmentEnd::Incomplete
-    } else {
-        FragmentEnd::Boundary
+
+    /// Every element opened in the span must close there. At the top
+    /// level a body ends at its own close. In the quotation a foreign
+    /// close can finish an example from the opaque prefix, never a report.
+    fn complete_span(&mut self, body: Option<&[u8]>) -> bool {
+        let mut saw_element = false;
+        let mut elements = Vec::new();
+        while let Some(token) = self.next(None) {
+            match token {
+                Tok::Open { name, empty, .. } => {
+                    saw_element = true;
+                    if !empty {
+                        elements.push(name);
+                    }
+                }
+                Tok::Close { name, .. } => match elements.pop() {
+                    Some(open) if open != name => return false,
+                    None if body.is_some() => return body == Some(name.as_bytes()),
+                    None if report_element(name.as_bytes()) => return false,
+                    _ => {}
+                },
+                Tok::Malformed | Tok::BrokenOpen(_) => return false,
+                Tok::Text(_) => {}
+            }
+        }
+        body.is_none() && saw_element && elements.is_empty() && self.pos == self.b.len()
     }
 }
 
-/// A recovered delimiter must lead to a tag end or next key. When
-/// considering an extension, a quoted tag end in character data is a
-/// pair of text quotes, not evidence for overriding the literal end.
-fn attribute_boundary(rest: &[u8], extended_quote: Option<u8>) -> bool {
+fn tag_name(tag: &[u8]) -> &[u8] {
+    tag.split(u8::is_ascii_whitespace)
+        .next()
+        .unwrap_or_default()
+}
+
+/// Only a paired attribute on a report tag beyond the diagnostic's
+/// own close can borrow the literal delimiter.
+fn opens_report_attribute(boundary: &[u8], value: &[u8], quote: u8, tail: &[u8]) -> bool {
+    if !value.trim_ascii_end().ends_with(b"=") {
+        return false;
+    }
+    let Some(start) = value.iter().rposition(|&b| b == b'<') else {
+        return false;
+    };
+    let tag = &value[start + 1..];
+    if !report_element(tag_name(tag)) || tag.contains(&b'>') {
+        return false;
+    }
+    tail.iter()
+        .position(|&b| b == quote || b == b'<')
+        .is_some_and(|i| tail[i] == quote && attribute_boundary(&tail[i + 1..]))
+        && Reader::literal(&value[..start]).complete_span(Some(boundary))
+}
+
+fn report_element(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"testsuites" | b"testsuite" | b"testcase" | b"failure" | b"error" | b"skipped"
+    )
+}
+
+/// A recovered delimiter must lead to a tag end or next key.
+fn attribute_boundary(rest: &[u8]) -> bool {
     let tail = rest.trim_ascii_start();
-    if let Some(after) = tail.strip_prefix(b">").or_else(|| tail.strip_prefix(b"/>")) {
-        return extended_quote.is_none_or(|q| after.trim_ascii_start().first() != Some(&q));
+    if tail.starts_with(b">") || tail.starts_with(b"/>") {
+        return true;
     }
     let key = tail
         .iter()
