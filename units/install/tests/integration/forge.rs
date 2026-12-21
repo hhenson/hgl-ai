@@ -3,6 +3,12 @@ use super::*;
 const INI: &str = include_str!("forge.ini");
 const UNIT: &str = "[Service]\nUser=forgejo\nWorkingDirectory=/var/lib/forgejo\nExecStart=/x web --config /var/lib/forgejo/custom/conf/app.ini\n";
 
+fn hardened_unit() -> String {
+    format!(
+        "{UNIT}PrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nReadWritePaths=/var/lib/forgejo\n"
+    )
+}
+
 fn check(root: &Path, ini: &str, unit: &str, expected: bool) -> String {
     check_url(root, ini, unit, expected, "https://forge.example")
 }
@@ -154,6 +160,35 @@ fn frozen_directory_links_are_refused_with_or_without_a_trailing_slash() {
 }
 
 #[test]
+fn sqlite_uri_spellings_require_manual_review_before_mount_checks() {
+    let dir = OwnedDir::new("forge-sqlite").unwrap();
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let hardened = hardened_unit();
+    let verify = |path: &str, unit: &str, expected| {
+        let ini = INI.replace("/var/lib/forgejo/data/forge.db", path);
+        write(&root.join("app.ini"), &ini);
+        write(&root.join("forge.service"), unit);
+        let report = check(root, &ini, unit, expected);
+        if !expected {
+            assert!(report.contains("[database] PATH") && report.contains("manually"));
+        }
+    };
+    let plain = "data/forge db.sqlite";
+    let escaped = "data/forge%20db.sqlite";
+    verify(plain, &hardened, true);
+    verify("%(WORK_PATH)s/data/forge db.sqlite", &hardened, true);
+    verify("%(WORK_PATH)s/data/forge%20db.sqlite", &hardened, false);
+    verify(escaped, &hardened, false);
+    verify("//var/lib/forgejo/data/forge.db", &hardened, false);
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let unit = format!("{hardened}ReadOnlyPaths=\"/var/lib/forgejo/{plain}{suffix}\"\n");
+        verify(plain, &unit, false);
+        verify(escaped, &unit, false);
+    }
+}
+
+#[test]
 fn pinned_settings_and_late_overrides_are_checked_together() {
     let dir = OwnedDir::new("forge-override").unwrap();
     let root = dir.path();
@@ -199,9 +234,7 @@ fn pinned_settings_and_late_overrides_are_checked_together() {
         write(&service, &unit);
         check(root, &ini, &unit, false);
     }
-    let hardened = format!(
-        "{UNIT}PrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nReadWritePaths=/var/lib/forgejo\n"
-    );
+    let hardened = hardened_unit();
     write(&service, &hardened);
     check(root, &ini, &hardened, true);
     let managed = format!("{hardened}[Service]\nReadWritePaths=\nStateDirectory=forgejo\n");

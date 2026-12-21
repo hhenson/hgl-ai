@@ -232,6 +232,8 @@ manually. Use complete percent escapes in URL paths.
 For an explicit SQLite `[database] PATH`, the check tests the mount rules
 for the file, its parent and the journal, WAL and shared-memory files.
 Relative database paths start at the work directory. Use a plain file path.
+After INI interpolation, a percent sign or a leading `//` in the database
+path requires manual review. Use literal spaces in filenames.
 
 The install lock, sign-in and closed registration including OpenID are
 required. Supply each required secret once, either as a nonempty value or

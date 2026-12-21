@@ -187,17 +187,21 @@ impl Sandbox {
     }
 
     pub(super) fn sqlite_writable(&self, work: &str, value: &str) -> bool {
-        // SQLite can create, replace or remove siblings even when the main
-        // database already exists. A mount may also target one file alone.
-        if value.ends_with('/')
+        // Forgejo builds a file URI from the interpolated PATH. Check the
+        // original spelling for an authority or escapes before comparing
+        // the filename with literal mount paths.
+        if value.starts_with("//")
+            || value.contains(['%', '?', '#'])
+            || value.ends_with('/')
             || value.ends_with("/.")
             || value == "."
-            || value.contains(['?', '#'])
             || value.starts_with("file:")
             || value == ":memory:"
         {
             return false;
         }
+        // SQLite can create, replace or remove siblings even when the main
+        // database already exists. A mount may also target one file alone.
         let path = Path::new(work).join(value);
         let Some(parent) = path.parent().and_then(Path::to_str) else {
             return false;
@@ -786,6 +790,14 @@ mod tests {
         }
         assert!(!check("/srv/db/site.db", "ReadWritePaths=/srv/db/site.db"));
         assert!(check("/srv/db/site.db", "ReadWritePaths=/srv/db"));
+        for uri in [
+            "data%2fsite.db",
+            "/var/lib/forge/data/%00site.db",
+            "//localhost/var/lib/forge/data/site.db",
+            "///var/lib/forge/data/site.db",
+        ] {
+            assert!(!check(uri, ""), "{uri}");
+        }
     }
 
     #[test]
