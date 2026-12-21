@@ -1,5 +1,6 @@
 //! The exact gate pass and the work behind both statements.
 use crate::evidence::Target;
+use crate::schema::accepts;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, Revision, hub};
 use serde_json::Value;
@@ -71,6 +72,12 @@ fn complete(d: &Value) -> bool {
         && d["worktree"] != true
         && d["without"].is_null()
         && d["replaced"].is_null()
+        && d.get("worktree_trigger").is_none_or(|s| s == "full")
+        && d.get("full").is_none_or(|s| s == true)
+        && d.get("times").is_none_or(|s| s == 1)
+        && d.get("set").is_none()
+        && d.get("for").is_none()
+        && d.get("tests").is_none_or(|tests| tests["failed"] == 0)
         && d["recipe_rev"].as_u64().is_some_and(|n| n > 0)
         && d["steps"].as_array().is_some_and(|rows| {
             d["total_steps"]
@@ -81,6 +88,65 @@ fn complete(d: &Value) -> bool {
                         && matches!(string(&r["status"]), "pass" | "skipped")
                 })
         })
+}
+
+fn check_build_scope(d: &Value) -> Result<()> {
+    ensure!(accepts("doc.builder.build.v2", d), "invalid build document");
+    let asked = &d["asked"];
+    let request = &asked["request"];
+    let job = if request.is_object() {
+        &request["body"]
+    } else {
+        &asked["event"]["body"]
+    };
+    ensure!(
+        ["repo", "unit", "purpose", "head"]
+            .iter()
+            .all(|k| job[k] == d[k])
+            && ["platform", "arch"]
+                .iter()
+                .all(|k| job.get(k).is_none_or(|x| x == &d[k]))
+            && job.get("full").is_none_or(|v| v == true)
+            && d.get("test").is_none_or(|test| test["release"] == true
+                && test.get("steps").is_none()
+                && test.get("times").is_none()),
+        "wrong build scope"
+    );
+    if d["purpose"] == "gate" {
+        let env = &request["env"];
+        let target = &env["about"];
+        ensure!(
+            env["sender"] == "lander"
+                && env["kind"] == "req.builder.run"
+                && env["v"] == 2
+                && job["base"] == d["base_sha"]
+                && target["pr"] == job["issue"]
+                && target["repo"] == d["repo"]
+                && target["head"] == d["head"],
+            "wrong gate request"
+        );
+    }
+    Ok(())
+}
+
+fn check_run_scope(d: &Value) -> Result<()> {
+    ensure!(
+        accepts("doc.tester.run.v2", d) || accepts("doc.tester.run.v1", d),
+        "invalid run document"
+    );
+    let ask = &d["asked"]["event"];
+    ensure!(
+        d["kind"] == "release"
+            && d["full"] == true
+            && ask["kind"] == "evt.builder.built"
+            && ask["worktree_trigger"] == "full"
+            && ["steps", "times", "for", "set"]
+                .iter()
+                .all(|k| ask.get(k).is_none())
+            && ["build", "unit", "purpose"].iter().all(|k| ask[k] == d[k]),
+        "wrong release tests"
+    );
+    Ok(())
 }
 
 struct Work {
@@ -104,16 +170,9 @@ impl DispatchPass {
             "incomplete or replaced {kind} {id}"
         );
         if kind == RUN {
-            let ask = &d.value["asked"]["event"];
-            ensure!(
-                d.value["kind"] == "release"
-                    && d.value["full"] == true
-                    && ask["worktree_trigger"] == "full"
-                    && ["build", "unit", "purpose"]
-                        .iter()
-                        .all(|k| ask[k] == d.value[k]),
-                "wrong release tests"
-            );
+            check_run_scope(&d.value)?;
+        } else {
+            check_build_scope(&d.value)?;
         }
         Ok(d.value)
     }
@@ -129,6 +188,7 @@ impl DispatchPass {
             let maker = self.read(h, kind, from).await?;
             ensure!(
                 maker["reused"].is_null()
+                    && record["reused"]["host"] == maker["host"]
                     && [
                         "repo",
                         "unit",
@@ -229,7 +289,11 @@ impl Want<'_> {
         ensure!(
             built.env.sender == "builder"
                 && built.env.kind == "evt.builder.built"
-                && matches!(built.env.v, 1 | 2)
+                && match built.env.v {
+                    1 => accepts("evt.builder.built.v1", b),
+                    2 => accepts("evt.builder.built.v2", b),
+                    _ => false,
+                }
                 && self.matches(built)
                 && complete(b)
                 && b["recipe_rev"] == self.build_recipe
@@ -240,6 +304,7 @@ impl Want<'_> {
             tested.env.sender == "tester"
                 && tested.env.kind == "evt.tester.verdict"
                 && tested.env.v == 1
+                && accepts("evt.tester.verdict.v1", v)
                 && tested.place.seq > built.place.seq
                 && self.matches(tested)
                 && complete(v)
@@ -256,6 +321,16 @@ impl Want<'_> {
         };
         let build = pass.work(h, BUILD, string(&b["id"])).await?;
         let run = pass.work(h, RUN, string(&v["id"])).await?;
+        let about = &build.record["asked"]["request"]["env"]["about"];
+        ensure!(
+            about["pr"] == self.target.pr
+                && about
+                    .get("issue")
+                    .map_or(Some(self.target.pr), Value::as_u64)
+                    == Some(self.target.issue)
+                && run.record["asked"]["event"]["id"] == built.env.id,
+            "different gate or trigger"
+        );
         for (event, doc) in [(b, &build.record), (v, &run.record)] {
             ensure!(
                 [
@@ -275,7 +350,8 @@ impl Want<'_> {
                     "kind",
                     "build",
                     "builder",
-                    "steps"
+                    "steps",
+                    "tests"
                 ]
                 .iter()
                 .all(|k| event[k] == doc[k]),

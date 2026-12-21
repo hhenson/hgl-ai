@@ -136,13 +136,29 @@ async fn both_build_versions_require_current_originals_for_the_build_and_run() {
         test_recipe: 7,
         packed: &Default::default(),
     };
-    let mut maker = built.body.clone();
+    let mut ask: Value = serde_json::from_str(include_str!(
+        "../../../contracts/builder/req.builder.run.v2.examples/ok/gate.json"
+    ))
+    .unwrap();
+    ask["env"]["about"] = json!(built.env.about);
+    for field in ["repo", "unit", "head", "id"] {
+        ask["body"][field] = built.body[field].clone();
+    }
+    ask["body"]["issue"] = json!(11);
+    ask["body"]["base"] = built.body["base_sha"].clone();
+    let mut build = built.body.clone();
+    build["asked"] = json!({"request":ask});
+    let mut maker = build.clone();
     maker["id"] = json!("20261220-070100-abcdef");
+    maker["asked"]["request"]["body"]["id"] = maker["id"].clone();
+    maker["asked"]["request"]["env"]["id"] = json!("original-ask");
     let mut original = run.clone();
     original["id"] = json!("20261220-070200-abcdef");
     original["build"] = maker["id"].clone();
     original["asked"]["event"]["build"] = maker["id"].clone();
+    original["asked"]["event"]["id"] = json!("original-event");
     built.body["reused"] = json!({"from":maker["id"],"host":maker["host"],"how":"pass"});
+    build["reused"] = built.body["reused"].clone();
     verdict.body["reused"] = json!({"from":original["id"],"host":original["host"],"how":"pass"});
     let mut restated = run.clone();
     restated["reused"] = verdict.body["reused"].clone();
@@ -153,7 +169,7 @@ async fn both_build_versions_require_current_originals_for_the_build_and_run() {
         for (who, kind, value) in [
             ("builder", "build", &maker),
             ("tester", "run", &original),
-            ("builder", "build", &built.body),
+            ("builder", "build", &build),
             ("tester", "run", &restated),
         ] {
             let name = format!("doc.{who}.{kind}.{}", value["id"].as_str().unwrap());
@@ -187,6 +203,13 @@ async fn both_build_versions_require_current_originals_for_the_build_and_run() {
                 want.verdict_state(&h, &built, &wrong).await.is_err(),
                 "{field}"
             );
+        }
+        for (writer, key, rev, value) in &mut records {
+            let mut bad = value.clone();
+            bad.as_object_mut().unwrap().remove("asked");
+            *rev = writer.doc_update(key, bad, *rev).await.unwrap();
+            assert!(want.verdict_state(&h, &built, &verdict).await.is_err());
+            *rev = writer.doc_update(key, value.clone(), *rev).await.unwrap();
         }
         let (writer, key, rev, mut value) = records.swap_remove(replaced);
         value["replaced"] = json!({"by":"20261220-080000-bbbbbb","override":"fresh"});
@@ -322,5 +345,84 @@ fn restart_refuses_positional_records_and_duplicate_requests() {
     for bad in [duplicate, positional, json!(["hgl-ai", state["asks"]])] {
         assert!(Queue::restore("hgl-ai", &bad).is_err());
         assert!(read_document("hgl-ai", &bad).is_err());
+    }
+}
+
+#[tokio::test]
+async fn nightly_selector_never_proves_a_gate_even_with_the_good_records() {
+    let mut built = Message::decode(
+        include_bytes!(
+            "../../../contracts/builder/evt.builder.built.v1.examples/ok/gate-pass-retried.json"
+        ),
+        Place::new("EVT", 1),
+    )
+    .unwrap();
+    let good = Message::decode(
+        include_bytes!(
+            "../../../contracts/tester/evt.tester.verdict.v1.examples/ok/gate-pass.json"
+        ),
+        Place::new("EVT", 2),
+    )
+    .unwrap();
+    let bad = Message::decode(
+        include_bytes!(
+            "../../../contracts/tester/evt.tester.verdict.v1.examples/bad/gate-nightly-trigger.json"
+        ),
+        Place::new("EVT", 3),
+    )
+    .unwrap();
+    let mut build: Value = serde_json::from_str(include_str!(
+        "../../../contracts/builder/doc.builder.build.v2.examples/ok/gate-pass-replaced.json"
+    ))
+    .unwrap();
+    let mut run: Value = serde_json::from_str(include_str!(
+        "../../../contracts/tester/doc.tester.run.v1.examples/ok/release-replaced.json"
+    ))
+    .unwrap();
+    build.as_object_mut().unwrap().remove("replaced");
+    run.as_object_mut().unwrap().remove("replaced");
+    built.env.id = run["asked"]["event"]["id"].as_str().unwrap().into();
+    let want = Want {
+        target: Target {
+            repo: "hgl-ai",
+            pr: 2420,
+            issue: 2420,
+            head: good.body["head"].as_str().unwrap(),
+            main: good.body["base_sha"].as_str().unwrap(),
+        },
+        unit: "builder",
+        tree: good.body["tree"].as_str().unwrap(),
+        platform: "linux-x86_64",
+        build_recipe: 41,
+        test_recipe: 7,
+        packed: &Default::default(),
+    };
+    let (hub, _) = MemoryHub::scripted();
+    let h = hub.connect("lander");
+    let test = hub.connect("tester");
+    let name = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
+    let mut rev = test.doc_create(&name, run.clone()).await.unwrap();
+    hub.connect("builder")
+        .doc_create(
+            &format!("doc.builder.build.{}", build["id"].as_str().unwrap()),
+            build,
+        )
+        .await
+        .unwrap();
+    want.verdict_state(&h, &built, &good).await.unwrap();
+    assert!(want.verdict_state(&h, &built, &bad).await.is_err());
+    for path in [
+        "/asked/event/worktree_trigger",
+        "/asked/event/id",
+        "/worktree_trigger",
+    ] {
+        let mut wrong = run.clone();
+        wrong["worktree_trigger"] = json!("full");
+        *wrong.pointer_mut(path).unwrap() = json!("nightly");
+        rev = test.doc_update(&name, wrong, rev).await.unwrap();
+        assert!(
+            want.verdict_state(&h, &built, &good).await.is_err(),
+            "{path}"
+        );
     }
 }
