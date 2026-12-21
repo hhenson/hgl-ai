@@ -1,0 +1,176 @@
+//! Dec 14 omits family_not_in on the two GPT-only paths (#2410, comment 104950).
+use super::*;
+use hgl_ai_lander::evidence::WriterConflict;
+
+fn sol_then_astra(peers: &mut Peers, first: &str, last: &str, effort: Option<&str>) -> Result<()> {
+    let sol = &mut peers.events[5];
+    sol.env.model = Some("gpt-6.2-sol".into());
+    sol.body["model"] = json!("gpt-6.2-sol");
+    sol.body["family"] = json!(first);
+    let mut astra = sol.clone();
+    astra.place.seq = 9;
+    astra.env.id = "final-review".into();
+    astra.env.account = Some("review-b".into());
+    astra.env.model = Some("gpt-6.3-astra".into());
+    astra.body["model"] = json!("gpt-6.3-astra");
+    astra.body["reviewer"]["role"] = json!("review-final");
+    astra.env.seat_parts = Some(serde_json::from_value(astra.body["reviewer"].clone())?);
+    astra.body["family"] = json!(last);
+    if let Some(value) = effort {
+        astra.body["receipt_effort"] = json!(value);
+    }
+    astra.body["receipt_checkout"]["request"] = json!(21);
+    peers.events.push(astra);
+    Ok(())
+}
+
+async fn dispatch(journal: &mut Journal, r: &Rig, peers: &Peers, through: u64) -> Result<()> {
+    journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &peers.gate(),
+            async || Ok(through),
+        )
+        .await
+}
+
+async fn landed_review(journal: &mut Journal, r: &Rig, hub: &dyn Hub) -> Result<Value> {
+    let id = journal.record().unwrap().landed_id();
+    journal.finish(&r.remote).await?;
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
+    Ok(hub.fetch(&id).await?.unwrap().body["review"].take())
+}
+
+#[tokio::test]
+async fn dispatch_names_writer_families_even_when_the_policy_omits_exclusions() -> Result<()> {
+    // Independent fixture families exercise the selectors on distinct seats.
+    for (first, last, effort, missing) in [
+        ("gpt", "gpt", Some("high"), Some("first")),
+        ("gpt", "test-final", Some("high"), Some("first")),
+        ("test-first", "gpt", Some("high"), Some("final")),
+        ("test-first", "test-final", None, Some("final")),
+        ("test-first", "test-final", Some("low"), Some("final")),
+        ("test-first", "test-final", Some("high"), None),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let r = Rig::new().await?;
+        let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+        let revision = hub
+            .connect("rules")
+            .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+            .await?;
+        let h = Arc::new(hub.connect("lander"));
+        let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+        journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+        let mut neon = peers.events[5].clone();
+        sol_then_astra(&mut peers, first, last, effort)?;
+        let result = dispatch(&mut journal, &r, &peers, 9).await;
+        let Some(stage) = missing else {
+            result?;
+            let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+            assert_eq!(review["path"], "sol-then-astra");
+            let stages = review["stages"].as_array().unwrap();
+            assert_eq!(stages.len(), 2);
+            for (row, seq, family) in [(&stages[0], 6, first), (&stages[1], 9, last)] {
+                assert_eq!(row["seq"], seq);
+                assert_eq!(row["family"], family);
+            }
+            continue;
+        };
+        let error = result.unwrap_err();
+        let refusal = error.to_string();
+        assert!(
+            refusal.contains(&format!("policy r{revision}")),
+            "{refusal}"
+        );
+        assert!(refusal.contains("gpt-only-complex"), "{refusal}");
+        assert!(refusal.contains(&format!("{stage} missing")), "{refusal}");
+        assert!(
+            refusal.contains("worker.review-final.demo.12 seq 9"),
+            "{refusal}"
+        );
+        if stage == "first" {
+            assert!(refusal.contains("worker.review.demo.12 seq 6"), "{refusal}");
+        }
+        let conflict = error.downcast_ref::<WriterConflict>();
+        if first == "gpt" || last == "gpt" {
+            assert_eq!(json!(conflict.unwrap()), json!({"wrote":["gpt"]}));
+            assert!(refusal.contains("writer families [gpt]"), "{refusal}");
+        } else {
+            assert!(conflict.is_none());
+            assert!(refusal.contains("effort"), "{refusal}");
+        }
+        assert!(journal.record().is_none());
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+
+        if first == "gpt" && last == "gpt" {
+            // Both refused originals remain in the prefix. An eligible
+            // alternative must still be able to take the Neon path.
+            neon.place.seq = 10;
+            neon.env.id = "alternative".into();
+            neon.env.account = Some("review-c".into());
+            neon.body["reviewer"]["role"] = json!("review-alt");
+            neon.env.seat_parts = Some(serde_json::from_value(neon.body["reviewer"].clone())?);
+            neon.body["receipt_checkout"]["request"] = json!(22);
+            peers.events.push(neon);
+            dispatch(&mut journal, &r, &peers, 10).await?;
+            let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+            assert_eq!(review["path"], "neon");
+            assert_eq!(review["stages"].as_array().unwrap().len(), 1);
+            assert_eq!(review["stages"][0]["seq"], 10);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn writer_family_finding_still_invalidates_earlier_neon_on_replay() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let mut neon = peers.events[5].clone();
+    let mut finding = neon.clone();
+    finding.place.seq = 9;
+    finding.env.id = "finding".into();
+    finding.env.account = Some("review-b".into());
+    finding.env.model = Some("gpt-6.2-sol".into());
+    finding.body["reviewer"]["role"] = json!("review-alt");
+    finding.env.seat_parts = Some(serde_json::from_value(finding.body["reviewer"].clone())?);
+    finding.body["model"] = json!("gpt-6.2-sol");
+    finding.body["family"] = json!("gpt");
+    finding.body["receipt_checkout"]["request"] = json!(21);
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    neon.place.seq = 10;
+    peers.events.extend([finding.clone(), neon.clone()]);
+    let error = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
+    assert!(error.downcast_ref::<WriterConflict>().is_none());
+    assert!(
+        error
+            .to_string()
+            .contains("seq 6 is not after finding seq 9"),
+        "{error}"
+    );
+    assert!(journal.record().is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+
+    neon.place.seq = 11;
+    neon.env.id = "fresh-neon".into();
+    neon.body["receipt_checkout"]["request"] = json!(22);
+    finding.place.seq = 12;
+    peers.events.extend([neon, finding]);
+    dispatch(&mut journal, &r, &peers, 12).await?;
+    let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+    assert_eq!(review["stages"][0]["seq"], 11);
+    Ok(())
+}
