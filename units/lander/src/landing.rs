@@ -109,12 +109,7 @@ impl Remotes {
             .fetch_ref_history(&self.mirror, &staged_ref, "refs/hgl/staged")
             .await?;
         let merge = match &staged {
-            Some(m)
-                if self.ws.parents_of(m).await? == [main, head]
-                    && self.ws.tree_of(m).await? == tree =>
-            {
-                m.clone()
-            }
+            Some(m) if self.matches_merge(m, main, head, &tree).await? => m.clone(),
             _ => {
                 let message = format!("Merge pull request #{pr}\n\nHead: {head}\nBase: {main}\n");
                 let merge = self
@@ -205,11 +200,22 @@ impl Remotes {
         Ok((new_mark, landed))
     }
 
+    pub(crate) async fn matches_merge(
+        &self,
+        merge: &str,
+        main: &str,
+        head: &str,
+        tree: &str,
+    ) -> Result<bool> {
+        ensure!(hub::is_head(merge), "invalid merge commit");
+        Ok(self.ws.parents_of(merge).await? == [main, head]
+            && self.ws.tree_of(merge).await? == tree)
+    }
+
     async fn verify_merge(&self, staged: &Staged) -> Result<()> {
         ensure!(
-            self.ws.parents_of(&staged.merge).await?
-                == [staged.main.as_str(), staged.head.as_str()]
-                && self.ws.tree_of(&staged.merge).await? == staged.tree,
+            self.matches_merge(&staged.merge, &staged.main, &staged.head, &staged.tree)
+                .await?,
             "staged merge changed"
         );
         Ok(())

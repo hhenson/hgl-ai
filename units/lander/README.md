@@ -22,9 +22,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   establish `Proof::Key`. The bridge owns the checkout stamp.
 - `crates/gh/src/tier.rs` supplies label precedence and prefix matching. Pair
   the task-bound comparison with a non-draft read for the same visit to the
-  head. A return requires a newer push (#2791). Check both rename paths from
-  Git against the assigned scope using `units/forge/src/adaptor/ready.rs`
-  path matching. Reopen the landing file on every check. The owner supplies
+  head. A return requires a newer push (#2791). Check the union of paths
+  from merge base to head and from current main to the verified staged tree.
+  Both names of a rename count for scope, tier and signoff. Scope matching
+  follows `units/forge/src/adaptor/ready.rs`. Reopen the landing file on every
+  check. The owner supplies
   `tier3_paths` explicitly, including an empty list. No small-fix discount.
   The Git mark guards against takeover. The service must hold the repository
   lease (#2480) through the final check and dispatch.

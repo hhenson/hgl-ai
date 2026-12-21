@@ -1,9 +1,9 @@
 //! Landing side of crates/gh/src/tier.rs. The comparison is local and
 //! complete. Path reductions await shared settings and count evidence.
 use crate::{
-    evidence::{Target, carry::comparison},
+    evidence::{Target, carry},
     git::parse_ls_remote_head,
-    landing::{MAIN, MARK, Remotes, pull_ref},
+    landing::{MAIN, MARK, Remotes, landing_ref, pull_ref},
     schema,
 };
 use anyhow::{Context, Result, ensure};
@@ -165,7 +165,7 @@ fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
 }
 
 impl Remotes {
-    async fn verify_target(&self, t: Target<'_>, mark: &str) -> Result<()> {
+    async fn verify_target(&self, t: Target<'_>, mark: &str) -> Result<String> {
         let pull = pull_ref(t.pr);
         let refs = self
             .ws
@@ -181,10 +181,31 @@ impl Remotes {
                 "landing ref moved or missing: {name}"
             );
         }
-        Ok(())
+        self.ws
+            .remote_ref(&self.mirror, &landing_ref(t.pr))
+            .await?
+            .context("missing staged merge")
     }
 
-    /// Call inside the repository lease, after fetching the two histories.
+    async fn landing_paths(&self, t: Target<'_>, merge: &str) -> Result<BTreeSet<String>> {
+        let (_, mut paths) = carry::comparison(&self.ws, t.main, t.head).await?;
+        let tree = self
+            .ws
+            .merge_tree(t.main, t.head)
+            .await?
+            .context("the head conflicts with main")?;
+        ensure!(
+            self.matches_merge(merge, t.main, t.head, &tree).await?,
+            "staged merge changed"
+        );
+        // Main can rename a file edited on the branch. Preserve the original
+        // name and include the edit's destination, excluding unrelated changes
+        // already present on main.
+        paths.extend(carry::files(&self.ws, t.main, &tree, false).await?);
+        Ok(paths)
+    }
+
+    /// Call inside the repository lease, after staging the merge.
     /// Supply the bound task's scope and unfiltered EVT history. Read the
     /// current EVT position independently from the source after checking Git.
     /// Reopen the root-owned file each time, including the final dispatch check.
@@ -207,15 +228,18 @@ impl Remotes {
             "invalid tier target"
         );
         let labels = facts::labels(t, events)?;
-        self.verify_target(t, mark).await?;
-        let (_, files) = comparison(&self.ws, t.main, t.head).await?;
+        let merge = self.verify_target(t, mark).await?;
+        let files = self.landing_paths(t, &merge).await?;
         check_scope(scope, &files)?;
         let text = std::fs::read_to_string(settings).context("cannot read landing settings")?;
         let settings =
             toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
         let gate = Gate::read(&settings, t.repo)?;
         let result = gate.assess(&files, &labels)?;
-        self.verify_target(t, mark).await?;
+        ensure!(
+            self.verify_target(t, mark).await? == merge,
+            "staged merge moved"
+        );
         // A gapless prefix alone cannot reveal an omitted final risk change.
         // Include redeliveries in coverage even though only originals count.
         let through = events

@@ -350,3 +350,6 @@ tiers.3.review_receipt = true
     }
     Ok(())
 }
+
+#[path = "tier/merge.rs"]
+mod merge;

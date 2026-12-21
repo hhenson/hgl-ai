@@ -5,7 +5,16 @@ use anyhow::{Result, ensure};
 use hgl_ai_kit::hub::is_head;
 use std::collections::BTreeSet;
 
-async fn files(ws: &GitWorkspace, base: &str, to: &str, removed: bool) -> Result<BTreeSet<String>> {
+pub(crate) async fn files(
+    ws: &GitWorkspace,
+    base: &str,
+    to: &str,
+    removed: bool,
+) -> Result<BTreeSet<String>> {
+    ensure!(
+        is_head(base) && is_head(to),
+        "invalid Git comparison endpoints"
+    );
     // A rename contributes both names, even when only the old path is sensitive.
     let mut args = vec![
         "diff",
