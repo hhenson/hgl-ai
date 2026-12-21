@@ -215,15 +215,18 @@ pub(crate) struct Current<'a> {
 
 impl Current<'_> {
     fn interrupt(&mut self, stamp: &Stamp) {
-        // A contradictory snapshot cannot establish the next visit. A
-        // visit with a read or a named task now needs a distinct push.
-        if self.read.is_some() || self.issue.is_some() || self.push_issue.is_some() {
-            self.awaiting_push = true;
-        } else if stamp.issue.is_none() && matches!(stamp.change, Change::Read(_)) {
-            // A provisional unbound comparison can still get its first
-            // read after an unbound read of an earlier head.
+        // A provisional unbound comparison can still get its first
+        // read after an unbound read of an earlier head. A binding
+        // on either side of the contradiction rules this out.
+        if matches!(stamp.change, Change::Read(_))
+            && stamp.issue.is_none()
+            && self.read.is_none()
+            && self.issue.is_none()
+            && self.push_issue.is_none()
+        {
             return;
         }
+        self.awaiting_push = true;
         self.comparison = None;
         self.read = None;
         self.labels = None;
@@ -338,10 +341,14 @@ impl Pull {
                 _ => None,
             };
             if push.is_some_and(|n| n < last_push || (moving && n == last_push)) {
-                // ID replays were removed before this fold. A new snapshot
-                // on another head still contradicts the current visit.
+                // ID replays were removed before this fold. A distinct
+                // stale update makes even a same-head read ambiguous.
+                // It cannot replace the comparison selected for this SHA.
+                pending_read = None;
                 if stamp.head.as_ref() != c.head {
                     c.interrupt(stamp);
+                } else {
+                    c.read = None;
                 }
                 continue;
             }

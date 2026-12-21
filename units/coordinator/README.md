@@ -71,7 +71,9 @@ binding. A new push to the same SHA needs a fresh draft read. After a
 move, a read for the returning head can precede the push that proves
 the return. A different observed head interrupts that read. After the
 return, a new contradictory snapshot suspends the visit until a distinct
-push. A replay of the original event ID leaves it intact. The read,
+push, even when the return push was unbound. A stale push update with a
+new ID invalidates earlier draft reads but cannot replace the selected
+paths. Replaying the original event ID leaves the visit intact. The read,
 push and selected comparison must agree on any named task before binding.
 Only the selected comparison keeps its paths. If a skipped push makes a
 supplement stale, the coordinator recovers the earlier comparison at its

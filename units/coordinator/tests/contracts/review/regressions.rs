@@ -72,8 +72,15 @@ async fn newer_push_back_to_a_retires_b_and_requires_fresh_a_proof() {
     play(&ctx, &ready(18, HEAD, None)).await;
     let skipped = pr(12, "opened-with-files", HEAD, Some(12));
     play(&ctx, &skipped).await;
+    // Unlike the replay at 15, the distinct B update at 16 requires
+    // a new push before A can be considered again.
+    assert!(one(&ctx).await.choice.unwrap_err().contains("new push"));
+    let mut confirm = pr(19, "synchronized", HEAD, None);
+    confirm.body["push"] = json!(79);
+    play(&ctx, &confirm).await;
+    play(&ctx, &ready(20, HEAD, None)).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("comparison"));
-    play(&ctx, &pr(19, "opened-with-files", HEAD, Some(12))).await;
+    play(&ctx, &pr(21, "opened-with-files", HEAD, Some(12))).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("draft"));
 }
 

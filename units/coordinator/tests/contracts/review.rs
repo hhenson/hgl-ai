@@ -226,14 +226,21 @@ async fn a_push_supersedes_the_step_and_old_evidence_cannot_reopen_it() {
         assert_eq!(one(&ctx).await.trigger, 7);
     }
     play(&ctx, &ready(10, NEXT, Some(40))).await;
+    // The bound read at 9 is a new contradictory observation. Another
+    // push must confirm NEXT before its comparison can qualify.
+    assert!(one(&ctx).await.choice.unwrap_err().contains("new push"));
+    let mut confirmed = pr(11, "synchronized", NEXT, Some(12));
+    confirmed.body["push"] = json!(78);
+    play(&ctx, &confirmed).await;
+    play(&ctx, &ready(12, NEXT, Some(40))).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("comparison"));
-    let mut moved = pr(11, "opened-with-files", NEXT, Some(12));
+    let mut moved = pr(13, "opened-with-files", NEXT, Some(12));
     moved.body["files"] = json!(["sensitive/gate.rs", "design/card"]);
     play(&ctx, &moved).await;
-    play(&ctx, &pr(12, "read", NEXT, None)).await;
-    play(&ctx, &pr(13, "unlabelled", NEXT, None)).await;
+    play(&ctx, &pr(14, "read", NEXT, None)).await;
+    play(&ctx, &pr(15, "unlabelled", NEXT, None)).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("writer"));
-    let mut second = writer(14);
+    let mut second = writer(16);
     second.body["id"] = json!("20261220T090000Z-next");
     second.body["start_head"] = json!(HEAD);
     second.body["end_head"] = json!(NEXT);
@@ -246,15 +253,15 @@ async fn a_push_supersedes_the_step_and_old_evidence_cannot_reopen_it() {
     assert_eq!(c.assessment.bar, Some(Bar::Architect));
     assert!(c.assessment.review_receipt);
     assert_eq!(c.writers, ["one".into(), "two".into()].into());
-    let mut close = pr(15, "opened", NEXT, None);
+    let mut close = pr(17, "opened", NEXT, None);
     close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
     play(&ctx, &close).await;
     let count = p.hub.stored().len();
     for m in [
         &sync,
         &moved,
-        &ready(16, NEXT, None),
-        &pr(17, "opened-with-files", NEXT, Some(12)),
+        &ready(18, NEXT, None),
+        &pr(19, "opened-with-files", NEXT, Some(12)),
         &old,
         &first,
     ] {
@@ -541,3 +548,6 @@ mod regressions;
 
 #[path = "review/reconciliation.rs"]
 mod reconciliation;
+
+#[path = "review/visits.rs"]
+mod visits;

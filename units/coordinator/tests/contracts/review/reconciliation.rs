@@ -172,13 +172,13 @@ async fn interrupted_part_deletion_resumes_on_a_frozen_stage() {
     assert!(one(&ctx).await.choice.is_ok());
 }
 
-fn bound_push(seq: u64, head: &str, push: u64) -> Message {
+pub(super) fn bound_push(seq: u64, head: &str, push: u64) -> Message {
     let mut m = sync(seq, head, push);
     m.env.about.as_mut().unwrap().issue = Some(12);
     m
 }
 
-fn read_a(seq: u64) -> Message {
+pub(super) fn read_a(seq: u64) -> Message {
     let mut m = pr(seq, "read", HEAD, Some(12));
     m.body["unresolved"] = json!(0);
     m
@@ -322,7 +322,7 @@ async fn returning_push_and_pending_read_must_agree_on_the_task() {
     }
 }
 
-fn tier_two(seq: u64, head: &str) -> Message {
+pub(super) fn tier_two(seq: u64, head: &str) -> Message {
     let mut m = pr(seq, "labelled", head, Some(12));
     m.body["names"] = json!(["tier-2"]);
     m
