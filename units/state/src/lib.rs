@@ -387,8 +387,21 @@ fn admitted_notes(
     Some(notes)
 }
 
-// The old seat name and v3 seat parts are separate identifiers. A turn
-// can supply both, but only like representations can be compared.
+fn directed(kind: &str) -> bool {
+    matches!(
+        kind,
+        "review" | "signoff" | "assign" | "sendback" | "debug" | "write-tests" | "pin"
+    )
+}
+
+// A control seat's name is also its legacy address. Never parse the
+// written names of workers or topics to infer their parts.
+fn control_name(parts: &Value) -> Option<&str> {
+    parts["name"]
+        .as_str()
+        .filter(|_| parts["kind"] == "control")
+}
+
 #[derive(Default)]
 struct Recipient {
     name: Option<String>,
@@ -410,8 +423,12 @@ impl Recipient {
             }
             (to.as_str().or(legacy), seat)
         };
+        let control = control_name(parts);
+        if name.zip(control).is_some_and(|(a, b)| a != b) {
+            return None;
+        }
         Some(Self {
-            name: name.map(str::to_owned),
+            name: name.or(control).map(str::to_owned),
             parts: parts.is_object().then(|| fleet::address(parts)),
         })
     }
@@ -491,7 +508,8 @@ impl Picture {
             {
                 return None;
             }
-            if matches!(text(&note["kind"]), "assign" | "sendback" | "") {
+            let kind = text(&note["kind"]);
+            if kind.is_empty() || directed(kind) {
                 let recipient = Recipient::read(e, note)?;
                 if self
                     .recipients
@@ -535,7 +553,8 @@ impl Picture {
             if let Some(seq) = note["seq"].as_u64() {
                 self.note_places.insert(seq, id.into());
             }
-            if matches!(text(&note["kind"]), "assign" | "sendback" | "")
+            let kind = text(&note["kind"]);
+            if (kind.is_empty() || directed(kind))
                 && let Some(recipient) = Recipient::read(e, note)
             {
                 let known = self.recipients.entry(id.into()).or_default();
@@ -635,13 +654,6 @@ impl Picture {
         {
             tasks.insert(t);
         }
-        if let (Some(key), Some(old)) = (pr, previous)
-            && !tasks.contains(&old)
-            && self.table.open_owner(&key).as_ref() != Some(&old)
-            && let Some(work) = self.work.get_mut(&old)
-        {
-            work.relink(&old, e, &self.fleet, &self.table, &mut changes);
-        }
         // A completion need only name the work. The earlier progress
         // or start already associated it with the task.
         match e.kind {
@@ -671,6 +683,20 @@ impl Picture {
                 }
             }
             _ => {}
+        }
+        // A replacement can settle another PR by build ID alone. Refresh
+        // its gate and any displaced owner without attributing the event
+        // itself to those tasks.
+        let refresh: BTreeSet<_> = changes
+            .iter()
+            .filter(|(k, _)| k.starts_with("doc.state.pr."))
+            .filter_map(|(_, doc)| Task::read(&doc["task"]))
+            .chain(previous)
+            .collect();
+        for t in refresh.difference(&tasks) {
+            if let Some(work) = self.work.get_mut(t) {
+                work.refresh_pr(t, e, &self.fleet, &self.table, &mut changes);
+            }
         }
         for t in tasks {
             let work = self.work.entry(t.clone()).or_default();

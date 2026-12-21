@@ -90,7 +90,11 @@ impl Heads {
         {
             self.unmerged.remove(key);
         }
-        self.seen.insert(head);
+        // A close can be the first observation of this head. It does
+        // not imply we already folded its opening or comparison.
+        if action != "pull-request-closed" {
+            self.seen.insert(head);
+        }
         self.current.insert(key.clone(), h.into());
         true
     }
@@ -180,7 +184,7 @@ impl Table {
             _ => history,
         }
     }
-    pub fn task_prs(&self, t: &Task) -> Option<Value> {
+    pub fn task_pr(&self, t: &Task) -> Option<&Value> {
         self.rows
             .iter()
             .filter(|(key, r)| {
@@ -188,7 +192,7 @@ impl Table {
             })
             .map(|(_, r)| r)
             .max_by_key(|r| r.opened)
-            .map(|r| pick(&r.doc, &["number", "head"]))
+            .map(|r| &r.doc)
     }
     // Historical reviews still belong to the task. Only the current PR
     // and head can change its review and landing state.
@@ -204,7 +208,7 @@ impl Table {
             return true;
         };
         e.head().is_none_or(|h| row.doc["head"] == h)
-            && self.task_prs(t).is_some_and(|pr| pr["number"] == key.1)
+            && self.task_pr(t).is_some_and(|pr| pr["number"] == key.1)
     }
     pub fn fold(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
@@ -361,6 +365,18 @@ impl Table {
         historical.or(task)
     }
 }
+// Only these results have enough information for the PR gate to
+// reconcile different work IDs for the same platform and base.
+pub(super) fn gate_result(e: &Event) -> bool {
+    let b = e.b;
+    b["purpose"] == "gate"
+        && (e.unit != "tester" || b["kind"] == "release")
+        && b["base_sha"].is_string()
+        && matches!(text(&b["arch"]), "aarch64" | "arm64" | "x86_64")
+        && matches!(text(&b["platform"]), "linux" | "macos" | "windows")
+        && e.head().is_some()
+        && e.pr().is_some()
+}
 impl Row {
     fn judge(&mut self, e: &Event) {
         let b = e.b;
@@ -403,20 +419,10 @@ impl Row {
         let b = e.b;
         let test = e.unit == "tester";
         let id = b["reused"].get("from").unwrap_or(&b["id"]);
-        if b["purpose"] != "gate"
-            || (test && b["kind"] != "release")
-            || replaced.contains(id)
-            || replaced.contains(&b["build"])
-            || !b["base_sha"].is_string()
-        {
+        if !gate_result(e) || replaced.contains(id) || replaced.contains(&b["build"]) {
             return;
         }
         let main = &b["base_sha"];
-        if !matches!(text(&b["arch"]), "aarch64" | "arm64" | "x86_64")
-            || !matches!(text(&b["platform"]), "linux" | "macos" | "windows")
-        {
-            return;
-        }
         let platform = format!(
             "{}-{}",
             text(&b["platform"]),

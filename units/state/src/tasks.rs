@@ -115,6 +115,7 @@ enum Wait {
         ask: Option<String>,
         pr: Option<u64>,
     },
+    Gate,
     Ready,
     Owner,
     Landing,
@@ -127,7 +128,7 @@ pub(super) struct Work {
     pending: BTreeMap<u64, Assignment>,
     pub(super) evidence: Admissions,
     closed_through: u64,
-    started: BTreeSet<String>,
+    retired_notes: BTreeSet<String>,
     sendbacks: BTreeSet<String>,
     closed_notes: BTreeSet<u64>,
     turns: BTreeMap<String, (String, String)>,
@@ -169,9 +170,6 @@ impl Work {
     fn note(&mut self, n: &Value, kind: &str, seat: &str, decision: bool, stamp: &str) {
         let id = text(&n["id"]);
         let evidence = self.evidence.entry(id.into()).or_default();
-        if !decision {
-            self.started.insert(id.into());
-        }
         if decision || evidence.seat.is_empty() {
             evidence.seat = seat.into();
         }
@@ -271,7 +269,7 @@ impl Work {
             .insert(key, (on.into(), single_line(detail, 200)));
     }
     fn await_turn(&mut self, kind: &str, id: &str, seat: &str) {
-        if self.started.contains(id) {
+        if self.retired_notes.contains(id) {
             return;
         }
         let key = Wait::Note(id.into(), seat.into());
@@ -283,7 +281,7 @@ impl Work {
         }
     }
     fn retire_note(&mut self, id: &str) {
-        self.started.insert(id.into());
+        self.retired_notes.insert(id.into());
         self.waiting
             .retain(|k, _| !matches!(k,Wait::Note(note,_) if note==id));
     }
@@ -312,7 +310,7 @@ impl Work {
             "unblock" => {
                 self.waiting.remove(&Wait::Owner);
             }
-            "review" | "signoff" | "assign" | "sendback" | "debug" | "write-tests" | "pin" => {
+            action if directed(action) => {
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
@@ -341,6 +339,7 @@ impl Work {
             let recipient = n["to"]
                 .as_str()
                 .or(e.msg.env.seat.as_deref())
+                .or_else(|| control_name(&b["seat"]))
                 .unwrap_or(&seat);
             self.retire_note(text(&n["id"]));
             self.note(n, text(&n["kind"]), recipient, false, &e.stamp);
@@ -457,7 +456,19 @@ impl Work {
                 }
                 self.await_turn(kind, text(&b["note"]), &fleet::address(&b["seat"]));
             }
-            "evt.bridge.note" if b["state"] == "ended" => self.retire_note(text(&b["note"])),
+            "evt.bridge.note" if b["state"] == "ended" => {
+                let id = text(&b["note"]);
+                match text(&b["end"]) {
+                    "drop" => self.retire_note(id),
+                    "move" => {
+                        self.waiting
+                            .remove(&Wait::Note(id.into(), fleet::address(&b["seat"])));
+                    }
+                    // The bridge publishes end=turn before the turn starts.
+                    // Only the admission itself retires the wait.
+                    _ => {}
+                }
+            }
             "evt.roles.ready" => {
                 self.fixing = false;
                 self.wait(Wait::Ready, "review", "");
@@ -556,7 +567,7 @@ impl Work {
                     }
                     _ => true,
                 });
-                if current && e.kind.ends_with("not_run") {
+                if current && e.kind.ends_with("not_run") && !pipeline::gate_result(e) {
                     let key = Wait::Work {
                         unit: e.unit.into(),
                         id: text(&b["id"]).into(),
@@ -617,9 +628,17 @@ impl Work {
         ("QUEUED", "", "")
     }
     fn update_pr(&mut self, t: &Task, table: &Table) -> bool {
-        let pr = table.task_prs(t);
+        let current = table.task_pr(t);
+        // The PR fold already handles replacement, held bases and fresh
+        // attempts with new IDs. Follow its active platform even on the
+        // same PR and head, independently of non-gate work waits.
+        let previous = self.waiting.remove(&Wait::Gate);
+        if let Some(item) = current.and_then(|pr| rows(&pr["waits"]["platforms"]).first()) {
+            self.wait(Wait::Gate, text(&item["work"]), text(&item["reason"]));
+        }
+        let pr = current.map(|doc| pick(doc, &["number", "head"]));
         if self.row.get("pr") == pr.as_ref() {
-            return false;
+            return previous.as_ref() != self.waiting.get(&Wait::Gate);
         }
         if self.row["pr"].is_object() {
             self.landing = false;
@@ -636,9 +655,9 @@ impl Work {
         }
         true
     }
-    // The old owner loses a PR and its waits, but receives none of the
-    // new owner's NOTE, worker or assignment effects.
-    pub fn relink(
+    // Refresh just the PR link and waits, without applying NOTE,
+    // worker or assignment effects from another task.
+    pub fn refresh_pr(
         &mut self,
         t: &Task,
         e: &Event,

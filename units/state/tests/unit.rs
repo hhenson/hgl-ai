@@ -731,6 +731,8 @@ async fn ready_and_sendback_change_the_active_turn_including_control_work() {
         let p = Projector::default();
         let mut turn = example("evt.bridge.turn.v2", "started");
         if control {
+            turn["env"]["seat"] = json!("controller");
+            turn["env"]["role"] = json!("controller");
             turn["body"]["role"] = json!("controller");
             turn["body"]["seat"] = json!({"kind":"control","name":"controller"});
             turn["body"].as_object_mut().unwrap().remove("binding");
@@ -3346,5 +3348,187 @@ async fn worker_recipient_conflict_compares_declared_parts_in_both_orders() {
         let task = get(&c, "task.demo.12").await;
         assert!(task["pending"][0].get("in_flight").is_none());
         assert!(task.get("waits").is_none());
+    }
+}
+
+#[tokio::test]
+async fn first_opening_with_files_after_close_preserves_intervening_ready() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let a = "a".repeat(40);
+    apply(&p, &c, close_at(&a), 1).await;
+    apply(&p, &c, forge_pr_at("opened-with-files", &a), 2).await;
+    apply(&p, &c, ready_for(17, &a), 3).await;
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, forge_pr_at("read", &a), 4).await;
+        let task = get(&c, "task.demo.17").await;
+        assert_eq!(task["pr"]["head"], a);
+        assert_eq!(task["state"]["for"], "review");
+    }
+}
+
+async fn directed_note_conflict(kind: &str, turn: Value, wrong: &str, right: &str) {
+    for reverse in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut decision = decision(kind, 115923);
+        decision["body"]["note"]["id"] = turn["body"]["notes"][0]["id"].clone();
+        decision["body"]["to"] = json!(right);
+        let mut conflict = decision.clone();
+        conflict["body"]["to"] = json!(wrong);
+        let (first, second, valid) = if reverse {
+            (turn.clone(), conflict, decision)
+        } else {
+            let mut valid = turn.clone();
+            if kind == "assign" {
+                valid["body"]["seat"]["name"] = json!(wrong);
+            } else {
+                valid["body"]["trigger"][0]["to"] = json!(wrong);
+            }
+            (conflict, turn.clone(), valid)
+        };
+        apply(&p, &c, first, 1).await;
+        if reverse && kind == "assign" {
+            assert_eq!(get(&c, "task.demo.12").await["pending"][0]["seat"], right);
+        }
+        let before = picture(&c).await;
+        for handler in [&p, &Projector::default()] {
+            assert!(
+                matches!(handler.handle(&c, &msg(second.clone(), 2)).await,
+                Handled::Refused(reason) if reason.contains("NOTE")),
+                "{kind}, reverse={reverse}"
+            );
+            assert_eq!(picture(&c).await, before);
+        }
+        apply(&Projector::default(), &c, valid, 2).await;
+        let task = get(&c, "task.demo.12").await;
+        assert!(task["pending"][0].get("in_flight").is_none());
+        assert!(task.get("waits").is_none());
+    }
+}
+
+#[tokio::test]
+async fn directed_note_checks_control_name_without_legacy_fields() {
+    let mut start = example("evt.bridge.turn.v2", "started");
+    start["env"].as_object_mut().unwrap().remove("seat");
+    start["env"].as_object_mut().unwrap().remove("role");
+    let body = &mut start["body"];
+    for key in ["binding", "note", "account", "start_head"] {
+        body.as_object_mut().unwrap().remove(key);
+    }
+    body["seat"] = json!({"kind":"control","name":"designer"});
+    body["role"] = json!("designer");
+    body["can_write"] = json!(false);
+    directed_note_conflict("assign", start, "controller", "designer").await;
+}
+
+#[tokio::test]
+async fn directed_note_checks_review_and_signoff_recipients() {
+    for kind in ["review", "signoff"] {
+        let mut turn = example("evt.bridge.turn.v2", "ended");
+        turn["body"]["seat"]["role"] = json!("review");
+        turn["body"]["role"] = json!("reviewer");
+        turn["body"]["notes"][0]["kind"] = json!(kind);
+        turn["body"]["trigger"][0]["kind"] = json!(kind);
+        directed_note_conflict(kind, turn, "seat-b", "seat-a").await;
+    }
+}
+
+#[tokio::test]
+async fn moved_note_can_wait_for_its_destination() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let moved = example("evt.bridge.note.v1", "ended-move");
+    let mut taken = moved.clone();
+    taken["body"]["state"] = json!("taken");
+    taken["body"].as_object_mut().unwrap().remove("end");
+    taken["body"]["seat"] = taken["body"]
+        .as_object_mut()
+        .unwrap()
+        .remove("moved_to")
+        .unwrap();
+    apply(&p, &c, moved, 1).await;
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, taken.clone(), 2).await;
+        let task = get(&c, "task.demo.16").await;
+        assert_eq!(task["state"]["for"], "turn");
+        assert_eq!(task["state"]["detail"], "build");
+    }
+}
+
+#[tokio::test]
+async fn turn_notice_keeps_wait_until_admission() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let start = example("evt.bridge.turn.v2", "started");
+    let mut notice = example("evt.bridge.note.v1", "taken");
+    notice["body"]["kind"] = json!("note.assign");
+    notice["body"]["seat"] = start["body"]["seat"].clone();
+    notice["body"]["note"] = start["body"]["notes"][0]["id"].clone();
+    apply(&p, &c, notice.clone(), 1).await;
+    notice["body"]["state"] = json!("ended");
+    notice["body"]["end"] = json!("turn");
+    notice["body"]["turn"] = start["body"]["id"].clone();
+    apply(&p, &c, notice, 2).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_eq!(task["state"]["for"], "turn");
+    assert_eq!(task["state"]["place"], 1);
+    apply(&Projector::default(), &c, start, 3).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+    assert!(
+        get(&c, "timeline.demo.12").await["rows"][1]
+            .get("change")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn matching_gate_result_settles_wait_with_distinct_work_id() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let b = "b".repeat(40);
+    apply(&p, &c, ready_for(17, &"a".repeat(40)), 1).await;
+    let push = forge_pr_at("synchronized", &b);
+    let mut blocked = example("evt.builder.not_run.v1", "no-builder");
+    let mut pass = example("evt.builder.built.v1", "gate-pass-fresh");
+    pass["body"].as_object_mut().unwrap().remove("replaces");
+    blocked["body"]["base_sha"] = pass["body"]["base_sha"].clone();
+    for item in [&mut blocked, &mut pass] {
+        item["env"]["about"] = push["env"]["about"].clone();
+        item["body"]["repo"] = json!("demo");
+        item["body"]["head"] = json!(b);
+    }
+    apply(&p, &c, push, 2).await;
+    apply(&p, &c, blocked, 3).await;
+    apply(&p, &c, pass.clone(), 4).await;
+    assert_eq!(get(&c, "task.demo.17").await["state"]["for"], "build");
+    pass["body"]["arch"] = json!("aarch64");
+    pass["body"]["id"] = json!("20261218-172959-aaaaaa");
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, pass.clone(), 5).await;
+        assert!(get(&c, "pr.demo.18").await.get("waits").is_none());
+        assert_eq!(get(&c, "task.demo.17").await["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn matching_gate_replacement_without_a_pr_refreshes_the_task() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut blocked = example("evt.builder.not_run.v1", "no-builder");
+    let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
+    blocked["body"]["base_sha"] = replacement["body"]["base_sha"].clone();
+    blocked["env"]["about"]["issue"] = json!(17);
+    replacement["body"]["replaces"] = blocked["body"]["id"].clone();
+    replacement["env"]["about"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pr");
+    apply(&p, &c, blocked, 1).await;
+    assert_eq!(get(&c, "task.hgl-ai.17").await["state"]["for"], "build");
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, replacement.clone(), 2).await;
+        assert!(get(&c, "pr.hgl-ai.2420").await.get("waits").is_none());
+        assert_eq!(get(&c, "task.hgl-ai.17").await["state"]["name"], "QUEUED");
     }
 }
