@@ -37,6 +37,10 @@ pub struct Plan {
     pub superseded_runs: Set<String>,
     pub retries: Map<String, String>,
     pub retried: Map<String, String>,
+    // An artifact retry may finish after a newer producer attempt. Keep
+    // its dispatch order until the first result establishes its identity.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub build_dispatches: Map<String, u64>,
     // Gate and Ready retries are not landed artifacts. Track their exact
     // dispatches and terminal events separately from the artifact index.
     #[serde(skip_serializing_if = "Map::is_empty")]
@@ -288,8 +292,9 @@ impl Plan {
                         self.waiting.remove(id);
                     }
                 }
-                // Redelivering an old result must not promote it over a later attempt.
-                let seq = self.builds.get(id).map_or(self.seq, |a| a.seq);
+                // Preserve order across both late replies and redelivery.
+                let seq = self.build_dispatches.remove(id).unwrap_or(self.seq);
+                let seq = self.builds.get(id).map_or(seq, |a| a.seq);
                 self.builds
                     .insert(id.into(), Artifact::from_summary(b, seq));
             }
@@ -375,6 +380,15 @@ impl Plan {
                     && explicit.map_or(a.without.is_empty(), |wanted| *id == wanted)
             })
             .max_by_key(|(_, a)| a.seq)
+    }
+
+    pub(crate) fn pinned_build(&self, id: &str) -> bool {
+        self.asks.values().any(|r| {
+            r.signed
+                .as_ref()
+                .is_some_and(|s| s.order.operation.build == id)
+                || r.builds.values().any(|build| build == id)
+        })
     }
 
     pub(crate) fn wanted_builds(&self) -> Set<String> {
@@ -955,13 +969,7 @@ impl Proof<'_> {
                 .context("superseded test")?
         };
         ensure!(
-            p.wanted_builds().contains(build)
-                || p.asks.values().any(|r| {
-                    r.signed
-                        .as_ref()
-                        .is_some_and(|s| s.order.operation.build == build)
-                        || r.builds.values().any(|b| b == build)
-                }),
+            p.wanted_builds().contains(build) || p.pinned_build(build),
             "superseded artifact"
         );
         let err = self

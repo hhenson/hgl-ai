@@ -3105,63 +3105,110 @@ async fn retry_without_install(f: &Fleet, expected: &str, next: &str) {
 
 #[tokio::test(start_paused = true)]
 async fn waiting_for_repack_follows_a_second_replacement_of_the_historical_input() {
-    for discover_first in [true, false] {
-        let (f, running) = memory().await;
-        let (mut pass, mut missing) = hold_historical_package(&f, DEPLOY_BUILD).await;
-        let p = f.tick().await;
-        assert_eq!(p.flight.as_ref().unwrap().op().unit, "tester");
-        f.apply(&p, &Fake::new(false)).await.unwrap();
-        let p = f.tick().await;
-        assert!(p.flight.is_none() && p.retries.is_empty());
-        assert!(p.waiting.contains_key(PACKAGE));
+    second_replacement(ConcurrentRetry::Undiscovered).await;
+    second_replacement(ConcurrentRetry::FailsBeforePass).await;
+}
 
-        let prior = pass["id"].as_str().unwrap();
-        let fresh = "20261218-191004-abcdef";
-        let builder = f.hub("builder");
-        let key = format!("doc.builder.build.{prior}");
-        let mut d = builder.doc_get(&key).await.unwrap().unwrap();
-        d.value["replaced"] = json!({"by":fresh,"override":"01JFHC00000000000000000021"});
-        builder.doc_update(&key, d.value, d.revision).await.unwrap();
-        if discover_first {
-            let p = f.tick().await;
-            assert!(p.flight.is_none());
-            assert_eq!(p.retries.keys().collect::<Vec<_>>(), [prior]);
-            retry_without_install(&f, prior, "20261218-191005-abcdef").await;
-        }
-        // The producer's fresh attempt is independent of deploy's again chain.
-        missing["id"] = json!(fresh);
-        f.publish("builder", "not_run", missing.clone()).await;
-        let retry = "20261218-191006-abcdef";
-        retry_without_install(&f, fresh, retry).await;
-        assert!(f.tick().await.flight.is_none());
-        assert!(
-            f.opts
-                .recover(f.hub("operator"), PACKAGE, "early")
-                .await
-                .is_err()
-        );
-        missing["id"] = json!(retry);
-        f.publish("builder", "not_run", missing).await;
-        let current = "20261218-191007-abcdef";
-        retry_without_install(&f, retry, current).await;
-        if discover_first {
-            // An ordinary failure on the concurrent dispatch must stay terminal.
-            let mut failed = pass.clone();
-            failed["id"] = json!("20261218-191005-abcdef");
-            failed["status"] = json!("fail");
-            f.result(failed).await;
-            let p = f.tick().await;
-            assert!(p.retries.is_empty() && p.flight.is_none());
-        }
-        pass["id"] = json!(current);
-        f.result(pass).await;
+#[tokio::test(start_paused = true)]
+async fn a_late_retry_failure_cannot_displace_the_passing_fresh_input() {
+    second_replacement(ConcurrentRetry::FailsAfterPass).await;
+    second_replacement(ConcurrentRetry::NotRunAfterPass).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_not_run_retires_the_queued_historical_input_before_dispatch() {
+    second_replacement(ConcurrentRetry::Queued).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConcurrentRetry {
+    Undiscovered,
+    Queued,
+    FailsBeforePass,
+    FailsAfterPass,
+    NotRunAfterPass,
+}
+
+async fn second_replacement(concurrent: ConcurrentRetry) {
+    let (f, running) = memory().await;
+    let (mut pass, mut missing) = hold_historical_package(&f, DEPLOY_BUILD).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().unit, "tester");
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.retries.is_empty());
+    assert!(p.waiting.contains_key(PACKAGE));
+
+    let prior = pass["id"].as_str().unwrap();
+    let fresh = "20261218-191004-abcdef";
+    let builder = f.hub("builder");
+    let key = format!("doc.builder.build.{prior}");
+    let mut d = builder.doc_get(&key).await.unwrap().unwrap();
+    d.value["replaced"] = json!({"by":fresh,"override":"01JFHC00000000000000000021"});
+    builder.doc_update(&key, d.value, d.revision).await.unwrap();
+    if concurrent != ConcurrentRetry::Undiscovered {
         let p = f.tick().await;
-        assert!(p.flight.is_none() && p.retries.is_empty());
-        assert!(p.waiting.contains_key(PACKAGE));
-        assert_eq!(f.report().await["units"]["release"]["build"], BASE);
-        repack_historical_input(&f, current).await;
-        running.stop().await.unwrap();
+        assert!(p.flight.is_none());
+        assert_eq!(p.retries.keys().collect::<Vec<_>>(), [prior]);
     }
+    let older = "20261218-191005-abcdef";
+    if !matches!(
+        concurrent,
+        ConcurrentRetry::Undiscovered | ConcurrentRetry::Queued
+    ) {
+        retry_without_install(&f, prior, older).await;
+    }
+    // The producer's fresh attempt is independent of deploy's again chain.
+    missing["id"] = json!(fresh);
+    f.publish("builder", "not_run", missing.clone()).await;
+    let retry = "20261218-191006-abcdef";
+    retry_without_install(&f, fresh, retry).await;
+    assert!(f.tick().await.flight.is_none());
+    assert!(
+        f.opts
+            .recover(f.hub("operator"), PACKAGE, "early")
+            .await
+            .is_err()
+    );
+    missing["id"] = json!(retry);
+    f.publish("builder", "not_run", missing.clone()).await;
+    let current = "20261218-191007-abcdef";
+    retry_without_install(&f, retry, current).await;
+    let mut failed = pass.clone();
+    failed["id"] = json!(older);
+    failed["status"] = json!("fail");
+    if concurrent == ConcurrentRetry::FailsBeforePass {
+        // An ordinary failure on the concurrent dispatch must stay terminal.
+        f.result(failed.clone()).await;
+        let p = f.tick().await;
+        assert!(p.retries.is_empty() && p.flight.is_none());
+    }
+    pass["id"] = json!(current);
+    f.result(pass).await;
+    if concurrent == ConcurrentRetry::FailsAfterPass {
+        assert!(f.tick().await.flight.is_none());
+        f.result(failed).await;
+    } else if concurrent == ConcurrentRetry::NotRunAfterPass {
+        missing["id"] = json!(older);
+        f.publish("builder", "not_run", missing).await;
+    }
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = f.answer("builder", "req.builder.again", Value::Null) => panic!("retried superseded build"),
+    };
+    assert!(p.flight.is_none());
+    assert!(p.retries.is_empty() && p.build_dispatches.is_empty());
+    assert_eq!(
+        p.artifact("tester", OLD, "linux-x86_64", None).unwrap().0,
+        current
+    );
+    assert!(p.waiting.contains_key(PACKAGE));
+    assert_eq!(f.report().await["units"]["release"]["build"], BASE);
+    repack_historical_input(&f, current).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert!(p.retries.is_empty(), "stale retries: {:?}", p.retries);
+    running.stop().await.unwrap();
 }
 
 async fn repack_historical_input(f: &Fleet, current: &str) {

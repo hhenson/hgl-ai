@@ -549,6 +549,17 @@ impl Proof<'_> {
             } else if needed.contains_key(&id) {
                 None
             } else {
+                // A producer can supersede an input between discovery and
+                // dispatch. Keep deferred pins and unsequenced legacy work.
+                if let Some(a) = p.builds.get(&id)
+                    && a.seq != 0
+                    && a.without.is_empty()
+                    && p.latest_attempt(&a.unit, &a.version, &a.platform, None)
+                        .is_some_and(|(_, latest)| latest.seq > a.seq)
+                    && !p.pinned_build(&id)
+                {
+                    p.retries.remove(&id);
+                }
                 continue;
             };
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
@@ -576,8 +587,12 @@ impl Proof<'_> {
                 .filter(|s| build_id(s))
                 .context("missing retry id")?;
             p.retried.insert(id.clone(), new.into());
-            if unit == "builder" && side_roots.contains(&needed[&id]) {
-                p.side_attempts.entry(new.into()).or_default();
+            if unit == "builder" {
+                if side_roots.contains(&needed[&id]) {
+                    p.side_attempts.entry(new.into()).or_default();
+                } else if !p.builds.contains_key(new) {
+                    p.build_dispatches.entry(new.into()).or_insert(p.seq);
+                }
             }
             p.retries.remove(&id);
             if let Some(build) = tested
