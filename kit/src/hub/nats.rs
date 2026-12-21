@@ -50,10 +50,10 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
-    Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
-    check_durable, check_inbox_filters, check_kv_key, check_name, is_host, is_sender, is_token,
-    reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, HOST_PREFIX, Hub, HubError,
+    Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat,
+    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_name, is_host, is_sender,
+    is_token, reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -660,13 +660,9 @@ impl NatsHub {
         Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, Place::new(stream, seq)).ok())
     }
 
-    async fn write(
-        &self,
-        name: &str,
-        value: Value,
-        expected: Option<Revision>,
-    ) -> Result<Revision> {
+    async fn write(&self, name: &str, change: DocWrite) -> Result<Revision> {
         let (unit, key) = check_doc(name)?;
+        let expected = change.expected();
         let conflict = |expected| HubError::Conflict {
             key: name.to_owned(),
             expected,
@@ -676,23 +672,45 @@ impl NatsHub {
             return Err(conflict(0));
         }
         let bucket = bucket(unit);
-        let bytes = serde_json::to_vec(&value).expect("a value is JSON").into();
         let store = self.store(&bucket).await?;
         let subject = format!("{API_PREFIX}.$KV.{bucket}.{key}");
         let conn = &self.conn;
+        // JetStream accepts a purge marker's sequence for both update and purge.
+        // Require a live value, then check its revision atomically at the write.
+        if let Some(r) = expected {
+            let entry = store
+                .entry(key)
+                .await
+                .map_err(|e| conn.failed(&format!("reading {name}"), e))?;
+            if !entry.is_some_and(|e| e.operation == kv::Operation::Put && e.revision == r.0) {
+                return Err(conflict(r.0));
+            }
+        }
+        let bytes = |value: Value| serde_json::to_vec(&value).expect("a value is JSON").into();
+        let failed = |r: Revision, e: kv::UpdateError| match e.kind() {
+            kv::UpdateErrorKind::WrongLastRevision => conflict(r.0),
+            _ => conn.failed(&format!("writing {name}"), e),
+        };
         let written = conn.guarded(&subject, async {
-            match expected {
-                None => store.create(key, bytes).await.map_err(|e| match e.kind() {
-                    kv::CreateErrorKind::AlreadyExists => conflict(0),
-                    _ => conn.failed(&format!("creating {name}"), e),
-                }),
-                Some(r) => store
-                    .update(key, bytes, r.0)
+            match change {
+                DocWrite::Create(value) => {
+                    store
+                        .create(key, bytes(value))
+                        .await
+                        .map_err(|e| match e.kind() {
+                            kv::CreateErrorKind::AlreadyExists => conflict(0),
+                            _ => conn.failed(&format!("creating {name}"), e),
+                        })
+                }
+                DocWrite::Update(value, r) => store
+                    .update(key, bytes(value), r.0)
                     .await
-                    .map_err(|e| match e.kind() {
-                        kv::UpdateErrorKind::WrongLastRevision => conflict(r.0),
-                        _ => conn.failed(&format!("writing {name}"), e),
-                    }),
+                    .map_err(|e| failed(r, e)),
+                DocWrite::Delete(r) => store
+                    .purge_expect_revision(key, Some(r.0))
+                    .await
+                    .map(|()| 0)
+                    .map_err(|e| failed(r, e)),
             }
         });
         written.await.map(Revision)
@@ -1405,11 +1423,15 @@ impl Hub for NatsHub {
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.write(name, value, None).await
+        self.write(name, DocWrite::Create(value)).await
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
-        self.write(name, value, Some(revision)).await
+        self.write(name, DocWrite::Update(value, revision)).await
+    }
+
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.write(name, DocWrite::Delete(revision)).await.map(drop)
     }
 
     /// On a reader from the current revision: a watch's push consumer cannot deliver to
@@ -1423,7 +1445,8 @@ impl Hub for NatsHub {
         let current = store.entry(key).await;
         let current = current.map_err(|e| self.conn.failed(&format!("reading {name}"), e))?;
         let start_sequence = match current {
-            Some(e) => e.revision,
+            Some(e) if e.operation == kv::Operation::Put => e.revision,
+            Some(e) => e.revision + 1,
             None => {
                 let status = store.status().await;
                 let status =
@@ -1438,15 +1461,15 @@ impl Hub for NatsHub {
         };
         let reader = self.reader(&format!("KV_{bucket}"), config).await?;
         let name = name.to_owned();
-        let puts = |m: &Result<jetstream::Message>| {
-            std::future::ready(m.as_ref().map_or(true, |m| is_put(m.headers.as_ref())))
-        };
         Ok(pulled(reader)
-            .filter(puts)
             .map(move |m| {
                 let m = m?;
                 let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
-                doc_of(&name, &m.payload, info.stream_sequence, info.published)
+                if is_put(m.headers.as_ref()) {
+                    doc_of(&name, &m.payload, info.stream_sequence, info.published)
+                } else {
+                    doc_of(&name, b"null", 0, info.published)
+                }
             })
             .boxed())
     }
