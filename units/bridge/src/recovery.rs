@@ -1,6 +1,15 @@
 //! Replay metadata stays outside the seat's JetStream value limit.
 use super::*;
+use kit::hub::nats::MAX_DOC_BYTES;
 use serde::Serialize;
+
+pub(super) fn seat_write_fits(value: &Value, expected: Revision) -> Result<bool> {
+    // JetStream counts the header, including the decimal CAS revision.
+    let header = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: \r\n\r\n".len()
+        + expected.0.checked_ilog10().unwrap_or(0) as usize
+        + 1;
+    Ok(serde_json::to_vec(value)?.len() <= MAX_DOC_BYTES - header)
+}
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Journal {

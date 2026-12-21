@@ -1701,7 +1701,9 @@ async fn retire_with_a_pending_withdrawal(restart: bool) {
                 .rev()
                 .find(|w| w.name == SEAT)
                 .is_some_and(|w| {
-                    w.value.get("serving").is_none() && w.value.get("retired").is_none()
+                    w.value.get("serving").is_none()
+                        && w.value.get("retired").is_none()
+                        && w.value.get("events").is_none()
                 })
         })
         .await;

@@ -40,8 +40,10 @@ id limit. The control seat has no topic here.
 A host recovers its retired seat documents under the same lock and
 revision check, without subscribing to their inboxes. Retirement records
 its replay owner in `doc.bridge.recovery.<seat>` and removes `serving` from
-the seat by revision. A successor can claim immediately, including a legacy
-bridge that preserves unknown seat fields. A restart hold
+the seat by revision when there is space for a successor's claim, including
+the JetStream CAS header. A full seat keeps its existing lease while replay
+uses the recovery journal. The lease ages across retries, and settlement
+can free space before release. A restart hold
 is durable before its first held beat. Wait cancellations save the
 request identity and reply in the seat revision that removes the ask.
 

@@ -86,8 +86,8 @@ impl Bridge {
 
     // A retired seat has no inbox and may never have another holder.
     // Keep the lock through replay without making other seats wait for
-    // a remote sender. Mark that the inbox is gone before retrying events
-    // so a successor can take over even while replay advances the revision.
+    // a remote sender. Offer a handoff only when a successor can claim it.
+    // A full seat replays without renewing its existing lease.
     pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
         let mut doc = self.bus.record(&record).await?;
         let events = events::pending(&doc.value)?;
@@ -104,19 +104,24 @@ impl Bridge {
                 doc.value.get("turn").is_none(),
                 "retiring seat still has a turn"
             );
-            if let Err(error) = recovery::retire(&self.bus, &doc).await {
-                tracing::warn!("retirement of {} still pending: {error}", doc.name);
-                self.state.retiring_docs.push(doc.name.clone());
-                return Ok(());
-            }
             let mut next = doc.value.clone();
             let fields = next.as_object_mut().unwrap();
-            fields.remove("serving");
             fields.remove("retired");
             fields.remove("retiring");
-            if !doc.save_if_current(&self.bus, next).await? {
-                self.state.retiring_docs.push(doc.name.clone());
-                return Ok(());
+            // A legacy claimant adds its serving field back. Budget for the
+            // longest hub host (32 ASCII bytes) and any resulting revision.
+            next["serving"] = json!("a".repeat(32));
+            if recovery::seat_write_fits(&next, Revision(u64::MAX))? {
+                if let Err(error) = recovery::retire(&self.bus, &doc).await {
+                    tracing::warn!("retirement of {} still pending: {error}", doc.name);
+                    self.state.retiring_docs.push(doc.name.clone());
+                    return Ok(());
+                }
+                next.as_object_mut().unwrap().remove("serving");
+                if !doc.save_if_current(&self.bus, next).await? {
+                    self.state.retiring_docs.push(doc.name.clone());
+                    return Ok(());
+                }
             }
         }
         let key = doc.name.clone();
@@ -131,7 +136,7 @@ impl Bridge {
             let result = async {
                 let attempts = events
                     .iter()
-                    .map(|event| event.replay(&bus, &record, &seat));
+                    .map(|event| event.replay_retired(&bus, &record, &seat));
                 for result in futures::future::join_all(attempts).await {
                     result?;
                 }
@@ -315,6 +320,10 @@ impl SeatRt {
         let fields = value.as_object_mut().unwrap();
         fields.remove("retired");
         fields.remove("retiring");
+        if !recovery::seat_write_fits(&value, old.as_ref().map_or(Revision(0), |doc| doc.revision))?
+        {
+            return Ok(None);
+        }
         let mut record = Record {
             name,
             revision: old.map(|d| d.revision),

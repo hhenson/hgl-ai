@@ -1,16 +1,11 @@
 //! A role event and its ask are staged in one seat revision. Only the
 //! serving bridge settles the journal, including after a change of host.
 use super::*;
-use kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
+use kit::hub::nats::MAX_MESSAGE_BYTES;
 use requests::Unknown;
 use sha2::{Digest, Sha256};
 use std::sync::Weak;
 
-// JetStream counts the protocol header and JSON against the bucket limit.
-// The expected revision of the next write can be any u64.
-const CAS_HEADER_BYTES: usize = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: \r\n\r\n".len()
-    + u64::MAX.ilog10() as usize
-    + 1;
 pub(super) const REPLAY_PROTOCOL: u32 = 1;
 
 pub(super) fn pending_row<'a>(record: &'a Value, id: &str) -> Option<&'a Value> {
@@ -191,7 +186,7 @@ impl Event {
             .context("invalid pending events")?
             .push(staged);
         ensure!(
-            serde_json::to_vec(&next)?.len() <= MAX_DOC_BYTES - CAS_HEADER_BYTES,
+            recovery::seat_write_fits(&next, Revision(u64::MAX))?,
             "seat document too large to authorize an event"
         );
         let publication = bus.publications.for_event(&self.id);
@@ -263,7 +258,7 @@ impl Event {
         let mut next = doc.value.clone();
         next["events"][index]["publishing"] = json!(true);
         // Replay uses its journal even when a legacy seat cannot fit the flag.
-        if first || serde_json::to_vec(&next)?.len() <= MAX_DOC_BYTES - CAS_HEADER_BYTES {
+        if first || recovery::seat_write_fits(&next, Revision(u64::MAX))? {
             doc.save(bus, next).await?;
         }
         Ok(true)
@@ -426,6 +421,20 @@ impl Event {
     }
 
     pub async fn replay(&self, bus: &Bus, record: &Document, seat: &str) -> Result<Replay> {
+        self.replay_event(bus, record, seat, true).await
+    }
+
+    pub async fn replay_retired(&self, bus: &Bus, record: &Document, seat: &str) -> Result<Replay> {
+        self.replay_event(bus, record, seat, false).await
+    }
+
+    async fn replay_event(
+        &self,
+        bus: &Bus,
+        record: &Document,
+        seat: &str,
+        mark_seat: bool,
+    ) -> Result<Replay> {
         // Admission can resolve the ask before the replay task starts.
         if pending_row(&bus.record(record).await?.value, &self.id).is_none() {
             return Ok(Replay::Retired);
@@ -438,8 +447,11 @@ impl Event {
                 // Closure can win while the sender reads the draft. The CAS
                 // also fences a lost rollback acknowledgement or a lost lease.
                 let mut doc = bus.record(record).await?;
-                if !self.mark_publishing(bus, &mut doc, false).await? {
+                if pending_row(&doc.value, &self.id).is_none() {
                     return Ok(Replay::Retired);
+                }
+                if mark_seat {
+                    self.mark_publishing(bus, &mut doc, false).await?;
                 }
                 recovery::authorize(bus, &doc, &self.id).await?
             };
