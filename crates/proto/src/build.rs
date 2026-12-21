@@ -592,6 +592,58 @@ pub struct Summary {
     /// Warnings counted by kind (a lint, a `-W` flag, a code).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub warnings: BTreeMap<String, u64>,
+    /// What a running build's next step waits for at the builder's step pool
+    /// (hgl-ai#2904); never on a finished build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<AdmissionWait>,
+}
+
+/// Which limit holds a step at the builder's step pool (hgl-ai#2904). Idle cores
+/// size a step's jobs but never hold it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdmissionBlock {
+    /// What the running steps are charged leaves too little of the pool.
+    MemoryPool,
+    /// MemAvailable, less the host reserve and the running steps' expected growth.
+    MemAvailable,
+    /// An earlier request goes first: it fits, or it has waited past the backfill bound.
+    Backfill,
+    /// Admission is closed for now: another builder process's protected waiter during a
+    /// handover, a step cleanup, or a failed ledger or memory read.
+    Paused,
+}
+
+impl AdmissionBlock {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MemoryPool => "memory pool",
+            Self::MemAvailable => "MemAvailable",
+            Self::Backfill => "backfill block",
+            Self::Paused => "admission paused",
+        }
+    }
+}
+
+/// A step waiting at the builder's step pool and the pool it last saw (hgl-ai#2904).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionWait {
+    pub step: String,
+    pub reason: AdmissionBlock,
+    /// What the step asks for.
+    pub request_bytes: u64,
+    /// For a backfill block, what the earlier request asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead_bytes: Option<u64>,
+    pub pool_bytes: u64,
+    /// What the running steps are charged: each its residency plus the growth still
+    /// expected of it.
+    pub charged_bytes: u64,
+    /// What the running steps hold.
+    pub resident_bytes: u64,
+    /// MemAvailable less the host reserve and the expected growth.
+    pub available_bytes: u64,
+    pub idle_cores: u32,
 }
 
 impl Summary {
@@ -2850,6 +2902,7 @@ mod tests {
             tests: Tests::default(),
             warnings_total: 0,
             warnings: BTreeMap::new(),
+            admission: None,
         };
         assert!(s.ran_full());
         let mut it = StepSummary::new("it", StepStatus::Pass);
@@ -2976,6 +3029,7 @@ mod tests {
             tests: Tests::default(),
             warnings_total: 0,
             warnings: BTreeMap::new(),
+            admission: None,
         };
         let j = serde_json::to_string(&s).unwrap();
         assert!(!j.contains("dirty"));

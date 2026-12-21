@@ -1,10 +1,11 @@
 //! One pool for the native builder service on the execution host. During a handover
 //! each builder process's pool also counts the steps the lane's other processes on the
 //! host hold, through their [`Ledger`]s (hgl-ai#1530), instead of waiting for them to end.
-use super::capacity::{Capacity, CpuWindow};
+use super::capacity::{Capacity, CpuWindow, Hold};
 use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
+use hgl_ai_proto::build::AdmissionBlock;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -63,6 +64,66 @@ struct State {
     // A coordinator can be blocked by width before requesting any permit.
     // Keep its mode subscription across one-shot capacity notifications.
     mode_wakes: BTreeMap<u64, Wake>,
+    /// The most each live step slice has been seen to hold, local or a peer's.
+    reached: BTreeMap<String, u64>,
+    /// The pool as the last admission check saw it.
+    seen: PoolView,
+}
+
+/// The pool as one admission check saw it (hgl-ai#2904).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PoolView {
+    pub total: u64,
+    /// What the running steps are charged: residency plus expected growth.
+    pub charged: u64,
+    /// What they hold now.
+    pub resident: u64,
+    /// The pool left after the charges.
+    pub pool: u64,
+    /// MemAvailable less the host reserve and the running steps' expected growth.
+    pub available: u64,
+    pub cores: usize,
+    /// Another builder process's protected waiter, a cleanup or a failed check.
+    pub paused: bool,
+}
+
+impl PoolView {
+    /// Which limit refuses `bytes`: the smaller of the two.
+    fn refuses(&self, bytes: u64) -> AdmissionBlock {
+        if self.paused {
+            AdmissionBlock::Paused
+        } else if bytes > self.pool && self.pool <= self.available {
+            AdmissionBlock::MemoryPool
+        } else {
+            AdmissionBlock::MemAvailable
+        }
+    }
+}
+
+/// Why a step's last request was refused, and the pool it saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Blocked {
+    pub reason: AdmissionBlock,
+    pub request: u64,
+    /// The earlier request that goes first, for a backfill block.
+    pub ahead: Option<u64>,
+    pub view: PoolView,
+}
+
+impl Blocked {
+    pub fn report(self, step: &str) -> hgl_ai_proto::build::AdmissionWait {
+        hgl_ai_proto::build::AdmissionWait {
+            step: step.to_owned(),
+            reason: self.reason,
+            request_bytes: self.request,
+            ahead_bytes: self.ahead,
+            pool_bytes: self.view.total,
+            charged_bytes: self.view.charged,
+            resident_bytes: self.view.resident,
+            available_bytes: self.view.available,
+            idle_cores: u32::try_from(self.view.cores).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 type Deadline = (Duration, Duration);
@@ -640,9 +701,10 @@ impl Host {
     }
 
     /// The gate covers both ledger generations and the live memory sample.
+    /// Records what it saw in `state.seen`.
     fn free(
         &self,
-        state: &State,
+        state: &mut State,
         since: Option<Duration>,
         now: Duration,
     ) -> std::io::Result<Capacity> {
@@ -652,22 +714,38 @@ impl Host {
             Some(ledger) => ledger.peers(&mut running, since, now)?,
             None => Peers::default(),
         };
-        if peers.blocked || state.draining {
+        let paused = peers.blocked || state.draining;
+        if paused {
             pool = 0;
         }
         // Bracket MemAvailable with the same local and peer RSS reads.
         // Credit only residency observed on both sides of the sample.
         let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
         let mut free = self.capacity()?;
+        let mut view = PoolView {
+            total: self.total,
+            cores: free.cores,
+            paused,
+            ..PoolView::default()
+        };
+        // Keep the most each live slice has held; a slice that ended drops out.
+        let mut reached = BTreeMap::new();
         for (r, first) in running.iter().zip(before) {
-            free.deduct(
-                &mut pool,
-                r.bytes,
-                first,
-                r.rss(self.rss),
-                r.starting_jobs(free.since),
-            );
+            let most = r
+                .slice
+                .as_ref()
+                .and_then(|s| state.reached.get(s))
+                .copied()
+                .unwrap_or(0);
+            let hold = Hold::new(r.bytes, most, first, r.rss(self.rss));
+            if let Some(slice) = &r.slice {
+                reached.insert(slice.clone(), most.max(hold.resident));
+            }
+            view.charged = view.charged.saturating_add(hold.charged);
+            view.resident = view.resident.saturating_add(hold.resident);
+            free.deduct(&mut pool, hold, r.starting_jobs(free.since));
         }
+        state.reached = reached;
         #[cfg(target_os = "macos")]
         if let Some(records) = &self.records {
             let profiles = running
@@ -684,7 +762,10 @@ impl Host {
             *pending = peers.draining.then(|| "outgoing builder step profile cleanup pending. Check access to its launch records if this persists".into());
             match check {
                 ProfileCheck::Covered => {}
-                ProfileCheck::MissingDetails => pool = 0,
+                ProfileCheck::MissingDetails => {
+                    pool = 0;
+                    view.paused = true;
+                }
                 ProfileCheck::Unreadable(kind) => {
                     let reason = format!(
                         "cannot read charged step profile ({kind:?}). Restore the original launch record and check its permissions"
@@ -694,6 +775,9 @@ impl Host {
                 }
             }
         }
+        view.pool = pool;
+        view.available = free.bytes;
+        state.seen = view;
         free.bytes = free.bytes.min(pool);
         Ok(free)
     }
@@ -736,7 +820,7 @@ impl Host {
         }
         ledger.publish_waiter(&mut state, self.backfill)?;
         if check_profiles {
-            self.free(&state, None, monotonic())?;
+            self.free(&mut state, None, monotonic())?;
         }
         Ok(())
     }
@@ -936,6 +1020,7 @@ impl BuildAdmission {
             serial: self.serial.clone(),
             id,
             wake,
+            blocked: Mutex::default(),
         }
     }
 }
@@ -945,9 +1030,15 @@ pub(super) struct Client {
     serial: Arc<AtomicBool>,
     id: u64,
     wake: Wake,
+    /// Why its last request was refused.
+    blocked: Mutex<Option<Blocked>>,
 }
 
 impl Client {
+    /// Why the last request was refused; `None` after a grant.
+    pub(super) fn blocked(&self) -> Option<Blocked> {
+        *self.blocked.lock().unwrap()
+    }
     fn width(&self) -> usize {
         self.host.build_width(&self.serial)
     }
@@ -1115,18 +1206,30 @@ impl Client {
         let before = state.protection(self.host.backfill);
         let ledger = self.host.ledger.as_ref();
         let gate = ledger.map(Ledger::gate).transpose();
-        let mut permit = match &gate {
+        let paused = |state: &State| Blocked {
+            reason: AdmissionBlock::Paused,
+            request: minimum,
+            ahead: None,
+            view: state.seen,
+        };
+        let decided = match &gate {
             Ok(_) => self
                 .reserve(state, key, minimum, clock(), size)
                 .unwrap_or_else(|e| {
                     tracing::warn!("step admission unavailable: {e}");
-                    None
+                    Err(paused(state))
                 }),
             Err(e) => {
                 tracing::warn!("step admission gate unavailable: {e}");
-                None
+                Err(paused(state))
             }
         };
+        let mut permit = decided
+            .map_err(|why| *self.blocked.lock().unwrap() = Some(why))
+            .ok();
+        if permit.is_some() {
+            *self.blocked.lock().unwrap() = None;
+        }
         if let Some(grant) = &mut permit {
             let now = clock();
             grant.waited = if let Some(pos) = state.queue.iter().position(|w| w.key == key) {
@@ -1174,6 +1277,7 @@ impl Client {
     }
 
     /// Hold the registry lock across the sample, job sizing and publication.
+    /// A refusal says which limit refused it.
     fn reserve(
         &self,
         state: &mut State,
@@ -1181,7 +1285,7 @@ impl Client {
         minimum: u64,
         now: Duration,
         size: impl FnOnce(Capacity) -> (usize, u64),
-    ) -> std::io::Result<Option<Permit>> {
+    ) -> std::io::Result<Result<Permit, Blocked>> {
         let ledger = self.host.ledger.as_ref();
         if let Some(l) = ledger
             && l.stale.load(std::sync::atomic::Ordering::SeqCst)
@@ -1190,21 +1294,32 @@ impl Client {
         }
         let since = state.queue.iter().find(|w| w.key == key).map(|w| w.since);
         let free = self.host.free(state, since, now)?;
+        let view = state.seen;
+        let refused = |reason, request, ahead| {
+            Ok(Err(Blocked {
+                reason,
+                request,
+                ahead,
+                view,
+            }))
+        };
         #[cfg(target_os = "macos")]
         if self.host.census_holds.load(Ordering::SeqCst) != 0 {
-            return Ok(None);
+            return refused(AdmissionBlock::Paused, minimum, None);
         }
-        if minimum > free.bytes
-            || state
-                .eligible()
-                .take_while(|w| w.key != key)
-                .any(|w| w.minimum <= free.bytes || w.elapsed(now).queued >= self.host.backfill)
+        if minimum > free.bytes {
+            return refused(view.refuses(minimum), minimum, None);
+        }
+        if let Some(ahead) = state
+            .eligible()
+            .take_while(|w| w.key != key)
+            .find(|w| w.minimum <= free.bytes || w.elapsed(now).queued >= self.host.backfill)
         {
-            return Ok(None);
+            return refused(AdmissionBlock::Backfill, minimum, Some(ahead.minimum));
         }
         let (jobs, bytes) = size(free);
         if bytes > free.bytes {
-            return Ok(None);
+            return refused(view.refuses(bytes), bytes, None);
         }
         let id = state.next_id;
         state.next_id += 1;
@@ -1237,7 +1352,7 @@ impl Client {
             if let Some(l) = ledger {
                 l.publish_state(state)?;
             }
-            return Ok(None);
+            return refused(AdmissionBlock::Paused, bytes, None);
         }
         // Only commit to serial execution after all rollback paths, under
         // the same pool lock as fallback and recovery. An unprofiled grant
@@ -1246,7 +1361,7 @@ impl Client {
         if self.host.profiles && !track_profile {
             self.serial.store(true, Ordering::SeqCst);
         }
-        Ok(Some(Permit {
+        Ok(Ok(Permit {
             waited: Duration::ZERO,
             host: self.host.clone(),
             id,
@@ -1945,6 +2060,167 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "60\n");
         std::fs::remove_file(details(path)).unwrap();
         assert!(new.take(1, false).is_none());
+    }
+
+    thread_local! {
+        // Admission reads residency on the requesting thread.
+        static RESIDENT: std::cell::RefCell<BTreeMap<String, u64>> = Default::default();
+    }
+
+    fn resident(slice: &str) -> Option<u64> {
+        RESIDENT.with(|r| r.borrow().get(slice).copied())
+    }
+
+    fn set_resident(slice: &str, bytes: u64) {
+        RESIDENT.with(|r| r.borrow_mut().insert(slice.into(), bytes));
+    }
+
+    /// hgl-ai#2904: twenty builds filled the pool with whole-run charges while
+    /// the host was idle. A step past its peak holds what it holds plus the
+    /// growth still expected, so a waiting build gets the rest.
+    #[test]
+    fn steps_past_their_peak_leave_the_pool_to_waiting_builds() {
+        let mut host = Host::new(100, 16, true);
+        Arc::get_mut(&mut host).unwrap().rss = resident;
+        let (a, b, c) = (
+            host.build().client(|| {}),
+            host.build().client(|| {}),
+            host.build().client(|| {}),
+        );
+        let first = a.take(60, false).unwrap();
+        first
+            .registration()
+            .record_start(Some("past-peak".into()), Duration::ZERO);
+        set_resident("past-peak", 55);
+        // Rising toward its 60: charged in full.
+        assert!(b.take(50, false).is_none());
+        let why = b.blocked().unwrap();
+        assert_eq!(why.reason, AdmissionBlock::MemoryPool);
+        assert_eq!(
+            (
+                why.request,
+                why.view.charged,
+                why.view.resident,
+                why.view.pool
+            ),
+            (50, 60, 55, 40)
+        );
+        // It reached 55 and fell back to 10: 10 held and 5 still expected.
+        set_resident("past-peak", 10);
+        let second = b.take(50, false).expect("the pool holds 15 for it now");
+        assert_eq!(b.blocked(), None);
+        // The new step has no reading yet: its whole 50 counts.
+        assert!(c.take(36, false).is_none());
+        let why = c.blocked().unwrap();
+        assert_eq!((why.view.charged, why.view.resident), (65, 10));
+        let third = c.take(35, false).unwrap();
+        // Back near its peak it owes the reservation again; past it, what it holds.
+        set_resident("past-peak", 58);
+        assert!(c.take(1, false).is_none());
+        assert_eq!(c.blocked().unwrap().view.charged, 60 + 50 + 35);
+        set_resident("past-peak", 70);
+        assert!(c.take(1, false).is_none());
+        assert_eq!(c.blocked().unwrap().view.charged, 70 + 50 + 35);
+        drop((first, second, third));
+        assert!(c.take(100, false).is_some());
+        assert!(host.state.lock().unwrap().reached.is_empty());
+    }
+
+    /// The MemAvailable floor stays the safety limit: it pays each step's growth
+    /// still expected, and a relaunch in a new slice starts from its reservation.
+    #[test]
+    fn memavailable_pays_the_growth_still_expected_and_a_relaunch_starts_over() {
+        let mut host = Host::with_ledger(
+            200,
+            || {
+                Ok(Capacity {
+                    since: None,
+                    bytes: 100,
+                    cores: 16,
+                })
+            },
+            true,
+            None,
+        );
+        Arc::get_mut(&mut host).unwrap().rss = resident;
+        let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
+        let held = a.take(60, false).unwrap();
+        let launch = |slice: &str, bytes| {
+            held.registration()
+                .record_start(Some(slice.into()), Duration::ZERO);
+            set_resident(slice, bytes);
+        };
+        let refused = |bytes| {
+            assert!(b.take(bytes, false).is_none());
+            b.blocked().unwrap()
+        };
+        launch("first-launch", 20);
+        let why = refused(61);
+        assert_eq!(why.reason, AdmissionBlock::MemAvailable);
+        assert_eq!((why.view.available, why.view.pool), (60, 140));
+        set_resident("first-launch", 50);
+        assert_eq!(refused(91).view.available, 90);
+        // Down to 20 after a peak of 50: 10 of its 60 still to come.
+        set_resident("first-launch", 20);
+        let why = refused(91);
+        assert_eq!((why.view.available, why.view.charged), (90, 30));
+        // A retry relaunches in a new slice: back to its whole reservation.
+        launch("second-launch", 20);
+        let why = refused(61);
+        assert_eq!((why.view.available, why.view.charged), (60, 60));
+        assert!(b.take(60, false).is_some());
+    }
+
+    #[test]
+    fn a_refusal_names_the_limit_and_the_request_ahead() {
+        let host = Host::new(100, 16, true);
+        let a = host.build().client(|| {});
+        let b = host.build().client(|| {});
+        let held = a.take(60, false).unwrap();
+        let ask = |client: &Client, index, bytes, seconds| {
+            client.request(
+                &mut host.state.lock().unwrap(),
+                index,
+                bytes,
+                || Duration::from_secs(seconds),
+                true,
+                |_| (1, bytes),
+            )
+        };
+        assert!(ask(&a, 1, 70, 1).is_none());
+        assert_eq!(a.blocked().unwrap().reason, AdmissionBlock::MemoryPool);
+        // Five bytes fit, but the head has waited past the bound.
+        assert!(ask(&b, 0, 5, 121).is_none());
+        let why = b.blocked().unwrap();
+        assert_eq!(
+            (why.reason, why.request, why.ahead),
+            (AdmissionBlock::Backfill, 5, Some(70))
+        );
+        let report = why.report("fmt");
+        assert_eq!(report.step, "fmt");
+        assert_eq!(report.reason, AdmissionBlock::Backfill);
+        assert_eq!(
+            (
+                report.request_bytes,
+                report.ahead_bytes,
+                report.pool_bytes,
+                report.charged_bytes,
+                report.available_bytes,
+                report.idle_cores
+            ),
+            (5, Some(70), 100, 60, 40, 16)
+        );
+        host.state.lock().unwrap().draining = true;
+        assert!(ask(&b, 0, 5, 122).is_none());
+        assert_eq!(b.blocked().unwrap().reason, AdmissionBlock::Paused);
+        host.state.lock().unwrap().draining = false;
+        drop(held);
+        // A head that fits goes first, before the bound too.
+        assert!(ask(&b, 0, 5, 123).is_none());
+        assert_eq!(b.blocked().unwrap().reason, AdmissionBlock::Backfill);
+        assert!(ask(&a, 1, 70, 124).is_some());
+        assert_eq!(a.blocked(), None);
+        assert!(ask(&b, 0, 5, 125).is_some());
     }
 
     #[test]
@@ -3420,7 +3696,7 @@ mod tests {
         drop((small, big));
         assert_eq!(
             outgoing
-                .free(&outgoing.state.lock().unwrap(), None, Duration::ZERO)
+                .free(&mut outgoing.state.lock().unwrap(), None, Duration::ZERO)
                 .unwrap()
                 .bytes,
             100

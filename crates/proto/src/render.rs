@@ -168,6 +168,28 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     if let Some(n) = s.queue_position.filter(|_| s.status == BuildStatus::Queued) {
         let _ = writeln!(o, "  position {n} in the queue of {}", s.host);
     }
+    if let Some(w) = s
+        .admission
+        .as_ref()
+        .filter(|_| s.status == BuildStatus::Running)
+    {
+        let ahead = w
+            .ahead_bytes
+            .map(|b| format!(" behind an earlier {} request", size(b)))
+            .unwrap_or_default();
+        let _ = writeln!(
+            o,
+            "  waiting: step {} asks {}, held by {}{ahead}; pool charged {} of {} ({} resident); MemAvailable allows {}; {} idle cores",
+            cut(&w.step, 60),
+            size(w.request_bytes),
+            w.reason.as_str(),
+            size(w.charged_bytes),
+            size(w.pool_bytes),
+            size(w.resident_bytes),
+            size(w.available_bytes),
+            w.idle_cores
+        );
+    }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
@@ -370,5 +392,32 @@ pub fn human_bytes(b: u64) -> String {
         format!("{:.0} kB", f / K)
     } else {
         format!("{b} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::build::{BuildStatus, Summary};
+
+    #[test]
+    fn a_running_build_names_what_holds_its_next_step() {
+        const G: u64 = 1 << 30;
+        let mut s: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "20261221-124032-5d415f", "repo": "demo", "host": "lab1",
+            "platform": "linux", "executor": "local", "status": "running",
+            "started_at": "20261221T124201Z", "log_dir": "", "steps": [],
+            "admission": {
+                "step": "fmt", "reason": "backfill", "request_bytes": G / 8,
+                "ahead_bytes": 24 * G, "pool_bytes": 159 * G, "charged_bytes": 150 * G,
+                "resident_bytes": 48 * G, "available_bytes": 62 * G, "idle_cores": 77
+            }
+        }))
+        .unwrap();
+        let line = "  waiting: step fmt asks 128M, held by backfill block behind an earlier 24G \
+                    request; pool charged 150G of 159G (48G resident); MemAvailable allows 62G; \
+                    77 idle cores\n";
+        assert!(super::render(&s).contains(line), "{}", super::render(&s));
+        s.status = BuildStatus::Pass;
+        assert!(!super::render(&s).contains("waiting:"));
     }
 }

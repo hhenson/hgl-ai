@@ -121,13 +121,11 @@ impl Capacity {
         })
     }
 
-    /// Each step charges its greater of expected peak and resident bytes.
-    /// MemAvailable already excludes the latter, so deduct only future growth.
-    pub fn deduct(&mut self, pool: &mut u64, expected: u64, before: u64, after: u64, jobs: usize) {
-        *pool = pool.saturating_sub(expected.max(before).max(after));
-        self.bytes = self
-            .bytes
-            .saturating_sub(expected.saturating_sub(before.min(after)));
+    /// The pool pays each step's charge. MemAvailable already excludes its
+    /// residency, so it pays only the growth still expected.
+    pub fn deduct(&mut self, pool: &mut u64, hold: Hold, jobs: usize) {
+        *pool = pool.saturating_sub(hold.charged);
+        self.bytes = self.bytes.saturating_sub(hold.growth);
         self.cores = self.cores.saturating_sub(jobs);
     }
 
@@ -142,6 +140,32 @@ impl Capacity {
         cores
             .min((self.bytes.min(budget) / step.job_bytes()) as usize)
             .max(1)
+    }
+}
+
+/// What a running step holds (hgl-ai#2904): its resident bytes plus the growth
+/// still expected, which is how far its reservation exceeds the most it has
+/// held so far, not its whole reservation for the whole run. A step with no
+/// reading yet holds its reservation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Hold {
+    /// Charged against the pool.
+    pub charged: u64,
+    /// Resident now: the larger of the reads either side of MemAvailable.
+    pub resident: u64,
+    /// Charged against MemAvailable, which counted only the smaller read.
+    pub growth: u64,
+}
+
+impl Hold {
+    pub fn new(reserved: u64, reached: u64, before: u64, after: u64) -> Self {
+        let resident = before.max(after);
+        let charged = resident.saturating_add(reserved.saturating_sub(reached.max(resident)));
+        Self {
+            charged,
+            resident,
+            growth: charged - before.min(after),
+        }
     }
 }
 
@@ -223,9 +247,10 @@ mod tests {
     fn live_capacity_counts_rss_once_and_leaves_headroom() {
         let mut free = Capacity::linux(112, 24 << 30, "MemAvailable:   117440512 kB").unwrap();
         let mut pool = 160 << 30;
-        free.deduct(&mut pool, 27 << 30, 21 << 30, 21 << 30, 20);
+        let rising = Hold::new(27 << 30, 0, 21 << 30, 21 << 30);
+        free.deduct(&mut pool, rising, 20);
         assert_eq!((pool, free.bytes, free.cores), (133 << 30, 82 << 30, 92));
-        free.deduct(&mut pool, 2 << 30, 4 << 30, 4 << 30, 8);
+        free.deduct(&mut pool, Hold::new(2 << 30, 0, 4 << 30, 4 << 30), 8);
         assert_eq!((pool, free.bytes), (129 << 30, 82 << 30));
         assert_eq!(
             Capacity::linux(8, 4096, "MemAvailable: 1 kB")
@@ -234,6 +259,35 @@ mod tests {
             0
         );
         assert!(Capacity::linux(8, 0, "MemFree: 99 kB").is_err());
+    }
+
+    #[test]
+    fn a_step_past_its_peak_holds_its_residency_and_the_growth_still_expected() {
+        const G: u64 = 1 << 30;
+        // Not started, or no slice: the whole reservation, in both pools.
+        let none = Hold::new(12 * G, 0, 0, 0);
+        assert_eq!(
+            (none.charged, none.resident, none.growth),
+            (12 * G, 0, 12 * G)
+        );
+        // Rising: still the reservation; MemAvailable already holds the residency.
+        let rising = Hold::new(12 * G, 3 * G, 4 * G, 5 * G);
+        assert_eq!(
+            (rising.charged, rising.resident, rising.growth),
+            (12 * G, 5 * G, 8 * G)
+        );
+        // It reached 11 of its 12 and fell back to 3: 3 held plus 1 to come.
+        let past = Hold::new(12 * G, 11 * G, 3 * G, 3 * G);
+        assert_eq!(
+            (past.charged, past.resident, past.growth),
+            (4 * G, 3 * G, G)
+        );
+        // Above its reservation: what it holds, and no growth.
+        let over = Hold::new(12 * G, 13 * G, 14 * G, 14 * G);
+        assert_eq!((over.charged, over.growth), (14 * G, 0));
+        // A read that moved across the sample: MemAvailable pays the difference.
+        let moved = Hold::new(12 * G, 12 * G, 2 * G, 5 * G);
+        assert_eq!((moved.charged, moved.growth), (5 * G, 3 * G));
     }
 
     #[test]
