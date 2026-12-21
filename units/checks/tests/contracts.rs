@@ -116,8 +116,21 @@ fn release_tests_run_every_test_target() {
         let found = step["needs"].as_array().cloned().unwrap_or_default();
         assert_eq!(found, needs, "{name}");
     }
-    // Each `[[test]]` of the manifest, and the library's own cases, are a step.
+    // Each `[[test]]` of the manifest, and the library's own cases, are a step; and
+    // each source Cargo would find in `tests/` by itself is a `[[test]]` (`build.rs`).
     let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+    let mut paths: Vec<&str> = manifest["test"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["path"].as_str().unwrap())
+        .collect();
+    paths.sort();
+    let found: &[&str] = include!(concat!(env!("OUT_DIR"), "/test_sources.rs"));
+    assert_eq!(
+        paths, found,
+        "a test source is not a [[test]] of Cargo.toml"
+    );
     let mut targets: Vec<String> = manifest["test"]
         .as_array()
         .unwrap()
