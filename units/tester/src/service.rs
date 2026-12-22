@@ -602,6 +602,8 @@ impl Worker {
                 && old["retry_request"] == r["retry_request"],
             "run id is already taken"
         );
+        // The row answers for its run, not the submission that repeats it.
+        crate::asker::of(old)?;
         Ok(())
     }
 

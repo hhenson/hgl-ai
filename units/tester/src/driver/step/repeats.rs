@@ -35,6 +35,27 @@ fn identical_reports_of_fast_repetitions_each_count() {
     }
 }
 
+/// A report that a prerequisite left behind belongs to no repetition.
+#[test]
+fn an_inherited_report_is_counted_in_no_repetition() {
+    for parser in ["junit", "catch2"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("pack")).unwrap();
+        let seed = r#"<testsuite><testcase name="seed"/></testsuite>"#;
+        std::fs::write(root.join("pack/seed.xml"), seed).unwrap();
+        let mut recipe = recipe(parser);
+        recipe.steps[0].artifacts = vec!["*.xml".into()];
+        let script = format!("#!/bin/sh\ntest -f seed.xml || exit 9\necho '{XML}' >result.xml\n");
+        let budget = crate::exec::launch::PIPED_LOG_BYTES;
+        let done = packed_completion(root, &recipe, &script, 3, budget);
+        assert_eq!(done.summary.status, StepStatus::Pass, "{parser}");
+        assert_eq!(done.summary.artifacts.len(), 3);
+        let names: Vec<_> = done.parsed.tests.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["case"; 3], "{parser}");
+    }
+}
+
 #[test]
 fn a_repetition_without_a_report_is_not_a_pass() {
     for parser in ["junit", "catch2"] {
@@ -61,5 +82,20 @@ echo '<testsuite>' >report.xml
     let (_dir, done) = run("junit", script);
     assert_eq!(done.summary.status, StepStatus::Fail);
     assert_eq!(done.summary.exit, Some(7));
+    assert_eq!(done.parsed.tests.len(), 1);
+}
+
+#[test]
+fn a_missing_report_after_an_inline_failure_ends_the_run_failed() {
+    let script = "#!/bin/sh
+mkdir $MARK || exit 0
+echo '<testsuite><testcase name=\"case\"><failure/></testcase></testsuite>'
+exit 1
+";
+    let (_dir, done) = run("junit", script);
+    assert_eq!(done.summary.status, StepStatus::Fail);
+    assert_eq!(done.summary.exit, Some(1));
+    assert_eq!(done.summary.reason, None);
+    // The repetition without evidence still ends the run.
     assert_eq!(done.parsed.tests.len(), 1);
 }

@@ -48,6 +48,12 @@ async fn a_night_leaves_out_documents_that_do_not_fit_the_contract() {
         d["unit"] = json!(["another"]);
     })
     .await;
+    // This one fits the contract, but no seat asks for an artifact.
+    artifact(&p, &built, "20261219-120000-000004", |d| {
+        d["notify"] = "seat-a".into();
+        d["started_at"] = "20261219T120002Z".into();
+    })
+    .await;
     let (w, mut service) = start(&p, &e, dir.path()).await;
     let tick = tick(&p);
     deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
@@ -179,4 +185,141 @@ async fn an_unreadable_recipe_still_ends_its_night_in_a_reason() {
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].body["build"], id);
     server.abort();
+}
+
+/// A tick commits its plan for good, so one that this host cannot make yet waits.
+#[tokio::test]
+async fn a_night_waits_for_a_host_that_cannot_read_the_builders_contract() {
+    // The contract, one that it refers to, and the whole directory.
+    for lost in [
+        "contracts/builder/doc.builder.build.v2.schema.json",
+        "contracts/builder/summary.v1.schema.json",
+        "contracts",
+    ] {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (built, server) = pack(&p).await;
+        let good = "20261219-110000-abcdef";
+        artifact(&p, &built, good, |_| {}).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        let (lost, away) = (dir.path().join(lost), dir.path().join("away"));
+        std::fs::rename(&lost, &away).unwrap();
+        let tick = tick(&p);
+        let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
+        let status = service
+            .wait(|s| s.stuck.is_some() || !s.handled.is_empty())
+            .await;
+        let (_, why) = status.stuck.expect("the tick waits");
+        assert!(why.starts_with("cannot check build documents"), "{why}");
+        let plan = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
+        let h = p.connect("tester");
+        assert!(h.doc_get(&plan).await.unwrap().is_none());
+
+        std::fs::rename(&away, &lost).unwrap();
+        p.clock.advance(chrono::Duration::minutes(1));
+        let status = service
+            .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
+            .await;
+        assert_eq!(status.handled.last().unwrap().2, Handled::Done);
+        w.drained().await;
+        let verdicts = events(&p, "evt.tester.verdict");
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].body["build"], good);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
+    for (wait, planned) in [(None, 0), (Some(60), 1)] {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (built, server) = pack(&p).await;
+        server.abort();
+        let _ = server.await;
+        let id = "20261219-110000-abcdef";
+        artifact(&p, &built, id, |_| {}).await;
+        let day = b"repo='demo'\nunit='builder'\n[[step]]\nname='unit'\nrun='tests/check'\n";
+        let hub = p.connect("builder");
+        let mut asked = hub.requests("builder").await.unwrap();
+
+        let contracts = dir.path().join("contracts");
+        Examples::write(&contracts);
+        let mut cfg = json!({"host":"test-a","root":dir.path(),"contracts":contracts});
+        if let Some(wait) = wait {
+            cfg["artifact_wait_seconds"] = wait.into();
+        }
+        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        let w = Worker::new(lane);
+        let h = p.connect("tester");
+        w.start(h.clone()).await.unwrap();
+        let mut service = serve(h.clone(), &e, &w).await;
+        let tick = tick(&p);
+        let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
+        let ask = asked.next().await.unwrap().unwrap();
+        p.clock.advance(chrono::Duration::seconds(61));
+        if planned == 1 {
+            // The wait is over before the answer comes.
+            service
+                .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
+                .await;
+        }
+        let m = ask.message.as_ref().unwrap();
+        let value = json!({"size":day.len(),"mode":0o644,"data":STANDARD.encode(day)});
+        hub.answer(m, Reply::value(value).body(&m.env.id))
+            .await
+            .unwrap();
+        ask.ack().await.unwrap();
+        service
+            .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
+            .await;
+        let plan = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
+        let plan = h.doc_get(&plan).await.unwrap().unwrap().value;
+        assert_eq!(plan["runs"].as_array().unwrap().len(), planned, "{wait:?}");
+        service.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_recipe_of_another_unit_or_repository_does_not_cancel_the_night() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let day = |repo: &str, unit: &str| {
+        format!("repo='{repo}'\nunit='{unit}'\n[[step]]\nname='unit'\nrun='tests/check'\n")
+            .into_bytes()
+    };
+    let ids = ["20261219-110000-00000a", "20261219-120000-00000b"];
+    let own = BTreeMap::from([
+        (format!("{}:{RECIPE}", ids[0]), day("demo", "another")),
+        (format!("{}:{RECIPE}", ids[1]), day("another", "second")),
+    ]);
+    let (built, server) = pack_with(&p, own).await;
+    artifact(&p, &built, ids[0], |_| {}).await;
+    artifact(&p, &built, ids[1], |d| d["unit"] = "second".into()).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let tick = tick(&p);
+    deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
+    w.drained().await;
+    let mut ended: Vec<_> = events(&p, "evt.tester.not_run")
+        .into_iter()
+        .map(|m| (m.body["build"].clone(), m.body["reason"].clone()))
+        .collect();
+    ended.sort_by_key(|(build, _)| build.to_string());
+    let why = "test recipe belongs to another unit";
+    assert_eq!(ended, ids.map(|id| (json!(id), json!(why))));
+    server.abort();
+}
+
+#[test]
+fn an_artifact_wait_out_of_range_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for (wait, good) in [(0, false), (1, true), (3600, true), (3601, false)] {
+        let cfg = json!({"host":"test-a","root":dir.path(),"contracts":"unused",
+            "artifact_wait_seconds":wait});
+        let lane = Lane::new(serde_json::from_value(cfg).unwrap());
+        assert_eq!(lane.is_ok(), good, "{wait}");
+    }
 }

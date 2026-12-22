@@ -4,7 +4,10 @@ Runs the packed programs of a passing unit build. A release run reads
 the whole platform recipe in `artifacts/pack/tests.toml`. Nightly ticks
 select the suites whose `on` names `nightly` on the newest artifact of
 each unit. An artifact built with an omission is passed over, and a unit
-whose packed `tests.toml` has no such suite gets no run.
+whose packed `tests.toml` has no such suite gets no run. A recipe that
+cannot be read in time, or that names another repository or unit, does not
+cancel the night: the run ends with that reason. A host that cannot read
+the builder's contract plans nothing, and the tick is tried again.
 Before queuing any run, the tester saves the tick's selections and run
 IDs in a private hub document. Redelivery uses that plan even if newer
 artifacts have arrived.
@@ -33,7 +36,8 @@ The admission document points at the run that did the work.
 
 A run for a role answers one seat and one ask, both frozen in `asked`.
 `asker` reads them there and refuses a record whose own target, ask or
-purpose says otherwise. A control seat is known by its name (`notify`),
+scope (build, purpose, kind and the rest) says otherwise. A build's record
+must hold that role's request with the bridge's stamp. A control seat is known by its name (`notify`),
 a worker or topic by its parts (`notify_parts`), never by a rendered name.
 Gate, release, artifact and night runs have no asker. A build event is
 read by the version it carries and must restate its build's request. The
@@ -85,8 +89,9 @@ row or the writer releasing its permit ends the wait.
 
 Progress is sent beside the run, in order and under fixed IDs. While the
 program runs, an event the hub did not take is retried on the hub clock.
-At the program's end each one left gets one attempt. None of this can
-change the outcome or stop the program.
+At the program's end each one left gets one attempt, all of them within
+`progress_wait_seconds`, and is then dropped. None of this can change the
+outcome or stop the program.
 
 Each run saves its outcome before releasing its workspace. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending
@@ -146,7 +151,11 @@ Pass the published source unchanged to `hgl-ai test log --step`.
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
 section with `host`, `root` and `contracts`.
-`resources` and `sdk` are optional. `HGL_AI_CAP` selects the cap program.
+`resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
+default 300) is how long the builder may take to answer one read of an
+artifact or a recipe. `progress_wait_seconds` (0 to 600, default 5) is
+how long an ended run waits for its last progress events. The service logs
+both values at its start. `HGL_AI_CAP` selects the cap program.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index

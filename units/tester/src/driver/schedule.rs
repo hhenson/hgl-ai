@@ -412,7 +412,8 @@ impl<'a> Schedule<'a> {
             self.unreachable = true;
             cancel.cancel();
         } else if let Some(reason) = stop {
-            if reason == HOST_OOM {
+            // A step that failed before the host ran out still fails the run.
+            if reason == HOST_OOM && st.status == StepStatus::NotRun {
                 self.summary.reason = Some(reason.clone());
             }
             self.stop_after(reason, cancel);
@@ -427,7 +428,7 @@ impl Completion {
     // Only a final worker outcome (after any retries) can stop its siblings.
     fn stop_reason(&self, opts: &super::Options) -> Option<String> {
         let st = &self.summary;
-        if st.status == StepStatus::NotRun && st.reason.as_deref() == Some(HOST_OOM) {
+        if self.host_oom {
             Some(HOST_OOM.into())
         } else if opts.gate && st.status == StepStatus::Fail {
             Some("earlier failure".into())

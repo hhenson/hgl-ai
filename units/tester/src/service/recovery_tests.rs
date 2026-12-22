@@ -689,7 +689,12 @@ async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
         run["about"] = about;
         // None of these has an asker who waits for a note.
         run.as_object_mut().unwrap().remove("notify");
-        run["asked"] = json!({"event":{"kind":"evt.builder.built","purpose":purpose}});
+        let source = match purpose {
+            "nightly" => "evt.scheduler.tick",
+            _ => "evt.builder.built",
+        };
+        run["asked"] = json!({"event":{"kind":source,"purpose":purpose,"build":run["build"],
+            "unit":run["unit"],"worktree_trigger":run["worktree_trigger"]}});
         h.doc_create(&key(field(&run, "id").unwrap()), run.clone())
             .await
             .unwrap();

@@ -28,6 +28,8 @@ pub(crate) struct Cut {
     pub read_failed: Notify,
     pub create_failed: Notify,
     pub publish_failed: Notify,
+    stalled: Mutex<Option<String>>,
+    pub publish_stalled: Notify,
     competing: Mutex<Option<(String, usize, Change)>>,
 }
 
@@ -53,6 +55,8 @@ impl Cut {
             read_failed: Notify::new(),
             create_failed: Notify::new(),
             publish_failed: Notify::new(),
+            stalled: Mutex::default(),
+            publish_stalled: Notify::new(),
             competing: Mutex::default(),
         })
     }
@@ -111,6 +115,12 @@ impl Cut {
     #[cfg(feature = "integration")]
     pub fn competed(&self) -> bool {
         self.competing.lock().unwrap().is_none()
+    }
+
+    /// From now on no event of `kind` gets an answer.
+    #[cfg(feature = "integration")]
+    pub fn stall_publish(&self, kind: &str) {
+        *self.stalled.lock().unwrap() = Some(kind.into());
     }
 
     pub fn fail_read_after(&self, name: &str, skip: usize) {
@@ -196,6 +206,10 @@ impl Hub for Cut {
         self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        if self.stalled.lock().unwrap().as_ref() == Some(&event.kind) {
+            self.publish_stalled.notify_one();
+            std::future::pending::<()>().await;
+        }
         let sent = self.hub.publish(event).await;
         if sent.is_err() {
             self.publish_failed.notify_one();

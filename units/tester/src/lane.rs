@@ -32,10 +32,22 @@ pub struct Settings {
     /// Only needed to release claims and locate output from pre-#2869 runs.
     pub tree: Option<PathBuf>,
     pub contracts: PathBuf,
+    /// How long the builder may take to answer one read of an artifact.
+    #[serde(default = "artifact_wait_seconds")]
+    pub artifact_wait_seconds: u32,
+    /// How long a run that has ended waits for its last progress events.
+    #[serde(default = "progress_wait_seconds")]
+    pub progress_wait_seconds: u32,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
     pub resources: crate::config::Builder,
+}
+fn artifact_wait_seconds() -> u32 {
+    300
+}
+fn progress_wait_seconds() -> u32 {
+    5
 }
 pub struct Lane {
     pub cfg: Settings,
@@ -91,8 +103,9 @@ async fn range(
     b: &Value,
     path: &str,
     offset: u64,
-    until: hgl_ai_kit::Time,
+    wait: chrono::Duration,
 ) -> Result<(u64, u64, Vec<u8>)> {
+    let until = h.clock().now() + wait;
     let bytes = format!("{offset}-{}", offset + CHUNK);
     let body = json!({"id":b["id"],"step":path,"bytes":bytes});
     let reply = match h
@@ -115,21 +128,13 @@ async fn range(
     Ok((size, mode, data))
 }
 
-/// A build's test recipe alone, without the pack around it.
-pub async fn recipe(h: &dyn Hub, b: &Value, until: hgl_ai_kit::Time) -> Result<Recipe> {
-    let mut text = Vec::new();
-    let mut expected = None;
-    loop {
-        let (size, _, data) = range(h, b, TESTS, text.len() as u64, until).await?;
-        ensure!(
-            size <= crate::recipe::MAX_BYTES && *expected.get_or_insert(size) == size,
-            "inconsistent or oversized tests.toml"
-        );
-        text.extend(data);
-        if text.len() as u64 == size {
-            return Ok(Recipe::parse(std::str::from_utf8(&text)?)?);
-        }
-    }
+/// A recipe decides nothing for a unit that it does not name. `v` is a build or a run.
+fn check_owner(recipe: &Recipe, v: &Value) -> Result<()> {
+    ensure!(
+        v["repo"] == recipe.repo && recipe.unit.as_ref().is_none_or(|u| v["unit"] == **u),
+        "test recipe belongs to another unit"
+    );
+    Ok(())
 }
 
 // req.builder.artifact is a range request, including the mode on every reply.
@@ -140,6 +145,7 @@ async fn fetch(
     dest: &Path,
     inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
     cancel: &Cancel,
+    wait: chrono::Duration,
 ) -> Result<()> {
     ensure!(compatible(b), "no tester on this platform");
     let initial_files = inputs.len();
@@ -169,9 +175,8 @@ async fn fetch(
             let mut hash = Sha256::new();
             loop {
                 ensure!(!cancel.is_cancelled(), "ended");
-                let until = h.clock().now() + chrono::Duration::minutes(5);
                 let (size, mode, data) = tokio::select! {
-                    part = range(h, b, path, offset, until) => part?,
+                    part = range(h, b, path, offset, wait) => part?,
                     _ = stop.notified() => bail!("ended")
                 };
                 ensure!(
@@ -202,6 +207,18 @@ impl Lane {
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
+        let wait = cfg.artifact_wait_seconds;
+        ensure!(
+            (1..=3600).contains(&wait),
+            "artifact_wait_seconds is not 1 to 3600"
+        );
+        let progress = cfg.progress_wait_seconds;
+        ensure!(progress <= 600, "progress_wait_seconds is not 0 to 600");
+        tracing::info!(
+            artifact_wait_seconds = wait,
+            progress_wait_seconds = progress,
+            "settings in force"
+        );
         fs::create_dir_all(&cfg.root)?;
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
@@ -226,18 +243,43 @@ impl Lane {
             contracts: Mutex::default(),
         })
     }
+    fn artifact_wait(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.cfg.artifact_wait_seconds.into())
+    }
+    /// Use the reader of the builder's contract. An error is this host's own
+    /// fault and says nothing about a document. It is not kept: a repair of
+    /// the directory is seen by the next use.
+    fn build_reader<T>(&self, read: impl FnOnce(&mut Contracts) -> T) -> Result<T> {
+        let mut contracts = self.contracts.lock().unwrap();
+        if contracts.is_none() {
+            let open = || {
+                let mut open = Contracts::open(std::slice::from_ref(&self.cfg.contracts))?;
+                let schema = open
+                    .schema(BUILD_CONTRACT)
+                    .ok_or(format!("no contract {BUILD_CONTRACT}"))?
+                    .to_owned();
+                // Also every schema that it refers to.
+                match open.schemas.check_words(&schema) {
+                    problems if problems.is_empty() => Ok(open),
+                    problems => Err(problems.join(", ")),
+                }
+            };
+            let open = open().map_err(|e: String| {
+                let why = crate::redact::single_line(&e, 200);
+                anyhow::anyhow!("cannot check build documents: {why}")
+            })?;
+            *contracts = Some(open);
+        }
+        Ok(read(contracts.as_mut().unwrap()))
+    }
+    /// Whether this host can judge a build document at all.
+    pub fn can_check_builds(&self) -> Result<()> {
+        self.build_reader(|_| ())
+    }
     /// Another unit wrote this document. Nothing in it selects, names or
     /// judges a run until the whole of it fits the builder's contract.
     pub fn check_build(&self, name: &str, record: &Value) -> Result<()> {
-        let mut contracts = self.contracts.lock().unwrap();
-        let reader = match &mut *contracts {
-            Some(open) => open,
-            none => none.insert(
-                Contracts::open(std::slice::from_ref(&self.cfg.contracts))
-                    .map_err(anyhow::Error::msg)?,
-            ),
-        };
-        let errors = reader.check(BUILD_CONTRACT, record);
+        let errors = self.build_reader(|reader| reader.check(BUILD_CONTRACT, record))?;
         ensure!(
             errors.is_empty(),
             "invalid build document: {}",
@@ -250,6 +292,25 @@ impl Lane {
             "build document names another build"
         );
         Ok(())
+    }
+    /// A build's own test recipe alone, without the pack around it.
+    pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
+        let mut text = Vec::new();
+        let mut expected = None;
+        loop {
+            let at = text.len() as u64;
+            let (size, _, data) = range(h, b, TESTS, at, self.artifact_wait()).await?;
+            ensure!(
+                size <= crate::recipe::MAX_BYTES && *expected.get_or_insert(size) == size,
+                "inconsistent or oversized tests.toml"
+            );
+            text.extend(data);
+            if text.len() as u64 == size {
+                let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
+                check_owner(&recipe, b)?;
+                return Ok(recipe);
+            }
+        }
     }
     pub async fn build(&self, h: &dyn Hub, id: &str) -> Result<Value> {
         check_build_id(id)?;
@@ -379,7 +440,8 @@ impl Lane {
             if let Some(path) = request {
                 cmd.arg("--request").arg(path);
             }
-            cmd.output()
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            crate::exec::launch::start_child(&mut cmd)?.wait_with_output()
         };
         // Legacy wrappers take the verb directly. The standalone v3
         // program requires the unit name and returns usage before dispatch.
@@ -501,7 +563,7 @@ impl Lane {
         );
         let root = dir.join("work");
         let mut inputs = BTreeMap::new();
-        fetch(h, &b, &root, &mut inputs, cancel).await?;
+        fetch(h, &b, &root, &mut inputs, cancel, self.artifact_wait()).await?;
         let pack = root.join("artifacts/pack");
         let mut env = vec![
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
@@ -515,7 +577,15 @@ impl Lane {
             );
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
-            fetch(h, &source, &under, &mut inputs, cancel).await?;
+            fetch(
+                h,
+                &source,
+                &under,
+                &mut inputs,
+                cancel,
+                self.artifact_wait(),
+            )
+            .await?;
             env.push((
                 "HGL_AI_UNDER_TEST".into(),
                 under.join("artifacts").display().to_string(),
@@ -544,10 +614,7 @@ impl Lane {
         let text =
             crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
         let mut recipe = Recipe::parse(&text)?;
-        ensure!(
-            recipe.repo == r["repo"] && recipe.unit.as_ref().is_none_or(|u| u == &r["unit"]),
-            "test recipe belongs to another unit"
-        );
+        check_owner(&recipe, r)?;
         let only = crate::plan::selectors(r)?;
         if let Some(names) = &only {
             for name in names {
