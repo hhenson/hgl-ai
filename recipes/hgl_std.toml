@@ -117,7 +117,8 @@ needs = ["step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
 
 # Hand-written C++ with tests of its own, built with the C++ compiler alone.
 # tests/native/<root>/<path>_test.cpp tests native/<root>/<path>.cpp, with
-# native/<root> on the include path. A tree without such a test has nothing to run.
+# native/<root> on the include path. A tree with neither a native source nor
+# such a test has nothing to run; native sources without any test fail.
 [[step]]
 name = "native-cpp"
 run = '''
@@ -128,7 +129,11 @@ if [ -d tests/native ]; then
   find tests/native -name '*_test.cpp' | sort > "$list"
 fi
 if [ ! -s "$list" ]; then
-  echo "native-cpp: no native tests in this tree"
+  if [ -d native ] && [ -n "$(find native -name '*.[ch]pp')" ]; then
+    echo "native-cpp: error: native sources but no tests/native/**/*_test.cpp" >&2
+    exit 1
+  fi
+  echo "native-cpp: no native sources or tests in this tree"
   exit 0
 fi
 while IFS= read -r test; do
@@ -142,5 +147,5 @@ paths = ["native/**", "tests/native/**", "recipes/**"]
 memcap_gb = 4
 time = "10m"
 parser = "lines"
-patterns = { error = ['^.+:\d+:\d+: (fatal )?error: .+$', '^.+:\d+: \w+: failed: .+$'] }
+patterns = { error = ['^.+:\d+:\d+: (fatal )?error: .+$', '^.+:\d+: \w+: failed: .+$', '^native-cpp: error: .+$'] }
 needs = ["tool:g++-15"]

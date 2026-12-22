@@ -1967,6 +1967,70 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
     );
 }
 
+/// hgl-ai#3077: the step may skip only a tree with no native code at all, so
+/// losing the tests of native sources cannot pass.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hgl_std_native_step_skips_only_a_tree_without_native_code() {
+    use hgl_ai_proto::build::Platform;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl_std.toml")).unwrap();
+    let run = step_of(&recipe, "native-cpp")
+        .run_for(Platform::Linux)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    // A compiler that needs its sources and leaves a passing test program.
+    let compiler = bin.join("g++-15");
+    fs::write(
+        &compiler,
+        r#"#!/bin/sh
+while [ "$1" != -o ]; do
+  case $1 in *.cpp) [ -f "$1" ] || exit 1 ;; esac
+  shift
+done
+printf '#!/bin/sh\necho ran\n' > "$2"
+chmod +x "$2"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    let source = "native/lib/io/reader.cpp";
+    let header = "native/lib/io/reader.hpp";
+    let test = "tests/native/lib/io/reader_test.cpp";
+    let renamed = "tests/native/lib/io/reader_tests.cpp";
+    for (files, passes, ran) in [
+        (&[][..], true, false),
+        (&["native/README.md"], true, false),
+        (&[source], false, false),
+        (&[header], false, false),
+        (&[source, renamed], false, false),
+        (&[test], false, false),
+        (&[source, header, test], true, true),
+    ] {
+        let tree = tempfile::tempdir().unwrap();
+        for file in files {
+            let file = tree.path().join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        let out = Command::new("sh")
+            .args(["-c", run])
+            .current_dir(tree.path())
+            .env("PATH", &path)
+            .env("HGL_AI_BUILD_DIR", tree.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), passes, "{files:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.contains("ran\n"), ran, "{files:?}: {out:?}");
+    }
+}
+
 /// hgl-ai#1289: hgl_core runs the conformance-map regression suite and map check
 /// on Linux without a file guard or compiler prerequisite, selects on Core/pinned
 /// spec, both conformance trees, both checker scripts, .gitmodules, and the recipe,
