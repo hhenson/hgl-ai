@@ -71,6 +71,11 @@
       "type": "string",
       "pattern": "^[0-9a-f]{40}$"
     },
+    "stamp": {
+      "description": "Added (hgl-ai#3507): the commit compiled into the programs of an artifact of `hgl-ai`, its `version`. A pass of such an artifact without it is from an older builder, and deploy could not verify its program: the builder replaces it at its next start.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
     "packed": {
       "description": "Added (card): the release unit's packages, each unit's artifact by the build that made it.",
       "type": "array",
@@ -118,12 +123,12 @@
       "required": ["through", "job", "to"]
     },
     "replaced": {
-      "description": "Added (card, `fresh`): the work of this record is replaced, by `by`, from the override on. Written first by the override; never cleared. Every result that states this work counts for nothing.",
+      "description": "Added (card, `fresh`): the work of this record is replaced, by `by`, from the override on. Written first by the override, or by the builder itself at its start for an artifact without `stamp`; never cleared. Every result that states this work counts for nothing.",
       "type": "object",
       "properties": {
         "by": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
         "override": {
-          "description": "The envelope id of the `fresh` override.",
+          "description": "The envelope id of the `fresh` override. Absent where the builder replaced the work itself.",
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$"
         }

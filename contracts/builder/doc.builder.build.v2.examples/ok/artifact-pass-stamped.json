@@ -1,0 +1,43 @@
+{
+  "v": 1,
+  "id": "20261218-171920-5d1a08",
+  "repo": "hgl-ai",
+  "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+  "base_sha": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+  "host": "lab1",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "status": "pass",
+  "started_at": "20261218T171920Z",
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "compile",
+      "status": "pass",
+      "wall_ms": 142000
+    }
+  ],
+  "purpose": "artifact",
+  "unit": "tester",
+  "asked": {
+    "event": {
+      "kind": "evt.lander.landed",
+      "id": "01JFH000000000000000000120",
+      "body": {
+        "id": "20261218-171920-5d1a08",
+        "repo": "hgl-ai",
+        "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+        "cold": true,
+        "measurement": false,
+        "purpose": "artifact",
+        "unit": "tester",
+        "platform": "linux",
+        "arch": "x86_64"
+      }
+    }
+  },
+  "version": "3f0c1d2e4b5a69788796a5b4c3d2e1f001234567",
+  "ended_at": "20261218T172420Z",
+  "stamp": "3f0c1d2e4b5a69788796a5b4c3d2e1f001234567"
+}
