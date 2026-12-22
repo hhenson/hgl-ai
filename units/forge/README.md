@@ -306,7 +306,14 @@ comes first and refuses both refs, or follows both.
 - **Facts:** a digest of the state and labels of the PR and the named issues, the
   PR's title and text, each review with its author, verdict, text, commit and
   dismissal, and each code thread comment with its author, text, place, commits
-  and resolution. An author counts with name and kind of account.
+  and resolution. An author counts with name and kind of account. For the risk
+  evidence it also has the text of each ordinary comment of the PR, the closing
+  references that the forge recorded from any of its texts, and the history of
+  the labels with who added and removed each. An issue that the PR closes counts
+  like a named one, in whichever repository of the forge it is. The question need
+  not name it. Of each of these the length of the timeline and its last record
+  count too. So anything new on one of them, of whatever kind, refuses an attempt
+  from before it, and the lander asks again.
 - **Hub places:** stream, its creation time, subject and sequence for each
   document, set of documents and event subject that the lander read. The receiver
   reads the hub last, under the locks, and refuses if anything is stored there
