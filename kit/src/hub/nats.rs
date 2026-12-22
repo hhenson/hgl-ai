@@ -1102,8 +1102,8 @@ fn missing_hint(reason: String) -> String {
     }
 }
 
-/// Whether a JetStream request failed because the hub timed out or had no responders
-/// (exit 10), rather than a refusal (`is_unreachable_request`).
+/// Whether a JetStream request failed because the hub timed out, had no responders or
+/// could not do it now (exit 10), rather than a refusal (`is_unreachable_request`).
 fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
     use jetstream::context::{
         ConsumerInfoError, ConsumerInfoErrorKind, PublishError, PublishErrorKind, RequestError,
@@ -1124,7 +1124,8 @@ fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
     while let Some(e) = cur {
         away!(e;
             RequestError => RequestErrorKind::TimedOut | RequestErrorKind::NoResponders,
-            PublishError => PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe,
+            // No stream took it: async-nats' name for a publish with no responders.
+            PublishError => PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe | PublishErrorKind::StreamNotFound,
             ConsumerError => ConsumerErrorKind::TimedOut,
             // async-nats 0.42 drops the request source (including no
             // responders or a broken pipe) converting these two errors.
@@ -1136,9 +1137,21 @@ fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
             kv::UpdateError => kv::UpdateErrorKind::TimedOut,
             kv::StatusError => kv::StatusErrorKind::TimedOut,
         );
+        if e.is::<PublishError>()
+            && let Some(refusal) = e.source().and_then(|s| s.downcast_ref())
+            && is_the_hubs_state(refusal)
+        {
+            return true;
+        }
         cur = e.source();
     }
     false
+}
+
+/// The hub took a publish and could not store it, as with its storage full (503): its own
+/// state, which passes, and not what was sent (400).
+fn is_the_hubs_state(refusal: &jetstream::Error) -> bool {
+    refusal.code() >= 500
 }
 
 /// `create` again after each pause while it is refused at the consumer limit; any other
@@ -2121,6 +2134,30 @@ mod tests {
         let other =
             jetstream::context::RequestError::from(jetstream::context::RequestErrorKind::Other);
         assert!(!boxed(ConsumerError::from(other).into()));
+    }
+
+    /// A publish that the hub could not store now is the hub away; one that it refuses for
+    /// what was sent is not (hgl-ai#3037).
+    #[test]
+    fn a_publish_the_hub_cannot_store_now_is_the_hub_away() {
+        use jetstream::context::{PublishError, PublishErrorKind};
+        let refused = |code: u64, err_code: u64| -> jetstream::Error {
+            serde_json::from_value(serde_json::json!({
+                "code": code, "err_code": err_code, "description": "refused"
+            }))
+            .unwrap()
+        };
+        // Insufficient resources, and a stream's store that failed.
+        assert!(is_the_hubs_state(&refused(503, 10023)));
+        assert!(is_the_hubs_state(&refused(503, 10077)));
+        // Larger than the stream takes.
+        assert!(!is_the_hubs_state(&refused(400, 10054)));
+        let publish = |kind: PublishErrorKind| PublishError::from(kind);
+        assert!(is_unreachable(&publish(PublishErrorKind::StreamNotFound)));
+        // As a document's write wraps it.
+        let write = kv::UpdateError::from(publish(PublishErrorKind::StreamNotFound));
+        assert!(is_unreachable(&write));
+        assert!(!is_unreachable(&publish(PublishErrorKind::Other)));
     }
 
     /// The binding is the same on both sides of the hub: the asker's of what it sends, the

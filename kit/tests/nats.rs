@@ -615,6 +615,87 @@ async fn the_sample_unit_runs_under_its_own_identity() {
     running.stop().await.unwrap();
 }
 
+/// Answers with a value of as many characters as it is asked for.
+struct Sized;
+
+#[async_trait]
+impl hgl_ai_kit::Unit for Sized {
+    async fn request(&self, _: &hgl_ai_kit::Ctx, m: &Message) -> Reply {
+        let n = m.body["size"].as_u64().unwrap() as usize;
+        Reply::value(json!("x".repeat(n)))
+    }
+}
+
+/// Let `stream` take no more, or as before: a stand-in for a full store, which JetStream
+/// refuses with the same status, 503.
+async fn set_full(f: &Nats, stream: &str, full: bool) {
+    use async_nats::jetstream::stream::DiscardPolicy;
+    let mut s = f.hub.admin().get_stream(stream).await.unwrap();
+    let mut config = s.info().await.unwrap().config.clone();
+    config.max_bytes = if full { 1 } else { -1 };
+    config.discard = if full {
+        DiscardPolicy::New
+    } else {
+        DiscardPolicy::Old
+    };
+    f.hub.admin().update_stream(config).await.unwrap();
+}
+
+/// A reply that the hub cannot store now keeps its request: the service ends, and the
+/// next one answers it, by then late. One that may never be sent is still settled
+/// without an answer (hgl-ai#3037).
+#[tokio::test]
+async fn a_request_whose_reply_cannot_be_stored_now_is_kept() {
+    let f = Nats::start().await;
+    let asker = f.connect("asker").await;
+    let start = async || {
+        hgl_ai_kit::Service::new("answerer", "v1", f.connect("answerer").await)
+            .boot(f.clock.now(), None)
+            .start(Sized)
+            .await
+            .unwrap()
+    };
+    let ask = async |id: &str, size: usize| {
+        let until = f.clock.now() + chrono::Duration::seconds(30);
+        let draft = Draft::new("req.answerer.add", json!({ "size": size })).id(id);
+        asker.request(draft, until).await.unwrap()
+    };
+    let kept = async || {
+        let mut s = f.hub.admin().get_stream("REQ").await.unwrap();
+        s.info().await.unwrap().state.messages
+    };
+    let service = start().await;
+    set_full(&f, "REPLY", true).await;
+    let (none, ()) = tokio::join!(ask("full", 1), async {
+        let ended = service.join().await;
+        assert!(
+            matches!(ended, Err(HubError::Unreachable { .. })),
+            "{ended:?}"
+        );
+        f.clock.advance(chrono::Duration::seconds(31));
+    });
+    assert_eq!(none, Answer::NoAnswer { id: "full".into() });
+    assert_eq!(kept().await, 1);
+    set_full(&f, "REPLY", false).await;
+    let mut service = start().await;
+    let Answer::Reply(reply) = ask("full", 1).await else {
+        panic!("no reply")
+    };
+    assert_eq!(
+        reply.body,
+        json!({ "id": "full", "state": "done", "value": "x" })
+    );
+    // Larger than any message.
+    let (none, ()) = tokio::join!(ask("large", MAX_MESSAGE_BYTES), async {
+        let status = service.wait(|s| s.settled.len() == 2).await;
+        assert_eq!((status.answered.len(), status.unread.len()), (1, 1));
+        f.clock.advance(chrono::Duration::seconds(31));
+    });
+    assert_eq!(none, Answer::NoAnswer { id: "large".into() });
+    assert_eq!(kept().await, 0);
+    service.stop().await.unwrap();
+}
+
 /// Fails its own check, or not: which of two processes it is.
 struct Checked(bool);
 
