@@ -219,9 +219,11 @@ comes first and refuses both refs, or follows both.
   expired that entry, the attempt is refused.
 - **Facts:** a digest of the state and labels of the PR and the named issues,
   the reviews with their dismissal, and resolved threads.
-- **Hub places:** stream, subject and sequence for each document, set of documents
-  and event subject that the lander read. The receiver reads the hub last, under
-  the locks, and refuses if anything is stored there later. It parses nothing. A
+- **Hub places:** stream, its creation time, subject and sequence for each
+  document, set of documents and event subject that the lander read. The receiver
+  reads the hub last, under the locks, and refuses if anything is stored there
+  later. It also refuses if the stream was made again, or no longer holds the
+  message after the place (events are kept 14 days). It parses nothing. A
   write that the hub stores after this read follows the landing. A hub that is
   absent or late refuses.
 - **Settings:** SHA-256 of the landing settings file, compared only where

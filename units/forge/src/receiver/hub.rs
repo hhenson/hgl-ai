@@ -3,6 +3,9 @@
 //! Only sequences are read. A document's revision, a set of documents and an
 //! event subject are all the same question: does the stream hold a message on
 //! this subject after that place? The content is the lander's to judge.
+//!
+//! "No" counts only if the stream could still answer. It must be the one that
+//! the lander read, and must have lost nothing that it stored after the place.
 use super::Config;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::hub::{cred::Credential, nats::API_PREFIX};
@@ -18,6 +21,9 @@ pub struct Bound {
     /// One subject, or a filter with wildcards for a set.
     pub subject: String,
     pub after: u64,
+    /// When the hub made the stream, from its stream info. A stream that was
+    /// deleted and made again has another time, whatever its sequence is.
+    pub created: chrono::DateTime<chrono::Utc>,
 }
 
 pub struct Reader {
@@ -64,15 +70,6 @@ impl Reader {
                 !name.is_empty() && !name.contains(['.', '*', '>', ' ']),
                 "invalid stream name"
             );
-            // A stream made again starts over, so nothing in it would be later.
-            let info = self
-                .ask(format!("{API_PREFIX}.STREAM.INFO.{name}"), json!({}))
-                .await?;
-            let last = info.pointer("/state/last_seq").and_then(Value::as_u64);
-            ensure!(
-                last.is_some_and(|last| last >= b.after),
-                "stream {name} is not the one that the attempt read"
-            );
             let next = b.after.checked_add(1).context("invalid sequence")?;
             let found = self
                 .ask(
@@ -87,6 +84,28 @@ impl Reader {
             ensure!(
                 found.pointer("/error/err_code") == Some(&json!(10037)),
                 "the hub refused to read {name}"
+            );
+            // Asked after the search: a stream that is the same one and whole
+            // now was so then. The other order would miss a change in between.
+            let info = self
+                .ask(format!("{API_PREFIX}.STREAM.INFO.{name}"), json!({}))
+                .await?;
+            let created = info.pointer("/created").and_then(Value::as_str);
+            let state = |key: &str| {
+                info.pointer(&format!("/state/{key}"))
+                    .and_then(Value::as_u64)
+            };
+            ensure!(
+                created.and_then(|t| t.parse().ok()) == Some(b.created)
+                    && state("last_seq").is_some_and(|last| last >= b.after),
+                "stream {name} is not the one that the attempt read"
+            );
+            // Age removes the oldest messages first. With the next one gone, a
+            // later message on the subject may have come and gone too.
+            ensure!(
+                state("first_seq").is_some_and(|first| first <= next),
+                "stream {name} no longer holds what came after {}",
+                b.after
             );
         }
         Ok(())

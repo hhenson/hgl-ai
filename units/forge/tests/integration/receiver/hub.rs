@@ -178,10 +178,11 @@ async fn an_acknowledged_write_is_always_seen_under_load() {
         .await
         .unwrap();
     let mut revision = rules.doc_get(RULES).await.unwrap().unwrap().revision;
-    let at = |stream: &str, subject: &str, after| Bound {
-        stream: stream.into(),
-        subject: subject.into(),
+    let documents = now(&hub, "KV_doc_rules", "$KV.doc_rules.rules").await;
+    let events = now(&hub, "EVT", "evt.bridge.turn").await;
+    let at = |bound: &Bound, after| Bound {
         after,
+        ..bound.clone()
     };
     for n in 0..200 {
         let old = revision;
@@ -190,23 +191,70 @@ async fn an_acknowledged_write_is_always_seen_under_load() {
             .publish(Draft::new("evt.bridge.turn", json!({})))
             .await
             .unwrap();
-        for (stream, subject, seq) in [
-            ("KV_doc_rules", "$KV.doc_rules.rules", revision.0),
-            ("EVT", "evt.bridge.turn", sent.place.seq),
-        ] {
-            let missed = reader.unchanged(&[at(stream, subject, seq - 1)]).await;
+        for (bound, seq) in [(&documents, revision.0), (&events, sent.place.seq)] {
+            let missed = reader.unchanged(&[at(bound, seq - 1)]).await;
             let err = missed.expect_err("an acknowledged write was not seen");
             assert!(err.to_string().contains("the hub changed"), "{err}");
-            reader.unchanged(&[at(stream, subject, seq)]).await.unwrap();
+            reader.unchanged(&[at(bound, seq)]).await.unwrap();
         }
     }
-    // A stream that was made again is behind what the attempt read.
-    let err = reader
-        .unchanged(&[at("EVT", "evt.bridge.turn", u64::MAX / 2)])
-        .await;
+    // A stream that is behind what the attempt read is another one.
+    let err = reader.unchanged(&[at(&events, u64::MAX / 2)]).await;
     assert!(err.unwrap_err().to_string().contains("is not the one"));
     stop.store(true, Ordering::Relaxed);
     for task in load {
         assert!(task.await.unwrap() > 0);
     }
+}
+
+/// An event that was stored and has aged out leaves no trace but the stream's
+/// first sequence. A purge up to a sequence leaves the stream as age does.
+#[tokio::test]
+async fn a_place_that_retention_has_passed_is_refused() {
+    let hub = start_hub().await;
+    let reader = Reader::connect(hub.url(), hub.credential("receiver"))
+        .await
+        .unwrap();
+    event(&hub, "bridge.host-a", "evt.bridge.turn").await;
+    let bound = now(&hub, "EVT", "evt.builder.>").await;
+    let events = hub.admin().get_stream("EVT").await.unwrap();
+    // All that was read has aged out, and nothing after it: still whole.
+    let next = bound.after + 1;
+    events.purge().sequence(next).await.unwrap();
+    reader
+        .unchanged(std::slice::from_ref(&bound))
+        .await
+        .unwrap();
+    // The event that would refuse the attempt has aged out too.
+    event(&hub, "builder", "evt.builder.built").await;
+    event(&hub, "bridge.host-a", "evt.bridge.turn").await;
+    events.purge().sequence(next + 1).await.unwrap();
+    let err = reader.unchanged(&[bound]).await.unwrap_err().to_string();
+    assert!(err.contains("no longer holds"), "{err}");
+    // A new attempt binds what is there now.
+    let bound = now(&hub, "EVT", "evt.builder.>").await;
+    reader.unchanged(&[bound]).await.unwrap();
+}
+
+/// A stream deleted and made again, then written past the bound sequence.
+#[tokio::test]
+async fn a_stream_made_again_is_refused_at_any_sequence() {
+    let hub = start_hub().await;
+    let reader = Reader::connect(hub.url(), hub.credential("receiver"))
+        .await
+        .unwrap();
+    event(&hub, "builder", "evt.builder.built").await;
+    let bound = now(&hub, "EVT", "evt.builder.>").await;
+    let old = hub.admin().get_stream("EVT").await.unwrap();
+    let config = old.cached_info().config.clone();
+    hub.admin().delete_stream("EVT").await.unwrap();
+    hub.admin().create_stream(config).await.unwrap();
+    for _ in 0..=bound.after {
+        event(&hub, "bridge.host-a", "evt.bridge.turn").await;
+    }
+    let again = now(&hub, "EVT", "evt.builder.>").await;
+    assert!(again.after > bound.after);
+    let err = reader.unchanged(&[bound]).await.unwrap_err().to_string();
+    assert!(err.contains("is not the one"), "{err}");
+    reader.unchanged(&[again]).await.unwrap();
 }

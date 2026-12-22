@@ -66,6 +66,20 @@ async fn start_hub() -> LaidOut {
     hub
 }
 
+/// `subject` bound at the place where its stream stands now.
+async fn now(hub: &LaidOut, stream: &str, subject: &str) -> Bound {
+    let at = hub.admin().get_stream(stream).await.unwrap();
+    let info = at.cached_info();
+    let made = info.created;
+    Bound {
+        stream: stream.into(),
+        subject: subject.into(),
+        after: info.state.last_sequence,
+        created: chrono::DateTime::from_timestamp(made.unix_timestamp(), made.nanosecond())
+            .unwrap(),
+    }
+}
+
 /// What a lander reads: two documents, the set of owner threads, two kinds of
 /// events. Each is bound at the place where its stream stands now.
 async fn bound(hub: &LaidOut) -> Vec<Bound> {
@@ -80,12 +94,7 @@ async fn bound(hub: &LaidOut) -> Vec<Bound> {
         ("EVT", "evt.builder.>".to_owned()),
         ("EVT", "evt.bridge.turn".to_owned()),
     ] {
-        let mut at = hub.admin().get_stream(stream).await.unwrap();
-        all.push(Bound {
-            stream: stream.into(),
-            subject,
-            after: at.info().await.unwrap().state.last_sequence,
-        });
+        all.push(now(hub, stream, &subject).await);
     }
     all
 }
