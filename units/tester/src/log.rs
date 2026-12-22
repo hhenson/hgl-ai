@@ -88,28 +88,6 @@ fn read_saved(
     Some(read_in(dir, &s, step, bytes, false))
 }
 
-/// The files that a finished run's status names, below its directory.
-pub(crate) fn named_files(s: &Summary) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-    for row in s.steps.iter().filter(|row| single_component(&row.name)) {
-        // A step that did not start can have no log.
-        if row.log.is_some() && (row.exit.is_some() || row.log_bytes > 0) {
-            files.push(format!("{}.log", row.name).into());
-        }
-        let first = row.first_attempt.as_ref();
-        if first.is_some_and(|a| a.log_bytes > 0) {
-            files.push(format!("{}@first.log", row.name).into());
-        }
-        let earlier = first.into_iter().flat_map(|a| &a.artifacts);
-        for path in row.artifacts.iter().chain(earlier).map(Path::new) {
-            if path.components().all(|c| matches!(c, Component::Normal(_))) {
-                files.push(path.to_owned());
-            }
-        }
-    }
-    files
-}
-
 fn read_in(
     dir: &std::fs::File,
     summary: &Summary,

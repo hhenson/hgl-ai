@@ -30,21 +30,6 @@ pub(super) fn task_except(root: &Path, keep: &[String]) -> Result<()> {
     remove(&parent, root.file_name().unwrap(), keep)
 }
 
-/// Give its owner back the rights on `dir`, as its removal would.
-pub(super) fn open_up(dir: &Path) -> Result<()> {
-    let parent = open(
-        dir.parent().unwrap(),
-        OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let name = CString::new(dir.file_name().unwrap().as_bytes()).map_err(|_| Errno::INVAL)?;
-    let st = statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
-        open_owned(&parent, &name, &st)?;
-    }
-    Ok(())
-}
-
 /// The primary checkout and runs directory belong to tree. Never chmod
 /// or delete either one, or follow a symlink in place of either.
 pub(super) fn legacy(primary: &Path, ids: &[String]) -> Result<()> {
