@@ -1352,6 +1352,24 @@ mod tests {
             assert_eq!(result.exit, Some(code), "{result:?}");
             assert!(result.launched.is_some());
         }
+        let result = run("cd units && cd demo && tests/exit 3");
+        assert_eq!(result.exit, Some(3), "{result:?}");
+        // One name can still be a link that leads out of the workspace.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("tests")).unwrap();
+        std::fs::copy(
+            root.join("units/demo/tests/exit"),
+            outside.path().join("tests/exit"),
+        )
+        .unwrap();
+        let link = root.join("out");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let result = run("cd out && tests/exit 0");
+        assert!(
+            result.exit.is_none() && result.error.is_some(),
+            "{result:?}"
+        );
+        std::fs::remove_file(link).unwrap();
         let broken = run("units/demo/tests/broken");
         assert!(
             broken.launched.is_none() && broken.error.is_some(),

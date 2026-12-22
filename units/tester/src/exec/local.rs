@@ -77,8 +77,9 @@ pub struct Local {
 pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
     let invalid = || std::io::Error::other("expected a packed test program");
     let words = shlex::split(script).ok_or_else(invalid)?;
-    let relative = |s: &str| {
-        s.contains('/')
+    let directory = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
             && Path::new(s).components().all(|c| {
                 matches!(
                     c,
@@ -86,11 +87,13 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
                 )
             })
     };
+    // A program without a slash would be looked up in PATH.
+    let relative = |s: &str| s.contains('/') && directory(s);
     let mut commands = Vec::new();
     let mut program = false;
     for args in words.split(|s| s == "&&") {
         program = match args {
-            [cd, path] if cd == "cd" && relative(path) => false,
+            [cd, path] if cd == "cd" && directory(path) => false,
             [tar, flags, path]
                 if tar == "tar"
                     && flags == "-xf"
@@ -429,6 +432,20 @@ fn only_packed_programs_are_test_commands() {
     assert!(
         packed_command("tar -xf artifacts/build/test.tar && cd units/demo && tests/check").is_ok()
     );
+}
+
+#[test]
+fn a_packed_suite_directory_can_be_one_name_but_its_program_cannot() {
+    for dir in ["units", "./units", "units/demo", "."] {
+        let script = format!("cd {dir} && tests/check");
+        assert!(packed_command(&script).is_ok(), "{script}");
+    }
+    for dir in ["''", "-", "-P", "..", "units/..", "/units"] {
+        let script = format!("cd {dir} && tests/check");
+        assert!(packed_command(&script).is_err(), "{script}");
+    }
+    assert!(packed_command("cd units && check").is_err());
+    assert!(packed_command("cd units").is_err());
 }
 
 #[test]
