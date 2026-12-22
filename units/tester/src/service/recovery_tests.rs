@@ -732,7 +732,8 @@ fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// A run's directory as it is after its tests: a step with a log and a report.
+/// A run's directory as it is after its tests: a step with a log and a report,
+/// after a first attempt that failed without a word.
 fn write_output(dir: &Path, mut summary: Summary, id: &str) -> Summary {
     summary.id = id.into();
     let row = &mut summary.steps[0];
@@ -741,7 +742,17 @@ fn write_output(dir: &Path, mut summary: Summary, id: &str) -> Summary {
     row.log_bytes = 4;
     row.exit = Some(0);
     row.artifacts = vec![report.clone()];
+    row.first_attempt = Some(Box::new(crate::build::FailedAttempt {
+        exit: Some(1),
+        reason: None,
+        wall_ms: 1,
+        log_bytes: 0,
+        errors: 0,
+        warnings: 0,
+        artifacts: vec![],
+    }));
     std::fs::write(dir.join(format!("{}.log", row.name)), "text").unwrap();
+    std::fs::write(dir.join(format!("{}@first.log", row.name)), "").unwrap();
     std::fs::create_dir_all(dir.join(&report).parent().unwrap()).unwrap();
     std::fs::write(dir.join(&report), "<testsuite/>").unwrap();
     crate::store::write_final(dir, &summary).unwrap();
@@ -846,6 +857,8 @@ async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
         ("log", true, 0o755),
         ("log", true, 0o444),
         ("report", true, 0o755),
+        ("first", true, 0o755),
+        ("index", true, 0o755),
         ("all", false, 0o755),
     ] {
         let case = format!("{removed}, {older}, {mode:o}");
@@ -861,7 +874,19 @@ async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
         gate["purpose"] = "gate".into();
         gate["about"] = json!({"repo":"demo","pr":12});
         let dir = w.lane.take(if older { &run } else { &gate }).unwrap();
-        let summary = write_output(&dir, summary, id);
+        let mut summary = write_output(&dir, summary, id);
+        if removed == "index" {
+            // A status too long to serve needs the index beside it.
+            let long = "x".repeat(crate::log::MAX_STATUS as usize);
+            summary.tests.failures.push(
+                serde_json::from_value(
+                    json!({"step":"suite","name":"long","message":long,"start":0,"end":0}),
+                )
+                .unwrap(),
+            );
+            crate::store::write_final(&dir, &summary).unwrap();
+            summary.tests.failures.clear();
+        }
         let step = summary.steps[0].name.clone();
         let report = summary.steps[0].artifacts[0].clone();
         amend(h.as_ref(), id, |r| {
@@ -877,7 +902,12 @@ async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
         w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
         let saved = get(h.as_ref(), id).await.unwrap().value;
         assert_eq!(saved["freed"] == true, older, "{saved}");
-        let wanted = if removed == "report" { &report } else { &step };
+        let first = format!("{step}@first");
+        let wanted = match removed {
+            "report" => &report,
+            "first" => &first,
+            _ => &step,
+        };
         let log = log_request(&p, id, wanted);
         assert!(w.request(h.as_ref(), &log).await.is_ok(), "{case}");
         match removed {
@@ -887,6 +917,8 @@ async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
             }
             "status" => std::fs::remove_file(dir.join(crate::store::STATUS_FILE)).unwrap(),
             "log" => std::fs::remove_file(dir.join(format!("{step}.log"))).unwrap(),
+            "first" => std::fs::remove_file(dir.join(format!("{first}.log"))).unwrap(),
+            "index" => std::fs::remove_file(dir.join(crate::store::LOG_INDEX)).unwrap(),
             _ => std::fs::remove_file(dir.join(&report)).unwrap(),
         }
         // Without the closure the log is missing, and no more than that.
@@ -911,6 +943,55 @@ async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
         assert_eq!(saved["gone"] == true, older, "{saved}");
         assert!(!dir.exists(), "{case}");
     }
+}
+
+#[tokio::test]
+async fn output_of_an_older_tester_that_cannot_be_checked_is_checked_again() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let (own, summary) = running(&p, h.as_ref(), false).await;
+    let id = field(&own, "id").unwrap();
+    let mut gate = own.clone();
+    let cut = "20261218-111111-000001";
+    gate["id"] = cut.into();
+    let own_dir = w.lane.take(&own).unwrap();
+    let dir = w.lane.take(&gate).unwrap();
+    gate["purpose"] = "gate".into();
+    gate["about"] = json!({"repo":"demo","pr":12});
+    gate["freed"] = true.into();
+    h.doc_create(&key(cut), gate).await.unwrap();
+    for (id, dir) in [(id, &own_dir), (cut, &dir)] {
+        let done = write_output(dir, summary.clone(), id);
+        w.finish(h.as_ref(), id, &Ok(done)).await.unwrap();
+    }
+    let step = summary.steps[0].name.clone();
+    std::fs::remove_file(dir.join(format!("{step}.log"))).unwrap();
+    // Reading a directory in its place fails for every account.
+    let status = dir.join(crate::store::STATUS_FILE);
+    let held = dir.join("held");
+    std::fs::rename(&status, &held).unwrap();
+    std::fs::create_dir(&status).unwrap();
+    let t = json!({"repo":"demo","issue":12});
+    h.doc_create(&closed(&t), t.clone()).await.unwrap();
+    for _ in 0..2 {
+        let e = w.handle(h.as_ref(), &closure(&p)).await.unwrap_err();
+        assert!(e.to_string().contains(cut), "{e}");
+        // The issue's own run does not wait for it.
+        assert!(!own_dir.exists() && held.is_file());
+        assert_eq!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
+        let saved = get(h.as_ref(), cut).await.unwrap().value;
+        assert!(saved["gone"] != true && saved["apart"].is_null(), "{saved}");
+    }
+    std::fs::remove_dir(&status).unwrap();
+    std::fs::rename(&held, &status).unwrap();
+    w.handle(h.as_ref(), &closure(&p)).await.unwrap();
+    assert!(!dir.exists());
+    let reply = w.request(h.as_ref(), &log_request(&p, cut, &step)).await;
+    let gone = json!({"gone":"with-task","task":t});
+    assert_eq!(reply.unwrap().value, Some(gone));
 }
 
 #[tokio::test]
