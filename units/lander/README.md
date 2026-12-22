@@ -51,11 +51,17 @@ The labels, the task and the closing issues come from `doc.forge.risk` alone
 (#2930). Events only add: a `risk-high` that one ever showed counts until the
 document shows its removal by the owner of the pull request's repository.
 
+- A moved issue counts under every name that the document gives it: for a
+  `risk-high` once seen, for owner questions and for its events.
 - Before each attempt the lander sends one `req.forge.refresh` under its
   lease, with a new ID. Both checks of the attempt need the document of that
   answer, at that revision, for this head and this stay at it. Its revision is
   the last thing read from the hub before the push. A retry or a restart
   before the push asks again. Recovery after a push does not.
+- An event about the change that is delivered after the last read of the EVT
+  tail stops the push too, though the document does not show it yet.
+- No status says `ready` before the answer to that request is judged. Until
+  then line 1 is `missing`, with the reason if the forge gave none or refused.
 - No document, one being refreshed, an old one, an unknown closing set or
   unknown labels leave line 1 `missing`, and the ask waits. So does an event
   after the document's `through` that makes the forge read again.
@@ -64,7 +70,8 @@ document shows its removal by the owner of the pull request's repository.
   whole, is not cleared by an empty history either.
 - Every closing issue counts for `risk-high` and for owner questions, in any
   repository. The task alone gives the `risk:` label and a named tier, and
-  the class and risk for the review rules.
+  the class and risk for the review rules. The pull request is never its own
+  task.
 - Without a usable document the review is not judged: labels that were not
   read are not `unknown`, which a rule can accept. A finding is then shown and
   ends nothing.

@@ -48,6 +48,14 @@ pub(super) fn subject(repo: &str, number: u64, names: &[&str]) -> Value {
         "transitions":{"state":"known","latest":[]}})
 }
 
+/// The pull request closes the issue by this name, and it has moved since.
+pub(super) fn closes_moved(doc: &mut Value, name: (&str, u64), issue: Value) {
+    closes(doc, issue);
+    let references = doc["read"]["closing"]["references"].as_array_mut().unwrap();
+    let id = json!({"full_repo":name.0,"number":name.1});
+    references.last_mut().unwrap()["named"] = id;
+}
+
 /// Make this issue one that the pull request closes.
 pub(super) fn closes(doc: &mut Value, issue: Value) {
     let id = json!({"full_repo":issue["full_repo"],"number":issue["number"]});

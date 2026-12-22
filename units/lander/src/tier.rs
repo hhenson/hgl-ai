@@ -250,9 +250,10 @@ impl Remotes {
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<Assessment> {
         let seen = facts::seen(t, events)?;
+        // These are all the events there are, so also those of every issue.
         let read = risk::Read {
             events,
-            issues: &risk::Issues::new(),
+            issues: &risk::named(risk),
             seen: &seen,
         };
         let labels = risk::judge(risk, t, full, &read)?;

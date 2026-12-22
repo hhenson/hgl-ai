@@ -1,5 +1,7 @@
 use super::*;
-use hgl_ai_kit::{Place, hub::memory::MemoryHub};
+use futures::StreamExt;
+use hgl_ai_kit::{Clock, Place, ScriptedClock, hub::memory::MemoryHub};
+use std::sync::Arc;
 
 const HEAD: &str = "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60";
 const EXAMPLES: &str = "../../contracts/forge/doc.forge.risk.v1.examples/ok";
@@ -33,10 +35,7 @@ fn judged(doc: &Value, stay: Stay, high: &[(&str, u64)], events: &[Message]) -> 
         after: 0,
     };
     let mut issues = all_issues();
-    for s in doc["read"]["subjects"].as_array().into_iter().flatten() {
-        let (repo, n) = identity(s)?;
-        issues.insert((short(&repo), n));
-    }
+    issues.extend(named(doc));
     let now = Read {
         events,
         issues: &issues,
@@ -284,6 +283,103 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
     );
 }
 
+/// Review 12712 of #3281: demo#17 is tools#5 now.
+#[test]
+fn a_moved_issue_keeps_what_was_seen_under_its_first_name() {
+    let closing = example("closing-issue-was-moved");
+    let mut task = example("closes-nothing");
+    task["read"]["task"]["to"] = json!({"full_repo":"acme/tools","number":5});
+    for s in task["read"]["subjects"].as_array_mut().unwrap() {
+        if s["number"] == 12 {
+            (s["full_repo"], s["number"]) = (json!("acme/tools"), json!(5));
+        }
+        s["labels"]["names"] = json!([]);
+        s["transitions"]["latest"] = json!([]);
+    }
+    let owner = json!([{"label":"risk-high","action":"removed","id":9,
+        "at":"2026-12-22T09:00:00Z","actor":{"id":8,"login":"who","owner":true}}]);
+    for (doc, first) in [(closing, ("demo", 17)), (task, ("demo", 12))] {
+        assert!(!any_high(&plain(&doc).unwrap()));
+        let mut cleared = doc.clone();
+        let subjects = cleared["read"]["subjects"].as_array_mut().unwrap();
+        let moved = subjects.iter_mut().find(|s| s["number"] == 5).unwrap();
+        moved["transitions"]["latest"] = owner.clone();
+        for name in [first, ("tools", 5)] {
+            let labels = judged(&doc, Stay::Opened, &[name], &[]).unwrap();
+            assert!(any_high(&labels), "{name:?}");
+            assert!(labels.subjects.contains(&(name.0.into(), name.1)));
+            assert!(named(&doc).contains(&(name.0.into(), name.1)));
+            let labels = judged(&cleared, Stay::Opened, &[name], &[]).unwrap();
+            assert!(!any_high(&labels), "{name:?}");
+        }
+        // The memory of the document under the first name counts as well.
+        let mut kept = doc.clone();
+        let row = json!({"full_repo":"acme/demo","number":first.1,"label":"Risk-High"});
+        kept["seen"] = json!({"labels":[row],"whole":true});
+        assert!(any_high(&plain(&kept).unwrap()));
+    }
+}
+
+#[test]
+fn a_moved_issue_needs_the_events_under_both_names() {
+    let doc = example("closing-issue-was-moved");
+    let seen = Seen {
+        high: Issues::new(),
+        stay: Stay::Opened,
+        after: 0,
+    };
+    let both = [("demo".to_owned(), 17), ("tools".to_owned(), 5)];
+    for one in &both {
+        let now = Read {
+            events: &[],
+            issues: &[one.clone()].into(),
+            seen: &seen,
+        };
+        let why = judge(&doc, target(), "acme/demo", &now).unwrap_err();
+        assert!(why.to_string().contains("still to be read"), "{why}");
+    }
+    let mut late = event(
+        include_bytes!("../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json"),
+        413,
+    );
+    late.env.about.as_mut().unwrap().issue = None;
+    late.body["number"] = json!(17);
+    let why = judged(&doc, Stay::Opened, &[], &[late]).unwrap_err();
+    assert_eq!(why.to_string(), "risk evidence is older than EVT 413");
+}
+
+/// The labels of the pull request are not those of a task, whatever the
+/// document or the ask says.
+#[test]
+fn the_pull_request_is_never_its_own_task() {
+    let mut doc = example("closes-nothing");
+    doc["read"]["task"]["to"]["number"] = json!(40);
+    let subjects = doc["read"]["subjects"].as_array_mut().unwrap();
+    subjects.retain(|s| s["number"] == 40);
+    subjects[0]["labels"]["names"] = json!(["tier-2", "complexity:simple", "risk:low"]);
+    subjects[0]["transitions"]["latest"] = json!([]);
+    let why = plain(&doc).unwrap_err().to_string();
+    assert_eq!(why, "the task is the pull request itself");
+    doc["read"]["task"] = Value::Null;
+    doc["read"]["complete"] = json!(false);
+    let seen = Seen {
+        high: Issues::new(),
+        stay: Stay::Opened,
+        after: 0,
+    };
+    let now = Read {
+        events: &[],
+        issues: &all_issues(),
+        seen: &seen,
+    };
+    let t = Target {
+        issue: 40,
+        ..target()
+    };
+    let why = judge(&doc, t, "acme/demo", &now).unwrap_err().to_string();
+    assert_eq!(why, "risk evidence without the task");
+}
+
 fn event(bytes: &[u8], seq: u64) -> Message {
     let mut m = Message::decode(bytes, Place::new("EVT", seq)).unwrap();
     let about = m.env.about.as_mut().unwrap();
@@ -363,6 +459,53 @@ fn only_the_answer_to_this_request_is_a_proof() {
     ] {
         assert!(proof(&reply(id, sender, answer), "ask-1".into()).is_err());
     }
+}
+
+/// A clock whose waits never end, so that the reply always comes first.
+struct Patient(ScriptedClock);
+
+#[async_trait::async_trait]
+impl Clock for Patient {
+    fn now(&self) -> Time {
+        self.0.now()
+    }
+
+    async fn until(&self, _: Time) {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_reply_at_the_end_of_the_wait_is_too_late() -> Result<()> {
+    for (left, taken) in [(1, true), (0, false)] {
+        let clock = ScriptedClock::at_epoch();
+        let hub = MemoryHub::new(Arc::new(Patient(clock.clone())));
+        let rights = include_str!("../../../../contracts/forge/hub.toml");
+        hub.rights(&toml::from_str(rights)?);
+        let forge = hub.connect("forge");
+        let lander = hub.connect("lander");
+        let wait = chrono::Duration::seconds(30);
+        let until = clock.now() + wait;
+        let answer = async {
+            let mut requests = forge.requests("forge").await?;
+            let delivery = requests.next().await.unwrap()?;
+            let m = delivery.message.clone().unwrap();
+            clock.advance(wait - chrono::Duration::seconds(left));
+            let value = json!({"risk":{"revision":90,"refresh":"rf-0020"}});
+            forge
+                .answer(&m, Reply::value(value).body(&m.env.id))
+                .await?;
+            std::future::pending::<Result<_>>().await
+        };
+        let asked = tokio::select! {
+            asked = ask(&lander, target(), Stay::Opened, until) => asked,
+            never = answer => never?,
+        };
+        let why = asked.err().map(|e| e.to_string());
+        let late = "the risk refresh came too late".to_owned();
+        assert_eq!(why, (!taken).then_some(late));
+    }
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

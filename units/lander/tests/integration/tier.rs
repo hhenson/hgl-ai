@@ -279,6 +279,47 @@ tiers.3.review_receipt = true
     Ok(())
 }
 
+/// The history here is whole, so it has the events of every closing issue.
+#[tokio::test]
+async fn closing_issues_count_by_the_whole_history() -> Result<()> {
+    let r = Rig::new().await?;
+    let t = Target {
+        repo: "hgl-ai",
+        pr: 34,
+        issue: 2385,
+        head: &r.staged.head,
+        main: &r.staged.main,
+    };
+    let file = tempfile::NamedTempFile::new()?;
+    let settings = "[landing]\noverriders=[]\n[github.gate.hgl-ai]\ntier3_paths=[]\n";
+    fs::write(file.path(), settings)?;
+    let check = async |events: &[Message]| {
+        let mut doc = risk(t, events);
+        adaptor::closes(&mut doc, adaptor::subject(FULL, 41, &[]));
+        let moved = adaptor::subject("acme/tools", 5, &[]);
+        adaptor::closes_moved(&mut doc, (FULL, 17), moved);
+        let scope = ["base", "change"];
+        let tail = async || Ok(events.len() as u64);
+        r.remote
+            .landing_tier(t, &r.mark, events, file.path(), &scope, (FULL, &doc), tail)
+            .await
+    };
+    let log = events(t);
+    assert_eq!(check(&log).await?.tier, 2);
+    for number in [41, 17] {
+        let mut raised = log[0].clone();
+        raised.env.id = format!("high-{number}");
+        raised.place.seq = 5;
+        raised.body["number"] = json!(number);
+        raised.body["names"] = json!(["risk-high"]);
+        raised.body["labels"] = json!([99]);
+        let raised = [&log[..], &[raised]].concat();
+        let why = check(&raised).await.unwrap_err().to_string();
+        assert!(why.contains("minimum 3"), "{number} {why}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn missing_tail_and_expired_prefix_cannot_grant_a_waiver() -> Result<()> {
     let r = Rig::new().await?;

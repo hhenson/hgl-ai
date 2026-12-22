@@ -492,6 +492,9 @@ impl Journal {
                 // read or any earlier read changes a revision here.
                 current.unchanged(hub.as_ref()).await?;
                 current.settled(gate.settings, &rules, &record.ask.repo, hub.clock().now())?;
+                // One delivered since the tail read is known, though the
+                // documents do not show it yet.
+                ensure!(!(gate.news)(), "news of the change during the last checks");
                 // After the blocking settings read and immediately before
                 // submission. A former holder stops here even before a
                 // successor advances the mark.

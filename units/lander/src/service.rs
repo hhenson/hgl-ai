@@ -12,7 +12,7 @@ use crate::{
     redact::redact,
     risk, schema,
     settings::{Figures, Live, Settings, seconds},
-    standing::{End, Standing, Unmet, blocked, refused},
+    standing::{End, Standing, Unmet, blocked, on, refused},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -65,6 +65,8 @@ struct Slot {
 struct Repo {
     slot: Mutex<Slot>,
     news: watch::Sender<u64>,
+    /// The facts delivered during an attempt. `None`: there is none.
+    heard: std::sync::Mutex<Option<Vec<Message>>>,
 }
 
 /// What one repository's loop keeps between its rounds. All of it can be
@@ -77,7 +79,12 @@ struct Lane {
     asked: BTreeMap<String, (String, Option<String>)>,
     /// The last status of each ask.
     told: BTreeMap<String, Value>,
+    /// Why the last attempt of an ask had no proof of the risk.
+    unproven: BTreeMap<String, String>,
 }
+
+/// Line 1 until the forge has read the risk again for the attempt.
+const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 
 #[derive(Default)]
 struct Judged {
@@ -92,6 +99,23 @@ struct Judged {
     /// A build is to be asked for or under way. A gate that cannot be
     /// planned is neither, and leaves the turn to a later ask.
     gating: bool,
+}
+
+impl Judged {
+    fn status(&self, ask: &LandAsk, place: (usize, usize)) -> Result<Value> {
+        let main = self.main.as_deref();
+        let body = self.standing.status(ask, main, self.unit.as_ref(), place);
+        ensure!(
+            schema::accepts("evt.lander.status.v1", &body),
+            "invalid land status"
+        );
+        Ok(body)
+    }
+
+    fn unproven(&mut self, ask: &LandAsk, place: (usize, usize), why: &str) -> Result<Value> {
+        self.standing.replace(1, on(1, why));
+        self.status(ask, place)
+    }
 }
 
 enum Next {
@@ -191,6 +215,7 @@ impl Lander {
             Arc::new(Repo {
                 slot: Default::default(),
                 news: watch::Sender::new(0),
+                heard: Default::default(),
             })
         });
         repo.clone()
@@ -432,6 +457,7 @@ impl Lander {
             mark: None,
             asked: BTreeMap::new(),
             told: BTreeMap::new(),
+            unproven: BTreeMap::new(),
         };
         loop {
             news.borrow_and_update();
@@ -509,6 +535,7 @@ impl Lander {
         };
         let open = |request: &String| asks.iter().any(|a| a.request == *request);
         lane.told.retain(|request, _| open(request));
+        lane.unproven.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         let mut gating = false;
         for (i, ask) in asks.iter().enumerate() {
@@ -546,15 +573,8 @@ impl Lander {
             let view = history.view(target, issues);
             (view, history.task_of(&ask.repo, ask.pr))
         };
-        let judged = self.judge(lane, s, ask, &view, task).await?;
-        let main = judged.main.as_deref();
-        let body = judged
-            .standing
-            .status(ask, main, judged.unit.as_ref(), place);
-        ensure!(
-            schema::accepts("evt.lander.status.v1", &body),
-            "invalid land status"
-        );
+        let mut judged = self.judge(lane, s, ask, &view, task).await?;
+        let body = judged.status(ask, place)?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
@@ -577,23 +597,31 @@ impl Lander {
                 false => Ok(Next::Waits),
             };
         }
+        // It is not ready before the forge has answered for this attempt.
+        let said = match &end {
+            Some(_) => body.clone(),
+            None => {
+                let why = lane.unproven.get(&ask.request);
+                judged.unproven(ask, place, why.map_or(UNPROVEN, String::as_str))?
+            }
+        };
         // An end and a landing both rest on the whole record so far. The
         // place of this status fixes how far that is (#2649).
-        let through = self.tell(ask, &body).await?;
-        lane.told.insert(ask.request.clone(), body.clone());
+        let through = self.tell(ask, &said).await?;
+        lane.told.insert(ask.request.clone(), said);
         if view.extend(self.hub.as_ref(), through).await? {
             // Saving that fact wakes this loop.
             return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
-            let body = refused(ask, end, &why, main);
+            let body = refused(ask, end, &why, judged.main.as_deref());
             ensure!(
                 schema::accepts("evt.lander.refused.v1", &body),
                 "invalid refusal"
             );
             return self.refuse(r, s, ask, body).await;
         }
-        self.land(lane, r, s, ask, &view, judged, &body).await
+        self.land(lane, r, s, ask, &view, judged, body, place).await
     }
 
     async fn tell(&self, ask: &LandAsk, body: &Value) -> Result<u64> {
@@ -710,6 +738,7 @@ impl Lander {
             unit: &unit,
             work: &j.work,
             revoked: &|_, _| false,
+            news: &|| false,
         };
         j.standing = judge
             .standing(
@@ -839,11 +868,12 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         view: &View,
-        judged: Judged,
-        body: &Value,
+        mut judged: Judged,
+        ready: Value,
+        place: (usize, usize),
     ) -> Result<Next> {
-        let staged = judged.staged.context("nothing staged")?;
-        let unit = judged.unit.context("no gate unit")?.unit;
+        let staged = judged.staged.take().context("nothing staged")?;
+        let unit = &judged.unit.as_ref().context("no gate unit")?.unit;
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let gate = Gate {
             events: &view.events,
@@ -853,9 +883,14 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
-            unit: &unit,
+            unit,
             work: &judged.work,
             revoked: &|_, _| false,
+            news: &|| {
+                let heard = r.heard.lock().expect("heard");
+                let new = |m: &Message| m.place.seq > view.through && view.concerns(m);
+                heard.iter().flatten().any(new)
+            },
         };
         let mut slot = r.slot.lock().await;
         if !slot.fenced {
@@ -868,10 +903,15 @@ impl Lander {
         // Used once, whatever comes of it.
         let mark = lane.mark.take().context("no mark")?;
         let last = Cell::new(view.through);
+        // The first check asks for the tail once. After it the proof holds.
+        let checks = Cell::new(0);
+        let unproven = lane.told.get(&ask.request).context("no status")?;
         // The kit has no read of the EVT tail yet (#2649). A publication has
         // a place, and every event before it a lower one.
         let tail = async || {
-            let place = self.tell(ask, body).await?;
+            let said = if checks.get() > 0 { &ready } else { unproven };
+            checks.set(checks.get() + 1);
+            let place = self.tell(ask, said).await?;
             for seq in last.get() + 1..place {
                 let m = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
                 if m.is_none_or(|m| view.concerns(&m)) {
@@ -881,7 +921,10 @@ impl Lander {
             last.set(place);
             Ok(view.through)
         };
+        *r.heard.lock().expect("heard") = Some(Vec::new());
         let sent = journal.dispatch(remotes, staged, mark, &gate, tail).await;
+        *r.heard.lock().expect("heard") = None;
+        let proven = checks.get() > 1;
         // A lost answer is settled now, and never sent again.
         if let Err(e) = settle(journal, remotes).await {
             self.let_go(&ask.repo, &mut slot).await;
@@ -893,8 +936,25 @@ impl Lander {
             .iter()
             .any(|a| a.request == ask.request)
         {
-            sent?;
-            anyhow::bail!("the push did not land");
+            // The next attempt needs a proof of its own.
+            let e = sent.err();
+            let e = e.unwrap_or_else(|| anyhow::anyhow!("the push did not land"));
+            let why = match e.downcast_ref::<Unmet>() {
+                Some(unmet) if !proven && unmet.is_on(1) => {
+                    lane.unproven.insert(ask.request.clone(), unmet.to_string());
+                    unmet.to_string()
+                }
+                _ => {
+                    lane.unproven.remove(&ask.request);
+                    UNPROVEN.into()
+                }
+            };
+            let body = judged.unproven(ask, place, &why)?;
+            if proven || lane.told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+            return Err(e);
         }
         Ok(Next::Again)
     }
@@ -983,6 +1043,13 @@ impl Unit for Front {
     /// Saved at its place before it is acknowledged.
     async fn handle(&self, _: &Ctx, msg: &Message) -> Handled {
         let lander = &self.0;
+        if is_fact(msg) {
+            for r in lander.repos.lock().expect("repositories").values() {
+                if let Some(heard) = &mut *r.heard.lock().expect("heard") {
+                    heard.push(msg.clone());
+                }
+            }
+        }
         let bytes = lander.settings.current().figures.page_bytes;
         let mut history = lander.history.lock().await;
         let mut taken = history.take(msg, bytes).await;
