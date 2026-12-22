@@ -36,9 +36,35 @@ fn fixture(p: &Player, id: &str, name: &str) -> Value {
         .unwrap()
         .value
 }
+/// The builder's record of the build that `event` reports.
+fn build_doc(p: &Player, event: &Value) -> Value {
+    let (mut doc, ask) = (event["body"].clone(), &event["env"]["about"]["ask"]);
+    let of = |name| fixture(p, "doc.builder.build.v2", name)["asked"].clone();
+    doc["asked"] = of("gate-pass-replaced.json");
+    if ask.is_string() {
+        doc["asked"] = of("ready-worker.json");
+        let body = &mut doc["asked"]["request"]["body"];
+        for k in ["purpose", "test", "for"] {
+            if let Some(v) = event["body"].get(k) {
+                body[k] = v.clone();
+            }
+        }
+        let env = doc["asked"]["request"]["env"].as_object_mut().unwrap();
+        env.insert("id".into(), ask.clone());
+        env.remove("seat_parts");
+        for (seat, at) in [("notify", "seat"), ("notify_parts", "seat_parts")] {
+            if let Some(v) = event["body"].get(seat) {
+                env.insert(at.into(), v.clone());
+            }
+        }
+    }
+    doc
+}
 fn lane(dir: &Path) -> Lane {
+    let contracts = dir.join("contracts");
+    Examples::write(&contracts);
     let cfg =
-        serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":"unused"})).unwrap();
+        serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":contracts})).unwrap();
     Lane::new(cfg).unwrap()
 }
 fn worker(dir: &Path) -> Worker {
@@ -55,7 +81,9 @@ async fn builder(p: &Player, files: BTreeMap<String, Vec<u8>>) -> tokio::task::J
             assert_eq!(m.env.kind, "req.builder.artifact");
             let (from, to) = m.body["bytes"].as_str().unwrap().split_once('-').unwrap();
             let path = m.body["step"].as_str().unwrap();
-            let reply = if let Some(bytes) = files.get(path) {
+            // A file of one build, or the same file of every build.
+            let own = format!("{}:{path}", m.body["id"].as_str().unwrap());
+            let reply = if let Some(bytes) = files.get(&own).or_else(|| files.get(path)) {
                 let part =
                     &bytes[from.parse::<usize>().unwrap()..bytes.len().min(to.parse().unwrap())];
                 Reply::value(
@@ -125,7 +153,7 @@ echo "test $1 ... ok"
     let serving = builder(&p, files).await;
     let add = |v: &Value| {
         let h = p.connect("builder");
-        let b = v["body"].clone();
+        let b = build_doc(&p, v);
         async move {
             h.doc_create(
                 &format!("doc.builder.build.{}", b["id"].as_str().unwrap()),
@@ -372,7 +400,7 @@ esac
                 "doc.builder.build.{}",
                 built["body"]["id"].as_str().unwrap()
             ),
-            built["body"].clone(),
+            build_doc(&p, &built),
         )
         .await
         .unwrap();

@@ -116,6 +116,9 @@ pub(crate) fn command_in(
 /// lead out through a link, so the boundary holds for what a path resolves to.
 struct Boundary(PathBuf);
 
+/// Where each link followed by hand ends; `None` while that is not known.
+type Ends = BTreeMap<PathBuf, Option<PathBuf>>;
+
 impl Boundary {
     fn new(root: &Path) -> io::Result<Self> {
         Ok(Self(root.canonicalize()?))
@@ -135,6 +138,7 @@ impl Boundary {
     /// later use. A dangling link counts by where its target would be.
     fn check_links(&self) -> io::Result<()> {
         let mut dirs = vec![self.0.clone()];
+        let mut ends = Ends::new();
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir)? {
                 let entry = entry?;
@@ -144,7 +148,7 @@ impl Boundary {
                 } else if kind.is_symlink() {
                     match self.resolve(&entry.path()) {
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            self.check_dangling(&dir, &std::fs::read_link(entry.path())?)?;
+                            self.check_dangling(&entry.path(), &mut ends)?;
                         }
                         other => drop(other?),
                     }
@@ -154,22 +158,55 @@ impl Boundary {
         Ok(())
     }
 
-    fn check_dangling(&self, dir: &Path, target: &Path) -> io::Result<()> {
+    /// Follow `link` by hand. A name that does not exist yet stands for a
+    /// file or directory that can still be made there. Each link is followed
+    /// once, and one that needs its own end has none, so no count is needed.
+    fn check_dangling(&self, link: &Path, ends: &mut Ends) -> io::Result<()> {
         use std::path::Component;
-        // Every link on the way is checked on its own, so the names alone
-        // decide where this one points.
-        let mut at = dir.to_owned();
-        for part in target.components() {
+        let mut at = PathBuf::new();
+        // What is left of each path, and the link whose target it is.
+        let mut rest = vec![(link.to_owned(), None)];
+        while let Some((path, of)) = rest.pop() {
+            let mut parts = path.components();
+            let Some(part) = parts.next() else {
+                if let Some(link) = of {
+                    ends.insert(link, Some(at.clone()));
+                }
+                continue;
+            };
+            rest.push((parts.as_path().to_owned(), of));
             match part {
                 Component::ParentDir => drop(at.pop()),
                 Component::CurDir => {}
                 part => at.push(part),
             }
-            if !at.starts_with(&self.0) {
-                return Err(io::Error::other("link leaves the test workspace"));
+            if !matches!(part, Component::Normal(_)) {
+                continue;
+            }
+            match std::fs::read_link(&at) {
+                Ok(target) => match ends.get(&at) {
+                    Some(Some(end)) => at = end.clone(),
+                    Some(None) => return Err(io::Error::other("link leads to itself")),
+                    None => {
+                        ends.insert(at.clone(), None);
+                        let link = at.clone();
+                        at.pop();
+                        rest.push((target, Some(link)));
+                    }
+                },
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                    ) => {}
+                Err(e) => return Err(e),
             }
         }
-        Ok(())
+        if at.starts_with(&self.0) {
+            Ok(())
+        } else {
+            Err(io::Error::other("link leaves the test workspace"))
+        }
     }
 }
 
@@ -297,14 +334,13 @@ mod tests {
         }
 
         fn archive(&self, from: &Path, name: &str, entries: &[&str]) {
-            let status = Command::new("/usr/bin/tar")
-                .current_dir(from)
+            let mut tar = Command::new("/usr/bin/tar");
+            tar.current_dir(from)
                 .arg("-cf")
                 .arg(self.root.join("artifacts").join(name))
-                .args(entries)
-                .status()
-                .unwrap();
-            assert!(status.success());
+                .args(entries);
+            let made = super::super::start_child(&mut tar).and_then(|mut child| child.wait());
+            assert!(made.unwrap().success());
         }
 
         fn run(&self, script: &str) -> StepRun {
@@ -407,6 +443,48 @@ mod tests {
             assert_eq!(run.exit, Some(0), "{run:?}");
         });
         assert!(p.root.join("units/demo/ran").is_file());
+    }
+
+    #[test]
+    fn a_dangling_link_counts_by_where_its_target_would_be() {
+        let p = Pack::new();
+        let boundary = Boundary::new(&p.root).unwrap();
+        let demo = p.root.join("units/demo");
+        symlink(p.root.join("later"), demo.join("later")).unwrap();
+        let link = demo.join("link");
+        // Below `later` the parent is that of the target, not of the link.
+        for (target, inside) in [
+            (p.root.join("new/file"), true),
+            (p.root.join("../pack/new"), true),
+            (PathBuf::from("later/new"), true),
+            (PathBuf::from("later/../new"), true),
+            (PathBuf::from("later/../../new"), false),
+            (PathBuf::from("../../../new"), false),
+            (p.outside.join("new"), false),
+            (PathBuf::from("link/new"), false),
+            (PathBuf::from("new/../link"), false),
+            (PathBuf::from("later/../units/demo/later"), true),
+        ] {
+            symlink(&target, &link).unwrap();
+            let got = boundary.check_dangling(&link, &mut Ends::new());
+            assert_eq!(got.is_ok(), inside, "{target:?}: {got:?}");
+            fs::remove_file(&link).unwrap();
+        }
+        // A long chain has an end. Each link names the one before it twice,
+        // so following every mention would never finish.
+        symlink("new", demo.join("l0")).unwrap();
+        for n in 1..100 {
+            let target = format!("missing/../l{0}/../l{0}", n - 1);
+            symlink(target, demo.join(format!("l{n}"))).unwrap();
+        }
+        boundary.check_links().unwrap();
+        // The archive can supply what an absolute link of the pack waits for.
+        let source = p.dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("later"), []).unwrap();
+        p.archive(&source, "late", &["later"]);
+        let run = p.run("tar -xf artifacts/late && units/demo/tests/check");
+        assert_eq!(run.exit, Some(0), "{run:?}");
     }
 
     #[test]

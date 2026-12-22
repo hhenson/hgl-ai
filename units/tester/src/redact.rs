@@ -4,20 +4,23 @@ use regex::Regex;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
-        r"|(?i:\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
-        r"|(?i:\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,})",
-        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
-        r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
-        r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
-        r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
-        r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#,
-        r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
-    ))
-    .expect("credential patterns")
-});
+/// Home paths follow in the same group, so the flags hold for them too.
+const CREDENTIAL: &str = concat!(
+    r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+    r"|(?i:\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
+    r"|(?i:\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,})",
+    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
+    r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
+    r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
+    r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
+    r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
+);
+const HOME: &str = r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#;
+
+static CREDENTIAL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(CREDENTIAL).expect("credential patterns"));
+static SENSITIVE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("{CREDENTIAL}{HOME}")).expect("sensitive patterns"));
 
 /// Mask known credential shapes and local home paths.
 pub fn redact(s: &str) -> String {
@@ -111,6 +114,51 @@ pub fn escape(s: &str) -> String {
                 .collect::<String>()
         })
         .into_owned()
+}
+
+static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(^|[\s"'`(=\[:])/[^/\s"'`<>(),:;][^\s"'`<>(),:;]*"#).expect("path pattern")
+});
+
+/// Put a name for each configured path that is absolute, where the text has
+/// it as a path or as the start of one. These can have spaces in them. A
+/// relative one tells nothing about the host and can be a plain word.
+///
+/// Credentials go first, from the text as it is: a name in place of a path
+/// can take away the word that shows one, as in `/api/token: value`.
+fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
+    let mut s = CREDENTIAL_RE.replace_all(s, "[redacted]").into_owned();
+    for (path, name) in known {
+        let Some(path) = path.to_str().filter(|p| p.starts_with('/') && p.len() > 1) else {
+            continue;
+        };
+        let path = regex::escape(path.trim_end_matches('/'));
+        let whole = Regex::new(&format!(
+            r#"(^|[\s"'`(=\[:]){path}(?P<after>$|[/\s"'`<>(),:;])"#
+        ));
+        if let Ok(whole) = whole {
+            s = whole
+                .replace_all(&s, |m: &regex::Captures<'_>| {
+                    format!("{}{name}{}", &m[1], &m["after"])
+                })
+                .into_owned();
+        }
+    }
+    s
+}
+
+/// One line for readers on other hosts: also without this host's paths.
+/// `known` holds paths that can have spaces. The text itself stays local.
+pub fn shared(s: &str, known: &[&std::path::Path], max_bytes: usize) -> String {
+    let known: Vec<_> = known.iter().map(|p| (*p, "[path]")).collect();
+    let s = name_paths(s, &known);
+    single_line(&LOCAL_PATH.replace_all(&s, "${1}[path]"), max_bytes)
+}
+
+/// One line for this host's log. The configured paths keep a name each, since
+/// a home directory is masked with all that follows it.
+pub fn local(s: &str, known: &[(&std::path::Path, &str)], max_bytes: usize) -> String {
+    single_line(&name_paths(s, known), max_bytes)
 }
 
 /// Mask sensitive text, escape control characters and bound the rendered bytes.
@@ -225,5 +273,65 @@ mod tests {
             assert!(!is_plain(c), "{c:?}");
             assert!(is_plain(&escape(c)));
         }
+    }
+
+    #[test]
+    fn shared_errors_lose_their_paths_and_keep_the_rest() {
+        let root = std::path::Path::new("/srv/tester root");
+        for (text, told) in [
+            (
+                "/srv/tester root/logs/a: No such file",
+                "[path]/logs/a: No such file",
+            ),
+            (
+                "cannot open \"/var/lib/x.json\"",
+                "cannot open \\\"[path]\\\"",
+            ),
+            ("cap:/opt/cap (os error 2)", "cap:[path] (os error 2)"),
+            ("/home/someone/x: denied", "[path]: denied"),
+            (
+                "body/steps/0: 1/2 of units/demo, https://forge/x",
+                "body/steps/0: 1/2 of units/demo, https://forge/x",
+            ),
+            ("ended", "ended"),
+        ] {
+            assert_eq!(shared(text, &[root], 240), told);
+        }
+        assert!(shared(&"a ".repeat(400), &[], 240).len() <= 240);
+    }
+
+    #[test]
+    fn a_configured_path_is_named_only_where_the_text_has_that_path() {
+        let path = std::path::Path::new;
+        for (root, text, told) in [
+            // A relative root can be any word.
+            ("tester", "tester restarted", "tester restarted"),
+            ("token", "token=fixture", "[redacted]"),
+            ("token", "token: fixture", "[redacted]"),
+            ("/srv/a b", "/srv/a b/logs: denied", "[path]/logs: denied"),
+            ("/srv/a b/", "in /srv/a b: denied", "in [path]: denied"),
+            ("/srv/a", "/srv/ab/x: denied", "[path]: denied"),
+            ("/srv/a", "https://forge/srv/a", "https://forge/srv/a"),
+            ("/srv/a", "password=/srv/a", "[redacted]"),
+            (
+                "/srv/a",
+                "repo \"/api/token: fixture\"",
+                "repo \\\"[path]\\\"",
+            ),
+            ("/api/token", "/api/token: fixture", "[path]"),
+            ("/api/token", "/api/token/a: denied", "[path]/a: denied"),
+        ] {
+            assert_eq!(shared(text, &[path(root)], 300), told, "{root}: {text}");
+        }
+        let known = [(path("/home/someone/tester root"), "[root]")];
+        let text = "/home/someone/tester root/index/a: password=fixture\nis wrong";
+        let told = local(text, &known, 300);
+        assert_eq!(told, r"[root]/index/a: [redacted]\nis wrong");
+        assert!(local(&"a ".repeat(400), &known, 300).len() <= 300);
+        let known = [(path("/api/token"), "[root]")];
+        let told = local("/api/token: fixture", &known, 300);
+        assert_eq!(told, "/api/[redacted]");
+        let told = local("/home/someone/token: fixture", &[], 300);
+        assert_eq!(told, "[redacted]");
     }
 }

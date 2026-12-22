@@ -14,12 +14,16 @@ pub fn receipt_body(s: &Summary) -> String {
 pub const STATUS_FILE: &str = "status.json";
 pub const SUMMARY_FILE: &str = "summary.json";
 pub(crate) const LOG_INDEX: &str = "log-index.jsonl";
-fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_atomic(p: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
     let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    if sync {
+        file.sync_all()?;
+    }
     std::fs::rename(&tmp, p)
 }
 
@@ -63,7 +67,8 @@ fn publish_status(dir: &Path, s: &Summary, bytes: &[u8]) -> std::io::Result<()> 
         drop(out);
         tmp.persist(dir.join(LOG_INDEX))?;
     }
-    write_atomic(&dir.join(STATUS_FILE), bytes)
+    // Rewritten often, and read only as a hint.
+    write_atomic(&dir.join(STATUS_FILE), bytes, false)
 }
 
 /// `<log_dir>/summary.json` and the final `status.json`.
@@ -112,7 +117,8 @@ fn write_final_files(
     result: &impl serde::Serialize,
 ) -> std::io::Result<()> {
     let v = serde_json::to_vec_pretty(result).map_err(std::io::Error::other)?;
-    write_atomic(&log_dir.join(SUMMARY_FILE), &v)?;
+    // The next start reads the outcome here. Its data must precede its name.
+    write_atomic(&log_dir.join(SUMMARY_FILE), &v, true)?;
     publish_status(log_dir, s, &v)
 }
 

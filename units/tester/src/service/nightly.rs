@@ -2,7 +2,8 @@
 //! resume that selection even if the builder's inventory has changed.
 use super::*;
 
-pub(super) async fn runs(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Value>> {
+pub(super) async fn runs(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
+    let host = &lane.cfg.host;
     let id = &m.env.id;
     let name = format!("doc.tester.nightly.{id}");
     let tick = json!({"env":m.env.fixed(),"body":m.body});
@@ -10,7 +11,7 @@ pub(super) async fn runs(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Val
     let mut saved = match retry_unreachable(h, id, read).await? {
         Some(doc) => doc,
         None => {
-            let runs = select(h, host, m).await?;
+            let runs = select(h, lane, m).await?;
             let plan = json!({"tick": tick, "host":host, "runs": runs});
             ensure!(
                 serde_json::to_vec(&plan)?.len() <= hgl_ai_kit::hub::nats::MAX_DOC_BYTES,
@@ -26,13 +27,22 @@ pub(super) async fn runs(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Val
         }
     };
     ensure!(saved.value["tick"] == tick, "tick id names another nightly");
-    ensure!(saved.value["host"] == host, "wrong nightly host");
+    ensure!(saved.value["host"] == *host, "wrong nightly host");
     Ok(serde_json::from_value(saved.value["runs"].take())?)
 }
 
-async fn select(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Value>> {
+/// Why a recipe gave no answer, for the log.
+fn why(e: &anyhow::Error) -> String {
+    let text = match e.downcast_ref::<crate::recipe::RecipeError>() {
+        Some(e) => crate::recipe::logged(e),
+        None => e.to_string(),
+    };
+    crate::redact::single_line(&text, HUB_MESSAGE)
+}
+
+async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
     let mut newest = std::collections::BTreeMap::new();
-    for name in h.doc_keys("doc.builder.build.").await? {
+    for name in h.doc_keys(lane::BUILDS).await? {
         let Some(doc) = h.doc_get(&name).await? else {
             continue;
         };
@@ -41,7 +51,21 @@ async fn select(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Value>> {
             || build["status"] != "pass"
             || !lane::compatible(&build)
             || !build["replaced"].is_null()
+            // An omission leaves the artifact incomplete, and no proof.
+            || !build["without"].is_null()
         {
+            continue;
+        }
+        // One bad document must not cost the other units their night. The
+        // plan is final, so a host that can check none plans nothing now,
+        // and the tick comes again.
+        if let Some(why) = lane.judge_build(&name, &build)? {
+            tracing::warn!(%name, %why, "build left out of the night");
+            continue;
+        }
+        // No seat asks for an artifact, and a run for one could not be planned.
+        if !matches!(crate::asker::target(&build), Ok(None)) {
+            tracing::warn!(%name, "build with an asking seat left out of the night");
             continue;
         }
         let k = (
@@ -56,11 +80,51 @@ async fn select(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Value>> {
             newest.insert(k, (stamp, build));
         }
     }
-    newest
-        .into_values()
-        .map(|((_, build), b)| {
-            let id = next_id(m, &build);
-            plan::event(h, host, &id, m, &b)
-        })
-        .collect()
+    // Ask for the recipes together: a builder that is away costs the tick
+    // one wait, not one for each unit.
+    let platform = crate::build::Platform::current().context("unsupported platform")?;
+    let mut runs = Vec::new();
+    let read = newest.into_values().map(|((_, id), b)| async move {
+        let recipe = lane.recipe(h, &b).await;
+        (id, b, recipe)
+    });
+    for (build, b, recipe) in futures::future::join_all(read).await {
+        match recipe {
+            Ok(r) if !crate::driver::has_night_tests(&r, platform) => continue,
+            Ok(_) => {}
+            // The run states what is wrong with its artifact. Leaving it
+            // out here would hide a night that was due.
+            Err(e) => {
+                tracing::warn!(%build, why = %why(&e), "night planned without its recipe");
+            }
+        }
+        let id = next_id(m, &build);
+        runs.push(plan::event(h, &lane.cfg.host, &id, m, &b)?);
+    }
+    Ok(runs)
+}
+
+#[test]
+fn a_refused_recipe_is_logged_without_its_text() {
+    let secret = "hunter2-plain-value";
+    let long = "x".repeat(4000);
+    for (text, told) in [
+        (
+            format!("repo='demo'\nenv={{A='{secret}' B='{long}'}}\n"),
+            "TOML parse error at line 2",
+        ),
+        (
+            format!("repo='demo'\nenv='{secret}'\n"),
+            "TOML parse error at line 2",
+        ),
+        (format!("repo=1\n#{secret}\n"), "TOML parse error at line 1"),
+        ("env={}\n".into(), "TOML parse error"),
+    ] {
+        let e = crate::Recipe::parse(&text).unwrap_err();
+        let told_now = why(&e.into());
+        assert!(told_now.starts_with(told), "{told_now}");
+        assert!(!told_now.contains(secret) && told_now.len() <= HUB_MESSAGE);
+    }
+    let other = why(&anyhow::anyhow!("token=abc\n{long}"));
+    assert!(other.starts_with("[redacted]\\n") && other.len() <= HUB_MESSAGE);
 }

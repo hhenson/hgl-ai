@@ -52,7 +52,7 @@ impl Command for Test {
             return Ok(Done::new(json!(ways), ways.join("\n")));
         }
         if cmd == "recipe" && args.len() == 1 {
-            let r = crate::Recipe::parse(&std::fs::read_to_string(&args[0])?)?;
+            let r = crate::Recipe::parse(&crate::recipe::read(args[0].as_ref())?)?;
             return display(serde_json::to_value(r)?);
         }
         if cmd == "health" {
@@ -77,7 +77,8 @@ impl Command for Test {
             match cmd.as_str() {
                 "serve" => {
                     ensure!(args.is_empty(), "unexpected arguments");
-                    let cfg: Settings = settings::load_from(&path, "tester")?;
+                    let mut cfg: Settings = settings::load_from(&path, "tester")?;
+                    cfg.host_file = Some(path);
                     serve(hub, cfg).await
                 }
                 _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
