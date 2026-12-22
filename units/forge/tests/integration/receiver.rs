@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
     io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -21,6 +22,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::Arc,
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 #[path = "receiver/hub.rs"]
@@ -143,11 +145,22 @@ fn pidfd(pid: u32) -> Option<OwnedFd> {
     }
 }
 
+/// A free port on a loopback address that no other forge has. The port is free
+/// again until the forge takes it, seconds later. A forge that finds it taken
+/// still says that it is ready, and its test would then talk to another one.
+fn address() -> SocketAddr {
+    static NEXT: AtomicU8 = AtomicU8::new(1);
+    let [.., high, low] = std::process::id().to_be_bytes();
+    let own = Ipv4Addr::new(127, NEXT.fetch_add(1, Ordering::Relaxed), high, low);
+    let free = TcpListener::bind((own, 0)).unwrap();
+    free.local_addr().unwrap()
+}
+
 struct Forge {
     hub: LaidOut,
     dir: tempfile::TempDir,
     server: Child,
-    port: u16,
+    at: SocketAddr,
     client: reqwest::Client,
     tokens: Vec<(&'static str, String)>,
 }
@@ -174,24 +187,22 @@ impl Forge {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let at = address();
         let user = ok(Command::new("id").arg("-un"));
         let secret = |kind: &str| ok(Command::new("forgejo").args(["generate", "secret", kind]));
-        let at = root.display();
+        let dir_name = root.display();
         let ini = format!(
-            "RUN_USER = {user}\nRUN_MODE = prod\nWORK_PATH = {at}\n[server]\n\
-             HTTP_ADDR = 127.0.0.1\nHTTP_PORT = {port}\nROOT_URL = http://127.0.0.1:{port}/\n\
-             DISABLE_SSH = true\nOFFLINE_MODE = true\nAPP_DATA_PATH = {at}/data\n\
-             [database]\nDB_TYPE = sqlite3\nPATH = {at}/forge.db\nSQLITE_JOURNAL_MODE = WAL\n\
-             SQLITE_TIMEOUT = 30000\n[repository]\nROOT = {at}/repos\n[security]\n\
+            "RUN_USER = {user}\nRUN_MODE = prod\nWORK_PATH = {dir_name}\n[server]\n\
+             HTTP_ADDR = {}\nHTTP_PORT = {}\nROOT_URL = http://{at}/\n\
+             DISABLE_SSH = true\nOFFLINE_MODE = true\nAPP_DATA_PATH = {dir_name}/data\n\
+             [database]\nDB_TYPE = sqlite3\nPATH = {dir_name}/forge.db\nSQLITE_JOURNAL_MODE = WAL\n\
+             SQLITE_TIMEOUT = 30000\n[repository]\nROOT = {dir_name}/repos\n[security]\n\
              INSTALL_LOCK = true\nSECRET_KEY = {}\nINTERNAL_TOKEN = {}\n[oauth2]\n\
              JWT_SECRET = {}\n[service]\nDISABLE_REGISTRATION = true\n\
              REQUIRE_SIGNIN_VIEW = true\n[mailer]\nENABLED = false\n[actions]\n\
              ENABLED = false\n[log]\nMODE = console\nLEVEL = warn\n",
+            at.ip(),
+            at.port(),
             secret("SECRET_KEY"),
             secret("INTERNAL_TOKEN"),
             secret("JWT_SECRET"),
@@ -246,7 +257,7 @@ impl Forge {
             hub,
             dir,
             server,
-            port,
+            at,
             client: reqwest::Client::builder()
                 .tls_backend_preconfigured(tls())
                 .build()
@@ -257,7 +268,7 @@ impl Forge {
 
     async fn api(&self, who: &str, method: &str, path: &str, body: Value) -> Value {
         let token = &self.tokens.iter().find(|t| t.0 == who).unwrap().1;
-        let url = format!("http://127.0.0.1:{}/api/v1/{path}", self.port);
+        let url = format!("http://{}/api/v1/{path}", self.at);
         let reply = self
             .client
             .request(method.parse().unwrap(), url)
@@ -396,10 +407,7 @@ impl<'a> Repo<'a> {
     }
 
     fn push_many(&self, who: &str, owner: &str, refs: &[&str]) -> Command {
-        let url = format!(
-            "http://127.0.0.1:{}/{owner}/{}.git",
-            self.forge.port, self.name
-        );
+        let url = format!("http://{}/{owner}/{}.git", self.forge.at, self.name);
         let mut cmd = self.git(who);
         cmd.args(["push", "--atomic", "--porcelain"])
             .arg(url)
