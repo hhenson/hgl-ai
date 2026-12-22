@@ -347,23 +347,39 @@ impl Worker {
         });
     }
     /// Give back a tree that a fenced build still has. Its record is the successor's, and
-    /// may say nothing of the tree. Tree itself still names the build as the user, so a
-    /// successor that is woken, or a later start, finds what could not be given back.
+    /// may say nothing of the tree. A successor with the same tree finds it there, by the
+    /// build that tree names as the user. One on another machine does not, so this worker
+    /// goes on trying.
     async fn leave(&self, h: &dyn Hub, id: &str) {
         if !self.lane.holds(id) {
             return;
         }
+        let mut told = false;
         loop {
-            match self.free_owned(id).await {
+            let unproven = match self.free_owned(id).await {
                 Ok(true) => return,
-                Ok(false) => tracing::warn!(%id, "tree left to the successor"),
-                Err(e) => tracing::error!(%id,%e,"tree left to the successor"),
+                Ok(false) => {
+                    tracing::warn!(%id, "a command may still write in the tree of a lost build");
+                    true
+                }
+                Err(e) => {
+                    tracing::error!(%id,%e,"cannot give back the tree of a lost build");
+                    false
+                }
+            };
+            if !told {
+                match self.wake_successor(h).await {
+                    Ok(()) => told = true,
+                    Err(e) => tracing::error!(%id,%e,"cannot tell the successor of the tree"),
+                }
             }
-            match self.wake_successor(h).await {
-                Ok(()) => return,
-                Err(e) => tracing::error!(%id,%e,"cannot tell the successor of the tree"),
+            // Such a command may never end. A stop does not wait for it: the next start
+            // here finds the tree.
+            let may_stop = unproven && told;
+            tokio::select! {
+                () = cancelled(&self.shutdown), if may_stop => return,
+                () = self.kept_pause(h) => {}
             }
-            self.kept_pause(h).await;
         }
     }
     /// Save the record of a build that this worker still owns. A successor's claim of
