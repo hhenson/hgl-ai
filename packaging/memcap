@@ -1,0 +1,34 @@
+#!/bin/sh
+# memcap: the old name of `hgl-ai cap` (hgl-ai#3051). Installed as /usr/local/bin/memcap.
+#
+#   memcap [SIZE] COMMAND [ARGS...]      hgl-ai cap SIZE (default: $MEMCAP, else 16G)
+#   memcap -c [SIZE] COMMAND [ARGS...]   a long-lived parent, such as a shell: only the
+#                                        process over the limit is killed. A session is not
+#                                        a build, so it takes no share of the host.
+set -eu
+
+session=
+if [ "${1:-}" = -c ]; then session=1; shift; fi
+size=${MEMCAP:-16G}
+case "${1:-}" in
+  [0-9]*[KMGTkmgt]) size=$1; shift ;;
+esac
+if [ $# -eq 0 ] || [ "$1" = -h ] || [ "$1" = --help ]; then
+  echo "usage: memcap [-c] [SIZE] COMMAND [ARGS...]   (SIZE like 512M, 8G; default \$MEMCAP or 16G)" >&2
+  exit 2
+fi
+
+[ -n "$session" ] || exec hgl-ai cap "$size" -- "$@"
+size=$(printf %s "$size" | tr kmgt KMGT)
+set -- -p MemoryMax="$size" -p MemorySwapMax=0 -p OOMPolicy=continue -- "$@"
+# Within a turn or a cap, stay within its limits.
+case "${HGL_AI_SLICE:-}" in
+  "" | -* | *[!A-Za-z0-9_.:-]*) ;;
+  *?.slice) set -- --slice="$HGL_AI_SLICE" "$@" ;;
+esac
+# systemd 254 and later expand $VAR in the arguments unless told not to.
+if systemd-run --help 2>/dev/null | grep -q -- --expand-environment; then
+  set -- --expand-environment=no "$@"
+fi
+XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} exec systemd-run --user --scope \
+  --quiet --collect "$@"

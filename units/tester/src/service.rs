@@ -67,6 +67,38 @@ async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
     h.doc_get(&key(id)).await?.context("unknown run")
 }
 
+/// Change a run's record where it stands. Start, end, closure, `fresh` and
+/// publication all write it. A write that lost the race reads what won, and
+/// decides again: no committed flag is lost and no outcome is overridden.
+/// `change` answers false when nothing is left to write.
+async fn amend(
+    h: &dyn Hub,
+    id: &str,
+    mut change: impl FnMut(&mut Value) -> Result<bool>,
+) -> Result<Doc> {
+    loop {
+        let mut d = get(h, id).await?;
+        if !change(&mut d.value)? {
+            return Ok(d);
+        }
+        match h.doc_update(&d.name, d.value.clone(), d.revision).await {
+            Ok(revision) => return Ok(Doc { revision, ..d }),
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// A step of the job itself. It stops when the run already has an outcome.
+async fn advance(h: &dyn Hub, id: &str, change: impl Fn(&mut Value)) -> Result<Doc> {
+    amend(h, id, |r| {
+        ensure!(r["status"] == "running", "ended");
+        change(r);
+        Ok(true)
+    })
+    .await
+}
+
 async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
     // A renewal can use a committed row even at the pull consumer limit.
     if let Some(doc) = h.doc_get(name).await? {
@@ -447,7 +479,7 @@ impl Worker {
                 .context("tester restarted");
             self.finish(h, id, &result).await
         } else {
-            self.complete(h, &r).await
+            self.complete(h, id).await
         }
     }
 
@@ -636,14 +668,23 @@ impl Worker {
         }
         ensure!(d.value["host"] == self.lane.cfg.host, "wrong test host");
         let _live = self.lane.live.register(id, d.revision.0)?;
-        d.value["status"] = "running".into();
-        d.value["starting"] = true.into();
-        d.value["started_at"] = utc_stamp(h.clock().now()).into();
-        d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
-        let r = &d.value;
-        publish::started(h.as_ref(), r).await?;
-        d.value["sent_start"] = true.into();
-        d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        let mut started = false;
+        d = amend(h.as_ref(), id, |r| {
+            started = r["status"] == "queued";
+            if started {
+                r["status"] = "running".into();
+                r["starting"] = true.into();
+                r["started_at"] = utc_stamp(h.clock().now()).into();
+            }
+            Ok(started)
+        })
+        .await?;
+        if !started {
+            // Something else took the run on, or ended it.
+            return Ok(());
+        }
+        publish::started(h.as_ref(), &d.value).await?;
+        d = advance(h.as_ref(), id, |r| r["sent_start"] = true.into()).await?;
         let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
         ensure!(lane::compatible(r), "no tester for this platform");
@@ -662,8 +703,7 @@ impl Worker {
         ensure!(b["replaced"].is_null(), "build replaced");
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b);
-            d.value["fingerprint"] = name.clone().into();
-            d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+            d = advance(h.as_ref(), id, |r| r["fingerprint"] = name.clone().into()).await?;
             if let Some((leader, how)) =
                 admission::admit(h.as_ref(), &d.value, &name, cancel).await?
             {
@@ -683,15 +723,15 @@ impl Worker {
         ensure!(!cancel.is_cancelled(), "ended");
         let lane = self.lane.clone();
         let record = r.clone();
-        let mut taken = get(h.as_ref(), id).await?;
-        taken.value["taking"] = true.into();
         // Persist ownership before any filesystem work. A missing index
         // after a crash cannot tell us whether an old worker took a tree.
-        if lock.is_some() {
-            taken.value["tester_owned"] = true.into();
-        }
-        h.doc_update(&taken.name, taken.value, taken.revision)
-            .await?;
+        advance(h.as_ref(), id, |r| {
+            r["taking"] = true.into();
+            if lock.is_some() {
+                r["tester_owned"] = true.into();
+            }
+        })
+        .await?;
         self.check_open(h.as_ref(), r, cancel).await?;
         let guard = cancel.clone();
         let dir = tokio::task::spawn_blocking(move || {
@@ -701,11 +741,11 @@ impl Worker {
         .await??;
         let result = async {
             let job = self.lane.prepare(h.as_ref(), r, dir, cancel).await?;
-            let mut updated = get(h.as_ref(), id).await?;
-            updated.value["recipe_rev"] = json!(job.meta.recipe_rev);
-            updated.value["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
-            h.doc_update(&updated.name, updated.value, updated.revision)
-                .await?;
+            advance(h.as_ref(), id, |r| {
+                r["recipe_rev"] = json!(job.meta.recipe_rev);
+                r["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
+            })
+            .await?;
             self.check_open(h.as_ref(), r, cancel).await?;
             self.execute(h.clone(), r, job, cancel.clone()).await
         }
@@ -734,14 +774,22 @@ impl Worker {
     }
 
     async fn finish(&self, h: &dyn Hub, id: &str, result: &Result<Summary>) -> Result<()> {
+        // The first outcome committed stands. A write that lost to another
+        // outcome publishes that one; one that lost to a flag is tried again.
+        while !self.conclude(h, id, result).await? {}
+        self.complete(h, id).await
+    }
+
+    /// Whether the run now has an outcome, this one or an earlier one.
+    async fn conclude(&self, h: &dyn Hub, id: &str, result: &Result<Summary>) -> Result<bool> {
         let d = get(h, id).await?;
         let mut r = d.value;
         if !pending(&r) {
-            return self.complete(h, &r).await;
+            return Ok(true);
         }
         // Order a pending outcome against the coordinator's tombstone.
         // A restarted or retrying run may no longer have a cancellation hook.
-        let (guard, was_closed) = if let Some(t) = task(&r) {
+        let (_guard, was_closed) = if let Some(t) = task(&r) {
             let guard = self.intake.lock().await;
             (Some(guard), h.doc_get(&closed(&t)).await?.is_some())
         } else {
@@ -814,13 +862,16 @@ impl Worker {
         }
         r["ended_at"] = utc_stamp(h.clock().now()).into();
         fit_result(&mut r)?;
-        h.doc_update(&d.name, r.clone(), d.revision).await?;
-        drop(guard);
-        self.complete(h, &r).await
+        match h.doc_update(&d.name, r, d.revision).await {
+            Ok(_) => Ok(true),
+            Err(HubError::Conflict { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
-    async fn complete(&self, h: &dyn Hub, r: &Value) -> Result<()> {
-        let id = field(r, "id")?;
+    async fn complete(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        // Closure and recovery can complete the same run at the same time.
+        let mut r = get(h, id).await?.value;
         if r["published"] == true {
             return Ok(());
         }
@@ -830,7 +881,7 @@ impl Worker {
                 "cap recovery required, retaining claim"
             );
             if r["freed"] != true
-                && let Some(t) = task(r)
+                && let Some(t) = task(&r)
             {
                 if r["tester_owned"] != true {
                     let lane = self.lane.clone();
@@ -840,7 +891,6 @@ impl Worker {
                 publish::mark(h, id, "freed").await?;
             }
         }
-        let mut r = r.clone();
         if r["starting"] == true && r["sent_start"] != true {
             publish::started(h, &r).await?;
             publish::mark(h, id, "sent_start").await?;
@@ -888,7 +938,7 @@ impl Worker {
             Ok((guard, read_leader().await?))
         })
         .await?;
-        if leader.value["replaced"].is_null() {
+        while leader.value["replaced"].is_null() {
             ensure!(
                 !reserved.contains(&id) && h.doc_get(&key(&id)).await?.is_none(),
                 "replacement id taken"
@@ -928,7 +978,8 @@ impl Worker {
                 };
                 reserved = self.intake.lock().await;
                 reserved.remove(&id);
-                if leader.value["replaced"].is_null() {
+                // A flag written in between is no reason to refuse.
+                if leader.value["replaced"].is_null() && !matches!(e, HubError::Conflict { .. }) {
                     return Err(e.into());
                 }
             }
@@ -1027,7 +1078,7 @@ impl Worker {
                         && d.value["freed"] != true
                         && d.value["published"] != true
                     {
-                        self.complete(h, &d.value).await?;
+                        self.complete(h, id).await?;
                     }
                 }
                 if !ids.is_empty() {
@@ -1039,10 +1090,12 @@ impl Worker {
                     })
                     .await??;
                     for id in ids {
-                        let mut d = get(h, &id).await?;
-                        d.value["gone"] = true.into();
-                        d.value["kept"] = false.into();
-                        h.doc_update(&d.name, d.value, d.revision).await?;
+                        amend(h, &id, |r| {
+                            r["gone"] = true.into();
+                            r["kept"] = false.into();
+                            Ok(true)
+                        })
+                        .await?;
                     }
                 }
             }

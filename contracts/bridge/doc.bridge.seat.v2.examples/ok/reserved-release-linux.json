@@ -1,0 +1,41 @@
+{
+  "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+  "repo": "demo",
+  "issue": 7,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "worker-a",
+      "model": "vendor/model-1",
+      "session": "vendor/model-1-[impl-demo#7]"
+    }
+  ],
+  "asks": [
+    {
+      "id": "20261220-020100-ab0000",
+      "kind": "debug",
+      "ref": "20261220-012000-cd0031",
+      "ref_kind": "run",
+      "turn": "20261220T013000Z-host-a-impl-demo-7-1-1"
+    },
+    {
+      "id": "ask-ready-worker",
+      "kind": "build",
+      "ref": "20261220-020100-ab0000",
+      "turn": "20261220T015000Z-host-a-impl-demo-7-1-2",
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "purpose": "ready",
+      "platform": "linux",
+      "arch": "x86_64"
+    }
+  ],
+  "handoff": {"revision": 2, "turn": "20261220T015000Z-host-a-impl-demo-7-1-2"},
+  "turn": {
+    "id": "20261220T020400Z-host-a-impl-demo-7-1-3",
+    "started_at": "20261220T020400Z",
+    "notes": ["test-20261220-020200-cd0000"],
+    "end_id": "end-release-linux",
+    "binding": 1
+  }
+}

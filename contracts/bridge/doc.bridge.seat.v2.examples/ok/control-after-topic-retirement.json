@@ -1,0 +1,5 @@
+{
+  "seat": {"kind": "control", "name": "designer"},
+  "topics": [{"kind": "topic", "name": "designer", "repo": "demo", "issue": 7}],
+  "asks": []
+}

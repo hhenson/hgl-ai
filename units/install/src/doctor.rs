@@ -40,27 +40,55 @@ pub fn landing(p: &Policy, home: &Path) -> Result<()> {
         digest(text.as_bytes()) == p.sha256,
         "unreviewed landing policy"
     );
-    let table: toml::Table =
-        toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid policy"))?;
     let root = if cfg!(target_os = "macos") {
         home.to_owned()
     } else {
         home.join(".local/share/hgl-v3")
     }
     .join("contracts");
-    let file = root.join("lander/file.lander.landing.v1.schema.json");
     ensure!(
-        fs::read(&file)?
+        fs::read(root.join(POLICY_SCHEMA))?
             == include_bytes!("../../../contracts/lander/file.lander.landing.v1.schema.json"),
         "wrong policy schema"
     );
-    let mut schemas = Schemas::new(&[root]);
+    policy(&text, &root)
+}
+
+const POLICY_SCHEMA: &str = "lander/file.lander.landing.v1.schema.json";
+
+/// The policy text against the pinned schema under `root`, after the checks
+/// JSON cannot make.
+fn policy(text: &str, root: &Path) -> Result<()> {
+    let table: toml::Table = toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid policy"))?;
+    revoked_cutoffs(&table)?;
+    let mut schemas = Schemas::new(&[root.to_owned()]);
     ensure!(
         schemas
-            .validate(&file, &serde_json::to_value(table)?)
+            .validate(&root.join(POLICY_SCHEMA), &serde_json::to_value(table)?)
             .is_empty(),
         "invalid landing policy"
     );
+    Ok(())
+}
+
+/// Each present `landing.revoked[].through_seq` is a TOML integer from 1 to
+/// i64::MAX (hgl-ai#2957, #2645 comment 105542). The schema sees JSON, where
+/// 48210.0 is an integer and 9007199254740993.0 has already been rounded, so
+/// the type is checked here on the value as written. An omitted list or
+/// cutoff stays omitted; the schema checks the rows themselves.
+fn revoked_cutoffs(table: &toml::Table) -> Result<()> {
+    let rows = table
+        .get("landing")
+        .and_then(|l| l.get("revoked"))
+        .and_then(toml::Value::as_array);
+    for row in rows.into_iter().flatten() {
+        if let Some(seq) = row.get("through_seq") {
+            ensure!(
+                matches!(seq, toml::Value::Integer(n) if *n >= 1),
+                "invalid landing policy: through_seq must be an integer from 1"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -529,6 +557,84 @@ mod tests {
         assert!(reader_policy(cfg, "lander", &pin).is_ok());
         assert!(reader_policy(cfg, "coordinator", &pin).is_err());
         assert!(reader_policy("[install.landing]\npath='/policy/a'", "lander", &pin).is_err());
+    }
+    const POLICY: &str =
+        "[github.gate.hgl-ai]\nreview_receipt = true\n[landing]\noverriders = [\"operator\"]\n";
+    const ROWS: &str = "[[landing.revoked]]\nidentity = \"bridge.host-a\"\nthrough_seq = 48210\n";
+
+    fn contracts() -> &'static Path {
+        Path::new("../../contracts")
+    }
+
+    fn cutoff(seq: &str) -> String {
+        format!("{POLICY}[[landing.revoked]]\nidentity = \"bridge.host-b\"\nthrough_seq = {seq}\n")
+    }
+
+    #[test]
+    fn revoked_cutoffs_are_exact_positive_toml_integers() {
+        let ok = |text: &str| policy(text, contracts());
+        ok(POLICY).unwrap();
+        ok(&format!(
+            "{POLICY}{ROWS}[[landing.revoked]]\nidentity = \"bridge.host-b\"\n"
+        ))
+        .unwrap();
+        ok(&format!("{POLICY}revoked = []\n")).unwrap();
+        for seq in ["1", "9007199254740993", "9223372036854775807", "0x1"] {
+            ok(&cutoff(seq)).unwrap_or_else(|e| panic!("{seq}: {e}"));
+        }
+        for seq in [
+            "0",
+            "-1",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "18446744073709551616",
+            "\"48210\"",
+            "true",
+            "48210.0",
+            "4.821e4",
+            "9007199254740993.0",
+            "1.0",
+            "inf",
+            "nan",
+            "[48210]",
+            "{ seq = 48210 }",
+        ] {
+            assert!(ok(&cutoff(seq)).is_err(), "{seq}");
+            // A bad cutoff after a valid row refuses the whole file.
+            let after = cutoff(seq).replacen(
+                "[[landing.revoked]]",
+                &format!("{ROWS}[[landing.revoked]]"),
+                1,
+            );
+            assert!(ok(&after).is_err(), "after a valid row: {seq}");
+        }
+        let inline = format!(
+            "{POLICY}revoked = [{{ identity = \"bridge.host-a\", through_seq = 48210 }}, {{ identity = \"bridge.host-b\", through_seq = 48210.0 }}]\n"
+        );
+        assert!(ok(&inline).is_err());
+        ok(&inline.replace("48210.0", "48211")).unwrap();
+    }
+
+    #[test]
+    fn policy_examples_read_as_toml() {
+        let contracts =
+            hgl_ai_kit::testing::player::Contracts::open(&[contracts().into()]).unwrap();
+        let (good, bad) = contracts.examples("file.lander.landing.v1").unwrap();
+        assert!(!good.is_empty() && !bad.is_empty());
+        for example in good {
+            let text = toml::to_string(&example.value).unwrap();
+            policy(&text, self::contracts()).unwrap_or_else(|e| panic!("{:?}: {e}", example.file));
+        }
+        for example in bad {
+            // TOML has no null and no integer above i64::MAX: such a file never parses.
+            if let Ok(text) = toml::to_string(&example.value) {
+                assert!(
+                    policy(&text, self::contracts()).is_err(),
+                    "{:?}",
+                    example.file
+                );
+            }
+        }
     }
     const DF: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 976762584 100 524288000 47% /home\n";
 

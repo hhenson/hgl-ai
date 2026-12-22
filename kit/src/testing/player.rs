@@ -1031,7 +1031,9 @@ impl Player {
                 }
                 Err(_) => continue,
             };
-            if !mine(&m.env.sender) {
+            // What the player gave, even under the unit's own sender, is input:
+            // a unit can consume a kind it provides.
+            if !mine(&m.env.sender) || s.by.is_none() {
                 continue;
             }
             let id = contract_of(&unit.name, &m.env.kind, m.env.v);

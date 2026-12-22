@@ -1,79 +1,138 @@
 //! Keep an incomplete import unavailable even when rollback itself fails.
 //! The staged forgotten record doubles as the pending flag. Renaming it
 //! into place commits the import in the same operation that clears the flag.
-use super::{MAX_BUNDLE, MAX_TAG, TAG, conversation, local, open_session_file, read, stage, write};
-use std::{fs, io, os::unix::fs::OpenOptionsExt, path::Path};
+//!
+//! A turn can write here and over the session files, so nothing in them may
+//! wedge import or forget (#2801). The caller holds the binding.
+use super::{TAG, conversation, id_ok, local, read, stage, write};
+use std::{
+    fs, io,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    path::Path,
+};
 
 const WORK: &str = ".hgl-import";
 const PENDING: &str = "pending";
 
-// Serialize recovery with other imports and forget. A retry must never
-// roll back another import that is still in progress.
-pub(super) fn lock_and_recover(dir: &Path) -> io::Result<fs::File> {
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(dir)?;
-    lock.try_lock()?;
-    recover(dir)?;
-    Ok(lock)
-}
-
 pub(super) fn check(dir: &Path) -> io::Result<()> {
     let work = local(dir, Path::new(WORK))?;
-    match work.join(PENDING).symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+    if there(&work.join(PENDING))? {
+        return Err(io::Error::other("incomplete session import, retry import"));
+    }
+    Ok(())
+}
+
+/// Whether anything has this name, without following a link.
+fn there(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
-        Ok(_) => Err(io::Error::other("incomplete session import, retry import")),
     }
 }
 
-fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+/// Remove whatever a turn left at `path`, never through a link. A directory
+/// may have lost its owner's permissions.
+pub(super) fn remove(path: &Path) -> io::Result<()> {
+    if !there(path)? {
+        return Ok(());
+    }
+    if !path.symlink_metadata()?.is_dir() {
+        return fs::remove_file(path);
+    }
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            open_up(path)?;
+            fs::remove_dir_all(path)
+        }
         result => result,
     }
 }
 
+fn open_up(dir: &Path) -> io::Result<()> {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            open_up(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 // A saved file is consumed only by a successful rename. No backup and no
 // absence record means this step was never reached or already restored.
-fn save(path: &Path, backup: &Path, max: u64) -> io::Result<()> {
-    match open_session_file(path, max) {
-        Ok(_) => fs::rename(path, backup),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            write(&backup.with_extension("absent"), b"")
+// Anything but a regular file is a turn's, and no session to restore.
+fn save(path: &Path, backup: &Path) -> io::Result<()> {
+    if there(path)? && path.symlink_metadata()?.is_file() {
+        return fs::rename(path, backup);
+    }
+    remove(path)?;
+    write(&backup.with_extension("absent"), b"")
+}
+
+fn restore(path: &Path, backup: &Path) -> io::Result<()> {
+    if there(&backup.with_extension("absent"))? {
+        return remove(path);
+    }
+    if there(backup)? {
+        remove(path)?;
+        fs::rename(backup, path)?;
+    }
+    Ok(())
+}
+
+/// The conversation of a pending record. `None`: import never writes one like
+/// this, so a turn did, and there is nothing to restore. A read that fails
+/// says neither, and the record stays.
+fn pending(work: &Path) -> io::Result<Option<String>> {
+    for (name, needed) in [
+        ("id", true),
+        (PENDING, true),
+        ("data", false),
+        ("tag", false),
+    ] {
+        let file = work.join(name);
+        if !there(&file)? {
+            if needed {
+                return Ok(None);
+            }
+            continue;
         }
+        let meta = file.symlink_metadata()?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        // A genuine file can have lost its owner's permissions, and the
+        // session restored from it has to be readable.
+        if meta.mode() & 0o600 != 0o600 {
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    match read(&work.join("id"), 128) {
+        Ok(id) => Ok(String::from_utf8(id).ok().filter(|id| id_ok(id))),
+        // No error of the system: its size or links, which import would not
+        // have written.
+        Err(e) if e.raw_os_error().is_none() => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn restore(path: &Path, backup: &Path, max: u64) -> io::Result<()> {
-    if backup.with_extension("absent").try_exists()? {
-        return remove_if_present(path);
+/// Restore the prior session and drop the record. A genuine record stays
+/// until its restore succeeds. Recovery accepts only a conversation id from the
+/// binding. It never uses a saved path or publishes a saved record outside
+/// this turn-writable home.
+pub(super) fn recover(dir: &Path) -> io::Result<()> {
+    let work = dir.join(WORK);
+    if there(&work)? && work.symlink_metadata()?.is_dir() {
+        open_up(&work)?;
+        if let Some(id) = pending(&work)? {
+            restore(&conversation(dir, &id)?, &work.join("data"))?;
+            restore(&dir.join(TAG), &work.join("tag"))?;
+            remove(&work.join(PENDING))?;
+        }
     }
-    match open_session_file(backup, max) {
-        Ok(_) => fs::rename(backup, path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-// Recovery accepts only a conversation id from the binding. It never uses
-// a saved path or publishes a saved record outside this turn-writable home.
-fn recover(dir: &Path) -> io::Result<()> {
-    let work = local(dir, Path::new(WORK))?;
-    if !work.try_exists()? {
-        return Ok(());
-    }
-    let flag = local(&work, Path::new(PENDING))?;
-    if flag.try_exists()? {
-        let id = String::from_utf8(read(&work.join("id"), 128)?).map_err(io::Error::other)?;
-        let file = conversation(dir, &id)?;
-        restore(&file, &work.join("data"), MAX_BUNDLE)?;
-        restore(&dir.join(TAG), &work.join("tag"), MAX_TAG)?;
-        fs::remove_file(flag)?;
-    }
-    fs::remove_dir_all(work)
+    remove(&work)
 }
 
 pub(super) fn install(
@@ -96,9 +155,9 @@ pub(super) fn install(
     let _ = tmp.keep();
 
     let result = (|| {
-        save(&file, &work.join("data"), MAX_BUNDLE)?;
+        save(&file, &work.join("data"))?;
         staged_data.persist(&file)?;
-        save(&tag, &work.join("tag"), MAX_TAG)?;
+        save(&tag, &work.join("tag"))?;
         staged_tag.persist(&tag)?;
         commit(&work.join(PENDING))
     })();

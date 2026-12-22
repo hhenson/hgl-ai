@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
 use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
-    Revisions, Seat, SendReceipt, is_host, is_id, new_id,
+    Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
 };
 use crate::way::{
     self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
@@ -139,7 +139,9 @@ pub trait Unit: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// One request of the unit's own, `req.<unit>.<name>`. It may come twice.
+    /// One request of the unit's own, `req.<unit>.<name>`. It may come twice, and again
+    /// after its `until` where it was first given in time: key the work by its id, and
+    /// answer what was done.
     /// [`Message::accepted_at`] gives the REQ record's original hub time.
     /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
@@ -202,6 +204,7 @@ pub struct Service {
     ways: Vec<String>,
     overrides: Vec<u32>,
     boot: Option<crate::Time>,
+    boot_id: Option<String>,
     host: Option<String>,
     started: Option<crate::Time>,
     retry: chrono::Duration,
@@ -218,6 +221,7 @@ impl Service {
             ways: Vec::new(),
             overrides: vec![V],
             boot: None,
+            boot_id: None,
             host: way::host(),
             started: None,
             retry: chrono::Duration::seconds(30),
@@ -245,10 +249,17 @@ impl Service {
         self
     }
 
-    /// The host's boot and name, in place of reading them.
+    /// The host's boot and name, in place of reading them. Its `up` then has a `boot_id`
+    /// only where [`Self::boot_id`] gives one.
     pub fn boot(mut self, boot: crate::Time, host: Option<&str>) -> Self {
         self.boot = Some(boot);
         self.host = host.map(str::to_owned);
+        self
+    }
+
+    /// Which boot of the host it is, in place of reading it ([`way::boot_id`]).
+    pub fn boot_id(mut self, id: &str) -> Self {
+        self.boot_id = Some(id.to_owned());
         self
     }
 
@@ -282,6 +293,8 @@ impl Service {
             true => futures::stream::pending().boxed(),
             false => self.hub.consume(&self.unit, &self.filters).await?,
         };
+        let boot_id = self.boot_id.clone();
+        let boot_id = boot_id.or_else(|| self.boot.is_none().then(way::boot_id)?);
         let boot = self
             .boot
             .or_else(way::boot)
@@ -289,6 +302,7 @@ impl Service {
         let up = Up {
             running_version: self.version.clone(),
             boot: utc_stamp(boot),
+            boot_id,
             host: self.host.clone(),
             running_commit: BUILD_COMMIT.map(str::to_owned),
             started_at: self
@@ -432,6 +446,9 @@ enum Hold {
 struct Held {
     message: Value,
     place: Place,
+    /// When the hub took the message, which its place does not write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_at: Option<crate::Time>,
     why: String,
     hold: Hold,
     /// The hub identity whose delivery it is, under the unit's durable name: only that
@@ -503,6 +520,18 @@ struct Route {
 }
 
 const LATE: &str = "late: received after its until";
+
+/// `doc.<unit>.request-claim.<kind>.<id>`: what was first decided of a request of the
+/// unit's own. The kit's own document.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Intake {
+    /// Refused as late, and the unit never asked; else taken in time.
+    late: bool,
+    /// What its sender fixed ([`binding`]).
+    bound: String,
+    /// The record that it was decided for.
+    place: Place,
+}
 
 /// The major version of the kit's own requests and events.
 const V: u32 = 1;
@@ -701,6 +730,7 @@ impl<U: Unit> Runner<U> {
         let held = to_value(&Held {
             message: m.to_json(),
             place: m.place.clone(),
+            accepted_at: m.accepted_at(),
             why: why.to_owned(),
             hold,
             consumer: self.ctx.hub.identity().to_owned(),
@@ -859,12 +889,15 @@ impl<U: Unit> Runner<U> {
                     return d.nak(wait).await;
                 }
             },
-            _ if late => Reply::refused(LATE),
+            "health" if late => Reply::refused(LATE),
             "health" => {
                 let checks = self.checks().await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
-            _ => self.unit.request(&self.ctx, &m).await,
+            _ => match self.refusal(&m, late).await? {
+                Some(why) => Reply::refused(why),
+                None => self.unit.request(&self.ctx, &m).await,
+            },
         }
         .with_reason();
         let mut answered = true;
@@ -889,6 +922,58 @@ impl<U: Unit> Runner<U> {
             s.settled.push(m.place.clone());
         });
         d.ack().await
+    }
+
+    /// Why the unit is not asked this request of its own; `None`, it is. Taken in time and
+    /// refused as late are one conditional write, so of two deliveries of a request the
+    /// first to write decides for both. One taken in time may have done the work and
+    /// stopped before the hub had its answer, so the unit finishes it or repeats what it
+    /// did, however late it comes again; another request under its id is refused. One
+    /// refused as late was never asked of the unit: asked again, which is a later record,
+    /// it is decided anew.
+    async fn refusal(&self, m: &Message, late: bool) -> Result<Option<String>> {
+        // One with no `until` is never late, so nothing asks for its claim.
+        if m.env.until.is_none() {
+            return Ok(None);
+        }
+        let name = format!(
+            "doc.{}.request-claim.{}.{}",
+            self.ctx.unit, m.env.kind, m.env.id
+        );
+        let own = Intake {
+            late,
+            bound: binding(m),
+            place: m.place.clone(),
+        };
+        let decided = late.then(|| LATE.to_owned());
+        loop {
+            match self.ctx.hub.doc_create(&name, to_value(&own)).await {
+                Ok(_) => return Ok(decided),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+            let (first, revision) = match self.read_at::<Intake>(&name).await {
+                Ok(Some(first)) => first,
+                Ok(None) => continue,
+                // The kit's own, which it cannot read: refused, and stops nothing.
+                Err(HubError::Invalid(why)) => return Ok(Some(format!("cannot read {why}"))),
+                Err(e) => return Err(e),
+            };
+            if !first.late {
+                return Ok(match first.bound == own.bound {
+                    true => None,
+                    false if late => decided,
+                    false => Some(format!("{} names another {}", m.env.id, m.env.kind)),
+                });
+            }
+            // An earlier record's delivery, held until now, does not undo the refusal.
+            if first.place >= own.place {
+                return Ok(Some(LATE.to_owned()));
+            }
+            if self.put_at(&name, &own, revision).await?.is_some() {
+                return Ok(decided);
+            }
+        }
     }
 
     async fn checks(&self) -> Vec<Check> {
@@ -1211,6 +1296,7 @@ impl<U: Unit> Runner<U> {
         let aside = Aside {
             message: held.message.clone(),
             place: held.place.clone(),
+            accepted_at: held.accepted_at,
             skip: Some(request.to_owned()),
             unskip: None,
             extra: Default::default(),
@@ -1598,6 +1684,23 @@ impl Hub for Fence {
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.hub.fetch(id).await
+    }
+
+    async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+        self.hub.read_at(place).await
+    }
+
+    async fn events_tail(&self) -> Result<Place> {
+        self.hub.events_tail().await
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<crate::EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {

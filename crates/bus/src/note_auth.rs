@@ -150,6 +150,23 @@ impl Intake {
         self.coord.as_ref()
     }
 
+    /// A digest of every setting that decides whether a note is accepted.
+    pub(super) fn id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let restricted = self.restricted.as_ref().map(|r| {
+            let mut repos: Vec<_> = r.repos.iter().map(|r| r.to_ascii_lowercase()).collect();
+            repos.sort_unstable();
+            let seats: Vec<_> = r
+                .seats
+                .iter()
+                .map(|(seat, key)| (seat, key.public_key()))
+                .collect();
+            (repos, &r.controller, seats)
+        });
+        let rules = serde_json::to_vec(&(&self.coord, restricted)).expect("intake encodes");
+        hex::encode(Sha256::digest(rules))
+    }
+
     pub(super) fn permits_sender(&self, repo: &str, sender: &Seat) -> Option<bool> {
         self.restricted.as_ref().map(|policy| {
             policy.seats.contains_key(sender)
@@ -333,6 +350,44 @@ mod tests {
         assert_eq!(parse(&intake, &headers), Ok(true));
         headers.insert(ORIGINAL_KEY, "unverified");
         assert!(parse(&intake, &headers).is_err());
+    }
+
+    #[test]
+    fn the_intake_id_changes_with_each_rule_and_not_with_their_order() {
+        let key = |n: u8| {
+            KeyPair::new_from_raw(nkeys::KeyPairType::User, [n; 32])
+                .unwrap()
+                .public_key()
+        };
+        let mut cfg = Config::new("client");
+        cfg.github.repos = vec!["alpha".into(), "beta".into()];
+        let id = |cfg: &Config| Intake::new(cfg).unwrap().id();
+        let shared = id(&cfg);
+        // Shared intake accepts every repository.
+        cfg.github.repos.push("gamma".into());
+        assert_eq!(id(&cfg), shared);
+        cfg.single_user = Some(SingleUser {
+            seat_keys: [(Seat::new("w1").unwrap(), key(1))].into(),
+            ..Default::default()
+        });
+        let mut seen = vec![shared, id(&cfg)];
+        cfg.github.repos.reverse();
+        cfg.github.repos[0].make_ascii_uppercase();
+        assert_eq!(id(&cfg), seen[1]);
+        cfg.github.repos.pop();
+        seen.push(id(&cfg));
+        let keys = &mut cfg.single_user.as_mut().unwrap().seat_keys;
+        keys.insert(Seat::new("w2").unwrap(), key(2));
+        seen.push(id(&cfg));
+        let keys = &mut cfg.single_user.as_mut().unwrap().seat_keys;
+        keys.insert(Seat::new("w2").unwrap(), key(3));
+        seen.push(id(&cfg));
+        cfg.github.controller = "lead".into();
+        seen.push(id(&cfg));
+        cfg.github.coord_seat = "router".into();
+        seen.push(id(&cfg));
+        let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
+        assert_eq!(distinct.len(), seen.len());
     }
 
     #[test]

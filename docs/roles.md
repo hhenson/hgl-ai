@@ -728,6 +728,22 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   sanitizer runs (ASan, TSan) use `hgl-ai cap --no-address-limit`, which keeps the
   resident-memory watchdog. A tree in `/dev/shm` counts as memory; whoever makes
   one removes it when the run ends (the cap does not).
+  On Linux a cap starts only when the host can hold it (hgl-ai#3051): the sizes of all
+  running caps, of every user, and its own are at most `[cap] total_gib` (400), and
+  `MemAvailable` is at least `reserve_gib` (20) plus `start_percent` (25) of its size.
+  Else it waits and says for what and how long; `--time` starts with the command. The
+  oldest waiting cap goes first: it keeps later ones from starting for `block_for` (300
+  s, `0` is off) after it asked. A cap whose process is gone frees its share at once. A
+  cap inside an admitted one, of any size, does not wait: the outer cap's slice holds
+  them all to its size, so ask for the sum outside. Where no slice can be made, a cap
+  inside needs a share of its own at once or is refused (125). Nor does a cap in a build
+  step the builder's pool admitted. If the host cannot be read, or could never hold the
+  cap, nothing runs and the status is 125. A waiting cap reads `[cap]` again at each
+  check, shows the values it uses and keeps the last good ones.
+  `packaging/memcap` is `hgl-ai cap` under its old name.
+  `[limits] turn_cpus` limits the CPU time of a turn's slice, builds included, to that
+  many cores. The bridge is outside every turn's slice, so its own work is not slowed.
+  A host's own `app-.slice.d` drop-in with a `CPUQuota` can override it; remove that one.
 - **ROLE-18 — Disk.** Free space is in decimal GB (10^9 bytes) everywhere. The
   desk stops below 170 GB free. Each bridge makes no new tree (`assign`, `review`,
   a moved task's tree), in `drain` mode too, when `work_root` has less than its configured
