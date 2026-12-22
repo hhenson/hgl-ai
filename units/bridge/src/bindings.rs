@@ -215,9 +215,15 @@ pub(super) fn bind(
                 .context("invalid turns")?
                 .push(end);
             binding["over"] = json!(turn_id);
-            // Its note's end is written: the task's closure is this write's.
+            // Its note's end is written, but the close may not have run, nor
+            // sent all its notes: it waits to run again under the new
+            // binding, with the note it kept (roles, close).
             if let Some(seq) = turn.get("ends_task") {
-                next["ended"] = json!({"seq":seq,"ended_at":utc_stamp(now)});
+                let note = turn["notes"][0].as_str().or(turn["again"].as_str());
+                next["closing"] = json!({"seq":seq,"note":note,"at":utc_stamp(now)});
+                if let Some(message) = turn.get("closing_note") {
+                    next["closing"]["message"] = message.clone();
+                }
             }
         }
     }
@@ -403,22 +409,23 @@ mod tests {
     fn closing() -> Value {
         let mut doc = write(None, &request(1, "one"));
         doc["turn"] = json!({"id":"t1","end_id":"t1-end","binding":1,"ends_task":7,
-            "started_at":"20261217T230000Z",
+            "started_at":"20261217T230000Z","notes":["landed"],
             "start":{"phase":"started","id":"t1","host":"one","binding":1}});
         doc
     }
 
     #[test]
-    fn a_bind_over_a_closing_turn_ends_the_task_with_its_end() {
+    fn a_bind_over_a_closing_turn_keeps_the_close_to_run_again() {
         let mut over = request(2, "two");
         over["over"] = json!(true);
         let next = write(Some(&closing()), &over);
         assert!(next.get("turn").is_none());
         assert_eq!(next["turns"][0]["body"]["outcome"], "displaced");
         assert_eq!(next["bindings"][1]["over"], "t1");
-        assert_eq!(next["ended"]["seq"], 7);
-        // Ended: only `--over` binds it again.
-        assert!(refusal(&next, &request(3, "two")).contains("over"));
+        // The close runs again under binding 2: the task is not over yet.
+        assert!(next.get("ended").is_none());
+        assert_eq!(next["closing"]["seq"], 7);
+        assert_eq!(next["closing"]["note"], "landed");
     }
 
     #[test]

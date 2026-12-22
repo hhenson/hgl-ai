@@ -26,9 +26,11 @@ if [ -f "hold.$n" ]; then read -r line || exit 1; fi
 from=answer
 if [ -f "answer.$n" ]; then from="answer.$n"; fi
 start=$(cat "HEAD" 2>/dev/null || echo "H0")
-sed "s/TURN_ID/$turn/g; s/OWED_ID/$owed/g; s/START_HEAD/$start/g" "$from" > out
-cat out
-new=$(sed -n 's/.*"record":{[^}]*"end_head":"\([0-9a-f]*\)".*/\1/p' out)
+out="out.$$"
+sed "s/TURN_ID/$turn/g; s/OWED_ID/$owed/g; s/START_HEAD/$start/g" "$from" > "$out"
+cat "$out"
+new=$(sed -n 's/.*"record":{[^}]*"end_head":"\([0-9a-f]*\)".*/\1/p' "$out")
+if [ -z "$new" ]; then new=$(sed -n 's/.*"owed_end":{[^}]*"head":"\([0-9a-f]*\)".*/\1/p' "$out"); fi
 if [ -n "$new" ]; then echo "$new" > "HEAD"; fi
 "#;
 
@@ -356,6 +358,7 @@ fn writer_pairs(events: &[Message]) -> Result<(), String> {
     }
     let field = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
     let mut completed = std::collections::BTreeSet::new();
+    let mut tips = BTreeMap::new();
     for (id, turn) in &ends {
         let began = starts.get(turn["id"].as_str().unwrap());
         if !completed.insert(turn["id"].clone().to_string()) {
@@ -405,6 +408,7 @@ fn writer_pairs(events: &[Message]) -> Result<(), String> {
         if !end.is_string() {
             return Err(format!("missing turn end head: {turn}"));
         }
+        tips.insert(id.clone(), end);
         if turn["seat"]["role"] == "pin" && turn["family"].is_null() && turn["model"].is_null() {
             continue;
         }
@@ -424,6 +428,22 @@ fn writer_pairs(events: &[Message]) -> Result<(), String> {
     };
     if let Some(id) = open.iter().find(|id| !running(id)) {
         return Err(format!("missing writer end of {id}"));
+    }
+    // Each writer that takes up a predecessor starts at the head that the
+    // predecessor's link left. One still owed at the end of a test is open.
+    for turn in ends.values() {
+        let began = starts.get(turn["id"].as_str().unwrap());
+        let Some(from) = turn["from_turn"]
+            .as_str()
+            .or_else(|| began.and_then(|s| s["from_turn"].as_str()))
+        else {
+            continue;
+        };
+        match tips.get(from) {
+            Some(tip) if *tip == turn["start_head"] => {}
+            None if ends.contains_key(from) && !done.contains_key(from) => {}
+            _ => return Err(format!("missing prior writer turn {from}: {turn}")),
+        }
     }
     Ok(())
 }
@@ -748,15 +768,15 @@ async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
     w.bind("review", 1).await;
     w.roles.answer(1, refused(H1));
     w.roles
-        .answer(2, failed(json!({"owed_end":paid(H2, false)})));
+        .answer(2, failed(json!({"owed_end":paid(H1, false)})));
     w.roles.hold(2);
     w.assign("owing").await;
     let doc = w.until(DOC, |d| d["turn"].get("owed").is_some()).await;
     let end = &doc["turns"][0];
     assert_eq!(end["body"]["forge_has"], false);
     assert_eq!(end["body"]["owed_host"], PLAYED_HOST);
-    // The done names the link's head: a run alone can commit again (item 9).
-    assert!(end["body"].get("end_head").is_none());
+    // The owing end states the head committed for it (turn.v2 `end_head`).
+    assert_eq!(end["body"]["end_head"], H1);
     assert_eq!(
         end["owed"],
         json!({"host":PLAYED_HOST,"refusal":"hook declined","committed":H1})
@@ -789,7 +809,9 @@ async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
     // Counted once the run alone is over: the script has written each input,
     // and the reviewer's is not among them.
     assert_eq!(w.roles.runs().len(), 2);
-    assert_eq!(doc["turns"][0]["owed"]["committed"], H2);
+    // A run alone that commits again would break the owing end's link at
+    // the reader (review 12311 item 9, on #2489): this one commits nothing.
+    assert_eq!(doc["turns"][0]["owed"]["committed"], H1);
     assert_eq!(doc["turns"][0]["owed"]["refusal"], "hook declined again");
     assert!(doc["turns"][0]["owed"].get("done").is_none());
     let request = &w.roles.runs()[1];
@@ -813,7 +835,7 @@ async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
 
     // The next note's turn runs it first. Then the reviewer has the tree.
     let mut both = wrote(H3);
-    both["owed_end"] = paid(H2, true);
+    both["owed_end"] = paid(H1, true);
     w.roles.answer(3, both);
     w.roles.answers(quiet());
     let next = w.assign("next").await;
@@ -828,7 +850,7 @@ async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
     let body = &done[0].body;
     assert_eq!(body["id"], end["body"]["id"]);
     assert_eq!(body["from_turn"], end["id"]);
-    assert_eq!(body["end_head"], H2);
+    assert_eq!(body["end_head"], H1);
     assert_eq!(body["family"], "gpt");
     let doc = w.h.doc(DOC).await;
     let owed = &doc["turns"][0]["owed"];
@@ -1401,6 +1423,17 @@ async fn a_writers_turn_starts_at_the_last_link_of_the_tasks_branch() {
 
 #[tokio::test(start_paused = true)]
 async fn a_running_worker_with_no_start_is_recovered_with_its_round_end_first() {
+    recovered_with_its_round_end_first(false).await;
+}
+
+/// The document lost its private start, but the published start is retained:
+/// the writing it states is the turn's (review 12311 item 3).
+#[tokio::test(start_paused = true)]
+async fn a_running_worker_whose_start_is_only_published_is_recovered_with_its_round_end_first() {
+    recovered_with_its_round_end_first(true).await;
+}
+
+async fn recovered_with_its_round_end_first(retained: bool) {
     let mut w = W::new().await;
     let path = contracts().join("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
     let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -1409,6 +1442,7 @@ async fn a_running_worker_with_no_start_is_recovered_with_its_round_end_first() 
     doc["bindings"][0]["model"] = json!("model-a");
     doc.as_object_mut().unwrap().remove("handoff");
     let turn = doc["turn"].clone();
+    let doc_end_head = doc["turns"][0]["body"]["end_head"].clone();
     let hub = w.h.p.connect(&w.h.p.identity("bridge"));
     hub.doc_create(DOC, doc).await.unwrap();
     let note = format!("doc.bridge.note.{}", turn["notes"][0].as_str().unwrap());
@@ -1419,6 +1453,19 @@ async fn a_running_worker_with_no_start_is_recovered_with_its_round_end_first() 
     )
     .await
     .unwrap();
+    if retained {
+        let last = doc_end_head.clone();
+        let start = json!({"account":"login","binding":1,"can_write":true,"family":"gpt",
+            "host":PLAYED_HOST,"id":turn["id"],"model":"model-a",
+            "notes":[{"id":turn["notes"][0]}],"phase":"started","role":"implementor",
+            "runtime":"codex","seat":worker("impl"),"start_head":last,
+            "started_at":turn["started_at"],"target":{"issue":12,"kind":"tree","repo":"demo"},
+            "task":{"issue":12,"repo":"demo"}});
+        let id = turn["id"].as_str().unwrap();
+        hub.publish(Draft::new("evt.bridge.turn", start).v(2).id(id))
+            .await
+            .unwrap();
+    }
     w.roles
         .answers(json!({"outcome":"clean","messages":[],"owed_end":paid(H1, true)}));
     let running = w.start().await;
@@ -2327,15 +2374,33 @@ async fn a_topics_build_wait_keeps_the_tasks_tree_from_a_writer() {
 
 #[tokio::test(start_paused = true)]
 async fn a_bound_statement_lost_before_a_bind_to_another_host_is_made_there() {
+    lost_bound_statement(false).await;
+}
+
+/// The rules drop the first binding's account before the move: the
+/// statement accepted at bind time is still made (review 12311 item 8).
+#[tokio::test(start_paused = true)]
+async fn a_bound_statement_lost_before_its_account_goes_is_still_made() {
+    lost_bound_statement(true).await;
+}
+
+async fn lost_bound_statement(account_goes: bool) {
     let mut w = W::new().await;
     let mut rules = worker_rules();
     rules["seat"] = json!([]);
-    w.h.change(rules).await;
+    w.h.change(rules.clone()).await;
     let running = w.start().await;
     let (second, _theirs) = w.second().await;
     w.h.p.hub.cut("evt.bridge.seat", 0);
     assert_eq!(w.ask(here("impl", 1)).await["state"], "done");
     assert!(w.seats("bound").is_empty());
+    if account_goes {
+        rules["accounts"].as_object_mut().unwrap().remove("login");
+        for mix in rules["mix"].as_array_mut().unwrap() {
+            mix["models"] = json!([{"model":"model-b","accounts":["other"]}]);
+        }
+        w.h.change(rules).await;
+    }
     // The worker moves before this host tries again: the other states both.
     assert_eq!(w.ask(there("impl", 2)).await["state"], "done");
     w.h.p
@@ -2394,24 +2459,32 @@ async fn a_close_whose_notes_did_not_all_go_runs_again_and_sends_each_once() {
     assert!(doc.get("ended").is_none() && doc["cleared"] != true);
     w.h.p.clock.advance(chrono::Duration::seconds(31));
     w.until(DOC, |d| d["cleared"] == true).await;
-    let layers: Vec<_> =
+    let distils: Vec<_> =
         w.h.p
             .hub
             .stored()
             .into_iter()
             .filter_map(|s| s.decode().ok())
             .filter(|m| m.env.kind == "note.distil")
-            .map(|m| m.body["layer"].clone())
             .collect();
+    let layers: Vec<_> = distils.iter().map(|m| m.body["layer"].clone()).collect();
     assert_eq!(layers, [json!("project"), json!("role")]);
-    // The close ran twice; the desk took each layer once.
-    let seats: Vec<_> = w
-        .roles
-        .runs()
+    // The desk takes each layer once, in whatever order its turns run.
+    for distil in &distils {
+        w.h.ack(&distil.place).await;
+    }
+    let runs = w.roles.runs();
+    let kind = |k: &str| runs.iter().filter(|r| r["seat"]["kind"] == k).count();
+    assert_eq!((kind("worker"), kind("control")), (3, 2));
+    let mut taken: Vec<_> = runs
         .iter()
-        .map(|r| r["seat"]["kind"].clone())
+        .filter(|r| r["seat"]["kind"] == "control")
+        .map(|r| r["notes"][0]["note"]["env"]["id"].clone())
         .collect();
-    assert_eq!(seats, ["worker", "worker", "control", "worker", "control"]);
+    let mut sent: Vec<_> = distils.iter().map(|m| json!(m.env.id)).collect();
+    taken.sort_by_key(|v| v.to_string());
+    sent.sort_by_key(|v| v.to_string());
+    assert_eq!(taken, sent);
     running.stop().await.unwrap();
     w.check();
 }
@@ -2511,7 +2584,7 @@ async fn a_topics_close_cut_by_a_restart_runs_again_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_restart_after_a_topic_took_a_note_settles_the_seats_own_ask() {
+async fn a_restart_while_a_topic_admits_a_note_settles_the_seats_own_ask() {
     let mut w = W::new().await;
     w.roles.answers(quiet());
     let running = w.start().await;
@@ -2546,18 +2619,336 @@ async fn a_restart_after_a_topic_took_a_note_settles_the_seats_own_ask() {
         });
     let owner = w.h.p.connect("owner");
     let answer = owner.send_note("desk", answer).await.unwrap().place;
+    // The ask settles before the note's admission.
     settle.reached().await;
+    let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+    assert!(
+        hub.doc_get("doc.bridge.note.answer")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    running.stop().await.unwrap();
+    settle.open();
+    // Delivered again, the note settles the ask and runs.
+    let running = w.start().await;
+    w.until(SEAT, |d| d.get("asks").is_none_or(|a| a == &json!([])))
+        .await;
+    w.h.ack(&answer).await;
     assert_eq!(
         w.h.doc("doc.bridge.note.answer").await["end"]["kind"],
         "turn"
     );
     running.stop().await.unwrap();
-    settle.open();
-    // Delivered again, the note settles the ask before it goes.
+    w.check();
+}
+
+/// A passing release test that a restart cuts short is read-only: it leaves
+/// no round end, and the next writer's chain holds (review 12311 item 2).
+#[tokio::test(start_paused = true)]
+async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
+    let mut w = W::new().await;
     let running = w.start().await;
-    w.until(SEAT, |d| d.get("asks").is_none_or(|a| a == &json!([])))
+    w.bind("impl", 1).await;
+    w.roles.answer(1, wrote(H1));
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    w.roles.hold(2);
+    let pass: Value = serde_json::from_slice(
+        &std::fs::read(contracts().join("roles/note.test.v1.examples/ok/ready-pass.json")).unwrap(),
+    )
+    .unwrap();
+    let about = kit::About {
+        ask: Some("req-0104-7c1e".into()),
+        ..demo()
+    };
+    let note = Draft::new("note.test", pass["body"].clone())
+        .id("pass")
+        .about(about);
+    let tester = w.h.p.connect("tester");
+    let place = tester
+        .send_note_to(&worker("impl"), note)
+        .await
+        .unwrap()
+        .place;
+    w.h.p
+        .hub
+        .until(|hub| messages(hub, "evt.bridge.turn").len() >= 3)
         .await;
-    w.h.ack(&answer).await;
+    running.stop().await.unwrap();
+    // The stop can cut the script's count short: the next run is not held.
+    std::fs::remove_file(w.roles.0.join("hold.2")).unwrap();
+    w.roles.answers(wrote(H2));
+    let running = w.start().await;
+    w.h.ack(&place).await;
+    let next = w.assign("next").await;
+    w.h.ack(&next).await;
+    assert!(w.turns("round-end-done").is_empty());
+    let started = w.turns("started");
+    assert_eq!(started[1].body["can_write"], false);
+    assert_eq!(started.last().unwrap().body["start_head"], H1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A hold of the control seat set between two attempts of a topic's close
+/// holds the next attempt (review 12311 item 5).
+#[tokio::test(start_paused = true)]
+async fn a_topics_close_run_again_waits_for_a_hold_of_its_seat() {
+    let mut w = W::new().await;
+    let mut config = worker_rules();
+    config["context"] = json!({"distil":["designer"]});
+    w.h.change(config.clone()).await;
+    let running = w.start().await;
+    let open = w.h.send_task("open").await;
+    w.h.ack(&open).await;
+    w.roles.answer(
+        2,
+        json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]}),
+    );
+    let hub = w.h.p.connect("coordinator");
+    let closed = Draft::new("note.closed", json!({"text":"Closed"}))
+        .id("closed")
+        .about(demo());
+    let closed = hub.send_note("desk", closed).await.unwrap().place;
+    w.h.ack(&closed).await;
+    w.until(TOPIC, |d| d["closing"].is_object()).await;
+    let mut held = config.clone();
+    held["dispatch_hold"] = json!({"holds":[hold()]});
+    w.h.change(held).await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.seat")
+                .iter()
+                .any(|e| e.body["seat"]["name"] == "desk" && e.body["state"] == "held")
+        })
+        .await;
+    w.beats(2).await;
+    assert_eq!(w.roles.runs().len(), 2);
+    assert!(w.h.doc(TOPIC).await.get("turn").is_none());
+    w.h.change(config).await;
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    w.until(TOPIC, |d| d.get("cleared_by").is_some()).await;
+    assert_eq!(w.roles.runs().len(), 3);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A topic's closure settles the seat's own ask before its closing write, so
+/// a restart between the two leaves no draft for a replay to send (review
+/// 12311 item 6).
+#[tokio::test(start_paused = true)]
+async fn a_topic_closure_settles_the_seats_own_ask_before_it_ends_the_topic() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    let open = w.h.send_task("open").await;
+    w.h.ack(&open).await;
+    running.stop().await.unwrap();
+    let bridge: std::sync::Arc<dyn hgl_ai_kit::Hub> =
+        std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host)));
+    let live = bridge.doc_get(SEAT).await.unwrap().unwrap();
+    let mut staged = live.value.clone();
+    staged["asks"] = json!([{"id":"q-0123abcd","kind":"question",
+        "turn":"20261218T000000Z-played-host-desk-staged","task":{"repo":"demo","issue":12}}]);
+    bridge
+        .doc_update(SEAT, staged, live.revision)
+        .await
+        .unwrap();
+    let seen = messages(&w.h.p.hub, "evt.bridge.seat").len();
+    let running = w.start().await;
+    w.h.p
+        .hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
+        .await;
+    let settle = w.h.p.hub.gate(&format!("put:{SEAT}"));
+    let closed = Draft::new("note.closed", json!({"text":"Closed"}))
+        .id("closed")
+        .about(demo());
+    let coordinator = w.h.p.connect("coordinator");
+    let closed = coordinator.send_note("desk", closed).await.unwrap().place;
+    settle.reached().await;
+    assert!(w.h.doc(TOPIC).await.get("ended").is_none());
+    settle.open();
+    w.until(TOPIC, |d| d.get("cleared_by").is_some()).await;
+    assert!(
+        w.h.doc(SEAT)
+            .await
+            .get("asks")
+            .is_none_or(|a| a == &json!([]))
+    );
+    w.h.ack(&closed).await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A topic's build wait holds the tree from a worker's round end too: the
+/// round end of a turn a restart cut short waits for the build's note
+/// (review 12311 item 7).
+#[tokio::test(start_paused = true)]
+async fn a_topics_build_wait_holds_the_tree_from_a_round_end() {
+    let mut w = W::new().await;
+    w.unknown_first_head = true;
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    let open = w.h.send_task("open").await;
+    w.h.ack(&open).await;
+    w.bind("impl", 1).await;
+    w.roles.hold(2);
+    let cut = w.assign("cut").await;
+    w.until(DOC, |d| d.get("turn").is_some()).await;
+    w.h.p
+        .hub
+        .until(|hub| messages(hub, "evt.bridge.turn").len() >= 3)
+        .await;
+    running.stop().await.unwrap();
+    std::fs::remove_file(w.roles.0.join("hold.2")).unwrap();
+    w.roles
+        .answers(json!({"outcome":"clean","messages":[],"owed_end":paid(H1, true)}));
+    // Meanwhile the topic's turn asked for a build of the task.
+    let bridge: std::sync::Arc<dyn hgl_ai_kit::Hub> =
+        std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host)));
+    let live = bridge.doc_get(TOPIC).await.unwrap().unwrap();
+    let mut asked = live.value.clone();
+    let turn = asked["turns"][0]["body"]["id"].clone();
+    asked["asks"] = json!([{"id":"req-0104-7c1e","kind":"build","turn":turn,
+        "task":{"repo":"demo","issue":12}}]);
+    bridge
+        .doc_update(TOPIC, asked, live.revision)
+        .await
+        .unwrap();
+    let running = w.start().await;
+    w.beats(2).await;
+    assert!(w.turns("round-end-done").is_empty());
+    assert!(w.h.doc(DOC).await["turn"].get("first").is_none());
+    // The build's note answers the topic; then the round end runs.
+    let about = kit::About {
+        ask: Some("req-0104-7c1e".into()),
+        ..demo()
+    };
+    let built = Draft::new("note.build", json!({"text":"built"}))
+        .id("built")
+        .about(about);
+    let builder = w.h.p.connect("builder");
+    let topic = Seat::Topic {
+        name: "desk".into(),
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let place = builder.send_note_to(&topic, built).await.unwrap().place;
+    w.h.ack(&place).await;
+    w.h.ack(&cut).await;
+    assert!(!w.turns("round-end-done").is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A displaced turn's note is acknowledged only once the displacing end is
+/// out, though its first publication fails (review 12311 item 11).
+#[tokio::test(start_paused = true)]
+async fn a_displaced_turns_note_waits_for_the_displacing_end() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    let (second, _theirs) = w.second().await;
+    w.bind("impl", 1).await;
+    w.roles.hold(1);
+    let lost = w.assign("lost").await;
+    w.until(DOC, |d| d["turn"]["start"].is_object()).await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+        .await;
+    // The binder's first publication of the end it decides fails.
+    w.h.p.hub.cut("evt.bridge.turn", 0);
+    let mut over = there("impl", 2);
+    over["over"] = json!(true);
+    let reply = w.ask(over).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let moved = w.until(DOC, |d| d["bindings"][0]["released"] == true).await;
+    assert_ne!(moved["turns"][0]["published"], true);
+    assert!(w.turns("ended").is_empty());
+    assert!(!w.h.p.hub.events(&lost).contains(&Ev::Ack));
+    // At a beat the end goes out; then the note is acknowledged.
+    w.beats(1).await;
+    w.h.ack(&lost).await;
+    assert_eq!(w.turns("ended").len(), 1);
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
+
+/// A bind over a closing worker keeps the close: it runs again under the new
+/// binding, with the note it kept, and its notes go once (review 12311 item 4).
+#[tokio::test(start_paused = true)]
+async fn a_close_displaced_by_a_bind_runs_again_there() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    let (second, theirs) = w.second().await;
+    w.bind("impl", 1).await;
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    let path = "roles/note.distil.v1.examples/ok/project.json";
+    let example: Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(path)).unwrap()).unwrap();
+    let mut last = quiet();
+    last["place_removed"] = json!(true);
+    last["messages"] = json!([{"kind":"note.distil","to":{"kind":"control","name":"desk"},
+        "body":example["body"]}]);
+    w.roles.hold(2);
+    let landed = w
+        .note("impl", "landed", "note.landed", json!({"text":"Landed"}))
+        .await;
+    w.until(DOC, |d| d["turn"]["ends_task"].is_u64()).await;
+    theirs.answers(last);
+    let mut over = there("impl", 2);
+    over["over"] = json!(true);
+    let reply = w.ask(over).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let doc = w.until(DOC, |d| d["closing"].is_object()).await;
+    assert!(doc.get("ended").is_none());
+    w.h.ack(&landed).await;
+    w.beats(1).await;
+    let doc = w.until(DOC, |d| d.get("cleared_by").is_some()).await;
+    assert!(doc.get("closing").is_none());
+    let runs = theirs.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["notes"][0]["note"]["env"]["id"], "landed");
+    let distils =
+        w.h.p
+            .hub
+            .stored()
+            .into_iter()
+            .filter_map(|s| s.decode().ok())
+            .filter(|m| m.env.kind == "note.distil")
+            .count();
+    assert_eq!(distils, 1);
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
+
+/// A close whose command gives no result has not closed: it runs again
+/// (review 12311 item 4).
+#[tokio::test(start_paused = true)]
+async fn a_close_whose_command_gives_no_result_runs_again() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    std::fs::write(w.roles.0.join("answer.2"), "").unwrap();
+    w.roles
+        .answers(json!({"outcome":"clean","messages":[],"place_removed":true}));
+    let landed = w
+        .note("impl", "landed", "note.landed", json!({"text":"Landed"}))
+        .await;
+    w.h.ack(&landed).await;
+    let doc = w.until(DOC, |d| d["closing"].is_object()).await;
+    assert!(doc.get("ended").is_none());
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    let doc = w.until(DOC, |d| d.get("cleared_by").is_some()).await;
+    assert!(doc.get("closing").is_none());
     running.stop().await.unwrap();
     w.check();
 }

@@ -439,7 +439,7 @@ impl Order<'_> {
         // `round`: a restart cannot tell what this turn left in its tree.
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
             "binding":cfg.binding["number"],
-            "round":own && matches!(role, "impl" | "pin" | "debug" | "test")});
+            "round":writes || (own && matches!(role, "debug" | "test"))});
         if writes {
             turn["writes"] = json!(true);
         }
@@ -820,7 +820,9 @@ pub(super) async fn cut(bus: &Bus, value: &Value, rules: &Value) -> Result<Optio
     let mut turn = turn.clone();
     if turn.get("start").is_none() {
         let mut start = snapshot(bus, value, rules).await?;
-        if start.as_object_mut().unwrap().remove("writes").is_some() {
+        // A derived start may have written; a published one says so itself.
+        let derived = start.as_object_mut().unwrap().remove("writes").is_some();
+        if derived || start["can_write"] == true {
             turn["writes"] = json!(true);
         }
         turn["start"] = start;
@@ -1218,10 +1220,10 @@ fn close(turns: &mut Vec<Value>, turn: &Value, out: &TurnOut, now: Time) -> Resu
         if let Some(why) = out.result["round_end"].get("refusal") {
             end["owed"]["refusal"] = why.clone();
         }
-        // The head of an owing end's link is the done's: a run alone can
-        // commit again. The debt keeps what was committed so far.
-        if let Some(head) = end["body"].as_object_mut().unwrap().remove("end_head") {
-            end["owed"]["committed"] = head;
+        // An owing end states the head committed for it, where one was
+        // (evt.bridge.turn.v2 `end_head`); the debt keeps it too.
+        if let Some(head) = end["body"].get("end_head") {
+            end["owed"]["committed"] = head.clone();
         }
     }
     if let Some(paid) = out
@@ -1288,8 +1290,10 @@ pub(super) fn ended(
     if let Some(seq) = turn.get("ends_task") {
         // A close that was busy, or cut short, comes again: the task is not
         // over until a close has run (roles, close).
+        // A command that gave no result did not close either.
         let again = result["outcome"] == "busy"
             || result["unsent"] == true
+            || result.is_null()
             || (first.is_none() && out.ending.as_ref().is_some_and(|e| e["kind"] == "restart"));
         let note = turn["notes"][0].as_str().or(turn["again"].as_str());
         if let (true, Some(note)) = (again, note) {

@@ -305,17 +305,16 @@ impl SeatRt {
                 if dispatch::publishing(&doc.value, &journal, &msg) {
                     return Ok(Taken::Waits);
                 }
+                // The seat's asks go first: a restart between the two writes
+                // then has no draft left for its replay to send.
                 let mut parent = bus.record(&self.doc).await?;
-                let journal = dispatch::journal(bus, &parent.name, &parent.value).await?;
-                if dispatch::publishing(&parent.value, &journal, &msg) {
+                if !settle_parent(bus, &mut parent, &msg).await? {
                     return Ok(Taken::Waits);
                 }
                 let Some(next) = close(&doc.value, &msg, now) else {
-                    settle_parent(bus, &mut parent, &msg).await?;
                     break;
                 };
                 if doc.save_if_current(bus, next).await? {
-                    settle_parent(bus, &mut parent, &msg).await?;
                     break;
                 }
             }
@@ -354,19 +353,23 @@ impl SeatRt {
             tracing::warn!("{name} waits for the inputs of its turn");
             return Ok(Taken::Waits);
         };
-        match work::begin(bus, &doc, &job, Some(&msg), state.revision).await? {
+        // The seat's own asks that the note answers settle before its
+        // admission, under the seat's record held through it: a replay marks
+        // under that record, and a restart finds no draft to send.
+        let mut parent = bus.record(&self.doc).await?;
+        if !settle_parent(bus, &mut parent, &msg).await? {
+            return Ok(Taken::Waits);
+        }
+        let begun = work::begin(bus, &doc, &job, Some(&msg), state.revision).await?;
+        drop(parent);
+        match begun {
             work::Begun::Not => Ok(Taken::Waits),
             work::Begun::Over => {
-                // A restart after admission: the seat's own asks are settled here.
-                if !self.answered(bus, &msg).await? {
-                    return Ok(Taken::Waits);
-                }
                 self.pending[i].ack().await?;
                 self.pending.remove(i);
                 Ok(Taken::Over)
             }
             work::Begun::Started => {
-                self.answered(bus, &msg).await?;
                 let control = self.cfg.name.clone();
                 let job = (job.id.clone(), job);
                 let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
@@ -417,7 +420,9 @@ impl SeatRt {
                     continue;
                 }
             };
-            if state.holding(&cfg, &seat::task(&topic)).is_some() {
+            // A hold of the control seat, or of its topic, holds the close.
+            let task = seat::task(&topic);
+            if state.holding(&self.cfg, &task).is_some() || state.holding(&cfg, &task).is_some() {
                 continue;
             }
             let Some(msg) = work::closing_note(bus, &name, closing).await? else {
