@@ -264,10 +264,8 @@ impl Lane {
                     problems => Err(problems.join(", ")),
                 }
             };
-            let open = open().map_err(|e: String| {
-                let why = crate::redact::single_line(&e, 200);
-                anyhow::anyhow!("cannot check build documents: {why}")
-            })?;
+            let open =
+                open().map_err(|e: String| anyhow::anyhow!("cannot check build documents: {e}"))?;
             *contracts = Some(open);
         }
         Ok(read(contracts.as_mut().unwrap()))
@@ -279,11 +277,18 @@ impl Lane {
     /// Another unit wrote this document. Nothing in it selects, names or
     /// judges a run until the whole of it fits the builder's contract.
     pub fn check_build(&self, name: &str, record: &Value) -> Result<()> {
-        let errors = self.build_reader(|reader| reader.check(BUILD_CONTRACT, record))?;
+        let mut errors = self.build_reader(|reader| reader.check(BUILD_CONTRACT, record))?;
+        // A place in the document looks like a path of this host.
+        for e in &mut errors {
+            let place = e.split(": ").next().unwrap_or_default();
+            if place.len() > 1 && record.pointer(place).is_some() {
+                e.insert_str(0, "document");
+            }
+        }
         ensure!(
             errors.is_empty(),
             "invalid build document: {}",
-            crate::redact::single_line(&errors.join(", "), 200)
+            crate::redact::single_line(&errors.join(", "), crate::client::summary::HUB_MESSAGE)
         );
         let id = field(record, "id")?;
         check_build_id(id)?;

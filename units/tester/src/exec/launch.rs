@@ -1029,12 +1029,25 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        use std::io::{Read, Write};
         // The idle step holds a pipe open from before the busy one starts
-        // until after it has ended.
-        let started = Command::new("/usr/bin/mkfifo")
-            .args([root.join("begun"), root.join("end")])
-            .status();
-        assert!(started.unwrap().success());
+        // until after it has ended. The test holds both pipes at both ends,
+        // so no open waits, and a line on drop frees whoever still reads.
+        struct Line(std::fs::File);
+        impl Drop for Line {
+            fn drop(&mut self) {
+                let _ = self.0.write_all(b"\n");
+            }
+        }
+        let pipe = |name: &str| {
+            let path = root.join(name);
+            let raw = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path in this test's directory.
+            assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+            let mut both = std::fs::OpenOptions::new();
+            both.read(true).write(true).open(path).unwrap()
+        };
+        let (mut begun, end) = (pipe("begun"), pipe("end"));
         let program = |name: &str, body: &str| {
             let path = root.join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -1053,10 +1066,16 @@ mod tests {
             r.cpu.unwrap()
         };
         let (idle, busy) = std::thread::scope(|s| {
-            let idle = s.spawn(|| run("idle", &idle));
-            std::fs::read(root.join("begun")).unwrap();
+            // One that never began wakes this test when it ends.
+            let ended = Line(begun.try_clone().unwrap());
+            let idle = s.spawn(|| {
+                let _ended = ended;
+                run("idle", &idle)
+            });
+            let end = Line(end);
+            begun.read_exact(&mut [0]).unwrap();
             let busy = run("busy", &busy);
-            std::fs::write(root.join("end"), b"\n").unwrap();
+            drop(end);
             (idle.join().unwrap(), busy)
         });
         assert!(idle < busy / 2, "idle {idle:?}, busy {busy:?}");

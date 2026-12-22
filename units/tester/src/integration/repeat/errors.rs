@@ -25,7 +25,10 @@ async fn a_failure_keeps_its_reason_and_not_its_local_path() {
         reply.reason.as_deref().unwrap(),
         ended[0].body["reason"].as_str().unwrap(),
     ] {
-        assert_eq!(told, "[path]: No such file or directory (os error 2)");
+        assert_eq!(
+            told,
+            "cannot check build documents: [path]: No such file or directory (os error 2)"
+        );
     }
     let text = |m: &[u8]| String::from_utf8_lossy(m).into_owned();
     let root = dir.path().to_str().unwrap();
@@ -38,5 +41,33 @@ async fn a_failure_keeps_its_reason_and_not_its_local_path() {
     );
     service.stop().await.unwrap();
     w.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_place_in_a_build_document_is_not_taken_for_a_path() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let builder = p.connect("builder");
+    let name = format!(
+        "doc.builder.build.{}",
+        built["body"]["id"].as_str().unwrap()
+    );
+    let mut doc = builder.doc_get(&name).await.unwrap().unwrap();
+    doc.value["unit"] = json!(["another"]);
+    builder
+        .doc_update(&name, doc.value, doc.revision)
+        .await
+        .unwrap();
+    let (_w, mut service) = start(&p, &e, dir.path()).await;
+    let request = requests::custom(&p, &built);
+    let reply = ask(&mut p, &mut service, "req.tester.run.v1", &request).await;
+    let reason = reply.reason.unwrap();
+    assert!(
+        reason.starts_with("invalid build document: document/unit: "),
+        "{reason}"
+    );
     server.abort();
 }

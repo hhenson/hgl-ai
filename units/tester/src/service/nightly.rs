@@ -45,7 +45,7 @@ fn why(e: &anyhow::Error) -> String {
         }
         _ => e.to_string(),
     };
-    crate::redact::single_line(&text, 200)
+    crate::redact::single_line(&text, HUB_MESSAGE)
 }
 
 async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
@@ -132,8 +132,8 @@ fn a_refused_recipe_is_logged_without_its_text() {
         let e = crate::Recipe::parse(&text).unwrap_err();
         let told_now = why(&e.into());
         assert!(told_now.starts_with(told), "{told_now}");
-        assert!(!told_now.contains(secret) && told_now.len() <= 200);
+        assert!(!told_now.contains(secret) && told_now.len() <= HUB_MESSAGE);
     }
     let other = why(&anyhow::anyhow!("token=abc\n{long}"));
-    assert!(other.starts_with("[redacted]\\n") && other.len() <= 200);
+    assert!(other.starts_with("[redacted]\\n") && other.len() <= HUB_MESSAGE);
 }
