@@ -108,7 +108,7 @@ impl Land {
                     self.status = (a.seq, breaks);
                 }
             }
-            What::Dropped
+            What::Dropped(_)
                 if own && !matches!(self.state, Standing::Landed(_) | Standing::Closed(_)) =>
             {
                 self.state = Standing::Dropped;
@@ -407,6 +407,16 @@ impl Dispatch {
                 }
             }
         };
+        // The operator's word can come before the step, or before the step
+        // knows its entry. Then it is the step's end, and nothing is asked.
+        let drops = j.row.refusals.drops(&now, task.issue);
+        if land.dropped_by(&drops, entry.as_ref()) {
+            land.state = Standing::Dropped;
+            land.again = false;
+            put(hub, j, &land, rev).await?;
+            self.show_drop(hub, &j.row).await?;
+            return Ok(false);
+        }
         // Save what the queue shows with the step, before anything is sent.
         // A drop can empty the queue before a replay reads it again.
         let met = match &entry {
@@ -478,6 +488,19 @@ impl Dispatch {
 }
 
 impl Land {
+    /// Whether one of these drops of the head's entries ends the step. An
+    /// entry that was made after the drop stands, and so does the step in it.
+    fn dropped_by(&self, drops: &BTreeSet<String>, listed: Option<&Entry>) -> bool {
+        if drops.is_empty() || !self.open() {
+            return false;
+        }
+        match listed {
+            Some(e) if drops.contains(&e.request) => true,
+            Some(e) if e.task.is_none() && self.prior.as_ref() != Some(&e.request) => false,
+            _ => self.entry.is_none(),
+        }
+    }
+
     /// Take in the entry that the lander's queue shows for this head. `None`
     /// if it is known, or is the ended one that has yet to leave. True if it
     /// can change the route.

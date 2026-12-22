@@ -817,7 +817,7 @@ impl Dispatch {
                 let keep = |r: &mut crate::refusal::Refusals| {
                     let status = matches!(a.what, crate::lander::What::Status(_));
                     let request = a.request.as_ref().filter(|_| status);
-                    request.is_some_and(|id| r.asked(id, a.seq))
+                    request.is_some_and(|id| r.asked(id, a.seq)) || r.dropped(a, None)
                 };
                 Some((
                     crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
@@ -1103,6 +1103,7 @@ impl Dispatch {
                     row.refusals.asked(request, a.seq);
                 }
                 let now = row.review.visit();
+                row.refusals.dropped(&a, now.as_ref());
                 row.routing.answered(a, now.as_ref());
                 false
             }

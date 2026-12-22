@@ -1309,3 +1309,6 @@ async fn the_wait_for_a_reply_and_the_kept_text_follow_the_host_file() {
         "{why}"
     );
 }
+
+#[path = "landing_drops.rs"]
+mod drops;

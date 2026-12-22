@@ -1,10 +1,14 @@
 //! The lander's typed refusals. Only a failed gate or a merge conflict at
 //! this head is the author's to correct. Never read authority from the line.
-use crate::{redact::single_line, review::Visit};
+use crate::{
+    lander::{Answer, What},
+    redact::single_line,
+    review::Visit,
+};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Message, hub};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Refusal {
@@ -106,6 +110,18 @@ pub(crate) struct Refusals {
     // The first place that names each request. A late answer to an earlier
     // visit's request says nothing of this visit.
     asked: BTreeMap<String, u64>,
+    // The entries that an operator dropped, by request.
+    #[serde(default)]
+    drops: BTreeMap<String, Dropped>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Dropped {
+    pr: u64,
+    head: String,
+    // As in `What::Dropped`.
+    task: Option<u64>,
+    seq: u64,
 }
 
 impl Refusals {
@@ -135,9 +151,43 @@ impl Refusals {
         for (request, at) in &staged.asked {
             self.asked(request, *at);
         }
+        let old = staged.drops;
         let own = |r: &Refusal| r.issue.is_none_or(|n| n == issue);
         let staged = staged.faults.into_iter().filter(|(_, r)| own(r));
         self.faults.extend(staged);
+        self.drops.extend(old);
+    }
+
+    /// Keep an operator's drop, whether or not its entry was seen here.
+    /// True if it is new.
+    pub fn dropped(&mut self, a: &Answer, now: Option<&Visit>) -> bool {
+        let (What::Dropped(task), Some(request), Some(head)) = (&a.what, &a.request, &a.head)
+        else {
+            return false;
+        };
+        if let Some(now) = now {
+            self.drops
+                .retain(|_, d| d.pr != now.pr || d.head == now.head || d.seq > now.after);
+        }
+        let drop = Dropped {
+            pr: a.pr,
+            head: head.clone(),
+            task: *task,
+            seq: a.seq,
+        };
+        self.drops.insert(request.clone(), drop).is_none()
+    }
+
+    /// The entries for this task that were dropped at this visit.
+    pub fn drops(&self, now: &Visit, issue: u64) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for (request, d) in &self.drops {
+            let own = d.task.is_none_or(|n| n == issue);
+            if own && d.pr == now.pr && d.head == now.head && now.holds(d.seq) {
+                found.insert(request.clone());
+            }
+        }
+        found
     }
 
     /// The faults at this visit that no newer `main` overtook, oldest first.

@@ -304,6 +304,14 @@ its entry. Once the entry is known only its request counts, so late events of
 an ended ask say nothing of the entry that replaced it. A listed entry is
 never renewed: a drop could come first, and the renewal would undo it.
 
+Keep an operator's drop as a fact of its head, even if no step knows the
+entry yet or the PR's task is not proved. It counts for the task that the
+record's `before` names, or for the PR's task if that is missing. It ends
+with a new head, or with a push that returns to this one. Until then no
+request goes out. A step without an entry ends there, with its decision once
+the review and the signoff hold. An entry made after the drop is the
+operator's own: the step stands in it, but asks nothing when it ends.
+
 Ask the lander before reviewing again when only `main` moved, or when a
 merge may carry the earlier head's receipt and the policy stage allows it
 (#2409). Contradictory answers at the earlier head carry nothing. If the
