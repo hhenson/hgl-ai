@@ -29,7 +29,7 @@ Nothing lands that was not built, tested and reviewed to the depth its risk need
   change was built on the `main` it landed on and reviewed as far as its risk requires.
   Defects that escape are counted.
 - **Broken when:** a change lands on a review or a build of some other commit. A review
-  comes from the model family that wrote the change.
+  comes from the model family that wrote the change, unless the review policy says so.
 
 ## O4. The owner decides
 
