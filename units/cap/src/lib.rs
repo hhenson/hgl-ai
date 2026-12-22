@@ -1107,6 +1107,8 @@ impl CapChild {
             forwarded: false,
         };
         let mut term = None;
+        // TERM goes to each process once: a repeat can interrupt its cleanup (hgl-ai#3005).
+        let mut termed = procs::SentOnce::default();
         let mut profile_signals = procs::macos::ProfileSignals::default();
         let mut kill = procs::macos::KillGrace::default();
         let mut census = procs::macos::IncompleteCensus::default();
@@ -1151,6 +1153,10 @@ impl CapChild {
                     send(pid, sig);
                 }
                 sample.signal(sig);
+                if sig == libc::SIGTERM {
+                    // Each forwarded TERM is delivered, and counts as the sweep's.
+                    sample.once(&mut termed, (!exited).then_some(pid), |_| true);
+                }
                 term.get_or_insert_with(Instant::now);
             }
             if !exited {
@@ -1218,23 +1224,27 @@ impl CapChild {
             }
             if lost.is_some() || exited || out.stopped || out.time_limit || out.memory_limit {
                 let since = *term.get_or_insert(now);
-                let sig = if lost.is_some()
+                if lost.is_some()
                     || sample.rss > self.spec.mem_bytes
                     || now.duration_since(since) >= self.spec.kill_after
                     || kill.started()
                 {
                     kill.record(self.started.elapsed(), !exited, sample.members.len());
                     out.killed = out.stopped || out.time_limit;
-                    libc::SIGKILL
-                } else if !needs_term {
-                    continue;
-                } else {
-                    libc::SIGTERM
-                };
-                if !exited {
-                    send(pid, sig);
+                    if !exited {
+                        send(pid, libc::SIGKILL);
+                    }
+                    sample.signal(libc::SIGKILL);
+                } else if needs_term {
+                    // The sweep still repeats, for a worker that starts during the grace.
+                    sample.once(&mut termed, (!exited).then_some(pid), |p| match p {
+                        Some(p) => p.signal(libc::SIGTERM).is_ok(),
+                        None => {
+                            send(pid, libc::SIGTERM);
+                            true
+                        }
+                    });
                 }
-                sample.signal(sig);
             }
         };
         if let Some(gap) = lost
