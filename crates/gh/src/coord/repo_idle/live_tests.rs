@@ -336,6 +336,7 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
     settings.open_pr_caps.insert("demo".into(), 1);
     let fx = Fixture::with_settings(settings, &["demo"]);
     fx.api.set(|r| {
+        r.issue(98);
         r.issue(99);
     });
     let settings = &fx.s;
@@ -368,6 +369,24 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
         assert!(!read.repos["demo"].available());
         history = crate::cap::History::default();
     }
+    // Routing assigns after the row is published: idle intake counts that work too.
+    let (row, _) = fx
+        .run(history.publish(&forge, &bus, settings, &round, |_| cadence.as_secs()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut routed = note.clone();
+    routed.issue = 98;
+    bus.send(&routed).await.unwrap();
+    let recount = history.refresh(&forge, &bus, settings, row);
+    let (counted, work) = fx.run(recount).await.unwrap().unwrap();
+    assert_eq!(counted.repos["demo"].tasks, [98, 99]);
+    assert_eq!(work.pending.len(), 2);
+    routed.kind = Kind::Closed;
+    bus.send(&routed).await.unwrap();
+    let recount = history.refresh(&forge, &bus, settings, counted);
+    let (ended, _) = fx.run(recount).await.unwrap().unwrap();
+    assert_eq!(ended.repos["demo"].tasks, [99]);
     let mut late = note.clone();
     late.kind = Kind::Landed;
     late.branch = Some("old-branch".into());

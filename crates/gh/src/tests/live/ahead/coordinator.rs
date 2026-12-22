@@ -118,8 +118,10 @@ impl Rig {
         .unwrap()
     }
 
-    /// A coordinator with nothing kept projects the places of `warm`.
+    /// A coordinator with nothing kept projects the places of `warm`. Without a checkpoint
+    /// it has no positions to copy.
     async fn same_when_fresh(&self, warm: &Value) {
+        self.r.b.state_del("coord.ahead.demo").await.unwrap();
         self.reconcile(&mut Coordinator::default(), false)
             .await
             .unwrap();
@@ -4357,5 +4359,32 @@ async fn a_changed_queue_fetches_only_what_the_checkout_lacks() {
     assert_eq!(landed["positions"].as_array().unwrap().len(), 2);
     assert_ne!(landed["positions"][0], moved["positions"][0]);
     t.same_when_fresh(&landed).await;
+    t.r.stop().await;
+}
+
+/// A release recipe classifies each exempt candidate in the checkout, not from the remote.
+#[tokio::test]
+async fn a_release_recipe_adds_no_fetch_to_a_look() {
+    let mut t = Rig::start(false).await;
+    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec![r"\.txt$".into()];
+    let recipe = format!("{GATE_RECIPE}[release]\npaths = [\"g.txt\"]\nsteps = [\"check\"]\n");
+    hgl_ai_build::store::recipe_put(&t.r.b, &recipe, None)
+        .await
+        .unwrap();
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.git.fetches();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 1);
+    let first = t.snapshot().await;
+    assert_eq!(first["positions"][0]["skip"], json!(false), "a release cut");
+    assert_eq!(first["positions"][1]["skip"], json!(true));
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 0, "every commit is held");
+    let joined = t.snapshot().await;
+    assert_eq!(joined["targets"].as_array().unwrap().len(), 3);
+    t.same_when_fresh(&joined).await;
     t.r.stop().await;
 }

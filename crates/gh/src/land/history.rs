@@ -223,7 +223,12 @@ pub(crate) async fn merged_tree_as(
     auth: GitRead<'_>,
 ) -> Result<Option<String>> {
     let dir = fetch_commits_as(url, &[head, base], auth).await?;
-    match merge_tree(dir.path(), base, head).await? {
+    merged_tree_in(dir.path(), head, base).await
+}
+
+/// As [`merged_tree_as`] in a scratch repository that has both commits.
+pub(crate) async fn merged_tree_in(path: &Path, head: &str, base: &str) -> Result<Option<String>> {
+    match merge_tree(path, base, head).await? {
         Prediction::Clean(tree) => Ok(Some(tree)),
         _ => Ok(None),
     }
@@ -239,11 +244,20 @@ pub(crate) async fn landing_paths(
     auth: GitRead<'_>,
 ) -> Result<Option<Vec<String>>> {
     let dir = fetch_commits_as(url, &[head, base], auth).await?;
-    let Prediction::Clean(tree) = merge_tree(dir.path(), base, head).await? else {
+    landing_paths_in(dir.path(), head, base).await
+}
+
+/// As [`landing_paths`] in a scratch repository that has both commits.
+pub(crate) async fn landing_paths_in(
+    path: &Path,
+    head: &str,
+    base: &str,
+) -> Result<Option<Vec<String>>> {
+    let Prediction::Clean(tree) = merge_tree(path, base, head).await? else {
         return Ok(None);
     };
     let diff = run(
-        dir.path(),
+        path,
         &[
             "diff",
             "--name-only",

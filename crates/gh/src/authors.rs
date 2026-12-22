@@ -253,11 +253,14 @@ pub(crate) async fn record_ready(bus: &Bus, trees: &[TreeRecord], note: &Note) -
 const READYS: &str = "authors.through";
 
 /// The controller's inbox is read once: the ledgers only grow, and [`record_round`] adds
-/// each live tree every pass. Another stream or controller seat starts again.
+/// each live tree every pass. Another stream, controller seat or note intake starts again.
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Readys {
     stream: String,
     inbox: String,
+    /// [`Bus::intake_id`]: a Ready refused under one configuration can count under the next.
+    #[serde(default)]
+    intake: String,
     through: u64,
 }
 
@@ -281,10 +284,12 @@ pub(crate) async fn record_controller_readys(
         ),
         None => (Readys::default(), 0),
     };
-    if done.stream != stream || done.inbox != controller.as_str() {
+    let intake = bus.intake_id();
+    if done.stream != stream || done.inbox != controller.as_str() || done.intake != intake {
         done = Readys {
             stream,
             inbox: controller.to_string(),
+            intake,
             through: 0,
         };
     }

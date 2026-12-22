@@ -899,23 +899,27 @@ where
                 return Err(first_error(operator_error, e));
             }
             // An uncapped publisher also needs current coordinator policy. Routing and the
-            // train ran since the row was published: a hold set meanwhile clears idle intake.
-            let mut caps = published_caps.filter(|_| {
+            // train ran since the row was published: count their work, and let a hold set
+            // meanwhile clear idle intake.
+            let published = published_caps.filter(|_| {
                 !hold
                     .as_deref()
                     .is_some_and(|h| table::hold_active(h, Utc::now()))
             });
-            if caps.is_some() {
-                match crate::cap::capacity_unheld(b).await {
-                    Ok(true) => {}
-                    Ok(false) => caps = None,
-                    Err(e) if o.once => return Err(first_error(operator_error, e.into())),
-                    Err(e) => {
-                        tracing::warn!("reading {}: {e}", state::KEY_HOLD);
-                        caps = None;
+            let caps = match published {
+                Some((row, _)) => {
+                    let forges = crate::forge::by_repo(gh, s, b);
+                    match Box::pin(capacity.refresh(&forges, b, s, row)).await {
+                        Ok(caps) => caps,
+                        Err(e) if o.once => return Err(first_error(operator_error, e)),
+                        Err(e) => {
+                            tracing::warn!("counting work for idle intake: {e}");
+                            None
+                        }
                     }
                 }
-            }
+                None => None,
+            };
             if let Err(e) = phase(
                 "idle_repos",
                 repo_idle::round(

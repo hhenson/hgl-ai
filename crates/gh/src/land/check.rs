@@ -7,6 +7,7 @@
 //! recorded pull requests; [`check`] gathers the facts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use futures::StreamExt as _;
 use hgl_ai_bus::{Bus, StreamNote};
@@ -2155,20 +2156,7 @@ pub(crate) async fn bases_on_main(
     main: &str,
     evidence: &Evidence,
 ) -> (BTreeSet<String>, BTreeMap<String, String>) {
-    let mut on_main = BTreeSet::new();
-    let mut unread = BTreeMap::new();
-    for base in review_bases(evidence) {
-        match base_on_main(dir, base, main).await {
-            Ok(true) => {
-                on_main.insert(base.clone());
-            }
-            Ok(false) => {}
-            Err(e) => {
-                unread.insert(base.clone(), reason(&e));
-            }
-        }
-    }
-    (on_main, unread)
+    HeadGit::default().bases_on_main(dir, main, evidence).await
 }
 
 /// `dir` holds the whole history of `main`, so a base commit it lacks is off
@@ -2294,6 +2282,7 @@ struct Gather<'a, F> {
     main: Read<String>,
     /// The scratch repository holding `main` and the heads, or why there is none.
     git: Read<&'a std::path::Path>,
+    kept: Arc<HeadGit>,
     trees: LandingTrees,
     stack_ranges: stack::CommitRanges,
     evidence: &'a BTreeMap<(String, u64), Evidence>,
@@ -2323,10 +2312,12 @@ impl<F: Forge> Gather<'_, F> {
             (Ok(dir), Ok(main), Some(head)) => {
                 let dir = *dir;
                 let start = tokio::time::Instant::now();
-                let changes = signoff::changes_in(dir, main, head)
+                let changes = self
+                    .kept
+                    .changes(dir, main, head)
                     .await
                     .map_err(|e| reason(&e));
-                let merges = match history::merge_tree(dir, main, head).await {
+                let merges = match self.kept.merge(dir, main, head).await {
                     Ok(Prediction::Clean(tree)) => {
                         self.trees.remember(head, main, Some(tree));
                         Ok(Merge::Clean)
@@ -2338,7 +2329,7 @@ impl<F: Forge> Gather<'_, F> {
                     Ok(Prediction::Contained) => Ok(Merge::Clean),
                     Err(e) => Err(reason(&e)),
                 };
-                let (on_main, unread) = bases_on_main(dir, main, &evidence).await;
+                let (on_main, unread) = self.kept.bases_on_main(dir, main, &evidence).await;
                 self.phases.add("local git", start.elapsed());
                 (changes, merges, on_main, unread)
             }
@@ -2995,6 +2986,7 @@ pub(crate) async fn current_facts(
         git: Err("Git facts verified by coordinator".into()),
         evidence: &BTreeMap::new(),
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+        kept: Arc::default(),
         stack_ranges: stack::CommitRanges::default(),
         phases: Phases::default(),
         registry: Default::default(),
@@ -3059,6 +3051,7 @@ pub(crate) async fn round_facts(
         git,
         evidence,
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+        kept: Arc::default(),
         stack_ranges: stack::CommitRanges::default(),
         phases: Phases::default(),
         registry: Default::default(),
@@ -3310,7 +3303,9 @@ async fn shared_facts(
 }
 
 mod candidates;
+mod head_git;
 pub(crate) use candidates::{Candidate, Candidates, WAITING_TO_JOIN};
+use head_git::HeadGit;
 mod phases;
 pub(crate) use phases::Phases;
 
@@ -3653,6 +3648,7 @@ async fn scan(
         repo,
         main,
         git: git.as_ref().map(|d| d.path()).map_err(Clone::clone),
+        kept: Arc::default(),
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
         // Every candidate ranks against the list its peers were chosen from, with
         // ranges read from the checkout that fetched those heads (hgl-ai#2275).

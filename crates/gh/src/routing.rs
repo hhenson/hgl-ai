@@ -2200,8 +2200,10 @@ async fn run<G: Gh>(
                         pending.action,
                         Action::Review { .. } | Action::MergeReviewCarried { .. }
                     ) {
-                        let facts = Facts::load(bus, settings, infos).await?;
-                        let action = Box::pin(facts.plan_item(gh, item)).await?;
+                        let load = Box::pin(Facts::load(bus, settings, infos));
+                        let facts = spans.time("note history", "-", load).await?;
+                        let plan = Box::pin(facts.plan_item(gh, item));
+                        let action = spans.time("plan", note_repo(&item.note), plan).await?;
                         if let Some(pr) = screen_review(bus, &item.note, &action).await? {
                             c.waiting.insert(seq, pr);
                             c.finish(seq, None);
@@ -2211,7 +2213,7 @@ async fn run<G: Gh>(
                         c.outbox = Some(Pending::new(item, action));
                         c.save(bus, lease, &mut revision).await?;
                     }
-                    match execute(
+                    let resume = Box::pin(execute(
                         gh,
                         settings,
                         bus,
@@ -2219,8 +2221,10 @@ async fn run<G: Gh>(
                         infos,
                         item,
                         c.outbox.as_ref().unwrap(),
-                    )
-                    .await?
+                    ));
+                    match spans
+                        .time("dispatch", note_repo(&item.note), resume)
+                        .await?
                     {
                         ExecOutcome::Done(line, _) => line,
                         ExecOutcome::MergeWait(repo, pr) => {

@@ -539,7 +539,10 @@ impl Replacement<'_> {
             }
             record_bases(&mut next.bases, &report.positions);
             record_bases(&mut next.bases, &next.live_positions);
-            let trees = LandingTrees::for_repo(round.s, repo, forge.git_read_token());
+            let trees = round.candidates.trees(
+                repo,
+                LandingTrees::for_repo(round.s, repo, forge.git_read_token()),
+            );
             // A first or lost snapshot has no main to compare.
             let superseded_main = !old.main.is_empty() && old.main != next.main;
             // A Ready the old projection reused by tree needs its tree even

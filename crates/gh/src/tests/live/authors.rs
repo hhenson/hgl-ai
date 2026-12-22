@@ -913,7 +913,7 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
 /// hgl-ai#3047: every pass replayed the controller's whole inbox, 2,600 stamped Readys with a
 /// tree listing each.
 #[tokio::test]
-async fn a_controller_ready_is_recorded_once_and_a_new_stream_or_seat_starts_again() {
+async fn a_controller_ready_is_recorded_once_and_a_new_stream_seat_or_intake_starts_again() {
     use crate::authors::record_controller_readys;
     use crate::lock::LandLock;
     use std::time::Duration;
@@ -973,6 +973,11 @@ async fn a_controller_ready_is_recorded_once_and_a_new_stream_or_seat_starts_aga
 
     // The cursor names its inbox and stream.
     assert_eq!(record(&Seat::new("other").unwrap(), u64::MAX).await, 0);
+    assert_eq!(record(&controller, u64::MAX).await, 5);
+    // And the intake that chose its notes: a Ready refused before can count now.
+    let router = bus(&h).await.with_coord_seat(Seat::new("router").unwrap());
+    let again = record_controller_readys(&router, &controller, &[], &lease, u64::MAX).await;
+    assert_eq!(again.unwrap(), 5);
     assert_eq!(record(&controller, u64::MAX).await, 5);
     let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES", "");
     assert!(reply.contains("\"success\":true"), "{reply}");
