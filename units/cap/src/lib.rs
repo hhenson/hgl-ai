@@ -1397,6 +1397,10 @@ impl CapChild {
             } else if let Some(status) = self.child.try_wait()? {
                 break status;
             }
+            #[cfg(target_os = "linux")]
+            if self.subreaper {
+                reap_adopted(me)?;
+            }
             let now = Instant::now();
             let signal = |sig, spare| {
                 signal_tree(
@@ -1743,11 +1747,59 @@ fn exited_unreaped(pid: u32) -> io::Result<bool> {
     }
 }
 
+/// Reap the exited orphans that this process adopted, so that a command that waits for
+/// one to go does not wait for ever (hgl-ai#3002). The leader is left unreaped for
+/// [`drain_session`]. Only for the supervisor that owns every child of its process.
+#[cfg(target_os = "linux")]
+fn reap_adopted(leader: u32) -> io::Result<()> {
+    loop {
+        // SAFETY: a zeroed siginfo_t is valid; waitid only writes it, and WNOWAIT leaves
+        // the child to be reaped.
+        let (r, pid) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let r = libc::waitid(
+                libc::P_ALL,
+                0,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            );
+            (r, info.si_pid())
+        };
+        if r != 0 {
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ECHILD) => return Ok(()),
+                _ => return Err(e),
+            }
+        }
+        // An exited leader hides the orphans behind it; the next pass drains them.
+        if pid == 0 || pid as u32 == leader {
+            return Ok(());
+        }
+        reap(pid as u32);
+    }
+}
+
+/// Reap child `pid` if it has exited.
+fn reap(pid: u32) {
+    // SAFETY: a null status is allowed; WNOHANG never blocks.
+    unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+}
+
 /// Drain the session and detached members of the supervised tree. The
 /// unreaped leader reserves its session ID until cleanup finishes.
 fn drain_session(sid: u32, grace: Duration, subreaper: bool, scope: Option<&Path>) -> bool {
     let members = || -> Vec<procs::Process> {
         let processes = procs::list();
+        if subreaper {
+            // The unreaped leader would hide these from [`reap_adopted`].
+            for p in processes.iter().filter(|p| p.zombie && p.pid != sid) {
+                if p.ppid == std::process::id() {
+                    reap(p.pid);
+                }
+            }
+        }
         let table = processes.iter().map(|p| (p.pid, (p.ppid, p.rss))).collect();
         let tree = tree_pids(&table, sid, subreaper, scope);
         let mut session = Vec::new();
@@ -2473,6 +2525,92 @@ mod tests {
                 assert_eq!(out.status.code(), Some(125), "{report:?}");
                 assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
             }
+        }
+
+        /// Runs in a process of its own ([`adopted_orphans_are_reaped`]): the supervisor
+        /// reaps every child of its process. The time limit's clock is read once a pass,
+        /// after the reaping, so it paces the test without a wait of its own.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn reaping_helper() {
+            use std::io::BufRead;
+            if std::env::var_os("CAP_REAPING_HELPER").is_none() {
+                return;
+            }
+            // SAFETY: this process runs this test only.
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+                0
+            );
+            // Each substitution ends before its pid is printed, so this process has
+            // adopted the daemon by then. The second is left for the final drain. `read`
+            // holds the command until its input closes.
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                r#"for i in 1 2; do
+                    pid=$(setsid tail -f /dev/null >/dev/null 2>&1 & echo $!)
+                    echo "$pid"
+                done
+                read -r line
+                exit 7"#,
+            ]);
+            let mut child = CapCommand::new(CapSpec::new(512 << 20), &cmd)
+                .method(Method::Rlimit)
+                .container_session()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.subreaper = true;
+            let mut input = child.take_stdin();
+            let mut lines = std::io::BufReader::new(child.take_stdout().unwrap()).lines();
+            let mut daemons = Vec::new();
+            let mut pass = 0;
+            let mut reaped = false;
+            let outcome = child
+                .supervise(None, |_| {
+                    pass += 1;
+                    if pass == 1 {
+                        daemons.extend((0..2).map(|_| lines.next().unwrap().unwrap()));
+                        let pid = daemons[0].parse().unwrap();
+                        send(pid, libc::SIGKILL);
+                        // SAFETY: a zeroed siginfo_t is valid. This returns once the
+                        // adopted daemon has exited, and leaves it unreaped.
+                        unsafe {
+                            let mut info: libc::siginfo_t = std::mem::zeroed();
+                            let flags = libc::WEXITED | libc::WNOWAIT;
+                            assert_eq!(libc::waitid(libc::P_PID, pid, &mut info, flags), 0);
+                        }
+                    } else if input.is_some() {
+                        reaped = procs::get(daemons[0].parse().unwrap()).is_none();
+                        drop(input.take());
+                    }
+                    false
+                })
+                .unwrap();
+            assert_eq!(outcome.status, 7, "{outcome:?}");
+            assert!(reaped, "the killed daemon was left while the command ran");
+            // SAFETY: a null status is allowed.
+            let left = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+            let error = io::Error::last_os_error().raw_os_error();
+            assert_eq!((left, error), (-1, Some(libc::ECHILD)), "a child is left");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn adopted_orphans_are_reaped() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::integration::reaping_helper",
+                    "--nocapture",
+                ])
+                .env("CAP_REAPING_HELPER", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
         }
 
         #[test]
