@@ -445,52 +445,6 @@ async fn a_final_tail_read_that_outlives_the_lease_cannot_submit() -> Result<()>
     Ok(())
 }
 
-// Both rigs build identical commits, so only the mark chain tells them
-// apart. Recovery on B must not settle A's attempt.
-#[tokio::test]
-async fn recovery_on_another_primary_leaves_the_attempt_pending() -> Result<()> {
-    let (hub, _) = MemoryHub::scripted();
-    let a = Rig::new().await?;
-    let b = Rig::new().await?;
-    assert_eq!(a.staged, b.staged);
-    assert_ne!(a.mark, b.mark);
-    let (mut journal, peers) = ready(&hub, &a).await?;
-    journal
-        .dispatch(
-            &a.remote,
-            a.staged.clone(),
-            a.mark.clone(),
-            &peers.gate(),
-            async || Ok(peers.events.len() as u64),
-        )
-        .await?;
-    assert_eq!(a.primary.resolve_commit(MAIN).await?, a.staged.merge);
-    // The success reply is lost. The record still says dispatched.
-    let id = journal.record().unwrap().landed_id();
-    let saved = hub.connect("lander").doc_get(KEY).await?.unwrap().value;
-    let refused = async |journal: &mut Journal| {
-        let err = journal.recover(&b.restart().await?).await.unwrap_err();
-        assert!(
-            err.to_string().contains("not bound to this primary"),
-            "{err}"
-        );
-        assert_eq!(b.primary.resolve_commit(MARK).await?, b.mark);
-        assert_eq!(b.primary.resolve_commit(MAIN).await?, b.staged.main);
-        assert!(journal.queue().asks()[0].under_way);
-        anyhow::Ok(())
-    };
-    refused(&mut journal).await?;
-    assert_eq!(
-        hub.connect("lander").doc_get(KEY).await?.unwrap().value,
-        saved
-    );
-    assert!(journal.recover(&a.restart().await?).await?.is_some());
-    refused(&mut journal).await?;
-    journal.finish(&a.restart().await?).await?;
-    assert!(hub.connect("lander").fetch(&id).await?.is_some());
-    Ok(())
-}
-
 async fn scan_race(replace: bool) -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let r = Rig::new().await?;
@@ -733,3 +687,6 @@ async fn returning_to_the_same_head_requires_new_originals_but_allows_restatemen
     assert_eq!(landed.body["review"]["stages"][0]["seq"], seq);
     Ok(())
 }
+
+#[path = "fences/repository.rs"]
+mod repository;

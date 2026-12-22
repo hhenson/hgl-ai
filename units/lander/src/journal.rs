@@ -256,6 +256,10 @@ impl Journal {
         gate: &Gate<'_>,
         current_evt: impl AsyncFn() -> Result<u64>,
     ) -> Result<()> {
+        // Later attempts stay on the primary that holds the earlier mark.
+        if let Some(old) = &self.attempt {
+            remote.bound(&old.mark).await?;
+        }
         self.refresh().await?;
         let mut queue = self.queue.clone();
         let ask = queue.asks().first().context("empty queue")?.clone();
