@@ -105,13 +105,13 @@ fn helper() {
             let code = hgl_ai_cap::run_admitted(&spec, &argv, &share.admitted()).unwrap();
             std::process::exit(code);
         }
-        // Inside an admitted cap: a larger cap's cgroup, then the credit for 300M that two
+        // Inside an admitted cap: a larger cap's cgroup, then the credit for 600M that two
         // processes share.
         #[cfg(target_os = "linux")]
         ["within"] => {
             let argv = ["sh", "-c", WHERE].map(Into::into);
             hgl_ai_cap::run(&CapSpec::new(2048 * MIB), &argv).unwrap();
-            let v = std::hint::black_box(vec![1u8; 300 << 20]);
+            let v = std::hint::black_box(vec![1u8; 600 << 20]);
             // SAFETY: the child only waits for the signal that ends it.
             let child = unsafe { libc::fork() };
             if child == 0 {
@@ -727,8 +727,9 @@ fn an_admitted_cap_holds_the_caps_inside_it() {
     assert!(text.contains(&format!("limit {}", 1024 * MIB)), "{text}");
     let credit = text.lines().find_map(|l| l.strip_prefix("credit "));
     let credit: u64 = credit.unwrap().parse().unwrap();
-    // The kernel's counters lag by some megabytes on a host with many cores.
-    assert!((200 * MIB..400 * MIB).contains(&credit), "{text}");
+    // Two copies would be 1200M. The kernel's counters lag, by over 100M on 128 cores: the
+    // bounds leave 400M for that either way.
+    assert!((200 * MIB..750 * MIB).contains(&credit), "{text}");
     let dir = format!("/sys/fs/cgroup{}", slice.display());
     assert!(!std::path::Path::new(&dir).exists(), "{dir}");
 }

@@ -80,7 +80,8 @@ impl Entry {
 
     /// Anonymous bytes in the cap's slice. The kernel counts a page once, however many
     /// processes share it, and leaves out file pages, most of which `MemAvailable`
-    /// includes. 0 where there is no slice: such a cap is charged in full.
+    /// includes. The figure can lag by some 100M, which the reserve covers. 0 where there
+    /// is no slice: such a cap is charged in full.
     fn held(&self) -> u64 {
         crate::cap_slice_dir(self.pid, &self.id())
             .and_then(|dir| crate::container::anon(&dir))

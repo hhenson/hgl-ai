@@ -487,16 +487,38 @@ fn cap_slice_dir(pid: u32, id: &str) -> Option<PathBuf> {
 /// Stop the slice of a cap that ended. Processes the command left behind keep running, as
 /// after any cap, and the slice with its limit stays with them.
 fn release_cap_slice(name: &str, id: &str) {
-    let end = Instant::now() + LINGER;
-    while let Some(dir) = cap_slice_dir(std::process::id(), id)
-        && !cgroup_procs(&dir).is_empty()
-    {
-        if Instant::now() >= end {
-            return;
-        }
-        std::thread::sleep(POLL);
+    let left = cap_slice_dir(std::process::id(), id).is_some_and(|dir| !empties(&dir, LINGER));
+    if !left {
+        systemctl(&["stop", name]);
     }
-    systemctl(&["stop", name]);
+}
+
+/// Whether no process is left in a cgroup and those under it, or the last one goes within
+/// `wait`: the kernel signals a change of `cgroup.events` as priority data.
+fn empties(dir: &Path, wait: Duration) -> bool {
+    use std::io::{Read as _, Seek as _};
+    use std::os::fd::AsRawFd as _;
+    // A cgroup that is gone is empty.
+    let Ok(events) = std::fs::File::open(dir.join("cgroup.events")) else {
+        return true;
+    };
+    let empty = |mut events: &std::fs::File| {
+        let mut text = String::new();
+        events.rewind().is_err()
+            || events.read_to_string(&mut text).is_err()
+            || text.lines().any(|l| l == "populated 0")
+    };
+    if empty(&events) {
+        return true;
+    }
+    let mut fd = libc::pollfd {
+        fd: events.as_raw_fd(),
+        events: libc::POLLPRI,
+        revents: 0,
+    };
+    // SAFETY: `fd` is one valid pollfd of an open file.
+    unsafe { libc::poll(&mut fd, 1, wait.as_millis() as libc::c_int) };
+    empty(&events)
 }
 
 /// TERM every process left in the cgroup, KILL them after `grace`, and wait a moment for
