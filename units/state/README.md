@@ -37,8 +37,10 @@ correlates a result with its ask, within that seat and task.
 The seat document shows one wait. The newest outstanding retry takes
 precedence, followed by the current bridge wait and then a test handoff.
 Replay retains the other asks. A release verdict ends its test wait.
-When multiple release attempts stop, state compares matching run starts
-in EVT order, then start stamps from the same tester if a start is absent.
+Recovery can publish an older start late. State compares distinct stored
+start stamps from one tester first, then matching run starts in EVT order.
+A newer active verdict settles an earlier stop even while publication of
+the verdict replaced by the stopped attempt is pending.
 Tester omits the retry link on `again`. If the starts cannot distinguish
 the runs, state favors the unlinked stop over a fresh stop, then uses EVT
 order for stops of the same kind.

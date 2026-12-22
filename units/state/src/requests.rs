@@ -97,29 +97,39 @@ fn retry_wait(e: &Event) -> Value {
 // unlinked verdict arrived later.
 #[derive(Default)]
 struct Release {
-    verdicts: BTreeSet<String>,
+    verdicts: BTreeMap<String, RunStart>,
     replaced: BTreeSet<String>,
     starts: BTreeMap<String, u64>,
     retry: Option<Stopped>,
 }
 
+struct RunStart {
+    tester: String,
+    stamp: String,
+    place: Option<u64>,
+}
+
+impl RunStart {
+    fn later_than(&self, other: &Self) -> Option<bool> {
+        // Recovery can publish a start after its retry has already
+        // finished. Distinct stored stamps on one tester take precedence.
+        if self.tester == other.tester && self.stamp != other.stamp {
+            return Some(self.stamp > other.stamp);
+        }
+        Some(self.place? > other.place?)
+    }
+}
+
 struct Stopped {
     wait: Value,
-    start: Option<u64>,
-    started_at: String,
+    start: RunStart,
     fresh: bool,
 }
 
 impl Stopped {
     fn supersedes(&self, old: &Self) -> bool {
-        // Terminal publication can lag behind a later run. Use the
-        // matched starts, or the same tester's start stamps for runs
-        // that stopped without publishing a start.
-        if let (Some(new), Some(prior)) = (self.start, old.start) {
-            return new > prior;
-        }
-        if self.wait["tester"] == old.wait["tester"] && self.started_at != old.started_at {
-            return self.started_at > old.started_at;
+        if let Some(later) = self.start.later_than(&old.start) {
+            return later;
         }
         // Again omits retry_of. At equal precision keep its unlinked
         // stop over a late fresh stop that only names the old verdict.
@@ -141,13 +151,19 @@ impl Release {
         {
             return Change::Keep;
         }
+        let start = RunStart {
+            tester: text(&e.b["host"]).into(),
+            stamp: text(&e.b["started_at"]).into(),
+            place: self.starts.get(text(&e.b["id"])).copied(),
+        };
         if e.kind == "evt.tester.verdict" {
-            self.verdicts.insert(pipeline::ResultWork::read(e).id);
+            self.verdicts
+                .entry(pipeline::ResultWork::read(e).id)
+                .or_insert(start);
         } else {
             let stop = Stopped {
                 wait: retry_wait(e),
-                start: self.starts.get(text(&e.b["id"])).copied(),
-                started_at: text(&e.b["started_at"]).into(),
+                start,
                 fresh: parent.is_some(),
             };
             if self.retry.as_ref().is_none_or(|old| stop.supersedes(old)) {
@@ -155,15 +171,27 @@ impl Release {
             }
         }
 
-        if self.verdicts.is_subset(&self.replaced) {
+        let mut active = self
+            .verdicts
+            .iter()
+            .filter(|(id, _)| !self.replaced.contains(*id))
+            .map(|(_, start)| start)
+            .peekable();
+        if active.peek().is_none() {
             return self
                 .retry
                 .as_ref()
                 .map_or(Change::Keep, |stop| Change::Wait(stop.wait.clone()));
         }
-        // A missing predecessor could link the stopped run to an older
-        // verdict. Preserve the visible state until the link is known.
-        if self.retry.is_some() && !self.replaced.is_subset(&self.verdicts) {
+        // An older verdict might still be linked to the stop by a
+        // missing predecessor. A later live verdict settles it already.
+        if let Some(stop) = &self.retry
+            && self
+                .replaced
+                .iter()
+                .any(|id| !self.verdicts.contains_key(id))
+            && !active.any(|start| start.later_than(&stop.start) == Some(true))
+        {
             return Change::Keep;
         }
         // Hide the stop while a verdict stands. Its replacement and

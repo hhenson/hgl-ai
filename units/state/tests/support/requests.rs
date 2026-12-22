@@ -915,3 +915,100 @@ async fn delayed_unlinked_stop_cannot_displace_a_later_fresh_attempt() {
         assert_eq!(picture(&c).await, before);
     }
 }
+
+async fn check_release_prefix(events: &[Value], retry: Option<&Value>) {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (i, event) in events.iter().enumerate() {
+        apply(&p, &c, event.clone(), i as u64 + 1).await;
+    }
+    let seat = get(&c, "seat.worker.impl.demo.7").await;
+    let task = get(&c, "task.demo.7").await;
+    if let Some(stop) = retry {
+        assert_eq!(seat["waits"]["run_id"], stop["body"]["id"]);
+        assert_eq!(seat["waits"]["reason"], stop["body"]["reason"]);
+        assert_eq!(task["state"]["for"], "test");
+        assert_eq!(task["state"]["detail"], stop["body"]["reason"]);
+    } else {
+        assert!(seat.get("waits").is_none());
+        assert_eq!(task["state"]["name"], "QUEUED");
+    }
+    let before = picture(&c).await;
+    apply(&Projector::default(), &c, events[0].clone(), 1).await;
+    assert_eq!(picture(&c).await, before);
+
+    let (_, repaired) = context();
+    for (i, event) in events.iter().enumerate().rev() {
+        apply(
+            &Projector::default(),
+            &repaired,
+            event.clone(),
+            i as u64 + 1,
+        )
+        .await;
+    }
+    assert_eq!(picture(&repaired).await, before);
+}
+
+#[tokio::test]
+async fn recovered_older_start_cannot_displace_the_stopped_retry() {
+    let pass = built("ready-worker");
+    let a = example("evt.tester.verdict.v1", "ready-worker");
+    let mut b = test_retry(&pass);
+    b["body"]["replaces"] = a["body"]["id"].clone();
+    let mut c = test_retry(&pass);
+    c["body"]["id"] = json!("20261220-110200-cd0009");
+    c["body"]["started_at"] = json!("20261220T110200Z");
+    c["env"]["time"] = json!("20261220T110210Z");
+    b["env"]["time"] = json!("20261220T110220Z");
+    c["body"]["reason"] = json!("retry stopped");
+    // B's start publication failed. Recovery publishes both B events
+    // only after C has already started and stopped on the same tester.
+    let mut events = vec![
+        seat(&pass),
+        pass,
+        release_start(&c),
+        c.clone(),
+        release_start(&b),
+        b,
+    ];
+    check_release_prefix(&events, Some(&c)).await;
+    events.push(a);
+    check_release_prefix(&events, Some(&c)).await;
+}
+
+#[tokio::test]
+async fn newer_verdict_settles_the_stop_while_its_predecessor_is_missing() {
+    let pass = built("ready-worker");
+    let a = example("evt.tester.verdict.v1", "ready-worker");
+    let mut b = test_retry(&pass);
+    b["body"]["replaces"] = a["body"]["id"].clone();
+    let mut c = a.clone();
+    c["body"]["id"] = json!("20261220-110200-cd0009");
+    c["body"]["started_at"] = json!("20261220T110200Z");
+    c["env"]["time"] = json!("20261220T110210Z");
+    let mut events = vec![
+        seat(&pass),
+        pass.clone(),
+        release_start(&b),
+        release_start(&c),
+        b.clone(),
+        c,
+    ];
+    check_release_prefix(&events, None).await;
+    events.push(a.clone());
+    check_release_prefix(&events, None).await;
+
+    // Conversely, if B replaces a missing intermediate verdict, the
+    // original A is older even when its start appears after B's.
+    b["body"]["replaces"] = json!("20261220-110000-cd0007");
+    let older = [
+        seat(&pass),
+        pass,
+        release_start(&b),
+        release_start(&a),
+        b.clone(),
+        a,
+    ];
+    check_release_prefix(&older, Some(&b)).await;
+}
