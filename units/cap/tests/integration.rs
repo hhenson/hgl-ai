@@ -3,7 +3,7 @@
 use hgl_ai_kit::testing::player::{Contracts, UnitToml};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 mod inputs;
@@ -651,7 +651,7 @@ fn linux_profiles_get_private_scratch_and_can_read_the_resolver() {
             .output()
             .unwrap();
         assert!(checked_sandbox_run(&args, &out));
-        let scratch = Path::new(std::str::from_utf8(&out.stdout).unwrap());
+        let scratch = std::path::Path::new(std::str::from_utf8(&out.stdout).unwrap());
         assert_eq!(scratch.parent(), Some(root.as_path()));
         assert!(!scratch.exists());
         assert!(!root.join("sibling").exists());
