@@ -470,6 +470,68 @@ async fn a_failed_pin_starts_one_implementor_across_a_restart_at_each_write() {
 }
 
 #[tokio::test]
+async fn a_refused_takeover_is_tried_again_or_told() {
+    let late = "late: received after its until";
+    for (why, tries_again) in [
+        (late, true),
+        ("number voided", true),
+        ("no such account", false),
+    ] {
+        let (mut p, unit, ctx, m) = pin_update(1).await;
+        let d = service();
+        let (first, ()) = tokio::join!(d.handle(&ctx, &m), async {
+            p.hub
+                .until(|h| {
+                    let mut kept = h.stored().into_iter();
+                    kept.any(|s| s.decode().unwrap().env.kind == "req.bridge.bind")
+                })
+                .await;
+            let bind = all(&p, "req.bridge.bind").remove(0);
+            let bridge = p.connect("bridge.host-a");
+            if why == "number voided" {
+                let voided = json!({"seat":bind.body["worker"],"repo":"demo","issue":12,
+                    "bindings":[],"voided":[bind.body["number"]]});
+                let key = "doc.bridge.seat.worker.impl.demo.12";
+                bridge.doc_create(key, voided).await.unwrap();
+            }
+            let reply = Reply::refused(why).body(&bind.env.id);
+            bridge.answer(&bind, reply).await.unwrap();
+        });
+        assert_eq!(matches!(first, Handled::Stuck(_)), tries_again, "{first:?}");
+        assert!(all(&p, "note.sendback").is_empty());
+        let told = || {
+            let mut said = decisions(&p, "escalate");
+            said.retain(|d| d.body["rule"] == "gate-failed");
+            said
+        };
+        if !tries_again {
+            // Told once, and not asked again under the same rules.
+            for m in [&m, &changed(10), &changed(11)] {
+                play(&ctx, m).await;
+            }
+            assert_eq!((told().len(), all(&p, "req.bridge.bind").len()), (1, 1));
+            assert!(told()[0].body["reason"].as_str().unwrap().contains(why));
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["tasks_in_hand"] = json!(2)
+            })
+            .await;
+        }
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        play(&ctx, &changed(12)).await;
+        let (decision, _) = sent_back(&p, ["decision", "note"]);
+        let binds = all(&p, "req.bridge.bind");
+        assert_eq!(binds.len(), 2, "{why}");
+        assert_ne!(binds[0].env.id, binds[1].env.id);
+        assert_eq!(binds[1].body["step"], json!(decision.env.id));
+        assert!(answering.findings().is_empty());
+        let mut found = p.check_published(&unit);
+        found.retain(|f| !f.contains("note.escalate"));
+        assert_eq!(found, Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
 async fn a_failed_pin_waits_for_room_then_starts_once() {
     for (limit, why) in [
         ("tasks", "tasks in hand: 0 of 0"),

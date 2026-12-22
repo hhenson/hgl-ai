@@ -97,6 +97,8 @@ async fn malformed_review_is_refused_on_set_and_revert() {
     }
     for (field, value) in [
         ("colour", json!("red")),
+        ("writer_family_counts", json!("yes")),
+        ("writer_family_counts", Value::Null),
         ("proof", json!([])),
         ("proof", json!(["trust"])),
         ("main", json!("anywhere")),
@@ -523,4 +525,28 @@ async fn upgrade_fences_unchecked_review_plans_on_both_sides_of_the_write() {
             }
         }
     }
+}
+
+/// #3470: a stage says whether a reviewer of the writer's family counts.
+#[tokio::test]
+async fn the_owner_sets_whether_the_writers_family_counts_and_it_is_kept_as_written() {
+    let (_, ctx) = fixture();
+    let example = serde_json::from_str::<Value>(include_str!(
+        "../../../../contracts/rules/doc.rules.v2.examples/ok/review-writer-family-counts.json"
+    ))
+    .unwrap();
+    let on = example["review"].clone();
+    let at = "/rule/0/path/0/stage/0/writer_family_counts";
+    assert_eq!(on.pointer(at), Some(&json!(true)));
+    refuse_intact(&ctx, &controller(set("not-owner", "review", on.clone()))).await;
+    ok(&ctx, &set("on", "review", on.clone())).await;
+    assert_eq!(current(&ctx).await["review"], on);
+    // A bad value keeps the last good one.
+    let mut bad = on.clone();
+    *bad.pointer_mut(at).unwrap() = json!("no");
+    refuse(&ctx, &set("bad", "review", bad)).await;
+    let mut off = on.clone();
+    *off.pointer_mut(at).unwrap() = json!(false);
+    ok(&ctx, &set("off", "review", off.clone())).await;
+    assert_eq!(current(&ctx).await["review"], off);
 }

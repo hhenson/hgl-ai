@@ -4,6 +4,9 @@ use super::*;
 use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "integration")]
+#[path = "logins.rs"]
+mod logins;
 #[path = "settling.rs"]
 mod settling;
 
@@ -30,6 +33,11 @@ file=$3
 # a directory made at once by two runs can be given to both.
 for ((n = 1; n < 999; n++)); do (set -C; cat "$file" > "run.$n") 2>/dev/null && break; done
 request=$(cat "$file")
+# With `claims`, a run claims the tree as roles does, and a second ends busy.
+if [ -f claims ]; then
+  mkdir claim 2>/dev/null || { echo '{"outcome":"busy","why":"in-use","messages":[]}'; exit 0; }
+  trap 'rmdir claim' EXIT
+fi
 # The first match of a pattern in a text.
 of() { if [[ $1 =~ $2 ]]; then echo "${BASH_REMATCH[1]}"; fi; }
 turn=$(of "$request" '"turn_id":"([^"]*)"')
@@ -144,6 +152,10 @@ impl Script {
     /// Run N stops before it prepares.
     fn stops(&self, run: usize) {
         std::fs::write(self.0.join(format!("stops.{run}")), "").unwrap();
+    }
+    /// Each run claims the tree for itself.
+    fn claims(&self) {
+        std::fs::write(self.0.join("claims"), "").unwrap();
     }
     /// The reply to what run N prepared.
     fn reply(&self, run: usize) -> Value {
@@ -265,7 +277,7 @@ fn worker(role: &str) -> Seat {
 
 fn worker_rules() -> Value {
     let mut rules = rules(json!([]));
-    rules["accounts"]["other"] = json!({"host":"second","user":"user","runtime":"claude"});
+    rules["accounts"]["other"] = json!({"host":"second","user":own(),"runtime":"claude"});
     rules["models"] = json!({"model-a":{"family":"gpt"},"model-b":{"family":"claude"}});
     let models = json!([{"model":"model-a","accounts":["login"]},
         {"model":"model-b","accounts":["other"]}]);
@@ -328,8 +340,7 @@ impl W {
 
     /// The bridge of the other host, with a `roles` of its own.
     async fn second(&self) -> (Running, Script) {
-        let mut opts = self.h.opts.clone();
-        opts.host = "second".into();
+        let mut opts = on(&self.h.opts, "second");
         opts.data_dir.push("second");
         let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
@@ -3087,6 +3098,110 @@ async fn topic_build_wait(after_scan: bool) {
     assert_eq!(ids.len(), 3);
     let writer = runs.iter().filter(|r| r["seat"] == json!(worker("impl")));
     assert_eq!(writer.count(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The architect's sign-off and a review of one change share the task's tree
+/// (hgl-ai#3440). The coordinator sends each once: one that ran while the
+/// other had the tree would end busy, and its proof would never come.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_review_waits_for_the_sign_off_that_has_the_tree() {
+    two_readers(true).await;
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_sign_off_waits_for_the_review_that_has_the_tree() {
+    two_readers(false).await;
+}
+
+async fn two_readers(architect_first: bool) {
+    const ARCHITECT: &str = "doc.bridge.seat.topic.architect.demo.12";
+    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
+    let mut w = W::new().await;
+    let mut config = worker_rules();
+    config["seat"] =
+        json!([{"name":"architect","role":"architect","model":"model-a","account":"login"}]);
+    w.h.change(config).await;
+    w.roles.claims();
+    w.roles.hold(1);
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    // What each reader's run answers: its verdict on the asked head.
+    let about = json!({"repo":"demo","issue":12,"pr":40,"head":H1});
+    let verdict = |signs: bool| {
+        let mut body = json!({"repo":"demo","pr":40,"head":H1,"main":H2,
+            "verdict":"clean","evidence":"Read whole."});
+        let mut kind = "evt.roles.receipt";
+        if signs {
+            kind = "evt.roles.signoff";
+            body["kind"] = json!("signoff");
+            body["limitations"] = json!("");
+        }
+        json!({"outcome":"clean","messages":[{"kind":kind,"about":about,"body":body}],
+            "run":{"session":format!("model-a-[{kind}]"),"result_ok":true}})
+    };
+    w.roles.answer(1, verdict(architect_first));
+    w.roles.answer(2, verdict(!architect_first));
+    let of = kit::About {
+        pr: Some(40),
+        head: Some(H1.into()),
+        ..demo()
+    };
+    let ask = async |signs: bool| {
+        let hub = w.h.p.connect("coordinator");
+        if signs {
+            let note = Draft::new("note.signoff", json!({"text":"Sign-off asked."}));
+            let note = note.id("sign").about(of.clone());
+            hub.send_note("architect", note).await.unwrap().place
+        } else {
+            let body = json!({"text":"Review asked.","review":{"round":1}});
+            let note = Draft::new("note.review", body).id("look").about(of.clone());
+            let to = worker("review");
+            hub.send_note_to(&to, note).await.unwrap().place
+        }
+    };
+    let (first, second, waits) = if architect_first {
+        (ARCHITECT, REVIEW, "look")
+    } else {
+        (REVIEW, ARCHITECT, "sign")
+    };
+    let one = ask(architect_first).await;
+    // Prepared, so it has the tree.
+    let doc = w.until(first, |d| d["turn"]["prepared"].is_object()).await;
+    let two = ask(!architect_first).await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.note")
+                .iter()
+                .any(|e| e.body["note"] == waits && e.body["state"] == "taken")
+        })
+        .await;
+    w.beats(2).await;
+    // It is kept, unspent, for as long as the first has the tree.
+    assert_eq!(w.roles.runs().len(), 1);
+    let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+    let note = hub.doc_get(&format!("doc.bridge.note.{waits}")).await;
+    assert!(note.unwrap().is_none_or(|n| n.value.get("end").is_none()));
+    assert!(!w.h.p.hub.events(&two).contains(&Ev::Ack));
+    w.end_turn(&doc["turn"]["id"]).await;
+    // The end of the first starts it, with no other note and no beat.
+    w.h.ack(&one).await;
+    w.h.ack(&two).await;
+    assert_eq!(w.roles.runs().len(), 2);
+    for name in [first, second] {
+        let turns = w.h.doc(name).await["turns"].clone();
+        assert_eq!(turns.as_array().unwrap().len(), 1, "{turns:#}");
+    }
+    for kind in ["evt.roles.signoff", "evt.roles.receipt"] {
+        let given = messages(&w.h.p.hub, kind);
+        assert_eq!(given.len(), 1, "{kind}");
+        assert_eq!(given[0].body["head"], H1);
+        assert_eq!(given[0].body["verdict"], "clean");
+    }
     running.stop().await.unwrap();
     w.check();
 }

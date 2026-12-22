@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "issue-31",
+    "kind": "evt.forge.issue",
+    "v": 1,
+    "time": "20261219T094000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo"
+    }
+  },
+  "body": {
+    "kind": "issue-opened",
+    "number": 31,
+    "title": "Raw terminal log",
+    "author": "sam",
+    "at": "2026-12-19T09:40:00Z",
+    "wire_cut": {
+      "prefix": "\u0001\u0002 log with control characters \u0001\u0002",
+      "original_bytes": 200000
+    }
+  }
+}

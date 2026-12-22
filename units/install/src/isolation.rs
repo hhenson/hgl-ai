@@ -504,9 +504,15 @@ mod fixtures {
         for name in ["builder", "tester"] {
             write(&format!("services/{name}.toml"), "fixture")?;
         }
+        // A child writes each program. This process never holds one open for
+        // writing, so no sibling test's fork can inherit the descriptor and
+        // make the exec fail with ETXTBSY (hgl-ai#3306).
         let exe = |name: &str, text: &str| -> Result<()> {
-            write(name, text)?;
-            fs::set_permissions(home.join(name), fs::Permissions::from_mode(0o700))?;
+            let path = home.join(name);
+            let script = r#"umask 077; cat > "$1"; chmod 700 "$1""#;
+            let cmd = Cmd::new("/bin/sh").args(["-ceu", script, "write"]);
+            let out = RealSystem.run(&cmd.arg(path.to_str().context("path")?).secret(text))?;
+            ensure!(out.ok(), "cannot write {name}");
             Ok(())
         };
         exe(".local/bin/claude", "#!/bin/sh\nexec quota-fixture\n")?;
@@ -522,6 +528,7 @@ printf '{"runtime":"claude","host":"one","login":"selected","account":"7a3c9e1b2
         )?;
         let seat = r#"#!/bin/sh
 set -eu
+exec 2>"$HOME/usage.err"
 [ "$*" = "usage --account selected --json" ]
 cd "$HOME/logins/selected"
 exec claude
@@ -560,8 +567,14 @@ echo confined
                 .insert(unit.into(), crate::client::digest(body.as_bytes()));
         }
         let report = checks(&host, &s);
-        assert!(!hgl_ai_kit::way::any_fail(&report), "{report:?}");
-        assert!(home.join("usage").exists());
+        // The check drops the adaptor's stderr; only fixture text can be in it.
+        let ran = home.join("usage").exists();
+        let stderr = fs::read_to_string(home.join("usage.err"));
+        assert!(
+            !hgl_ai_kit::way::any_fail(&report),
+            "{report:?}; usage ran: {ran}, stderr: {stderr:?}"
+        );
+        assert!(ran);
         for worker in crate::requests::WORKERS {
             worker_check(&host, &s, worker)?;
         }
@@ -569,6 +582,10 @@ echo confined
         assert!(worker_check(&host, &s, "builder").is_err());
         fs::remove_file(home.join("credentials/bridge.one.cred"))?;
         assert!(role_check(&host, &s, "reviewer", Some("selected")).is_err());
+        // The report names why a usage check failed.
+        s.program
+            .insert("seat-claude".into(), crate::client::digest(b"other"));
+        assert_eq!(checks(&host, &s)[0].detail, "program digest mismatch");
         Ok(())
     }
 }

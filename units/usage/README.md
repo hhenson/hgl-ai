@@ -8,7 +8,32 @@ row read by `coordinator/src/rotation.rs`.
 - Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1` (and its own
   `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
-  `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors).
+  `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors), and
+  `override` (below).
+
+## Ways out
+
+```
+hgl-ai usage override                     lists the ways
+hgl-ai usage override rewrite [RUNTIME.]ACCOUNT \
+    --bucket SCOPE WINDOW USED_PCT RESETS_AT [--bucket ...] \
+    --reason REASON [--thread ID] [--id ID]
+hgl-ai usage override skip|unskip MESSAGE --reason REASON [--thread ID] [--id ID]
+```
+
+An account that shows as spent and is not:
+
+```
+hgl-ai usage override rewrite claude.5e1f0c2a9b77 \
+    --bucket all 5h 0 20261218T190000Z --reason "the probe read a stale page"
+```
+
+Each `--bucket` is one window as `usage show --json` names it, with the percent used
+and its UTC reset time, until which the figure holds. The runtime can be left out where
+one account alone has the fingerprint. The hub takes an override from the operator only,
+so this command connects with `[hub]` of the host file, the caller's own settings, and
+every other one with `[usage.hub]`. A refusal exits 1 with its reason. With no answer in
+five minutes the outcome is not known: ask again with the `--id` it prints.
 
 ## Source in v2
 
@@ -24,8 +49,8 @@ named in `#2398`):
   `age`, `Stale`, `window_minutes`, `stale`, `table` (collectors stay in the
   seat adaptors and bridge).
 - `crates/bus/src/usage.rs` -> `src/store.rs` and `src/fold.rs`: newest-wins
-  folding, exhaustion inheritance, live label overlay, `forget`, and same-login
-  `supersede` keyed by `(host, runtime, user, login)` for profile-less records.
+  folding (place-ordered here, see below), exhaustion inheritance, live label
+  overlay, `forget`, and same-login `supersede` keyed by `(host, runtime, user, login)` for profile-less records.
 - `crates/hgl-ai/src/cmd/usage.rs` -> `src/command.rs`: `show`, `label`, `forget`.
 - `src/schema.rs` and `build.rs`: copied from `units/state/` to validate
   contract schemas embedded at build time.
@@ -34,6 +59,12 @@ named in `#2398`):
 
 - `evt.bridge.account.v1` readings with `signed_in: false` succeed without
   writing `doc.usage.account.*`.
+- A reading counts only from the bridge of the host that it names (`bridge.<host>`).
+- A login's readings, and which of its accounts is current (`replaced_by`), go by
+  `EVT` stream `place` alone. v2 went by `observed_at`, which a wrong clock or an
+  idle account's old log can set back or ahead. Two logins of one vendor account
+  still share one document, so between logins a reading must also have the newer
+  `observed_at`.
 - Readings and `rewrite` overrides are ordered on `EVT` stream `place`:
   `rewrite` records `doc.usage.rewrite.<request>` (idempotency and restart
   journal), keeps `place` on the `EVT` scale (`prev.place`), and `handle` lifts
@@ -43,7 +74,11 @@ named in `#2398`):
   `doc.usage.label.<account>` and clears `label` on matching account records,
   and `usage forget` writes a private tombstone in `doc.usage.forgotten.<account>`
   hiding the record from `usage show`/`usage forget` until a newer event lifts
-  `place` above the tombstone. `coordinator` reads `doc.usage.account.*`
+  `place` above the tombstone, or a later `rewrite` brings it back. The tombstone
+  names the rewrites that it covers, so the rewrite's one write of the record is
+  enough. The record returns without the holds, exhaustion and forecast that were
+  forgotten, with its other windows as last reported: name each wrong window in the
+  rewrite. `coordinator` reads `doc.usage.account.*`
   directly and does not consult `doc.usage.forgotten.*` until kit delete
   support or a contract mark is added.
 - Deferred to the post-`#2636` slice of `#2398`: `doc.usage.model.*`,

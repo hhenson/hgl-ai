@@ -2,6 +2,7 @@
 //! on the evidence so far, push once and state the outcome. A restart settles
 //! an outstanding push before anything else (v2: crates/gh/src/land/service.rs).
 use crate::{
+    closing,
     count::Counted,
     evidence::{Target, complete_originals},
     git::full_head,
@@ -20,8 +21,8 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use futures::{StreamExt, future::LocalBoxFuture, future::join_all, stream::FuturesUnordered};
 use hgl_ai_kit::{
-    Answer, Changed, Ctx, Draft, Handled, Hub, HubError, LeaseError, Message, Override, Place,
-    Reply, Running, Service, State as Said, Time, Unit, WayOutcome, hub, way::Check,
+    Answer, Changed, Ctx, Draft, EventStep, Handled, Hub, HubError, LeaseError, Message, Override,
+    Place, Reply, Running, Service, State as Said, Time, Unit, WayOutcome, hub, way::Check,
 };
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -89,6 +90,8 @@ struct Lane {
 
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
+/// Line 1 while no attempt can start. The health check has the reason.
+const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start";
 
 #[derive(Default)]
 struct Judged {
@@ -161,6 +164,11 @@ fn landing_file(s: &Settings) -> Result<Value> {
 fn lease_lost(e: &anyhow::Error) -> bool {
     e.is::<LeaseError>() || e.is::<HubError>()
 }
+
+/// Only the coordinator asks by itself. Everybody else who can ask brings the
+/// word of a person, and that is the way to admit a dropped head again.
+const DROPPED: &str = "an operator dropped this head: only the console, Slack or the operator can \
+                       ask for it again, until it is pushed anew";
 
 fn wrong_task(task: u64) -> String {
     format!("Forge binds this pull request to task {task}")
@@ -337,6 +345,15 @@ impl Lander {
         loop {
             let journal = self.journal(&mut slot, repo, &s.figures).await?;
             let result = async {
+                // Sent before its sender knew of the drop (#3384).
+                if msg.env.sender == "coordinator" && !journal.queue().accepted(msg) {
+                    let head = about.head.as_deref().unwrap_or_default();
+                    let task = about.issue.unwrap_or(pr);
+                    if let Some(after) = journal.dropped_at(pr, task, head) {
+                        let back = self.came_back((repo, pr, head), after).await?;
+                        ensure!(back, DROPPED);
+                    }
+                }
                 // One taken before Forge named the task cannot be judged. It
                 // must not hold off the ask that names the right one.
                 let asks = journal.queue().asks();
@@ -376,6 +393,27 @@ impl Lander {
         }
     }
 
+    /// Whether the branch has left this head and come back since an EVT place.
+    /// The asker can have read further than this lander has.
+    async fn came_back(&self, change: (&str, u64, &str), after: u64) -> Result<bool> {
+        let (mut facts, through): (Vec<_>, _) = {
+            let history = self.history.lock().await;
+            (history.facts().cloned().collect(), history.through())
+        };
+        let tail = self.hub.events_tail().await?;
+        let pulls = ["evt.forge.pr".to_owned()];
+        let mut at = Place::new(hub::EVENTS, through);
+        loop {
+            let step = self.hub.event_next(&pulls, &at, &tail).await?;
+            let Some(place) = step.place() else { break };
+            at = place.clone();
+            if let EventStep::Event(m) = step {
+                facts.push(*m);
+            }
+        }
+        Ok(visits::came_back(facts.iter(), change, after))
+    }
+
     async fn override_(&self, req: &Message, ov: &Override) -> Result<Changed> {
         let s = self.settings.current();
         let file = landing_file(&s)?;
@@ -398,7 +436,8 @@ impl Lander {
         let (ask, action) = loop {
             let tried = async {
                 let journal = self.journal(&mut slot, repo, &s.figures).await?;
-                journal.drop_ask(&req.env.id, &json!(ov.item)).await
+                let tail = self.hub.events_tail().await?.seq;
+                journal.drop_ask(&req.env.id, &json!(ov.item), tail).await
             }
             .await;
             match tried {
@@ -556,8 +595,10 @@ impl Lander {
                         lane.mark = Some(mark);
                         slot.fenced = true;
                     }
+                    // No attempt without a fence: see `consider`.
                     Err(e) => {
-                        trouble.get_or_insert(format!("{e:#}"));
+                        lane.mark = None;
+                        trouble.get_or_insert(format!("no new mark on the forge: {e:#}"));
                     }
                 }
             }
@@ -707,6 +748,15 @@ impl Lander {
                 false => Ok(Next::Waits),
             };
         }
+        // The round has the trouble, and looks again after its wait.
+        if end.is_none() && lane.mark.is_none() {
+            let body = judged.unproven(ask, place, UNFENCED)?;
+            if lane.told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+            return Ok(Next::Waits);
+        }
         // It is not ready before the forge has answered for this attempt.
         let said = match &end {
             Some(_) => body.clone(),
@@ -823,6 +873,14 @@ impl Lander {
             }
             Err(e) => return Err(e),
         };
+        // The push brings these commits to `main`, and the forge acts on their
+        // closing keywords then.
+        let commits = ws.commit_messages(&main, &ask.head).await?;
+        let closes = closing::check(&s.full(&ask.repo), ask.task(), &commits);
+        if closes.is_err() {
+            j.standing.take(1, closes);
+            return Ok(j);
+        }
         let target = Target {
             repo: &ask.repo,
             issue: ask.task(),
@@ -857,6 +915,7 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels: &s.hold_labels,
             unit: &unit,
             work: &j.work,
             revoked: &|_, _| false,
@@ -926,14 +985,16 @@ impl Lander {
                 State::Open(request) => {
                     let id = request.id.clone().context("missing gate id")?;
                     let build = request.body["id"].as_str().unwrap_or_default();
+                    let past = gate.earlier(platform);
+                    let past = past.map_or(String::new(), |why| format!(" ({why})"));
                     waits.push(match lane.asked.get(&id) {
                         Some((_, Some(why))) => {
                             return Err(plan::unasked(platform, "build", why));
                         }
-                        Some((_, None)) => format!("{platform}: build {build} asked"),
+                        Some((_, None)) => format!("{platform}: build {build} asked{past}"),
                         None => {
                             j.open.push(*request);
-                            format!("{platform}: no build yet")
+                            format!("{platform}: no build yet{past}")
                         }
                     });
                     j.gating = true;
@@ -1018,6 +1079,7 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels: &s.hold_labels,
             unit,
             work: &judged.work,
             revoked: &|_, _| false,
@@ -1093,6 +1155,10 @@ impl Lander {
                     UNPROVEN.into()
                 }
             };
+            // What the forge showed for this attempt alone, such as a hold.
+            if let Some(unmet) = e.downcast_ref::<Unmet>().filter(|u| u.is_on(7)) {
+                judged.standing.replace(7, unmet.clone().into());
+            }
             let body = judged.unproven(ask, place, &why)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;

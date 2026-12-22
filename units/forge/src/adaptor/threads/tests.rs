@@ -4,7 +4,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 const API: &str = "https://forge.example/api/v1";
-const LIST: &str = "repos/Owner/alpha/pulls/7/reviews?limit=50";
+const LIST: &str = "repos/Owner/alpha/pulls/7/reviews?page=0";
 const TEN: &str = "repos/Owner/alpha/pulls/7/reviews/10/comments";
 const ELEVEN: &str = "repos/Owner/alpha/pulls/7/reviews/11/comments";
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -24,16 +24,13 @@ async fn review_threads_are_complete_conversations() {
     opener["original_commit_id"] = json!(B);
     let script = Arc::new(
         Scripted::new(API)
+            // Forgejo counts a fourth, another user's draft, and hides it.
             .page(
                 LIST,
-                &json!([{"id":11,"comments_count":1},{"id":12,"comments_count":0}]).to_string(),
-                3,
-                None,
-            )
-            .page(
-                &format!("{LIST}&page=2"),
-                &json!([{"id":10,"comments_count":4,"commit_id":A}]).to_string(),
-                3,
+                &json!([{"id":11,"comments_count":1},{"id":12,"comments_count":0},
+                    {"id":10,"comments_count":4,"commit_id":A}])
+                .to_string(),
+                4,
                 None,
             )
             .ok(ELEVEN, &json!([comment(102, "a.rs", 3, 0)]).to_string())
@@ -53,10 +50,37 @@ async fn review_threads_are_complete_conversations() {
         .unwrap();
     assert_eq!(counts.at(A), 2);
     assert_eq!(counts.at(B), 3);
-    assert_eq!(
-        script.calls(),
-        [LIST, &format!("{LIST}&page=2"), ELEVEN, TEN]
+    assert_eq!(script.calls(), [LIST, ELEVEN, TEN]);
+}
+
+// An admin's token, or the drafting user's own, sees a draft and its
+// comments. Its lower ID does not make it the opener of a conversation.
+#[tokio::test(start_paused = true)]
+async fn unsubmitted_drafts_are_neither_counted_nor_read() {
+    let bot = json!({"login":"advisory","is_bot":true});
+    let mut opener = comment(102, "a.rs", 3, 0);
+    opener["user"] = bot;
+    opener["body"] = json!("![P2 Badge](url)");
+    let script = Arc::new(
+        Scripted::new(API)
+            .ok(
+                LIST,
+                &json!([{"id":10,"state":"PENDING","comments_count":2},
+                    {"id":11,"state":"COMMENT","comments_count":1,"commit_id":A}])
+                .to_string(),
+            )
+            .ok(
+                TEN,
+                &json!([comment(100, "a.rs", 3, 0), comment(101, "b.rs", 1, 0)]).to_string(),
+            )
+            .ok(ELEVEN, &json!([opener]).to_string()),
     );
+    let repo = provider(script.clone());
+    let counts = read(&repo, 7, "advisory", None).await.unwrap();
+    assert_eq!((counts.at(A), counts.at(B)), (0, 0));
+    assert_eq!(counts.reviews.keys().collect::<Vec<_>>(), [&11]);
+    assert_eq!(script.calls(), [LIST, ELEVEN]);
+    assert!(inline_comment(&repo, 7, 100).await.unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -81,17 +105,14 @@ async fn repeated_disagreeing_and_partial_replies_are_refused() {
             )
             .ok(TEN, &single)
             .ok(ELEVEN, &single),
-        Scripted::new(API).ok(LIST, "[]"),
+        Scripted::new(API).ok(LIST, "null"),
         Scripted::new(API).page(LIST, r#"[{"id":10}]"#, 1, None),
         Scripted::new(API).page(LIST, r#"[{"comments_count":0}]"#, 1, None),
-        Scripted::new(API)
-            .page(LIST, &reviews, 2, None)
-            .status(&format!("{LIST}&page=2"), 502),
-        Scripted::new(API).page(LIST, &reviews, 2, None).page(
-            &format!("{LIST}&page=2"),
-            &reviews,
-            2,
-            None,
+        Scripted::new(API).status(LIST, 502),
+        // A repeated review, though each of its replies is consistent.
+        Scripted::new(API).ok(
+            LIST,
+            &json!([{"id":10,"comments_count":0},{"id":10,"comments_count":0}]).to_string(),
         ),
     ] {
         assert!(

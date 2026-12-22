@@ -602,8 +602,8 @@ fn stages_take_the_latest_receipt_that_leaves_the_path_satisfiable() {
     );
     // The final seat differs from the first's.
     let any = "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"two\"\n\
-               [[rule.path.stage]]\nid = \"a\"\nproof = [\"bridge\", \"sender\"]\nmain = \"any\"\n\
-               [[rule.path.stage]]\nid = \"b\"\nproof = [\"bridge\", \"sender\"]\nmain = \"any\"\nseat_not_in = [\"stage:a\"]\nfamily_not_in = [\"stage:a\"]\n";
+               [[rule.path.stage]]\nid = \"a\"\nproof = [\"bridge\", \"sender\"]\nmain = \"any\"\nwriter_family_counts = true\n\
+               [[rule.path.stage]]\nid = \"b\"\nproof = [\"bridge\", \"sender\"]\nmain = \"any\"\nwriter_family_counts = true\nseat_not_in = [\"stage:a\"]\nfamily_not_in = [\"stage:a\"]\n";
     assert_eq!(
         line(any, 1, &gpt_change(), &[neon(1, "r7")]),
         "missing (policy r1, rule r, path two: b missing; no receipt left)"
@@ -781,7 +781,7 @@ fn a_miss_names_the_stage_after_the_longest_filled_prefix() {
                 [[rule.path.stage]]\nid = \"two\"\nreviewer = { model = [\"gemini-4-carbon\"] }\n\
                 proof = [\"bridge\"]\nmain = \"any\"\n\
                 [[rule.path.stage]]\nid = \"three\"\nreviewer = { model = [\"gpt-6.3-astra\"] }\n\
-                proof = [\"bridge\"]\nmain = \"any\"\n";
+                proof = [\"bridge\"]\nmain = \"any\"\nwriter_family_counts = true\n";
     let receipts = [neon(1, "r1"), carbon(2, "r2")];
     let j = judge(Ok(&doc(text, 1)), &gpt_change(), &receipts);
     let Outcome::Stage { stage, refused, .. } = &j.outcome else {
@@ -913,4 +913,44 @@ main = \"any\"
             "{line}"
         );
     }
+}
+
+/// #3470: the stage says whether the writer's family counts, and nothing else does.
+#[test]
+fn a_stage_says_whether_a_family_that_wrote_the_change_counts() {
+    let policy = |more: &str| {
+        format!(
+            "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\n\
+             id = \"s\"\nproof = [\"sender\"]\nmain = \"any\"\n{more}"
+        )
+    };
+    let (by, no) = (sol(7, "r1"), "s missing; r1 seq 7: family gpt");
+    let on = "writer_family_counts = true\n";
+    for off in ["", "writer_family_counts = false\n"] {
+        let said = line(&policy(off), 1, &gpt_change(), std::slice::from_ref(&by));
+        assert!(said.contains(&format!("{no} wrote the change")), "{said}");
+        assert!(
+            line(&policy(off), 1, &claude_change(), std::slice::from_ref(&by)).starts_with("holds")
+        );
+    }
+    let j = judge(
+        Ok(&doc(&policy(on), 1)),
+        &gpt_change(),
+        std::slice::from_ref(&by),
+    );
+    let Outcome::Holds { stages, .. } = &j.outcome else {
+        panic!("{j}")
+    };
+    assert_eq!(stages[0].family, "gpt");
+    // What the document excludes by name stays out.
+    let named = policy(&format!("{on}family_not_in = [\"authors\"]\n"));
+    let said = line(&named, 1, &gpt_change(), std::slice::from_ref(&by));
+    assert!(said.contains(&format!("{no} is among authors")), "{said}");
+    // An unknown author never passes the default.
+    let nobody = Change {
+        authors: Fact::Unknown("no turns".into()),
+        ..gpt_change()
+    };
+    let said = line(&policy(""), 1, &nobody, std::slice::from_ref(&by));
+    assert!(said.contains("authors not known (no turns)"), "{said}");
 }

@@ -18,6 +18,9 @@ pub struct Waits {
     /// Between two tries to free a checkout that a command may still write.
     #[serde(with = "text")]
     pub kept_retry: Duration,
+    /// Between two tries to take a queued build after the hub did not answer.
+    #[serde(with = "text")]
+    pub owner_retry: Duration,
     /// The limit of one fetch of main. It holds locks that other builds wait for.
     #[serde(with = "text")]
     pub fetch_main: Duration,
@@ -49,6 +52,7 @@ impl Default for Waits {
         Self {
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
+            owner_retry: Duration::from_secs(30),
             fetch_main: Duration::from_secs(600),
             remote_grace: Duration::from_secs(10),
             step_output: Duration::from_secs(5),
@@ -70,6 +74,7 @@ impl Waits {
             let field = match key.as_str() {
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
+                "owner_retry" => &mut waits.owner_retry,
                 "fetch_main" => &mut waits.fetch_main,
                 "remote_grace" => &mut waits.remote_grace,
                 "step_output" => &mut waits.step_output,
@@ -97,6 +102,7 @@ impl Waits {
         };
         within("reread", self.reread, 1, 3600)?;
         within("kept_retry", self.kept_retry, 1, 3600)?;
+        within("owner_retry", self.owner_retry, 1, 3600)?;
         within("fetch_main", self.fetch_main, 10, 3600)?;
         // cap gives its own command 5 s after a TERM, and the remote kill as a whole has
         // 30 s to answer.

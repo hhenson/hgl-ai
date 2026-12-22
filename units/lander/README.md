@@ -33,6 +33,9 @@ One loop for each repository of the landing settings, beside the kit's service:
    and the mark together, mirror, publish `evt.lander.landed`, clear the entry.
    The mark commit states the attempt (`landing-attempt.v1`), and the receiver
    refuses both refs if any of it has changed.
+   An attempt needs an unused mark on the forge. Without one a ready ask waits
+   `retry_seconds` between looks, line 1 is `missing`, and the health check
+   `landing` names the error.
 6. **Restart.** Settle the saved attempt from Git before anything else. A push
    is never repeated and its outcome is stated under one event ID. Only `main`
    says whether an attempt landed, never the exit status or a refusal line.
@@ -40,7 +43,8 @@ One loop for each repository of the landing settings, beside the kit's service:
 `evt.lander.refused` ends an ask, once for each request. The refusal is saved
 before it is stated. After an interruption that same refusal is stated, even
 if its reason has gone, and the ask cannot land. What can still change
-(a missing review, a freeze, an open question) is a status and the ask waits.
+(a missing review, a freeze, a hold label, an open question) is a status and the
+ask waits.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
@@ -81,8 +85,15 @@ document shows its removal by the owner of the pull request's repository.
   the owner's removal, which can be older than the sighting. Where the memory
   is not whole, any label may have been seen: only a removal by the owner with
   at least the id `seen.from` clears one, and none does without that id.
-- Every closing issue counts for `risk-high` and for owner questions, in any
-  repository. The task alone gives the `risk:` label and a named tier, and
+- A pull request with a label of `hold_labels`, in whatever case, does not land:
+  line 7 `fails` and names the label. The ask waits, asks for no gate, and goes on
+  once the label is off. Both checks of an attempt read the labels from this
+  document, and its revision is the last read before the push. `owner_question_labels`
+  does not change this. Unknown labels leave line 7 `missing`. As in v2, the labels
+  of the task do not count here.
+- The task counts for `risk-high` and for owner questions, also where it moved to
+  another repository. So would every other closing issue, but that one is refused
+  (below). The task alone gives the `risk:` label and a named tier, and
   the class and risk for the review rules. The pull request is never its own
   task.
 - Without a usable document the review is not judged: labels that were not
@@ -93,8 +104,32 @@ document shows its removal by the owner of the pull request's repository.
   read.
 
 `override drop` needs a sender that `landing.overriders` names. Its answer waits
-until the journal shows what was saved. `override merge` is
+until the journal shows what was saved. The drop is kept for its pull request, task
+and head (#3384). A request that the coordinator sent before it knew of the drop
+can come days later, so its asks for that head are refused. An ask from the
+console, Slack or the operator admits the head again, and only for that ask. A push
+that leaves the head and a later one that returns to it end this, as they start
+another visit for the coordinator. A landing of the pull request ends it too. A drop of
+another head does not (#3468). `override merge` is
 refused until #2962.
+
+### Closing
+
+The task is the only issue that a landing may close (#1380, #3446). Any other ends
+the ask `blocked` with `retry` false, at line 1, before a gate is asked for.
+
+- **Commits.** Each commit of `main..head` of the staged merge is read. A keyword that
+  the forge acts on is refused if it is negated, reopens an issue or names another
+  issue than the task. The line has the short SHA, the issue and the phrase.
+  Reword the commit.
+- **Title, description, comments.** The lander reads none of them. It refuses each
+  issue in the risk document's `closing.references` that is not the task, compared
+  by `to`. Edit or delete the text, then ask again once the forge was read again: the
+  forge drops its record then (seen on Forgejo 15.0.12: an edit of the description or
+  of a comment, and a delete of a comment or a review).
+- The forge also acts on the URL of one of its issues and on `#099` in a commit, which
+  v2 let through. The lander does not know the forge's public address, so a URL of
+  any host counts.
 
 ### Attempt
 
@@ -105,9 +140,10 @@ refused until #2962.
 - **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
   tail read after the receiver first named it, with the time that EVT was made: in
   an EVT made again the place is taken anew. Evidence counts only after that place. So a branch that left a head and came back needs its evidence again, also
-  if no event told of it.
-- **Issues.** The question names the task and each closing issue in the PR's own
-  repository, by the risk document. If the refreshed document names one more,
+  if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
+  or build that is from before the branch's present visit, and the visit's place.
+- **Issues.** The question names each issue of the risk document in the PR's own
+  repository. If the refreshed document names one more,
   there is no attempt and the next look asks again.
 - **Count.** The first attempts of each repository are kept by outcome: landed,
   refused by the hub (with the place), refused for another reason, or unknown. An
@@ -126,6 +162,7 @@ refused until #2962.
 | `landing` | | path of the landing file, read again at each use |
 | `full_name` | | `OWNER/{repo}`: the full name on the forge, which the risk evidence must match |
 | `forge`, `mirror` | | URL with `{repo}`; `credential`: a 0600 file with the Authorization value |
+| `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
@@ -139,7 +176,7 @@ refused until #2962.
 | `figures.page_bytes` | 131072 | size of an evidence page, up to the hub's limit for a document |
 
 A change acts on the running service. A bad value keeps the last good one. The
-health check `settings` shows the figures in force and the length of each held
+health check `settings` shows the figures and hold labels in force and the length of each held
 lease. `hub` needs a restart.
 
 ## Operator commands
@@ -189,9 +226,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   family even when the head stays put (#2658). Match starts with unique
   ends and verify named predecessors separately from the Git chain.
   Carried authors count even after their base reaches main. Exclude writers' own
-  signoffs and writer-family reviews before reading delta bases. This
-  applies to every policy stage. A missing review due to a writer-family
-  receipt carries the writer list for `evt.lander.status.v1` in `review.wrote`.
+  signoffs before reading delta bases. The lander has no family rule of its
+  own: a stage of the review policy refuses a writer-family review unless it
+  sets `writer_family_counts` (#3470). Where no stage does, such a review
+  causes no Git read. Only a review that can count answers a finding. A review missing at a stage that refuses such a receipt carries
+  the writer list for `evt.lander.status.v1` in `review.wrote`.
   A checkout answer keeps its first EVT place across new event IDs.
   For sign-offs and unverified findings with no trusted checkout, an exact
   copy of the fixed envelope (apart from its ID) and body keeps the first
@@ -204,12 +243,16 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   needs a gate pass against current main.
   Conflicting answers block dispatch. Findings on the target from an
   unrevoked bridge still set the cutoff when a review cannot earn credit.
+  An open finding stops the landing under every policy, also where a stage
+  without `after_findings` takes an earlier clean receipt (#3388). Only a later
+  clean receipt with proof answers it.
   The hub authenticates the bridge. Match the envelope role and seat parts,
   never an inferred worker name or a key from a message. No v2 key can
   establish `Proof::Key`. The bridge owns the checkout stamp.
 - `crates/gh/src/tier.rs` supplies label precedence and prefix matching. Pair
   the task-bound comparison with a non-draft read for the same visit to the
-  head. A return requires a newer push (#2791). Only original reviews,
+  head. A later opening with no comparison replaces none (#3377).
+  A return requires a newer push (#2791). Only original reviews,
   signoffs, builds and verdicts after that push count. A new gate can
   restate verified work with its own build and run IDs. Check the union of paths
   from merge base to head and from current main to the verified staged tree.
@@ -245,6 +288,17 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   check. The label default is `needs-owner`. An empty replacement leaves
   the thread check in force.
 
+## Not carried
+
+From v2's closing keywords (`crates/forge/src/forge/closing.rs`), by the
+architect's ruling on #3446:
+
+- `Closes-task:`. The task is the only issue that a landing may close.
+- v2 only counted the risk of an issue that a comment closes. It is refused now.
+- In the title, the description and the comments a reopen keyword, or a negated one
+  about the task itself, is not seen: the risk document does not state them.
+- The warnings about a reference that the forge does not act on (#1787).
+
 ## Integration tests
 
 `tests/integration/service.rs` runs the service against a played coordinator,
@@ -272,13 +326,13 @@ both refs before the next holder reconciles the missed push.
 
 ## Limits before live use
 
-- The forge must run the receiver (#3248, #3255) with `landing-attempt.v1` and with
+- The forge must run the receiver with `landing-attempt.v1` (#3358) and with
   hub reads of every bound stream (`contracts/receiver/hub.toml`). `override merge`
   stays closed.
 - Each refresh writes the risk document again, also when nothing changed. One
   between the last read and the push gives a hub refusal, which counts. The count
   keeps the refused subject.
-- The receiver does not cover the labels of a closing issue in another
+- The receiver does not cover the labels of a task that moved to another
   repository. Only its events and the risk document do.
 - The receiver refuses a question that names an issue which is gone. If the risk
   document still names it, the ask waits with that reason until the forge reads

@@ -6,7 +6,7 @@ fn example() -> Value {
 }
 
 /// The example's request, at the host whose place tree's examples name.
-fn landed() -> Value {
+pub fn landed() -> Value {
     let mut req = example()["request"].take();
     req["binding"]["host"] = json!("host-a");
     req["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
@@ -39,7 +39,7 @@ impl Fixture {
     }
 
     /// Each removal's command line.
-    fn removals(&self) -> Vec<String> {
+    pub fn removals(&self) -> Vec<String> {
         fs::read_to_string(self.root.join("removals"))
             .unwrap_or_default()
             .lines()
@@ -68,6 +68,16 @@ fn a_landing_removes_the_place_and_sends_its_layer_lines_without_a_model_or_push
     assert_eq!(r, example()["result"], "{r}");
     assert_eq!(f.removals(), ["tree remove host-a=demo=12 --json"]);
     f.nothing_else_ran(&refs, &head);
+}
+
+/// hgl-ai#2989: a run whose role was killed could still write in the place.
+#[test]
+fn a_run_that_outlived_its_role_ends_before_the_place_is_removed() {
+    let f = Fixture::new();
+    f.orphan(&assign());
+    assert_eq!(f.turn(&landed())["place_removed"], true);
+    assert!(f.root.join("run-ended").exists());
+    assert_eq!(f.removals().len(), 1);
 }
 
 #[test]

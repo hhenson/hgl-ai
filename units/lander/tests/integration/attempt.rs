@@ -1,6 +1,5 @@
 //! What the forge's receiver is told and asked, and what its refusals do.
 use super::*;
-use crate::adaptor::{closes, subject};
 use hgl_ai_lander::attempt::{self, digest};
 
 /// Run the loops until `done`, past each wait after an error.
@@ -49,10 +48,6 @@ async fn health(fleet: &Fleet, name: &str) -> Result<Value> {
 #[tokio::test]
 async fn an_attempt_states_every_place_that_the_judgement_read() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
-    fleet.adaptor.on_result(|doc| {
-        closes(doc, subject("acme/demo", 77, &[]));
-        closes(doc, subject("other/demo", 78, &[]));
-    });
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
@@ -75,8 +70,7 @@ async fn an_attempt_states_every_place_that_the_judgement_read() -> Result<()> {
     );
     assert_eq!(land["visit"], visit_of(&fleet.rig.visit, 34));
     let evidence = &land["evidence"];
-    // The task and the closing issue here, not the one of another owner.
-    assert_eq!(evidence["issues"], json!([12, 77]));
+    assert_eq!(evidence["issues"], json!([12]));
     let settings = std::fs::read(fleet.dir.path().join("landing.toml"))?;
     assert_eq!(evidence["settings"], digest(&settings));
 
@@ -306,6 +300,17 @@ async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Re
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
     let facts = fleet.facts().await?;
     fleet.publish(&facts).await?;
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
+    ))?;
+    let mut built = example["body"].clone();
+    built["repo"] = json!("demo");
+    built["head"] = json!(fleet.rig.staged.head);
+    built["base_sha"] = json!(fleet.rig.staged.main);
+    let id = built["id"].as_str().unwrap().to_owned();
+    let about = fleet.landing().about.unwrap();
+    let event = Draft::new("evt.builder.built", built).v(2).about(about);
+    fleet.hub("builder").publish(event).await?;
     // No event says so: only the receiver knows of the two moves.
     let next = commit(&fleet.rig.primary, &[&fleet.rig.visit], "visit-3").await?;
     let moved = ["update-ref", VISIT, &next];
@@ -313,6 +318,17 @@ async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Re
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+    // The status says why the review and the build do not count.
+    let last = super::stated(&hub, STATUS).pop().unwrap();
+    for (item, what) in [(2, " seq "), (5, id.as_str())] {
+        let (status, record) = row(&last, item);
+        assert_eq!(status, "missing");
+        assert!(record.contains(what), "{record}");
+        assert!(
+            record.contains("before the branch's present visit"),
+            "{record}"
+        );
+    }
     assert!(fleet.gates.lock().unwrap().is_empty());
     fleet.publish(&[reviewed_again(&facts)]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;

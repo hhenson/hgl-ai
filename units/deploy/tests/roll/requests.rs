@@ -155,9 +155,9 @@ async fn order_main(f: &Fleet) -> Plan {
     p
 }
 
-fn refusing(f: &Fleet) -> Fake {
+fn refusing() -> Fake {
     let mut local = Fake::new(false);
-    local.remove_manifest = Some(f.opts.manifests.join(MAIN).join("builder/unit.toml"));
+    local.refuse = true;
     local
 }
 
@@ -166,15 +166,12 @@ async fn a_request_cancelled_at_the_host_is_not_ordered_again() {
     let (f, running) = memory().await;
     f.seed().await;
     let p = order_main(&f).await;
-    let manifest = f.opts.manifests.join(MAIN).join("builder/unit.toml");
-    let text = std::fs::read(&manifest).unwrap();
-    f.apply(&p, &refusing(&f)).await.unwrap();
+    f.apply(&p, &refusing()).await.unwrap();
     assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
     let p = f.tick().await;
     assert!(p.asks.is_empty() && p.flight.is_none());
     assert_eq!((p.closed[0].id.as_str(), p.closed.len()), ("ask", 1));
     assert_eq!(p.wanted["builder"], OLD);
-    std::fs::write(&manifest, text).unwrap();
     assert!(f.tick().await.flight.is_none());
     running.stop().await.unwrap();
 }
@@ -192,7 +189,7 @@ async fn a_failed_request_does_not_turn_back_the_host_that_it_moved() {
     assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
     assert!(p.asks["ask"].adopted);
     f.opts.host = "other".into();
-    f.apply(&p, &refusing(&f)).await.unwrap();
+    f.apply(&p, &refusing()).await.unwrap();
     let p = f.tick().await;
     assert!(p.asks.is_empty() && p.closed.len() == 1);
     assert_eq!(p.wanted["builder"], MAIN);
@@ -210,7 +207,7 @@ async fn a_failed_signed_order_leaves_its_reason() {
     f.pin(&["deploy"]).await;
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().id(), signed.order.id);
-    f.apply(&p, &refusing(&f)).await.unwrap();
+    f.apply(&p, &refusing()).await.unwrap();
     f.pin(&["builder", "deploy"]).await;
     let p = f.tick().await;
     assert!(p.asks.is_empty() && p.flight.is_none());

@@ -2,7 +2,7 @@
 //! admission across tasks. Write the reservation before asking, then keep
 //! the same step and note ids through redelivery. Each attempt asks anew.
 use crate::{
-    Binding, Complexity, Pool, Request, Rules, Snapshot, Task, Work, Worker,
+    Binding, Complexity, Pool, Request, Requirement, Rules, Snapshot, Task, Work, Worker,
     events::{Bind, Fact, Step, fact},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -748,6 +748,7 @@ impl Dispatch {
                             return Ok(None);
                         }
                         row.work.labels_at = label.place;
+                        row.work.risk = Requirement::risk(&label.names);
                         row.review.issue(&label.id, label.names, true);
                         row.label_id = Some(label.id);
                         row.work.class = label.class;
@@ -817,7 +818,9 @@ impl Dispatch {
                 let keep = |r: &mut crate::refusal::Refusals| {
                     let status = matches!(a.what, crate::lander::What::Status(_));
                     let request = a.request.as_ref().filter(|_| status);
-                    request.is_some_and(|id| r.asked(id, a.seq)) || r.dropped(a, None)
+                    request.is_some_and(|id| r.asked(id, a.seq))
+                        || r.dropped(a, None)
+                        || r.report(a, None)
                 };
                 Some((
                     crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
@@ -867,12 +870,12 @@ impl Dispatch {
             // Release the landed task's reservations first so waiting
             // candidates see the newly available account on this event.
             if let Some(task) = &task {
-                let result = self.fold(hub, m, fact, task.clone(), None).await?;
+                let result = Box::pin(self.fold(hub, m, fact, task.clone(), None)).await?;
                 if !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
                 if landed {
-                    self.route(hub, task, m.place.seq).await?;
+                    Box::pin(self.route(hub, task, m.place.seq)).await?;
                 }
             }
             let closing = task.filter(|_| landed);
@@ -880,7 +883,7 @@ impl Dispatch {
                 if (closing.is_some() || repo.as_ref().is_none_or(|r| r == &input.task.repo))
                     && closing.as_ref() != Some(&input.task)
                 {
-                    self.route(hub, &input.task, m.place.seq).await?;
+                    Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
                 }
             }
             return Ok(Handled::Done);
@@ -898,17 +901,17 @@ impl Dispatch {
         };
         let bound = matches!(fact, Fact::Bound(..));
         let can_end = matches!(fact, Fact::Closed(..) | Fact::Pull(_));
-        let result = self.fold(hub, m, fact, task.clone(), initial).await?;
+        let result = Box::pin(self.fold(hub, m, fact, task.clone(), initial)).await?;
         if bound || !matches!(result, Handled::Done) {
             return Ok(result);
         }
-        self.route(hub, &task, m.place.seq).await?;
+        Box::pin(self.route(hub, &task, m.place.seq)).await?;
         // An end without a landing frees the same accounts as one with it.
         if can_end {
             let (j, _) = Journal::load(hub, &task, None, self.tuning.get().history_reads).await?;
             if j.row.closing.ended_at(m.place.seq) {
                 for input in self.review_inputs(hub).await? {
-                    self.route(hub, &input.task, m.place.seq).await?;
+                    Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
                 }
             }
         }
@@ -1104,6 +1107,7 @@ impl Dispatch {
                 }
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
+                row.refusals.report(&a, now.as_ref());
                 row.routing.answered(a, now.as_ref());
                 false
             }
@@ -1149,6 +1153,9 @@ impl Dispatch {
             }
             Fact::Labelled(_, class) => {
                 row.work.labels_at = trigger;
+                row.work.risk = Requirement::risk(&serde_json::from_value::<Vec<String>>(
+                    m.body["names"].clone(),
+                )?);
                 changed = true;
                 row.review.issue(
                     &m.env.id,
@@ -1175,6 +1182,8 @@ impl Dispatch {
                 changed = true;
                 false
             }
+            // Nothing new is known. The route below tries the ask again.
+            Fact::Again(_) => false,
             Fact::Rules | Fact::Other | Fact::Landed(_) | Fact::Bound(..) => {
                 return Ok(Handled::Done);
             }
@@ -1217,7 +1226,21 @@ impl Dispatch {
 #[async_trait]
 impl Unit for Dispatch {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        let check = match rules(ctx.hub.as_ref()).await {
+        let rules = rules(ctx.hub.as_ref()).await;
+        let writers = match &rules {
+            Ok(Rules {
+                review: Some(policy),
+                ..
+            }) => match policy.writer_stages().as_slice() {
+                [] => "off: a reviewer of the writer's family counts at no stage".into(),
+                on => format!(
+                    "on: a reviewer of the writer's family counts at {}",
+                    on.join(", ")
+                ),
+            },
+            _ => "off: no readable review policy".into(),
+        };
+        let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
                     && r.mix
@@ -1237,7 +1260,12 @@ impl Unit for Dispatch {
                 "check rules and coordinator settings",
             ),
         };
-        vec![check, self.tuning.check()]
+        vec![
+            check,
+            Check::ok("writer-family", writers),
+            self.tuning.check(),
+            crate::again::check(ctx.hub.as_ref()).await,
+        ]
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();
@@ -1339,7 +1367,9 @@ impl Unit for Dispatch {
             Ok(f) => f,
             Err(e) => return Handled::Refused(e.to_string()),
         };
-        match self.handle_fact(ctx.hub.as_ref(), m, fact).await {
+        // Boxed, as each large step below it: a debug build must fit in the
+        // stack of a test's thread.
+        match Box::pin(self.handle_fact(ctx.hub.as_ref(), m, fact)).await {
             Ok(outcome) => outcome,
             Err(e) => Handled::Stuck(e.to_string()),
         }

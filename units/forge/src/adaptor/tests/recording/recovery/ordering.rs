@@ -378,7 +378,7 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
             .ok(PR, &closed.to_string())
             .ok(PR, &later.to_string())
             .ok(TIMELINE, &timeline(true))
-            .page(&format!("{PR}/reviews?limit=50"), "[]", 0, None)
+            .page(&format!("{PR}/reviews?page=0"), "[]", 0, None)
             .ok(PULL_REF, &stored_head(HEAD));
         let ingress = scripted(&bus, script);
         let terminal = || {
@@ -521,9 +521,9 @@ async fn returning_head_waits_for_its_fresh_count_even_on_an_intermediate_push()
             .ok(PR, &local(HEAD).to_string())
             .ok(PR, &local(if push { HEAD } else { B }).to_string())
             .ok(TIMELINE, &timeline(false))
-            .page(&format!("{PR}/reviews?limit=50"), "[]", 0, None)
+            .page(&format!("{PR}/reviews?page=0"), "[]", 0, None)
             .page(
-                &format!("{PR}/reviews?limit=50"),
+                &format!("{PR}/reviews?page=0"),
                 r#"[{"id":10,"comments_count":1}]"#,
                 1,
                 None,
@@ -587,7 +587,7 @@ async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() 
         let script = Scripted::new(API)
             .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#)
             .ok(PR, &local(HEAD).to_string())
-            .page(&format!("{PR}/reviews?limit=50"), "[]", 0, None)
+            .page(&format!("{PR}/reviews?page=0"), "[]", 0, None)
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(HEAD).to_string())

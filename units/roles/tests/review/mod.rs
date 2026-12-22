@@ -1,7 +1,8 @@
 use super::*;
+pub mod signoff;
 
 impl Fixture {
-    fn reviewer() -> Self {
+    pub fn reviewer() -> Self {
         let f = Self::new();
         f.tree.answer("reviewer-at-head.json").unwrap();
         fs::write(f.root.join("task-main"), f.head()).unwrap();
@@ -42,7 +43,7 @@ exec run/program "$@"
         f
     }
 
-    fn change(&self, text: &str) {
+    pub fn change(&self, text: &str) {
         fs::write(self.src.join("file"), text).unwrap();
         self.git.run(&self.src, ["add", "file"]).unwrap();
         self.git.run(&self.src, ["commit", "-qm", text]).unwrap();
@@ -51,7 +52,7 @@ exec run/program "$@"
             .unwrap();
     }
 
-    fn review(&self, role: &str, verdict: &str) -> Value {
+    pub fn review(&self, role: &str, verdict: &str) -> Value {
         let mut req = assign();
         req.as_object_mut().unwrap().remove("create");
         req["turn_id"] = json!(format!("20261219T100000Z-host-a-{role}-demo-12-1-1"));
@@ -205,6 +206,10 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     let result = f.review_run(&first, "findings", 0);
     assert!(prompt().contains("Read the whole diff") && prompt().contains("Fix drain"));
     assert!(prompt().contains("+first"));
+    // A reviewer asks for no build, test or debugger.
+    for kind in ["ready", "write-tests", "debug"] {
+        assert!(!prompt().contains(&format!("--kind {kind}")), "{kind}");
+    }
     let main = &find(&result, "evt.roles.receipt").unwrap()["body"]["main"];
     let earlier = f.head();
     f.change("corrected");
@@ -577,5 +582,68 @@ fn both_prep_and_release_errors_survive() {
     assert!(
         why.contains("dirty review checkout") && why.contains("tree free failed"),
         "{why}"
+    );
+}
+
+/// hgl-ai#2988: a stacked change that merged main has two merge bases with it once its
+/// predecessor landed.
+#[test]
+fn a_full_review_with_two_merge_bases_shows_only_the_changes_own_work() {
+    for conflict in [false, true] {
+        let f = Fixture::reviewer();
+        let git = |args: &[&str]| f.git.run(&f.src, args).unwrap();
+        let commit = |file: &str, text: &str| {
+            fs::write(f.src.join(file), text).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-qm", file]);
+        };
+        let main = fs::read_to_string(f.root.join("task-main")).unwrap();
+        git(&["checkout", "-q", "-b", "landing", &main]);
+        commit("moved", "main moved\n");
+        git(&["checkout", "-q", "-b", "first", &main]);
+        commit("landed", "predecessor\n");
+        // The task's branch: on its predecessor, with the main of before the landing.
+        git(&["checkout", "-q", "q12-fix"]);
+        git(&["reset", "-q", "--hard", "first"]);
+        git(&["merge", "-q", "--no-edit", "landing"]);
+        commit("file", "this change\n");
+        git(&["push", "-q", "--force", "origin", "q12-fix"]);
+        git(&["checkout", "-q", "landing"]);
+        git(&["merge", "-q", "--no-ff", "--no-edit", "first"]);
+        if conflict {
+            commit("file", "another change\n");
+        }
+        git(&["push", "-q", "origin", "landing:main"]);
+        fs::write(f.root.join("task-main"), git(&["rev-parse", "HEAD"]).trim()).unwrap();
+        git(&["checkout", "-q", "q12-fix"]);
+        let bases = git(&["merge-base", "--all", "landing", "q12-fix"]);
+        assert_eq!(bases.lines().count(), 2);
+
+        f.checked_review(&f.review("review", "clean"), "clean");
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        assert!(prompt.contains("more than one merge base"), "{prompt}");
+        assert!(prompt.contains("+this change"), "{prompt}");
+        for other in ["predecessor", "main moved"] {
+            assert!(!prompt.contains(other), "{prompt}");
+        }
+        assert_eq!(prompt.contains("conflict markers in file."), conflict);
+        assert_eq!(prompt.contains("+<<<<<<<"), conflict, "{prompt}");
+    }
+}
+
+/// hgl-ai#2993: Git takes a file for text unless it has a NUL byte.
+#[test]
+fn a_change_with_a_latin1_line_is_reviewed_and_the_prompt_names_the_file() {
+    let f = Fixture::reviewer();
+    fs::write(f.src.join("latin"), b"caf\xe9\n").unwrap();
+    f.git.run(&f.src, ["add", "latin"]).unwrap();
+    f.change("caf\u{e9}");
+    f.checked_review(&f.review("review", "clean"), "clean");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("+caf\u{fffd}\n"), "{prompt}");
+    assert!(prompt.contains("+caf\u{e9}\n"), "{prompt}");
+    assert!(
+        prompt.contains("not UTF-8") && prompt.contains(" in b/latin.\n"),
+        "{prompt}"
     );
 }

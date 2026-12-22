@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "escalate-120950",
+    "kind": "note.escalate",
+    "v": 1,
+    "time": "20261219T113001Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 13,
+      "step": "route-120950"
+    },
+    "to": "controller"
+  },
+  "body": {
+    "text": "[coord] Escalated to controller: demo#13.\nUnavailable: doc.usage.account of claude-a could not be read, so no account can be chosen.\n"
+  }
+}

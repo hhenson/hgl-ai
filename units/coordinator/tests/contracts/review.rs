@@ -158,7 +158,9 @@ async fn verified_open_and_ready_in_either_order_recover_after_each_write() {
             assert_eq!(events.len(), 2);
             assert_eq!(events[1].body["supersedes"], events[0].env.id);
             assert_eq!(events[1].body["action"], "candidate");
-            assert_eq!(events[1].body["state"], "not-acted");
+            assert_eq!(events[1].body["state"], "applied");
+            assert_eq!(events[1].body["tier"], 2);
+            assert!(events[0].body.get("tier").is_none());
             assert_eq!(p.check_published(&unit), Vec::<String>::new());
         }
     }

@@ -126,7 +126,7 @@
           "seat": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "A seat name: v2's seat rule."
+            "description": "A seat name: v2's seat rule. A standing seat of v2, or a control seat by its own name. It stays a bare name and not seat-ref.v1 (hgl-ai#2840): no v3 worker or topic is a row here, see `seats`."
           },
           "role": {
             "type": "string",
@@ -139,9 +139,10 @@
               "debugger",
               "test-writer",
               "pin-updater",
-              "screen"
+              "screen",
+              "designer"
             ],
-            "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
+            "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), and designer, a control role of its own (#2445, hgl-ai#2840), as doc.state.seat.v2 has it."
           },
           "runtime": {
             "type": "string",
@@ -316,7 +317,8 @@
                   "reviewer",
                   "debugger",
                   "test-writer",
-                  "screen"
+                  "screen",
+                  "designer"
                 ]
               }
             },
@@ -356,7 +358,7 @@
           }
         ]
       },
-      "description": "v2's seats of the host."
+      "description": "v2's seats of the host, from its heartbeat. evt.bridge.host has no seats, since evt.bridge.seat states each one, so v3 folds none into this list: a v3 seat, by its parts and with its host, is doc.state.seat.v2."
     },
     "memcap_gb": {
       "type": "integer",

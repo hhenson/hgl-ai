@@ -86,6 +86,33 @@ impl Judgement {
     pub fn holds(&self) -> bool {
         matches!(self.outcome, Outcome::Holds { .. })
     }
+
+    /// Whether the stage that is missing refuses the families that wrote the change.
+    pub(crate) fn lacks_another_family(&self, policy: Result<&PolicyDoc, &str>) -> bool {
+        let Outcome::Stage {
+            rule, path, stage, ..
+        } = &self.outcome
+        else {
+            return false;
+        };
+        policy.and_then(PolicyDoc::rows).is_ok_and(|p| {
+            p.stages(rule)
+                .any(|(p, s)| p.id == *path && s.id == *stage && !s.writer_family_counts)
+        })
+    }
+
+    /// Whether some stage of the rule judged counts the families that wrote the change.
+    pub(crate) fn counts_writer_family(&self, policy: Result<&PolicyDoc, &str>) -> bool {
+        let (Outcome::Holds { rule, .. }
+        | Outcome::Stage { rule, .. }
+        | Outcome::SearchLimit { rule, .. }) = &self.outcome
+        else {
+            return false;
+        };
+        policy
+            .and_then(PolicyDoc::rows)
+            .is_ok_and(|p| p.stages(rule).any(|(_, s)| s.writer_family_counts))
+    }
 }
 
 impl fmt::Display for Judgement {
@@ -646,6 +673,18 @@ impl<'a> Search<'a> {
                 single_line(&r.verdict, SHOWN)
             ));
         }
+        // First, so that a missing review shows that it needs another family.
+        if !stage.writer_family_counts
+            && r.authenticated()
+            && let Ok(authors) = self.change.authors.known()
+            && authors.contains(&r.family)
+        {
+            return Some(format!(
+                "reviewer family {} is among writer families [{}]",
+                single_line(&r.family, SHOWN),
+                single_line(&authors.join(", "), SHOWN)
+            ));
+        }
         let needs = stage
             .proof
             .iter()
@@ -763,6 +802,11 @@ impl<'a> Search<'a> {
                 }
                 Err(why) => return Some(unknown(&e.to_string(), why)),
             }
+        }
+        if !stage.writer_family_counts
+            && let Err(why) = self.change.authors.known()
+        {
+            return Some(unknown("authors", why));
         }
         for e in &stage.seat_not_in {
             let seat = r.seat.as_str();

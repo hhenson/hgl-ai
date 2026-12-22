@@ -19,6 +19,9 @@ The kit owns delivery and override records. The build document holds the
 ask and result. A private admission document names the execution for a
 fingerprint. Read the original execution's replacement marker before
 using any answer. Only a builder's private log index contains log paths.
+A handler queues a build on the hub that the kit gives it, which the kit
+fences once an `unskip` ends. The worker claims and runs the build on its
+own connection.
 
 ## Running
 
@@ -40,6 +43,7 @@ the key and never its value.
 | --- | --- | --- | --- |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
+| `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build after the hub did not answer |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |
@@ -56,7 +60,8 @@ accepts it only once that wake is written. The same wake has the new one
 free each checkout that tree still lists for an ended build, as does every
 start. A successor on another machine cannot see such a checkout, so the
 former builder also tries again every `waits.kept_retry`. Its stop waits for
-that, except where a command may still write there.
+that, except where a command may still write there. It does not wait for the
+checkout of a remote root that has a new owner: that one frees it.
 
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
@@ -223,6 +228,11 @@ Activation and startup share commit-specific snapshots on the hub.
 Ready uses the installed main recipe. A request that names a recipe
 commit uses only data for that commit. The lane verifies the checkout.
 
+A request that names a test twice in `test.steps`, or none, is refused: the
+tester would refuse the event, and the asker would wait for good. A build
+that an older builder accepted so ends as not run with the cause
+`invalid-request`.
+
 For pre-activation lookups, set `[builder.placement_sources]` entries
 by repository to existing, up-to-date Git object stores on each
 executor. Use full repositories with the required commits and history.
@@ -265,6 +275,16 @@ a base, a fallback may read a ref that moves while it runs, so the job
 shares and replays no result. Its Ready result answers a gate only when
 the Ready job had a prepared base, and only for that exact base. Ready
 keys carry a policy version, so older passes answer no gate (#2913).
+
+## Commit stamp
+
+Deploy verifies a roll by `running_commit` in the started service's `up`.
+An artifact build of `hgl-ai` compiles with `HGL_AI_BUILD_COMMIT` set to
+the unit's version, taken from the verified checkout of main. A recipe
+cannot set it. No other build has it. The stamp is part of the work and
+admission identity: a gate's pass does not answer for the artifact, and
+a later request for the same version and tree reuses the stamped work.
+Other repositories have no stamp, so a gate answers for their artifacts.
 
 ## Compiler cache
 
@@ -313,7 +333,7 @@ the same target kind go under `pack/variants/<index>/`.
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
 checks and tree programs are fixtures. On Linux two tests build
-`units/cap` from this tree and run under it. No live JetStream is needed.
+`units/cap` from this tree and run under it. One test needs live JetStream.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
 and cleanup. No per-host layout is enabled by these tests.
@@ -322,3 +342,9 @@ The integration test compiles a Cargo binary and a failing test program.
 It checks the packed executables, progress, one result, fetching a
 program, reuse, replacement and asking again. The test program and the
 release test recipe are packed without running either.
+Another builds and packs the `usage` service of this tree for two
+landings whose version is not the head, with a gate and a repeated
+request for each. It starts the packed programs on a live hub, puts the
+first back after the second, and reads each `up` and health. It needs
+`nats-server` and the checkout, so it is a target of its own (`stamp`)
+that `tests.toml` does not name.

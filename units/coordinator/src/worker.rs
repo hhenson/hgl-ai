@@ -1,6 +1,11 @@
 //! The read-only picker from routing/worker.rs. Each offer in the mix is
 //! an ordered group of eligible accounts, in place of a standing seat pool.
-use crate::{Complexity, Counts, Policy, Snapshot, Task, UsageRecord};
+use crate::{
+    Complexity, Counts, Policy, Snapshot, Task, Tuning, UsageRecord,
+    review_facts::{Change, Fact},
+    review_judge::possible,
+    review_policy,
+};
 use hgl_ai_kit::Time;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -56,6 +61,15 @@ pub struct Rules {
     pub seat: Vec<Control>,
     pub dispatch_hold: Holds,
     pub usage_dispatch: Policy,
+    /// Absent, or not readable: no reviewer of a writer's family counts.
+    #[serde(deserialize_with = "review_rows")]
+    pub review: Option<review_policy::Policy>,
+}
+
+fn review_rows<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<review_policy::Policy>, D::Error> {
+    Ok(review_policy::Policy::decode(&Value::deserialize(d)?).ok())
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -260,6 +274,45 @@ impl Pool<'_> {
         Ok(writers)
     }
 
+    /// The family of this model if it wrote the change and the review policy does
+    /// not let it count in the worker's role. A row of the mix for a role that no stage
+    /// has holds the change up only where no stage takes such a reviewer.
+    fn barred<'a>(
+        &'a self,
+        w: &Worker,
+        class: Complexity,
+        writers: &BTreeSet<String>,
+        model: &str,
+    ) -> Result<Option<&'a str>, String> {
+        let family = self.rules.family(model)?;
+        if !review(&w.role) || !writers.contains(family) {
+            return Ok(None);
+        }
+        let Some(policy) = &self.rules.review else {
+            return Ok(Some(family));
+        };
+        let unknown = || Fact::Unknown("not known yet".into());
+        let risk = self.snapshot.tasks.get(&w.task).and_then(|t| t.risk);
+        let change = Change {
+            repo: Fact::Known(w.task.repo.clone()),
+            authors: Fact::Known(writers.iter().cloned().collect()),
+            contributors: unknown(),
+            signers: unknown(),
+            class: Fact::Known(class.text()),
+            risk: risk.map_or_else(
+                || Fact::Unknown("no risk label".into()),
+                |r| Fact::Known(r.text()),
+            ),
+            last_finding: Fact::Unknown("not known yet".into()),
+        };
+        let rules = possible(policy, &change, &Tuning::default());
+        let counts = !rules.is_empty()
+            && policy
+                .writers_in_role(&rules, &w.role, family, model)
+                .unwrap_or_else(|| rules.iter().all(|r| r.takes_writers()));
+        Ok((!counts).then_some(family))
+    }
+
     /// Resolve eligibility before preference, including the role9 check from
     /// bridge/completion.rs. A refused candidate cannot win by its rank.
     fn pick(
@@ -311,8 +364,7 @@ impl Pool<'_> {
                 let candidate = || -> Result<Candidate, String> {
                     let account = self.rules.accounts.get(login).ok_or("unknown account")?;
                     let host = &account.host;
-                    let family = self.rules.family(model)?;
-                    if review(&w.role) && writers.contains(family) {
+                    if let Some(family) = self.barred(w, class, writers, model)? {
                         return Err(format!("family {family} wrote the change"));
                     }
                     if !permitted(host) {
@@ -646,8 +698,7 @@ impl Pool<'_> {
             for b in s.bindings(&w) {
                 bound = true;
                 let model = b.model.as_deref().ok_or("missing review model")?;
-                let family = self.rules.family(model)?;
-                if writers.contains(family) {
+                if let Some(family) = self.barred(&w, class, &writers, model)? {
                     let why = format!("{role}: {model} no longer independent");
                     // A new author may never invalidate a bound review. A
                     // pre-existing conflict can be repaired by a handover.
@@ -667,9 +718,8 @@ impl Pool<'_> {
         if new_family {
             for stage in &stages {
                 let independent = self.rules.offers(stage, class).any(|offer| {
-                    self.rules
-                        .family(&offer.model)
-                        .is_ok_and(|family| !writers.contains(family))
+                    self.barred(stage, class, &writers, &offer.model)
+                        .is_ok_and(|family| family.is_none())
                         && offer
                             .accounts
                             .iter()

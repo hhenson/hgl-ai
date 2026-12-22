@@ -1,0 +1,37 @@
+{
+  "env": {
+    "id": "route-121300",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261219T113401Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+    }
+  },
+  "body": {
+    "trigger": 121300,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "ready-review",
+    "action": "review",
+    "reason": "final stage selects xhigh; the first offer with room states it",
+    "binding": {
+      "worker": {
+        "kind": "worker",
+        "role": "review-final",
+        "repo": "demo",
+        "issue": 12
+      },
+      "number": 2,
+      "host": "host-b",
+      "account": "codex-b",
+      "model": "gpt-6.2-sol",
+      "effort": "xhigh"
+    }
+  }
+}

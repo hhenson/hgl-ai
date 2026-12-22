@@ -1,4 +1,5 @@
-//! `hgl-ai usage show|label|forget`, moved from v2 `crates/hgl-ai/src/cmd/usage.rs`.
+//! `hgl-ai usage show|label|forget`, moved from v2 `crates/hgl-ai/src/cmd/usage.rs`, and
+//! `override`, which is v3's.
 //! `collect` belongs to the bridge and seat adaptors.
 
 use anyhow::{Result, anyhow};
@@ -11,9 +12,10 @@ use serde_json::json;
 use crate::display;
 use crate::record::{check_account, check_label};
 use crate::store;
+use crate::way;
 
 const USAGE_TEXT: &str =
-    "usage: hgl-ai usage <serve|show [--all]|label ACCOUNT LABEL|forget ACCOUNT>";
+    "usage: hgl-ai usage <serve|show [--all]|label ACCOUNT LABEL|forget ACCOUNT|override ...>";
 
 pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -23,6 +25,8 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
         ["show", "--all"] => show(hub, true).await,
         ["label", account, label] => set_label(hub, account, label).await,
         ["forget", account] => forget(hub, account).await,
+        ["override"] => Ok(way::list()),
+        ["override", rest @ ..] => way::parse(rest)?.send(hub).await,
         _ => Err(Usage(USAGE_TEXT.into()).into()),
     }
 }

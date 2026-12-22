@@ -2827,6 +2827,7 @@ mod tests {
             .current_dir(&src)
             .env("CARGO_HOME", &step_home)
             .env("CARGO_TARGET_DIR", f.dir.path().join("target"))
+            .env("CARGO_BUILD_BUILD_DIR", f.dir.path().join("target"))
             .envs(f.paths.rust.rustup_home.iter().map(|r| ("RUSTUP_HOME", r)))
             .output()
             .unwrap();

@@ -296,7 +296,11 @@ pub(super) async fn correct(
 impl Row {
     fn faults(&self, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
         let visit = self.review.visit();
-        visit.map_or_else(Vec::new, |now| self.refusals.faults(&now, main))
+        visit.map_or_else(Vec::new, |now| {
+            let mut found = self.refusals.faults(&now, main);
+            found.retain(|(r, _)| !self.routing.replaced(&now, r));
+            found
+        })
     }
 
     /// A decision applies to one visit of one head.
@@ -305,6 +309,51 @@ impl Row {
             && self.review.visit().is_some_and(|now| {
                 now.holds(order.visit) && order.intent.pr == now.pr && order.intent.head == now.head
             })
+    }
+}
+
+/// A takeover whose bind the bridge refused for a reason that no new try
+/// mends. Under the same rules, tell the controller and do not ask again.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Unbound {
+    revision: Revision,
+    intent: Intent,
+    reason: String,
+}
+
+impl Unbound {
+    pub(super) fn new(order: &Order, reason: &str, tuning: &Tuning) -> Self {
+        Self {
+            revision: order.revision,
+            intent: Self::plain(&order.intent),
+            reason: single_line(reason, tuning.escalation_bytes),
+        }
+    }
+
+    // The note's text says nothing of the bind, and can be long.
+    fn plain(intent: &Intent) -> Intent {
+        Intent {
+            text: None,
+            ..intent.clone()
+        }
+    }
+
+    /// What to do in place of this send-back, if it is the refused one.
+    pub(super) fn instead(
+        &self,
+        want: &Intent,
+        c: &Candidate,
+        rules: &Rules,
+        at: Revision,
+        tuning: &Tuning,
+    ) -> Option<Intent> {
+        if self.revision != at || self.intent != Self::plain(want) {
+            return None;
+        }
+        let why = format!("no implementor took over the pin update: {}", self.reason);
+        let mut told = Intent::escalate(c, rules, why.into(), tuning.escalation_bytes);
+        told.rule = want.rule.clone();
+        Some(told)
     }
 }
 

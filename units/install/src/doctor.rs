@@ -15,6 +15,11 @@ use std::{
     collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub static ANY_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn landing(p: &Policy, home: &Path) -> Result<()> {
     ensure!(
         p.path.is_absolute()
@@ -24,6 +29,11 @@ pub fn landing(p: &Policy, home: &Path) -> Result<()> {
         "unsafe landing path"
     );
     for path in p.path.ancestors() {
+        // No test can make a file of root's.
+        #[cfg(test)]
+        if ANY_OWNER.get() {
+            break;
+        }
         let m = path.symlink_metadata()?;
         ensure!(
             m.uid() == 0
@@ -241,7 +251,18 @@ pub(crate) async fn service_checks(
     } else {
         requests::readers(req).await?
     };
+    // A worker makes its readers at its first start, so before that nothing
+    // is missing. Its component row says that it is stopped.
+    let mut fresh = vec![];
     for worker in workers {
+        if !switching && requests::unread(&rows, worker) && local(worker) == Local::Stopped {
+            checks.push(Check::ok(
+                format!("{worker} REQ"),
+                "no reader yet, the worker makes it at its first start",
+            ));
+            fresh.push(worker);
+            continue;
+        }
         let result = requests::diagnose(&rows, worker, hosts, switching).unwrap_or_else(|_| {
             vec![Check::fail(
                 format!("{worker} REQ"),
@@ -269,6 +290,9 @@ pub(crate) async fn service_checks(
         .iter()
         .filter(|u| u.identity.is_some() && s.program.contains_key(&u.unit))
     {
+        if fresh.contains(&u.unit.as_str()) {
+            continue;
+        }
         if blocked.contains(&u.unit.as_str()) {
             checks.push(Check::fail(
                 &u.unit,

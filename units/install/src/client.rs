@@ -12,12 +12,15 @@ use hgl_ai_kit::{
     testing::player::UnitToml,
 };
 #[cfg(all(test, feature = "integration"))]
-pub(crate) use launch::fixtures::{install_workers, stage_workers};
+pub(crate) use launch::{
+    INTERRUPT,
+    fixtures::{install_workers, stage_workers},
+};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -103,6 +106,9 @@ struct Program {
     /// Changes that the reviewed build holds, where a first start needs them.
     #[serde(default)]
     includes: Vec<String>,
+    /// Replace the staged program and its settings with these.
+    #[serde(default)]
+    replace: bool,
     manifest: PathBuf,
     path: PathBuf,
     sha256: String,
@@ -234,8 +240,8 @@ fn image(path: &Path, installed: bool) -> Result<Vec<u8>> {
 }
 
 // single_user/files.rs put_file, with the bootstrap's rename-no-replace
-// and a unique staging name. Initial installation never replaces a binary.
-fn put_file(dir: &File, dest: &str, bytes: &[u8]) -> Result<()> {
+// and a unique staging name. Only a reviewed replacement takes a binary's place.
+fn put_file(dir: &File, dest: &str, bytes: &[u8], replace: bool) -> Result<()> {
     let stage = format!(".stage-{}", new_id());
     let mut file = File::from(openat(
         dir,
@@ -247,7 +253,12 @@ fn put_file(dir: &File, dest: &str, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(0o700))?;
         file.sync_all()?;
-        renameat_with(dir, &stage, dir, dest, RenameFlags::NOREPLACE)?;
+        let flags = if replace {
+            RenameFlags::empty()
+        } else {
+            RenameFlags::NOREPLACE
+        };
+        renameat_with(dir, &stage, dir, dest, flags)?;
         dir.sync_all()?;
         Ok(())
     })();
@@ -651,6 +662,17 @@ impl Host {
     }
 
     pub fn stage(&mut self, s: Stage) -> Result<()> {
+        self.stage_with(s, |host, app| {
+            crate::components::stopped(&crate::components::read(host, &[app]), app)
+        })
+    }
+
+    /// `stopped` says whether a service of this host is known to be stopped.
+    pub(crate) fn stage_with(
+        &mut self,
+        s: Stage,
+        stopped: impl Fn(&Host, &str) -> bool,
+    ) -> Result<()> {
         ensure!(
             is_host(&s.host)
                 && s.machine == identity("uname", "-n")?
@@ -681,7 +703,7 @@ impl Host {
         } else {
             Settings::bootstrap(&s.host, &s.user, &s.endpoint)
         };
-        launch::settle(self, &mut settings)?;
+        let open = launch::settle(self, &mut settings)?;
         let prior = (self.tables.clone(), settings.clone());
         if !cfg!(target_os = "macos") {
             ensure!(
@@ -737,7 +759,11 @@ impl Host {
         // Agents check these when their launchers are added below.
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
+        if !cfg!(target_os = "macos") {
+            bundle.operator(self, &s.endpoint)?;
+        }
         for (role, input) in &s.program {
+            bundle.replacing(input.replace);
             let manifest = fs::read_to_string(&input.manifest)?;
             let unit = unit_manifest(&manifest)?;
             let name = unit.name.as_str();
@@ -908,14 +934,35 @@ impl Host {
                 }
             }
         }
+        bundle.replacing(false);
         if !s.manifests.is_empty() {
             bundle.locate_readers(self, &settings)?;
         }
+        ensure!(
+            open.iter().all(|path| bundle.holds(path)),
+            "a replacement was interrupted. Repeat its stage first"
+        );
         let ready = bundle.check(self, &mut settings)?;
+        // A restart half way would join the old program to the new settings.
+        let [programs, tables] = ready.replaced(self);
+        for app in &programs {
+            ensure!(
+                stopped(self, app),
+                "{app} is not seen stopped. Before its program is replaced: systemctl --user stop hgl-v3-{app}.service"
+            );
+        }
         self.preflight(&settings)?;
         self.announce(prior, &ready)?;
         ready.publish(self)?;
         self.save(&settings)?;
+        for app in programs {
+            report!("{app}: program replaced, start it again");
+        }
+        for app in tables {
+            report!(
+                "{app}: settings replaced. Those that it reads only at its start need a restart"
+            );
+        }
         report!("staged reviewed inputs, activation remains separate");
         Ok(())
     }

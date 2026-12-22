@@ -198,6 +198,30 @@ pub struct Stage {
     /// The receipt must be later than every finding at the head.
     #[serde(default)]
     pub after_findings: bool,
+    /// Whether a receipt counts whose family wrote the change (#3470). Absent: no.
+    #[serde(default)]
+    pub writer_family_counts: bool,
+}
+
+impl Stage {
+    /// The role of the worker that reviews at this place of a path.
+    pub fn role(&self, index: usize) -> String {
+        if index == 0 {
+            "review".into()
+        } else {
+            format!("review-{}", self.id)
+        }
+    }
+
+    /// Whether a family that wrote the change can take the stage: `family_not_in`
+    /// still excludes what it names.
+    fn takes_writers(&self) -> bool {
+        self.writer_family_counts
+            && !self
+                .family_not_in
+                .iter()
+                .any(|e| matches!(e, Exclusion::Authors | Exclusion::Contributors))
+    }
 }
 
 /// Alternative ways to satisfy a rule, in order of preference.
@@ -217,6 +241,16 @@ pub struct Rule {
     pub when: When,
     #[serde(default)]
     pub path: Vec<Path>,
+}
+
+impl Rule {
+    /// Whether a family that wrote the change can take some stage.
+    pub(crate) fn takes_writers(&self) -> bool {
+        self.path
+            .iter()
+            .flat_map(|p| &p.stage)
+            .any(Stage::takes_writers)
+    }
 }
 
 /// The parsed policy text. The first rule whose `when` matches is the rule.
@@ -343,7 +377,7 @@ impl Policy {
         Self::decode(&raw).map_err(shown)
     }
 
-    fn decode(raw: &Value) -> Result<Self, Fault> {
+    pub(crate) fn decode(raw: &Value) -> Result<Self, Fault> {
         check_shape(raw).map_err(|f| f.within("review policy: "))?;
         let p = Self::deserialize(raw).map_err(|e| undecoded(&e))?;
         p.validate().map_err(|f| f.within("review policy: "))?;
@@ -449,6 +483,59 @@ impl Policy {
             earlier.insert(&s.id);
         }
         Ok(())
+    }
+
+    /// Whether a rule that can apply, `rules`, lets a family that wrote the change
+    /// review in this role. `None`: no stage of a rule has the role.
+    pub(crate) fn writers_in_role(
+        &self,
+        rules: &[&Rule],
+        role: &str,
+        family: &str,
+        model: &str,
+    ) -> Option<bool> {
+        let mut found = None;
+        for rule in rules {
+            let mut stages = rule
+                .path
+                .iter()
+                .flat_map(|p| p.stage.iter().enumerate())
+                .filter(|(i, s)| s.role(*i) == role)
+                .map(|(_, s)| s)
+                .peekable();
+            if stages.peek().is_none() {
+                continue;
+            }
+            let takes = stages.any(|s| {
+                s.takes_writers()
+                    && self.reviewer(s).is_none_or(|who| {
+                        who.keys().all(|(key, globs)| {
+                            let given = match key {
+                                "family" => family,
+                                "model" => model,
+                                // The judge has these facts, once there is a receipt.
+                                _ => return true,
+                            };
+                            globs.iter().any(|g| glob(g, given))
+                        })
+                    })
+            });
+            found = Some(found.unwrap_or(true) && takes);
+        }
+        found
+    }
+
+    /// The stages at which a reviewer of the writer's family counts.
+    pub(crate) fn writer_stages(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for rule in &self.rule {
+            for path in &rule.path {
+                for s in path.stage.iter().filter(|s| s.takes_writers()) {
+                    found.push(format!("{}/{}/{}", rule.id, path.id, s.id));
+                }
+            }
+        }
+        found
     }
 
     /// The reviewer a stage names, resolved.

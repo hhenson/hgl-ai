@@ -278,7 +278,8 @@ async fn carried_authors_still_exclude_a_review_when_main_has_the_base() -> Resu
 
 #[tokio::test]
 async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() -> Result<()> {
-    for delta in [false, true] {
+    // A review by the writer's family needs the same proof where the stage counts it.
+    for (delta, own) in [(false, false), (true, false), (true, true)] {
         let mut r = Rig::new().await?;
         let outside = r.staged.head.clone();
         r.staged = sibling(&r, false).await?;
@@ -292,6 +293,7 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
         let mut policy: Value = serde_json::from_str(DEC14)?;
         if delta {
             policy["review"]["rule"][0]["path"][0]["stage"][0]["carry"] = json!(["delta"]);
+            policy["review"]["rule"][0]["path"][0]["stage"][0]["writer_family_counts"] = json!(own);
         }
         hub.connect("rules")
             .doc_create("doc.rules.rules", policy)
@@ -308,6 +310,9 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
             peers.events[4].env.about = None;
             (4, "start_head")
         };
+        if own {
+            peers.events[5].body["family"] = json!("gpt");
+        }
         peers.events[index].body[field] = json!(outside);
         let mut gate = peers.gate();
         gate.scope = &["units/"];
@@ -443,14 +448,17 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
 
     // Neither a writer-family receipt nor a mismatched stamp earns a
     // Git comparison. Attempting to read this tree as a commit would fail.
-    for i in [11, 12] {
+    for i in [11, 12, 13] {
         let mut invalid = peers.events[5].clone();
         invalid.env.id = format!("invalid-{i}");
         invalid.place.seq = i;
         invalid.body["receipt_checkout"]["request"] = json!(i);
         reviewed(&mut invalid, &r.staged.tree);
-        if i == 11 {
+        if i != 12 {
             invalid.body["family"] = json!("gpt");
+            if i == 13 {
+                invalid.body["review_base"] = json!(r.staged.tree);
+            }
         } else {
             invalid.env.model = Some("mismatched".into());
         }

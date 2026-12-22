@@ -1,0 +1,3 @@
+- The unit's release tests follow a Ready build by themselves. Tests that belong to the change are part of it: write them in the checkout.
+- For more tests of a finished build, ask a test writer: `hgl-ai note send --kind write-tests --build ID [--times N] --body-file -`. N is 1 to 1000. The body says what to test and what would show a fault.
+- One named test, or a run of your own test, is not available to you. Ask the test writer.

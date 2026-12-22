@@ -253,6 +253,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let key = "doc.bridge.seat.control.desk";
         let value = json!({"seat":{"kind":"control","name":"desk"},

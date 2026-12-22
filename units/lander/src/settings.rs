@@ -159,8 +159,16 @@ pub struct Settings {
     pub forge: Remote,
     /// The second host, which holds the staged merge.
     pub mirror: Remote,
+    /// A pull request with one of these labels does not land. In whatever case.
+    #[serde(default = "hold_labels")]
+    pub hold_labels: Vec<String>,
     #[serde(default)]
     pub figures: Figures,
+}
+
+/// v2's `BLOCK_LABELS`, crates/gh/src/land/check.rs.
+fn hold_labels() -> Vec<String> {
+    ["hold", "freeze"].map(String::from).into()
 }
 
 impl Settings {
@@ -173,6 +181,12 @@ impl Settings {
                 .strip_suffix("/{repo}")
                 .is_some_and(|owner| !owner.is_empty() && !owner.contains(['/', '{', '}'])),
             "full_name is not OWNER/{{repo}}"
+        );
+        // Other names can be set, but no setting lets a held change land.
+        ensure!(
+            !settings.hold_labels.is_empty()
+                && settings.hold_labels.iter().all(|l| !l.trim().is_empty()),
+            "hold_labels is empty or has an empty label"
         );
         Ok(settings)
     }
@@ -214,7 +228,9 @@ impl Live {
 
     /// What is in force, and why the file is not where it differs.
     pub fn shown(&self) -> (String, Option<String>) {
-        let line = self.current().figures.line();
+        let settings = self.current();
+        let labels = settings.hold_labels.join(", ");
+        let line = format!("{}, hold_labels [{labels}]", settings.figures.line());
         (line, self.state.lock().expect("settings").1.clone())
     }
 }
@@ -255,6 +271,24 @@ mod tests {
         write("[lander.figures]\nretry_seconds=9\n")?;
         assert_eq!(live.current().figures.retry_seconds, 9);
         assert!(live.shown().1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_hold_labels_can_be_renamed_but_not_turned_off() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |labels: &str| std::fs::write(file.path(), format!("{FILE}{labels}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().hold_labels, ["hold", "freeze"]);
+        assert!(live.shown().0.ends_with("hold_labels [hold, freeze]"));
+        write("hold_labels=['wait']\n")?;
+        assert_eq!(live.current().hold_labels, ["wait"]);
+        for bad in ["[]", "['']", "['hold',' ']", "'hold'"] {
+            write(&format!("hold_labels={bad}\n"))?;
+            assert_eq!(live.current().hold_labels, ["wait"], "{bad}");
+            assert!(live.shown().1.is_some(), "{bad}");
+        }
         Ok(())
     }
 

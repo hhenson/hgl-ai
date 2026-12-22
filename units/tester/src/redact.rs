@@ -4,32 +4,68 @@ use regex::Regex;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-/// Home paths follow in the same group, so the flags hold for them too.
-const CREDENTIAL: &str = concat!(
-    r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
-    r"|(?i:\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
-    r"|(?i:\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,})",
-    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
-    r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
-    r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
-    r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
-    r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
-);
-const HOME: &str = r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#;
+/// One sensitive shape each. Home paths are last.
+const SHAPES: [&str; 8] = [
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+    r"\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,}",
+    r"\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,}",
+    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
+    // A name may have a prefix, as an environment variable has. `seed` takes none:
+    // a failing test's `random_seed=42` is evidence. After such a name a Bearer
+    // value is masked at any length, and so is the value of a second name.
+    concat!(
+        r"(?:\b(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key|(?:access[_-]?)?token",
+        r#"|secret(?:[_-]access[_-]key)?)|seed)["']?[ \t]*[:=][ \t]*(?:Bearer[ \t]+)?)+"#,
+        r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
+    ),
+    r"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,}",
+    r"\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@",
+    r#"(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+"#,
+];
 
-static CREDENTIAL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(CREDENTIAL).expect("credential patterns"));
-static SENSITIVE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!("{CREDENTIAL}{HOME}")).expect("sensitive patterns"));
+static SENSITIVE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let shape = |s: &&str| Regex::new(&format!("(?is){s}")).expect("sensitive pattern");
+    SHAPES.iter().map(shape).collect()
+});
+
+/// The byte ranges of `shapes` in `s`, in order. Each shape is looked for in the whole
+/// text and ranges that overlap become one, so a name assignment that ends inside a
+/// longer secret does not leave the rest of it readable (hgl-ai#3460).
+fn spans(shapes: &[Regex], s: &str) -> Vec<Range<usize>> {
+    let found = shapes.iter().flat_map(|shape| shape.find_iter(s));
+    let mut found: Vec<_> = found.map(|m| m.range()).collect();
+    found.sort_unstable_by_key(|m| m.start);
+    let mut spans: Vec<Range<usize>> = Vec::with_capacity(found.len());
+    for m in found {
+        match spans.last_mut() {
+            Some(last) if m.start < last.end => last.end = last.end.max(m.end),
+            _ => spans.push(m),
+        }
+    }
+    spans
+}
+
+/// Put `mask` of its text in place of each range of `shapes`.
+fn replace(shapes: &[Regex], s: &str, mask: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    for span in spans(shapes, s) {
+        out.push_str(&s[at..span.start]);
+        out.push_str(&mask(&s[span.clone()]));
+        at = span.end;
+    }
+    out.push_str(&s[at..]);
+    out
+}
 
 /// Mask known credential shapes and local home paths.
 pub fn redact(s: &str) -> String {
-    SENSITIVE.replace_all(s, "[redacted]").into_owned()
+    replace(&SENSITIVE, s, |_| "[redacted]".into())
 }
 
 /// Byte ranges of known credentials and local home paths in the original text.
 pub fn sensitive_ranges(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    SENSITIVE.find_iter(s).map(|m| m.range())
+    spans(&SENSITIVE, s).into_iter()
 }
 
 /// Render a byte range, masking overlapping credentials and any additional spans
@@ -64,20 +100,18 @@ pub fn redact_range(
 }
 
 pub fn redact_patch(patch: &str) -> String {
-    SENSITIVE
-        .replace_all(patch, |capture: &regex::Captures<'_>| {
-            let mut replacement = String::from("[redacted]");
-            // Preserve the diff row markers and line count when a secret spans rows.
-            for row in capture[0].split('\n').skip(1) {
-                replacement.push('\n');
-                if let Some(marker @ (' ' | '+' | '-')) = row.chars().next() {
-                    replacement.push(marker);
-                }
-                replacement.push_str("[redacted]");
+    replace(&SENSITIVE, patch, |secret| {
+        let mut replacement = String::from("[redacted]");
+        // Preserve the diff row markers and line count when a secret spans rows.
+        for row in secret.split('\n').skip(1) {
+            replacement.push('\n');
+            if let Some(marker @ (' ' | '+' | '-')) = row.chars().next() {
+                replacement.push(marker);
             }
-            replacement
-        })
-        .into_owned()
+            replacement.push_str("[redacted]");
+        }
+        replacement
+    })
 }
 
 /// Characters a rendered line shows only escaped: Unicode other (control,
@@ -127,7 +161,8 @@ static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
 /// Credentials go first, from the text as it is: a name in place of a path
 /// can take away the word that shows one, as in `/api/token: value`.
 fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
-    let mut s = CREDENTIAL_RE.replace_all(s, "[redacted]").into_owned();
+    let credentials = &SENSITIVE[..SENSITIVE.len() - 1];
+    let mut s = replace(credentials, s, |_| "[redacted]".into());
     for (path, name) in known {
         let Some(path) = path.to_str().filter(|p| p.starts_with('/') && p.len() > 1) else {
             continue;
@@ -177,7 +212,7 @@ pub fn single_line(s: &str, max_bytes: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn synthetic_stateless_token(prefix: &str) -> String {
@@ -218,6 +253,58 @@ mod tests {
         // Preserve existing short-token coverage (>= 12 chars after prefix).
         assert_eq!(redact("ghp_abcdefghijklmnop"), "[redacted]");
         assert_eq!(redact("ghs_123456789012"), "[redacted]");
+    }
+
+    /// The case list of hgl-ai#2982 and hgl-ai#3460. The units that mask keep this file
+    /// the same.
+    pub(crate) fn cases() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/fixtures/redaction.json")).unwrap()
+    }
+
+    #[test]
+    fn the_shared_cases_are_masked() {
+        let text = |case: &serde_json::Value, key: &str| case[key].as_str().unwrap().to_owned();
+        for case in cases()["inline"].as_array().unwrap() {
+            let (raw, masked) = (text(case, "text"), text(case, "masked"));
+            assert_eq!(redact(&raw), masked, "{raw}");
+            let line = redact(&format!("env: A=1 {raw}\nB=2, end"));
+            assert_eq!(line, format!("env: A=1 {masked}\nB=2, end"));
+        }
+        for case in cases()["whole"].as_array().unwrap() {
+            assert_eq!(redact(&text(case, "text")), text(case, "masked"));
+        }
+    }
+
+    #[test]
+    fn every_range_of_a_shared_case_hides_its_secret() {
+        for case in ["inline", "whole"]
+            .iter()
+            .flat_map(|k| cases()[k].as_array().unwrap().clone())
+        {
+            let log = format!("env: A=1 {}", case["text"].as_str().unwrap());
+            for secret in case["secret"].as_array().into_iter().flatten() {
+                let secret = secret.as_str().unwrap();
+                let start = log.find(secret).unwrap();
+                for at in start..start + secret.len() {
+                    let part = |range| redact_range(&log, range, std::iter::empty());
+                    assert_eq!(part(at..at + 1), b"[redacted]", "{log}");
+                    assert!(part(at..log.len()).starts_with(b"[redacted]"), "{log}");
+                    assert!(part(0..at + 1).ends_with(b"[redacted]"), "{log}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_of_a_log_masks_a_prefixed_name() {
+        let log = "HOME_DIR=x\nDB_PASSWORD=hunter2\nrandom_seed=42\n";
+        let cut = |from: &str, to: &str| {
+            let range = log.find(from).unwrap()..log.find(to).unwrap() + to.len();
+            String::from_utf8(redact_range(log, range, std::iter::empty())).unwrap()
+        };
+        assert_eq!(cut("HOME", "=42"), "HOME_DIR=x\n[redacted]\nrandom_seed=42");
+        // The excerpt starts inside the value, away from its name.
+        assert_eq!(cut("ter2", "=42"), "[redacted]\nrandom_seed=42");
     }
 
     #[test]

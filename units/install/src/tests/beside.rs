@@ -336,6 +336,33 @@ async fn doctor_asks_no_service_that_it_cannot_see_running() -> Result<()> {
         assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 0);
     }
 
+    // A worker makes its readers itself. Before its first start none is missing.
+    let mut worker = Settings::default();
+    worker.host = p.host.clone();
+    worker.program.insert("builder".into(), "sha".into());
+    let rows = async |state| {
+        let hosts = p.hosts();
+        doctor::service_checks(&req, &operator, &layout, &hosts, &worker, |_| state).await
+    };
+    let failed = |checks: &[hgl_ai_kit::Check]| checks.iter().any(|c| c.level == Level::Fail);
+    let before = rows(Local::Stopped).await?;
+    assert!(!failed(&before) && before.iter().any(|c| c.name == "builder REQ"));
+    for state in [Local::Running, Local::Unsure] {
+        assert!(failed(&rows(state).await?), "{state:?}");
+    }
+    let shared = hgl_ai_kit::hub::nats::request_consumer("builder");
+    req.create_consumer(jetstream::consumer::pull::Config {
+        durable_name: Some(shared.clone()),
+        description: Some("the requests of builder".into()),
+        filter_subject: "req.builder.>".into(),
+        ack_wait: hgl_ai_kit::hub::nats::ACK_WAIT,
+        ..Default::default()
+    })
+    .await?;
+    // One that ran and lost a reader is not new.
+    assert!(failed(&rows(Local::Stopped).await?));
+    req.delete_consumer(&shared).await?;
+
     // The first read after the row, for the lander's records, is unsure. The
     // next ones agree with the row again.
     s.program.retain(|app, _| app == "lander");

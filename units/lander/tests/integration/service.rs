@@ -827,6 +827,96 @@ async fn a_moved_head_and_a_conflict_are_refused_without_a_gate() -> Result<()> 
     Ok(())
 }
 
+/// The head's change in commits with these messages, on a `main` with one
+/// more commit if it has a message.
+async fn reworded(fleet: &mut Fleet, main: Option<&str>, messages: &[&[u8]]) -> Result<()> {
+    let (ws, s) = (fleet.rig.primary.clone(), fleet.rig.staged.clone());
+    let write = async |tree: &str, parent: &str, message: &[u8]| {
+        let who = "test <test@example.invalid> 0 +0000";
+        let head = format!("tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\n\n");
+        let commit = [head.as_bytes(), message].concat();
+        let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+        let id = ws.run_checked(&args, None, Some(&commit)).await?;
+        Ok::<_, anyhow::Error>(id.trim().to_owned())
+    };
+    let mut base = s.main.clone();
+    if let Some(message) = main {
+        base = write(&ws.tree_of(&base).await?, &base, message.as_bytes()).await?;
+    }
+    let (tree, mut head) = (ws.tree_of(&s.head).await?, base.clone());
+    for message in messages {
+        head = write(&tree, &head, message).await?;
+    }
+    for (name, to) in [(MAIN, &base), (SOURCE, &head), ("refs/pull/34/head", &head)] {
+        ws.run_checked(&["update-ref", name, to], None, None)
+            .await?;
+    }
+    let remote = &fleet.rig.remote;
+    fleet.rig.staged = remote.stage(34, &base, &head, Time::UNIX_EPOCH).await?;
+    Ok(())
+}
+
+/// hgl-ai#3446: the forge closes what a commit names once `main` has it. The
+/// ask ends, whatever else it lacks, and no gate is asked for.
+#[tokio::test]
+async fn a_commit_may_close_the_task_and_no_other_issue() -> Result<()> {
+    let fixes: &[u8] = b"Fix the parser. Fixes #99";
+    for (main, messages, said) in [
+        (
+            None,
+            vec![fixes],
+            Some("would close #99, which is not the task: \"Fixes #99\""),
+        ),
+        (None, vec![fixes, b"Fixes #12"], Some("would close #99")),
+        (
+            None,
+            vec![b"does not close #12"],
+            Some("would close #12 by a negated keyword"),
+        ),
+        (None, vec![b"reopens #12"], Some("would reopen #12")),
+        (
+            None,
+            vec![b"not UTF-8: \xff\n\nFixes #99"],
+            Some("would close #99"),
+        ),
+        (None, vec![b"Fixes #12"], None),
+        // What is on `main` already closes nothing any more.
+        (Some("Fixes #99"), vec![b"Fixes #12"], None),
+    ] {
+        let (mut fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        reworded(&mut fleet, main, &messages).await?;
+        let s = fleet.rig.staged.clone();
+        let first = format!("{}~{}", s.head, messages.len() - 1);
+        let named = fleet.rig.primary.resolve_commit(&first).await?;
+        fleet.publish(&fleet.facts().await?).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        until(&lander, &hub, |hub| ended(hub) || landed(hub)).await;
+        let refused = stated(&hub, REFUSED);
+        let Some(said) = said else {
+            assert!(refused.is_empty() && landed(&hub));
+            running.stop().await?;
+            continue;
+        };
+        let body = &refused[0].body;
+        assert_eq!(
+            (&body["failure"], &body["kind"]),
+            (&json!("blocked"), &json!("BLOCKED"))
+        );
+        assert_eq!(body["retry"], false);
+        let line = body["line"].as_str().unwrap();
+        assert!(
+            line.contains(&format!("commit {} {said}", &named[..12])),
+            "{line}"
+        );
+        assert_eq!(row(&stated(&hub, STATUS).pop().unwrap(), 1).0, "fails");
+        assert!(fleet.gates.lock().unwrap().is_empty());
+        assert_eq!(fleet.on(MAIN).await?, s.main);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 /// The event arrives after the attempt is saved, before the forge accepts.
 async fn during_dispatch(concerns: bool) -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
@@ -945,6 +1035,58 @@ async fn a_forge_without_a_receiver_gets_no_gate_no_mark_and_no_push() -> Result
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     assert_eq!(fleet.on(MARK).await?, fleet.rig.mark);
     assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The gate has passed and the forge refuses each new mark (#3406).
+#[tokio::test]
+async fn a_ready_ask_without_a_fence_waits_and_the_trouble_stays() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let no_fence = fleet.rig.primary.path().join("hooks/no-fence");
+    std::fs::write(&no_fence, "")?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let unfenced = |hub: &MemoryHub| {
+        let said = stated(hub, STATUS);
+        let line = |m: &&Message| row(m, 1).1.contains("no unused mark");
+        said.iter().filter(line).count()
+    };
+    let act = async {
+        // News of the gate ends the waits before the ask is ready.
+        while unfenced(&hub) == 0 {
+            idle.notified().await;
+        }
+        for _ in 0..3 {
+            let said = health(&fleet).await?;
+            assert!(said.contains("demo: no new mark on the forge: "), "{said}");
+            fleet.clock.advance(seconds(RETRY));
+            idle.notified().await;
+        }
+        let last = stated(&hub, STATUS).pop().unwrap();
+        assert_eq!(last.body["outcome"], "not_ready", "{}", last.body);
+        assert_eq!(row(&last, 5).0, "holds", "{}", last.body);
+        assert_eq!(unfenced(&hub), 1);
+        assert_eq!(fleet.on(MARK).await?, fleet.rig.mark);
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        // It lands by itself once the forge takes a mark.
+        std::fs::remove_file(&no_fence)?;
+        loop {
+            fleet.clock.advance(seconds(RETRY));
+            tokio::select! {
+                biased;
+                () = hub.until(landed) => return Ok::<_, anyhow::Error>(()),
+                () = idle.notified() => {}
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        () = hub.until(|hub| stated(hub, STATUS).len() > 20) => panic!("a busy loop"),
+        ended = lander.work() => panic!("{ended:?}"),
+    }
     running.stop().await?;
     Ok(())
 }
@@ -1100,6 +1242,123 @@ async fn a_drop_is_answered_by_what_the_journal_kept() -> Result<()> {
     Ok(())
 }
 
+/// Drop the one entry that this request made.
+async fn dropped(fleet: &Fleet, request: &str, id: &str) -> Result<()> {
+    dropped_at(fleet, &fleet.rig.staged.head, request, id).await
+}
+
+async fn dropped_at(fleet: &Fleet, head: &str, request: &str, id: &str) -> Result<()> {
+    let item = json!({"repo":"demo","pr":34,"head":head,"at":1,"id":request});
+    let body = json!({"way":"drop","item":item,"reason":"stuck"});
+    let drop = Draft::new("req.lander.override", body).id(id);
+    let reply = fleet.ask("operator", drop).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    assert_eq!(fleet.asks().await?, json!([]));
+    Ok(())
+}
+
+/// #3384: a request that was on its way when the operator dropped the head.
+#[tokio::test]
+async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
+    let refused = |reply: Reply| {
+        assert_eq!(reply.state, Said::Refused, "{reply:?}");
+        let why = reply.reason.unwrap();
+        assert!(why.contains("an operator dropped this head"), "{why}");
+    };
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    ask("console", "console-1").await?;
+    dropped(&fleet, "console-1", "drop-1").await?;
+    refused(ask("coordinator", "late-1").await?);
+    running.stop().await?;
+    drop(lander);
+    // The next run reads what the first one saved.
+    fleet.clock.advance(seconds(3600));
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    refused(ask("coordinator", "late-2").await?);
+    // A person's word admits it, and theirs alone.
+    assert_eq!(ask("console", "console-2").await?.state, Said::Accepted);
+    refused(ask("coordinator", "late-3").await?);
+    assert_eq!(fleet.asks().await?[0]["request"], "console-2");
+    assert_eq!(fleet.asks().await?[0]["revision"], 1);
+    dropped(&fleet, "console-2", "drop-2").await?;
+    // The branch leaves the head and comes back.
+    let forge = fleet.hub("forge");
+    let push = async |n: u64, head: &str| {
+        let about = About {
+            head: Some(head.into()),
+            ..fleet.landing().about.unwrap()
+        };
+        let body = json!({"kind":"pull-request-synchronized","push":n});
+        let event = Draft::new("evt.forge.pr", body).id(format!("push-{n}"));
+        forge.publish(event.about(about)).await
+    };
+    push(1001, &fleet.rig.staged.main).await?;
+    refused(ask("coordinator", "late-4").await?);
+    push(1002, &fleet.rig.staged.head).await?;
+    let reply = ask("coordinator", "land-again").await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    assert_eq!(fleet.asks().await?[0]["request"], "land-again");
+    running.stop().await?;
+    Ok(())
+}
+
+/// #3468: the second drop is of a head that the branch has left before.
+#[tokio::test]
+async fn a_drop_of_a_stale_head_keeps_the_drop_of_the_live_one() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let (live, stale) = (&fleet.rig.staged.head, &fleet.rig.staged.main);
+    let ask = async |who: &str, head: &str, id: &str| {
+        let about = About {
+            head: Some(head.into()),
+            ..fleet.landing().about.unwrap()
+        };
+        fleet.ask(who, fleet.landing().id(id).about(about)).await
+    };
+    let refused = |reply: Reply| {
+        assert_eq!(reply.state, Said::Refused, "{reply:?}");
+        let why = reply.reason.unwrap();
+        assert!(why.contains("an operator dropped this head"), "{why}");
+    };
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let reply = ask("coordinator", live, "live-1").await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    dropped_at(&fleet, live, "live-1", "drop-1").await?;
+    let reply = ask("coordinator", stale, "stale-1").await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    dropped_at(&fleet, stale, "stale-1", "drop-2").await?;
+    refused(ask("coordinator", live, "live-2").await?);
+    refused(ask("coordinator", stale, "stale-2").await?);
+    running.stop().await?;
+    drop(lander);
+    // Both drops are saved.
+    fleet.clock.advance(seconds(3600));
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    refused(ask("coordinator", live, "live-3").await?);
+    refused(ask("coordinator", stale, "stale-3").await?);
+    let reply = ask("console", live, "live-4").await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_drop_for_another_task_refuses_no_ask_for_the_right_one() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let mut wrong = fleet.landing().id("wrong");
+    wrong.about.as_mut().unwrap().issue = Some(13);
+    fleet.ask("console", wrong).await?;
+    dropped(&fleet, "wrong", "drop-1").await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_ask_for_the_wrong_task_ends_and_the_right_one_lands() -> Result<()> {
     for working in [false, true] {
@@ -1206,7 +1465,7 @@ async fn a_drop_while_an_ask_is_judged_sends_no_build_and_no_status() -> Result<
         // The next ask is judged after the dropped one is done with.
         let again = hub.gate("get:doc.rules.rules");
         fleet
-            .ask("coordinator", fleet.landing().id("land-34-2"))
+            .ask("console", fleet.landing().id("land-34-2"))
             .await?;
         again.reached().await;
         Ok::<_, anyhow::Error>(())
@@ -1303,6 +1562,55 @@ async fn a_writers_own_clean_receipt_answers_no_finding() -> Result<()> {
     until(&lander, &hub, ended).await;
     assert_eq!(stated(&hub, REFUSED)[0].body["failure"], "findings");
     running.stop().await?;
+    Ok(())
+}
+
+/// The earlier clean receipt still fills the only stage (#3388).
+#[tokio::test]
+async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> Result<()> {
+    for answered in [false, true] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let rules = fleet.hub("rules");
+        let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+        rules
+            .doc_update("doc.rules.rules", earlier_credit_rules()?, old)
+            .await?;
+        let facts = fleet.facts().await?;
+        fleet.publish(&facts).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        until(&lander, &hub, |hub| {
+            let last = stated(hub, STATUS).pop();
+            last.is_some_and(|m| row(&m, 2).0 == "holds" && row(&m, 4).0 == "holds")
+                && !fleet.gates.lock().unwrap().is_empty()
+        })
+        .await;
+
+        // The lander does not work while the finding and the pass arrive.
+        let clean = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
+        let clean = clean.unwrap();
+        let mut later = vec![second_review(clean, "finding", 21, "findings")?];
+        if answered {
+            later.push(second_review(clean, "fresh-clean", 22, "clean")?);
+        }
+        fleet.publish(&later).await?;
+        let gate = fleet.gates.lock().unwrap()[0].clone();
+        let id = gate.body["id"].as_str().unwrap();
+        let (builder, tester) = (fleet.hub("builder"), fleet.hub("tester"));
+        let tree = &fleet.rig.staged.tree;
+        answer_gate(&*builder, &*tester, Work::Pass, &gate, id, tree).await?;
+        let over = |hub: &MemoryHub| ended(hub) || !stated(hub, LANDED).is_empty();
+        until(&lander, &hub, over).await;
+        assert_eq!(stated(&hub, LANDED).len(), usize::from(answered));
+        let refused = stated(&hub, REFUSED);
+        if answered {
+            assert!(refused.is_empty());
+        } else {
+            assert_eq!(refused[0].body["failure"], "findings");
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        }
+        running.stop().await?;
+    }
     Ok(())
 }
 

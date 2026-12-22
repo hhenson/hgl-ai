@@ -1,0 +1,158 @@
+//! hgl-ai#2992: a turn-level end applies while a step outside the model's run waits.
+use super::*;
+
+/// The shell line of a stand-in: at the word in `hold-on`, once, say so and wait. The
+/// waiting child and its parent keep `started` open, so its end is the whole group's.
+pub const HOLD: &str = r#"
+if [ -f "$root/hold-on" ]; then
+    word=$(cat "$root/hold-on")
+    case " $* " in *" $word "*)
+        rm "$root/hold-on"
+        exec 3>"$root/started"
+        cat "$root/hold" &
+        echo held >&3
+        wait ;;
+    esac
+fi"#;
+
+impl Fixture {
+    /// Run `req` and end it where its command with the word `on` waits.
+    pub fn ended_at(&self, req: &Value, on: &str) -> Value {
+        for name in ["hold", "started"] {
+            if !self.root.join(name).exists() {
+                self.fifo(name);
+            }
+        }
+        script(
+            &self.root.join("bin/git"),
+            &format!(
+                "root='{}'{HOLD}\nPATH=${{PATH#*:}} exec git \"$@\"",
+                self.root.display()
+            ),
+        );
+        fs::write(self.root.join("hold-on"), on).unwrap();
+        self.end_when_started(req)
+    }
+
+    /// Run `req`, end it once its stand-in has started, and check that nothing of the
+    /// stand-in is left.
+    fn end_when_started(&self, req: &Value) -> Value {
+        let mut child = self
+            .command(req)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Opening the pipe waits for the stand-in, and reading for its line.
+        let mut started = BufReader::new(fs::File::open(self.root.join("started")).unwrap());
+        let mut line = String::new();
+        started.read_line(&mut line).unwrap();
+        assert_eq!(line, "held\n");
+        let end = json!({"v":1,"turn":req["turn_id"],"decision":{"action":"end"},"reason":"stuck"});
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{end}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(started.read_line(&mut line).unwrap(), 0);
+        let mut lines: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let r = lines.pop().unwrap();
+        let record = json!({"args":["--request","request","--json"],"request":req,"result":r,
+            "exit":0,"control":{"out":lines,"in":[end]}});
+        let errors = Contracts::open(&roots())
+            .unwrap()
+            .check("cmd.roles.turn.v2", &record);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(r["outcome"], "failed", "{r}");
+        assert_eq!(
+            r["failure"]["ending"],
+            json!({"kind":"controller-ended","reason":"stuck"}),
+            "{r}"
+        );
+        assert_eq!(r["failure"]["why"], "controller ended: stuck");
+        drop(stdin);
+        r
+    }
+}
+
+fn owed(mut req: Value) -> Value {
+    req["owed"] = json!({"turn":"evt-first"});
+    req["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    req
+}
+
+#[test]
+fn an_end_while_the_round_end_waits_on_the_forge_leaves_it_owed_once() {
+    for on in ["ls-remote", "push"] {
+        let f = Fixture::new();
+        let req = assign();
+        let r = f.ended_at(&req, on);
+        let head = f.head();
+        assert_eq!(r["round_end"]["head"], head, "{r}");
+        assert_eq!(r["round_end"]["pushed"], false);
+        assert_eq!(r["handoff"]["role"]["owed"], true);
+        assert_eq!(r["record"]["owed_host"], req["binding"]["host"]);
+        assert_eq!(r["run"]["result_ok"], true);
+        assert!(find(&r, "req.builder.run").is_none());
+        assert!(find(&r, "evt.roles.blocked").is_some());
+        assert_eq!(f.free.runs().len(), 1);
+
+        // An end in the owed round end starts no model.
+        let again = f.ended_at(&owed(req.clone()), on);
+        assert_eq!(again["owed_end"]["head"], head, "{again}");
+        assert_eq!(again["owed_end"]["pushed"], false);
+        assert_eq!(f.run.runs().len(), 1);
+
+        let mut alone = owed(req);
+        alone.as_object_mut().unwrap().remove("notes");
+        let paid = f.turn(&alone);
+        assert_eq!(paid["outcome"], "clean", "{paid}");
+        assert_eq!(paid["owed_end"]["commits"], json!([head]));
+        assert_eq!(paid["owed_end"]["pushed"], true);
+        assert_eq!((f.head(), f.run.runs().len()), (head.clone(), 1));
+        let forge = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
+        assert_eq!(forge.trim(), head);
+    }
+}
+
+#[test]
+fn an_end_while_tree_makes_the_place_starts_nothing_and_frees_it() {
+    let f = Fixture::new();
+    let head = f.head();
+    let r = f.ended_at(&assign(), "make");
+    assert_eq!(r["messages"], json!([]));
+    assert_eq!(f.free.runs().len(), 1);
+    assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
+    assert_eq!(f.head(), head);
+    assert_eq!(f.turn(&assign())["outcome"], "clean");
+}
+
+#[test]
+fn an_end_while_tree_frees_the_place_keeps_the_push_facts() {
+    let f = Fixture::new();
+    let r = f.ended_at(&assign(), "free");
+    f.pushed(&r);
+    assert_eq!(r["record"]["ending"]["kind"], "controller-ended");
+    assert!(find(&r, "req.builder.run").is_none());
+    assert_eq!(r["handoff"]["role"]["asked"], json!([]));
+}
+
+#[test]
+fn an_end_while_ready_or_a_review_reads_the_forge_publishes_nothing() {
+    let f = Fixture::new();
+    let first = f.turn(&assign());
+    let build = &find(&first, "req.builder.run").unwrap()["body"]["id"];
+    let j = f.ready_pass(&first["handoff"], build);
+    let r = f.ended_at(&j, "ls-remote");
+    assert!(find(&r, "evt.roles.ready").is_none());
+    assert_eq!(r["handoff"]["role"], j["handoff"]["record"]["role"]);
+
+    let f = Fixture::reviewer();
+    let r = f.ended_at(&f.review("review", "clean"), "ls-remote");
+    assert_eq!(r["messages"], json!([]));
+    assert!(f.run.runs().is_empty());
+    assert_eq!(f.free.runs().len(), 1);
+}

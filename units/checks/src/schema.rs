@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// What a rule refuses in a change of one schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,7 +52,8 @@ pub fn compare(old: &Value, new: &Value) -> Comparison {
 
 pub(crate) fn compare_in_context(old: &Value, new: &Value, shared: bool) -> Comparison {
     let mut out = Comparison::default();
-    node(old, new, "", shared, &mut out);
+    let peers = (!shared).then(Vec::new);
+    node(old, new, "", shared, peers.as_deref(), &mut out);
     out.refused.sort();
     out
 }
@@ -190,7 +191,18 @@ fn number(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 
-fn node(old: &Value, new: &Value, at: &str, shared: bool, out: &mut Comparison) {
+/// `peers` is all else that the old schema says about the same instance, or `None` where a
+/// caller of a shared schema can say more.
+fn node(
+    old: &Value,
+    new: &Value,
+    at: &str,
+    shared: bool,
+    peers: Option<&[&Value]>,
+    out: &mut Comparison,
+) {
+    let all: Option<Vec<&Value>> = peers.map(|p| p.iter().copied().chain([old]).collect());
+    let (parent, now) = (old, new);
     let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else {
         // A boolean schema or a value that is no schema: only a change is told.
         if old != new {
@@ -285,14 +297,32 @@ fn node(old: &Value, new: &Value, at: &str, shared: bool, out: &mut Comparison) 
                 at: here.clone(),
                 message: format!("property {name} is gone"),
             }),
-            Some(now) => node(was, now, &here, children_shared, out),
+            Some(now) => {
+                let peers = all.as_deref().and_then(|all| about(all, name));
+                node(was, now, &here, children_shared, peers.as_deref(), out);
+            }
         }
     }
-    for name in new_props.keys().filter(|n| !old_props.contains_key(*n)) {
-        out.added.push(join(&join(at, "properties"), name));
+    // An item, or a value of a map, has no other words only where no peer and no choice
+    // speaks of this instance.
+    let alone = !children_shared && peers.is_some_and(<[_]>::is_empty);
+    let inner: Option<&[&Value]> = alone.then_some(&[]);
+    for (name, now) in new_props
+        .iter()
+        .filter(|(n, _)| !old_props.contains_key(*n))
+    {
+        let here = join(&join(at, "properties"), name);
+        // A map took any name with a value of its own schema: a name that is declared now
+        // takes no less. What it adds needs an example by its own name alone.
+        if let Some(was) = old.get("additionalProperties") {
+            let mut value = Comparison::default();
+            node(was, now, &here, children_shared, inner, &mut value);
+            out.refused.append(&mut value.refused);
+        }
+        out.added.push(here);
     }
     match (old.get("items"), new.get("items")) {
-        (Some(o), Some(n)) => node(o, n, &join(at, "items"), children_shared, out),
+        (Some(o), Some(n)) => node(o, n, &join(at, "items"), children_shared, inner, out),
         (None, Some(_)) => stricter(out, at, "items", "items is new".into()),
         _ => {}
     }
@@ -305,6 +335,7 @@ fn node(old: &Value, new: &Value, at: &str, shared: bool, out: &mut Comparison) 
             n,
             &join(at, "additionalProperties"),
             children_shared,
+            inner,
             out,
         ),
         (None, Some(_)) => stricter(
@@ -329,10 +360,12 @@ fn node(old: &Value, new: &Value, at: &str, shared: bool, out: &mut Comparison) 
                 );
             }
             for (i, (o, n)) in o.iter().zip(n).enumerate() {
-                node(o, n, &join(at, &format!("oneOf[{i}]")), true, out);
+                let here = join(at, &format!("oneOf[{i}]"));
+                node(o, n, &here, true, all.as_deref(), out);
             }
             // A branch that is appended is an addition: what it declares needs an example.
             added_branches(n, o.len(), at, out);
+            second_matches([parent, now], [o, n], all.as_deref(), at, out);
         }
         (None, Some(branches)) => {
             let is_new = |name: &str| {
@@ -364,6 +397,225 @@ fn node(old: &Value, new: &Value, at: &str, shared: bool, out: &mut Comparison) 
         (Some(_), None) => stricter(out, at, "oneOf", "oneOf is gone".into()),
         _ => {}
     }
+}
+
+fn str_list<'a>(map: &'a Map<String, Value>, word: &str) -> Vec<&'a str> {
+    map.get(word)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+fn child<'a>(schema: Option<&'a Value>, name: &str) -> Option<&'a Value> {
+    schema?.get("properties")?.get(name)
+}
+
+fn is_object(schema: Option<&Value>) -> bool {
+    schema.and_then(|s| s.get("type")).and_then(Value::as_str) == Some("object")
+}
+
+/// `oneOf` takes exactly one match, so a value that one old branch matched is refused once
+/// a second one matches it. A branch that is appended, or that accepts more than it did,
+/// must be apart from each other old branch; an appended one may also ask for a property
+/// that the old schema did not know.
+fn second_matches(
+    [parent, now]: [&Value; 2],
+    [old_branches, new_branches]: [&[Value]; 2],
+    known: Option<&[&Value]>,
+    at: &str,
+    out: &mut Comparison,
+) {
+    for (j, branch) in new_branches.iter().enumerate() {
+        let grown = match old_branches.get(j) {
+            Some(was) => accepts_more(was, branch),
+            None => !known.is_some_and(|old| needs_new_field(branch, old, Some(parent), Some(now))),
+        };
+        // What the schema around the branches says holds for every old value too, such as
+        // an `enum` that did not have the branch's value yet.
+        if !grown || apart(branch, parent, Some(parent)) {
+            continue;
+        }
+        if let Some(i) = (0..old_branches.len())
+            .find(|i| *i != j && !apart(branch, &old_branches[*i], Some(parent)))
+        {
+            stricter(
+                out,
+                at,
+                "oneOf",
+                format!("oneOf[{j}] can also match what oneOf[{i}] matched alone"),
+            );
+        }
+    }
+}
+
+/// Whether the way back from `new` to `old` makes the schema accept less. A property that
+/// only `new` declares was open before, so its loss on the way back says nothing.
+fn accepts_more(old: &Value, new: &Value) -> bool {
+    let mut back = Comparison::default();
+    node(new, old, "", true, None, &mut back);
+    back.refused.iter().any(|c| c.kind != Kind::FieldRemoved)
+}
+
+/// Whether some schema of `old`, all of which describe one instance, names the property,
+/// or can name any.
+fn knows(old: &[&Value], name: &str) -> bool {
+    old.iter().any(|schema| {
+        let literal = |v: &Value| v.get(name).is_some();
+        let list = |word: &str| schema.get(word).and_then(Value::as_array);
+        schema.get("$ref").is_some()
+            || schema.get("additionalProperties").is_some()
+            || child(Some(schema), name).is_some()
+            || list("required").is_some_and(|names| names.iter().any(|n| n == name))
+            || schema.get("const").is_some_and(literal)
+            || list("enum").is_some_and(|values| values.iter().any(literal))
+            || list("oneOf").is_some_and(|b| b.iter().any(|b| knows(&[b], name)))
+    })
+}
+
+/// What the schemas of `old` say about a property, or `None` where one says it in a word
+/// that this does not follow.
+fn about<'a>(old: &[&'a Value], name: &str) -> Option<Vec<&'a Value>> {
+    let mut found = Vec::new();
+    for schema in old {
+        if ["$ref", "additionalProperties", "const", "enum"]
+            .iter()
+            .any(|word| schema.get(word).is_some())
+        {
+            return None;
+        }
+        found.extend(child(Some(schema), name));
+        if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
+            found.extend(about(&branches.iter().collect::<Vec<_>>(), name)?);
+        }
+    }
+    Some(found)
+}
+
+/// Whether each value that the branch matches has a declared property that the old schema
+/// did not know. `old` is all that the old schema says about the instance; `was` and `now`
+/// are the schema that holds the branch, before and after.
+fn needs_new_field(
+    branch: &Value,
+    old: &[&Value],
+    was: Option<&Value>,
+    now: Option<&Value>,
+) -> bool {
+    let Some(map) = branch.as_object() else {
+        return false;
+    };
+    if let Some(nested) = map.get("oneOf").and_then(Value::as_array)
+        && !nested.is_empty()
+        && nested.iter().all(|b| needs_new_field(b, old, was, now))
+    {
+        return true;
+    }
+    // `required` and `properties` say nothing about a value that is no object.
+    if !is_object(was) && !is_object(Some(branch)) {
+        return false;
+    }
+    let mut required = str_list(map, "required");
+    if required.iter().any(|name| {
+        !knows(old, name) && (child(now, name).is_some() || child(Some(branch), name).is_some())
+    }) {
+        return true;
+    }
+    required.extend(
+        was.and_then(Value::as_object)
+            .map(|w| str_list(w, "required"))
+            .unwrap_or_default(),
+    );
+    required.iter().any(|name| {
+        child(Some(branch), name).is_some_and(|inner| {
+            about(old, name)
+                .is_some_and(|old| needs_new_field(inner, &old, child(was, name), child(now, name)))
+        })
+    })
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// The values that a schema names, where it names them.
+fn literals(map: &Map<String, Value>) -> Option<Vec<&Value>> {
+    match map.get("const") {
+        Some(value) => Some(vec![value]),
+        None => Some(map.get("enum")?.as_array()?.iter().collect()),
+    }
+}
+
+/// JSON Schema's equality: a number is its value, however it is written.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a == b || a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| same(a, b)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Whether no value that `parent` takes can match both schemas: their types or the values
+/// they name differ, at the top or on a property that such a value must have.
+fn apart(a: &Value, b: &Value, parent: Option<&Value>) -> bool {
+    let (Some(left), Some(right)) = (a.as_object(), b.as_object()) else {
+        return false;
+    };
+    let types = |map: &Map<String, Value>| -> Option<Vec<String>> {
+        let named = match map.get("type") {
+            Some(t) => vec![t.as_str()?.to_owned()],
+            None => literals(map)?
+                .iter()
+                .map(|v| json_type(v).to_owned())
+                .collect(),
+        };
+        // An integer is a number too.
+        Some(
+            named
+                .iter()
+                .map(|t| t.replace("integer", "number"))
+                .collect(),
+        )
+    };
+    if let (Some(l), Some(r)) = (types(left), types(right))
+        && !l.iter().any(|t| r.contains(t))
+    {
+        return true;
+    }
+    if let (Some(l), Some(r)) = (literals(left), literals(right))
+        && !l.iter().any(|l| r.iter().any(|r| same(l, r)))
+    {
+        return true;
+    }
+    for (one, other) in [(left, b), (right, a)] {
+        if let Some(nested) = one.get("oneOf").and_then(Value::as_array)
+            && !nested.is_empty()
+            && nested.iter().all(|n| apart(n, other, parent))
+        {
+            return true;
+        }
+    }
+    if ![Some(a), Some(b), parent].into_iter().any(is_object) {
+        return false;
+    }
+    [Some(left), Some(right), parent.and_then(Value::as_object)]
+        .into_iter()
+        .flatten()
+        .flat_map(|map| str_list(map, "required"))
+        .any(|name| match (child(Some(a), name), child(Some(b), name)) {
+            (Some(l), Some(r)) => apart(l, r, child(parent, name)),
+            _ => false,
+        })
 }
 
 /// With the new fields absent, exactly one branch must match every old object.
@@ -539,7 +791,7 @@ mod tests {
             ),
             (json!({"additionalProperties": {}}), json!({}), false),
             (json!({"oneOf": [{}, {}]}), json!({"oneOf": [{}]}), true),
-            (json!({"oneOf": [{}]}), json!({"oneOf": [{}, {}]}), false),
+            (json!({"oneOf": [{}]}), json!({"oneOf": [{}, {}]}), true),
             (json!({"oneOf": [{}]}), json!({}), true),
             (
                 json!({"oneOf": [{"type": "string"}]}),
@@ -718,12 +970,226 @@ mod tests {
     #[test]
     fn a_property_of_an_appended_branch_is_added() {
         let old = json!({"oneOf": [props(json!({"a": {}}))]});
-        let new = json!({"oneOf": [props(json!({"a": {}})), props(json!({"b": {}}))]});
+        let mut new = json!({"oneOf": [props(json!({"a": {}})), props(json!({"b": {}}))]});
+        // An object without `b` matches both.
+        assert_eq!(
+            kinds(old.clone(), new.clone()),
+            [(Kind::Stricter, "oneOf".to_owned())]
+        );
+        new["oneOf"][1]["required"] = json!(["b"]);
         let found = compare(&old, &new);
         assert!(found.refused.is_empty(), "{found:?}");
         assert_eq!(found.added, ["oneOf[1].properties.b"]);
         assert!(carries_at(&json!({"b": 1}), &found.added[0]));
         assert!(!carries_at(&json!({"a": 1}), &found.added[0]));
+    }
+
+    fn with(mut schema: Value, word: &str, value: Value) -> Value {
+        schema[word] = value;
+        schema
+    }
+
+    /// `old` with `oneOf` as `before` and then as `after`: whether the change is refused.
+    fn second_match(old: &Value, before: Value, after: Value) -> bool {
+        let found = kinds(
+            with(old.clone(), "oneOf", before),
+            with(old.clone(), "oneOf", after),
+        );
+        assert!(
+            found.iter().all(|f| *f == (Kind::Stricter, "oneOf".into())),
+            "{found:?}"
+        );
+        !found.is_empty()
+    }
+
+    #[test]
+    fn an_appended_branch_that_an_old_value_can_match_is_refused() {
+        let ab = props(json!({"a": {}, "b": {}}));
+        let k = |values: Value| json!({"required": ["k"], "properties": {"k": {"enum": values}}});
+        for (old, before, after) in [
+            (
+                &ab,
+                json!([{"required": ["a"]}]),
+                json!([{"required": ["a"]}, {"required": ["b"]}]),
+            ),
+            (&json!({}), json!([{}]), json!([{}, {}])),
+            // The value that both name, and a number that is written in two ways.
+            (
+                &props(json!({"k": {}})),
+                json!([k(json!(["x", "y"]))]),
+                json!([k(json!(["x", "y"])), k(json!(["y", "z"]))]),
+            ),
+            (
+                &json!({}),
+                json!([{"const": 1}]),
+                json!([{"const": 1}, {"const": 1.0}]),
+            ),
+            (
+                &json!({}),
+                json!([{"type": "integer"}]),
+                json!([{"type": "integer"}, {"type": "number"}]),
+            ),
+            // The discriminator need not be there.
+            (
+                &props(json!({"k": {}})),
+                json!([{"properties": {"k": {"const": "x"}}}]),
+                json!([{"properties": {"k": {"const": "x"}}}, {"properties": {"k": {"const": "y"}}}]),
+            ),
+            // A value that is no object has no property to miss.
+            (
+                &json!({"properties": {"k": {}}}),
+                json!([k(json!(["x"]))]),
+                json!([k(json!(["x"])), k(json!(["y"]))]),
+            ),
+            // A new property that is not declared.
+            (
+                &ab,
+                json!([{"required": ["a"]}]),
+                json!([{"required": ["a"]}, {"required": ["c"]}]),
+            ),
+        ] {
+            assert!(second_match(old, before, after.clone()), "{after}");
+        }
+    }
+
+    #[test]
+    fn a_branch_that_accepts_more_is_judged_against_the_others() {
+        let old = props(json!({"k": {"type": "string"}}));
+        let k = |values: Value| json!({"required": ["k"], "properties": {"k": {"enum": values}}});
+        let before = json!([k(json!(["x"])), k(json!(["y"]))]);
+        for (first, refused) in [
+            (k(json!(["x", "y"])), true),
+            (k(json!(["x", "z"])), false),
+            (json!({"properties": {"k": {"enum": ["x"]}}}), false),
+            (json!({"required": ["k"], "properties": {"k": {}}}), true),
+        ] {
+            let after = json!([first, k(json!(["y"]))]);
+            assert_eq!(
+                second_match(&old, before.clone(), after),
+                refused,
+                "{first}"
+            );
+        }
+        // Branches that overlapped before and accept no more are as they were.
+        let before = json!([{"required": ["k"]}, {"properties": {"k": {"maxLength": 3}}}]);
+        let after = json!([
+            {"required": ["k"], "description": "told"},
+            {"properties": {"k": {"maxLength": 3}, "new": {}}}
+        ]);
+        assert!(!second_match(&old, before, after));
+    }
+
+    #[test]
+    fn an_appended_branch_that_no_old_value_matches_passes() {
+        let k = |value: &str| json!({"required": ["k"], "properties": {"k": {"const": value}}});
+        let body = |kind: &str| json!({"properties": {"body": k(kind)}});
+        let mut nested = props(json!({"body": props(json!({"k": {}}))}));
+        nested["required"] = json!(["body"]);
+        for (old, before, after) in [
+            (props(json!({"k": {}})), k("x"), k("y")),
+            (
+                json!({}),
+                json!({"type": "string"}),
+                json!({"type": "object"}),
+            ),
+            (json!({}), json!({"const": "x"}), json!({"type": "null"})),
+            (nested, body("x"), body("y")),
+            (
+                props(json!({"k": {}})),
+                k("x"),
+                json!({"oneOf": [k("y"), k("z")]}),
+            ),
+        ] {
+            let both = json!([before, after]);
+            assert!(!second_match(&old, json!([before]), both.clone()), "{both}");
+        }
+    }
+
+    /// `doc.state.task.v1` grew so: a value that joins an `enum` gets a branch of its own.
+    #[test]
+    fn a_branch_for_a_value_that_joins_an_enum_passes() {
+        let state = |values: Value, branches: Value| {
+            let mut state = props(json!({"name": {}, "for": {"enum": values}}));
+            state["required"] = json!(["name"]);
+            state["oneOf"] = branches;
+            state
+        };
+        let waits = json!({"required": ["for"], "properties": {"name": {"const": "WAITING"}}});
+        let turn = with(
+            waits.clone(),
+            "properties",
+            json!({"for": {"const": "turn"}}),
+        );
+        let old = state(json!(["room"]), json!([waits]));
+        let new = state(json!(["room", "turn"]), json!([waits, turn]));
+        assert!(kinds(old, new.clone()).is_empty());
+        let old = state(json!(["room", "turn"]), json!([waits]));
+        assert_eq!(kinds(old, new), [(Kind::Stricter, "oneOf".to_owned())]);
+    }
+
+    /// `cmd.bridge.relay.v2` tells its requests apart by the property that each one has.
+    #[test]
+    fn an_appended_branch_may_require_a_property_that_the_old_schema_did_not_know() {
+        let old = json!({
+            "type": "object",
+            "required": ["request"],
+            "properties": {"request": {
+                "type": "object",
+                "properties": {"draft": {}},
+                "oneOf": [{"required": ["draft"]}]
+            }},
+            "oneOf": [{"properties": {"request": {"required": ["draft"]}}}]
+        });
+        let mut new = old.clone();
+        new["properties"]["request"]["properties"]["send"] = json!({});
+        new["properties"]["request"]["oneOf"] =
+            json!([{"required": ["draft"]}, {"required": ["send"]}]);
+        new["oneOf"] = json!([
+            {"properties": {"request": {"required": ["draft"]}}},
+            {"properties": {"request": {"required": ["send"]}}}
+        ]);
+        let found = compare(&old, &new);
+        assert!(found.refused.is_empty(), "{found:?}");
+        // A branch of the message's choice speaks of `request` too.
+        let mut pair = [old.clone(), new.clone()];
+        for schema in &mut pair {
+            schema["oneOf"][0]["properties"]["request"]["properties"] = json!({"send": {}});
+        }
+        assert_eq!(compare(&pair[0], &pair[1]).refused.len(), 2);
+        // Where the old schema can know `send`, both of its choices are refused.
+        for known in [
+            json!({"required": ["send"]}),
+            json!({"additionalProperties": {}}),
+            json!({"$ref": "other.schema.json"}),
+            json!({"const": {"draft": 1, "send": 1}}),
+            json!({"enum": [{"send": 1}]}),
+        ] {
+            let mut pair = [old.clone(), new.clone()];
+            for schema in &mut pair {
+                let request = schema["properties"]["request"].as_object_mut().unwrap();
+                request.extend(known.as_object().unwrap().clone());
+            }
+            let [old, new] = pair;
+            let found = kinds(old, new);
+            assert!(
+                found.contains(&(Kind::Stricter, "oneOf".into()))
+                    && found.contains(&(Kind::Stricter, "properties.request.oneOf".into())),
+                "{known}: {found:?}"
+            );
+        }
+        // A caller of a shared target can know it too.
+        let request = |schema: &Value| schema["properties"]["request"].clone();
+        assert!(
+            compare_in_context(&request(&old), &request(&new), false)
+                .refused
+                .is_empty()
+        );
+        assert_eq!(
+            compare_in_context(&request(&old), &request(&new), true)
+                .refused
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -744,6 +1210,31 @@ mod tests {
         let found = compare(&old, &new);
         assert!(found.refused.is_empty(), "{found:?}");
         assert_eq!(found.added, ["properties.a.properties.x", "properties.b"]);
+    }
+
+    #[test]
+    fn a_property_of_a_map_takes_what_the_map_took() {
+        let map = json!({"type": "object", "additionalProperties": {"type": "string"}});
+        for (value, refused) in [
+            (json!({"type": "integer"}), vec!["properties.n.type"]),
+            (
+                json!({"type": "string", "maxLength": 3}),
+                vec!["properties.n.maxLength"],
+            ),
+            (json!({"type": "string", "description": "n"}), vec![]),
+        ] {
+            let found = compare(&map, &with(map.clone(), "properties", json!({"n": value})));
+            let at: Vec<&str> = found.refused.iter().map(|c| c.at.as_str()).collect();
+            assert_eq!(at, refused, "{value}");
+            assert!(found.refused.iter().all(|c| c.kind == Kind::Stricter));
+            assert_eq!(found.added, ["properties.n"], "{value}");
+        }
+        // The name alone is added, not what it holds.
+        let map = with(map, "additionalProperties", props(json!({"a": {}})));
+        let n = json!({"n": props(json!({"a": {}, "b": {}}))});
+        let found = compare(&map, &with(map.clone(), "properties", n));
+        assert_eq!(found.added, ["properties.n"]);
+        assert!(found.refused.is_empty(), "{found:?}");
     }
 
     #[test]

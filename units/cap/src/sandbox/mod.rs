@@ -11,7 +11,13 @@ use std::process::Command;
 
 mod agy;
 #[cfg(target_os = "linux")]
+mod filter;
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::Refusal;
+#[cfg(target_os = "linux")]
+pub use linux::{STEP, confine_and_exec};
 mod root;
 use root::Root;
 
@@ -337,12 +343,8 @@ impl Launch {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn confine(
-        &self,
-        cmd: &mut Command,
-        report: Option<&tempfile::NamedTempFile>,
-    ) -> io::Result<()> {
-        self.rules.apply(cmd, report)
+    pub(crate) fn step(&self) -> io::Result<linux::Step> {
+        self.rules.step()
     }
 
     #[cfg(target_os = "macos")]

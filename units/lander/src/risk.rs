@@ -4,9 +4,11 @@
 //! `risk_high_with_forge` in crates/gh/src/tier.rs. Only a document proven
 //! current gives labels. Any other is an error, so the ask waits.
 use crate::{
+    closing,
     evidence::Target,
     git::full_head,
     schema,
+    standing::blocked,
     tier::{LabelHistory, Labels, Seen, has_label},
 };
 use anyhow::{Context, Result, ensure};
@@ -163,6 +165,8 @@ pub(crate) struct At {
     pub revision: Revision,
     /// The issues that it names in the pull request's own repository.
     issues: BTreeSet<u64>,
+    /// The issues beside the task that landing the pull request closes.
+    others: Vec<String>,
 }
 
 impl At {
@@ -176,6 +180,18 @@ impl At {
             missed.copied().unwrap_or_default()
         );
         Ok(())
+    }
+
+    /// v2's rule for the title and the description (hgl-ai#1380), by the
+    /// forge's own record, which has the comments too.
+    pub fn closes_only_the_task(&self) -> Result<()> {
+        if self.others.is_empty() {
+            return Ok(());
+        }
+        Err(blocked(format!(
+            "the title, the description or a comment would close {}, which is not the task",
+            self.others.join(", ")
+        )))
     }
 
     /// The latest value still is the one judged.
@@ -218,8 +234,25 @@ pub(crate) async fn labels(
         key,
         revision: doc.revision,
         issues: within(&doc.value["read"], full, t.pr).collect(),
+        others: others(&doc.value["read"], full)?,
     };
     Ok((at, labels))
+}
+
+/// The issues that the pull request closes beside its task, each where it is
+/// now. A reference to a pull request closes no issue.
+fn others(read: &Value, full: &str) -> Result<Vec<String>> {
+    let task = identity(&read["task"]["to"])?;
+    let mut others = BTreeSet::new();
+    let references = read["closing"]["references"].as_array();
+    for r in references.into_iter().flatten() {
+        if r["is"] == "issue" {
+            others.insert(identity(&r["to"])?);
+        }
+    }
+    others.remove(&task);
+    let name = |(repo, n): &Identity| closing::name(full, repo, *n);
+    Ok(others.iter().map(name).collect())
 }
 
 type Identity = (String, u64);

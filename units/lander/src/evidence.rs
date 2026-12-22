@@ -7,6 +7,7 @@ pub use writers::Writers;
 use crate::git::full_head;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
 use crate::review_judge::{Judgement, Outcome, Refusal};
+use crate::review_policy::PolicyDoc;
 use hgl_ai_kit::{
     Message,
     hub::{self, Seat},
@@ -148,7 +149,6 @@ pub struct Checked<'a> {
     pub(crate) target: Target<'a>,
     pub change: Change,
     pub receipts: Vec<Receipt>,
-    writer_conflict: bool,
     excluded: Excluded,
 }
 
@@ -158,6 +158,22 @@ pub struct Checked<'a> {
 struct Excluded {
     receipt: Option<Refusal>,
     signoff: Option<Refusal>,
+}
+
+impl Excluded {
+    fn note(&mut self, signoff: bool, seq: u64, seat: String, why: String) {
+        let slot = if signoff {
+            &mut self.signoff
+        } else {
+            &mut self.receipt
+        };
+        *slot = Some(Refusal { seq, seat, why });
+    }
+}
+
+/// Why evidence stored up to EVT place `after` does not count.
+pub(crate) fn earlier(after: u64) -> String {
+    format!("from before the branch's present visit, which counts after EVT {after}")
 }
 
 #[derive(Default)]
@@ -252,10 +268,15 @@ pub(crate) struct Review<'a> {
     event: &'a Message,
     signoff: bool,
     seat: Result<String, &'static str>,
-    writer_family: bool,
 }
 
 impl<'a> Review<'a> {
+    /// Whether a family that wrote the change gave this review.
+    pub(crate) fn by_writer_family(&self, writers: &Writers) -> bool {
+        let family = self.event.body["family"].as_str();
+        !self.signoff && family.is_some_and(|f| writers.families.contains(f))
+    }
+
     fn delta_covered(&self, on_main: impl Fn(&str) -> bool) -> bool {
         self.event.body.get("review_base").is_none() || self.base().is_some_and(on_main)
     }
@@ -263,7 +284,6 @@ impl<'a> Review<'a> {
     pub(crate) fn reviewed_main(&self, on_main: impl Fn(&str) -> bool) -> Option<&'a str> {
         if self.signoff
             || self.seat.is_err()
-            || self.writer_family
             || self.event.body["verdict"] != "clean"
             || !self.delta_covered(on_main)
         {
@@ -274,7 +294,7 @@ impl<'a> Review<'a> {
 
     pub(crate) fn base(&self) -> Option<&'a str> {
         self.seat.as_ref().ok()?;
-        if self.writer_family || self.event.body["verdict"] != "clean" {
+        if self.event.body["verdict"] != "clean" {
             return None;
         }
         self.event.body["review_base"]
@@ -351,40 +371,27 @@ pub(crate) fn reviews<'a>(
             }
         }
         // Deduplicate against earlier visits before discarding their credit.
-        if m.place.seq <= after {
-            continue;
-        }
+        let past = m.place.seq <= after;
         if signoff && seat.as_ref().is_ok_and(|key| writers.seats.contains(key)) {
             continue;
         }
-        if revoked {
+        if past || revoked {
             if let Ok(seat) = seat
                 && m.body["verdict"] == "clean"
             {
-                let slot = if signoff {
-                    &mut reviews.excluded.signoff
+                let why = if revoked {
+                    format!("revoked bridge identity {}", m.env.sender)
                 } else {
-                    &mut reviews.excluded.receipt
+                    earlier(after)
                 };
-                *slot = Some(Refusal {
-                    seq: m.place.seq,
-                    seat,
-                    why: format!("revoked bridge identity {}", m.env.sender),
-                });
+                reviews.excluded.note(signoff, m.place.seq, seat, why);
             }
             continue;
         }
-        // The lander requires independence even when a policy stage omits
-        // family_not_in. Keep the original for the missing-review diagnostic.
-        let writer_family = !signoff
-            && m.body["family"]
-                .as_str()
-                .is_some_and(|f| writers.families.contains(f));
         reviews.eligible.push(Review {
             event: m,
             signoff,
             seat,
-            writer_family,
         });
     }
     Ok(reviews)
@@ -401,12 +408,22 @@ impl<'a> Checked<'a> {
         )
     }
 
+    /// Whether a family that wrote the change gave this receipt.
+    fn by_writer_family(&self, r: &Receipt) -> bool {
+        let authors = self.change.authors.known();
+        authors.is_ok_and(|a| a.contains(&r.family))
+    }
+
     /// The last finding at this head that no later clean review answers. A
-    /// receipt that can earn no credit answers nothing.
-    pub(crate) fn unanswered_finding(&self) -> Option<u64> {
+    /// receipt that can earn no credit answers nothing: `writer_family` says
+    /// whether the policy gives any to a family that wrote the change.
+    pub(crate) fn unanswered_finding(&self, writer_family: bool) -> Option<u64> {
         let last = (*self.change.last_finding.known().ok()?)?;
         let answered = |r: &Receipt| {
-            r.verdict == "clean" && r.seq > last && matches!(r.proof, ProofFact::Proven { .. })
+            r.verdict == "clean"
+                && r.seq > last
+                && matches!(r.proof, ProofFact::Proven { .. })
+                && (writer_family || !self.by_writer_family(r))
         };
         (!self.receipts.iter().any(answered)).then_some(last)
     }
@@ -420,14 +437,21 @@ impl<'a> Checked<'a> {
             .then(|| format!("missing architect signoff at EVT {} ({})", r.seq, r.why))
     }
 
-    pub(crate) fn require_review(&self, mut review: Judgement) -> anyhow::Result<Judgement> {
+    /// `policy`: the document that gave `review`.
+    pub(crate) fn require_review(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        mut review: Judgement,
+    ) -> anyhow::Result<Judgement> {
         if let Outcome::Stage { refused, .. } = &mut review.outcome
             && let Some(reason) = &self.excluded.receipt
         {
             refused.push(reason.clone());
         }
-        if self.writer_conflict
-            && matches!(review.outcome, Outcome::Stage { .. })
+        let conflict =
+            |r: &Receipt| r.verdict == "clean" && r.authenticated() && self.by_writer_family(r);
+        if review.lacks_another_family(policy)
+            && self.receipts.iter().any(conflict)
             && let Fact::Known(authors) = &self.change.authors
         {
             return Err(WriterConflict {
@@ -496,7 +520,6 @@ impl<'a> Checked<'a> {
             .max();
         let mut signers = BTreeSet::new();
         let mut receipts = Vec::new();
-        let mut writer_conflict = false;
         for review in reviews.eligible {
             let m = review.event;
             let b = &m.body;
@@ -512,14 +535,6 @@ impl<'a> Checked<'a> {
             }
             let proof = match &result {
                 Err(e) => ProofFact::Refused((*e).into()),
-                Ok(_) if review.writer_family => {
-                    writer_conflict |= b["verdict"] == "clean";
-                    ProofFact::Refused(format!(
-                        "reviewer family {} is among writer families [{}]",
-                        text("family"),
-                        authors.join(", ")
-                    ))
-                }
                 Ok(_) if !proven => ProofFact::Refused("review base is not on main".into()),
                 Ok(_) => ProofFact::Proven {
                     kind: Proof::Bridge,
@@ -568,7 +583,6 @@ impl<'a> Checked<'a> {
             target: t,
             change,
             receipts,
-            writer_conflict,
             excluded: reviews.excluded,
         }
     }

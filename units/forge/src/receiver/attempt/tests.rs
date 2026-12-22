@@ -1,0 +1,184 @@
+use super::*;
+use hgl_ai_kit::testing::schema::Schemas;
+use serde_json::json;
+
+const FILES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+
+/// The examples of the contract `id` that are `kind`, by file name.
+fn examples(id: &str, kind: &str) -> Vec<(&'static str, Value)> {
+    let dir = format!("{id}.examples/{kind}/");
+    let found: Vec<_> = FILES
+        .iter()
+        .filter_map(|(path, data)| {
+            let (_, name) = path.split_once(&dir)?;
+            Some((name, serde_json::from_slice(data).unwrap()))
+        })
+        .collect();
+    assert!(!found.is_empty(), "no {kind} examples of {id}");
+    found
+}
+
+/// What the receiver writes, against the contract's schema.
+fn assert_stated(id: &str, value: &Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("{id}.schema.json");
+    let (_, schema) = FILES
+        .iter()
+        .find(|(path, _)| path.ends_with(&name))
+        .unwrap();
+    let file = dir.path().join(name);
+    std::fs::write(&file, schema).unwrap();
+    let wrong = Schemas::new(&[dir.path().into()]).validate(&file, value);
+    assert!(wrong.is_empty(), "{value}: {wrong:?}");
+}
+
+/// The attempt in a mark with this body, and the nonce that a refusal states.
+fn read(body: &Value) -> (Result<Attempt>, Option<String>) {
+    let mut nonce = None;
+    let message = format!("lander mark\n\n{body}\n");
+    let attempt = Attempt::read(&message, |n| nonce = Some(n.to_owned()));
+    (attempt, nonce)
+}
+
+#[test]
+fn an_attempt_is_read_as_the_contract_has_it() {
+    for (name, body) in examples("landing-attempt.v1", "ok") {
+        let attempt = read(&body).0.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert_eq!(attempt.nonce, body["nonce"], "{name}");
+        assert_stated("landing-attempt.v1", &json!(attempt));
+        let message = attempt.message().unwrap();
+        assert_eq!(Attempt::read(&message, |_| {}).unwrap(), attempt, "{name}");
+        let evidence = attempt.land.as_ref().map(|l| (l.by, l.evidence.as_ref()));
+        match (name, evidence) {
+            ("mark-alone.json", None) | ("override.json", Some((By::Override, None))) => {}
+            (_, Some((By::Rules, Some(e)))) => {
+                let places = body["land"]["evidence"]["hub"].as_array().unwrap();
+                for (bound, place) in e.hub.iter().zip(places) {
+                    let made: chrono::DateTime<chrono::Utc> =
+                        serde_json::from_value(place["created"].clone()).unwrap();
+                    assert_eq!(
+                        (&bound.created, bound.after),
+                        (&made, place["after"].as_u64().unwrap())
+                    );
+                }
+                assert_eq!(e.hub.len(), places.len());
+                assert_eq!(e.issues.is_empty(), name == "no-issues.json");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    for (name, body) in examples("landing-attempt.v1", "bad") {
+        let (attempt, nonce) = read(&body);
+        assert!(attempt.is_err(), "{name}");
+        // The lander finds its attempt by it, whatever else is wrong.
+        assert_eq!(nonce.as_deref(), body["nonce"].as_str(), "{name}");
+    }
+}
+
+/// A newer lander adds a field: that is no reason to refuse. What must be
+/// enforced has another version.
+#[test]
+fn an_unknown_field_is_ignored_and_an_unknown_version_is_not() {
+    let (_, body) = examples("landing-attempt.v1", "ok")
+        .into_iter()
+        .find(|(name, _)| *name == "rules.json")
+        .unwrap();
+    let plain = read(&body).0.unwrap();
+    for at in ["", "/land", "/land/evidence", "/land/evidence/hub/0"] {
+        let mut more = body.clone();
+        more.pointer_mut(at).unwrap()["later"] = json!({"a": 1});
+        assert_eq!(read(&more).0.unwrap(), plain, "{at}");
+    }
+    let mut next = body.clone();
+    next["v"] = json!(2);
+    next["land"] = json!("another shape");
+    let (attempt, nonce) = read(&next);
+    let why = attempt.unwrap_err().to_string();
+    assert!(why.contains("does not know the version"), "{why}");
+    assert_eq!(nonce.as_deref(), body["nonce"].as_str());
+    // One that no refusal could state.
+    for bad in [json!(""), json!("n".repeat(129)), json!(7)] {
+        next["nonce"] = bad;
+        assert_eq!(read(&next).1, None);
+    }
+}
+
+#[test]
+fn a_question_is_read_as_the_contract_has_it() {
+    let ask = |v: &Value| {
+        question(v["ref"].as_str().unwrap(), |key| {
+            Some(v["options"][key].as_str()?.to_owned())
+        })
+    };
+    for (name, value) in examples("receiver-question.v1", "ok") {
+        let want = match name {
+            "identity-alone.json" => None,
+            "pr-alone.json" => Some((12, vec![])),
+            _ => Some((12, vec![7, 9])),
+        };
+        assert_eq!(ask(&value).unwrap(), want, "{name}");
+    }
+    for (name, value) in examples("receiver-question.v1", "bad") {
+        assert!(ask(&value).is_err(), "{name}");
+    }
+    for (key, text) in [
+        ("hgl-pr", ""),
+        ("hgl-pr", "0"),
+        ("hgl-pr", "+12"),
+        ("hgl-issues", "7,"),
+        ("hgl-issues", "07"),
+    ] {
+        let mut value = json!({"ref": "refs/lander/probe/q", "options": {"hgl-pr": "12"}});
+        value["options"][key] = json!(text);
+        assert!(ask(&value).is_err(), "{key}={text}");
+    }
+    for id in ["", "a/b", "a.b"] {
+        assert!(ask(&json!({"ref": format!("refs/lander/probe/{id}")})).is_err());
+    }
+}
+
+#[test]
+fn an_answer_is_what_the_contract_has() {
+    for (name, value) in examples("receiver-answer.v1", "ok") {
+        let answer: Answer = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(json!(answer), value, "{name}");
+    }
+    for (name, value) in examples("receiver-answer.v1", "bad") {
+        assert!(serde_json::from_value::<Answer>(value).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_refusal_states_the_nonce_and_the_place_that_the_hub_passed() {
+    let id = "receiver-refusal.v1";
+    for (name, value) in examples(id, "ok") {
+        let refusal: Refusal = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(json!(refusal), value, "{name}");
+        // From the error, through the process that keeps the locks.
+        let err = match refusal.hub.clone() {
+            Some(passed) => anyhow::Error::from(passed),
+            None => anyhow::anyhow!("{}", refusal.reason),
+        };
+        let stated = Refusal::of(&err).stated(refusal.nonce.as_ref());
+        assert_eq!(stated, refusal, "{name}");
+        let told = serde_json::to_string(&Refusal::of(&err)).unwrap();
+        let told: Refusal = serde_json::from_str(&told).unwrap();
+        let again = Refusal::of(&told.again().unwrap_err()).stated(refusal.nonce.as_ref());
+        assert_eq!((again.nonce, again.hub), (refusal.nonce, refusal.hub));
+        assert!(again.reason.ends_with(&refusal.reason), "{name}");
+        assert_stated(id, &json!(stated));
+    }
+    let passed = Passed {
+        stream: "EVT".into(),
+        subject: "evt.builder.>".into(),
+        after: 1,
+        found: 2,
+    };
+    // `bad/hub-without-nonce`: not a line that the receiver can write.
+    let alone = Refusal::of(&passed.into()).stated(None);
+    assert_eq!(alone.hub, None);
+    assert_stated(id, &json!(alone));
+    let lines = anyhow::anyhow!("git failed: a\nb").context("not \"read\"");
+    let line = serde_json::to_string(&Refusal::of(&lines)).unwrap();
+    assert!(!line.contains('\n'), "{line}");
+}
