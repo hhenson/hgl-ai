@@ -66,8 +66,10 @@ async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
         .await?
         .filter(|d| d.value["withdrawn"] != true)
         .context("no such document")?;
-    let unit_part = name.starts_with("unit.") && name.split('.').count() == 3;
-    let root = if unit_part || (name.starts_with("timeline.") && name.split('.').count() == 4) {
+    let names = name.split('.').count();
+    let unit_part = name.starts_with("unit.") && names == 3;
+    let task_part = (name.starts_with("timeline.") || name.starts_with("thread.")) && names == 4;
+    let root = if unit_part || task_part {
         let (root, n) = name.rsplit_once('.').unwrap();
         let first = hub
             .doc_get(&format!("doc.state.{root}"))

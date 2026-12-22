@@ -483,6 +483,54 @@ async fn deleting_a_comment_clears_the_obsolete_thread_part() {
     let old = get(&c, "thread.demo.17.2").await;
     assert!(old.get("comments").is_none());
     assert_eq!(old["folded"]["place"], 4);
+    assert_eq!(old["withdrawn"], true);
+}
+
+#[tokio::test]
+async fn state_get_reads_only_the_parts_a_thread_still_has() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut v = example("evt.forge.comment.v1", "created-with-text");
+    v["body"]["body"] = json!("a".repeat(256 * 1024));
+    for seq in 1..=3 {
+        v["body"]["comment"] = json!(seq);
+        apply(&p, &c, v.clone(), seq).await;
+    }
+    let read = async |key: &str| {
+        let args = ["state", "get", key].map(String::from);
+        command::run(c.hub.as_ref(), &args).await
+    };
+    let part = "thread.demo.17.2";
+    let live = get(&c, part).await;
+    assert!(read(part).await.is_ok());
+    v["body"] = json!({"kind":"comment-deleted","number":17,"comment":3});
+    apply(&p, &c, v, 4).await;
+    let e = read(part).await.unwrap_err();
+    assert_eq!(e.to_string(), "no such document");
+    // A part an older projector left behind has no withdrawn mark.
+    let key = "doc.state.thread.demo.17.2";
+    let retired = c.hub.doc_get(key).await.unwrap().unwrap().revision;
+    c.hub.doc_update(key, live, retired).await.unwrap();
+    let e = read(part).await.unwrap_err();
+    assert_eq!(e.to_string(), "no such part");
+    assert!(read("thread.demo.17").await.is_ok());
+}
+
+#[tokio::test]
+async fn an_item_larger_than_a_part_leaves_no_empty_part_before_it() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut v = example("evt.forge.comment.v1", "created-with-text");
+    // Each control character takes six bytes once it is written as JSON.
+    v["body"]["body"] = json!("\u{1}".repeat(256 * 1024));
+    for seq in 1..=2 {
+        v["body"]["comment"] = json!(seq);
+        apply(&p, &c, v.clone(), seq).await;
+    }
+    let first = get(&c, "thread.demo.17").await;
+    assert_eq!(first["parts"], 2);
+    assert_eq!(first["comments"][0]["id"], 1);
+    assert_eq!(get(&c, "thread.demo.17.2").await["comments"][0]["id"], 2);
 }
 
 #[tokio::test]
