@@ -45,9 +45,10 @@ The agent rechecks the reserved unit's entire gate before and after staging.
 The reservation records a digest of the builds, runs and reuse chains in that
 proof. Unrelated landings do not invalidate it.
 A pass counts only with the full recipe behind it, in each record of a reuse
-chain. At least one step ran, and each ran whole. A step can be skipped only
-by its trigger, the landed recipe or the signed `without`. A build whose
-files the builder removed proves nothing.
+chain. At least one step ran, and each ran whole. Only a build can skip a step,
+by its trigger, the landed recipe or the signed `without`. An artifact runs the
+steps for `main`, so it cannot use work that skipped one. Release tests with a
+skipped step prove nothing, nor does a build whose files the builder removed.
 An incoming signed order needs that proof for the specified
 build on the target host's platform, which must be in the landing.
 The gate may cover more platforms than the unit can run on. Installation

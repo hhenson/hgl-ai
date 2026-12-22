@@ -301,6 +301,7 @@ impl Deploy {
             let request = f.request.clone();
             let moved = r.build == op.build;
             p.flight = None;
+            p.unprovided.clear();
             if !moved {
                 if let Some(id) = request {
                     let why = r.reason.as_deref().unwrap_or("the roll failed");
@@ -314,7 +315,6 @@ impl Deploy {
             }
         }
         p.close_requests(&hosts, h.clock().now());
-        p.unprovided.clear();
         let mut selected = proof.refresh_waits(p).await;
         let mut stalled = None;
         let mut proofs = Map::new();
@@ -506,6 +506,7 @@ impl Deploy {
                     continue;
                 }
                 pending = true;
+                let mut unprovided = Set::new();
                 let op = Operation {
                     unit: unit.clone(),
                     version: version.clone(),
@@ -517,12 +518,7 @@ impl Deploy {
                     let judged = allowed(&op, r, &rules, &stamp(h))
                         .and_then(|_| proof.compatible(&op, &hosts, p));
                     match judged {
-                        Ok(contracts) if contracts.is_empty() => {}
-                        Ok(contracts) => {
-                            let version = version.clone();
-                            p.unprovided
-                                .insert(unit.clone(), Unprovided { version, contracts });
-                        }
+                        Ok(contracts) => unprovided = contracts,
                         Err(e) => {
                             p.stalled.insert(unit.clone(), e.to_string());
                             if started {
@@ -568,6 +564,10 @@ impl Deploy {
                     proof: fingerprint,
                 });
                 p.orders = orders;
+                if !unprovided.is_empty() {
+                    let contracts = unprovided;
+                    p.unprovided.insert(unit, Unprovided { version, contracts });
+                }
                 if let Some(ask) = req.and_then(|(id, _)| p.asks.get_mut(id)) {
                     ask.since = stamp(h);
                 }

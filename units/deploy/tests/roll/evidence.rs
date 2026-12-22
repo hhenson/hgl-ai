@@ -25,13 +25,19 @@ fn shape(doc: &mut Value, how: &str) {
             rows[last]["status"] = json!("skipped");
             rows[last]["reason"] = json!("iteration build has no comparison base");
         }
-        "trigger" => {
+        "main-only" | "main-release-only" | "release-only" | "trigger-mismatch" => {
             rows[last]["status"] = json!("skipped");
-            rows[last]["trigger_skip"] = json!("main-release-only");
+            rows[last]["trigger_skip"] = json!(how);
         }
         "landed-recipe" => {
             rows[last]["status"] = json!("skipped");
             rows[last]["reason"] = json!("left out by the landed recipe");
+        }
+        "without" => {
+            rows[last]["status"] = json!("skipped");
+            rows[last]["reason"] = json!("left out by the override (without)");
+            let name = rows[last]["name"].clone();
+            doc["without"] = name;
         }
         "full" => {
             for row in rows.iter_mut() {
@@ -72,7 +78,24 @@ async fn a_pass_without_the_whole_recipe_behind_it_is_no_proof() {
             "narrowed",
             "unexplained",
             "no-base",
+            // An artifact runs the steps for `main`, and release tests have
+            // no row for a step that they leave out.
+            "main-only",
+            "main-release-only",
+            "release-only",
+            "trigger-mismatch",
+            "landed-recipe",
+            "without",
         ] {
+            // Only a build can say that its recipe or trigger has no such step.
+            if builder
+                && matches!(
+                    how,
+                    "release-only" | "trigger-mismatch" | "landed-recipe" | "without"
+                )
+            {
+                continue;
+            }
             for link in [false, true] {
                 // The events of an artifact and of a release run have no
                 // changed paths. The work that either one states can.
@@ -102,17 +125,16 @@ async fn a_pass_without_the_whole_recipe_behind_it_is_no_proof() {
 
 #[tokio::test(start_paused = true)]
 async fn a_full_recipe_with_its_own_skips_rolls_to_the_end() {
-    for how in ["trigger", "landed-recipe", "full"] {
+    for how in ["release-only", "trigger-mismatch", "landed-recipe", "full"] {
         for link in [false, true] {
             let (f, running) = memory().await;
             f.seed_builder().await;
-            let (mut build, mut run) = if link {
+            let (mut build, run) = if link {
                 reused(&f, true, |doc| shape(doc, how)).await
             } else {
                 fresh_pair(&f).await
             };
             shape(&mut build, how);
-            shape(&mut run, how);
             f.result(build).await;
             f.result(run).await;
             let p = f.tick().await;
@@ -129,6 +151,39 @@ async fn a_full_recipe_with_its_own_skips_rolls_to_the_end() {
             assert!(p.flight.is_none(), "{how} link={link}");
             running.stop().await.unwrap();
         }
+    }
+}
+
+// A gate has no steps for `main`. The builder states its work for an artifact
+// only where both leave out the same steps.
+#[tokio::test(start_paused = true)]
+async fn the_work_of_a_gate_proves_an_artifact_that_has_the_same_steps() {
+    for (how, same) in [
+        ("release-only", true),
+        ("trigger-mismatch", true),
+        ("main-only", false),
+        ("main-release-only", false),
+    ] {
+        let (f, running) = memory().await;
+        f.seed_builder().await;
+        let (mut build, run) = reused(&f, true, |gate| {
+            gate["purpose"] = json!("gate");
+            gate.as_object_mut().unwrap().remove("version");
+            shape(gate, how);
+        })
+        .await;
+        if same {
+            shape(&mut build, how);
+        }
+        f.result(build).await;
+        f.result(run).await;
+        let p = f.tick().await;
+        assert_eq!(p.flight.is_some(), same, "{how} {:?}", p.blocked);
+        if !same {
+            let why = p.blocked.unwrap();
+            assert_eq!(why, format!("incomplete work at {SOURCE}"), "{how}");
+        }
+        running.stop().await.unwrap();
     }
 }
 

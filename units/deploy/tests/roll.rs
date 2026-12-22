@@ -2259,20 +2259,22 @@ async fn a_pass_requires_complete_final_steps_in_both_records() {
                 doc["steps"] = json!([]);
             } else if status == "left-out" {
                 doc["steps"][n - 1]["status"] = json!("skipped");
-                doc["steps"][n - 1]["trigger_skip"] = json!("main-only");
+                doc["steps"][n - 1]["trigger_skip"] = json!("release-only");
             } else {
                 doc["steps"][n - 1]["status"] = json!(status);
             }
             f.result(build).await;
             f.result(run).await;
             let p = f.tick().await;
+            // Only a build has a row for a step that its trigger leaves out.
+            let whole = builder && status == "left-out";
             assert_eq!(
                 p.flight.is_some(),
-                status == "left-out",
+                whole,
                 "builder={builder} {status} {:?}",
                 p.blocked
             );
-            if status != "left-out" {
+            if !whole {
                 assert!(p.blocked.unwrap().contains("incomplete work"));
             }
             running.stop().await.unwrap();
@@ -2337,6 +2339,12 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
         gate["head"] = json!(OLD);
         gate["base_sha"] = json!("3333333333333333333333333333333333333333");
         gate.as_object_mut().unwrap().remove("version");
+        if !shared {
+            // A gate is whole without the steps for `main`.
+            let last = gate["steps"].as_array_mut().unwrap().last_mut().unwrap();
+            last["status"] = json!("skipped");
+            last["trigger_skip"] = json!("main-only");
+        }
         let mut source = f.work("tester", "run", RUN).await;
         let mut run = source.clone();
         gate["tree"] = source["tree"].clone();

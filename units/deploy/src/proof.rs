@@ -1059,8 +1059,10 @@ impl Proof<'_> {
                 .into());
             }
             ensure!(d["status"] == "pass", "{kind} {current} did not pass");
+            // An artifact needs all of its own steps in the work it reuses.
+            let artifact = first.as_ref().unwrap_or(&d)["purpose"] == "artifact";
             ensure!(
-                d["dirty"] != true && d["worktree"] != true && complete(&d),
+                d["dirty"] != true && d["worktree"] != true && complete(kind, artifact, &d),
                 "incomplete work at {current}"
             );
             if kind == "tester" {
@@ -1656,19 +1658,28 @@ const LEFT_OUT: &str = "left out by the landed recipe";
 
 /// Every step of the full recipe ran whole, by the builder's own rule
 /// (`Summary::ran_full`). Only its trigger, the landed recipe or the
-/// override that the record names can leave one out.
-fn complete(d: &Value) -> bool {
+/// override that the record names can leave a build's step out. The tester
+/// has no row for a step that it does not run.
+fn complete(kind: &str, artifact: bool, d: &Value) -> bool {
     let ran = |row: &Value| {
         row["status"] == "pass"
             && row["trigger_skip"].is_null()
             && (row["selection"].is_null()
                 || matches!(string(&row["selection"]), "full" | "nightly"))
     };
+    // An artifact runs as the full build of `main`, which has every step for
+    // `main`. A gate or Ready build does not.
+    let excluded = |row: &Value| match string(&row["trigger_skip"]) {
+        "main-only" | "main-release-only" => !artifact,
+        "release-only" | "trigger-mismatch" => true,
+        _ => false,
+    };
     let left_out = |row: &Value| {
-        row["status"] == "skipped"
+        kind == "builder"
+            && row["status"] == "skipped"
             && row["selection"].is_null()
-            && (!row["trigger_skip"].is_null()
-                || row["reason"] == LEFT_OUT
+            && (excluded(row)
+                || row["trigger_skip"].is_null() && row["reason"] == LEFT_OUT
                 || (row["name"].is_string() && row["name"] == d["without"]))
     };
     d["steps"].as_array().is_some_and(|rows| {

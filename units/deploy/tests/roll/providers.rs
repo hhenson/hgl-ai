@@ -136,3 +136,48 @@ async fn a_shared_contract_is_neither_missing_nor_named() {
     assert!(set(&f).await["unprovided"].is_null());
     running.stop().await.unwrap();
 }
+
+// The entry is about the roll under way. A host that cannot take one has none.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_is_not_idle_names_no_contract() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    declare(&f, &[(MAIN, "builder", "consumes")]);
+    f.pin(&["deploy"]).await;
+    change(&f, |host| host["blocked"] = json!("no space")).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert!(p.blocked.unwrap().contains("not idle"));
+    assert!(set(&f).await["unprovided"].is_null());
+    change(&f, |host| {
+        host.as_object_mut().unwrap().remove("blocked");
+    })
+    .await;
+    assert!(f.tick().await.flight.is_some());
+    assert_eq!(
+        set(&f).await["unprovided"]["builder"]["contracts"],
+        json!([NEED])
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_roll_takes_its_contracts_with_it() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    declare(&f, &[(MAIN, "builder", "consumes")]);
+    f.pin(&["deploy"]).await;
+    let p = f.tick().await;
+    assert!(set(&f).await["unprovided"]["builder"].is_object());
+    let failing = Fake::new(true);
+    let ((), pin) = tokio::join!(
+        async { f.apply(&p, &failing).await.unwrap() },
+        f.answer("rules", "req.rules.set", json!({"changed":1}))
+    );
+    assert_eq!(pin.body["key"], "pins.builder");
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert!(p.blocked.is_some());
+    assert!(set(&f).await["unprovided"].is_null());
+    running.stop().await.unwrap();
+}
