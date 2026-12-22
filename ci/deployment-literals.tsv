@@ -388,7 +388,7 @@ recipes/hgl-compiler.toml	~/sdk/hgraph-deps	1	deployment	Artifact/image source o
 recipes/hgl_core.toml	HowardHinnant	1	provenance	Upstream owner of the SHA-256 pinned date 3.0.4 archive for offline SDK provisioning (#2034)
 recipes/hgl_core.toml	codeload.github.com	1	provenance	Upstream archive host of the SHA-256 pinned date 3.0.4 source for offline SDK provisioning (#2034)
 recipes/hgl_core.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgl_core.toml	hgl_core	9	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
+recipes/hgl_core.toml	hgl_core	7	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 recipes/hgl_core.toml	hgraph	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl_std.toml	HowardHinnant	1	provenance	Upstream owner of the SHA-256 pinned date 3.0.4 archive for offline SDK provisioning (#2034)
 recipes/hgl_std.toml	codeload.github.com	1	provenance	Upstream archive host of the SHA-256 pinned date 3.0.4 source for offline SDK provisioning (#2034)

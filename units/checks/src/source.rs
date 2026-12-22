@@ -15,6 +15,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use hgl_ai_kit::command::Ctx;
 use serde_json::Value;
+use tempfile::TempDir;
 
 use crate::{
     change::usable,
@@ -30,17 +31,27 @@ pub trait Source {
     fn read(&self, path: &str) -> Result<Option<String>>;
 }
 
-pub fn git_output(root: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
+fn command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root).args(args);
+    command
+}
+
+fn run(mut command: Command, args: &[&str]) -> Result<Output> {
+    command
         .output()
         .with_context(|| format!("git {}", args.join(" ")))
 }
 
+pub fn git_output(root: &Path, args: &[&str]) -> Result<Output> {
+    run(command(root, args), args)
+}
+
 pub fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let output = git_output(root, args)?;
+    text(git_output(root, args)?, args)
+}
+
+fn text(output: Output, args: &[&str]) -> Result<String> {
     if !output.status.success() {
         bail!(
             "git {}: {}",
@@ -49,6 +60,41 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Git on a checkout whose object store may be read-only, as in a builder's sandbox. What a
+/// command writes goes to a store of its own, which goes with this value.
+pub struct Replay<'a> {
+    root: &'a Path,
+    store: TempDir,
+}
+
+impl<'a> Replay<'a> {
+    pub fn new(root: &'a Path) -> Result<Self> {
+        let args = [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ];
+        let objects = git(root, &args)?;
+        let store = tempfile::tempdir().context("make an object store for git")?;
+        let info = store.path().join("info");
+        fs::create_dir(&info)
+            .and_then(|()| fs::write(info.join("alternates"), objects))
+            .with_context(|| format!("write {}", info.display()))?;
+        Ok(Self { root, store })
+    }
+
+    pub fn output(&self, args: &[&str]) -> Result<Output> {
+        let mut command = command(self.root, args);
+        command.env("GIT_OBJECT_DIRECTORY", self.store.path());
+        run(command, args)
+    }
+
+    pub fn git(&self, args: &[&str]) -> Result<String> {
+        text(self.output(args)?, args)
+    }
 }
 
 /// A file at a commit, or `None` where the commit has none. Absence is git's word, from

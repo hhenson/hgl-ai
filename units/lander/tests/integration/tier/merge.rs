@@ -1,0 +1,460 @@
+use super::*;
+
+async fn leaf(ws: &GitWorkspace, file: &str, content: &str) -> Result<String> {
+    let blob = ws
+        .run_checked(
+            &["hash-object", "-w", "--stdin"],
+            None,
+            Some(content.as_bytes()),
+        )
+        .await?;
+    let tree = ws
+        .run_checked(
+            &["mktree"],
+            None,
+            Some(format!("100644 blob {}\t{file}\n", blob.trim()).as_bytes()),
+        )
+        .await?;
+    Ok(tree.trim().to_owned())
+}
+
+async fn sibling(r: &Rig, rename: bool) -> Result<Staged> {
+    let ws = &r.primary;
+    let original = leaf(ws, "base.rs", "1\n2\n3\n4\n5\n6\n7\n8\n9\n").await?;
+    let edited = leaf(ws, "base.rs", "1\n2\n3\n4\n5\n6\n7\n8\nchanged\n").await?;
+    let base = directory(ws, &r.staged.main, "units", &original).await?;
+    let head = directory(ws, &base, "units", &edited).await?;
+    let main = if rename {
+        directory(ws, &base, "contracts", &original).await?
+    } else {
+        let extra = leaf(ws, "other.rs", "unrelated\n").await?;
+        let tree = ws
+            .run_checked(
+                &["mktree"],
+                None,
+                Some(
+                    format!("040000 tree {extra}\tcontracts\n040000 tree {original}\tunits\n")
+                        .as_bytes(),
+                ),
+            )
+            .await?;
+        ws.commit_tree(
+            tree.trim(),
+            &[&base],
+            "unrelated addition",
+            &CommitIdentity {
+                name: "test".into(),
+                email: "test@example.invalid".into(),
+            },
+            Time::UNIX_EPOCH,
+        )
+        .await?
+    };
+    ws.run_checked(&["update-ref", MAIN, &main], None, None)
+        .await?;
+    ws.run_checked(&["update-ref", "refs/pull/34/head", &head], None, None)
+        .await?;
+    ws.run_checked(&["update-ref", Remotes::TEST_SOURCE, &head], None, None)
+        .await?;
+    let stage = r.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+    let diff = async |from: &str, to: &str| {
+        r.remote
+            .ws
+            .run_checked(
+                &["diff", "--no-renames", "--name-status", from, to, "--"],
+                None,
+                None,
+            )
+            .await
+    };
+    assert_eq!(diff(&base, &head).await?, "M\tunits/base.rs\n");
+    assert_eq!(
+        diff(&main, &stage.merge).await?,
+        if rename {
+            "M\tcontracts/base.rs\n"
+        } else {
+            "M\tunits/base.rs\n"
+        }
+    );
+    Ok(stage)
+}
+
+async fn assess(r: &Rig, stage: &Staged, scope: &[&str], label: &str) -> Result<Assessment> {
+    let target = Target {
+        repo: "hgl-ai",
+        pr: stage.pr,
+        issue: 2385,
+        head: &stage.head,
+        main: &stage.main,
+    };
+    let mut log = events(target);
+    log[1].body["names"] = json!([label]);
+    log[2].body["files"] = json!(["units/base.rs"]);
+    log[3].body["unresolved"] = json!(0);
+    let file = tempfile::NamedTempFile::new()?;
+    fs::write(
+        file.path(),
+        r#"
+[landing]
+overriders = []
+[github.gate.hgl-ai]
+tier3_paths = ["contracts/"]
+signoff_paths = ["contracts/"]
+owner_bar = true
+tiers.2.review_receipt = false
+tiers.3.review_receipt = true
+"#,
+    )?;
+    r.remote
+        .landing_tier(target, &r.mark, &log, file.path(), scope, async || Ok(4))
+        .await
+}
+
+#[tokio::test]
+async fn main_renames_the_edited_file_across_the_assignment_boundary() -> Result<()> {
+    let r = Rig::new().await?;
+    let stage = sibling(&r, true).await?;
+    for scope in [["units/"], ["contracts/"]] {
+        assert!(
+            assess(&r, &stage, &scope, "tier-2")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("outside landing path scope")
+        );
+    }
+    let both = ["units/", "contracts/"];
+    assert!(
+        assess(&r, &stage, &both, "tier-2")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("minimum 3")
+    );
+    assert_eq!(
+        assess(&r, &stage, &both, "tier-3").await?,
+        Assessment {
+            tier: 3,
+            review_receipt: true,
+            bar: Some(Bar::Architect)
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrelated_main_paths_do_not_raise_the_tier_or_expand_scope() -> Result<()> {
+    let r = Rig::new().await?;
+    let stage = sibling(&r, false).await?;
+    assert_eq!(
+        assess(&r, &stage, &["units/"], "tier-2").await?,
+        Assessment {
+            tier: 2,
+            review_receipt: false,
+            bar: None
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unproved_mirror_merge_cannot_supply_landing_paths() -> Result<()> {
+    let r = Rig::new().await?;
+    let stage = sibling(&r, false).await?;
+    let ws = &r.remote.ws;
+    let reference = "refs/landing/34";
+    let mut previous = stage.merge.clone();
+    // Matching tree with reversed parents, then matching parents with a
+    // different tree. Both objects exist locally and on the mirror.
+    for (main, head, tree) in [
+        (&stage.head, &stage.main, stage.tree.clone()),
+        (&stage.main, &stage.head, ws.tree_of(&stage.main).await?),
+    ] {
+        let wrong = ws
+            .commit_tree(
+                &tree,
+                &[main, head],
+                "mismatched merge",
+                &CommitIdentity {
+                    name: "test".into(),
+                    email: "test@example.invalid".into(),
+                },
+                Time::UNIX_EPOCH,
+            )
+            .await?;
+        ws.push_ref(&r.remote.mirror, &wrong, reference, Some(&previous))
+            .await?;
+        assert!(
+            assess(&r, &stage, &["units/"], "tier-2")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("staged merge changed")
+        );
+        previous = wrong;
+    }
+    ws.delete_ref(&r.remote.mirror, reference, &previous)
+        .await?;
+    assert!(
+        assess(&r, &stage, &["units/"], "tier-2")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("missing staged merge")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn carried_authors_still_exclude_a_review_when_main_has_the_base() -> Result<()> {
+    let mut r = Rig::new().await?;
+    r.staged = sibling(&r, false).await?;
+    let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
+    assert!(r.remote.ws.is_ancestor(&base, &r.staged.main).await?);
+    let (hub, _) = MemoryHub::scripted();
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h, "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    peers.events[2].body["files"] = json!(["units/base.rs"]);
+    let mut start = Message::decode(
+        include_bytes!(
+            "../../../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/started.json"
+        ),
+        Place::new("EVT", 5),
+    )
+    .unwrap();
+    start.body["start_head"] = json!(base);
+    start.body["carried"] = json!(base);
+    start.body["wrote"] = json!(["gemini"]);
+    let mut end = std::mem::replace(&mut peers.events[4], start);
+    end.place.seq = 10;
+    end.body["family"] = json!("claude");
+    end.body["start_head"] = json!(base);
+
+    // The start alone cannot cover the missing end. After late delivery
+    // both the original v2 writer and the completing family count.
+    for through in [9, 10] {
+        if through == 10 {
+            peers.events.push(end.clone());
+        }
+        let mut gate = peers.gate();
+        gate.scope = &["units/"];
+        let error = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(through),
+            )
+            .await
+            .unwrap_err();
+        if through == 9 {
+            assert_eq!(error.to_string(), base);
+        } else {
+            let conflict = error
+                .downcast_ref::<hgl_ai_lander::evidence::WriterConflict>()
+                .unwrap();
+            assert_eq!(json!(conflict), json!({"wrote":["claude","gemini"]}));
+        }
+        assert!(journal.record().is_none());
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() -> Result<()> {
+    for delta in [false, true] {
+        let mut r = Rig::new().await?;
+        let outside = r.staged.head.clone();
+        r.staged = sibling(&r, false).await?;
+        let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
+        assert_ne!(base, r.staged.main);
+        assert!(r.remote.ws.commit_exists(&outside).await?);
+        assert!(!r.remote.ws.is_ancestor(&outside, &r.staged.main).await?);
+
+        let (hub, _) = MemoryHub::scripted();
+        let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+        let mut policy: Value = serde_json::from_str(DEC14)?;
+        if delta {
+            policy["review"]["rule"][0]["path"][0]["stage"][0]["carry"] = json!(["delta"]);
+        }
+        hub.connect("rules")
+            .doc_create("doc.rules.rules", policy)
+            .await?;
+        let h = Arc::new(hub.connect("lander"));
+        let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+        journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+        peers.events[2].body["files"] = json!(["units/base.rs"]);
+        let (index, field) = if delta {
+            (5, "review_base")
+        } else {
+            // The required task and worker seat identify this writer even
+            // without the optional envelope about. Git must prove its root.
+            peers.events[4].env.about = None;
+            (4, "start_head")
+        };
+        peers.events[index].body[field] = json!(outside);
+        let mut gate = peers.gate();
+        gate.scope = &["units/"];
+        let err = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(9),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(if delta {
+                "review base is not on main"
+            } else {
+                &outside
+            }),
+            "{err}"
+        );
+        assert!(journal.record().is_none());
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        peers.events[index].body[field] = json!(base);
+        let mut gate = peers.gate();
+        gate.scope = &["units/"];
+        journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(9),
+            )
+            .await?;
+        let id = journal.record().unwrap().landed_id();
+        journal.finish(&r.remote).await?;
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
+        let event = h.fetch(&id).await?.unwrap();
+        assert_eq!(
+            event.body["review"]["stages"][0]["carry"],
+            if delta { "delta" } else { "exact" }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<()> {
+    let mut r = Rig::new().await?;
+    let outside = r.staged.head.clone();
+    r.staged = sibling(&r, false).await?;
+    let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
+    let (hub, _) = MemoryHub::scripted();
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    let rules = hub.connect("rules");
+    let revision = rules
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+
+    peers.events[2].body["files"] = json!(["units/base.rs"]);
+    peers.events[4].body["start_head"] = json!(base);
+    let reviewed = |m: &mut Message, main: &str| {
+        m.body["main"] = json!(main);
+        m.body["receipt_checkout"]["main"] = json!(main);
+    };
+    reviewed(&mut peers.events[5], &base);
+    let dispatch = async |journal: &mut Journal, peers: &Peers| {
+        let mut gate = peers.gate();
+        gate.scope = &["units/"];
+        journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(peers.events.len() as u64),
+            )
+            .await
+    };
+
+    // Dec 14 asks for current main even when the changes are disjoint.
+    let err = dispatch(&mut journal, &peers).await.unwrap_err();
+    assert!(err.to_string().contains("needs current"), "{err}");
+    rules
+        .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, revision)
+        .await?;
+    let mut carbon = peers.events[5].clone();
+    carbon.place.seq = 10;
+    carbon.env.id = "final".into();
+    carbon.env.account = Some("review-b".into());
+    carbon.env.model = Some("gemini-4-carbon".into());
+    carbon.body["model"] = json!("gemini-4-carbon");
+    carbon.body["reviewer"]["role"] = json!("review-final");
+    carbon.env.seat_parts = Some(serde_json::from_value(carbon.body["reviewer"].clone())?);
+    carbon.body["receipt_checkout"]["request"] = json!(21);
+    peers.events.push(carbon);
+
+    // Disjointness for one answer cannot establish it for the other.
+    for (index, stage) in [(5, "first"), (9, "final")] {
+        reviewed(&mut peers.events[index], &outside);
+        let err = dispatch(&mut journal, &peers)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("{stage} missing")) && err.contains("not on main"),
+            "{err}"
+        );
+        reviewed(&mut peers.events[index], &base);
+    }
+    let path = peers.settings.path();
+    let initial = fs::read_to_string(path)?;
+    fs::write(
+        path,
+        initial.replace(
+            "tier3_paths=[]",
+            "tier3_paths=[]\nglobal_paths=['contracts/']",
+        ),
+    )?;
+    let err = dispatch(&mut journal, &peers).await.unwrap_err();
+    assert!(
+        err.to_string().contains("main changed contracts/other.rs"),
+        "{err}"
+    );
+    assert!(journal.record().is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+
+    // Neither a writer-family receipt nor a mismatched stamp earns a
+    // Git comparison. Attempting to read this tree as a commit would fail.
+    for i in [11, 12] {
+        let mut invalid = peers.events[5].clone();
+        invalid.env.id = format!("invalid-{i}");
+        invalid.place.seq = i;
+        invalid.body["receipt_checkout"]["request"] = json!(i);
+        reviewed(&mut invalid, &r.staged.tree);
+        if i == 11 {
+            invalid.body["family"] = json!("gpt");
+        } else {
+            invalid.env.model = Some("mismatched".into());
+        }
+        peers.events.push(invalid);
+    }
+    fs::write(path, initial)?;
+    dispatch(&mut journal, &peers).await?;
+    let id = journal.record().unwrap().landed_id();
+    journal.finish(&r.remote).await?;
+    let landed = h.fetch(&id).await?.unwrap();
+    assert_eq!(landed.body["review"]["stages"][0]["seq"], 6);
+    assert_eq!(landed.body["review"]["stages"][1]["seq"], 10);
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
+    Ok(())
+}

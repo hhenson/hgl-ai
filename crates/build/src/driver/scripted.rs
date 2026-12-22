@@ -1732,7 +1732,7 @@ fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
     assert!(steps.iter().map(|s| s.name.as_str()).eq(names));
     assert_eq!(
         steps.iter().map(|s| s.memcap_bytes()).sum::<u64>(),
-        64 << 30
+        46 << 30
     );
     let groups: BTreeSet<_> = steps.iter().map(|s| s.cargo_group.as_deref()).collect();
     assert_eq!(groups.len(), names.len());

@@ -89,6 +89,28 @@ async fn a_unit_that_breaks_its_contracts_is_found() {
     assert!(all.contains("no contract evt.careless.said.v1"), "{all}");
 }
 
+/// What the player gives is input, also under the unit's own sender: a unit can consume
+/// a kind that it provides. The same message published by the unit is checked.
+#[tokio::test]
+async fn a_message_given_under_the_units_own_sender_is_input() {
+    let toml = unit_toml("name = \"feed\"\nconsumes = [\"evt.feed.say.v1\"]\n");
+    let unit = hgl_ai_kit::testing::player::UnitToml::load(&toml).unwrap();
+    let mut player = Player::new(&contracts()).unwrap();
+    let (ok, _) = player.contracts.examples("evt.feed.say.v1").unwrap();
+    let mut example = ok[0].value.clone();
+    example["env"]["sender"] = json!("feed");
+    player.give(&example, false).unwrap();
+    let findings = player.check_published(&unit);
+    assert!(findings.is_empty(), "{findings:?}");
+    let said = Draft::new("evt.feed.say", example["body"].clone()).id("own");
+    player.connect("feed").publish(said).await.unwrap();
+    let findings = player.check_published(&unit);
+    assert_eq!(
+        findings,
+        ["feed publishes evt.feed.say.v1, which unit.toml does not name"]
+    );
+}
+
 /// Keeps a record for itself, and one that another unit reads.
 struct Keeper;
 

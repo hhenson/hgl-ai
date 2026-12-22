@@ -9,7 +9,7 @@ use hgl_ai_proto::{
 use hgl_ai_proto::review_facts::{self, Carry, Fact, MainFact, Proof, ProofFact};
 
 use super::Model;
-use crate::land::check::Seats;
+use crate::land::check::{Compared, Seats};
 use crate::{Result, Settings};
 
 mod confirmation;
@@ -149,8 +149,8 @@ fn short(sha: &str) -> &str {
 /// and the head holds no commit main took since (so the merge base is the
 /// reviewed one).
 /// The forge answers from Git; the landing tree's builds are judged apart.
-pub(crate) async fn main_carries(
-    forge: &impl crate::forge::Forge,
+async fn main_carries(
+    (forge, compared): (&impl crate::forge::Forge, &Compared),
     repo: &str,
     head: &str,
     reviewed: &str,
@@ -172,7 +172,7 @@ pub(crate) async fn main_carries(
             hgl_ai_proto::redact::single_line(&crate::precheck::redact(&e.to_string()), 200)
         )))
     };
-    match forge.is_ancestor(repo, reviewed, main).await {
+    match compared.is_ancestor(forge, repo, reviewed, main).await {
         Ok(true) => {}
         Ok(false) => return Ok(Err(format!("{} is not on main", short(reviewed)))),
         Err(e) => return unread(e),
@@ -183,7 +183,7 @@ pub(crate) async fn main_carries(
     // reverted can leave no endpoint path yet undo reviewed lines.
     let mut ranges = Vec::new();
     for base in [reviewed, main] {
-        match forge.unlanded_commits(repo, base, head).await {
+        match compared.unlanded_commits(forge, repo, base, head).await {
             Ok(commits) => ranges.push(commits),
             Err(crate::Error::IncompleteComparison(_)) => {
                 return Ok(Err("commit history not known whole".into()));
@@ -198,7 +198,7 @@ pub(crate) async fn main_carries(
     }
     let mut lists = Vec::new();
     for (base, to) in [(main, head), (reviewed, main)] {
-        match forge.compare_files(repo, base, to).await {
+        match compared.files(forge, repo, base, to).await {
             Ok(files) => lists.push(files),
             Err(crate::Error::IncompleteComparison(_)) => {
                 return Ok(Err("file lists not known whole".into()));
@@ -227,7 +227,7 @@ pub(crate) async fn main_carries(
     // review, then y edited. The comparison shows a rename as a removal, so
     // a removal of a head path, or of a path in a head file's directory
     // (directory renames), is no proof (hgl-ai#2526).
-    let since_base = match forge.compare_changes(repo, head, main).await {
+    let since_base = match compared.changes(forge, repo, head, main).await {
         Ok(changes) => changes,
         Err(crate::Error::IncompleteComparison(_)) => {
             return Ok(Err("file lists not known whole".into()));
@@ -671,10 +671,12 @@ impl VerifiedReviews {
     /// unchanged rule. `verified` is what it gives for them, so the rule, its
     /// dispatch digest and the gate decide the same source. A copy that does
     /// not match its source is rejected on its own (`Checked::copies`).
+    ///
+    /// `compared`: the comparisons of this repository's commits already read.
     pub async fn check(
         bus: &Bus,
         s: &Settings,
-        forge: &impl crate::forge::Forge,
+        (forge, compared): (&impl crate::forge::Forge, &Compared),
         repo: &str,
         pr: u64,
         (head, main): (&str, &str),
@@ -748,8 +750,15 @@ impl VerifiedReviews {
                 MainFact::Current
             } else {
                 if !proven.contains_key(&reviewed) {
-                    let carry =
-                        Box::pin(main_carries(forge, repo, head, &reviewed, main, global)).await?;
+                    let carry = Box::pin(main_carries(
+                        (forge, compared),
+                        repo,
+                        head,
+                        &reviewed,
+                        main,
+                        global,
+                    ))
+                    .await?;
                     proven.insert(reviewed.clone(), carry);
                 }
                 match &proven[&reviewed] {

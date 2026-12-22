@@ -181,7 +181,7 @@ pub(crate) async fn main_merge(
 /// Land must use the same two provider comparisons as the gate, including
 /// their completeness limits, even when the scratch contains both trees.
 pub(crate) async fn landing_merge(
-    forge: &impl crate::forge::Forge,
+    (forge, compared): (&impl crate::forge::Forge, &crate::land::check::Compared),
     git: &Path,
     repo: &str,
     head: &str,
@@ -194,7 +194,7 @@ pub(crate) async fn landing_merge(
         return Ok(None);
     };
     if repo != RECEIPT_CARRY_REPO {
-        let (mine, theirs) = super::update_files(forge, repo, &merge.parent, main)
+        let (mine, theirs) = super::update_files((forge, compared), repo, &merge.parent, main)
             .await
             .map_err(|e| e.to_string())?;
         if moved_in(&mine, &theirs, global_paths).is_some() {
@@ -1492,9 +1492,17 @@ mod tests {
                     &json!({"files":theirs}).to_string(),
                 );
             let forge = crate::forge::for_repo(&gh, &settings, "alpha").unwrap();
-            let merge = landing_merge(&forge, &git, "alpha", &head, &main, &[], false)
-                .await
-                .unwrap();
+            let merge = landing_merge(
+                (&forge, &Default::default()),
+                &git,
+                "alpha",
+                &head,
+                &main,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
             assert_eq!(merge.is_some(), expected);
         }
     }

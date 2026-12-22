@@ -545,6 +545,16 @@ bridge. A dedicated controller user also qualifies when issued for that
 controller seat. Older entries without a recorded seat and unbound operator
 credentials supply no dedicated authority. For a distinct coordinator set
 `fleet.review_coordinator_user` to its registered coordinator user name.
+
+When the controller's bridge shares its configured host with another bridge,
+the host's seat user is the other bridge's. Set `fleet.review_controller_user`
+to the registered seat user that the controller's bridge signs as, in each
+profile that verifies reviews. The controller seat then resolves only to that
+user's key, plus a controller user issued for that seat. A missing, revoked or
+duplicate user supplies no key. Other seats keep their placement. Leave it
+unset when the controller's bridge signs as its host's user. Older binaries
+refuse the field, so upgrade before adding it and remove it before a rollback.
+
 Missing or ambiguous bindings block shared verification. Restricted intake
 and existing reviewer keys retain their own checks.
 
