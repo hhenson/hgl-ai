@@ -1015,7 +1015,7 @@ async fn an_original_gone_by_its_reread_keeps_an_unread_record() {
             Box::pin(crate::gate::policy::VerifiedReviews::check(
                 &r.lander,
                 &r.s,
-                &forge,
+                (&forge, &Default::default()),
                 "alpha",
                 7,
                 (&r.head, &r.fx.repos.base),
