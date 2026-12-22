@@ -701,7 +701,10 @@ impl Dispatch {
             main,
         });
         if let Some(ask) = &ask
-            && let Some(why) = j.row.routing.attention(ask, visit.as_ref())
+            && let dropped = visit
+                .as_ref()
+                .is_some_and(|v| !j.row.refusals.drops(v, task.issue).is_empty())
+            && let Some(why) = j.row.routing.attention(ask, visit.as_ref(), dropped)
         {
             review = Some(Intent::escalate(
                 ask.change,

@@ -1,5 +1,34 @@
-//! An operator's drop holds for its head, whenever it comes (#3308).
+//! An operator's drop holds for its head, whenever it comes (#3308) and
+//! whichever ask it ends (#3310).
 use super::*;
+use hgl_ai_kit::Clock;
+use std::sync::Mutex;
+
+/// The lander behind the kit's own request service: what it was given.
+#[derive(Clone, Default)]
+struct Lander(Arc<Mutex<Vec<String>>>);
+
+#[async_trait::async_trait]
+impl Unit for Lander {
+    async fn request(&self, _: &Ctx, m: &Message) -> Reply {
+        self.0.lock().unwrap().push(m.env.id.clone());
+        Reply::accepted()
+    }
+}
+
+impl Lander {
+    /// Up until it has settled this many requests.
+    async fn takes(&self, p: &Player, n: usize) {
+        let mut up = Service::new("lander", "v1", p.connect("lander"))
+            .boot(p.clock.now(), None)
+            .started(p.clock.now())
+            .start(self.clone())
+            .await
+            .unwrap();
+        up.wait(|s| s.settled.len() == n).await;
+        up.stop().await.unwrap();
+    }
+}
 
 /// The lander's record of the drop of this entry, asked for that task.
 fn drop_of(seq: u64, request: &str, issue: Option<u64>) -> Message {
@@ -248,4 +277,82 @@ async fn an_entry_made_after_the_drop_stands_and_is_never_renewed_here() {
     let step = &decisions(&p, "land")[0].env.id;
     assert_eq!(parked(&p)[0].body["supersedes"], json!(step));
     keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_late_reply_to_an_earlier_try_makes_no_second_ask() {
+    for (told_first, listed) in [(false, false), (false, true), (true, false)] {
+        // The first try gets no answer until its time is over.
+        let (mut p, unit, ctx, m) = unanswered().await;
+        let first = asked(&p)[0].env.id.clone();
+        let lander = Lander::default();
+        p.clock.advance(chrono::Duration::hours(1));
+        lander.takes(&p, 1).await;
+        let late = p.reply(&first).unwrap();
+        assert_eq!(late.body["reason"], "late: received after its until");
+        assert!(lander.0.lock().unwrap().is_empty());
+
+        // The hub no longer knows the id, and still has the late reply. The
+        // retry is a new message that the lander has not seen yet.
+        p.clock.advance(chrono::Duration::minutes(23 * 60 + 10));
+        let end = lands().handle(&keeping(&ctx, late), &m).await;
+        assert!(matches!(end, Handled::Stuck(_)), "{end:?}");
+        assert_eq!(asked(&p).len(), 2);
+        lander.takes(&p, 1).await;
+        assert_eq!(*lander.0.lock().unwrap(), std::slice::from_ref(&first));
+        if listed {
+            queue(&p, asked(&p).last()).await;
+            give(&ctx, &changed(8)).await;
+        }
+
+        // An operator drops it. Its event comes before or after our retry.
+        queue(&p, None).await;
+        let drop = on_34(drop_of(9, &first, Some(12)));
+        if told_first {
+            give(&ctx, &drop).await;
+        }
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        give(&ctx, &changed(10)).await;
+        give(&ctx, &drop).await;
+        for m in [m, changed(11), ready(12, HEAD, Some(34))] {
+            give(&ctx, &m).await;
+        }
+        assert!(asked(&p).iter().all(|a| a.env.id == first), "{told_first}");
+        assert_eq!(state(&ctx).await, "Dropped");
+        assert_eq!((decisions(&p, "land").len(), parked(&p).len()), (1, 1));
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_drop_that_our_own_ask_overtook_holds_and_goes_to_the_controller() {
+    for (known, again) in [(true, true), (true, false), (false, false)] {
+        // Our ask is in the queue when an earlier entry's drop comes.
+        let (mut p, unit, ctx, _a) = queued(carries).await;
+        let ours = asked(&p)[0].env.id.clone();
+        if known {
+            give(&ctx, &changed(42)).await;
+        }
+        give(&ctx, &drop_of(43, "console-ask", Some(12))).await;
+        give(&ctx, &changed(44)).await;
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), 1, "{known}");
+        assert!(said[0].body["reason"].as_str().unwrap().contains(&ours));
+        assert_eq!((state(&ctx).await, parked(&p).len()), (json!("Queued"), 0));
+        // However it leaves, nothing more is asked for this head.
+        queue(&p, None).await;
+        let end = if again {
+            drop_of(45, &ours, Some(12))
+        } else {
+            names(refusal(45, "unresolved", "BLOCKED", false), &ours)
+        };
+        for m in [end, ready(46, HEAD, Some(40)), changed(47)] {
+            give(&ctx, &m).await;
+        }
+        assert_eq!((asked(&p).len(), parked(&p).len()), (1, 1), "{again}");
+        assert_eq!(state(&ctx).await, "Dropped");
+        keeps_contracts(&mut p, &unit);
+    }
 }

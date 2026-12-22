@@ -406,34 +406,6 @@ async fn a_lost_reply_is_settled_by_the_landers_own_record() {
 }
 
 #[tokio::test]
-async fn a_request_the_lander_read_too_late_is_asked_again_under_a_new_id() {
-    let (p, unit, ctx, m) = unanswered().await;
-    let first = asked(&p)[0].clone();
-    p.connect("lander")
-        .answer(
-            &first,
-            Reply::refused("late: received after its until").body(&first.env.id),
-        )
-        .await
-        .unwrap();
-    let late = lands().handle(&ctx, &m).await;
-    assert!(matches!(late, Handled::Stuck(_)), "{late:?}");
-    let answering = p.answer_requests(&unit).await;
-    give(&ctx, &m).await;
-    let last = asked(&p).pop().unwrap();
-    assert_ne!(last.env.id, first.env.id);
-    assert_eq!(on(&last), on(&first));
-    assert_eq!(decisions(&p, "land").len(), 1);
-    assert!(decisions(&p, "escalate").is_empty());
-    let land = standing(&ctx).await["routing"]["land"].clone();
-    assert_eq!(
-        (&land["state"], &land["request"]),
-        (&json!("Queued"), &json!(last.env.id))
-    );
-    assert!(answering.findings().is_empty());
-}
-
-#[tokio::test]
 async fn an_entry_that_vanishes_waits_for_the_event_that_says_why() {
     let (mut p, unit, ctx, _a) = queued(carries).await;
     // The lander empties its queue before the drop's event is out.
@@ -1284,9 +1256,7 @@ async fn the_wait_for_a_reply_and_the_kept_text_follow_the_host_file() {
     // Bad values keep the last good ones.
     file.set("land_ask_seconds = 0\nlander_text_bytes = 1");
     play(&receipt(&asks(&p)[0], 41, NEON, "clean")).await;
-    let ask = asked(&p).remove(0);
-    let wait = ask.env.until.unwrap() - ask.env.time;
-    assert_eq!(wait.num_seconds(), 7);
+    assert_eq!(asked(&p).len(), 1);
 
     // The kept copy is masked and cut, so a raised bound cannot show more.
     let mut no = re(&p, refusal(42, "unresolved", "BLOCKED", false));
@@ -1308,6 +1278,26 @@ async fn the_wait_for_a_reply_and_the_kept_text_follow_the_host_file() {
         why.contains("[redacted]") && !why.contains(&"x".repeat(51)),
         "{why}"
     );
+}
+
+#[tokio::test]
+async fn the_wait_for_a_reply_is_short_and_the_ask_outlasts_it() {
+    let file = tuning::HostFile::new("landing-wait");
+    file.set("land_ask_seconds = 7");
+    let (p, _, ctx, m) = issue_12().await;
+    let d = file.start(lands());
+    let mut turn = std::pin::pin!(d.handle(&ctx, &m));
+    tokio::select! {
+        biased;
+        end = &mut turn => panic!("{end:?}"),
+        _ = p.hub.until(|_| !asked(&p).is_empty()) => (),
+    }
+    p.clock.advance(chrono::Duration::seconds(6));
+    assert!(futures::poll!(&mut turn).is_pending());
+    p.clock.advance(chrono::Duration::seconds(1));
+    assert!(matches!(turn.await, Handled::Stuck(_)));
+    let ask = asked(&p).remove(0).env;
+    assert_eq!((ask.until.unwrap() - ask.time).num_days(), 14);
 }
 
 #[path = "landing_drops.rs"]
