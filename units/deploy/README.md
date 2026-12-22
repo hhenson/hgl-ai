@@ -23,6 +23,29 @@ release pass for each exact artifact it packs on that platform, including
 older versions. Deploy status keeps the last admission failure per unit
 in `stalled` while other units roll.
 
+An event can come again, and `unskip` gives it at its first place, after
+later ones. The set keeps the place behind each version, build and run, and
+an event changes only what an earlier one left. The latest landing, what is
+wanted and what a release packs always follow from the places of the landings
+and of each unit's last roll by request. A late landing thus corrects the
+inputs of the releases that landed after it. It does not undo a later landing
+or roll. A copy of an event from a later place does not make its build, run or
+landing newer. In a set from an older service, no older event changes what is
+wanted: roll that version by request.
+
+A package must hold the versions of its release tree: of each unit the last one
+that landed before the release. The set can lack one that landed before it
+began, or all of them for a release from before an upgrade. Deploy then takes
+the version that the builder read from the tree and named in the package. The
+record of that exact artifact must name its own landing, and no landing that is
+known may disagree, also where it is only on another platform. A landing known
+from such a record alone counts for what a release packs. It is wanted only
+once its own event comes. Each proof checks this again, also the agent's. The
+packages of one release that roll together, or that an override names, hold one
+version of each unit. Otherwise the release stays in `stalled` with the reason.
+The input still needs a release verdict in the set. Where that event is gone,
+the tester's `fresh` override of the run gives a new one.
+
 The agent rechecks the reserved unit's entire gate before and after staging.
 The reservation records a digest of the builds, runs and reuse chains in that
 proof. Unrelated landings do not invalidate it.
@@ -70,7 +93,7 @@ of the host file:
 | `warn` | 0.5 | Health warns with `set-size` or `HOST-size` above this share of the hub's limit. |
 | `pressure` | 0.75 | Above this share the set is pruned after any event, not only at a tick. |
 | `retire`, `rest` | 0.375, 0.25 | Above `retire` a host report drops finished orders, down to `rest`. |
-| `attempts` | 8 | Newest attempts and newest passing ones kept per version and platform, and displaced runs per build. |
+| `attempts` | 8 | Newest attempts and newest passing ones kept per version and platform, displaced runs per build, and builds per unit with no known landing. |
 | `asks`, `overrides` | 64, 64 | Rolls that can wait, and the places more that an override has. |
 | `requests` | 512 | Unsigned request IDs remembered. An older request is refused. |
 | `signed` | 1024 | Signed orders from elsewhere, for good. |
@@ -90,19 +113,26 @@ restart. The set and each host report hold the figures in force under
 has `set-limits` and `HOST-limits`.
 
 Each tick, and each start of the service, drops from `doc.deploy.set` what no
-version in use needs. In use are the wanted version and the latest landed one,
+version in use needs. In use are the wanted version and the last two landed,
 each host's installed and prior versions, the target of a waiting roll or the
-flight, and every version that a package in use packs. Those keep their
-builds, runs, reuse and retry links, and `attempts` more. A roll to any other
-version, or of a unit with no landing in the set, is refused.
+flight, every version that a package in use packs, and the last two landed
+before a release in use. The second of two can still turn out to be the last,
+when `unskip` gives the first event of the other. All of those keep their
+builds, runs, reuse and retry links, and `attempts` more. The landing of a
+result can have been set aside, so `attempts` builds without one stay, too. A
+roll to any other version, or of a unit with no landing in the set, is refused.
 
-Dropped results leave a fence: a build or run that is unknown and no newer
-than one dropped at its place is ignored, with a warning in the log that
-names both. A signed order for such a build is refused. If the target host has
-no report, a fence of any platform refuses it. An order can name a build that
-is still to come: that build is taken at the order's own place, even if a
-fence passes it meanwhile. Deploy's own orders carry a sequence number, and
-are valid only as the flight.
+Dropped results leave a fence: a build or run that is unknown and no newer than
+one dropped at its place is ignored, with a warning in the log that names both.
+What was dropped also leaves its place in the event stream. A build, run or
+landing that `unskip` puts before that place counts no longer, as the dropped
+one came after it: `stalled` asks for a fresh build or run, or for a roll by
+request. A restart's late answer still counts while the rules ask for that
+restart. A signed order for such a build is refused. If the target host has no
+report, a fence of any platform refuses it. An order can name a build that is
+still to come: that build is taken at the order's own place, even if a fence
+passes it meanwhile. Deploy's own orders carry a sequence number, and are valid
+only as the flight.
 
 A host report keeps the outcome of each finished order, which refuses a copy
 of it. When it retires outcomes, the oldest sequence goes first. Orders without
@@ -121,6 +151,33 @@ After a rollback its agent still refuses every order whose outcome is in the
 report, but no longer those whose outcome was dropped. Its service can queue
 a late copy of a finished order as a new one, or take a dropped build or run
 again.
+
+A request ends with its roll or without it. One for a version that has not
+landed is refused at once, also a rollback to the version that install put
+there first. One that was taken ends without its roll when its build is
+replaced, when it names a wrong prior, when the roll fails or when it has
+waited too long for its proof or its host. The wait starts when deploy takes
+the request, and again after each host that moved to its version. A signed
+order or an override names its builds, so only a host that took one of those
+counts. The unit then goes back to the version that was wanted before, or to
+one that landed since, unless a host has moved for this request or another one
+for that version. A request also ends when a later landing or roll of its unit
+replaces its version before every host has it. `closed` in deploy status lists
+the last of these with the reason. Ask again to try again.
+
+`[deploy.requests]` in the service's host file has two more figures. The
+service reads them again on each tick:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `wait` | `"24h"` | How long a request can wait, above 0: a number with `s`, `m`, `h` or `d`. |
+| `closed` | `32` | How many ended requests deploy status lists. The oldest go sooner if the set comes to `pressure`. |
+
+`requests` in deploy status shows the values in force. If the file or a value
+is bad, both last good values stay and `settings_error` says why. They stay
+over a restart, too, if the rest of the host file still loads: the service
+does not start with a missing or broken file. A setting that is left out has
+its default.
 
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its

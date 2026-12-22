@@ -159,7 +159,7 @@ impl Deploy {
         (mut p, rev): (Plan, Revision),
         roll: Roll,
     ) -> Result<()> {
-        if p.take_request(&m.env.id, utc_stamp(m.env.time), roll)? {
+        if p.take_request(&m.env.id, utc_stamp(m.env.time), stamp(h), roll)? {
             p.save(h, rev).await?;
         }
         Ok(())
@@ -241,17 +241,16 @@ impl Deploy {
         // The save below stores the limits, once there is room for them.
         let (mut p, rev) = Plan::load(h).await?;
         let limits = p.limits.refresh(self.options.file.as_deref());
-        if m.place.seq <= p.seq {
-            if limits {
-                p.save(h, rev).await?;
-            }
-            return Ok(());
-        }
+        // The kit gives an event again after a lost acknowledgement, and at
+        // its old place after `unskip`. Only `ingest` can tell them apart.
+        let before = (!limits && m.place.seq <= p.seq).then(|| json!(p));
+        let round = p.next_tick(m);
         p.restore_attempts(h, &self.options.repo).await?;
         p.ingest(m, &self.options.repo);
-        if m.env.kind == "evt.scheduler.tick"
-            && let Err(e) = self.round(h, &mut p).await
-        {
+        if before.is_some_and(|before| before == json!(p)) {
+            return Ok(());
+        }
+        if round && let Err(e) = self.round(h, &mut p).await {
             if let Some(r) = e.downcast_ref::<Replaced>() {
                 r.recover(&mut p);
             }
@@ -263,6 +262,9 @@ impl Deploy {
     }
 
     async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
+        if let Some(path) = &self.options.file {
+            p.take_settings(path);
+        }
         let proof = self.proof(h);
         p.last_round = stamp(h);
         let mut hosts = Map::new();
@@ -296,21 +298,21 @@ impl Deploy {
             if r.completed.as_deref() != Some(f.id()) {
                 return Ok(());
             }
-            if let Some(id) = &f.request
-                && p.asks.get(id).is_some_and(|r| r.signed.is_some())
-            {
-                p.asks.remove(id);
-            }
-            if r.build != op.build {
-                if let Some(id) = &f.request {
-                    p.asks.remove(id);
+            let request = f.request.clone();
+            let op = op.clone();
+            let moved = r.build == op.build;
+            p.flight = None;
+            if !moved {
+                if let Some(id) = request {
+                    let why = r.reason.as_deref().unwrap_or("the roll failed");
+                    p.close(&id, why, &stamp(h));
                 }
-                p.blocked = r.reason.clone();
-                p.flight = None;
+                p.blocked.clone_from(&r.reason);
                 return Ok(());
             }
-            p.flight = None;
+            p.rolled(&op, request.as_deref(), &hosts, &stamp(h));
         }
+        p.close_requests(h.clock().now());
         let mut selected = proof.refresh_waits(p).await;
         let mut stalled = None;
         let mut proofs = Map::new();
@@ -380,10 +382,11 @@ impl Deploy {
                         .context("unknown signed host or unit")?;
                     let (_, artifact) =
                         p.artifact(&op.unit, &op.version, &host.platform, Some(&op.build))?;
-                    ensure!(
-                        artifact.without.is_empty(),
-                        "marked build requires override"
-                    );
+                    if !artifact.without.is_empty() {
+                        let reason = "marked build requires override";
+                        p.close(id, reason, &stamp(h));
+                        bail!(reason);
+                    }
                 }
                 if hosts
                     .iter()
@@ -398,11 +401,12 @@ impl Deploy {
                         })
                     })
                 {
-                    p.asks.remove(id);
-                    bail!("wrong prior version");
+                    let reason = "wrong prior version";
+                    p.close(id, reason, &stamp(h));
+                    bail!(reason);
                 }
-                if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
-                    p.wanted.insert(r.unit.clone(), r.version.clone());
+                if signed_target.is_none() {
+                    p.set_target(id);
                 }
             }
             let units: Vec<_> = if let Some(op) = signed_target {
@@ -522,6 +526,9 @@ impl Deploy {
                     "unknown prior build for {unit} on {name}"
                 );
                 proof.build(p, &op, &host.platform, &a.without).await?;
+                if forced && unit == "release" {
+                    proof.check_together(builds).await?;
+                }
                 let fingerprint = if forced {
                     None
                 } else {
@@ -548,6 +555,9 @@ impl Deploy {
                     proof: fingerprint,
                 });
                 p.orders = orders;
+                if let Some(ask) = req.and_then(|(id, _)| p.asks.get_mut(id)) {
+                    ask.since = stamp(h);
+                }
                 return Ok(());
             }
             if !pending && let Some((id, _)) = req {
@@ -972,12 +982,14 @@ impl Unit for Deploy {
                 .transpose()?
                 .unwrap_or_default();
             let h = ctx.hub.as_ref();
-            let (p, rev) = self.load(h).await?;
+            let (mut p, rev) = self.load(h).await?;
+            let proof = self.proof(h);
             let platforms = p
                 .landed
                 .get(unit)
                 .and_then(|m| m.get(version))
-                .context("not landed")?;
+                .context("not landed")?
+                .clone();
             ensure!(
                 builds.is_empty()
                     || builds.keys().collect::<Set<_>>() == platforms.iter().collect(),
@@ -988,14 +1000,22 @@ impl Unit for Deploy {
                 "contract order".to_string(),
                 "pin and previous failure checks".into(),
             ];
-            let proof = self.proof(h);
             for key in h.doc_keys("doc.deploy.host.").await? {
                 let host = proof.host(&key).await?;
                 if host.units.contains_key(unit) {
                     proof.target_manifest(&p, unit, version, &host.platform)?;
                 }
             }
-            for platform in platforms {
+            if unit == "release" {
+                // The packages can be newer than the last tick.
+                let mut packages = Set::new();
+                for platform in &platforms {
+                    let (id, _) = p.artifact(unit, version, platform, builds.get(platform))?;
+                    packages.insert(id.to_owned());
+                }
+                proof.find_origins(&mut p, &packages).await;
+            }
+            for platform in &platforms {
                 let (id, a) = p.artifact(unit, version, platform, builds.get(platform))?;
                 proof
                     .build(
@@ -1014,6 +1034,9 @@ impl Unit for Deploy {
                 selected.insert(platform.clone(), id.to_owned());
                 skipped.push(format!("release tests of {id} on {platform}"));
                 skipped.extend(a.without.iter().map(|step| format!("{id} without {step}")));
+            }
+            if unit == "release" {
+                proof.check_together(&selected).await?;
             }
             self.queue(
                 h,

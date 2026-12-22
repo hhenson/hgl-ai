@@ -6,6 +6,7 @@ pub mod local;
 mod proof;
 pub mod proto;
 mod prune;
+mod requests;
 mod restart;
 pub mod round;
 mod service;
@@ -16,6 +17,7 @@ use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, Message, Reply, Revision, clock::utc_stamp};
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
+pub use requests::Requests;
 pub use round::serve;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,7 +74,11 @@ async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
 async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
     let kind = draft.kind.clone();
     let reply = request_reply(h, draft).await?;
-    ensure!(reply.state != hgl_ai_kit::State::Refused, "{kind} refused");
+    ensure!(
+        reply.state != hgl_ai_kit::State::Refused,
+        "{kind} refused: {}",
+        reply.reason.as_deref().unwrap_or("no reason")
+    );
     let value = reply.value.unwrap_or_default();
     if kind == "req.rules.set" {
         ensure!(
