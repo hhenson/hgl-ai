@@ -61,6 +61,7 @@ pub use crate::forge::{
 pub(crate) use crate::forge::{Forge, for_repo as provider};
 use crate::guard::Guard;
 use crate::intent::{self, Change, Lander};
+use crate::land::check::Compared;
 use crate::landing::{self, Put, Verdict as Landing};
 use crate::lock::LandLock;
 use crate::merge::{self, Merge};
@@ -1348,7 +1349,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
 }
 
 async fn update_files(
-    forge: &impl Forge,
+    (forge, compared): (&impl Forge, &Compared),
     repo: &str,
     parent: &str,
     main: &str,
@@ -1361,8 +1362,8 @@ async fn update_files(
         }),
         Err(e) => Err(e),
     };
-    let mine = to_list(forge.compare_files(repo, main, parent).await)?;
-    let theirs = to_list(forge.compare_files(repo, parent, main).await)?;
+    let mine = to_list(compared.files(forge, repo, main, parent).await)?;
+    let theirs = to_list(compared.files(forge, repo, parent, main).await)?;
     Ok((mine, theirs))
 }
 
@@ -2302,7 +2303,8 @@ async fn fill<F: Forge>(
             f.checks = Some(forge.commit_checks(repo, &head).await?);
         }
         Need::CompareFiles => {
-            let (mine, theirs) = update_files(forge, repo, &head, main).await?;
+            let (mine, theirs) =
+                update_files((forge, &Compared::default()), repo, &head, main).await?;
             f.mine = Some(mine);
             f.theirs = Some(theirs);
         }
@@ -2328,7 +2330,8 @@ async fn fill<F: Forge>(
                 .and_then(|p| p.first())
                 .cloned()
                 .ok_or_else(|| resp("git/commits", "no parent"))?;
-            f.update_files = Some(update_files(forge, repo, &parent, main).await?);
+            f.update_files =
+                Some(update_files((forge, &Compared::default()), repo, &parent, main).await?);
         }
         Need::Receipts => {
             f.declared = generated::declared(bus, repo).await;

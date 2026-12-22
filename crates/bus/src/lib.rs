@@ -700,6 +700,12 @@ impl Bus {
         self.intake.permits_sender(repo, sender)
     }
 
+    /// Names the rules by which this connection accepts notes. A page skips a refused note,
+    /// so a reader that keeps its place starts again when they change.
+    pub fn intake_id(&self) -> String {
+        self.intake.id()
+    }
+
     /// Would restricted intake accept a direct note signed by this connection?
     /// Shared intake requires the caller to verify its own publisher bindings.
     pub fn permits_own_note_sender(&self, repo: &str, sender: &Seat) -> Option<bool> {

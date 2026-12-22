@@ -55,6 +55,11 @@ pub fn get(pid: u32) -> Option<Proc> {
     imp::get(pid)
 }
 
+/// This start of the host: another value after each boot. `None` where it cannot be read.
+pub fn boot_id() -> Option<String> {
+    imp::boot_id().filter(|id| !id.is_empty())
+}
+
 /// What a process runs, read through a [`Process`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -156,6 +161,11 @@ mod imp {
         dir.flatten()
             .filter_map(|e| e.file_name().to_str()?.parse().ok())
             .collect()
+    }
+
+    pub fn boot_id() -> Option<String> {
+        let id = crate::read_limited("/proc/sys/kernel/random/boot_id", crate::SMALL_READ);
+        Some(id.ok()?.trim().to_owned())
     }
 
     pub fn get(pid: u32) -> Option<Proc> {
@@ -341,6 +351,24 @@ mod imp {
             }
             cap = (cap * 2).min(MAX_PIDS);
         }
+    }
+
+    pub fn boot_id() -> Option<String> {
+        let mut buf = [0u8; 64];
+        let mut size = buf.len();
+        // SAFETY: the name is NUL-terminated and buf holds `size` bytes; the call writes
+        // at most that many and sets `size`.
+        let r = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let id = std::ffi::CStr::from_bytes_until_nul(buf.get(..size)?).ok()?;
+        (r == 0).then(|| id.to_string_lossy().into_owned())
     }
 
     pub fn get(pid: u32) -> Option<Proc> {

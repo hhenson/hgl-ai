@@ -541,14 +541,19 @@ fn bootstrap_failure(status: Option<i32>) -> String {
     }
 }
 
+/// Its time limit is its deadline alone.
+static NEVER: AtomicBool = AtomicBool::new(false);
+
 /// Run a program with a timeout, collecting stdout and stderr; `None` status when it
-/// was killed for the timeout. A PowerShell stdin envelope also has a startup deadline.
+/// was killed for the timeout, or for `expired`. A PowerShell stdin envelope also has a
+/// startup deadline.
 fn run_with_timeout(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
     output_limit: u64,
     powershell_stdin: bool,
+    expired: &AtomicBool,
 ) -> std::io::Result<Captured> {
     let started = Instant::now();
     cmd.stdin(if stdin.is_some() {
@@ -589,7 +594,7 @@ fn run_with_timeout(
         }
         let now = Instant::now();
         startup_timed_out = now >= startup_deadline && waiting_for_bootstrap(ack.as_deref());
-        if startup_timed_out || now >= deadline {
+        if startup_timed_out || now >= deadline || expired.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -904,6 +909,7 @@ impl Conn {
         cmdline: &str,
         stdin: Option<&[u8]>,
         timeout: Duration,
+        expired: &AtomicBool,
     ) -> std::io::Result<Captured> {
         let powershell_stdin = self.dialect == Dialect::PowerShell && stdin.is_some();
         let mut c = if powershell_stdin {
@@ -912,7 +918,7 @@ impl Conn {
             self.command(false)
         };
         c.arg(cmdline);
-        run_with_timeout(c, stdin, timeout, u64::MAX, powershell_stdin)
+        run_with_timeout(c, stdin, timeout, u64::MAX, powershell_stdin, expired)
     }
 
     fn control(&self, op: &str) -> bool {
@@ -922,7 +928,7 @@ impl Conn {
             .args(["-O", op])
             .arg(&self.alias);
         matches!(
-            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX, false),
+            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX, false, &NEVER),
             Ok(Captured {
                 status: Some(0),
                 ..
@@ -933,7 +939,7 @@ impl Conn {
     /// The remote answers a no-op through the master.
     pub fn answers(&self) -> bool {
         matches!(
-            self.run(self.dialect.noop(), None, Duration::from_secs(20)),
+            self.run(self.dialect.noop(), None, Duration::from_secs(20), &NEVER),
             Ok(Captured {
                 status: Some(0),
                 ..
@@ -947,7 +953,7 @@ impl Conn {
         let command = self.dialect.command(self.dialect.boot_probe()).ok()?;
         let mut child = self.command(false);
         child.arg(command);
-        match run_with_timeout(child, None, Duration::from_secs(5), 4096, false) {
+        match run_with_timeout(child, None, Duration::from_secs(5), 4096, false, &NEVER) {
             Ok(Captured {
                 status: Some(0),
                 out,
@@ -1448,6 +1454,18 @@ enum Orphan {
 }
 
 impl Orphan {
+    /// Whether it may write outside each of the directories `others`.
+    fn leaves(&self, others: &[String]) -> bool {
+        let Self::Recorded {
+            roots: Some(roots), ..
+        } = self
+        else {
+            return true;
+        };
+        let within = |root: &String| others.iter().any(|o| Path::new(root).starts_with(o));
+        !roots.iter().all(within)
+    }
+
     /// Whether it may write in `dir`, or in any checkout for `None`.
     fn touches(&self, dir: Option<&str>) -> bool {
         let (
@@ -1566,8 +1584,8 @@ pub struct ShellExecutor {
     kick: Arc<tokio::sync::Notify>,
     /// Commands not proven gone: killed by [`Executor::settle`], and kept until then.
     orphans: Mutex<Vec<Orphan>>,
-    /// A shorter limit for each remote command, in milliseconds (tests); 0 for none.
-    command_limit: std::sync::atomic::AtomicU64,
+    /// Each remote command is over its time limit (tests).
+    expired: AtomicBool,
     /// Bytes of artifacts one step may bring back.
     artifact_limit: u64,
     /// `Some` for a builder service lane (BUILD-19); `None` for `build shell` (BUILD-14)
@@ -1612,7 +1630,7 @@ impl ShellExecutor {
             target: Target::Ssh(conn),
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
-            command_limit: Default::default(),
+            expired: Default::default(),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
             waits: Default::default(),
@@ -1664,11 +1682,10 @@ impl ShellExecutor {
         self
     }
 
-    /// End each remote command after `limit` where that is sooner (tests); `None` lifts it.
+    /// While `over`, each remote command is over its time limit, one that runs too (tests).
     #[doc(hidden)]
-    pub fn limit_commands(&self, limit: Option<Duration>) {
-        let ms = limit.map_or(0, |d| d.as_millis() as u64);
-        self.command_limit.store(ms, Ordering::SeqCst);
+    pub fn expire_commands(&self, over: bool) {
+        self.expired.store(over, Ordering::SeqCst);
     }
 
     pub(crate) fn with_checks(mut self, checks: &str) -> Self {
@@ -1707,7 +1724,7 @@ impl ShellExecutor {
             target: Target::Container { digest },
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
-            command_limit: Default::default(),
+            expired: Default::default(),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
             waits: Default::default(),
@@ -1958,7 +1975,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
 
     /// Guarded kill of our own recorded command identified by `nonce`. `Ok` is proof that
     /// it does not run: its container is empty, it has no record and can no longer start,
-    /// or a newer owner fenced it, whose takeover empties the container.
+    /// or a higher owner fenced it, whose takeover empties the container.
     fn kill_recorded_nonce(&self, owner: OwnerMarker, nonce: &str) -> Result<(), HostError> {
         let helper = self.helper()?;
         let cmd = remote_owner::guarded_kill_own_record(
@@ -1971,7 +1988,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         )
         .map_err(HostError::Failed)?;
         let out = self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), SHORT, None)?;
-        if remote_owner::parse_fenced(out.code, &out.stderr).is_some() {
+        if remote_owner::superseded(owner, out.code, &out.stderr) {
             return Ok(());
         }
         let says = |key| remote_owner::parse_kv_usize(&out.stdout, key);
@@ -2038,16 +2055,12 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         timeout: Duration,
         start: Option<(OwnerMarker, &str)>,
     ) -> Result<Out, HostError> {
-        let timeout = match self.command_limit.load(Ordering::SeqCst) {
-            0 => timeout,
-            ms => timeout.min(Duration::from_millis(ms)),
-        };
         let Target::Ssh(conn) = &self.target else {
             let mut cmd = self.command(false);
             cmd.arg(cmdline);
             let Captured {
                 status, out, err, ..
-            } = run_with_timeout(cmd, stdin, timeout, 4 << 20, false)
+            } = run_with_timeout(cmd, stdin, timeout, 4 << 20, false, &self.expired)
                 .map_err(|e| HostError::Failed(format!("starting container command: {e}")))?;
             let code =
                 status.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
@@ -2071,7 +2084,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             err,
             startup_missing,
         } = conn
-            .run(cmdline, stdin, timeout)
+            .run(cmdline, stdin, timeout, &self.expired)
             .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
         if startup_missing {
             return Err(HostError::Failed(
@@ -2132,7 +2145,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             .arg(local)
             .arg(format!("{}:{remote}", conn.alias()));
         let Captured { status, err, .. } =
-            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false)
+            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false, &self.expired)
                 .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
         if status == Some(0) {
             return Ok(());
@@ -2171,6 +2184,25 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                 .collect(),
             Dialect::PowerShell => out.stdout.lines().map(str::to_string).collect(),
         })
+    }
+
+    /// End the orphans that `pick` takes. `Ok` is proof that they have ended.
+    fn settle_those(&self, pick: impl Fn(&Orphan) -> bool) -> Result<(), HostError> {
+        self.fence_windows_starts(None)?;
+        let mut unproven = None;
+        // They stay listed while they are killed: a second caller must not read an
+        // empty list. A command still running here is not among them.
+        let mut orphans = self.orphans().clone();
+        orphans.retain(pick);
+        for orphan in orphans {
+            match self.kill_orphan(&orphan) {
+                Ok(()) => self.orphans().retain(|o| *o != orphan),
+                Err(e) => {
+                    unproven.get_or_insert(e);
+                }
+            }
+        }
+        unproven.map_or(Ok(()), Err)
     }
 
     fn orphans(&self) -> std::sync::MutexGuard<'_, Vec<Orphan>> {
@@ -2911,21 +2943,15 @@ impl Executor for Ssh {
     }
 
     fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
-        self.fence_windows_starts(None)?;
-        let mut unproven = None;
-        // They stay listed while they are killed: a second caller must not read an
-        // empty list. A command still running here is not among them.
-        let orphans = self.orphans().clone();
-        for orphan in orphans {
-            match self.kill_orphan(&orphan) {
-                Ok(()) => self.orphans().retain(|o| *o != orphan),
-                Err(e) if orphan.touches(dir) => {
-                    unproven.get_or_insert(e);
-                }
-                Err(e) => tracing::warn!("a remote command is not proven gone: {e:?}"),
-            }
-        }
-        unproven.map_or(Ok(()), Err)
+        self.settle_those(|orphan| orphan.touches(dir))
+    }
+
+    fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
+        self.settle_those(|orphan| orphan.leaves(others))
+    }
+
+    fn unsettled(&self) -> bool {
+        !self.orphans().is_empty()
     }
 
     fn set_owner(&self, locks: i128, generation: u64) -> Result<(), HostError> {
