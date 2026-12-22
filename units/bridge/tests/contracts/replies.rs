@@ -656,6 +656,104 @@ async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
     }
 }
 
+/// The notes of the turns that started, in their order.
+fn started(h: &H) -> Vec<String> {
+    let events = h.events("evt.bridge.turn").into_iter();
+    events
+        .filter(|e| e.body["phase"] == "started")
+        .map(|e| e.body["notes"][0]["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A note about demo#12 to the seat `to`, from the coordinator.
+async fn about_the_task(h: &H, to: &Value, id: &str) -> Place {
+    let about = serde_json::from_value(task()).unwrap();
+    let note = Draft::new("note.assign", json!({"text":id}))
+        .id(id)
+        .about(about);
+    let to = serde_json::from_value(to.clone()).unwrap();
+    let hub = h.p.connect("coordinator");
+    hub.send_note_to(&to, note).await.unwrap().place
+}
+
+/// A control seat's inbox reads past the notes that wait, so the reply to the
+/// seat's own wait, and to its topic's, is not held behind them (#2538). Each
+/// then has its turn, in order, also past those kept whole in memory.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_reply_reaches_a_control_seat_past_the_notes_that_wait() {
+    let parts = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    for to in [desk(), parts] {
+        let case = to["kind"].clone();
+        let mut h = H::new(json!([])).await;
+        h.opts.tuning.held_notes = 1;
+        let row = build_row("ask-a", BUILDS[0], "build");
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        if to["kind"] == "control" {
+            waiting(&h, json!([row])).await;
+        } else {
+            let own = json!({"seat":desk(),"asks":[],"topics":[to]});
+            bridge.doc_create(SEAT, own).await.unwrap();
+            let topic = json!({"seat":to,"repo":"demo","issue":12,"bindings":[],"turns":[],
+                "asks":[row]});
+            bridge.doc_create(TOPIC, topic).await.unwrap();
+        }
+        let running = h.start().await;
+        h.state("waiting", None).await;
+        let ids = ["held-1", "held-2", "held-3"];
+        let mut held = Vec::new();
+        for id in ids {
+            held.push(about_the_task(&h, &to, id).await);
+        }
+        let note = builder_wrote(&h.p, &to, "ask-a", &row, "pass").await;
+        let place = reply_to(&h, &to, "builder", "built", "note.build", "ask-a", &note).await;
+        h.ack(&place).await;
+        for place in &held {
+            h.ack(place).await;
+        }
+        assert_eq!(
+            started(&h),
+            ["built", "held-1", "held-2", "held-3"],
+            "{case}"
+        );
+        let runs: Vec<_> = h.roles.runs().iter().map(|r| format!("{r:?}")).collect();
+        for (run, id) in runs.iter().skip(1).zip(ids) {
+            assert!(run.contains(id), "{case}: {run}");
+        }
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// After a bridge that left notes of a control seat unsettled, the hub gives
+/// them again only later. Until then a reply passes and no other note does, so
+/// that they keep their order.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_control_seats_notes_given_before_a_restart_keep_their_order() {
+    use futures::StreamExt;
+    let mut h = H::new(json!([])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let old = h.send("old").await;
+    let mut inbox = bridge.control_inbox("control-desk", "desk").await.unwrap();
+    let given = inbox.deliveries.next().await.unwrap().unwrap();
+    given.nak(std::time::Duration::from_secs(60)).await.unwrap();
+    drop(inbox);
+    let new = h.send("new").await;
+    let running = h.start().await;
+    let closed = h.p.connect("coordinator");
+    let note = Draft::new("note.closed", json!({"reason":"done"})).id("closed");
+    let closed = closed.send_note("desk", note).await.unwrap().place;
+    h.ack(&closed).await;
+    assert_eq!(started(&h), ["closed"]);
+    h.p.clock.advance(chrono::Duration::seconds(60));
+    h.ack(&old).await;
+    h.ack(&new).await;
+    assert_eq!(started(&h), ["closed", "old", "new"]);
+    running.stop().await.unwrap();
+    h.check();
+}
+
 /// A custom build that does not compile ends its wait, also where the build
 /// under test was replaced meanwhile: no test ran it, and no other reply comes.
 #[cfg(feature = "integration")]

@@ -1243,6 +1243,7 @@ mod relay_tests {
             topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
+            owed: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -1351,6 +1352,7 @@ mod relay_tests {
             topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
+            owed: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -1552,6 +1554,7 @@ mod relay_tests {
                     topics: BTreeMap::new(),
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
+                    owed: Default::default(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         job: job.id.clone(),

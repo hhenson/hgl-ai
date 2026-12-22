@@ -296,6 +296,18 @@ impl Hub for Link {
         Ok(inbox.map(move |d| d.map(|d| link.held(d))).boxed())
     }
 
+    async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
+        let mut inbox = self
+            .wait(durable, |_| self.hub.control_inbox(durable, name))
+            .await?;
+        let link = self.clone();
+        inbox.deliveries = inbox
+            .deliveries
+            .map(move |d| d.map(|d| link.held(d)))
+            .boxed();
+        Ok(inbox)
+    }
+
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.wait(id, |_| self.hub.fetch(id)).await
     }

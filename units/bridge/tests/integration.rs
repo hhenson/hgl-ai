@@ -47,7 +47,7 @@ echo "$request" >> "DIR/requests"
 if [ "$session" = '"none"' ]; then
   echo '{"outcome":"clean","messages":[]}'
 elif [[ $request =~ '"notes":[{'.*'"id":"asks"' ]]; then
-  echo '{"outcome":"clean","messages":[{"kind":"req.builder.run","body":{"id":"BUILD","repo":"demo","issue":12,"head":"HEAD_SHA","purpose":"iterate","unit":"demo"}}],"run":{"session":"saved-session","result_ok":true}}'
+  echo '{"outcome":"clean","messages":[{"kind":"req.builder.run","about":{"repo":"demo","issue":12},"body":{"id":"BUILD","repo":"demo","issue":12,"head":"HEAD_SHA","purpose":"iterate","unit":"demo"}}],"run":{"session":"saved-session","result_ok":true}}'
 elif [[ $request =~ '"notes":[{'.*'"id":"ships"' ]]; then
   echo '{"outcome":"clean","messages":[{"kind":"req.builder.run","body":{"id":"BUILD","repo":"demo","issue":12,"head":"HEAD_SHA","purpose":"ready","unit":"demo","test":{"release":true}}}],"run":{"session":"saved-session","result_ok":true}}'
 elif [[ $request =~ '"notes":[{'.*'"id":"passed"' ]]; then
@@ -697,6 +697,105 @@ async fn a_hold_stops_the_reply_and_a_closure_passes_the_notes_that_wait() {
     let drops = drops.iter().filter(|m| m.body["end"] == "drop");
     assert_eq!(drops.count(), 1);
     assert!(running.stop().success());
+}
+
+/// The built program on the live hub (#2538): a control seat's topic waits for
+/// its build while other notes of the task wait at the seat's inbox, more than
+/// the program keeps whole. The topic was not known when the inbox was opened.
+/// The reply passes them, though a restart comes between; they follow in their
+/// order, each with its text.
+#[tokio::test]
+async fn a_reply_reaches_a_control_seats_topic_past_the_notes_that_wait() {
+    let rig = Rig::new().await;
+    let file = rig.dir.path().join("host.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{text}[bridge.tuning]\nheld_notes = 1\n")).unwrap();
+    // The host serves the control seat desk too.
+    let rules = rig.connect("rules").await;
+    let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    let mut value = doc.value;
+    value["seat"] = json!([{"name":"desk","role":"designer","model":"model-a","account":"login"}]);
+    rules
+        .doc_update("doc.rules.rules", value, doc.revision)
+        .await
+        .unwrap();
+    let builder = rig.connect("builder").await;
+    let mut requests = builder.requests("builder").await.unwrap();
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let mut notes = rig.events("notes", "evt.bridge.note").await;
+    let running = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+
+    let send = async |id: &str| {
+        let about = About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            ..Default::default()
+        };
+        let note = Draft::new("note.assign", json!({"text":id}))
+            .id(id)
+            .about(about);
+        rig.coordinator.send_note("desk", note).await.unwrap();
+    };
+    send("asks").await;
+    let delivery = requests.next().await.unwrap().unwrap();
+    let request = delivery.message.clone().unwrap();
+    delivery.ack().await.unwrap();
+    let reply = json!({"id":request.env.id,"state":"accepted","value":{"id":BUILD}});
+    builder.answer(&request, reply).await.unwrap();
+    assert_eq!(turns_of(&mut turns, 1).await, ["asks"]);
+    let topic = Seat::Topic {
+        name: "desk".into(),
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let summary = built(&builder, &request).await;
+    let name = format!("doc.builder.build.{BUILD}");
+    let doc = builder.doc_get(&name).await.unwrap().unwrap();
+    let mut record = doc.value;
+    record["notify_parts"] = json!(topic);
+    builder
+        .doc_update(&name, record, doc.revision)
+        .await
+        .unwrap();
+
+    let held = ["held-1", "held-2", "held-3"];
+    for id in held {
+        send(id).await;
+    }
+    next(&mut notes, |b| b["note"] == "held-3").await;
+    assert!(running.stop().success());
+    let running = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    let about = About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        ask: Some(request.env.id.clone()),
+        ..Default::default()
+    };
+    let reply = Draft::new("note.build", summary).id("built").about(about);
+    builder.send_note_to(&topic, reply).await.unwrap();
+
+    assert_eq!(
+        turns_of(&mut turns, 4).await,
+        ["built", "held-1", "held-2", "held-3"]
+    );
+    assert!(running.stop().success());
+    let given: Vec<Value> = rig
+        .lines("requests")
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["notes"][0].clone())
+        .collect();
+    assert_eq!(given.len(), 5, "{given:#?}");
+    assert_eq!(
+        given[1]["matched"]["id"],
+        request.env.id.as_str(),
+        "{given:#?}"
+    );
+    for (note, id) in given[2..].iter().zip(held) {
+        assert_eq!(note["note"]["body"], json!({"text":id}), "{note}");
+    }
 }
 
 #[tokio::test]

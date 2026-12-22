@@ -150,14 +150,13 @@ while the bridge still starts ends it in the same way.
 
 ## Notes that wait
 
-A worker's inbox gives later notes while earlier ones are unacknowledged
-(kit `note_inbox`), so a reply or a closure passes the notes that wait
-(#2538). A control seat's inbox still gives one unacknowledged note at a
-time: it reads its topics' subjects too, which `note_inbox` does not take.
+A worker's inbox, and a control seat's with its topics', gives later notes
+while earlier ones are unacknowledged (kit `note_inbox` and `control_inbox`),
+so a reply or a closure passes the notes that wait (#2538).
 
-- The first `held_notes` waiting notes of a worker's inbox stay whole in
-  memory, replies and closures apart. A later one keeps its envelope, and is
-  read again at its place when a turn takes it (`held.rs`).
+- The first `held_notes` waiting notes of each inbox stay whole in memory,
+  replies and closures apart. A later one keeps its envelope, and is read
+  again at its place when a turn takes it (`held.rs`).
 - A stop of `Bridge::serve` returns every held delivery, so that the next
   start is given each soon. It comes again after `return_after_s`: the hub
   may hear that the inbox closed after it hears of the return, and a note

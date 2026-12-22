@@ -81,6 +81,9 @@ impl Hub for Lossy {
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> hub::Result<NoteInbox> {
         self.hub.note_inbox(durable, seat).await
     }
+    async fn control_inbox(&self, durable: &str, name: &str) -> hub::Result<NoteInbox> {
+        self.hub.control_inbox(durable, name).await
+    }
     async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
         if self.gone.contains(&id) {
             return Ok(None);
