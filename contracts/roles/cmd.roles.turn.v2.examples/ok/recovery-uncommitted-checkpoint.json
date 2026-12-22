@@ -1,0 +1,120 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json",
+    "--prepared-v1"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261221T093000Z-host-a-impl-demo-32-7-2",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 32
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 7,
+      "host": "host-a",
+      "account": "claude-b",
+      "session": "claude-opus-5-5-[impl-demo#32]",
+      "level": "full"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 32
+    },
+    "notes": [
+      {
+        "seq": 117020,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-1920-7c1e",
+            "kind": "note.said",
+            "v": 1,
+            "time": "20261219T132900Z",
+            "sender": "owner",
+            "about": {
+              "repo": "demo",
+              "issue": 19
+            },
+            "to": "seat-c"
+          },
+          "body": {
+            "text": "Carry on with the retry test.\n"
+          }
+        }
+      }
+    ],
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "owed": {
+      "turn": "evt-3201-7c1e",
+      "refusal": "pre-receive hook declined"
+    },
+    "handoff": {
+      "revision": 2,
+      "record": {
+        "role": {
+          "turn": "20261221T083000Z-host-a-impl-demo-32-7-1",
+          "head": "1b9645e71bb4d1ce9c48520b78a3d94f3f9a6a62",
+          "commits": [
+            "1b9645e71bb4d1ce9c48520b78a3d94f3f9a6a62"
+          ],
+          "asked": [],
+          "owed": true
+        }
+      }
+    }
+  },
+  "result": {
+    "outcome": "failed",
+    "messages": [],
+    "failure": {
+      "why": "the push was refused",
+      "ending": {
+        "kind": "crashed",
+        "why": "push refused"
+      },
+      "turn_id": "20261221T093000Z-host-a-impl-demo-32-7-2",
+      "task": {
+        "repo": "demo",
+        "issue": 32
+      }
+    },
+    "round_end": {
+      "head": "826f05c1f92a4f413892307852a72987f0e23bee",
+      "branch": "task",
+      "pushed": false,
+      "refusal": "pre-receive hook declined",
+      "commits": [
+        "826f05c1f92a4f413892307852a72987f0e23bee"
+      ]
+    },
+    "owed_end": {
+      "turn": "evt-3201-7c1e",
+      "head": "1b9645e71bb4d1ce9c48520b78a3d94f3f9a6a62",
+      "committed": "1b9645e71bb4d1ce9c48520b78a3d94f3f9a6a62",
+      "commits": [
+        "1b9645e71bb4d1ce9c48520b78a3d94f3f9a6a62"
+      ],
+      "pushed": false,
+      "refusal": "pre-receive hook declined"
+    },
+    "run": {
+      "session": "claude-opus-5-5-[impl-demo#32]",
+      "result_ok": true
+    }
+  }
+}

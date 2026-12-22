@@ -1,0 +1,294 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "cmd.bridge.prepared: roles tells the bridge, before any effect of a turn, what the turn may write and where it starts (hgl-ai#2964; agreement on #2489, comment 105895). Level: the task's. A command like cmd.bridge.relay.v2: `request` is one JSON line on the turn's private endpoint (HGL_AI_NOTE_ENDPOINT, the framing and the per-turn token of crates/bridge/src/note_send.rs) and `reply` is one JSON line back. Only roles sends it; the agent's drafts never reach it, and it adds no stdout line, hub message or agent draft. Exactly one operation per line: count the presence of `prepared`, `draft`, `resolve_thread`, `review_recipe`, `pr_review`, `send` and `read`, null included; the line is acted on only where the count is one, and the chosen command's schema is checked before its first effect. A mixed line gets `error` and no effect, in either field order, whichever operation is malformed; the relay's schema alone cannot see `prepared` and this schema alone cannot see a later relay key, so each handler counts. Unrelated fields stay legal. Invocation: a bound turn runs `roles turn --request FILE --json --prepared-v1` (cmd.roles.turn.v2 `args`); an older roles binary accepts only the exact command and refuses the invocation, so it cannot write without preparing. Every turn that gets past checkout sends one `prepared` before its first effect: any model launch, pin mutation, close removal, new branch mutation or new work. The old writer's recovery of its own debt comes first and is not that. A turn that stops after the owed round end sends none, and a turn ended with no `prepared` is a pre-run end: non-writing, no model run, no effect of its own. Outcomes: `accepted` is written only after the guarded save of the preparation and its predecessor checkpoint under the running turn, host and binding, and after the start is published under its stable id and the ownership is checked again. `refused` is a definite no: nothing was saved or retained for this turn and binding, stated by `recorded: false`. Anything else is unknown and gives roles no permission to act and no proof of refusal: EOF, a line that does not parse, a time-out, `error`, an `accepted` and `refused` together, a reply that names another turn_id or binding or does not echo the request, a refusal with `recorded` not false. Roles then keeps the writer pending, launches nothing and sends no round end; the bridge's document decides on the next request. A hub error after an uncertain write is never answered `refused`. `writes` is the public capability of the published start (`can_write`): it counts that family in the lander's chain and is not evidence that a model ran (#2571, kept in cmd.roles.turn.v2's result: a changed head or an owed round end of its own always counts; only a completed unchanged round consults the run). A writing start gets a writing end at the same start_head and binding, also where no model launched (a zero-length link, with the forge's possession proved). `session` is roles' decision (`Job::resume`, `Job::pass`): none proves no later binding. Checks across records, for both units. (1) The accepted echo equals the saved request, and the published start has `can_write` = writes, `start_head` = start_head (left out, never null, where there is none), and the task, host, seat parts, binding, role, family and model that the binding gives. A pin's start, end and any done have a worker seat with role `pin`, role `pin-updater` on start and end, `family` null and no account or model in body or envelope. (2) Every public half of the turn keeps the saved binding and head, also on replay after a displacement or a lost reply: a start published for binding 7 is not ended under 8. (3) A writer's `start_head` is a full nonzero commit and equals the checkout's HEAD after the predecessor's recovery; it equals the predecessor's completed tip (the owing end's `end_head` where it states one, else the done's head). Only a non-writer may have none. (4) The checkpoint is the old turn's: `turn` is its end envelope id, which stays the key of its done and of every `from_turn`, never the turn id. `committed` is the explicit committed head, the end's `end_head` H1, or, where the end had none, the first real recovery commit H2, pinned even if its push was refused; `head` alone, with no `committed`, is a fallback that fixes no boundary. Where `committed` is H1, the done states H1 and never H2; a repair writer starts at H1 and owns H1 to H2, also where one push covers both. A stale start at H1 after done H2 fails. (5) A read-only preparation makes no debt or done and keeps any older debt under its original end id. (6) An exact repeat (the same turn_id, binding and preparation) is answered `accepted` with `repeat: true` and publishes nothing new; a preparation that differs from the saved one is answered `error`, never `accepted` or `refused`. After a displacement a repeat grants no launch. (7) Displacement. Before the guarded save, with proof that no accepted or retained start exists for the turn: `refused` with code `displaced`; roles clears that pending writer and starts none, and the predecessor is kept. After the save of the start and its predecessor checkpoint, before the ownership check and reply: no `accepted` and no `refused`; the turn stays unknown and pending, the original writing start and matching end at the saved binding and head are kept (replayed even if no model ran), and the checkpoint stays under its original end id. (8) Public heads: the bridge alone publishes evt.bridge.turn.v2, which this contract leaves unchanged; a start or end of a writer without a head is not written with a null one.",
+  "properties": {
+    "request": {
+      "type": "object",
+      "description": "One request line: the token and `prepared`. Not any of the relay's operations: those are listed so that a mixed line cannot pass.",
+      "properties": {
+        "token": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$|^[A-Za-z0-9_-]{1,64}$",
+          "description": "HGL_AI_NOTE_TOKEN of the turn, as in cmd.bridge.relay.v2."
+        },
+        "prepared": {
+          "type": "object",
+          "description": "What roles decided for this turn, once the tree is checked out and before any effect.",
+          "properties": {
+            "turn_id": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+              "description": "The running turn (cmd.roles.turn.v2 request `turn_id`), which the bridge checks against doc.bridge.seat."
+            },
+            "binding": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The number of the binding in force (cmd.roles.turn.v2 request `binding.number`); the bridge refuses one that is no longer in force."
+            },
+            "writes": {
+              "type": "boolean",
+              "description": "The turn can write the task's branch. Probe-branch work is not it. A reviewer is false even where it runs a model; a Ready pass that runs none is false; a pin is true."
+            },
+            "start_head": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 40,
+              "maxLength": 40,
+              "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+              "description": "The actual head of the locked checkout at which the turn starts, after any predecessor recovery: a full nonzero commit, required where `writes` is true. A non-writer may state the head it reads (a review's head, the head a pass checked), or null where there is no checkout (a close). Always present."
+            },
+            "session": {
+              "enum": [
+                "new",
+                "resume",
+                "none"
+              ],
+              "description": "`new`: the model starts a new session; `resume`: it continues the binding's saved one; `none`: no model runs (a pin, a Ready pass, a close without a model). A reviewer's first round is `new`, a retry included. Thread and retained history travel in the turn request on either path and roles uses them only on a new session."
+            },
+            "checkpoint": {
+              "type": "object",
+              "description": "Recovering a predecessor: the old turn's round end as roles left it, from cmd.roles.turn.v2's `owed_end` and `handoff`. Absent where no debt was recovered. The bridge saves it with the preparation, under the old end id.",
+              "properties": {
+                "turn": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                  "description": "The end envelope id of the owing turn (request `owed.turn`), the original; kept under that id."
+                },
+                "head": {
+                  "type": "string",
+                  "minLength": 40,
+                  "maxLength": 40,
+                  "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                  "description": "`owed_end.head`: the checkout's head after the recovery. It fixes a boundary only with `committed`."
+                },
+                "committed": {
+                  "type": "string",
+                  "minLength": 40,
+                  "maxLength": 40,
+                  "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                  "description": "The explicit committed checkpoint (H1 of the owing end, or the first recovery commit where the end had none), kept even where its push was refused. Absent: nothing was committed for the old turn, and `head` is a fallback."
+                },
+                "commits": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  },
+                  "description": "`owed_end.commits`."
+                },
+                "pushed": {
+                  "type": "boolean",
+                  "description": "The forge has `head`. true: the bridge states the old round end done; false: the end stays owed, with `committed`."
+                },
+                "refusal": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "description": "The forge's refusal, where it refused."
+                },
+                "handoff": {
+                  "$ref": "../roles/handoff.v1.schema.json",
+                  "description": "The handoff record of the old turn's round end: what the bridge needs to finish the old handoff. Its `role.turn` names the original turn."
+                }
+              },
+              "required": [
+                "turn",
+                "head",
+                "pushed"
+              ]
+            }
+          },
+          "required": [
+            "turn_id",
+            "binding",
+            "writes",
+            "start_head",
+            "session"
+          ],
+          "oneOf": [
+            {
+              "properties": {
+                "writes": {
+                  "const": true
+                },
+                "start_head": {
+                  "type": "string"
+                }
+              },
+              "description": "A writer has its head."
+            },
+            {
+              "properties": {
+                "writes": {
+                  "const": false
+                }
+              },
+              "description": "A non-writer: the head may be null."
+            }
+          ]
+        },
+        "draft": {
+          "enum": [],
+          "description": "A relay operation: present beside `prepared` is a mixed line."
+        },
+        "resolve_thread": {
+          "enum": [],
+          "description": "A relay operation: present beside `prepared` is a mixed line."
+        },
+        "review_recipe": {
+          "enum": [],
+          "description": "A relay operation: present beside `prepared` is a mixed line."
+        },
+        "pr_review": {
+          "enum": [],
+          "description": "A relay operation: present beside `prepared` is a mixed line."
+        },
+        "send": {
+          "enum": [],
+          "description": "A relay operation: present beside `prepared` is a mixed line."
+        },
+        "read": {
+          "enum": [],
+          "description": "A relay operation: present beside `prepared` is a mixed line."
+        }
+      },
+      "required": [
+        "token",
+        "prepared"
+      ]
+    },
+    "reply": {
+      "type": "object",
+      "description": "One reply line: exactly one of the three.",
+      "properties": {
+        "accepted": {
+          "type": "object",
+          "description": "Saved, published and ownership checked. Roles may launch.",
+          "properties": {
+            "turn_id": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+              "description": "The request's turn_id."
+            },
+            "binding": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The request's binding."
+            },
+            "writes": {
+              "type": "boolean",
+              "description": "The saved `writes`: the public capability, not model-run evidence."
+            },
+            "start_head": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 40,
+              "maxLength": 40,
+              "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+              "description": "The saved start_head."
+            },
+            "session": {
+              "enum": [
+                "new",
+                "resume",
+                "none"
+              ],
+              "description": "The saved session."
+            },
+            "start": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The envelope id of the published evt.bridge.turn.v2 start of this turn: its stable id, the same on a replay."
+            },
+            "repeat": {
+              "type": "boolean",
+              "description": "An exact repeat of a saved preparation: nothing new was saved or published."
+            }
+          },
+          "required": [
+            "turn_id",
+            "binding",
+            "writes",
+            "start_head",
+            "session",
+            "start",
+            "repeat"
+          ]
+        },
+        "refused": {
+          "type": "object",
+          "description": "A definite no. Roles clears the pending writer and fails the turn before launch, with no new writer.",
+          "properties": {
+            "turn_id": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+              "description": "The request's turn_id."
+            },
+            "binding": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The request's binding."
+            },
+            "code": {
+              "enum": [
+                "not-running",
+                "displaced",
+                "binding",
+                "shape"
+              ],
+              "description": "`not-running`: the document shows no such turn running; `displaced`: a bind with `--over` or a newer binding took over before the guarded save; `binding`: the number is not the one in force; `shape`: the request fails this schema and names a readable turn_id and binding."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "A bounded, single-line reason: no token, path or note text."
+            },
+            "recorded": {
+              "const": false,
+              "description": "Proof that no accepted or retained start exists for this turn_id and binding. Never stated where the outcome is uncertain."
+            }
+          },
+          "required": [
+            "turn_id",
+            "binding",
+            "code",
+            "reason",
+            "recorded"
+          ]
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "The line was refused as a line (a mixed or unknown operation, an unreadable request) or is the answer of a bridge without this command. Not a refusal of the preparation: unknown to roles."
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "accepted"
+          ]
+        },
+        {
+          "required": [
+            "refused"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    }
+  },
+  "required": [
+    "request",
+    "reply"
+  ]
+}
