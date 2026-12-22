@@ -121,7 +121,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         // crashed shell without releasing a still-live one.
         let user = new_build_id();
         let marker = lane.shell_marker(&user)?;
-        let _held = crate::lock::FileLock::lock(&marker)?;
+        let _held = crate::lock::FileLock::lock_file(&marker)?;
         let mut record = d.value;
         record["id"] = user.clone().into();
         let result = (|| -> Result<_> {

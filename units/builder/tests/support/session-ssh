@@ -35,6 +35,14 @@ case $* in
     fi
     if [ -e "$state/kill-hangs" ]; then read -r _ < "$state/never"; fi ;;
 esac
+case $* in
+  *ccache*)
+    echo cleanup >> "$state/cleanups"
+    if [ -e "$state/cleanup-hangs" ]; then
+      echo cleanup $$ > "$state/started"
+      read -r _ < "$state/cleanup-hangs"
+    fi ;;
+esac
 # A login shell runs its last command in its own process.
 case $* in *"__remote-helper session"*) set -- "exec $*" ;; esac
 exec 3<&0

@@ -15,7 +15,7 @@ use hgl_ai_kit::Clock as _;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write as _,
+    io::{BufRead as _, BufReader, Write as _},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -149,14 +149,39 @@ impl Remote {
         git(src, &["config", "remote.origin.uploadpack", block]);
     }
 
-    /// The nonce and pid of the next command that starts.
-    fn started(&self) -> (String, u32) {
-        let line = fs::read_to_string(self.root.join("started")).unwrap();
-        let words: Vec<_> = line.split_whitespace().collect();
-        let [nonce, pid] = words[..] else {
-            panic!("no command started: {line}");
-        };
-        (nonce.into(), pid.parse().unwrap())
+    /// Do `work`, which lasts as long as its command. That names itself (see
+    /// [`Remote::blocked`]), and `then` gets its nonce and pid.
+    fn during<T: std::fmt::Debug + Send>(
+        &self,
+        work: impl FnOnce() -> T + Send,
+        then: impl FnOnce(&str, u32),
+    ) -> (String, T) {
+        // Both ends are open before the work starts. If it ends without a command, also by
+        // a panic, the reader gets its result or the end of the file.
+        let path = self.root.join("started");
+        let mut both = fs::File::options();
+        let hold = both.read(true).write(true).open(&path).unwrap();
+        let events = fs::File::open(&path).unwrap();
+        let mut end = fs::File::options().write(true).open(&path).unwrap();
+        drop(hold);
+        std::thread::scope(|s| {
+            let work = s.spawn(move || {
+                let done = work();
+                // With a command that has started nobody reads this.
+                let _ = writeln!(end, "{:.4000}", format!("{done:?}"));
+                done
+            });
+            let mut line = String::new();
+            BufReader::new(&events).read_line(&mut line).unwrap();
+            let words: Vec<_> = line.split_whitespace().collect();
+            let pid = words.get(1).and_then(|pid| pid.parse().ok());
+            let (&[nonce, _], Some(pid)) = (&words[..], pid) else {
+                let log = fs::read_to_string(self.root.join("step.log"));
+                panic!("no command started: {line} {log:?}");
+            };
+            then(nonce, pid);
+            (nonce.into(), work.join().unwrap())
+        })
     }
 
     /// Run a step that waits for ever. `then` gets its nonce and pid, and the cancel.
@@ -182,27 +207,20 @@ impl Remote {
             slice: None,
         };
         let cancel = Cancel::default();
-        std::thread::scope(|s| {
-            let run = s.spawn(|| {
-                let log = self.root.join("step.log");
-                let run = exec.run_step(&self.workspace(), &step, &log, &cancel);
-                self.not_started(&format!("{run:?} {}", fs::read_to_string(log).unwrap()));
-                run
-            });
-            let (nonce, pid) = self.started();
-            then(&nonce, pid, &cancel);
-            (nonce, run.join().unwrap())
-        })
+        let log = self.root.join("step.log");
+        self.during(
+            || exec.run_step(&self.workspace(), &step, &log, &cancel),
+            |nonce, pid| then(nonce, pid, &cancel),
+        )
     }
 
-    /// Give the reader of `started` this text if no command did.
-    fn not_started(&self, why: &str) {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut open = fs::File::options();
-        open.write(true).custom_flags(libc::O_NONBLOCK);
-        if let Ok(mut file) = open.open(self.root.join("started")) {
-            file.write_all(why.as_bytes()).unwrap();
-        }
+    /// The checkout has a repository, whose main is fetched from itself. Its head.
+    fn repo(&self) -> String {
+        let src = self.place.join("src");
+        git(&src, &["init", "--quiet", "-b", "main"]);
+        git(&src, &["commit", "--quiet", "--allow-empty", "-m", "base"]);
+        git(&src, &["remote", "add", "origin", "."]);
+        git(&src, &["rev-parse", "HEAD"])
     }
 
     fn set(&self, name: &str, text: &str) {
@@ -238,6 +256,15 @@ impl Drop for Remote {
             }
         }
     }
+}
+
+/// The running build `ID`, which takes the checkout `KEY`.
+fn build(head: &str) -> Value {
+    json!({"v":1,"id":ID,"host":"host-a","repo":"demo","unit":"demo","issue":31,
+        "head":head,"purpose":"iterate","platform":"linux","arch":"x86_64","executor":"ssh",
+        "started_at":"20261222T120000Z","steps":[],"log_dir":"","status":"running",
+        "taking_tree":true,"asked":{"request":{"body":{"head":head},
+        "env":{"about":{"repo":"demo","issue":31}}}}})
 }
 
 fn support(name: &str) -> PathBuf {
@@ -355,17 +382,11 @@ fn a_recorded_command_over_its_time_limit_is_ended() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);
     let alias = format!("alias.wait=!{}", remote.blocked());
-    let nonce = std::thread::scope(|s| {
-        let git = s.spawn(|| {
-            let out = ssh.git(remote.place.to_str().unwrap(), &["-c", &alias, "wait"]);
-            remote.not_started(&format!("{out:?}"));
-            out
-        });
-        let (nonce, _) = remote.started();
-        ssh.expire_commands(true);
-        assert!(matches!(git.join().unwrap(), Err(HostError::Failed(_))));
-        nonce
-    });
+    let (nonce, out) = remote.during(
+        || ssh.git(remote.place.to_str().unwrap(), &["-c", &alias, "wait"]),
+        |_, _| ssh.expire_commands(true),
+    );
+    assert!(matches!(out, Err(HostError::Failed(_))));
     ssh.expire_commands(false);
     assert!(runs(&nonce));
     ssh.clean_all(&Default::default()).unwrap();
@@ -405,30 +426,29 @@ fn an_owner_that_cannot_be_read_does_not_end_the_tracking() {
 async fn a_recipe_activation_that_does_not_end_gives_its_checkout_back_later() {
     let remote = Remote::new();
     let src = remote.place.join("src");
-    git(&src, &["init", "--quiet", "-b", "main"]);
-    git(&src, &["commit", "--quiet", "--allow-empty", "-m", "base"]);
-    git(&src, &["remote", "add", "origin", "."]);
+    remote.repo();
     remote.block_fetch(&src);
     let lane = remote.lane().await;
     lane.exec.set_owner(1, 1).unwrap();
     lane.exec.take_over(&Cancel::default()).unwrap();
     remote.set("kill-fails", "all\n");
-    let nonce = std::thread::scope(|s| {
-        let refresh = s.spawn(|| {
-            let done = lane.refresh_recipe("demo");
-            remote.not_started(&format!("{done:?}"));
-            done
-        });
-        let (nonce, pid) = remote.started();
+    let activate = || lane.refresh_recipe("demo");
+    let (nonce, done) = remote.during(activate, |_, pid| {
         let made = fs::read_to_string(remote.root.join("make.json")).unwrap();
         let made: Value = serde_json::from_str(&made).unwrap();
         let row = json!([{"key":"host-a=hgl-ai","host":"host-a","path":remote.place,
             "user":made["user"]}]);
         remote.set("list.json", &row.to_string());
         kill_waiting_helper(pid);
-        refresh.join().unwrap().unwrap_err();
-        nonce
     });
+    done.unwrap_err();
+    assert!(runs(&nonce) && !remote.freed());
+    // The main checkout of another repository does not wait for its kill.
+    remote.kills();
+    lane.reclaim_shells(Some("demo")).unwrap();
+    assert_eq!(remote.kills(), 0);
+    lane.reclaim_shells(Some("hgl-ai")).unwrap();
+    assert_ne!(remote.kills(), 0);
     assert!(runs(&nonce) && !remote.freed());
 
     let examples = examples::Examples::new();
@@ -471,32 +491,17 @@ async fn a_start_that_does_not_take_over_shows_no_waits() {
 async fn a_checkout_is_freed_only_after_its_commands_end() {
     let remote = Remote::new();
     let src = remote.place.join("src");
-    git(&src, &["init", "--quiet", "-b", "main"]);
-    git(&src, &["commit", "--quiet", "--allow-empty", "-m", "base"]);
-    git(&src, &["remote", "add", "origin", "."]);
-    let head = git(&src, &["rev-parse", "HEAD"]);
+    let head = remote.repo();
     let lane = remote.lane().await;
     lane.exec.set_owner(1, 1).unwrap();
     lane.exec.take_over(&Cancel::default()).unwrap();
-    let mut record = json!({"v":1,"id":ID,"host":"host-a","repo":"demo","unit":"demo","issue":31,
-        "head":head,"purpose":"iterate","platform":"linux","arch":"x86_64","executor":"ssh",
-        "started_at":"20261222T120000Z","steps":[],"log_dir":"","status":"running",
-        "taking_tree":true,"asked":{"request":{"body":{"head":head},
-        "env":{"about":{"repo":"demo","issue":31}}}}});
+    let mut record = build(&head);
 
     // The fetch of main outlives a failed `take`, before a workspace exists.
     remote.block_fetch(&src);
-    let nonce = std::thread::scope(|s| {
-        let take = s.spawn(|| {
-            let taken = lane.take(&record).map(|_| ());
-            remote.not_started(&format!("{taken:?}"));
-            taken
-        });
-        let (nonce, pid) = remote.started();
-        kill_waiting_helper(pid);
-        take.join().unwrap().unwrap_err();
-        nonce
-    });
+    let take = || lane.take(&record).map(|_| ());
+    let (nonce, taken) = remote.during(take, |_, pid| kill_waiting_helper(pid));
+    taken.unwrap_err();
     remote.set("kill-fails", "all\n");
     remote.kills();
     assert!(!lane.free_owned(ID).unwrap());
@@ -536,6 +541,54 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     let row = hub.doc_get(&name).await.unwrap().unwrap().value;
     assert!(row["taking_tree"].is_null() && !runs(&nonce) && remote.freed());
     worker.shutdown_remote().await;
+}
+
+/// The background retry and the next build's preparation can free one build at a time. The
+/// second must not clean a checkout that the next build already has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_is_cleaned_once_before_the_next_build_has_it() {
+    let remote = Remote::new();
+    let head = remote.repo();
+    let lane = remote.lane().await;
+    lane.exec.set_owner(1, 1).unwrap();
+    lane.exec.take_over(&Cancel::default()).unwrap();
+    lane.take(&build(&head)).unwrap();
+    let held = remote.root.join("cleanup-hangs");
+    let made = Command::new("mkfifo").arg(&held).status();
+    assert!(made.unwrap().success());
+    // It keeps the cleanup waiting.
+    let hold = fs::File::options().read(true).write(true).open(&held);
+    let hold = hold.unwrap();
+    std::thread::scope(|s| {
+        let mut second = None;
+        let (_, first) = remote.during(
+            || lane.free(KEY, ID),
+            |_, _| {
+                let (calls, called) = std::sync::mpsc::channel();
+                let lane = &lane;
+                second = Some(s.spawn(move || {
+                    calls.send(()).unwrap();
+                    lane.free(KEY, ID)
+                }));
+                called.recv().unwrap();
+                let early = remote.freed();
+                fs::remove_file(&held).unwrap();
+                drop(hold);
+                assert!(!early);
+            },
+        );
+        assert!(first.unwrap());
+        assert!(second.unwrap().join().unwrap().unwrap());
+    });
+    let cleanups = fs::read_to_string(remote.root.join("cleanups")).unwrap();
+    assert_eq!(cleanups.lines().count(), 1);
+    lane.disconnect().await;
+}
+
+#[test]
+#[should_panic(expected = "no command started: \"refused\"")]
+fn a_command_that_does_not_start_fails_its_test() {
+    Remote::new().during(|| "refused", |_, _| {});
 }
 
 /// hgl-ai#3015: the first start ran on a clock that was two hours fast.
@@ -579,18 +632,22 @@ fn a_start_drains_a_record_that_is_empty_or_cut_off() {
     fs::write(record(empty), "").unwrap();
     fs::write(record(cut), "{\"nonce\":\"f123").unwrap();
     // One of the two commands still runs.
-    let mut live = Command::new("/bin/sh")
-        .args(["-c", &remote.blocked()])
-        .env("HGL_AI_RECORD", cut)
-        .spawn()
-        .unwrap();
-    assert_eq!(remote.started().0, cut);
+    let live = || {
+        let mut live = Command::new("/bin/sh");
+        live.args(["-c", &remote.blocked()]);
+        live.env("HGL_AI_RECORD", cut).status().unwrap()
+    };
     let ssh = remote.unowned();
     ssh.set_owner(2, 1).unwrap();
-    let found = ssh.take_over(&Cancel::default()).unwrap();
+    let mut found = None;
+    let (nonce, ended) = remote.during(live, |_, _| {
+        found = Some(ssh.take_over(&Cancel::default()));
+    });
+    assert_eq!(nonce, cut);
+    let found = found.unwrap().unwrap();
     assert_eq!((found.records, found.killed), (2, 1));
     use std::os::unix::process::ExitStatusExt as _;
-    assert_eq!(live.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert_eq!(ended.signal(), Some(libc::SIGKILL));
     assert!(!dir.exists());
 
     // A name that is no nonce proves nothing: the error says which file it is.
