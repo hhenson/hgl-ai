@@ -72,9 +72,7 @@ impl Worker {
         let d = get(h, field(&m.body, "id")?).await?;
         let leader = get(h, work(&d.value)).await?.value;
         ensure!(leader["host"] == self.lane.cfg.host, "wrong log host");
-        // The run can have gone with a task that it is no longer taken to be for.
-        let owner = task(&leader).or_else(|| former_task(&leader));
-        let gone = || Reply::value(json!({"gone":"with-task","task":owner}));
+        let gone = || Reply::value(json!({"gone":"with-task","task":task(&leader)}));
         if leader["gone"] == true {
             return Ok(gone());
         }
@@ -83,19 +81,10 @@ impl Worker {
             Ok(bytes) => Ok(Reply::value(json!({"data":STANDARD.encode(bytes)}))),
             Err(e) => {
                 // Closure removes the output first and marks the run after.
-                // Its tombstone is older than both. An older tester's can have
-                // been cut short in between: see `former_task`.
-                let removed = match task(&leader) {
-                    Some(_) => !self.lane.has_output(id)?,
-                    None => {
-                        leader["freed"] == true
-                            && leader["apart"] != true
-                            && self.lane.output_lost(&leader).unwrap_or(false)
-                    }
-                };
-                if let Some(t) = &owner
-                    && removed
-                    && h.doc_get(&closed(t)).await?.is_some()
+                // Its tombstone is older than both.
+                if let Some(t) = task(&leader)
+                    && !self.lane.has_output(id)?
+                    && h.doc_get(&closed(&t)).await?.is_some()
                 {
                     return Ok(gone());
                 }

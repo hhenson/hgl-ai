@@ -85,16 +85,6 @@ pub fn task(r: &Value) -> Option<Value> {
     let issue = r["about"]["issue"].as_u64().filter(|_| !shared)?;
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
-/// The task that a tester from before hgl-ai#2886 took a run to be for. Such a
-/// run can still have its place, its output or its end recorded under it.
-/// That tester marked each run it completed for such a task as `freed`; none
-/// that starts now is, unless `task` names its task. A closure marks those that
-/// it leaves in place as `apart`.
-pub fn former_task(r: &Value) -> Option<Value> {
-    let about = &r["about"];
-    let issue = about["issue"].as_u64().or_else(|| about["pr"].as_u64())?;
-    Some(json!({"repo":r["repo"],"issue":issue}))
-}
 
 pub fn compatible(b: &Value) -> bool {
     b["platform"] == std::env::consts::OS && b["arch"] == std::env::consts::ARCH
@@ -482,37 +472,6 @@ impl Lane {
             None => false,
         })
     }
-    /// Whether part of what a completed run left is there no more. An error is
-    /// no answer: only what is known to be missing counts.
-    pub fn output_lost(&self, r: &Value) -> Result<bool> {
-        let dir = match self.indexed(field(r, "id")?) {
-            Ok(Some(dir)) => dir,
-            Err(e) if e.is::<std::io::Error>() => return Err(e),
-            // No index, or one that leads to no output.
-            Ok(None) | Err(_) => return Ok(true),
-        };
-        if !dir.try_exists()? {
-            return Ok(true);
-        }
-        if !dir.join(crate::store::STATUS_FILE).try_exists()? {
-            // One that ended before its tests were read never had a status.
-            let steps = r["steps"].as_array().is_some_and(|s| !s.is_empty());
-            return Ok(steps || !r["recipe_rev"].is_null());
-        }
-        Ok(crate::log::lost(&dir)?)
-    }
-    /// The same for a run in the directory of task `t`, which can be closed to
-    /// its owner until it is cleaned up.
-    pub fn output_lost_with(&self, t: &Value, r: &Value) -> Result<bool> {
-        let root = self.task_root(t)?;
-        for dir in [root.clone(), root.join(field(r, "id")?)] {
-            match cleanup::open_up(&dir) {
-                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        self.output_lost(r)
-    }
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;
         crate::log::saved_redacted(
@@ -621,15 +580,7 @@ impl Lane {
         Ok(())
     }
 
-    /// Remove the output of the runs `ids` of a task. Its directory goes whole,
-    /// but for the output of the runs `keep`, which are for no task.
-    pub fn remove(
-        &self,
-        t: &Value,
-        ids: &[String],
-        legacy: &[String],
-        keep: &[String],
-    ) -> Result<()> {
+    pub fn remove(&self, t: &Value, ids: &[String], legacy: &[String]) -> Result<()> {
         // Derive deletion targets from the task and the run records,
         // never the index. Both layouts can predate index publication.
         for id in ids.iter().chain(legacy) {
@@ -638,7 +589,7 @@ impl Lane {
         if !legacy.is_empty() {
             self.remove_legacy(t, legacy)?;
         }
-        cleanup::task_except(&self.task_root(t)?, keep)?;
+        cleanup::task(&self.task_root(t)?)?;
         let index = self.cfg.root.join("index");
         if !index.try_exists()? {
             return Ok(());
@@ -879,7 +830,7 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
     for _ in 0..2 {
-        lane.remove(&task, &ids, &[], &[]).unwrap();
+        lane.remove(&task, &ids, &[]).unwrap();
         assert!(!dir.exists() && !second.exists());
         assert!(other.exists());
         assert!(index.join(other.file_name().unwrap()).is_file());
