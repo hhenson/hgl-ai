@@ -324,7 +324,14 @@ impl Lane {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
-        let s: crate::build::Summary = serde_json::from_slice(&bytes)?;
+        // A host that lost power can leave the name without its data.
+        let s: crate::build::Summary = match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(%id, %e, "unreadable saved result");
+                return Ok(None);
+            }
+        };
         ensure!(
             s.id == id
                 && s.status.is_final()

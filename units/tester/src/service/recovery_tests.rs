@@ -298,6 +298,33 @@ async fn closure_wins_over_saved_pass_on_restart_and_background_retry() {
 }
 
 #[tokio::test]
+async fn restart_ends_a_run_whose_saved_summary_is_unreadable() {
+    let examples = Examples::new();
+    for saved in [Some(&b""[..]), Some(b"{\"v\":1,"), None] {
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let root = tempfile::tempdir().unwrap();
+        let (run, summary) = running(&p, h.as_ref(), false).await;
+        let id = field(&run, "id").unwrap();
+        let dir = worker(root.path()).lane.take(&run).unwrap();
+        crate::store::write_final(&dir, &summary).unwrap();
+        if let Some(bytes) = saved {
+            std::fs::write(dir.join(crate::store::SUMMARY_FILE), bytes).unwrap();
+        }
+        worker(root.path()).start(h.clone()).await.unwrap();
+        if saved.is_some() {
+            check_ended(&p, h.as_ref(), id, root.path()).await;
+            let r = get(h.as_ref(), id).await.unwrap().value;
+            assert_eq!(r["reason"], "tester restarted");
+        } else {
+            let r = get(h.as_ref(), id).await.unwrap().value;
+            assert_eq!(r["status"], "pass");
+            assert_eq!(r["published"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn restart_releases_claim_when_owner_died_publishing_index() {
     let examples = Examples::new();
     for legacy in [false, true] {
