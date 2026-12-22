@@ -36,9 +36,17 @@ fn fixture(p: &Player, id: &str, name: &str) -> Value {
         .unwrap()
         .value
 }
+/// The builder's record of the build that `event` reports.
+fn build_doc(p: &Player, event: &Value) -> Value {
+    let mut doc = event["body"].clone();
+    doc["asked"] = fixture(p, "doc.builder.build.v2", "gate-pass-replaced.json")["asked"].clone();
+    doc
+}
 fn lane(dir: &Path) -> Lane {
+    let contracts = dir.join("contracts");
+    Examples::write(&contracts);
     let cfg =
-        serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":"unused"})).unwrap();
+        serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":contracts})).unwrap();
     Lane::new(cfg).unwrap()
 }
 fn worker(dir: &Path) -> Worker {
@@ -125,7 +133,7 @@ echo "test $1 ... ok"
     let serving = builder(&p, files).await;
     let add = |v: &Value| {
         let h = p.connect("builder");
-        let b = v["body"].clone();
+        let b = build_doc(&p, v);
         async move {
             h.doc_create(
                 &format!("doc.builder.build.{}", b["id"].as_str().unwrap()),
@@ -372,7 +380,7 @@ esac
                 "doc.builder.build.{}",
                 built["body"]["id"].as_str().unwrap()
             ),
-            built["body"].clone(),
+            build_doc(&p, &built),
         )
         .await
         .unwrap();

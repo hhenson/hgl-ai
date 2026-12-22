@@ -15,12 +15,20 @@ use std::{fs, path::Path};
 #[path = "support/examples.rs"]
 mod examples;
 
-async fn seed(h: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
+fn lane(root: &Path, contracts: &Path) -> Lane {
     let cfg = serde_json::from_value(
-        json!({"host":"test-a","root":root,"tree":"unused","contracts":"unused"}),
+        json!({"host":"test-a","root":root,"tree":"unused","contracts":contracts}),
     )
     .unwrap();
-    let lane = Lane::with_method(cfg, hgl_ai_tester::cap::Method::Rlimit).unwrap();
+    Lane::with_method(cfg, hgl_ai_tester::cap::Method::Rlimit).unwrap()
+}
+fn builds_by_id() -> Fixtures {
+    Fixtures::new().key_of("doc.builder.build.v2", |v| {
+        v["id"].as_str().unwrap_or("bad").into()
+    })
+}
+async fn seed(h: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
+    let lane = lane(root, &c.roots()[0]);
     let (docs, _) = c.examples("doc.tester.run.v1").unwrap();
     let gate = docs
         .iter()
@@ -63,9 +71,7 @@ async fn service() {
         &e.roots(),
         &e.manifest(),
         |p| {
-            p.fixtures = Fixtures::new().key_of("doc.builder.build.v2", |v| {
-                v["id"].as_str().unwrap_or("bad").into()
-            });
+            p.fixtures = builds_by_id();
         },
         |hub| async move {
             let contracts = Contracts::open(&roots).unwrap();
@@ -73,6 +79,29 @@ async fn service() {
             Tester::service(hub)
                 .start(Tester::new(contracts, worker))
                 .await
+        },
+    )
+    .await
+    .assert_clean();
+}
+/// The builder's documents reach a run through one reader, whichever way they
+/// are found.
+#[tokio::test(start_paused = true)]
+async fn build_documents() {
+    let e = examples::Examples::new();
+    let dir = tempfile::tempdir().unwrap();
+    let lane = std::sync::Arc::new(lane(dir.path(), &e.roots()[0]));
+    contract::documents_with(
+        &e.roots(),
+        &e.manifest(),
+        |p| p.fixtures = builds_by_id(),
+        |hub, name| {
+            let lane = lane.clone();
+            async move {
+                let doc = hub.doc_get(&name).await.unwrap().unwrap();
+                lane.check_build(&name, &doc.value)
+                    .map_err(|e| e.to_string())
+            }
         },
     )
     .await

@@ -691,7 +691,7 @@ impl Worker {
         if let Some(t) = task(r) {
             ensure!(h.doc_get(&closed(&t)).await?.is_none(), "ended")
         }
-        let b = lane::build(h.as_ref(), field(r, "build")?).await?;
+        let b = self.lane.build(h.as_ref(), field(r, "build")?).await?;
         ensure!(
             b["unit"] == r["unit"]
                 && b["repo"] == r["repo"]
@@ -1034,7 +1034,7 @@ impl Worker {
                 self.submit(h, r).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
-                for r in nightly::runs(h, &self.lane.cfg.host, m).await? {
+                for r in nightly::runs(h, &self.lane, m).await? {
                     self.submit(h, r).await?;
                 }
             }

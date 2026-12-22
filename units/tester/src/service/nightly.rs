@@ -2,7 +2,8 @@
 //! resume that selection even if the builder's inventory has changed.
 use super::*;
 
-pub(super) async fn runs(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Value>> {
+pub(super) async fn runs(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
+    let host = &lane.cfg.host;
     let id = &m.env.id;
     let name = format!("doc.tester.nightly.{id}");
     let tick = json!({"env":m.env.fixed(),"body":m.body});
@@ -10,7 +11,7 @@ pub(super) async fn runs(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Val
     let mut saved = match retry_unreachable(h, id, read).await? {
         Some(doc) => doc,
         None => {
-            let runs = select(h, host, m).await?;
+            let runs = select(h, lane, m).await?;
             let plan = json!({"tick": tick, "host":host, "runs": runs});
             ensure!(
                 serde_json::to_vec(&plan)?.len() <= hgl_ai_kit::hub::nats::MAX_DOC_BYTES,
@@ -26,13 +27,13 @@ pub(super) async fn runs(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Val
         }
     };
     ensure!(saved.value["tick"] == tick, "tick id names another nightly");
-    ensure!(saved.value["host"] == host, "wrong nightly host");
+    ensure!(saved.value["host"] == *host, "wrong nightly host");
     Ok(serde_json::from_value(saved.value["runs"].take())?)
 }
 
-async fn select(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Value>> {
+async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
     let mut newest = std::collections::BTreeMap::new();
-    for name in h.doc_keys("doc.builder.build.").await? {
+    for name in h.doc_keys(lane::BUILDS).await? {
         let Some(doc) = h.doc_get(&name).await? else {
             continue;
         };
@@ -42,6 +43,11 @@ async fn select(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Value>> {
             || !lane::compatible(&build)
             || !build["replaced"].is_null()
         {
+            continue;
+        }
+        // One bad document must not cost the other units their night.
+        if let Err(e) = lane.check_build(&name, &build) {
+            tracing::warn!(%name, %e, "build left out of the night");
             continue;
         }
         let k = (
@@ -60,7 +66,7 @@ async fn select(h: &dyn Hub, host: &str, m: &Message) -> Result<Vec<Value>> {
         .into_values()
         .map(|((_, build), b)| {
             let id = next_id(m, &build);
-            plan::event(h, host, &id, m, &b)
+            plan::event(h, &lane.cfg.host, &id, m, &b)
         })
         .collect()
 }

@@ -4,6 +4,7 @@ use hgl_ai_kit::{Hub, Running};
 use std::sync::Arc;
 
 use crate::cut;
+mod builds;
 mod converge;
 mod lineage;
 mod overrides;
@@ -40,7 +41,7 @@ parser='cargo'
     p.connect("builder")
         .doc_create(
             &format!("doc.builder.build.{}", b["id"].as_str().unwrap()),
-            b.clone(),
+            build_doc(p, &built),
         )
         .await
         .unwrap();
@@ -193,7 +194,11 @@ async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
 }
 
 async fn deliver_build(p: &mut Player, service: &mut Running, built: &Value) {
-    let place = p.give_raw("evt.builder.built.v1", built).unwrap();
+    deliver(p, service, "evt.builder.built.v1", built).await;
+}
+
+async fn deliver(p: &mut Player, service: &mut Running, contract: &str, event: &Value) {
+    let place = p.give_raw(contract, event).unwrap();
     let status = service
         .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
         .await;
@@ -213,7 +218,7 @@ async fn packed_gate_needs_no_tree_and_keeps_logs_until_task_close() {
     // operation is available, even during restart and task cleanup.
     let start = || async {
         let cfg = serde_json::from_value(json!({
-            "host":"test-a", "root":dir.path(), "contracts":"unused",
+            "host":"test-a", "root":dir.path(), "contracts":e.roots()[0],
             "tree":dir.path().join("unavailable")
         }))
         .unwrap();
@@ -362,7 +367,7 @@ async fn renewed_again_returns_the_first_custom_run_after_ack_and_restart() {
     let h = p.connect("tester");
     let (built, server) = pack(&p).await;
     let original = requests::custom(&p, &built);
-    let mut old = crate::plan::request(h.as_ref(), "test-a", &message(&original))
+    let mut old = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(&original))
         .await
         .unwrap();
     old["status"] = "not-run".into();

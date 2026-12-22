@@ -1,5 +1,5 @@
 //! Freeze selectors at admission. Result rows are never selectors for a retry.
-use crate::lane::{build, field};
+use crate::lane::{Lane, field};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, clock::utc_stamp};
 use serde_json::{Value, json};
@@ -84,7 +84,8 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
     Ok(r)
 }
 
-pub async fn request(h: &dyn Hub, host: &str, m: &Message) -> Result<Value> {
+pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
+    let host = &lane.cfg.host;
     let body = &m.body;
     let kind = field(body, "kind")?;
     let id = field(body, "id")?;
@@ -99,7 +100,7 @@ pub async fn request(h: &dyn Hub, host: &str, m: &Message) -> Result<Value> {
             "started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"}),
         );
     }
-    let b = build(h, field(body, "build")?).await?;
+    let b = lane.build(h, field(body, "build")?).await?;
     ensure!(
         body.get("repo").is_none_or(|repo| repo == &b["repo"]),
         "wrong repository"

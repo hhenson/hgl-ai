@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use hgl_ai_kit::{Answer, Draft, Hub, Reply, State};
+use hgl_ai_kit::{Answer, Draft, Hub, Reply, State, testing::player::Contracts};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub(crate) mod cleanup;
@@ -42,7 +42,12 @@ pub struct Lane {
     pub launcher: Launcher,
     pub live: Arc<Live>,
     admission: Option<Arc<driver::admission::Host>>,
+    // Opened at the first build document. The settings name the directory.
+    contracts: Mutex<Option<Contracts>>,
 }
+
+pub const BUILDS: &str = "doc.builder.build.";
+const BUILD_CONTRACT: &str = "doc.builder.build.v2";
 
 pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().with_context(|| format!("missing {k}"))
@@ -66,19 +71,6 @@ pub fn task(r: &Value) -> Option<Value> {
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
-pub async fn build(h: &dyn Hub, id: &str) -> Result<Value> {
-    check_build_id(id)?;
-    let record = h
-        .doc_get(&format!("doc.builder.build.{id}"))
-        .await?
-        .context("unknown build")?
-        .value;
-    ensure!(
-        record["id"] == id && record["status"] == "pass",
-        "build did not pass"
-    );
-    Ok(record)
-}
 pub fn compatible(b: &Value) -> bool {
     b["platform"] == std::env::consts::OS && b["arch"] == std::env::consts::ARCH
 }
@@ -195,7 +187,43 @@ impl Lane {
             launcher: Launcher::recorded(records, method),
             cfg,
             admission,
+            contracts: Mutex::default(),
         })
+    }
+    /// Another unit wrote this document. Nothing in it selects, names or
+    /// judges a run until the whole of it fits the builder's contract.
+    pub fn check_build(&self, name: &str, record: &Value) -> Result<()> {
+        let mut contracts = self.contracts.lock().unwrap();
+        let reader = match &mut *contracts {
+            Some(open) => open,
+            none => none.insert(
+                Contracts::open(std::slice::from_ref(&self.cfg.contracts))
+                    .map_err(anyhow::Error::msg)?,
+            ),
+        };
+        let errors = reader.check(BUILD_CONTRACT, record);
+        ensure!(
+            errors.is_empty(),
+            "invalid build document: {}",
+            crate::redact::single_line(&errors.join(", "), 200)
+        );
+        let id = field(record, "id")?;
+        check_build_id(id)?;
+        ensure!(
+            name.strip_prefix(BUILDS) == Some(id),
+            "build document names another build"
+        );
+        Ok(())
+    }
+    pub async fn build(&self, h: &dyn Hub, id: &str) -> Result<Value> {
+        check_build_id(id)?;
+        let doc = h
+            .doc_get(&format!("{BUILDS}{id}"))
+            .await?
+            .context("unknown build")?;
+        self.check_build(&doc.name, &doc.value)?;
+        ensure!(doc.value["status"] == "pass", "build did not pass");
+        Ok(doc.value)
     }
     fn task_root(&self, t: &Value) -> Result<PathBuf> {
         let repo = field(t, "repo")?;
@@ -419,7 +447,7 @@ impl Lane {
         cancel: &Cancel,
     ) -> Result<Prepared> {
         let id = field(r, "id")?;
-        let b = build(h, field(r, "build")?).await?;
+        let b = self.build(h, field(r, "build")?).await?;
         ensure!(
             b["unit"] == r["unit"]
                 && b["repo"] == r["repo"]
@@ -437,7 +465,7 @@ impl Lane {
             ("HGL_AI_RUN_ID".into(), id.into()),
         ];
         if let Some(other) = r["for"].as_str() {
-            let source = build(h, other).await?;
+            let source = self.build(h, other).await?;
             ensure!(
                 source["unit"] == r["unit"] && source["repo"] == r["repo"],
                 "wrong artifact under test"
