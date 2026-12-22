@@ -1034,25 +1034,15 @@ async fn github_config_reads_keep_their_bounds() {
 }
 
 #[tokio::test]
-async fn github_paths_at_lists_the_files_of_a_whole_tree_only() {
-    let node =
-        |path: &str, kind: &str| json!({"path": path, "mode": "1", "type": kind, "sha": OTHER});
-    for truncated in [false, true] {
-        let gh = FakeGh::default().on(
-            &format!("repos/org-alpha/alpha/git/trees/{HEAD}?recursive=1"),
-            &json!({"truncated": truncated, "tree": [node("a", "tree"), node("a/b.rs", "blob")]})
-                .to_string(),
-        );
-        let forge = GithubForge::new(&gh, "org-alpha");
-        let paths = forge.paths_at("alpha", HEAD).await;
-        assert_eq!(paths.ok(), (!truncated).then(|| vec!["a/b.rs".to_owned()]));
-        assert!(forge.paths_at("alpha", "main").await.is_err());
-    }
-}
-
-#[tokio::test]
-async fn github_file_at_and_moved_past() {
+async fn github_file_at_paths_at_and_moved_past() {
     use base64::{Engine, engine::general_purpose::STANDARD};
+    let tree = |truncated: bool| {
+        let node =
+            |path: &str, kind: &str| json!({"path": path, "mode": "1", "type": kind, "sha": OTHER});
+        json!({"truncated": truncated, "tree": [node("a", "tree"), node("a/b.rs", "blob")]})
+            .to_string()
+    };
+    let tree_of = |sha: &str| format!("repos/org-alpha/alpha/git/trees/{sha}?recursive=1");
     let at = |path: &str| format!("repos/org-alpha/alpha/contents/{path}?ref={HEAD}");
     let gh = FakeGh::default()
         .on(
@@ -1078,10 +1068,16 @@ async fn github_file_at_and_moved_past() {
         .on(
             &format!("compare/{HEAD}...{OTHER}?per_page=1"),
             r#"{"status":"behind"}"#,
-        );
+        )
+        .on(&tree_of(HEAD), &tree(false))
+        .on(&tree_of(OTHER), &tree(true));
     let forge = GithubForge::new(&gh, "org-alpha");
     cases::file_at_reads_a_file_or_none(&forge).await;
     cases::moved_past_says_whether_main_has_more(&forge).await;
+    // The files alone, and only of a tree that is listed whole.
+    assert_eq!(forge.paths_at("alpha", HEAD).await.unwrap(), ["a/b.rs"]);
+    assert!(forge.paths_at("alpha", OTHER).await.is_err());
+    assert!(forge.paths_at("alpha", "main").await.is_err());
     let gh = FakeGh::default();
     cases::file_at_refuses_an_unsafe_query(&GithubForge::new(&gh, "org-alpha")).await;
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
