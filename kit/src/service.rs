@@ -204,6 +204,7 @@ pub struct Service {
     ways: Vec<String>,
     overrides: Vec<u32>,
     boot: Option<crate::Time>,
+    boot_id: Option<String>,
     host: Option<String>,
     started: Option<crate::Time>,
     retry: chrono::Duration,
@@ -220,6 +221,7 @@ impl Service {
             ways: Vec::new(),
             overrides: vec![V],
             boot: None,
+            boot_id: None,
             host: way::host(),
             started: None,
             retry: chrono::Duration::seconds(30),
@@ -247,10 +249,17 @@ impl Service {
         self
     }
 
-    /// The host's boot and name, in place of reading them.
+    /// The host's boot and name, in place of reading them. Its `up` then has a `boot_id`
+    /// only where [`Self::boot_id`] gives one.
     pub fn boot(mut self, boot: crate::Time, host: Option<&str>) -> Self {
         self.boot = Some(boot);
         self.host = host.map(str::to_owned);
+        self
+    }
+
+    /// Which boot of the host it is, in place of reading it ([`way::boot_id`]).
+    pub fn boot_id(mut self, id: &str) -> Self {
+        self.boot_id = Some(id.to_owned());
         self
     }
 
@@ -284,6 +293,8 @@ impl Service {
             true => futures::stream::pending().boxed(),
             false => self.hub.consume(&self.unit, &self.filters).await?,
         };
+        let boot_id = self.boot_id.clone();
+        let boot_id = boot_id.or_else(|| self.boot.is_none().then(way::boot_id)?);
         let boot = self
             .boot
             .or_else(way::boot)
@@ -291,6 +302,7 @@ impl Service {
         let up = Up {
             running_version: self.version.clone(),
             boot: utc_stamp(boot),
+            boot_id,
             host: self.host.clone(),
             running_commit: BUILD_COMMIT.map(str::to_owned),
             started_at: self

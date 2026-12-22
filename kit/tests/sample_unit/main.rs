@@ -168,6 +168,32 @@ async fn reads_its_settings_answers_health_and_publishes_up() {
     );
 }
 
+/// Two processes of one boot, the host's clock set between them: the time of the boot
+/// moves and its id does not. A boot given without an id has none (hgl-ai#2983).
+#[tokio::test]
+async fn its_up_says_which_boot_it_is_whatever_the_clock_says() {
+    struct Idle;
+    impl Unit for Idle {}
+    let mut player = Player::new(&contracts()).unwrap();
+    let id = "7f7c1d5e-2f0b-4a7e-9d0a-3f3f1f0c2b11";
+    for (seconds, id) in [(0, Some(id)), (40, Some(id)), (0, None)] {
+        let boot = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+        let service = Service::new("sample", "v1", player.connect("sample")).boot(boot, None);
+        let service = match id {
+            Some(id) => service.boot_id(id),
+            None => service,
+        };
+        let running = service.start(Idle).await.unwrap();
+        running.stop().await.unwrap();
+        let stored = player.hub.stored();
+        let up = stored.iter().rfind(|s| s.subject == "evt.sample.up");
+        let up = up.unwrap().decode().unwrap();
+        assert_eq!(up.body["boot"], hgl_ai_kit::clock::utc_stamp(boot));
+        assert_eq!(up.body.get("boot_id"), id.map(|id| json!(id)).as_ref());
+        assert!(player.contracts.check("up.v1", &up.to_json()).is_empty());
+    }
+}
+
 #[tokio::test]
 async fn is_skipped_and_unskipped() {
     let mut player = Player::new(&contracts()).unwrap();
