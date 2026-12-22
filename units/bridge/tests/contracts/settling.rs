@@ -180,10 +180,14 @@ async fn a_worker_runs_only_once_every_build_it_awaits_is_answered() {
     w.roles.answers(wrote(H1));
     let running = w.start().await;
     w.bind("impl", 1).await;
+    // Written while no bridge runs: the next one reads both as it takes the
+    // worker, and not from a watch that a note can overtake.
+    running.stop().await.unwrap();
     w.amend(PLAYED_HOST, DOC, |d| {
         d["asks"] = json!([build(ASK), build(OTHER)])
     })
     .await;
+    let running = w.start().await;
     let work = w.assign("work").await;
     let one = w.built(&worker("impl"), "one", ASK).await;
     w.taken("one").await;
