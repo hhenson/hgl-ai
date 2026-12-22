@@ -1,17 +1,177 @@
 //! Workflow 3. Keep only the bridge's link evidence, never notes or actions.
 use crate::{Rules, Task, worker::valid_family};
-use hgl_ai_kit::Message;
+use hgl_ai_kit::{Hub, Message, Seat, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Writers {
     starts: BTreeMap<String, Link>,
+    #[serde(default)]
+    first_worker: Option<(u64, String)>,
     // A recovery can publish the completion before we recover the owing end.
     ends: BTreeMap<String, Link>,
     done: BTreeMap<String, Link>,
+    #[serde(default)]
+    originals: Originals,
+    // Slice 2 keys stay legacy for good. A timeline behind the row can
+    // later expose another candidate the old row already acknowledged.
+    #[serde(default)]
+    legacy: Legacy,
     conflict: bool,
+    // Set by recovery: the timeline has not yet folded through the migration
+    // bound, or a retained row inside it can no longer be read.
+    #[serde(skip)]
+    uncovered: bool,
+    #[serde(skip)]
+    unreadable: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Legacy {
+    starts: BTreeSet<String>,
+    done: BTreeSet<String>,
+    #[serde(default)]
+    ends: BTreeSet<String>,
+    // The newest legacy copy held for recovery.
+    #[serde(default)]
+    through: Option<u64>,
+    // The EVT place of this task's migration decision. It follows every
+    // event slice 2 acknowledged, which no delivered place can show: a
+    // delivery may be delayed, and a saved Ready may never fold again.
+    // Only a timeline folded through both bounds holds every candidate.
+    #[serde(default)]
+    park: Option<u64>,
+    // Every EVT place from the task's first turn through this one was read
+    // and compared, so a later expiry cannot reopen it.
+    #[serde(default)]
+    verified: Option<u64>,
+    // The first of those places that EVT no longer holds.
+    #[serde(default)]
+    gap: Option<u64>,
+}
+
+/// One task-scoped decision, published once after the upgrade. A timeline
+/// folded through its place has folded all slice 2 history for the task.
+pub(crate) fn migration(task: &Task) -> String {
+    format!("migrate-{}", crate::review::scope(task))
+}
+
+async fn park(hub: &dyn Hub, task: &Task, trigger: u64) -> anyhow::Result<u64> {
+    let id = migration(task);
+    if let Some(m) = hub.fetch(&id).await? {
+        anyhow::ensure!(
+            m.env.sender == hub.identity() && m.env.kind == "evt.coordinator.decision",
+            "migration decision id already used"
+        );
+        return Ok(m.place.seq);
+    }
+    let body = serde_json::json!({"trigger":trigger,"rule":"slice-2-migration","action":"park",
+        "state":"not-acted","to":null,"candidates":[],
+        "reason":"waiting for retained writer history"});
+    let event = hgl_ai_kit::Draft::new("evt.coordinator.decision", body)
+        .v(2)
+        .id(id)
+        .about(hgl_ai_kit::About {
+            repo: Some(task.repo.clone()),
+            issue: Some(task.issue),
+            ..Default::default()
+        });
+    Ok(hub.publish(event).await?.place.seq)
+}
+
+// The projected links omit notes, actions and envelope fields. Remember
+// their identity without retaining those payloads in the pool or archive.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Originals {
+    events: BTreeMap<String, String>,
+    starts: BTreeMap<String, String>,
+    completions: BTreeMap<String, String>,
+    // A completion can arrive before the end that supplies its writer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    completion_stamps: BTreeMap<String, Stamps>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Stamps {
+    role: Option<String>,
+    account: Option<String>,
+    model: Option<String>,
+}
+
+impl Stamps {
+    fn matches(&self, turn: &Link) -> bool {
+        (self.role.is_none() || self.role == turn.role)
+            && (self.account.is_none() || self.account == turn.account)
+            && (self.model.is_none() || self.model == turn.model)
+    }
+}
+
+pub(crate) fn authenticated(m: &Message) -> bool {
+    m.place.stream == hub::EVENTS
+        && m.place.seq > 0
+        && m.env.kind == "evt.bridge.turn"
+        && m.env.v == 2
+        && m.env
+            .sender
+            .strip_prefix("bridge.")
+            .is_some_and(hub::is_host)
+        && m.env.check().is_ok()
+}
+
+pub(crate) fn fixed(m: &Message) -> Value {
+    let mut stamp = m.env.fixed();
+    // A takeover bridge may publish the very same decided end.
+    if matches!(
+        m.body["phase"].as_str(),
+        Some("ended" | "failed" | "round-end-done")
+    ) && authenticated(m)
+    {
+        stamp["sender"] = Value::Null;
+    }
+    stamp
+}
+
+impl Originals {
+    fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
+        let b = &m.body;
+        let digest = |bytes: Vec<u8>| format!("{:x}", Sha256::digest(bytes));
+        let event = digest(serde_json::to_vec(&(fixed(m), b))?);
+        if let Some(previous) = self.events.get(&m.env.id) {
+            return Ok(previous == &event);
+        }
+        self.events.insert(m.env.id.clone(), event);
+        Ok(match b["phase"].as_str() {
+            Some("started") => {
+                let body = digest(serde_json::to_vec(b)?);
+                let turn = b["id"].as_str().unwrap();
+                self.starts
+                    .entry(turn.into())
+                    .or_insert_with(|| body.clone())
+                    == &body
+            }
+            Some("round-end-done") => {
+                let owed = b["from_turn"].as_str().unwrap();
+                if m.env.role.is_some() || m.env.account.is_some() || m.env.model.is_some() {
+                    self.completion_stamps.insert(
+                        owed.into(),
+                        Stamps {
+                            role: m.env.role.clone(),
+                            account: m.env.account.clone(),
+                            model: m.env.model.clone(),
+                        },
+                    );
+                }
+                self.completions
+                    .entry(owed.into())
+                    .or_insert_with(|| m.env.id.clone())
+                    == &m.env.id
+            }
+            _ => true,
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -22,6 +182,9 @@ struct Link {
     binding: Option<u64>,
     family: Option<String>,
     model: Option<String>,
+    account: Option<String>,
+    runtime: Option<String>,
+    started_at: Option<String>,
     role: Option<String>,
     start_head: Option<String>,
     end_head: Option<String>,
@@ -32,7 +195,259 @@ struct Link {
     task: Option<Task>,
 }
 
+impl Link {
+    // Older links omitted these three fields together. Restore them only
+    // from the original turn and check every field the old row did keep.
+    fn restore(&mut self, m: &Message) -> anyhow::Result<bool> {
+        let original: Self = serde_json::from_value(m.body.clone())?;
+        if self.started_at.is_none() {
+            self.account.clone_from(&original.account);
+            self.runtime.clone_from(&original.runtime);
+            self.started_at.clone_from(&original.started_at);
+        }
+        Ok(!invalid_stamp(m) && *self == original)
+    }
+
+    fn contributor(&self) -> Result<String, &'static str> {
+        let seat: Seat =
+            serde_json::from_value(self.seat.clone()).map_err(|_| "invalid contributor seat")?;
+        let role = self.role.as_deref().ok_or("missing writer role")?;
+        match &seat {
+            Seat::Worker { role: worker, .. }
+                if matches!(
+                    (worker.as_str(), role),
+                    ("impl", "implementor") | ("pin", "pin-updater")
+                ) =>
+            {
+                seat.key()
+            }
+            Seat::Topic { name, .. }
+                if matches!(
+                    role,
+                    "controller" | "architect" | "designer" | "triage" | "screen"
+                ) =>
+            {
+                Seat::Control { name: name.clone() }.key()
+            }
+            _ => return Err("conflicting writer seat and role"),
+        }
+        .map_err(|_| "invalid contributor seat")
+    }
+}
+
+// Check every supplied head even when another phase supplies the link.
+// A pin adds a contributor but no family. Validate before projecting the
+// link, since the envelope and field presence are lost in the row.
+fn invalid_stamp(m: &Message) -> bool {
+    let b = &m.body;
+    if b["phase"] != "round-end-done"
+        && [
+            ("role", &m.env.role),
+            ("account", &m.env.account),
+            ("model", &m.env.model),
+        ]
+        .into_iter()
+        .any(|(key, stamp)| stamp.as_ref().is_some_and(|s| b[key] != *s))
+    {
+        return true;
+    }
+    if let Some(parts) = &m.env.seat_parts
+        && serde_json::from_value::<Seat>(b["seat"].clone())
+            .ok()
+            .as_ref()
+            != Some(&parts.seat)
+    {
+        return true;
+    }
+    if ["start_head", "end_head", "carried"].iter().any(|field| {
+        b.get(field)
+            .is_some_and(|v| !v.as_str().is_some_and(crate::events::commit))
+    }) {
+        return true;
+    }
+    b["seat"]["role"] == "pin"
+        && (b["seat"]["kind"] != "worker"
+            || (b["phase"] != "round-end-done" && b["role"] != "pin-updater")
+            || !b.get("family").is_some_and(Value::is_null)
+            || b.get("account").is_some()
+            || b.get("model").is_some()
+            || m.env.account.is_some()
+            || m.env.model.is_some())
+}
+
 impl Writers {
+    // Slice 2 stored links without their original events or EVT places.
+    // Each such legacy key stays pending until retained evidence resolves
+    // it. Compare every retained candidate for the key, not just the first,
+    // since the old row may already have acknowledged a contradictory one.
+    pub async fn recover(
+        &mut self,
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: Option<u64>,
+        history_reads: usize,
+    ) -> anyhow::Result<()> {
+        self.uncovered = false;
+        self.unreadable = false;
+        if self.conflict {
+            return Ok(());
+        }
+        // New folds record each original with its link, so a link without
+        // one came from slice 2 or is a delivery waiting for recovery.
+        for (id, end) in &mut self.ends {
+            if !self.originals.events.contains_key(id) {
+                self.legacy.ends.insert(id.clone());
+            }
+            if !self.originals.events.contains_key(id)
+                && let Some(m) = hub.fetch(id).await?
+                && m.place.stream == hub::EVENTS
+                && m.place.seq > 0
+                && matches!(m.body["phase"].as_str(), Some("ended" | "failed"))
+                && m.body["can_write"] == true
+                && matches!(crate::events::fact(&m), Ok(crate::events::Fact::Turn(t)) if t == *task)
+            {
+                self.conflict |= !end.restore(&m)? || !self.originals.record(&m)?;
+            }
+        }
+        for id in self.starts.keys() {
+            if !self.originals.starts.contains_key(id) {
+                self.legacy.starts.insert(id.clone());
+            }
+        }
+        for id in self.done.keys() {
+            if !self.originals.completions.contains_key(id) {
+                self.legacy.done.insert(id.clone());
+            }
+        }
+        let mut starts = self.legacy.starts.clone();
+        if self.first_worker.is_none() {
+            starts.extend(
+                self.starts
+                    .iter()
+                    .filter(|(_, start)| start.seat["kind"] == "worker")
+                    .map(|(id, _)| id.clone()),
+            );
+        }
+        let owed = self.legacy.done.clone();
+        let legacy =
+            !self.legacy.starts.is_empty() || !owed.is_empty() || !self.legacy.ends.is_empty();
+        if legacy && self.legacy.park.is_none() {
+            self.legacy.park = Some(park(hub, task, trigger.unwrap_or(0)).await?);
+        }
+        if starts.is_empty() && !legacy {
+            return Ok(());
+        }
+        let mut first = self.first_worker.clone();
+        let mut found = BTreeSet::new();
+        let mut considered = BTreeSet::new();
+        let mut consider = |m: &Message| -> anyhow::Result<()> {
+            if !considered.insert(m.place.seq) {
+                return Ok(());
+            }
+            // One ID has one event, even where a copy names another task.
+            if self.originals.events.contains_key(&m.env.id) {
+                self.conflict |= !self.originals.record(m)?;
+            }
+            if !authenticated(m)
+                || !matches!(crate::events::fact(m), Ok(crate::events::Fact::Turn(t)) if t == *task)
+            {
+                return Ok(());
+            }
+            if m.body["phase"] == "round-end-done" {
+                let id = m.body["from_turn"].as_str().unwrap();
+                if owed.contains(id) {
+                    self.conflict |=
+                        !self.done.get_mut(id).unwrap().restore(m)? || !self.originals.record(m)?;
+                }
+                return Ok(());
+            }
+            let id = m.body["id"].as_str().unwrap();
+            if m.body["phase"] != "started" || m.body["can_write"] != true || !starts.contains(id) {
+                return Ok(());
+            }
+            self.conflict |=
+                !self.starts.get_mut(id).unwrap().restore(m)? || !self.originals.record(m)?;
+            found.insert(id.to_owned());
+            if m.body["seat"]["kind"] == "worker"
+                && first.as_ref().is_none_or(|(at, _)| m.place.seq < *at)
+            {
+                first = Some((m.place.seq, id.to_owned()));
+            }
+            Ok(())
+        };
+        // Bridge starts normally use the turn ID as the event ID. The task
+        // timeline indexes every retained event, including a separate ID.
+        for id in &starts {
+            if let Some(m) = hub.fetch(id).await? {
+                consider(&m)?;
+            }
+        }
+        let (retained, folded) = crate::timeline::events(hub, task, "evt.bridge.turn").await?;
+        let bound = self.legacy.park.max(self.legacy.through);
+        self.uncovered = legacy && !matches!((bound, folded), (Some(at), Some(f)) if f >= at);
+        // Read each row at its own place: a copy under an earlier ID is not
+        // what that ID resolves to. A retained row inside the bound that EVT
+        // no longer holds could be a contradicting copy. It withholds the
+        // chain unless an earlier recovery already compared it.
+        let mut unreadable = false;
+        for (id, place) in &retained {
+            let at = hgl_ai_kit::Place::new(hub::EVENTS, *place);
+            match hub.read_at(&at).await? {
+                Some(m) if m.env.id == *id => consider(&m)?,
+                _ => {
+                    unreadable |= legacy
+                        && bound.is_some_and(|b| *place <= b)
+                        && self.legacy.verified.is_none_or(|v| *place > v);
+                }
+            }
+        }
+        // State indexes an event ID once. Slice 2 can have acknowledged a
+        // contradicting copy at a later place that no row names, so read
+        // every place from the first turn through the bound.
+        let mut clash = false;
+        if legacy && !self.uncovered && self.legacy.verified < bound {
+            let first = retained.first().map(|(_, place)| *place);
+            if let (Some(first), Some(bound)) = (first.filter(|f| Some(*f) <= bound), bound)
+                && !unreadable
+                && self.legacy.gap.is_none()
+            {
+                let mut turns = Vec::new();
+                self.legacy.gap = crate::evt::read_history(hub, first - 1, bound, history_reads, |m| {
+                    let ours = matches!(crate::events::fact(&m), Ok(crate::events::Fact::Turn(t)) if t == *task);
+                    if ours || retained.iter().any(|(id, _)| *id == m.env.id) {
+                        turns.push(m);
+                    }
+                })
+                .await?;
+                for m in &turns {
+                    // This ID was first used outside the task's timeline.
+                    if !retained.iter().any(|(id, _)| *id == m.env.id)
+                        && let Some(first) = hub.fetch(&m.env.id).await?
+                    {
+                        clash |= fixed(&first) != fixed(m) || first.body != m.body;
+                    }
+                    consider(m)?;
+                }
+                if self.legacy.gap.is_none() {
+                    self.legacy.verified = Some(bound);
+                }
+            } else {
+                unreadable = true;
+            }
+            unreadable |= self.legacy.gap.is_some();
+        }
+        self.unreadable = unreadable;
+        self.conflict |= clash;
+        if starts.iter().all(|id| found.contains(id)) {
+            self.first_worker = first;
+        }
+        Ok(())
+    }
+
+    pub fn contributors(&self) -> Result<BTreeSet<String>, &'static str> {
+        self.ends.values().map(Link::contributor).collect()
+    }
+
     pub fn author(&self, name: &str, role: &str, rules: &Rules) -> bool {
         rules
             .seat
@@ -45,8 +460,63 @@ impl Writers {
             })
     }
 
+    fn pending(&self, m: &Message) -> bool {
+        let b = &m.body;
+        let key = |field: &str| b[field].as_str().unwrap_or_default();
+        match b["phase"].as_str() {
+            Some("round-end-done") => {
+                let id = key("from_turn");
+                self.done.contains_key(id) && !self.originals.completions.contains_key(id)
+            }
+            _ if b["can_write"] != true => false,
+            Some("started") => {
+                let id = key("id");
+                self.starts.contains_key(id) && !self.originals.starts.contains_key(id)
+            }
+            _ => {
+                self.ends.contains_key(&m.env.id) && !self.originals.events.contains_key(&m.env.id)
+            }
+        }
+    }
+
+    /// The place the task timeline must be folded through before slice 2
+    /// history can be judged.
+    pub fn waiting_for(&self) -> Option<u64> {
+        self.uncovered
+            .then(|| self.legacy.park.max(self.legacy.through))
+            .flatten()
+    }
+
+    pub fn mark_conflict(&mut self) -> bool {
+        !std::mem::replace(&mut self.conflict, true)
+    }
+
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
         let b = &m.body;
+        // A legacy key lacks its original event. A new delivery cannot show
+        // which retained event the saved row acknowledged, so leave the key
+        // pending for recovery to compare every retained candidate.
+        if self.pending(m) {
+            self.legacy.through = self.legacy.through.max(Some(m.place.seq));
+            return Ok(false);
+        }
+        if (b["can_write"] == true || b["phase"] == "round-end-done")
+            && (invalid_stamp(m) || !self.originals.record(m)?)
+        {
+            return Ok(self.mark_conflict());
+        }
+        // A skipped delivery can put the first worker start after later
+        // turns in this fold. Keep the original EVT order for carried work.
+        let earlier = b["can_write"] == true
+            && b["phase"] == "started"
+            && b["seat"]["kind"] == "worker"
+            && self.first_worker.as_ref().map_or_else(
+                || !self.starts.values().any(|s| s.seat["kind"] == "worker"),
+                |(at, _)| m.place.seq < *at,
+            );
+        if earlier {
+            self.first_worker = Some((m.place.seq, b["id"].as_str().unwrap().into()));
+        }
         let (table, key) = if b["phase"] == "round-end-done" {
             (&mut self.done, b["from_turn"].as_str().unwrap())
         } else if b["can_write"] != true {
@@ -59,7 +529,7 @@ impl Writers {
         let link: Link = serde_json::from_value(b.clone())?;
         if let Some(previous) = table.get(key) {
             if previous == &link || self.conflict {
-                return Ok(false);
+                return Ok(earlier);
             }
             self.conflict = true;
         } else {
@@ -79,8 +549,29 @@ impl Writers {
         if self.conflict {
             return Err("conflicting turn evidence");
         }
+        if self.uncovered {
+            return Err("waiting for retained writer history");
+        }
+        if self.unreadable {
+            return Err("retained writer history unavailable");
+        }
         if self.done.keys().any(|id| !self.ends.contains_key(id)) {
             return Err("missing owing turn");
+        }
+        if self
+            .starts
+            .keys()
+            .any(|id| !self.originals.starts.contains_key(id))
+            || self
+                .ends
+                .keys()
+                .any(|id| !self.originals.events.contains_key(id))
+            || self
+                .done
+                .keys()
+                .any(|id| !self.originals.completions.contains_key(id))
+        {
+            return Err("unverified retained writer evidence");
         }
         let mut writers = BTreeSet::new();
         let mut links = BTreeMap::new();
@@ -89,12 +580,17 @@ impl Writers {
         let mut tips = BTreeMap::new();
         let mut completed = BTreeSet::new();
         for (id, turn) in &self.ends {
+            turn.contributor()?;
             let began = self.starts.get(&turn.id);
             if !completed.insert(&turn.id)
                 || began.is_some_and(|s| {
                     s.task != turn.task
                         || s.host != turn.host
                         || s.model != turn.model
+                        || s.account != turn.account
+                        || s.runtime != turn.runtime
+                        || s.started_at.is_none()
+                        || s.started_at != turn.started_at
                         || s.role != turn.role
                         || (s.from_turn.is_some()
                             && turn.from_turn.is_some()
@@ -127,6 +623,11 @@ impl Writers {
                         && turn.binding == done.binding
                         && turn.family == done.family
                         && turn.task == done.task
+                        && self
+                            .originals
+                            .completion_stamps
+                            .get(id)
+                            .is_none_or(|s| s.matches(turn))
                         && (turn.end_head.is_none() || turn.end_head == done.end_head) =>
                 {
                     done.end_head.as_deref()
@@ -147,6 +648,12 @@ impl Writers {
             match (&origin.carried, &origin.wrote) {
                 (Some(base), Some(wrote))
                     if base == start
+                        && turn.binding == Some(1)
+                        && turn.seat["kind"] == "worker"
+                        && self
+                            .first_worker
+                            .as_ref()
+                            .is_some_and(|(_, first)| first == &turn.id)
                         && !wrote.is_empty()
                         && wrote.iter().all(|f| valid_family(f)) =>
                 {
@@ -158,7 +665,13 @@ impl Writers {
                 (None, None) => (),
                 _ => return Err("incomplete carried authors"),
             }
-            if turn.seat["role"] == "pin" && turn.family.is_none() && turn.model.is_none() {
+            if turn.seat["role"] == "pin" {
+                if turn.role.as_deref() != Some("pin-updater")
+                    || turn.family.is_some()
+                    || turn.model.is_some()
+                {
+                    return Err("conflicting pin evidence");
+                }
                 continue;
             }
             let family = turn

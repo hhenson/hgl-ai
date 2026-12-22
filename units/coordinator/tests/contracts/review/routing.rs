@@ -1,0 +1,1082 @@
+//! Replay over the real service handler and kit seat addresses.
+use super::*;
+use hgl_ai_kit::Seat;
+
+const MAIN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344";
+const NEON: &str = "gemini-4-neon";
+const SOL: &str = "gpt-6.2-sol";
+const CARBON: &str = "gemini-4-carbon";
+const ASTRA: &str = "gpt-6.3-astra";
+
+fn policy(day: u8) -> Value {
+    example(&format!(
+        "rules/doc.rules.v2.examples/ok/review-2026-12-{day}.json"
+    ))["review"]
+        .clone()
+}
+fn status(seq: u64, main: &str) -> Message {
+    let mut m = event("lander/evt.lander.status.v1.examples/ok/ready", seq);
+    let a = m.env.about.as_mut().unwrap();
+    a.repo = Some("demo".into());
+    a.pr = Some(40);
+    a.head = Some(HEAD.into());
+    m.body["repo"] = json!("demo");
+    m.body["pr"] = json!(40);
+    m.body["head"] = json!(HEAD);
+    m.body["main"] = json!(main);
+    m
+}
+fn changed(seq: u64) -> Message {
+    event("rules/evt.rules.changed.v1.examples/ok/set", seq)
+}
+fn all(p: &Player, kind: &str) -> Vec<Message> {
+    p.hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .filter(|m| m.env.kind == kind)
+        .collect()
+}
+fn asks(p: &Player) -> Vec<Message> {
+    all(p, "note.review")
+}
+// The upgrade follows every event slice 2 saw: move the hub's own EVT
+// places past the test's chosen places, so the migration decision the
+// next load publishes lands after them.
+fn upgrade(p: &Player, through: u64) {
+    let last = || {
+        p.hub
+            .stored()
+            .iter()
+            .filter(|s| s.place.stream == hgl_ai_kit::hub::EVENTS)
+            .map(|s| s.place.seq)
+            .max()
+            .unwrap_or(0)
+    };
+    while last() <= through {
+        let mut history = changed(0);
+        history.env.id = format!("history-{}", last());
+        inject(p, &mut history);
+    }
+}
+// State folds every EVT stored so far, and at least `through`, into the
+// task timeline. That includes the task's migration decision.
+async fn caught_up(p: &Player, through: u64) {
+    let last = p
+        .hub
+        .stored()
+        .iter()
+        .filter(|s| s.place.stream == hgl_ai_kit::hub::EVENTS)
+        .map(|s| s.place.seq)
+        .max()
+        .unwrap_or(0)
+        .max(through);
+    let folded = json!({"id":format!("event-{last}"),"place":last});
+    let key = "doc.state.timeline.demo.12";
+    if p.connect("state").doc_get(key).await.unwrap().is_some() {
+        revise(p, "state", key, |doc| doc["folded"] = folded).await;
+    } else {
+        let doc = json!({"repo":"demo","issue":12,"rows":[],"folded":folded});
+        p.connect("state").doc_create(key, doc).await.unwrap();
+    }
+}
+fn wakes(p: &Player) -> Vec<Message> {
+    all(p, "evt.coordinator.decision")
+        .into_iter()
+        .filter(|m| m.body["rule"] == "timeline-caught-up")
+        .collect()
+}
+// The watcher's publication for each covered wait, then its delivery.
+async fn wake(p: &Player, ctx: &Ctx) {
+    hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    for m in wakes(p) {
+        play(ctx, &m).await;
+    }
+}
+fn decisions(p: &Player, action: &str) -> Vec<Message> {
+    all(p, "evt.coordinator.decision")
+        .into_iter()
+        .filter(|m| m.body["action"] == action)
+        .collect()
+}
+async fn setup_route(day: u8, neon: bool, architect: bool) -> (Player, UnitToml, Ctx, Message) {
+    setup_with_main(day, neon, architect, Some(MAIN)).await
+}
+
+async fn setup_with_main(
+    day: u8,
+    neon: bool,
+    architect: bool,
+    main: Option<&str>,
+) -> (Player, UnitToml, Ctx, Message) {
+    let mut w = writer(3);
+    w.body["family"] = json!("gpt");
+    setup_candidate(day, neon, architect, main, Some(w)).await
+}
+
+async fn setup_candidate(
+    day: u8,
+    neon: bool,
+    architect: bool,
+    main: Option<&str>,
+    initial: Option<Message>,
+) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, _) = setup().await;
+    revise(&p,"rules","doc.rules.rules",|r|{
+        r["tasks_in_hand"]=json!(0);
+        r["review"]=policy(day);
+        r["models"]["model-a"]=json!({"family":"gpt"});
+        // Family is independent of the model spelling. The mix may never
+        // bind a family that actually wrote, even if the stage would allow it.
+        for model in [SOL,NEON,CARBON,ASTRA] {
+            r["models"][model]=json!({"family":"independent"});
+        }
+        r["models"]["gemini-writer-neon"]=json!({"family":"gpt"});
+        r["seat"]=json!([
+            {"name":"controller","role":"controller","account":"claude-a","model":"claude-opus-5-5"},
+            {"name":"arch","role":"architect","account":"claude-a","model":"claude-opus-5-5"}]);
+        let mut first=vec!["gemini-writer-neon",CARBON,SOL];
+        if neon {first.push(NEON);}
+        let offers=|models:Vec<&str>|models.iter().map(|m|json!({"model":m,"accounts":["codex-b"]})).collect::<Vec<_>>();
+        r["mix"]=json!([
+            {"role":"review","class":"complex","models":offers(first)},
+            {"role":"review-final","class":"complex","models":offers(vec![ASTRA,CARBON])}
+        ]);
+        r["fleet"]["prefer"]=json!([{"work":"review: demo","class":"complex","models":[CARBON,NEON]}]);
+    }).await;
+    labels(&p, &ctx, 1, "demo", 12, "sensitive").await;
+    play(&ctx, &pr(2, "unlabelled", HEAD, None)).await;
+    if let Some(w) = initial {
+        play(&ctx, &w).await;
+    }
+    if let Some(main) = main {
+        play(&ctx, &status(4, main)).await;
+    }
+    let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
+    if architect {
+        opened.body["files"] = json!(["design/card"])
+    }
+    play(&ctx, &opened).await;
+    play(&ctx, &pr(6, "read", HEAD, Some(12))).await;
+    (p, unit, ctx, ready(7, HEAD, Some(40)))
+}
+
+fn receipt(note: &Message, seq: u64, model: &str, verdict: &str) -> Message {
+    let mut m = ready(seq, HEAD, Some(40));
+    let seat = note.env.recipient().unwrap();
+    m.env.kind = "evt.roles.receipt".into();
+    m.env.v = 2;
+    m.env.seat = None;
+    m.env.seat_parts = Some(seat.clone().into());
+    m.env.sender = "bridge.host-b".into();
+    m.env.role = Some("reviewer".into());
+    m.env.model = Some(model.into());
+    m.env.account = Some("codex-b".into());
+    m.env.about = note.env.about.clone();
+    m.body = json!({"repo":"demo","pr":40,"head":m.env.about.as_ref().unwrap().head,"main":MAIN,
+        "reviewer":seat,"model":model,"family":"independent","receipt_effort":"high","verdict":verdict,
+        "evidence":"Check this\nline","receipt_checkout":{"request":note.place.seq,"main":MAIN,"base":"main"}});
+    m
+}
+fn effort(seq: u64, value: &str) -> Message {
+    let mut m = event("bridge/evt.bridge.seat.v1.examples/ok/bound", seq);
+    m.body["seat"]["role"] = json!("review-final");
+    m.body["role"] = json!("reviewer");
+    m.body["runtime"] = json!("codex");
+    m.body["family"] = json!("independent");
+    m.body["effort"] = json!(value);
+    m.body["model"] = json!(ASTRA);
+    m.body["account"] = json!("codex-b");
+    m.body["binding"] =
+        json!({"host":"host-b","number":1,"model":ASTRA,"account":"codex-b","level":"full"});
+    m
+}
+
+async fn final_history(p: &Player, bindings: Value) {
+    let seat = effort(42, "high").body["seat"].clone();
+    let worker: Seat = serde_json::from_value(seat.clone()).unwrap();
+    let key = format!("doc.bridge.seat.{}", worker.key().unwrap());
+    p.connect("bridge.host-b")
+        .doc_create(&key, json!({"seat":seat, "bindings":bindings}))
+        .await
+        .unwrap();
+}
+
+async fn bound_astra(p: &Player) {
+    final_history(p, json!([effort(42, "high").body["binding"]])).await
+}
+
+// Independently assemble the #2410 inputs at the receipt boundary. Compare
+// the route with the shared judge before and after the final stage.
+fn agreed(
+    doc: &hgl_ai_coordinator::review_policy::PolicyDoc,
+    replies: &[Message],
+) -> hgl_ai_coordinator::review_judge::Outcome {
+    use hgl_ai_coordinator::{
+        review_facts::{Carry, Change, Fact::*, MainFact, Proof, ProofFact, Receipt},
+        review_judge::judge,
+    };
+    let author: Seat = serde_json::from_value(writer(3).body["seat"].clone()).unwrap();
+    let change = Change {
+        repo: Known("demo".into()),
+        authors: Known(vec!["gpt".into()]),
+        contributors: Known(vec![author.key().unwrap()]),
+        signers: Known(vec![]),
+        class: Known("complex".into()),
+        risk: Known("sensitive".into()),
+        last_finding: Known(None),
+    };
+    let facts: Vec<_> = replies
+        .iter()
+        .map(|r| Receipt {
+            seq: r.place.seq,
+            seat: r.env.from_seat().unwrap().key().unwrap(),
+            family: "independent".into(),
+            model: r.env.model.clone().unwrap(),
+            effort: Known("high".into()),
+            runtime: Unknown("not recorded by receipt".into()),
+            verdict: "clean".into(),
+            proof: ProofFact::Proven {
+                kind: Proof::Bridge,
+                note: None,
+            },
+            main: MainFact::Current,
+            carry: Carry::Exact,
+        })
+        .collect();
+    let tuning = hgl_ai_coordinator::Tuning::default();
+    judge(Ok(doc), &change, &facts, &tuning).outcome
+}
+
+#[tokio::test]
+async fn dated_fixtures_route_the_judges_missing_stage_with_n_full() {
+    for (day, available, first, last) in [
+        (19, true, NEON, Some(CARBON)),
+        (14, false, SOL, Some(ASTRA)),
+        (14, true, NEON, None),
+    ] {
+        let (mut p, unit, ctx, m) = setup_route(day, available, true).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        play(&ctx, &m).await;
+        assert_eq!(all(&p, "note.signoff").len(), 1);
+        let reviews = decisions(&p, "review");
+        assert_eq!(reviews.len(), 1, "{:?}", decisions(&p, "escalate"));
+        assert_eq!(reviews[0].body["binding"]["model"], first);
+        let note = &asks(&p)[0];
+        assert_eq!(note.body["review"], json!({"round":1}));
+        assert_eq!(
+            note.env.about.as_ref().unwrap().step.as_ref(),
+            Some(&reviews[0].env.id)
+        );
+        use hgl_ai_coordinator::{review_judge::Outcome, review_policy::PolicyDoc};
+        let doc = PolicyDoc::read(ctx.hub.as_ref()).await.unwrap();
+        let response = receipt(note, 41, first, "clean");
+        play(&ctx, &response).await;
+        play(&ctx, &response).await;
+        if last == Some(ASTRA) {
+            assert_eq!(asks(&p).len(), 1);
+            bound_astra(&p).await;
+            play(&ctx, &effort(43, "high")).await;
+            assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+        }
+        let mut replies = vec![response];
+        if let Some(last) = last {
+            let Outcome::Stage {
+                rule, path, stage, ..
+            } = agreed(&doc, &replies)
+            else {
+                panic!("missing final")
+            };
+            assert_eq!(stage, "final");
+            let reviews = decisions(&p, "review");
+            assert_eq!(reviews.len(), 2, "{:?}", decisions(&p, "escalate"));
+            assert_eq!(reviews[1].body["binding"]["model"], last);
+            assert!(
+                reviews[1].body["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("rule {rule} path {path} stage {stage}"))
+            );
+            let notes = asks(&p);
+            assert_ne!(notes[1].env.recipient(), notes[0].env.recipient());
+            assert_eq!(notes[1].body["review"], json!({"round":1}));
+            replies.push(receipt(&notes[1], 53, last, "clean"));
+            play(&ctx, &replies[1]).await;
+        }
+        let Outcome::Holds { stages, .. } = agreed(&doc, &replies) else {
+            panic!("proof incomplete")
+        };
+        assert!(
+            stages
+                .iter()
+                .map(|s| s.seq)
+                .eq(replies.iter().map(|r| r.place.seq))
+        );
+        assert_eq!(asks(&p).len(), 1 + usize::from(last.is_some()));
+        assert_eq!(all(&p, "note.signoff").len(), 1);
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn empty_history_allows_the_first_request_but_a_checkout_cannot_prove_main() {
+    for any in [false, true] {
+        let (p, unit, ctx, m) = setup_with_main(19, true, false, None).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let first = &asks(&p)[0];
+        play(&ctx, &receipt(first, 41, NEON, "clean")).await;
+        assert_eq!(asks(&p).len(), 1);
+        assert!(
+            decisions(&p, "escalate")[0].body["reason"]
+                .as_str()
+                .unwrap()
+                .contains("current main unknown")
+        );
+        if any {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                for stage in r["review"]["rule"][0]["path"][0]["stage"]
+                    .as_array_mut()
+                    .unwrap()
+                {
+                    stage["main"] = json!("any");
+                }
+            })
+            .await;
+            play(&ctx, &changed(42)).await;
+        } else {
+            play(&ctx, &status(42, MAIN)).await;
+        }
+        assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_writer_cannot_take_sol_even_if_the_model_matches_the_dated_selector() {
+    for (day, issued) in [(14, false), (14, true), (19, false), (19, true)] {
+        let (p, unit, ctx, m) = setup_route(day, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        if issued {
+            play(&ctx, &m).await;
+            if day == 14 {
+                bound_astra(&p).await;
+                play(&ctx, &effort(40, "high")).await;
+            }
+        }
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["models"][SOL]["family"] = json!("gpt")
+        })
+        .await;
+        if issued {
+            let mut proof = receipt(&asks(&p)[0], 41, SOL, "clean");
+            proof.body["family"] = json!("gpt");
+            play(&ctx, &proof).await;
+        } else {
+            play(&ctx, &m).await;
+        }
+        assert_eq!(asks(&p).len(), usize::from(issued));
+        let escalation = &decisions(&p, "escalate")[0];
+        assert!(
+            escalation.body["reason"]
+                .as_str()
+                .unwrap()
+                .contains("stage first")
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn constrained_final_requires_consistent_effort_on_the_current_binding() {
+    for case in [
+        "cold", "proposed", "stale", "released", "void", "host", "account", "family", "model",
+        "missing", "low", "conflict", "delayed", "rebound",
+    ] {
+        let (p, unit, ctx, m) = setup_route(14, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let mut event = effort(40, "high");
+        let mut b = event.body["binding"].clone();
+        match case {
+            "cold" | "proposed" => (),
+            "stale" => {
+                let mut latest = b.clone();
+                latest["number"] = json!(2);
+                final_history(&p, json!([b, latest])).await;
+            }
+            "released" | "void" => {
+                b[case] = json!(true);
+                final_history(&p, json!([b])).await;
+            }
+            _ => bound_astra(&p).await,
+        }
+        match case {
+            "host" => {
+                event.env.sender = "bridge.host-a".into();
+                event.body["host"] = json!("host-a");
+                event.body["binding"]["host"] = json!("host-a");
+            }
+            "account" => event.body["account"] = json!("codex-a"),
+            "family" => event.body["family"] = json!("gpt"),
+            "model" => event.body["model"] = json!(CARBON),
+            "missing" => {
+                event.body.as_object_mut().unwrap().remove("effort");
+            }
+            "low" => event.body["effort"] = json!("low"),
+            "conflict" => play(&ctx, &effort(39, "low")).await,
+            _ => (),
+        }
+        play(&ctx, &event).await;
+        if case == "delayed" {
+            play(&ctx, &effort(39, "low")).await;
+        }
+        if case == "rebound" {
+            let worker: Seat = serde_json::from_value(event.body["seat"].clone()).unwrap();
+            revise(
+                &p,
+                "bridge.host-b",
+                &format!("doc.bridge.seat.{}", worker.key().unwrap()),
+                |doc| {
+                    let mut next = doc["bindings"][0].clone();
+                    next["number"] = json!(2);
+                    doc["bindings"].as_array_mut().unwrap().push(next);
+                },
+            )
+            .await;
+        }
+        if case == "proposed" {
+            bound_astra(&p).await;
+        }
+        play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
+        assert_eq!(asks(&p).len(), 1, "{case}");
+        assert_eq!(all(&p, "req.bridge.bind").len(), 1, "{case}");
+        assert_eq!(decisions(&p, "escalate").len(), 1, "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn seat_effort_cannot_fill_in_a_missing_or_low_receipt_effort() {
+    for recorded in [None, Some("low"), Some("xhigh")] {
+        let (p, unit, ctx, m) = setup_route(14, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        bound_astra(&p).await;
+        play(&ctx, &effort(40, "xhigh")).await;
+        play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
+        let mut final_reply = receipt(&asks(&p)[1], 42, ASTRA, "clean");
+        if let Some(value) = recorded {
+            final_reply.body["receipt_effort"] = json!(value);
+        } else {
+            final_reply
+                .body
+                .as_object_mut()
+                .unwrap()
+                .remove("receipt_effort");
+        }
+        play(&ctx, &final_reply).await;
+        assert_eq!(
+            asks(&p).len(),
+            if recorded == Some("xhigh") { 2 } else { 3 }
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+// The live inbox has no safe control note until #2947. Play the recipient
+// and lose its acknowledgement after the NOTE write, then start afresh.
+struct PlayedController {
+    lose_ack: bool,
+}
+#[async_trait::async_trait]
+impl Notes for PlayedController {
+    fn escalation(&self, body: Value) -> Option<Draft> {
+        Some(Draft::new("note.escalate", body))
+    }
+    async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+        let escalate = note.kind == "note.escalate";
+        if escalate {
+            let decision = hub
+                .fetch(note.about.as_ref().unwrap().step.as_ref().unwrap())
+                .await?
+                .unwrap();
+            assert_eq!(decision.body["action"], "escalate");
+            assert_eq!(decision.body["to"], "controller");
+            assert_eq!(
+                seat,
+                &Seat::Control {
+                    name: "controller".into()
+                }
+            );
+        }
+        let seq = Inbox.send(hub, seat, note).await?;
+        if escalate && self.lose_ack {
+            anyhow::bail!("lost controller acknowledgement")
+        }
+        Ok(seq)
+    }
+}
+
+fn played(lose_ack: bool) -> Dispatch {
+    Dispatch {
+        notes: Arc::new(PlayedController { lose_ack }),
+        ..service()
+    }
+}
+
+#[tokio::test]
+async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes() {
+    for pending in [false, true] {
+        let (p, unit, ctx, m) = setup_route(14, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        bound_astra(&p).await;
+        let sol = receipt(&asks(&p)[0], 41, SOL, "clean");
+        for event in [sol, effort(42, "low"), effort(43, "high")] {
+            for _ in 0..2 {
+                let d = if pending && event.place.seq < 43 {
+                    service()
+                } else {
+                    played(false)
+                };
+                assert_eq!(d.handle(&ctx, &event).await, Handled::Done);
+                assert_eq!(
+                    decisions(&p, "escalate").len(),
+                    1,
+                    "event {}",
+                    event.place.seq
+                );
+                assert_eq!(
+                    all(&p, "note.escalate").len(),
+                    usize::from(!pending || event.place.seq == 43)
+                );
+            }
+        }
+        let original = decisions(&p, "escalate")[0].clone();
+        let note = &all(&p, "note.escalate")[0];
+        assert_eq!(
+            note.env.about.as_ref().unwrap().step.as_ref(),
+            Some(&original.env.id)
+        );
+        assert!(note.body["text"].as_str().unwrap().contains("stage final"));
+        assert!(all(&p, "note.assign").is_empty());
+        assert_eq!(asks(&p).len(), 1);
+        // A fresh binding with a consistent observation resolves the wait.
+        let mut high = effort(44, "high");
+        high.body["binding"]["number"] = json!(2);
+        let worker: Seat = serde_json::from_value(high.body["seat"].clone()).unwrap();
+        revise(
+            &p,
+            "bridge.host-b",
+            &format!("doc.bridge.seat.{}", worker.key().unwrap()),
+            |d| {
+                d["bindings"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(high.body["binding"].clone());
+            },
+        )
+        .await;
+        play(&ctx, &high).await;
+        assert_eq!(asks(&p).len(), 2);
+        assert_eq!(
+            decisions(&p, "review")[1].body["supersedes"],
+            original.env.id
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
+    let (p, unit, ctx, m) = setup_route(19, true, true).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["mix"][0]["models"].as_array_mut().unwrap().truncate(2)
+    })
+    .await;
+    play(&ctx, &m).await;
+    play(&ctx, &m).await;
+    play(&ctx, &changed(8)).await;
+    assert!(asks(&p).is_empty());
+    assert_eq!(all(&p, "note.signoff").len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    assert!(all(&p, "note.assign").is_empty());
+    assert!(all(&p, "note.escalate").is_empty());
+    assert!(matches!(
+        played(true).handle(&ctx, &m).await,
+        Handled::Stuck(_)
+    ));
+    assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(played(false).handle(&ctx, &changed(8)).await, Handled::Done);
+    let alerts = all(&p, "note.escalate");
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    let calls = p.hub.sent_calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(_, id)| id == &alerts[0].env.id)
+            .count(),
+        1
+    );
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].env.to.as_deref(), Some("controller"));
+    let text = alerts[0].body["text"].as_str().unwrap();
+    for word in ["gpt-only", "stage first", "model"] {
+        assert!(text.contains(word), "{text}")
+    }
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["rule"][0]["path"][0]["stage"][0]["reviewer"] = json!("carbon")
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &changed(9)).await;
+    assert_eq!(decisions(&p, "review")[0].body["binding"]["model"], CARBON);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["rule"][0]["path"][0]["stage"] = json!([])
+    })
+    .await;
+    assert_eq!(
+        played(false).handle(&ctx, &changed(10)).await,
+        Handled::Done
+    );
+    assert_eq!(all(&p, "note.escalate").len(), 2);
+    assert!(all(&p, "note.assign").is_empty());
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(all(&p, "note.signoff").len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_revision_retires_a_pending_final_and_uses_the_new_policy() {
+    let (p, unit, ctx, m) = setup_route(19, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
+    let obsolete = asks(&p)[1].clone();
+    let mut next = effort(42, "high");
+    next.body["binding"]["number"] = json!(2);
+    let mut carbon = next.body["binding"].clone();
+    carbon["number"] = json!(1);
+    carbon["model"] = json!(CARBON);
+    final_history(&p, json!([carbon, next.body["binding"]])).await;
+    revise(&p, "rules", "doc.rules.rules", |r| r["review"] = policy(14)).await;
+    play(&ctx, &next).await;
+    play(&ctx, &changed(43)).await;
+    let decisions = decisions(&p, "review");
+    assert_eq!(decisions.len(), 3);
+    assert_eq!(decisions[2].body["binding"]["model"], ASTRA);
+    assert_eq!(decisions[2].body["supersedes"], decisions[1].env.id);
+    play(&ctx, &receipt(&obsolete, 44, CARBON, "clean")).await;
+    play(&ctx, &changed(45)).await;
+    assert_eq!(asks(&p).len(), 3);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn foreign_sender_and_unmatched_answers_cannot_advance() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let note = asks(&p)[0].clone();
+    let mut bad = receipt(&note, 8, NEON, "clean");
+    bad.env.sender = "forge".into();
+    assert!(matches!(
+        service().handle(&ctx, &bad).await,
+        Handled::Refused(_)
+    ));
+    bad.env.sender = "bridge.host-a".into();
+    play(&ctx, &bad).await;
+    let mut other = receipt(&note, 9, NEON, "clean");
+    other.body["receipt_checkout"]["request"] = json!(90);
+    play(&ctx, &other).await;
+    let mut wrong = receipt(&note, 10, NEON, "clean");
+    wrong.body["family"] = json!("gpt");
+    play(&ctx, &wrong).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn stale_proof_needs_a_fresh_request_and_a_conflicting_answer_escalates() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let note = asks(&p)[0].clone();
+    play(&ctx, &status(11, NEXT)).await;
+    let stale = receipt(&note, 12, NEON, "clean");
+    play(&ctx, &stale).await;
+    play(&ctx, &stale).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert_eq!(asks(&p)[1].env.recipient(), note.env.recipient());
+    assert_eq!(asks(&p)[1].body["review"], note.body["review"]);
+    play(&ctx, &receipt(&note, 13, NEON, "findings")).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+fn arch(seq: u64, head: &str) -> Message {
+    let mut m = event("roles/evt.roles.signoff.v2.examples/ok/v3-architect", seq);
+    m.env.seat = Some("arch".into());
+    m.env.about.as_mut().unwrap().head = Some(head.into());
+    m.body["reviewer"] = json!(Seat::Control {
+        name: "arch".into()
+    });
+    m.body["head"] = json!(head);
+    m.body["family"] = json!("family-0");
+    m
+}
+#[tokio::test]
+async fn only_current_architect_signoff_counts_and_never_substitutes_for_review() {
+    for current in [false, true] {
+        let (p, unit, ctx, m) = setup_route(19, true, true).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut designer = arch(8, HEAD);
+        designer.env.role = Some("designer".into());
+        assert!(matches!(
+            service().handle(&ctx, &designer).await,
+            Handled::Refused(_)
+        ));
+        play(&ctx, &arch(9, if current { HEAD } else { NEXT })).await;
+        play(&ctx, &m).await;
+        assert_eq!(asks(&p).len(), 1);
+        assert_eq!(all(&p, "note.signoff").len(), usize::from(!current));
+        play(&ctx, &arch(10, HEAD)).await;
+        play(&ctx, &changed(11)).await;
+        assert_eq!(asks(&p).len(), 1);
+        assert_eq!(all(&p, "note.signoff").len(), usize::from(!current));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn conflicting_review_proofs_do_not_reopen_an_accepted_signoff() {
+    let (p, unit, ctx, m) = setup_route(19, true, true).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    play(&ctx, &arch(8, HEAD)).await;
+    let note = &asks(&p)[0];
+    play(&ctx, &receipt(note, 9, NEON, "findings")).await;
+    play(&ctx, &receipt(note, 10, NEON, "clean")).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    assert_eq!(all(&p, "note.signoff").len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn service_routes_both_policies_through_the_subscriptions() {
+    for (day, first, last) in [(14, SOL, ASTRA), (19, NEON, CARBON)] {
+        let (p, unit, ctx, mut m) = setup_route(day, day == 19, true).await;
+        let answering = p.answer_requests(&unit).await;
+        let now = ctx.hub.clock().now();
+        let mut running = service()
+            .start(
+                Service::new("coordinator", "v1", ctx.hub.clone())
+                    .boot(now, None)
+                    .started(now),
+            )
+            .await
+            .unwrap();
+        deliver_to_service(&p, &mut running, &mut m).await;
+        let mut reply = receipt(&asks(&p)[0], 41, first, "clean");
+        if day == 14 {
+            bound_astra(&p).await;
+            deliver_to_service(&p, &mut running, &mut effort(40, "high")).await;
+        }
+        deliver_to_service(&p, &mut running, &mut reply).await;
+        assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], last);
+        let mut final_reply = receipt(&asks(&p)[1], 42, last, "clean");
+        deliver_to_service(&p, &mut running, &mut final_reply).await;
+        running.stop().await.unwrap();
+        assert_eq!(asks(&p).len(), 2);
+        assert_eq!(all(&p, "note.signoff").len(), 1);
+        assert!(answering.findings().is_empty());
+    }
+}
+async fn bridge_wrote(p: &Player, request: &Message) {
+    let mut binding = request.body.clone();
+    let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+    let seat: Seat = serde_json::from_value(worker.clone()).unwrap();
+    let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
+    p.connect("bridge.host-b")
+        .doc_create(&key, json!({"seat":worker,"bindings":[binding]}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn findings_wait_for_a_new_head_then_stamp_scope_and_reuse_the_worker() {
+    next_round(true).await;
+}
+
+#[tokio::test]
+async fn mismatched_finding_cannot_claim_a_round_on_the_next_head() {
+    next_round(false).await;
+}
+
+async fn next_round(verified: bool) {
+    let (p, unit, ctx, m) = setup_route(19, true, true).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    bridge_wrote(&p, &all(&p, "req.bridge.bind")[0]).await;
+    let first = asks(&p)[0].clone();
+    let mut finding = receipt(&first, 10, NEON, "findings");
+    if !verified {
+        finding.env.model = Some(SOL.into());
+    }
+    play(&ctx, &finding).await;
+    play(&ctx, &finding).await;
+    play(&ctx, &arch(11, HEAD)).await;
+    assert_eq!(asks(&p).len(), 1);
+    let mut push = pr(12, "synchronized-with-files", NEXT, Some(12));
+    push.body["files"] = json!(["design/card"]);
+    push.body["whole"] = json!(true);
+    play(&ctx, &push).await;
+    play(&ctx, &pr(13, "read", NEXT, Some(12))).await;
+    play(&ctx, &pr(16, "unlabelled", NEXT, None)).await;
+    let mut w = writer(14);
+    w.body["id"] = json!("20261220T090000Z-next");
+    w.body["start_head"] = json!(HEAD);
+    w.body["end_head"] = json!(NEXT);
+    w.body["family"] = json!("gpt");
+    play(&ctx, &w).await;
+    play(&ctx, &ready(15, NEXT, Some(40))).await;
+    assert_eq!(all(&p, "note.signoff").len(), 2);
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].env.recipient(), first.env.recipient());
+    let stamp = &notes[1].body["review"];
+    assert!(answering.findings().is_empty());
+    if !verified {
+        assert_eq!(*stamp, json!({"round":1}));
+        return;
+    }
+    assert_eq!(stamp["round"], 2);
+    assert_eq!(stamp["earlier"], HEAD);
+    assert_eq!(stamp["earlier_scope"], json!([MAIN, null]));
+    assert_eq!(stamp["findings"][0]["seq"], 10);
+    assert_eq!(stamp["findings"][0]["reviewer"], finding.body["reviewer"]);
+    assert_eq!(stamp["findings"][0]["text"], r"Check this\nline");
+}
+
+#[tokio::test]
+async fn restart_after_each_write_recovers_one_review_and_signoff() {
+    for (point, after) in [
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("doc.coordinator.pool", 2),
+        ("doc.coordinator.pool", 3),
+        ("doc.coordinator.pool", 4),
+        ("evt.coordinator.decision", 0),
+        ("evt.coordinator.decision", 1),
+        ("evt.coordinator.decision", 2),
+        ("note.signoff", 0),
+        ("note.review", 0),
+    ] {
+        let (p, unit, ctx, m) = setup_route(19, true, true).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut dispatch = service();
+        if point.starts_with("note.") {
+            struct Cut(&'static str);
+            #[async_trait::async_trait]
+            impl Notes for Cut {
+                async fn send(
+                    &self,
+                    hub: &dyn Hub,
+                    seat: &Seat,
+                    note: Draft,
+                ) -> anyhow::Result<u64> {
+                    if note.kind == self.0 {
+                        CutDelivery.send(hub, seat, note).await
+                    } else {
+                        Inbox.send(hub, seat, note).await
+                    }
+                }
+            }
+            dispatch.notes = Arc::new(Cut(point));
+        } else {
+            p.hub.cut(point, after)
+        }
+        let outcome = dispatch.handle(&ctx, &m).await;
+        assert!(
+            matches!(outcome, Handled::Stuck(_)),
+            "{point} {after}: {outcome:?}"
+        );
+        play(&ctx, &m).await;
+        play(&ctx, &m).await;
+        for action in ["review", "signoff"] {
+            let decisions = decisions(&p, action);
+            assert_eq!(decisions.len(), 1);
+            let notes = all(&p, &format!("note.{action}"));
+            assert_eq!(notes.len(), 1);
+            assert_eq!(
+                notes[0].env.about.as_ref().unwrap().step.as_ref(),
+                Some(&decisions[0].env.id)
+            );
+            let calls = p.hub.sent_calls();
+            for id in [&decisions[0].env.id, &notes[0].env.id] {
+                assert_eq!(calls.iter().filter(|(_, sent)| sent == id).count(), 1);
+            }
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn lost_bind_answer_recovers_from_the_worker_history_before_delivery() {
+    let (p, _, ctx, m) = setup_route(19, true, false).await;
+    let d = service();
+    let (result, req) = tokio::join!(d.handle(&ctx, &m), async {
+        p.hub
+            .until(|h| {
+                h.stored()
+                    .iter()
+                    .any(|s| s.decode().unwrap().env.kind == "req.bridge.bind")
+            })
+            .await;
+        let req = all(&p, "req.bridge.bind").pop().unwrap();
+        assert!(asks(&p).is_empty());
+        assert!(decisions(&p, "review").is_empty());
+        p.clock.set(req.env.until.unwrap());
+        req
+    });
+    assert!(matches!(result, Handled::Stuck(_)));
+    bridge_wrote(&p, &req).await;
+    play(&ctx, &m).await;
+    play(&ctx, &m).await;
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    assert_eq!(decisions(&p, "review")[0].env.id, req.body["step"]);
+    assert_eq!(asks(&p).len(), 1);
+}
+
+#[tokio::test]
+async fn first_bind_wins_while_a_refused_retry_is_being_voided() {
+    let (p, _, ctx, m) = setup_route(19, true, false).await;
+    let next = async |n: usize| {
+        p.hub
+            .until(|h| {
+                h.stored()
+                    .iter()
+                    .filter(|s| s.decode().unwrap().env.kind == "req.bridge.bind")
+                    .count()
+                    == n
+            })
+            .await;
+        all(&p, "req.bridge.bind").pop().unwrap()
+    };
+    let d = service();
+    let (result, first) = tokio::join!(d.handle(&ctx, &m), async {
+        let req = next(1).await;
+        p.clock.set(req.env.until.unwrap());
+        req
+    });
+    assert!(matches!(result, Handled::Stuck(_)));
+    tokio::join!(play(&ctx, &m), async {
+        let bridge = p.connect("bridge.host-b");
+        let retry = next(2).await;
+        bridge
+            .answer(&retry, Reply::refused("turn running").body(&retry.env.id))
+            .await
+            .unwrap();
+        let void = next(3).await;
+        assert_eq!(void.body["void"], true);
+        bridge_wrote(&p, &first).await;
+        bridge
+            .answer(&void, Reply::done().body(&void.env.id))
+            .await
+            .unwrap();
+    });
+    play(&ctx, &m).await;
+    assert_eq!(decisions(&p, "review")[0].env.id, first.body["step"]);
+    assert_eq!(asks(&p).len(), 1);
+}
+
+async fn refused_handoff() -> (Player, UnitToml, Ctx, Message, Message) {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let d = service();
+    let (result, req) = tokio::join!(d.handle(&ctx, &m), async {
+        p.hub
+            .until(|h| {
+                h.stored()
+                    .iter()
+                    .any(|s| s.decode().unwrap().env.kind == "req.bridge.bind")
+            })
+            .await;
+        let req = all(&p, "req.bridge.bind").pop().unwrap();
+        p.connect("bridge.host-b")
+            .answer(&req, Reply::refused("turn running").body(&req.env.id))
+            .await
+            .unwrap();
+        req
+    });
+    assert_eq!(result, Handled::Done);
+    (p, unit, ctx, m, req)
+}
+
+#[tokio::test]
+async fn delayed_handoff_waits_for_the_right_turn_then_binds_once() {
+    let (p, unit, ctx, m, req) = refused_handoff().await;
+    play(&ctx, &m).await;
+    let mut end = writer(8);
+    end.body["can_write"] = json!(false);
+    end.body["seat"] = req.body["worker"].clone();
+    end.body["seat"]["role"] = json!("review-final");
+    play(&ctx, &end).await;
+    assert!(asks(&p).is_empty());
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    end.body["seat"] = req.body["worker"].clone();
+    end.env.id = "review-end".into();
+    end.place.seq = 9;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &end).await;
+    play(&ctx, &end).await;
+    assert_eq!(all(&p, "req.bridge.bind").len(), 2);
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_writer_invalidates_an_outstanding_stage() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let first = asks(&p)[0].clone();
+    let mut turn = writer(8);
+    turn.body["id"] = json!("20261221T010000Z-extra");
+    turn.body["start_head"] = json!(HEAD);
+    turn.body["family"] = json!("independent");
+    turn.body["model"] = json!(NEON);
+    play(&ctx, &turn).await;
+    play(&ctx, &receipt(&first, 9, NEON, "clean")).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    assert!(
+        decisions(&p, "escalate")[0].body["reason"]
+            .as_str()
+            .unwrap()
+            .contains("wrote")
+    );
+    assert!(answering.findings().is_empty());
+}
+
+#[path = "routing/altered.rs"]
+mod altered;
+use altered::{Altered, expire};
+
+#[path = "routing/recovery.rs"]
+mod recovery;
+
+#[path = "routing/originals.rs"]
+mod originals;
+
+#[path = "routing/writers.rs"]
+mod writers;
+
+#[path = "routing/tuning.rs"]
+mod tuning;
