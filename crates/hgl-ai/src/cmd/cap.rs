@@ -8,7 +8,7 @@ use hgl_ai_cap::CapSpec;
 #[cfg(target_os = "linux")]
 use hgl_ai_cap::{
     PREFIX, SHARE_ENV, SLICE_ENV,
-    admission::{Host, Share},
+    admission::{Host, Inside, Share},
 };
 
 use super::Ctx;
@@ -59,14 +59,17 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let _ = ctx;
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "linux")]
-        match admit(spec.mem_bytes, reserve) {
-            Ok(None) => {}
-            Ok(Some(share)) => return hgl_ai_cap::run_admitted(&spec, &argv, &share.admitted()),
+        let _inside = match admit(spec.mem_bytes, reserve) {
+            Ok(Admission::Exempt) => None,
+            Ok(Admission::Inside(inside)) => Some(inside),
+            Ok(Admission::Share(share)) => {
+                return hgl_ai_cap::run_admitted(&spec, &argv, &share.admitted());
+            }
             Err(e) => {
                 eprintln!("{PREFIX}: {e}; the command did not run");
                 return Ok(NOT_ADMITTED);
             }
-        }
+        };
         hgl_ai_cap::run(&spec, &argv)
     })
     .await
@@ -90,18 +93,27 @@ fn reserve(ctx: &Ctx) -> Option<u64> {
     }
 }
 
+#[cfg(target_os = "linux")]
+enum Admission {
+    /// In a step the builder's pool admitted.
+    Exempt,
+    /// In an admitted cap, whose share this holds too.
+    Inside(Inside),
+    Share(Share),
+}
+
 /// Wait for the host to have room (hgl-ai#3051). No share for a cap inside an admitted
 /// one, or inside a step the builder's pool admitted: each is held to that one's limit.
 #[cfg(target_os = "linux")]
-fn admit(bytes: u64, reserve: Option<u64>) -> std::io::Result<Option<Share>> {
+fn admit(bytes: u64, reserve: Option<u64>) -> std::io::Result<Admission> {
     let var = |name| std::env::var(name).ok();
     if var(hgl_ai_build::driver::POOLED_ENV).is_some() {
-        return Ok(None);
+        return Ok(Admission::Exempt);
     }
     let host = Host::native(reserve)?;
-    if host.encloses(var(SHARE_ENV).as_deref(), var(SLICE_ENV).as_deref())? {
-        return Ok(None);
+    if let Some(inside) = host.join(var(SHARE_ENV).as_deref(), var(SLICE_ENV).as_deref())? {
+        return Ok(Admission::Inside(inside));
     }
     host.admit(bytes, |line| eprintln!("{PREFIX}: {line}"))
-        .map(Some)
+        .map(Admission::Share)
 }

@@ -731,7 +731,8 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   On Linux a cap starts only when the host can hold it (hgl-ai#3051): its size must
   fit in `MemAvailable`, less `[limits] cap_reserve_gib` (default a quarter of RAM) and
   less what the caps already running, of every user, may still grow to. Else it waits
-  and says for what and how long; `--time` starts with the command. A cap that has
+  and says for what and how long; `--time` starts with the command. What running caps
+  hold counts only after 4 s of checks, as the kernel's figure is late. A cap that has
   waited five minutes goes before later ones. A cap whose process is gone frees its
   share at once. A cap inside an admitted one, of any size, does not wait: the outer
   cap's slice holds them all to its size, so ask for the sum outside. Nor does a cap in

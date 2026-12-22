@@ -10,6 +10,7 @@
 //!
 //! A cap inside an admitted one takes no share and never waits, which could be for the
 //! outer one: the outer cap's slice holds them all to its size ([`crate::run_admitted`]).
+//! It holds a name for the outer cap's share, which so lasts until the last of them ends.
 //!
 //! It fails closed: a figure that cannot be read is an error, never a free host.
 
@@ -24,6 +25,9 @@ use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 
 /// Time between two checks of a waiting cap.
 const RECHECK: Duration = Duration::from_secs(2);
+/// How long what a cap holds is watched before it counts: the kernel renews that figure
+/// every 2 s, so memory just freed would count as held and as available.
+const SETTLE: Duration = Duration::from_secs(4);
 /// How often a waiting cap says what it waits for.
 const SAY: Duration = Duration::from_secs(60);
 /// How long later caps that fit may pass a waiting one.
@@ -74,18 +78,9 @@ impl Entry {
         })
     }
 
+    /// Pids are reused, and a slice can outlive its cap: the time tells them apart.
     fn id(&self) -> String {
-        format!("{}_{}", self.pid, self.n)
-    }
-
-    /// Anonymous bytes in the cap's slice. The kernel counts a page once, however many
-    /// processes share it, and leaves out file pages, most of which `MemAvailable`
-    /// includes. The figure can lag by some 100M, which the reserve covers. 0 where there
-    /// is no slice: such a cap is charged in full.
-    fn held(&self) -> u64 {
-        crate::cap_slice_dir(self.pid, &self.id())
-            .and_then(|dir| crate::container::anon(&dir))
-            .unwrap_or(0)
+        format!("{}_{}_{}", self.pid, self.n, self.since)
     }
 
     fn age(&self, now: u64) -> Duration {
@@ -114,6 +109,12 @@ impl Share {
     }
 }
 
+/// A running cap's share, held by a cap inside it until this is dropped or its process
+/// ends, also when the outer cap ends first.
+pub struct Inside {
+    _name: Name,
+}
+
 /// Why a cap waits.
 #[derive(Debug)]
 enum Wait {
@@ -121,8 +122,17 @@ enum Wait {
     Busy,
     /// The host has too little left beside the running caps.
     Memory { available: u64 },
+    /// There is room if the figures of the last seconds hold.
+    Settling,
     /// This waiting cap goes first.
     Behind(Entry),
+}
+
+/// What one check read.
+struct Seen {
+    at: u64,
+    available: u64,
+    held: Vec<(Entry, u64)>,
 }
 
 /// A name of the host, given back when this is dropped.
@@ -131,6 +141,8 @@ type Name = Box<dyn Any>;
 type Bind = dyn Fn(&str) -> io::Result<Name>;
 /// Every name taken now.
 type Names = dyn Fn() -> io::Result<Vec<String>>;
+/// What the tree of each running cap holds.
+type Held = dyn Fn(&[Entry]) -> Vec<u64>;
 
 /// The host's memory, and the caps that share it.
 pub struct Host {
@@ -138,8 +150,7 @@ pub struct Host {
     reserve: u64,
     /// `MemAvailable`, in bytes.
     available: Box<dyn Fn() -> io::Result<u64>>,
-    /// What a running cap's tree holds ([`Entry::held`]).
-    held: Box<dyn Fn(&Entry) -> u64>,
+    held: Box<Held>,
     bind: Box<Bind>,
     names: Box<Names>,
     /// Milliseconds since boot, the same for every process.
@@ -159,7 +170,7 @@ impl Host {
             total,
             reserve: reserve.unwrap_or(total / 4),
             available: Box::new(|| meminfo("MemAvailable:")),
-            held: Box::new(Entry::held),
+            held: Box::new(held),
             now: Box::new(since_boot),
             pause: Box::new(std::thread::sleep),
         })
@@ -177,44 +188,70 @@ impl Host {
             total: available,
             reserve,
             available: Box::new(move || Ok(available)),
-            held: Box::new(|_| 0),
+            held: Box::new(|running| vec![0; running.len()]),
             now: Box::new(since_boot),
             pause: Box::new(|_| ()),
         }
     }
 
-    /// Whether this process's caps are held to the size of a running one: `share` and
-    /// `slice` are its [`crate::SHARE_ENV`] and [`crate::SLICE_ENV`]. A turn or a step
-    /// started inside a cap has a slice elsewhere, and its caps ask like any other.
-    pub fn encloses(&self, share: Option<&str>, slice: Option<&str>) -> io::Result<bool> {
+    /// Hold the share of the running cap this process is in, if its caps are held to that
+    /// one's size: `share` and `slice` are its [`crate::SHARE_ENV`] and
+    /// [`crate::SLICE_ENV`]. A turn or a step started inside a cap has a slice elsewhere,
+    /// and its caps ask like any other.
+    pub fn join(&self, share: Option<&str>, slice: Option<&str>) -> io::Result<Option<Inside>> {
         let Some(share) = share else {
-            return Ok(false);
+            return Ok(None);
         };
         let (name, sliced) = match share.strip_suffix(SLICED) {
             Some(name) => (name, true),
             None => (share, false),
         };
         let Some(outer) = Entry::parse(name).filter(|e| e.running) else {
-            return Ok(false);
+            return Ok(None);
         };
         let level = cap_level(&outer.id());
         let within = !sliced
             || slice
                 .and_then(|s| s.strip_suffix(".slice"))
                 .is_some_and(|s| s.split('-').any(|l| l == level));
-        Ok(within && self.entries()?.contains(&outer))
+        if !within {
+            return Ok(None);
+        }
+        // Under the gate no cap is admitted between the two steps, so the share is never
+        // seen free if the outer cap ends there.
+        let _gate = loop {
+            match self.gate()? {
+                Some(gate) => break gate,
+                None => (self.pause)(crate::POLL),
+            }
+        };
+        if !self.entries()?.contains(&outer) {
+            return Ok(None);
+        }
+        let name = format!("{INSIDE}{name}/{}/{}", std::process::id(), next());
+        Ok(Some(Inside {
+            _name: (self.bind)(&name)?,
+        }))
+    }
+
+    /// The right to check and take shares; `None` while another has it.
+    fn gate(&self) -> io::Result<Option<Name>> {
+        match (self.bind)("gate") {
+            Ok(gate) => Ok(Some(gate)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Wait until the host can hold `bytes` more, and hold them. `say` gets a line when a
     /// wait starts, each minute of it and when it ends.
     pub fn admit(&self, bytes: u64, mut say: impl FnMut(String)) -> io::Result<Share> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
         let start = (self.now)();
         let entry = Entry {
             running: false,
             bytes,
             pid: std::process::id(),
-            n: NEXT.fetch_add(1, Ordering::Relaxed),
+            n: next(),
             since: start,
         };
         let most = self.total.saturating_sub(self.reserve);
@@ -229,8 +266,9 @@ impl Host {
         }
         let mut queued = None;
         let mut said: Option<u64> = None;
+        let mut seen = Vec::new();
         loop {
-            let why = match self.check(entry)? {
+            let why = match self.check(entry, &mut seen)? {
                 Ok(share) => {
                     if said.is_some() {
                         let waited = Duration::from_secs((self.now)().saturating_sub(start) / 1000);
@@ -247,9 +285,9 @@ impl Host {
                 queued = Some((self.bind)(&entry.name())?);
             }
             let now = (self.now)();
-            // A check in progress takes milliseconds: worth a line only if it lasts.
+            // These take milliseconds and seconds: worth a line only if they last.
             let due = match said {
-                None => !matches!(why, Wait::Busy) || entry.age(now) >= SAY,
+                None => !matches!(why, Wait::Busy | Wait::Settling) || entry.age(now) >= SAY,
                 Some(at) => now.saturating_sub(at) >= SAY.as_millis() as u64,
             };
             if due {
@@ -263,8 +301,8 @@ impl Host {
         }
     }
 
-    /// One check, and the share if the cap may run.
-    fn check(&self, me: Entry) -> io::Result<Result<Share, Wait>> {
+    /// One check, and the share if the cap may run. `seen` has what its earlier checks read.
+    fn check(&self, me: Entry, seen: &mut Vec<Seen>) -> io::Result<Result<Share, Wait>> {
         // No need of the gate when the memory available cannot hold the cap whatever the
         // running ones may still take.
         let free = |available: u64| available.saturating_sub(self.reserve);
@@ -272,29 +310,32 @@ impl Host {
         if me.bytes > free(available) {
             return Ok(Err(Wait::Memory { available }));
         }
-        let _gate = match (self.bind)("gate") {
-            Ok(gate) => gate,
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Ok(Err(Wait::Busy)),
-            Err(e) => return Err(e),
+        let Some(_gate) = self.gate()? else {
+            return Ok(Err(Wait::Busy));
         };
         let (running, waiting): (Vec<_>, Vec<_>) =
             self.entries()?.into_iter().partition(|e| e.running);
-        // Read what the caps hold on both sides of MemAvailable and credit the smaller:
-        // it excludes only memory that was held throughout.
-        let before: Vec<u64> = running.iter().map(|e| (self.held)(e)).collect();
+        let held = (self.held)(&running);
         let available = (self.available)()?;
-        let held: Vec<u64> = running
-            .iter()
-            .zip(before)
-            .map(|(e, before)| before.min((self.held)(e)))
-            .collect();
-        if me.bytes > free(available).saturating_sub(growth(&running, &held)) {
+        let now = (self.now)();
+        let room = |available, held: &[u64]| free(available).saturating_sub(growth(&running, held));
+        seen.push(Seen {
+            at: now,
+            available,
+            held: running.iter().copied().zip(held.iter().copied()).collect(),
+        });
+        if me.bytes > room(available, &held) {
             return Ok(Err(Wait::Memory { available }));
+        }
+        let charged_in_full = room(available, &vec![0; running.len()]);
+        if me.bytes > charged_in_full
+            && settled(seen, &running, now).is_none_or(|(a, h)| me.bytes > room(a, &h))
+        {
+            return Ok(Err(Wait::Settling));
         }
         // Small caps would keep a large one out for ever. One that would not fit even
         // with every running cap gone is held up by something else: it blocks nobody.
         let idle = free(available.saturating_add(held.iter().sum()));
-        let now = (self.now)();
         if let Some(first) = waiting
             .iter()
             .filter(|w| w.before(&me) && w.age(now) >= PATIENCE && w.bytes <= idle)
@@ -318,6 +359,9 @@ impl Host {
         );
         Ok(match why {
             Wait::Busy => format!("{head}; another cap is being checked"),
+            Wait::Settling => {
+                format!("{head}; what the running caps hold keeps changing")
+            }
             Wait::Behind(w) => format!(
                 "{head}; the {} cap of pid {} has waited {} and goes first",
                 format_size(w.bytes),
@@ -327,8 +371,7 @@ impl Host {
             Wait::Memory { available } => {
                 let mut largest = self.entries()?;
                 largest.retain(|e| e.running);
-                let held: Vec<u64> = largest.iter().map(|e| (self.held)(e)).collect();
-                let growth = growth(&largest, &held);
+                let growth = growth(&largest, &(self.held)(&largest));
                 let room = available
                     .saturating_sub(self.reserve)
                     .saturating_sub(growth);
@@ -366,26 +409,56 @@ impl Host {
         })
     }
 
-    /// Every live cap of the host, waiting or running.
+    /// Every live cap of the host, waiting or running. A running one is live as long as
+    /// a cap inside it is, and counts once.
     fn entries(&self) -> io::Result<Vec<Entry>> {
-        (self.names)()?
-            .iter()
-            .filter(|name| *name != "gate")
-            .map(|name| {
-                Entry::parse(name).ok_or_else(|| {
-                    io::Error::other(format!("cannot read the running cap {name:?}"))
-                })
-            })
-            .collect()
+        let mut entries = Vec::new();
+        for name in (self.names)()? {
+            if name == "gate" {
+                continue;
+            }
+            // The outer cap's name, then the inner's pid and number.
+            let outer = name
+                .strip_prefix(INSIDE)
+                .and_then(|n| n.rsplitn(3, '/').nth(2));
+            let entry = Entry::parse(outer.unwrap_or(&name))
+                .ok_or_else(|| io::Error::other(format!("cannot read the running cap {name:?}")))?;
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
     }
 }
 
-/// What the cap of this [`crate::SHARE_ENV`] is credited with, for a process test.
+/// Starts the name a cap inside another holds.
+const INSIDE: &str = "in/";
+
+/// Tells the caps of one process apart.
+fn next() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Anonymous bytes in the slice of each cap. The kernel counts a page once, however many
+/// processes share it, and leaves out file pages, most of which `MemAvailable` includes.
+/// The figure can be 2 s old ([`SETTLE`]). 0 where there is no slice: such a cap is
+/// charged in full.
+fn held(running: &[Entry]) -> Vec<u64> {
+    let ids: Vec<String> = running.iter().map(Entry::id).collect();
+    crate::cap_slices_anon(&ids)
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
+}
+
+/// What the slice of this [`crate::SHARE_ENV`] holds, for a process test; `None` if it is
+/// not found.
 #[cfg(feature = "integration-tests")]
 #[doc(hidden)]
-pub fn credit(share: &str) -> u64 {
-    let name = share.strip_suffix(SLICED).expect("it has a slice");
-    Entry::parse(name).expect("a share").held()
+pub fn credit(share: &str) -> Option<u64> {
+    let entry = Entry::parse(share.strip_suffix(SLICED)?)?;
+    crate::cap_slices_anon(&[entry.id()])[0]
 }
 
 /// The names of `space`, as abstract sockets.
@@ -420,6 +493,22 @@ fn parse_sockets(table: &[u8], prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// The least that was available, and the least each cap held, at every check of the last
+/// [`SETTLE`]; `None` until the checks go back that far. Memory a cap freed since is not
+/// yet available at the first of them, and memory it freed before is not held at the last.
+fn settled(seen: &mut Vec<Seen>, running: &[Entry], now: u64) -> Option<(u64, Vec<u64>)> {
+    let first = seen
+        .iter()
+        .rposition(|s| now.saturating_sub(s.at) >= SETTLE.as_millis() as u64)?;
+    seen.drain(..first);
+    let available = seen.iter().map(|s| s.available).min()?;
+    let least = |e: &Entry| {
+        let held = |s: &Seen| s.held.iter().find(|(o, _)| o == e).map_or(0, |(_, h)| *h);
+        seen.iter().map(held).min().unwrap_or(0)
+    };
+    Some((available, running.iter().map(least).collect()))
+}
+
 /// What these caps may still take: the size of each less what it holds.
 fn growth(running: &[Entry], held: &[u64]) -> u64 {
     running
@@ -429,11 +518,14 @@ fn growth(running: &[Entry], held: &[u64]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// A size no larger than `bytes` that can be asked for as printed ([`format_size`] rounds
-/// up).
+/// The largest size a cap can ask for within `bytes`, as it can be asked for:
+/// [`format_size`] rounds up.
 fn largest(bytes: u64) -> String {
-    let unit = if bytes >> 30 > 0 { 1 << 30 } else { 1 << 20 };
-    format_size(bytes - bytes % unit)
+    match (bytes >> 30, bytes >> 20) {
+        (0, 0) => "none".into(),
+        (0, mib) => format!("{mib}M"),
+        (gib, _) => format!("{gib}G"),
+    }
 }
 
 fn meminfo(key: &str) -> io::Result<u64> {
@@ -503,7 +595,7 @@ mod tests {
                 total: 100 * G,
                 reserve: 20 * G,
                 available: Box::new(move || Ok(available.get())),
-                held: Box::new(move |_| held.get()),
+                held: Box::new(move |running| vec![held.get(); running.len()]),
                 now: Box::new(move || now.get()),
                 pause: Box::new(move |d| {
                     clock.set(clock.get() + d.as_millis() as u64);
@@ -515,6 +607,17 @@ mod tests {
 
         fn never(&self) -> Host {
             self.host(|_| panic!("waited"))
+        }
+
+        /// What a caller read [`SETTLE`] ago, when all was as it is now.
+        fn seen(&self) -> Vec<Seen> {
+            let mut running = self.never().entries().unwrap();
+            running.retain(|e| e.running);
+            vec![Seen {
+                at: self.now.get() - SETTLE.as_millis() as u64,
+                available: self.available.get(),
+                held: running.iter().map(|e| (*e, self.held.get())).collect(),
+            }]
         }
 
         /// A cap that asked `age` ago and still waits.
@@ -536,6 +639,16 @@ mod tests {
     impl Drop for Taken {
         fn drop(&mut self) {
             self.0.borrow_mut().remove(&self.1);
+        }
+    }
+
+    fn running(gib: u64) -> Entry {
+        Entry {
+            running: true,
+            bytes: gib * G,
+            pid: 1,
+            n: 0,
+            since: 0,
         }
     }
 
@@ -595,15 +708,50 @@ mod tests {
             n: 0,
             since: 0,
         };
-        assert!(lab.never().check(me).unwrap().is_ok());
+        assert!(lab.never().check(me, &mut lab.seen()).unwrap().is_ok());
         let more = Entry {
             bytes: 30 * G + 1,
             ..me
         };
         assert!(matches!(
-            lab.never().check(more).unwrap(),
+            lab.never().check(more, &mut lab.seen()).unwrap(),
             Err(Wait::Memory { .. })
         ));
+    }
+
+    #[test]
+    fn memory_a_running_cap_just_freed_is_not_counted_twice() {
+        // The running cap frees the 30 it held, and may take them again. MemAvailable
+        // shows that at once, what it holds only 2 s later.
+        let lab = Lab::new(60);
+        let first = RefCell::new(Some(lab.never().hold(running(40)).unwrap()));
+        lab.held.set(30 * G);
+        let (available, held) = (lab.available.clone(), lab.held.clone());
+        let host = lab.host(move |n| match n {
+            5 => available.set(90 * G),
+            6 => held.set(0),
+            13 => drop(first.borrow_mut().take()),
+            _ => assert!(n < 13, "waits though the first cap ended"),
+        });
+        // Room for 30 before and after, and for 60 by the late figure.
+        let mut said = Vec::new();
+        let _second = host.admit(35 * G, |l| said.push(l)).unwrap();
+        assert!(said[1].contains("waited 26s"), "{said:?}");
+    }
+
+    #[test]
+    fn what_a_running_cap_holds_counts_once_it_was_watched() {
+        let lab = Lab::new(60);
+        let _first = lab.never().hold(running(40)).unwrap();
+        lab.held.set(30 * G);
+        // Charged in full there is no room: two more checks, and nothing said.
+        let pauses = Rc::new(Cell::new(0));
+        let count = pauses.clone();
+        let _second = lab
+            .host(move |n| count.set(n))
+            .admit(30 * G, silent)
+            .unwrap();
+        assert_eq!(pauses.get(), 2);
     }
 
     #[test]
@@ -615,7 +763,8 @@ mod tests {
         let sliced = format!("{share}{SLICED}");
         let slice = |level: &str| format!("app-hgl_ai_turn_x-{level}.slice");
         let own = slice(&cap_level(&id));
-        let inside = |share: &str, slice: Option<&str>| host.encloses(Some(share), slice).unwrap();
+        let inside =
+            |share: &str, slice: Option<&str>| host.join(Some(share), slice).unwrap().is_some();
         assert!(inside(&sliced, Some(&own)));
         // A recorded command's slice inside it, too.
         assert!(inside(
@@ -632,10 +781,59 @@ mod tests {
         // The watchdog of a cap without a slice counts its whole tree.
         assert!(inside(&share, None));
         assert!(!inside("nonsense", None));
-        assert!(!host.encloses(None, Some(&own)).unwrap());
+        assert!(host.join(None, Some(&own)).unwrap().is_none());
         drop(outer);
         assert!(!inside(&sliced, Some(&own)));
         assert!(!inside(&share, None));
+    }
+
+    #[test]
+    fn a_share_lasts_until_the_last_cap_inside_ends() {
+        let lab = Lab::new(90);
+        let host = lab.never();
+        let outer = host.admit(60 * G, silent).unwrap();
+        let share = outer.admitted().share;
+        let join = || host.join(Some(&share), None).unwrap().expect("still held");
+        let (first, second) = (join(), join());
+        // One share, however many hold it.
+        assert_eq!(host.entries().unwrap(), [Entry::parse(&share).unwrap()]);
+        drop(outer);
+        drop(first);
+        let third = join();
+        drop(second);
+        let third = RefCell::new(Some(third));
+        let waits = lab.host(move |n| {
+            assert!(n <= 3);
+            if n == 3 {
+                third.borrow_mut().take();
+            }
+        });
+        let mut said = 0;
+        let _next = waits.admit(60 * G, |_| said += 1).unwrap();
+        assert_eq!(said, 2);
+        assert!(host.join(Some(&share), None).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_reused_pid_does_not_find_an_earlier_slice() {
+        let old = Entry::parse("run/1/7/0/100").unwrap();
+        let new = Entry::parse("run/1/7/0/200").unwrap();
+        assert_ne!(cap_level(&old.id()), cap_level(&new.id()));
+    }
+
+    #[test]
+    fn joining_waits_for_a_check_in_progress() {
+        let lab = Lab::new(90);
+        let outer = lab.never().admit(60 * G, silent).unwrap();
+        let share = outer.admitted().share;
+        let gate = RefCell::new(lab.never().gate().unwrap());
+        let host = lab.host(move |n| {
+            assert!(n <= 2);
+            if n == 2 {
+                gate.borrow_mut().take();
+            }
+        });
+        assert!(host.join(Some(&share), None).unwrap().is_some());
     }
 
     #[test]
@@ -654,7 +852,7 @@ mod tests {
         // 40 now, 70 with the running cap gone.
         let refused = |gib, age| {
             let _waiter = lab.waiter(gib, age);
-            match lab.never().check(small).unwrap() {
+            match lab.never().check(small, &mut lab.seen()).unwrap() {
                 Ok(_) => false,
                 Err(Wait::Behind(w)) => w.bytes == gib * G,
                 Err(why) => panic!("{why:?}"),
@@ -697,10 +895,17 @@ mod tests {
 
     #[test]
     fn the_largest_cap_named_is_one_that_fits() {
-        assert_eq!(largest(63 * G + G / 2), "63G");
-        assert_eq!(largest(80 * G), "80G");
-        assert_eq!(largest(G - 1), "1023M");
-        assert_eq!(largest(0), "0");
+        for (bytes, named) in [
+            (80 * G, "80G"),
+            (63 * G + G / 2, "63G"),
+            (1025 * G, "1025G"),
+            (G - 1, "1023M"),
+            (1 << 20, "1M"),
+        ] {
+            assert_eq!(largest(bytes), named);
+            assert!(crate::parse_size(named).unwrap() <= bytes);
+        }
+        assert_eq!(largest((1 << 20) - 1), "none");
     }
 
     #[test]

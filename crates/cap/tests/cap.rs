@@ -93,7 +93,8 @@ fn helper() {
         }
         // An admitted cap of 1G runs the helper `INNER`.
         #[cfg(target_os = "linux")]
-        ["admitted", space, inner] => {
+        ["admitted", space, ref inner @ ..] => {
+            let inner = &inner.join(":");
             let share = shared_host(space).admit(1024 * MIB, |_| ()).unwrap();
             // SAFETY: single-threaded at this point of the helper.
             unsafe { std::env::set_var(HELPER, inner) };
@@ -112,22 +113,50 @@ fn helper() {
             let argv = ["sh", "-c", WHERE].map(Into::into);
             hgl_ai_cap::run(&CapSpec::new(2048 * MIB), &argv).unwrap();
             let v = std::hint::black_box(vec![1u8; 600 << 20]);
-            // SAFETY: the child only waits for the signal that ends it.
-            let child = unsafe { libc::fork() };
-            if child == 0 {
-                loop {
-                    // SAFETY: pause has no preconditions.
-                    unsafe { libc::pause() };
-                }
-            }
             let share = std::env::var(hgl_ai_cap::SHARE_ENV).unwrap();
-            eprintln!("credit {}", hgl_ai_cap::admission::credit(&share));
-            // SAFETY: the child is this process's own and not reaped yet.
-            unsafe {
-                libc::kill(child, libc::SIGKILL);
-                libc::waitpid(child, std::ptr::null_mut(), 0);
+            assert!(share.ends_with("/slice"), "no slice was made: {share}");
+            // The child ends when this process closes the pipe, also by a panic.
+            let (mut reader, writer) = std::io::pipe().unwrap();
+            // SAFETY: the child only reads, closes and exits.
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0, "{}", std::io::Error::last_os_error());
+            if child == 0 {
+                drop(writer);
+                let _ = reader.read(&mut [0]);
+                // SAFETY: ends the child without the harness's exit handlers.
+                unsafe { libc::_exit(0) };
             }
+            let credit = hgl_ai_cap::admission::credit(&share).expect("its slice is found");
+            eprintln!("credit {credit}");
+            drop(writer);
+            // SAFETY: the child is this process's own and not reaped yet.
+            unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
             drop(v);
+            std::process::exit(0);
+        }
+        // Inside an admitted cap: leaves a cap running behind it.
+        #[cfg(target_os = "linux")]
+        ["leaves", space] => {
+            let mut left = helper_cmd(&format!("left:{space}"))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let lines = std::io::BufReader::new(left.stdout.take().unwrap()).lines();
+            assert!(lines.map_while(Result::ok).any(|l| l.contains("joined")));
+            std::process::exit(0);
+        }
+        // The cap it leaves: runs until stdin closes.
+        #[cfg(target_os = "linux")]
+        ["left", space] => {
+            let var = |name| std::env::var(name).ok();
+            let (share, slice) = (var(hgl_ai_cap::SHARE_ENV), var(hgl_ai_cap::SLICE_ENV));
+            let _inside = shared_host(space)
+                .join(share.as_deref(), slice.as_deref())
+                .unwrap()
+                .expect("in the outer cap");
+            println!("joined");
+            let argv = ["sh", "-c", "read -r _"].map(Into::into);
+            hgl_ai_cap::run(&CapSpec::new(64 * MIB), &argv).unwrap();
             std::process::exit(0);
         }
         _ => panic!("unknown helper mode {mode}"),
@@ -727,11 +756,42 @@ fn an_admitted_cap_holds_the_caps_inside_it() {
     assert!(text.contains(&format!("limit {}", 1024 * MIB)), "{text}");
     let credit = text.lines().find_map(|l| l.strip_prefix("credit "));
     let credit: u64 = credit.unwrap().parse().unwrap();
-    // Two copies would be 1200M. The kernel's counters lag, by over 100M on 128 cores: the
-    // bounds leave 400M for that either way.
-    assert!((200 * MIB..750 * MIB).contains(&credit), "{text}");
+    // Two copies would be 1200M. No lower bound: the kernel's figure can be 2 s old.
+    assert!(credit < 750 * MIB, "{text}");
     let dir = format!("/sys/fs/cgroup{}", slice.display());
     assert!(!std::path::Path::new(&dir).exists(), "{dir}");
+}
+
+/// hgl-ai#3051: a cap left running by an admitted one keeps that one's share of the host,
+/// and gives it back when it ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cap_left_running_keeps_the_share_of_the_outer_one() {
+    if Method::detect() != Method::Scope {
+        eprintln!("skipped: systemd-run --user --scope is not available here");
+        return;
+    }
+    let space = format!("hgl-ai-cap-left-{}", std::process::id());
+    let mut outer = helper_cmd(&format!("admitted:{space}:leaves:{space}"))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = outer.stdin.take();
+    let mut stderr = outer.stderr.take().unwrap();
+    assert!(outer.wait().unwrap().success());
+    // All there is for caps, so not beside the outer cap's 1G.
+    let mut said = Vec::new();
+    let share = shared_host(&space).admit(70 << 30, |line| {
+        if stdin.take().is_some() {
+            // The cap left behind has the other end of stderr until it ends.
+            stderr.read_to_end(&mut Vec::new()).unwrap();
+        }
+        said.push(line);
+    });
+    share.unwrap();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("(1G pid "), "{said:?}");
 }
 
 /// hgl-ai#3051: a turn's slice gets its CPU limit, over the command and the caps inside
