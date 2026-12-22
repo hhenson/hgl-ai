@@ -308,7 +308,8 @@ impl Lane {
             if let Some(path) = request {
                 cmd.arg("--request").arg(path);
             }
-            cmd.output()
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            crate::exec::launch::start_child(&mut cmd)?.wait_with_output()
         };
         // Legacy wrappers take the verb directly. The standalone v3
         // program requires the unit name and returns usage before dispatch.

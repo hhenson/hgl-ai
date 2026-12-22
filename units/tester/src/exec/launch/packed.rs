@@ -368,6 +368,48 @@ mod tests {
     }
 
     #[test]
+    fn a_start_in_flight_cannot_keep_a_written_program_busy() {
+        use super::super::{STARTING, start_child};
+        use std::{io::Read, os::unix::process::CommandExt};
+        let p = Pack::new();
+        let program = p.root.join("units/demo/tests/check");
+        let writer = fs::OpenOptions::new().append(true).open(&program);
+        let (mut forked, tell) = io::pipe().unwrap();
+        let (wait, go) = io::pipe().unwrap();
+        std::thread::scope(|s| {
+            // A child that stays between its fork and its exec until told.
+            s.spawn(|| {
+                let mut child = Command::new("/bin/sh");
+                child.args(["-c", ":"]);
+                // SAFETY: read and write are async signal safe.
+                unsafe {
+                    child.pre_exec(move || {
+                        rustix::io::write(&tell, b"f")?;
+                        rustix::io::read(&wait, &mut [0])?;
+                        Ok(())
+                    });
+                }
+                assert!(start_child(&mut child).unwrap().wait().unwrap().success());
+            });
+            forked.read_exact(&mut [0]).unwrap();
+            drop(writer);
+            let started = Command::new(&program).current_dir(&p.outside).status();
+            // The next start waits for this lock.
+            let in_flight = STARTING.try_write().is_err();
+            // The child holds its own end of `go`: tell it before any assertion.
+            rustix::io::write(&go, b"g").unwrap();
+            assert!(in_flight);
+            if cfg!(target_os = "linux") {
+                let busy = started.unwrap_err();
+                assert_eq!(busy.kind(), io::ErrorKind::ExecutableFileBusy);
+            }
+            let run = p.run("cd units/demo && tests/check");
+            assert_eq!(run.exit, Some(0), "{run:?}");
+        });
+        assert!(p.root.join("units/demo/ran").is_file());
+    }
+
+    #[test]
     fn links_within_the_workspace_still_run() {
         let p = Pack::new();
         symlink("demo", p.root.join("units/alias")).unwrap();
