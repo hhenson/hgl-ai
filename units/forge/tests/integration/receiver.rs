@@ -9,7 +9,7 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -479,11 +479,11 @@ impl<'a> Repo<'a> {
             &format!(
                 "#!/bin/sh\nPATH={s}/bin:$PATH\nin=$(cat)\n\
                  stop() {{ [ -p {s}/$1 ] || return 0; echo $PPID $$ > {s}/$1.at; read x < {s}/$1; }}\n\
-                 case \"$1 $in\" in prepared*{MAIN}*) stop before;; committed*{MAIN}*) stop after;; esac\n\
+                 case \"$1 $in\" in prepared*{MARK}*) stop before;; committed*{MAIN}*) stop after;; esac\n\
                  printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals; rc=$?\n\
                  case \"$1 $in\" in committed*{MAIN}*) stop done;; esac\n\
                  [ $rc = 0 ] || exit 1\n\
-                 case \"$1 $in\" in prepared*{MAIN}*) stop held;; esac\n\
+                 case \"$1 $in\" in prepared*{MARK}*) stop held;; esac\n\
                  [ $1 != committed ] || printf '%s\\n' \"$in\" >> {s}/committed\n\
                  exit 0\n",
                 s = state.display()
@@ -564,6 +564,15 @@ impl<'a> Repo<'a> {
     fn landing(&self, mark: &str) -> Command {
         let main = format!("{}:{MAIN}", self.merge);
         self.push_many("lander", "owner", &[&main, &format!("{mark}:{MARK}")])
+    }
+
+    fn fence(&self, mark: &str) -> Command {
+        self.push_many("lander", "owner", &[&format!("{mark}:{MARK}")])
+    }
+
+    /// What `renew` replaces.
+    fn seed(&self) -> PathBuf {
+        self.state().join(format!("{}.id", self.id))
     }
 
     fn at(&self, name: &str) -> String {
@@ -1499,6 +1508,105 @@ async fn a_backup_put_back_in_place_is_refused_until_renewed() {
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
+}
+
+/// The hook's answer cannot be taken back, so `renew` lets that push end first.
+/// It comes here when the hook has ended and Git has not written a ref yet.
+#[tokio::test]
+async fn a_renewal_waits_for_an_accepted_push() {
+    let forge = Forge::start().await;
+    for lands in [true, false] {
+        let mut r = Repo::new(&forge, if lands { "landing" } else { "fence" }, false).await;
+        let land = r.land().await;
+        let mark = r.mark_after(&r.mark, lands.then_some(land));
+        let mut push = if lands {
+            r.landing(&mark)
+        } else {
+            r.fence(&mark)
+        };
+        r.arm("held");
+        let mut push = Repo::spawn(&mut push);
+        let server = r.past_the_hook(&mut push);
+        let old = std::fs::read(r.seed()).unwrap();
+        let mut renew = Repo::spawn(&mut r.receive("renew"));
+        let mut said = String::new();
+        let mut err = BufReader::new(renew.stderr.take().unwrap());
+        err.read_line(&mut said).unwrap();
+        // Without a wait it has ended by now, and the old attempt still commits.
+        let waits = said.contains(&format!("waiting for push {server}"));
+        let kept = std::fs::read(r.seed()).unwrap() == old;
+        r.assert_unmoved("not committed yet");
+        signal(server, libc::SIGCONT);
+        let out = push.wait_with_output().unwrap();
+        assert!(waits && kept, "renewed under an accepted push: {said}");
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(r.at(MARK), mark);
+        assert_eq!(r.at(MAIN), if lands { &*r.merge } else { &*r.base });
+        assert!(renew.wait().unwrap().success());
+        assert_ne!(std::fs::read(r.seed()).unwrap(), old);
+        // Nothing that names the old identity commits from here on.
+        let late = r.fence(&r.mark_after(&mark, None)).output().unwrap();
+        assert!(text(&late).contains("names another receiver"));
+        assert_eq!(r.at(MARK), mark);
+        r.receiver = r.probe(None).receiver;
+        ok(&mut r.fence(&r.mark_after(&mark, None)));
+    }
+}
+
+/// The hook has checked the identity, and the holder has not taken its locks.
+#[tokio::test]
+async fn a_landing_renewed_before_its_locks_moves_nothing() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "between", false).await;
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
+    r.arm("before");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    r.reached("before", &mut push);
+    // The next `sqlite3` is the holder's.
+    r.arm("database");
+    r.open("before");
+    r.reached("database", &mut push);
+    ok(&mut r.receive("renew"));
+    r.open("database");
+    assert!(!push.wait_with_output().unwrap().status.success());
+    r.assert_unmoved("renewed");
+    let said = r.refusals();
+    assert!(said.contains("names another receiver"), "{said}");
+}
+
+/// A fence has no holder. Its hook comes to the record's lock while a renewal
+/// has it, here played by the test.
+#[tokio::test]
+async fn a_fence_that_waits_for_a_renewal_moves_nothing() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "turn", false).await;
+    r.arm("before");
+    let mut push = Repo::spawn(&mut r.fence(&r.mark_after(&r.mark, None)));
+    r.reached("before", &mut push);
+    let path = r.state().join(format!("{}.lock", r.id));
+    let lock = std::fs::File::open(&path).unwrap();
+    lock.lock().unwrap();
+    let opened = opening(&path);
+    r.open("before");
+    assert!(readable(&opened, push.id()), "{}", r.refusals());
+    write(&r.seed(), &hgl_ai_kit::hub::new_id(), 0o600);
+    drop(lock);
+    assert!(!push.wait_with_output().unwrap().status.success());
+    r.assert_unmoved("renewed");
+    let said = r.refusals();
+    assert!(said.contains("names another receiver"), "{said}");
+}
+
+/// Can be read once a process has opened `path`.
+fn opening(path: &Path) -> OwnedFd {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `path` ends in NUL. The new descriptor is ours alone.
+    unsafe {
+        let fd = libc::inotify_init1(libc::IN_CLOEXEC);
+        assert!(fd >= 0);
+        assert!(libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN) >= 0);
+        OwnedFd::from_raw_fd(fd)
+    }
 }
 
 /// Both refs are committed, and the forge dies before its hook records that.

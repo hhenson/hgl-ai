@@ -243,6 +243,12 @@ comes first and refuses both refs, or follows both.
   have landed and a backup come back. A killed landing is recorded by the process
   that keeps its locks. If that was killed too, or the host stopped, only
   `renew N` goes on. Other pushes to these refs have no such process.
+- **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
+  the hook has not accepted yet is then refused, because it names the old
+  identity. One that it has accepted can still commit, and Git cannot be told
+  otherwise. So `renew` waits until that push has ended, and says which process
+  it waits for. After `renew` no older attempt moves a ref. Run it where the
+  forge's own process numbers are visible, not from outside its container.
 - **Mark:** only the lander can move it, always forward from the last one.
 - **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
   the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its

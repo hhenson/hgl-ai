@@ -6,7 +6,7 @@
 //! push is gone: Git can then commit nothing more. Nothing else makes it let go,
 //! not even a restart of the forge. It never ends a push itself, because Git
 //! moves main and the mark one after the other.
-use super::{Config, Land, Place, Update, facts, hub, record::Record, wait, within};
+use super::{Config, Land, Place, Update, facts, hub, identity, record::Record, wait, within};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +30,8 @@ pub(super) struct Request {
     pub cfg: Config,
     pub dir: PathBuf,
     pub repo: u64,
+    /// The identity that the attempt names.
+    pub receiver: String,
     pub land: Land,
     pub all: Vec<Update>,
 }
@@ -205,16 +207,48 @@ impl SourceLock {
     }
 }
 
-fn pidfd(pid: u32) -> Result<OwnedFd> {
+/// `None` if no process has this number.
+fn pidfd(pid: u32) -> Result<Option<OwnedFd>> {
     // SAFETY: the call takes two integers and returns a new descriptor or -1.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::pid_t::try_from(pid)?, 0) };
-    ensure!(fd >= 0, "the push is gone");
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        ensure!(err.raw_os_error() == Some(libc::ESRCH), "pidfd: {err}");
+        return Ok(None);
+    }
     // SAFETY: the kernel just returned this descriptor and nothing else owns it.
-    Ok(unsafe { OwnedFd::from_raw_fd(i32::try_from(fd)?) })
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(i32::try_from(fd)?) }))
+}
+
+/// When a process started, in the kernel's ticks since the host did.
+pub(super) fn started(pid: u32) -> Result<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    // The program's name comes before this and may hold anything.
+    let (_, rest) = text.rsplit_once(')').context("no process state")?;
+    let ticks = rest.split_whitespace().nth(19).context("no start time")?;
+    Ok(ticks.parse()?)
+}
+
+/// The process `pid` that started at `since`, while it runs. A later process
+/// may have the same number.
+pub(super) fn running(pid: u32, since: Option<u64>) -> Result<Option<OwnedFd>> {
+    let Some(process) = pidfd(pid)? else {
+        return Ok(None);
+    };
+    let now = started(pid);
+    if ready([process.as_raw_fd()], Some(Duration::ZERO))?.is_some() {
+        return Ok(None);
+    }
+    // It ran after `now` was read, so that is its own.
+    let now = now?;
+    Ok(since.is_none_or(|t| t == now).then_some(process))
 }
 
 /// Which descriptor is ready first, or `None` when the time is over.
-fn ready<const N: usize>(fds: [i32; N], limit: Option<Duration>) -> Result<Option<usize>> {
+pub(super) fn ready<const N: usize>(
+    fds: [i32; N],
+    limit: Option<Duration>,
+) -> Result<Option<usize>> {
     let mut fds = fds.map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -256,7 +290,7 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let land = &ask.land;
     let cfg = &ask.cfg;
     let limit = wait(&cfg.answer_wait)?;
-    let push = pidfd(place.push)?;
+    let push = pidfd(place.push)?.context("the push is gone")?;
     let hub_wait = wait(&cfg.hub_wait)?;
     let runtime = hub::runtime()?;
     // Connect first: an absent hub then costs the forge no waiting.
@@ -273,6 +307,12 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let record = || Record::open(place, ask.repo);
     // Any wait for the record's lock comes before the hub is read.
     let mut own = record()?;
+    // `renew` may have come since the hook looked. From here on it waits: first
+    // for this lock, then for the push that `prepare` writes down.
+    ensure!(
+        ask.receiver == identity(place, &ask.dir, ask.repo)?,
+        "the attempt names another receiver"
+    );
     // The hub shares no transaction with Git, so it is read last. A write that
     // it stored before this read refuses the attempt; a later one follows it.
     if let (Some(rules), Some(reader)) = (&land.rules, reader) {

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     io::Read,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
@@ -421,7 +422,8 @@ fn env_id(key: &str) -> Result<u64> {
 }
 
 /// Check what can be checked from the pushed commits alone. `Some` is a landing
-/// that still needs the forge's state.
+/// that still needs the forge's state. The identity holds only while the caller
+/// has the record open: `renew` changes it under the same lock.
 fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Request>> {
     let find = |name: &str| all.iter().find(|u| u.name == name);
     let (to_main, to_mark) = (find(&cfg.main()), find(MARK));
@@ -475,6 +477,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         cfg,
         dir,
         repo,
+        receiver: stated.receiver,
         land,
         all: all.to_vec(),
     }))
@@ -519,17 +522,24 @@ fn prepared(place: &Place, all: Vec<Update>, from: Instant) -> Result<()> {
         let Some(cfg) = concerns(&all, || at.config(), || at.known())? else {
             return Ok(None);
         };
-        let ask = admit(&at, &cfg, &all)?;
-        if ask.is_none() {
-            match here() {
-                Ok((_, repo)) => record::Record::open(&at, repo)?.prepare(&cfg.main(), &all)?,
-                // Someone at the host's own shell. The next landing refuses it.
-                Err(err) => eprintln!("a guarded ref moves outside the forge: {err:#}"),
+        let mut record = match here() {
+            Ok((_, repo)) => Some(record::Record::open(&at, repo)?),
+            // Someone at the host's own shell. The next landing refuses it.
+            Err(err) => {
+                eprintln!("a guarded ref moves outside the forge: {err:#}");
+                None
             }
+        };
+        let ask = admit(&at, &cfg, &all)?;
+        if ask.is_none()
+            && let Some(record) = &mut record
+        {
+            record.prepare(&cfg.main(), &all)?;
         }
         Ok(ask)
     })?;
-    // A landing's holder writes the record itself.
+    // A landing's holder opens the record again, checks the identity again and
+    // writes the record itself.
     ask.map_or(Ok(()), |ask| hold::start(place, &ask, end))
 }
 
@@ -637,13 +647,23 @@ fn init(place: &Place, repo: u64) -> Result<()> {
 }
 
 /// Give a restored repository another identity. Every attempt that names the old
-/// one is void, and the record of its refs starts again.
+/// one is void, and the record of its refs starts again. A push that the hook
+/// has accepted can still commit, so it ends first.
 fn renew(place: &Place, repo: u64) -> Result<()> {
-    let record = record::Record::open(place, repo)?;
     let file = place.state.join(format!("{repo}.id"));
-    ensure!(file.is_file(), "repository {repo} has no identity to renew");
-    replace(&file, &format!("{}\n", hgl_ai_kit::hub::new_id()))?;
-    record.forget()
+    loop {
+        let record = record::Record::open(place, repo)?;
+        ensure!(file.is_file(), "repository {repo} has no identity to renew");
+        let Some((push, process)) = record.running()? else {
+            replace(&file, &format!("{}\n", hgl_ai_kit::hub::new_id()))?;
+            return record.forget();
+        };
+        // The push needs the record to say how it ended.
+        drop(record);
+        eprintln!("waiting for push {push}: it was accepted and has not ended");
+        // An interrupted wait starts again.
+        let _ = hold::ready([process.as_raw_fd()], None);
+    }
 }
 
 /// `receive --config FILE --state DIR --push PID PHASE`, where PID is the Git
