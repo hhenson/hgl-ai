@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "refresh.v1: one refresh of a retained forge document (hgl-ai#2930). A part, not a message: an example is the value. v2 has no such record: it read the forge directly at each use, and in v3 only the adaptor can. The adaptor makes a new `id` for each attempt, also when it repeats one after a restart, so a delayed result of an earlier attempt is known by its id and discarded.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The attempt. Never used twice."
+    },
+    "through": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The place in EVT of the last evt.forge event that the hub had taken from the adaptor before the first forge read of this attempt; 0 for none. The adaptor is the only publisher of evt.forge.>, so it knows this from its own receipts. After a restart, or where a publish was not acknowledged, it states the last place that it can prove, lower or 0, and never a guess: too low costs credit, too high would claim what was not read. The attempt covers every forge event up to here. It is a number and stays valid after those events expire."
+    },
+    "causes": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "bound",
+          "event",
+          "asked",
+          "reconcile",
+          "start"
+        ]
+      },
+      "description": "Why it was made: the task was bound to the pull request, a forge event, a request in `asks`, a reconciliation, the adaptor's start."
+    },
+    "asks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1,160}$"
+      },
+      "description": "The envelope ids of the requests that this attempt answers, such as the way `read` of override.forge. Only a request taken before the first forge read of the attempt is named. One taken later waits for the next attempt. Absent or empty: none."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+      "description": "When it began, by the adaptor's clock, for a person. It orders nothing."
+    }
+  },
+  "required": [
+    "id",
+    "through",
+    "causes"
+  ]
+}

@@ -1,0 +1,748 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.forge.risk.<repo>.<pr>: the forge's evidence for the risk of one pull request (hgl-ai#2930), written only by the forge adaptor. It states facts. The coordinator and the lander decide the tier by them. `<repo>` is key-token.v1. From v2's IssueRef, TierIssue and LabelHistoryEntry (crates/forge/src/forge.rs) as closing_issues, tier_issue, issue_labels and label_history read them. v2 read the forge at each use; the retained record is new, since only the adaptor may read the forge. Level: the task's.\n\nWriting. Every write is the kit's put-if-revision, and one that conflicts is discarded. Before an attempt reads the forge, the adaptor writes `state` refreshing with a new refresh. It then commits the result as `read`. It begins an attempt when a task is bound, or another one in its place; after each evt.forge.pr of this pull request except a pull-request-read at the same head; after each evt.forge.issue of a subject; on an explicit read; at each reconciliation; and at its start for every open pull request, before it answers any request. It publishes the event first and refreshes after it. An attempt cut off by a stop leaves `refreshing`, and the start makes a new one. So the document never needs an event that has expired, and it is rebuilt from the forge alone on a hub that has none. A result with an unknown part takes along the last complete one as `kept`, from the `read` or the `kept` of the document that it replaces, through any number of failures and restarts. The schema cannot require it, so the writer's tests do.\n\nSize. A result is committed only where the document fits the kit's limit for a document (MAX_DOC_BYTES) with its `kept` and with room left for the next `refreshing`. One that does not fit is evidence that is not available: it is never cut short, the document stays `refreshing` with the `read` and the `kept` that it had, and a request for it is refused. There is one document for a pull request, replaced and not appended to. It is deleted once the pull request is closed and its task is over.\n\nReading. Before the coordinator or the lander relies on this document to lower what a change needs, it asks afresh with req.forge.refresh and holds to the proof and the limit stated there. To have read evt.forge.> to its tail is needed and is not enough: a linked issue in a repository that sends the adaptor no webhook changes silently. An event named above, for this pull request or a subject, with a place after `read.refresh.through` is a known change, such as an edit at the same head, and the document is not current though it still stands. Nor is it where the reader cannot show that it has every event from that place to the tail. A reader without that proof, or without a document, treats the risk as unknown.\n\nWhat this schema cannot check, so each reader does: the key names `repo` and `pr`; `read.full_repo` is the full name configured for `repo` (v2's Settings::full), exactly and not only in its last part; the pull request, the task (in its own repository) and each closing reference that is an issue have exactly one subject each; a reader that knows the task finds it in `read.task`, as an issue; no label has two rows in `latest`; a label that is present has no latest transition `removed`, and one that is absent has none `added`. A document that fails one is treated as unknown.\n\nThe rule for a label such as risk-high (v2's risk_high_with_forge): it counts as cleared for a subject only where labels and transitions are known, the label is absent, and either its row in `latest` is a removal whose actor is the owner of the pull request's repository, or it has no row and the reader has never seen the label on that subject. An empty history clears no risk-high that was seen, and an absent label alone proves no removal. Unknown never lowers a tier. A current pull-request-read and the verified comparison are needed beside this document.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "As the envelope's about.repo."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "state": {
+      "enum": [
+        "refreshing",
+        "read"
+      ],
+      "description": "refreshing: an attempt is under way or was cut off, and nothing below is current. read: the last attempt finished, and `read` is its result."
+    },
+    "refreshing": {
+      "$ref": "refresh.v1.schema.json",
+      "description": "The attempt under way."
+    },
+    "read": {
+      "type": "object",
+      "description": "The result of one finished refresh. The adaptor reads the pull request, with its visit, before the rest and again at the end, and commits nothing where its head, its visit, its base, its revision or its open state moved: it begins again. So a head that went A, B, A during the read is not taken for one that stayed.",
+      "properties": {
+        "refresh": {
+          "$ref": "refresh.v1.schema.json"
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "Every part of it is known. false: some part is unknown. The parts that are known still stand, so a risk that is seen counts, and no unknown part lowers a tier."
+        },
+        "full_repo": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}/[a-z0-9_-][a-z0-9._-]{0,99}$",
+          "description": "The pull request's repository as the forge names it, lower case."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The pull request's full head when it was read."
+        },
+        "visit": {
+          "type": "object",
+          "description": "Which stay at `head` this is. A pull request that goes A, B, A is at A twice, and what was read in the first stay is not current in the second. `opened`: no push has moved the head since the pull request was opened. `push`: the push that began this stay, by the same number as evt.forge.pr pull-request-synchronized. `unknown`: the adaptor cannot tell yet, and it does not guess.",
+          "properties": {
+            "by": {
+              "enum": [
+                "opened",
+                "push",
+                "unknown"
+              ]
+            },
+            "push": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The forge's timeline record of the push."
+            }
+          },
+          "required": [
+            "by"
+          ],
+          "oneOf": [
+            {
+              "properties": {
+                "by": {
+                  "const": "push"
+                }
+              },
+              "required": [
+                "push"
+              ]
+            },
+            {
+              "properties": {
+                "by": {
+                  "enum": [
+                    "opened",
+                    "unknown"
+                  ]
+                },
+                "push": {
+                  "enum": []
+                }
+              }
+            }
+          ]
+        },
+        "revision": {
+          "$ref": "evt.forge.pr.v1.schema.json#/oneOf/1/properties/revision",
+          "description": "The pull request's revision that the closing references were read from, as pull-request-edited states it. An edit at the same head changes it."
+        },
+        "task": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "The task that the adaptor bound to this pull request (v2's landing_tasks). null: none is bound. The number of the pull request is never taken for its task.",
+          "properties": {
+            "named": {
+              "type": "object",
+              "description": "The issue as the pull request or the binding names it (v2's IssueRef).",
+              "properties": {
+                "full_repo": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}/[a-z0-9_-][a-z0-9._-]{0,99}$",
+                  "description": "`owner/repo`, lower case (v2's IssueRef.full_repo)."
+                },
+                "number": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "full_repo",
+                "number"
+              ]
+            },
+            "is": {
+              "enum": [
+                "issue",
+                "pull-request",
+                "unknown"
+              ],
+              "description": "What the forge has there (v2's TierIssue.is_pull_request). `unknown`: the read failed, or the forge has nothing there. v2 refuses a missing linked issue."
+            },
+            "to": {
+              "type": "object",
+              "description": "The identity that the forge answered with (v2's TierIssue full_repo and number). It differs from `named` where an issue or a repository was moved or renamed. Readers look a subject up by this one.",
+              "properties": {
+                "full_repo": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}/[a-z0-9_-][a-z0-9._-]{0,99}$",
+                  "description": "`owner/repo`, lower case (v2's IssueRef.full_repo)."
+                },
+                "number": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "full_repo",
+                "number"
+              ]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "The adaptor's own fixed text. Never text or an error body from the forge."
+            }
+          },
+          "required": [
+            "named",
+            "is"
+          ],
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "is": {
+                  "enum": [
+                    "issue",
+                    "pull-request"
+                  ]
+                },
+                "reason": {
+                  "enum": []
+                }
+              },
+              "required": [
+                "to"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "is": {
+                  "const": "unknown"
+                },
+                "to": {
+                  "enum": []
+                }
+              },
+              "required": [
+                "reason"
+              ]
+            }
+          ]
+        },
+        "closing": {
+          "type": "object",
+          "description": "Every issue that landing the pull request closes, in any repository (v2's closing_issues). A mention that closes nothing is not here.",
+          "properties": {
+            "state": {
+              "enum": [
+                "known",
+                "unknown"
+              ]
+            },
+            "references": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "description": "One closing reference. One that names a pull request closes no issue and has no subject, as in v2.",
+                "properties": {
+                  "named": {
+                    "type": "object",
+                    "description": "The issue as the pull request or the binding names it (v2's IssueRef).",
+                    "properties": {
+                      "full_repo": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}/[a-z0-9_-][a-z0-9._-]{0,99}$",
+                        "description": "`owner/repo`, lower case (v2's IssueRef.full_repo)."
+                      },
+                      "number": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    },
+                    "required": [
+                      "full_repo",
+                      "number"
+                    ]
+                  },
+                  "is": {
+                    "enum": [
+                      "issue",
+                      "pull-request",
+                      "unknown"
+                    ],
+                    "description": "What the forge has there (v2's TierIssue.is_pull_request). `unknown`: the read failed, or the forge has nothing there. v2 refuses a missing linked issue."
+                  },
+                  "to": {
+                    "type": "object",
+                    "description": "The identity that the forge answered with (v2's TierIssue full_repo and number). It differs from `named` where an issue or a repository was moved or renamed. Readers look a subject up by this one.",
+                    "properties": {
+                      "full_repo": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}/[a-z0-9_-][a-z0-9._-]{0,99}$",
+                        "description": "`owner/repo`, lower case (v2's IssueRef.full_repo)."
+                      },
+                      "number": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    },
+                    "required": [
+                      "full_repo",
+                      "number"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The adaptor's own fixed text. Never text or an error body from the forge."
+                  }
+                },
+                "required": [
+                  "named",
+                  "is"
+                ],
+                "oneOf": [
+                  {
+                    "properties": {
+                      "is": {
+                        "enum": [
+                          "issue",
+                          "pull-request"
+                        ]
+                      },
+                      "reason": {
+                        "enum": []
+                      }
+                    },
+                    "required": [
+                      "to"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "is": {
+                        "const": "unknown"
+                      },
+                      "to": {
+                        "enum": []
+                      }
+                    },
+                    "required": [
+                      "reason"
+                    ]
+                  }
+                ]
+              },
+              "description": "The whole set. Empty: the pull request was read and closes nothing, as with no body."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "The adaptor's own fixed text. Never text or an error body from the forge."
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "known"
+                },
+                "reason": {
+                  "enum": []
+                }
+              },
+              "required": [
+                "references"
+              ]
+            },
+            {
+              "properties": {
+                "state": {
+                  "const": "unknown"
+                },
+                "references": {
+                  "enum": []
+                }
+              },
+              "required": [
+                "reason"
+              ]
+            }
+          ]
+        },
+        "subjects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "One issue or pull request, by its resolved identity. Each is read alone: what one shows says nothing of another.",
+            "properties": {
+              "full_repo": {
+                "type": "string",
+                "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}/[a-z0-9_-][a-z0-9._-]{0,99}$"
+              },
+              "number": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "labels": {
+                "type": "object",
+                "description": "The labels on it now (v2's issue_labels).",
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "known",
+                      "unknown"
+                    ]
+                  },
+                  "names": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "description": "Every label, spelled as the forge has it. Empty: it has none. Compare ignoring case, as v2 does."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The adaptor's own fixed text. Never text or an error body from the forge."
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "oneOf": [
+                  {
+                    "properties": {
+                      "state": {
+                        "const": "known"
+                      },
+                      "reason": {
+                        "enum": []
+                      }
+                    },
+                    "required": [
+                      "names"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "state": {
+                        "const": "unknown"
+                      },
+                      "names": {
+                        "enum": []
+                      }
+                    },
+                    "required": [
+                      "reason"
+                    ]
+                  }
+                ]
+              },
+              "transitions": {
+                "type": "object",
+                "description": "The label history (v2's label_history), read to its last page. `unknown`: a read failed, a page or a row was missing or malformed, the labels changed while it was read, or a label that the adaptor has seen on the subject, in an earlier result or an evt.forge.issue, is gone and the history has no row for it. That last one stays unknown in every later attempt, also after a restart, until the history has the row. Unknown is never written as an empty history.",
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "known",
+                      "unknown"
+                    ]
+                  },
+                  "latest": {
+                    "type": "array",
+                    "description": "For each label that the whole history names, its latest transition: the greatest `at`, and for equal times the greatest `id`, whatever the order of the pages (v2's risk_high_with_forge). One row for a label, ignoring case. A label with no row was never added or removed.",
+                    "items": {
+                      "type": "object",
+                      "description": "v2's LabelHistoryEntry.",
+                      "properties": {
+                        "label": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 255
+                        },
+                        "action": {
+                          "enum": [
+                            "added",
+                            "removed"
+                          ],
+                          "description": "v2's LabelAction."
+                        },
+                        "id": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "The forge's stable id of the record."
+                        },
+                        "at": {
+                          "type": "string",
+                          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+                          "description": "The forge's time of it."
+                        },
+                        "actor": {
+                          "type": [
+                            "object",
+                            "null"
+                          ],
+                          "description": "Who made it. null: the forge names nobody, and that is never the owner.",
+                          "properties": {
+                            "id": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "description": "The forge's account id."
+                            },
+                            "login": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(\\[bot\\])?$"
+                            },
+                            "owner": {
+                              "type": "boolean",
+                              "description": "true only where the adaptor verified that this account is the one configured as the owner of the pull request's repository: the login, ignoring case, as v2 compares it, and the account id that the forge gives for that login. It is that one owner for every subject (v2's owner_for(repo)): the owner of the other repository that a linked issue is in is false here. Not inferred from a missing label or from who asked."
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "login",
+                            "owner"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "action",
+                        "id",
+                        "at",
+                        "actor"
+                      ]
+                    }
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The adaptor's own fixed text. Never text or an error body from the forge."
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "oneOf": [
+                  {
+                    "properties": {
+                      "state": {
+                        "const": "known"
+                      },
+                      "reason": {
+                        "enum": []
+                      }
+                    },
+                    "required": [
+                      "latest"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "state": {
+                        "const": "unknown"
+                      },
+                      "latest": {
+                        "enum": []
+                      }
+                    },
+                    "required": [
+                      "reason"
+                    ]
+                  }
+                ]
+              }
+            },
+            "required": [
+              "full_repo",
+              "number",
+              "labels",
+              "transitions"
+            ]
+          },
+          "description": "The pull request, the bound task and each closing reference that is an issue, once each by `full_repo` and `number`: a task that is also a closing issue is one subject, and issue 12 of two repositories is two."
+        }
+      },
+      "required": [
+        "refresh",
+        "complete",
+        "full_repo",
+        "head",
+        "visit",
+        "revision",
+        "task",
+        "closing",
+        "subjects"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "complete": {
+              "const": true
+            },
+            "visit": {
+              "properties": {
+                "by": {
+                  "enum": [
+                    "opened",
+                    "push"
+                  ]
+                }
+              }
+            },
+            "task": {
+              "properties": {
+                "is": {
+                  "enum": [
+                    "issue"
+                  ]
+                }
+              }
+            },
+            "closing": {
+              "properties": {
+                "state": {
+                  "const": "known"
+                },
+                "references": {
+                  "items": {
+                    "properties": {
+                      "is": {
+                        "enum": [
+                          "issue",
+                          "pull-request"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "subjects": {
+              "items": {
+                "properties": {
+                  "labels": {
+                    "properties": {
+                      "state": {
+                        "const": "known"
+                      }
+                    }
+                  },
+                  "transitions": {
+                    "properties": {
+                      "state": {
+                        "const": "known"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "complete": {
+              "const": false
+            }
+          }
+        }
+      ]
+    },
+    "kept": {
+      "$ref": "#/properties/read",
+      "properties": {
+        "complete": {
+          "const": true
+        }
+      },
+      "description": "The last complete result, where `read` is not complete. Absent there: none was ever complete. It lets a person or a later read recover the evidence after the events are gone. It is never current, also where it is of this head and visit."
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "state"
+  ],
+  "oneOf": [
+    {
+      "description": "The first attempt.",
+      "properties": {
+        "state": {
+          "const": "refreshing"
+        },
+        "read": {
+          "enum": []
+        },
+        "kept": {
+          "enum": []
+        }
+      },
+      "required": [
+        "refreshing"
+      ]
+    },
+    {
+      "description": "A later attempt, after a complete result.",
+      "properties": {
+        "state": {
+          "const": "refreshing"
+        },
+        "read": {
+          "properties": {
+            "complete": {
+              "const": true
+            }
+          }
+        },
+        "kept": {
+          "enum": []
+        }
+      },
+      "required": [
+        "refreshing",
+        "read"
+      ]
+    },
+    {
+      "description": "A later attempt, after a result with an unknown part.",
+      "properties": {
+        "state": {
+          "const": "refreshing"
+        },
+        "read": {
+          "properties": {
+            "complete": {
+              "const": false
+            }
+          }
+        }
+      },
+      "required": [
+        "refreshing",
+        "read"
+      ]
+    },
+    {
+      "description": "A complete result.",
+      "properties": {
+        "state": {
+          "const": "read"
+        },
+        "read": {
+          "properties": {
+            "complete": {
+              "const": true
+            }
+          }
+        },
+        "refreshing": {
+          "enum": []
+        },
+        "kept": {
+          "enum": []
+        }
+      },
+      "required": [
+        "read"
+      ]
+    },
+    {
+      "description": "A result with an unknown part.",
+      "properties": {
+        "state": {
+          "const": "read"
+        },
+        "read": {
+          "properties": {
+            "complete": {
+              "const": false
+            }
+          }
+        },
+        "refreshing": {
+          "enum": []
+        }
+      },
+      "required": [
+        "read"
+      ]
+    }
+  ]
+}
