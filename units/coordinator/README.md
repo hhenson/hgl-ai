@@ -95,3 +95,8 @@ of `risk-high`, so its floor persists. Omitted tier-3 prefixes wait for
 resolved settings in the landing file. Ordinary files keep the
 tier-2 floor. No line counts or configured tier-1 path list are available
 for a discount. Review policy and delivery follow in #2658.
+
+`landing.revoked` rows are read strictly, from TOML and JSON alike: an
+object with a whole `bridge.<host>` identity and an optional integer cutoff
+in `1..=i64::MAX`. A float, even an integral one, an explicit null or a
+positional row refuses the whole file. Routing does not use the rows yet.

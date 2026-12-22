@@ -1,5 +1,11 @@
 //! Fence the v2 remote owner before reclaiming interrupted work.
 use super::*;
+use crate::waits::Shown;
+
+/// Where the builder of `host` shows its waits.
+pub(crate) fn waits_doc(host: &str) -> String {
+    format!("doc.builder.waits.{host}")
+}
 
 pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
     loop {
@@ -107,8 +113,10 @@ impl Worker {
     async fn kept_due(&self, h: &dyn Hub) {
         self.kept.added.notified().await;
         let clock = h.clock();
-        clock
-            .until(clock.now() + chrono::Duration::seconds(30))
+        self.lane
+            .cfg
+            .waits
+            .pause(clock.as_ref(), |w| w.kept_retry)
             .await;
     }
 
@@ -120,6 +128,41 @@ impl Worker {
             .await;
     }
 
+    /// The waits in force before the first command. With a bad table these are the last
+    /// good ones, which the hub still has from before the restart.
+    pub(super) async fn first_waits(&self, h: &dyn Hub) -> Result<Shown> {
+        let cfg = &self.lane.cfg;
+        let last = h.doc_get(&waits_doc(&cfg.host)).await?;
+        if let Some(last) = last.and_then(|d| serde_json::from_value::<Shown>(d.value).ok()) {
+            cfg.waits.restore(last.in_force);
+        }
+        let shown = cfg.waits.shown();
+        replace(h, &waits_doc(&cfg.host), serde_json::to_value(&shown)?).await?;
+        Ok(shown)
+    }
+
+    /// Read the waits again when it is time, and show a change. `shown` is what the hub
+    /// has, `None` after a write that failed.
+    pub(super) async fn next_waits(&self, h: &dyn Hub, shown: &mut Option<Shown>) {
+        let cfg = &self.lane.cfg;
+        let clock = h.clock();
+        cfg.waits.pause(clock.as_ref(), |w| w.reread).await;
+        cfg.waits.reread();
+        let now = cfg.waits.shown();
+        if shown.as_ref() == Some(&now) {
+            return;
+        }
+        *shown = None;
+        let wrote = match serde_json::to_value(&now) {
+            Ok(value) => replace(h, &waits_doc(&cfg.host), value).await,
+            Err(error) => Err(error.into()),
+        };
+        match wrote {
+            Ok(_) => *shown = Some(now),
+            Err(error) => tracing::warn!(%error, "cannot show the waits in force"),
+        }
+    }
+
     pub async fn shutdown_remote(&self) {
         self.lane.disconnect().await;
     }
@@ -128,6 +171,7 @@ impl Worker {
         let host = &self.lane.cfg.host;
         let owner = format!("doc.builder.owner.{host}");
         let (epoch, generation) = claim(h.as_ref(), &owner).await?;
+        let mut shown = Some(self.first_waits(h.as_ref()).await?);
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {
             lane.exec
@@ -184,9 +228,15 @@ impl Worker {
                     worker.free_kept(h.as_ref()).await;
                 }
             };
+            let waits = async {
+                loop {
+                    worker.next_waits(h.as_ref(), &mut shown).await;
+                }
+            };
             tokio::select! {
                 result = fence => result,
                 result = joins => result,
+                () = waits => unreachable!("the waits are read for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
                 () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
             }

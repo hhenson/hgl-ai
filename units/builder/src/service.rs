@@ -27,6 +27,7 @@ pub use admin::Admin;
 mod inventory;
 mod landing;
 mod owner;
+pub(crate) use owner::waits_doc;
 mod progress;
 mod queue;
 mod routing;

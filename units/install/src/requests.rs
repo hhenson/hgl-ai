@@ -517,7 +517,7 @@ mod tests {
             .await
             .unwrap();
         let msg = consumer
-            .fetch()
+            .batch()
             .max_messages(1)
             .messages()
             .await?

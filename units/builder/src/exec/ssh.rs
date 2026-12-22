@@ -1573,6 +1573,7 @@ pub struct ShellExecutor {
     /// `Some` for a builder service lane (BUILD-19); `None` for `build shell` (BUILD-14)
     /// and unrecorded callers.
     recorded: Option<RemoteOwnership>,
+    waits: crate::waits::Live,
     cap: String,
     checks: Option<String>,
 }
@@ -1614,6 +1615,7 @@ impl ShellExecutor {
             command_limit: Default::default(),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
+            waits: Default::default(),
             cap: "cap".into(),
             checks: None,
         }
@@ -1674,6 +1676,15 @@ impl ShellExecutor {
         self
     }
 
+    pub(crate) fn with_waits(mut self, waits: crate::waits::Live) -> Self {
+        self.waits = waits;
+        self
+    }
+
+    fn grace_secs(&self) -> u64 {
+        self.waits.get().remote_grace.as_secs()
+    }
+
     pub fn with_cap(mut self, cap: &str) -> Self {
         self.cap = cap.into();
         self
@@ -1699,6 +1710,7 @@ impl ShellExecutor {
             command_limit: Default::default(),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
+            waits: Default::default(),
             cap: "cap".into(),
             checks: None,
         }
@@ -1807,6 +1819,7 @@ impl ShellExecutor {
             what,
             roots,
             script,
+            self.grace_secs(),
         )
         .map_err(HostError::Failed)?;
         let roots = (what != "tree").then(|| roots.to_vec());
@@ -1954,7 +1967,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             owner,
             helper.as_deref(),
             nonce,
-            remote_owner::GRACE_SECS,
+            self.grace_secs(),
         )
         .map_err(HostError::Failed)?;
         let out = self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), SHORT, None)?;
@@ -1986,8 +1999,13 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             pending.push((owner, nonce.into()));
         }
         while let Some((owner, nonce)) = pending.last() {
-            let cmd = remote_owner::cancel_windows_start(&self.work_dir, *owner, nonce)
-                .map_err(HostError::Failed)?;
+            let cmd = remote_owner::cancel_windows_start(
+                &self.work_dir,
+                *owner,
+                nonce,
+                self.grace_secs(),
+            )
+            .map_err(HostError::Failed)?;
             let out = self.exec_guarded(&cmd, SHORT)?;
             if !out.ok
                 || (remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1)
@@ -2496,6 +2514,7 @@ impl Executor for Ssh {
                 "step",
                 &roots,
                 &payload,
+                self.grace_secs(),
             ) {
                 Ok(cmd) => {
                     step_roots = roots;
@@ -3059,7 +3078,7 @@ impl Executor for Ssh {
                             &self.work_dir,
                             owner,
                             &name,
-                            remote_owner::GRACE_SECS,
+                            self.grace_secs(),
                         );
                         let kill_out = run("draining remote Windows Job Object", kill_cmd, SHORT)?;
                         let killed =
@@ -3093,7 +3112,7 @@ impl Executor for Ssh {
                                 sid,
                                 leader.as_deref(),
                                 stem,
-                                remote_owner::GRACE_SECS,
+                                self.grace_secs(),
                             )
                         };
                         let kill_out = run("draining remote POSIX session", kill_cmd, SHORT)?;

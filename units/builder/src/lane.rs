@@ -55,6 +55,9 @@ pub struct Settings {
     pub remote: Option<Remote>,
     #[serde(default)]
     pub resources: crate::config::Builder,
+    // Its own reader refuses a bad `waits` table without the rest.
+    #[serde(skip)]
+    pub waits: crate::waits::Live,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -281,6 +284,7 @@ impl Lane {
                 conn.clone(),
             )
             .with_cap(remote.cap.as_deref().context("missing remote cap")?)
+            .with_waits(cfg.waits.clone())
             .with_checks(remote.checks.as_deref().context("missing remote checks")?);
             let lane = if shell {
                 router.connect(&conn).await.map_err(anyhow::Error::msg)?;

@@ -1,0 +1,258 @@
+//! The builder's waits, `[builder.waits]` of the host file. A running builder reads the
+//! table again, so a change needs no restart. A bad table changes nothing: the last good
+//! one stays in force, and the hub shows it with why the new one was refused.
+use hgl_ai_kit::{Clock, settings};
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::watch;
+
+/// The most of a refusal that is shown.
+const REFUSAL_BYTES: usize = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Waits {
+    /// Between two reads of this table.
+    #[serde(with = "text")]
+    pub reread: Duration,
+    /// Between two tries to free a checkout that a command may still write.
+    #[serde(with = "text")]
+    pub kept_retry: Duration,
+    /// Between TERM and KILL for what a remote command left.
+    #[serde(with = "text")]
+    pub remote_grace: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            reread: Duration::from_secs(30),
+            kept_retry: Duration::from_secs(30),
+            remote_grace: Duration::from_secs(10),
+        }
+    }
+}
+
+impl Waits {
+    fn check(&self) -> Result<(), String> {
+        let within = |name: &str, value: Duration, least: u64, most: u64| {
+            if (least..=most).contains(&value.as_secs()) {
+                Ok(())
+            } else {
+                Err(format!("waits.{name} is not from {least}s to {most}s"))
+            }
+        };
+        within("reread", self.reread, 1, 3600)?;
+        within("kept_retry", self.kept_retry, 1, 3600)?;
+        // cap gives its own command 5 s after a TERM, and the remote kill as a whole has
+        // 30 s to answer.
+        within("remote_grace", self.remote_grace, 6, 20)
+    }
+}
+
+/// `30s`, `2m`, as the kit reads a duration.
+mod text {
+    use super::*;
+    use serde::{Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{}s", d.as_secs()))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let s = String::deserialize(d)?;
+        settings::parse_duration(&s)
+            .ok_or_else(|| D::Error::custom(format!("not a duration such as 30s or 2m: {s}")))
+    }
+}
+
+/// What the hub shows of the waits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub in_force: Waits,
+    /// Why the host file's table is not in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// The waits in force, shared by everything that waits. Without a file, the defaults.
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    file: Option<PathBuf>,
+    shown: Arc<watch::Sender<Shown>>,
+}
+
+impl Live {
+    /// The waits of the host file `file`, read at once.
+    pub fn of(file: PathBuf) -> Self {
+        let live = Self {
+            file: Some(file),
+            shown: Default::default(),
+        };
+        live.reread();
+        live
+    }
+
+    pub fn get(&self) -> Waits {
+        self.shown.borrow().in_force.clone()
+    }
+
+    pub fn shown(&self) -> Shown {
+        self.shown.borrow().clone()
+    }
+
+    /// After a restart with a bad table: `last`, which this builder had in force before.
+    pub fn restore(&self, last: Waits) {
+        self.shown.send_if_modified(|shown| {
+            let bad = shown.refused.is_some() && shown.in_force != last && last.check().is_ok();
+            if bad {
+                shown.in_force = last;
+            }
+            bad
+        });
+    }
+
+    /// Read the table again. A bad one is refused as a whole.
+    pub fn reread(&self) {
+        #[derive(Deserialize)]
+        struct Table {
+            #[serde(default)]
+            waits: Waits,
+        }
+        let Some(file) = &self.file else { return };
+        let read = settings::load_from::<Table>(file, "builder")
+            .map_err(|e| match e {
+                // Its text would quote the file.
+                settings::ConfigError::Parse { source, .. } => source.message().to_owned(),
+                settings::ConfigError::Table { source, .. } => source.to_string(),
+                e => e.to_string(),
+            })
+            .and_then(|table| table.waits.check().map(|()| table.waits));
+        self.shown.send_if_modified(|shown| {
+            let new = match read {
+                Ok(in_force) => Shown {
+                    in_force,
+                    refused: None,
+                },
+                Err(why) => Shown {
+                    in_force: shown.in_force.clone(),
+                    refused: Some(crate::redact::single_line(
+                        &why.trim().replace('\n', " "),
+                        REFUSAL_BYTES,
+                    )),
+                },
+            };
+            let changed = *shown != new;
+            if changed {
+                match &new.refused {
+                    None => tracing::info!(waits = ?new.in_force, "waits changed"),
+                    Some(why) => tracing::warn!(%why, in_force = ?new.in_force, "waits refused"),
+                }
+                *shown = new;
+            }
+            changed
+        });
+    }
+
+    /// Wait for the time that `pick` takes from the waits in force. A change counts from
+    /// the start of the wait.
+    pub async fn pause(&self, clock: &dyn Clock, pick: impl Fn(&Waits) -> Duration) {
+        let mut shown = self.shown.subscribe();
+        let start = clock.now();
+        loop {
+            let wait = pick(&shown.borrow_and_update().in_force);
+            tokio::select! {
+                () = clock.until(start + wait) => return,
+                changed = shown.changed() => changed.expect("the sender lives in self"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt as _;
+    use hgl_ai_kit::clock::ScriptedClock;
+
+    fn file(dir: &tempfile::TempDir, waits: &str) -> PathBuf {
+        let path = dir.path().join("host.toml");
+        let text = format!("[builder]\nhost = 'host-a'\n{waits}");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_bad_table_keeps_the_last_good_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(file(&dir, ""));
+        assert_eq!(live.shown(), Shown::default());
+        file(
+            &dir,
+            "[builder.waits]\nkept_retry = '2m'\nremote_grace = '12s'\n",
+        );
+        live.reread();
+        let good = live.get();
+        assert_eq!(good.kept_retry, Duration::from_secs(120));
+        assert_eq!(good.remote_grace, Duration::from_secs(12));
+        assert_eq!(good.reread, Waits::default().reread);
+        for (bad, why) in [
+            (
+                "[builder.waits]\nkept_retry = '0s'\n",
+                "waits.kept_retry is not from 1s to 3600s",
+            ),
+            (
+                "[builder.waits]\nremote_grace = '5s'\n",
+                "waits.remote_grace is not from 6s",
+            ),
+            (
+                "[builder.waits]\nkept_retry = 'soon'\n",
+                "not a duration such as 30s or 2m: soon in `waits.kept_retry`",
+            ),
+            ("[builder.waits]\nretry = '1s'\n", "unknown field"),
+            ("credential = 'x\n", "invalid"),
+        ] {
+            file(&dir, bad);
+            live.reread();
+            let shown = live.shown();
+            assert_eq!(shown.in_force, good, "{bad}");
+            let refused = shown.refused.unwrap();
+            assert!(refused.contains(why), "{refused}");
+            assert!(!refused.contains("credential"), "{refused}");
+        }
+        file(&dir, "");
+        live.reread();
+        assert_eq!(live.shown(), Shown::default());
+    }
+
+    #[test]
+    fn a_restart_with_a_bad_table_takes_up_the_last_good_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = Waits {
+            kept_retry: Duration::from_secs(90),
+            ..Default::default()
+        };
+        let live = Live::of(file(&dir, ""));
+        live.restore(last.clone());
+        assert_eq!(live.get(), Waits::default());
+        let live = Live::of(file(&dir, "[builder.waits]\nreread = '0s'\n"));
+        live.restore(last.clone());
+        assert_eq!(live.get(), last);
+        assert!(live.shown().refused.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_counts_from_the_start_of_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ScriptedClock::at_epoch();
+        let live = Live::of(file(&dir, "[builder.waits]\nkept_retry = '1h'\n"));
+        let mut wait = std::pin::pin!(live.pause(&clock, |w| w.kept_retry));
+        assert!(wait.as_mut().now_or_never().is_none());
+        clock.advance(chrono::Duration::seconds(40));
+        assert!(wait.as_mut().now_or_never().is_none());
+        file(&dir, "[builder.waits]\nkept_retry = '50s'\n");
+        live.reread();
+        assert!(wait.as_mut().now_or_never().is_none());
+        clock.advance(chrono::Duration::seconds(10));
+        wait.await;
+    }
+}

@@ -30,9 +30,6 @@ pub const OWNER_EXISTS_MARK: &str = "hgl-ai-owner-exists:";
 pub const JOB_OBJECT_PREFIX: &str = r"Local\hgl-ai-";
 /// Environment variable carrying the recorded command's nonce on the remote.
 pub const NONCE_ENV: &str = crate::container::NONCE_ENV;
-/// Seconds given between TERM and KILL (or waiting for a terminated Job Object to empty).
-/// More than the 5 s that cap gives its own command after a TERM.
-pub const GRACE_SECS: u64 = 10;
 /// A recorded command's exit when something it started would not end: its record stays.
 /// It is ssh's own code for a lost session, which proves no end either.
 pub const UNPROVEN_EXIT: i32 = 255;
@@ -515,6 +512,7 @@ pub fn recorded_command(
     what: &str,
     roots: &[String],
     payload: &str,
+    grace_secs: u64,
 ) -> Result<RemoteCmd, String> {
     if !crate::container::valid_nonce(nonce) {
         return Err("a remote record's nonce is 32 hexadecimal digits".into());
@@ -549,7 +547,7 @@ if [ -e \"$rec.cancel.part\" ]; then\n\
 fi\n\
 /bin/sh -c \"$1\"\n\
 rc=$?\n\
-\"$7\" {ARG} drain \"$$\" {GRACE_SECS} >/dev/null 2>&1 || exit {UNPROVEN_EXIT}\n\
+\"$7\" {ARG} drain \"$$\" {grace_secs} >/dev/null 2>&1 || exit {UNPROVEN_EXIT}\n\
 rm -f \"$rec\"\n\
 exit $rc\n"
             );
@@ -580,7 +578,7 @@ exit $rc\n"
             };
             let record_json =
                 serde_json::to_string(&record).map_err(|e| format!("encoding record: {e}"))?;
-            let grace_ms = GRACE_SECS * 1000;
+            let grace_ms = grace_secs * 1000;
             // This PowerShell process is in the job. Keep its kill-on-close handle
             // until process exit so the host can flush output and return the status.
             let script = format!(
@@ -821,8 +819,9 @@ pub(super) fn cancel_windows_start(
     work_dir: &str,
     owner: OwnerMarker,
     nonce: &str,
+    grace_secs: u64,
 ) -> Result<RemoteCmd, String> {
-    kill_windows_record(work_dir, owner, nonce, GRACE_SECS, true)
+    kill_windows_record(work_dir, owner, nonce, grace_secs, true)
 }
 
 fn kill_windows_record(
@@ -973,6 +972,8 @@ exit 0",
 mod tests {
     use super::*;
 
+    const GRACE_SECS: u64 = 12;
+
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
@@ -1048,6 +1049,7 @@ mod tests {
             "git",
             &["/remote/work/clone.2".into()],
             "git -C '/remote/work/clone.2/demo' 'fetch' 'origin'",
+            GRACE_SECS,
         )
         .unwrap();
         assert!(cmd.stdin.is_none());
@@ -1067,7 +1069,7 @@ mod tests {
         let rec_write = cmd.cmdline.find("mv \"$part\" \"$rec\"").unwrap();
         let owner_check = cmd.cmdline.find("hi=$(hgl_hi \"$odir\")").unwrap();
         let payload_run = cmd.cmdline.find("/bin/sh -c \"$1\"").unwrap();
-        let drain = cmd.cmdline.find("__remote-helper drain \"$$\" 10").unwrap();
+        let drain = cmd.cmdline.find("__remote-helper drain \"$$\" 12").unwrap();
         let rec_rm = cmd.cmdline.rfind("rm -f \"$rec\"").unwrap();
         assert!(
             token < rec_write
@@ -1101,6 +1103,7 @@ mod tests {
                 "step",
                 &roots,
                 "x",
+                GRACE_SECS,
             ),
             guarded_kill_session(w, own, HELPER, 4242, Some("p:1"), NONCE, GRACE_SECS),
             guarded_kill_own_record(Dialect::Posix, w, own, Some(HELPER), NONCE, GRACE_SECS),
@@ -1124,14 +1127,35 @@ mod tests {
         assert!(check < kr.find("__remote-helper kill-record \"$4\"").unwrap());
 
         for helper in [None, Some("")] {
-            let err = recorded_command(Dialect::Posix, w, own, helper, NONCE, "s", &roots, "x");
+            let err = recorded_command(
+                Dialect::Posix,
+                w,
+                own,
+                helper,
+                NONCE,
+                "s",
+                &roots,
+                "x",
+                GRACE_SECS,
+            );
             assert_eq!(err.unwrap_err(), "the remote helper is not staged");
             assert!(guarded_kill_own_record(Dialect::Posix, w, own, helper, NONCE, 5).is_err());
         }
         assert!(guarded_kill_session(w, own, "", 4242, None, NONCE, 5).is_err());
         // PowerShell needs no helper.
         assert!(
-            recorded_command(Dialect::PowerShell, w, own, None, NONCE, "s", &roots, "x").is_ok()
+            recorded_command(
+                Dialect::PowerShell,
+                w,
+                own,
+                None,
+                NONCE,
+                "s",
+                &roots,
+                "x",
+                GRACE_SECS
+            )
+            .is_ok()
         );
         assert!(guarded_kill_own_record(Dialect::PowerShell, w, own, None, NONCE, 5).is_ok());
     }
@@ -1179,6 +1203,7 @@ mod tests {
             "step",
             &["C:/w/jobs.1/a".into()],
             "cargo test --workspace",
+            GRACE_SECS,
         )
         .unwrap();
         assert!(rec.cmdline.len() <= MAX_COMMAND);
@@ -1198,6 +1223,7 @@ mod tests {
                 && cancel_check < payload_run
                 && payload_run < drain
         );
+        assert!(s.contains("[uint32]$PID, 12000)"));
         // Named Job Object sets KILL_ON_JOB_CLOSE and never allows breakaway.
         assert!(s.contains("JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000"));
         assert!(!s.contains("BREAKAWAY"));
@@ -1206,7 +1232,8 @@ mod tests {
         assert!(s.contains("(New-Object Text.UTF8Encoding $false)"));
         assert!(s.contains(r"Local\\hgl-ai-0123456789abcdef0123456789abcdef"));
 
-        let cancel = decode_ps_stdin(&cancel_windows_start("C:/w", own, NONCE).unwrap());
+        let cancel =
+            decode_ps_stdin(&cancel_windows_start("C:/w", own, NONCE, GRACE_SECS).unwrap());
         let owner_check = cancel
             .find("$hi = Get-HglHighestOwner 'C:/w/owner'")
             .unwrap();
@@ -1270,6 +1297,7 @@ mod tests {
                     "step",
                     &[work.into()],
                     "echo hi",
+                    GRACE_SECS,
                 )
                 .unwrap(),
                 guarded_script(d, work, own, "exit 0").unwrap(),
