@@ -84,6 +84,27 @@ fn control(rules: &Rules, role: &str) -> Option<Seat> {
     seats.next().is_none().then_some(Seat::Control { name })
 }
 
+/// Why a review is escalated: as the bounds in force cut it, and whole.
+struct Why {
+    text: String,
+    whole: String,
+}
+
+impl From<String> for Why {
+    fn from(text: String) -> Self {
+        Self {
+            whole: text.clone(),
+            text,
+        }
+    }
+}
+
+impl From<&str> for Why {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
 impl Intent {
     fn new(c: &Candidate, action: &str, recipient: Option<Seat>, reason: String) -> Self {
         Self {
@@ -99,14 +120,14 @@ impl Intent {
             answered: None,
         }
     }
-    fn escalate(c: &Candidate, rules: &Rules, why: String, max_bytes: usize) -> Self {
+    fn escalate(c: &Candidate, rules: &Rules, why: Why, max_bytes: usize) -> Self {
         Self {
-            whole: format!("{:x}", Sha256::digest(&why)),
+            whole: format!("{:x}", Sha256::digest(&why.whole)),
             ..Self::new(
                 c,
                 "escalate",
                 control(rules, "controller"),
-                single_line(&why, max_bytes),
+                single_line(&why.text, max_bytes),
             )
         }
     }
@@ -201,35 +222,35 @@ fn plan_item(
     pool: &Pool<'_>,
     main: Option<&str>,
     tuning: Tuning,
-) -> Result<Option<Intent>, String> {
+) -> Result<Option<Intent>, Why> {
     if checked.conflict {
         return Err("conflicting evidence for review request".into());
     }
     if !c.assessment.review_receipt || checked.findings {
         return Ok(None);
     }
-    let judgement = judge(
-        Ok(doc),
-        &checked.change,
-        &checked.receipts,
-        tuning.review_search_limit,
-    );
+    let judged = |t: &Tuning| judge(Ok(doc), &checked.change, &checked.receipts, t);
+    let judgement = judged(&tuning);
     let Outcome::Stage {
         rule, path, stage, ..
     } = &judgement.outcome
     else {
-        return if judgement.holds() {
-            Ok(None)
-        } else {
-            Err(judgement.to_string())
+        let whole = match &judgement.outcome {
+            Outcome::Holds { .. } => return Ok(None),
+            // It quotes nothing that a bound cuts, so do not search again.
+            Outcome::SearchLimit { .. } => judgement.to_string(),
+            _ => judged(&tuning.uncut()).to_string(),
         };
+        return Err(Why {
+            text: judgement.to_string(),
+            whole,
+        });
     };
     alternatives_for(
         doc,
         &checked.change,
         &checked.receipts,
         &judgement,
-        tuning.review_search_limit,
         |path, index, refuses| {
             let stage = &path.stage[index].id;
             // MainNeed::Any is independent of a baseline. A checkout alone
@@ -282,7 +303,7 @@ fn plan_item(
         },
     )
     .or_else(|why| {
-        let mut pass = Intent::escalate(c, pool.rules, why, tuning.escalation_bytes);
+        let mut pass = Intent::escalate(c, pool.rules, why.into(), tuning.escalation_bytes);
         pass.missing = Some(Missing {
             rule: rule.clone(),
             path: path.clone(),
@@ -486,6 +507,7 @@ impl Dispatch {
                     "rules changed during review"
                 );
                 review = match checked
+                    .map_err(Why::from)
                     .and_then(|facts| plan_item(&j.row, &c, &doc, &facts, &pool, main, tuning))
                 {
                     Ok(want) => want,

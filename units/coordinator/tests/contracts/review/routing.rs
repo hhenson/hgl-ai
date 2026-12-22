@@ -244,8 +244,8 @@ fn agreed(
             carry: Carry::Exact,
         })
         .collect();
-    let limit = hgl_ai_coordinator::Tuning::default().review_search_limit;
-    judge(Ok(doc), &change, &facts, limit).outcome
+    let tuning = hgl_ai_coordinator::Tuning::default();
+    judge(Ok(doc), &change, &facts, &tuning).outcome
 }
 
 #[tokio::test]

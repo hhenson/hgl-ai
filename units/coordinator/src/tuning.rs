@@ -22,6 +22,11 @@ pub struct Tuning {
     pub round_evidence_bytes: usize,
     /// Bytes of an escalation's reason in its decision and note.
     pub escalation_bytes: usize,
+    /// Bytes of a seat, model or other value, or a list of them, in the
+    /// judge's text.
+    pub review_value_bytes: usize,
+    /// Bytes of one reason in the judge's text.
+    pub review_reason_bytes: usize,
 }
 
 impl Default for Tuning {
@@ -31,6 +36,8 @@ impl Default for Tuning {
             review_search_limit: 100_000,
             round_evidence_bytes: 1200,
             escalation_bytes: 1024,
+            review_value_bytes: 128,
+            review_reason_bytes: 256,
         }
     }
 }
@@ -41,7 +48,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 4] = [
+const KEYS: [Key; 6] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -63,9 +70,28 @@ const KEYS: [Key; 4] = [
         range: 64..=16_384,
         slot: |t| &mut t.escalation_bytes,
     },
+    Key {
+        name: "review_value_bytes",
+        range: 16..=16_384,
+        slot: |t| &mut t.review_value_bytes,
+    },
+    Key {
+        name: "review_reason_bytes",
+        range: 16..=16_384,
+        slot: |t| &mut t.review_reason_bytes,
+    },
 ];
 
 impl Tuning {
+    /// The same figures, with the judge's text left whole.
+    pub(crate) fn uncut(self) -> Self {
+        Self {
+            review_value_bytes: usize::MAX,
+            review_reason_bytes: usize::MAX,
+            ..self
+        }
+    }
+
     /// Take each good value of the table, and the default of each key it
     /// leaves out. Gives what is wrong with the rest, which stay as they are.
     fn apply(&mut self, table: Option<&toml::Value>) -> Vec<String> {
@@ -187,19 +213,23 @@ mod tests {
     fn each_key_is_taken_alone_and_a_bad_value_keeps_the_last_good_one() {
         let mut t = Tuning::default();
         let good = "history_reads = 8\nreview_search_limit = 500000\n\
-                    round_evidence_bytes = 400\nescalation_bytes = 2048";
+                    round_evidence_bytes = 400\nescalation_bytes = 2048\n\
+                    review_value_bytes = 300\nreview_reason_bytes = 700";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
             review_search_limit: 500_000,
             round_evidence_bytes: 400,
             escalation_bytes: 2048,
+            review_value_bytes: 300,
+            review_reason_bytes: 700,
         };
         assert_eq!(t, first);
 
         // Good keys beside bad ones still apply.
         let mixed = "history_reads = 0\nreview_search_limit = -1\n\
-                     round_evidence_bytes = 1201\nescalation_bytes = 512\nother = 1";
+                     round_evidence_bytes = 1201\nescalation_bytes = 512\n\
+                     review_value_bytes = 15\nreview_reason_bytes = 16385\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
@@ -214,6 +244,8 @@ mod tests {
                 "history_reads is 0, not an integer from 1 to 1024",
                 "review_search_limit is -1, not an integer from 1 to 10000000",
                 "round_evidence_bytes is 1201, not an integer from 64 to 1200",
+                "review_value_bytes is 15, not an integer from 16 to 16384",
+                "review_reason_bytes is 16385, not an integer from 16 to 16384",
                 "unknown key other",
             ]
         );

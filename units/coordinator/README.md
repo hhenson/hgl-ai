@@ -64,6 +64,11 @@ in the last slice.
 | `review_search_limit` | 100000 | 1 to 10000000 | Stage assignments the judge tries on one path. Past it the review is escalated, and the reason names the limit |
 | `round_evidence_bytes` | 1200 | 64 to 1200 | Evidence of one finding kept for a later round's note. `note.review.v2` allows no more |
 | `escalation_bytes` | 1024 | 64 to 16384 | Reason in an escalation's decision and note |
+| `review_value_bytes` | 128 | 16 to 16384 | A seat, model or other value, or a list of them, in the judge's text |
+| `review_reason_bytes` | 256 | 16 to 16384 | One reason in the judge's text, such as a refused proof or a path's miss |
+
+An escalation can quote the judge's text, so its detail is cut by the last
+two before `escalation_bytes`. Raise all three to see more of it.
 
 The coordinator reads the file again for each message and health check, so
 a change needs no restart. A waiting review uses a new search limit at its

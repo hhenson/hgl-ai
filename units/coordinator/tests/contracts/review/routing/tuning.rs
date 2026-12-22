@@ -51,7 +51,8 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
         checks.pop().unwrap()
     };
     let defaults = "history_reads 64 (default 64), review_search_limit 100000 (default 100000), \
-                    round_evidence_bytes 1200 (default 1200), escalation_bytes 1024 (default 1024)";
+                    round_evidence_bytes 1200 (default 1200), escalation_bytes 1024 (default 1024), \
+                    review_value_bytes 128 (default 128), review_reason_bytes 256 (default 256)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 
@@ -245,5 +246,42 @@ async fn a_later_round_shows_the_evidence_kept_when_the_finding_arrived() {
     assert_eq!(notes.len(), 2);
     let text = &notes[1].body["review"]["findings"][0]["text"];
     assert_eq!(*text, json!(format!("{}…", "x".repeat(61))));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_judge_text_bound_shows_more_without_repeating_the_decision() {
+    let file = HostFile::new("judge-text");
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let unmatched = async |repo: String| {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for rule in r["review"]["rule"].as_array_mut().unwrap() {
+                rule["when"] = json!({"repo":[repo]});
+            }
+        })
+        .await;
+    };
+    let shown = |glob: &str| -> Vec<bool> {
+        let bodies = decisions(&p, "escalate");
+        let whole = |m: &Message| m.body["reason"].as_str().unwrap().contains(glob);
+        bodies.iter().map(whole).collect()
+    };
+    let (first, second) = ("a".repeat(120), "b".repeat(120));
+    unmatched(first.clone()).await;
+    file.set("review_value_bytes = 100");
+    let d = file.start(played(false));
+    done(&d, &ctx, &m).await;
+    assert_eq!(shown(&first), [false]);
+
+    file.set("review_value_bytes = 500\nreview_reason_bytes = 500");
+    done(&d, &ctx, &changed(42)).await;
+    assert_eq!(shown(&first), [false]);
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+
+    // Another reason is another decision, within the new bound.
+    unmatched(second.clone()).await;
+    done(&d, &ctx, &changed(43)).await;
+    assert_eq!(shown(&second), [false, true]);
     assert!(answering.findings().is_empty());
 }

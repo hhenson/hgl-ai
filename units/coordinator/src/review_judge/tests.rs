@@ -4,10 +4,15 @@
 use super::*;
 use crate::review_policy::{DEC14, DEC19};
 
-const LIMIT: usize = 100_000;
-
 fn judge(policy: Result<&PolicyDoc, &str>, change: &Change, receipts: &[Receipt]) -> Judgement {
-    super::judge(policy, change, receipts, LIMIT)
+    super::judge(policy, change, receipts, &Tuning::default())
+}
+
+fn within(limit: usize) -> Tuning {
+    Tuning {
+        review_search_limit: limit,
+        ..Tuning::default()
+    }
 }
 
 fn doc(text: &str, revision: u64) -> PolicyDoc {
@@ -742,7 +747,7 @@ fn search_prunes_starved_stages_and_names_a_cut_search() {
     receipts.push(neon(11, "newest"));
     // Seven unrestricted stages and the newest receipt kept for the eighth: each stage
     // tries the newest, is pruned at once, and takes the next (15 tries, not 151,200).
-    let j = super::judge(Ok(&doc(&text, 1)), &gpt_change(), &receipts, 15);
+    let j = super::judge(Ok(&doc(&text, 1)), &gpt_change(), &receipts, &within(15));
     let Outcome::Holds { stages, .. } = &j.outcome else {
         panic!("{j}");
     };
@@ -758,7 +763,7 @@ fn search_prunes_starved_stages_and_names_a_cut_search() {
     let order = [neon(10, "r1"), neon(30, "r2"), carbon(20, "r9")];
     let full = judge(Ok(&doc(DEC19, 1)), &gpt_change(), &order);
     assert!(full.holds(), "{full}");
-    let cut = super::judge(Ok(&doc(DEC19, 1)), &gpt_change(), &order, 1);
+    let cut = super::judge(Ok(&doc(DEC19, 1)), &gpt_change(), &order, &within(1));
     assert_eq!(
         cut.to_string(),
         "missing (policy r1, rule gpt-only, path first-then-carbon: search limit of 1 \
@@ -811,7 +816,14 @@ fn glob_diagnostics_are_bounded_redacted_and_one_line() {
         refusal.contains(r"first\u{2028}second") && refusal.contains("[redacted]"),
         "{refusal}"
     );
-    assert!(alternatives(&vec!["a".repeat(100); 32]).len() <= SHOWN);
+    let globs = vec!["a".repeat(100); 32];
+    for bytes in [16, 128, 1000] {
+        let t = Tuning {
+            review_value_bytes: bytes,
+            ..Tuning::default()
+        };
+        assert_eq!(alternatives(&globs, &t).len(), bytes);
+    }
     let mut exact = neon(1, "r7");
     exact.model = glob.into();
     assert!(line(&text, 1, &gpt_change(), &[exact, carbon(2, "r8")]).starts_with("holds"));
@@ -845,7 +857,7 @@ family_not_in = ["stage:first"]
     ];
     let j = judge(Ok(&policy), &c, &receipts);
     let final_review = carbon(3, "final");
-    let selected = alternatives_for(&policy, &c, &receipts, &j, LIMIT, |_, stage, refuses| {
+    let selected = alternatives_for(&policy, &c, &receipts, &j, |_, stage, refuses| {
         assert_eq!(stage, 1);
         assert!(refuses(&carbon(3, "older")).is_some());
         refuses(&final_review).map_or(Ok(()), Err)
@@ -857,4 +869,48 @@ family_not_in = ["stage:first"]
         panic!("should hold")
     };
     assert_eq!(stages[0].seq, 1);
+}
+
+/// Each text of a diagnostic keeps to the bounds it was judged under, wherever it is
+/// written: values in the search and the line, reasons in both.
+#[test]
+fn diagnostics_keep_to_the_value_and_reason_bounds_in_force() {
+    let long = "w".repeat(3000);
+    let mut refused = neon(1, "r7");
+    refused.proof = ProofFact::Refused(long.clone());
+    let mut unread = gpt_change();
+    unread.repo = Fact::Known(long.clone());
+    let text = "[[rule]]
+id = \"r\"
+when = { repo = [\"other\"] }
+[[rule.path]]
+id = \"p\"
+\
+                [[rule.path.stage]]
+id = \"a\"
+proof = [\"bridge\"]
+main = \"any\"
+";
+    for (value, reason) in [(16, 40), (128, 256), (900, 2000)] {
+        let t = Tuning {
+            review_value_bytes: value,
+            review_reason_bytes: reason,
+            ..Tuning::default()
+        };
+        let cut = |n: usize| format!("{}…", "w".repeat(n - "…".len()));
+        let line = super::judge(Err(&long), &gpt_change(), &[], &t).to_string();
+        assert!(line.contains(&format!("({})", cut(reason))), "{line}");
+        let line = super::judge(Ok(&doc(DEC19, 1)), &gpt_change(), &[refused.clone()], &t);
+        let line = line.to_string();
+        assert!(
+            line.contains(&format!("proof refused ({})", cut(reason))),
+            "{line}"
+        );
+        let doc = doc(text, 1);
+        let line = super::judge(Ok(&doc), &unread, &[], &t).to_string();
+        assert!(
+            line.contains(&format!("repo {} is not one of", cut(value))),
+            "{line}"
+        );
+    }
 }
