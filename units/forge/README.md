@@ -272,6 +272,119 @@ Both are read from the host file again at each attempt. A bad value
 changes nothing: the last good ones stay in force. The health check `risk`
 shows them, with what is wrong and the first PR without evidence.
 
+## Receiver
+
+`hgl-ai-forge receive` is the forge's side of a landing (#2962). Git runs it as
+a hook of each protected repository. It only reads the hub and has no API token.
+The lander's push stays an ordinary `git push --atomic` of `main` and
+`refs/lander/mark`, so branch protection and writer rights are unchanged.
+
+The new mark commit states the attempt: the receiver's identity and, for a
+landing, the PR, base, head and visit. A landing by the rules adds the evidence:
+forge facts, hub places and the settings digest. An override omits the evidence.
+In Git's `prepared` phase `main` and the mark are locked. The hook then takes
+the write lock of Forgejo's SQLite database through `sqlite3`, resolves the PR's
+real source repository and branch from it, and prepares a second Git transaction
+that verifies the source branch. It checks the attempt under these locks. A
+second process keeps them until Git has committed or aborted. So a source push,
+deletion, rename or rebinding, a dismissed review or a changed label either
+comes first and refuses both refs, or follows both.
+
+- **Visit:** a digest of the newest move in the source branch's reflog, which Git
+  writes with the ref. A return to the same commit is another visit, and so is a
+  branch that was deleted and made again. If Git has expired that entry, the
+  attempt is refused.
+- **Facts:** a digest of the state and labels of the PR and the named issues, the
+  PR's title and text, each review with its author, verdict, text, commit and
+  dismissal, and each code thread comment with its author, text, place, commits
+  and resolution. An author counts with name and kind of account.
+- **Hub places:** stream, its creation time, subject and sequence for each
+  document, set of documents and event subject that the lander read. The receiver
+  reads the hub last, under the locks, and refuses if anything is stored there
+  later. It also refuses if the stream was made again, or no longer holds the
+  message after the place (events are kept 14 days). It parses nothing. A
+  write that the hub stores after this read follows the landing. A hub that is
+  absent or late refuses.
+- **Settings:** SHA-256 of the landing settings file, compared only where
+  `landing_settings` names it on this host.
+- **Identity:** from a seed in the state directory, the machine, the file system
+  and the repository's inode. A copy has another one, and refuses every mark that
+  names the original.
+- **Record:** the state directory keeps where `main` and the mark last went. If
+  they are elsewhere, a backup was put back in place or someone moved them
+  outside the forge. Every question and every push to them is then refused until
+  the operator has checked the repository and run `renew N`. That gives it
+  another identity, so older attempts stay refused. While a push has not
+  recorded how it ended, a ref that has not moved is refused too: the push may
+  have landed and a backup come back. A killed landing is recorded by the process
+  that keeps its locks. If that was killed too, or the host stopped, only
+  `renew N` goes on. Other pushes to these refs have no such process.
+- **Mark:** only the lander can move it, always forward from the last one.
+- **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
+  the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its
+  `hgl-receiver` line gives the identity, head, visit and facts.
+
+Set-up for repository ID `N`, as the forge's user. `STATE` is a private (0700)
+directory outside the repositories.
+
+```toml
+[receiver]
+lander = 2                          # the lander's user ID
+repositories = "/srv/forge/repos"
+database = "/srv/forge/forge.db"
+main = "main"                       # the rest are the defaults
+schema = [305]                      # table versions this program can read
+database_wait = "2s"
+source_wait = "2s"
+hub_wait = "2s"
+check_limit = "10s"                 # for the whole `prepared` hook, from its start
+answer_wait = "2s"                  # for each lock to say that it was kept; the
+                                    # hook waits three times that for both
+landing_settings = "/etc/example/landing.toml" # no default
+
+[receiver.hub]                      # the receiver's own identity
+url = "nats://hub.example"
+credential = "/srv/forge/receiver.key"
+```
+
+```sh
+hgl-ai-forge receive --config FILE --state STATE --push 1 init N
+# hooks/reference-transaction
+exec hgl-ai-forge receive --config FILE --state STATE --push $PPID "$1"
+# hooks/pre-receive.d/receiver
+exec hgl-ai-forge receive --config FILE --state STATE --push $PPID pre-receive
+```
+
+The file is read once for each hook that Git runs. A bad one keeps the last good
+settings, and `show` prints those in force. With neither, only pushes to the mark
+and to the branch in `STATE/receiver.main` are refused. `init` and each new good
+file write that name. If it is gone too, every push to a branch is refused. The reason for a refusal reaches the lander from `pre-receive`. If a
+change comes after that check, only the forge's log has the reason.
+
+Limits:
+- The hub has no `receiver` identity yet. Its contract file is a change of its
+  own, and live landing stays closed until then.
+- Event subjects name no repository. An event of any other task on a bound
+  subject refuses the attempt, and the lander tries again.
+- If a process that holds the locks is killed (SIGKILL) between the check and
+  Git's commit, the push can commit without them. The forge's log then names the
+  PR and head, as it does if a lock gives no answer in `answer_wait`. If it was
+  the source's `git`, its `<branch>.lock` file stays until someone removes it.
+  SIGTERM, as from a restart of the forge, does not end these processes: they go
+  on until the push has ended.
+- While the locks are held, every write to the forge waits. After the check they
+  have no time limit: Git moves `main` and the mark one after the other, and
+  ending the push then could move only one.
+- If the state directory is restored with the repository, as with a whole host,
+  the record shows nothing. Run `renew N` after every such restore.
+- A question or a fence is also refused while another push to `main` or the mark
+  has passed its check and not ended. The lander asks again.
+- The source's file system must say when a file was made.
+- It reads Forgejo's own tables. After an upgrade that changes their version it
+  refuses landings until `schema` allows the new one.
+- A repository without the hook stores a question's ref and gives no answer. The
+  lander must then refuse it.
+
 ## Webhooks
 
 The listener serves during recovery and the open issue and PR scan.
@@ -354,5 +467,6 @@ remain on #2392.
 `cargo test --locked` runs the unit and contract tests. With
 `--features integration` the integration binary also tests the HTTP transport
 on loopback and runs the program against JetStream and a loopback API
-fixture, including restart and redelivery. The release test binaries embed
+fixture, including restart and redelivery. The receiver tests start a real Forgejo
+with a protected `main` and play the lander. The release test binaries embed
 the contract fixtures and hub layout for use outside a checkout.
