@@ -12,8 +12,8 @@ use hgl_ai_usage::fold::{
 };
 use hgl_ai_usage::{
     OperatorHold, OperatorLimit, OperatorWindow, Runtime, UsageBucket, UsageExhaustion,
-    UsageRecord, UsageService, account_fingerprint, command, rewrite_doc_name, store,
-    usage_doc_name,
+    UsageRecord, UsageService, account_fingerprint, command, label_doc_name, rewrite_doc_name,
+    store, usage_doc_name,
 };
 use serde_json::{Value, json};
 
@@ -71,6 +71,12 @@ fn reading_draft(r: &AccountReading) -> Draft {
     )
 }
 
+/// The bridge of `host`: each host's has an identity of its own (`bridge.<host>`).
+fn bridge_of(bus: &MemoryHub, host: &str) -> impl Hub + Clone + use<> {
+    bus.unit("bridge", "bridge", true);
+    bus.connect(&format!("bridge.{host}"))
+}
+
 fn strip_nulls(mut v: Value) -> Value {
     if let Value::Object(map) = &mut v {
         map.retain(|_, val| !val.is_null());
@@ -90,20 +96,25 @@ async fn usage_keeps_the_newest_observation_and_labels() {
 
     assert!(store::read_records(&hub).await.unwrap().is_empty());
 
-    let bridge = bus.connect("bridge");
     let send = |r: &AccountReading, id: &str| {
         let mut d = reading_draft(r);
         d.body = strip_nulls(d.body);
         d.id(id)
     };
     let r1 = reading("host-1", "acct-1", "20261127T100000Z");
-    let m1 = bridge.publish(send(&r1, "e1")).await.unwrap();
+    let m1 = bridge_of(&bus, &r1.host)
+        .publish(send(&r1, "e1"))
+        .await
+        .unwrap();
     let msg1 = hub.fetch(&m1.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg1).await, hgl_ai_kit::Handled::Done);
 
     // Another login's older reading at a higher place is ignored.
     let r_old = reading("host-2", "acct-1", "20261127T090000Z");
-    let m2 = bridge.publish(send(&r_old, "e2")).await.unwrap();
+    let m2 = bridge_of(&bus, &r_old.host)
+        .publish(send(&r_old, "e2"))
+        .await
+        .unwrap();
     let msg2 = hub.fetch(&m2.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg2).await, hgl_ai_kit::Handled::Done);
     let got = store::read_records(&hub).await.unwrap();
@@ -113,14 +124,20 @@ async fn usage_keeps_the_newest_observation_and_labels() {
 
     // Another login's equal observation is ignored as stale.
     let r_eq = reading("host-2", "acct-1", "20261127T100000Z");
-    let m3 = bridge.publish(send(&r_eq, "e3")).await.unwrap();
+    let m3 = bridge_of(&bus, &r_eq.host)
+        .publish(send(&r_eq, "e3"))
+        .await
+        .unwrap();
     let msg3 = hub.fetch(&m3.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg3).await, hgl_ai_kit::Handled::Done);
     assert_eq!(store::read_records(&hub).await.unwrap()[0].host, "host-1");
 
     // Newer observation replaces host and advances place.
     let r_new = reading("host-2", "acct-1", "20261127T110000Z");
-    let m4 = bridge.publish(send(&r_new, "e4")).await.unwrap();
+    let m4 = bridge_of(&bus, &r_new.host)
+        .publish(send(&r_new, "e4"))
+        .await
+        .unwrap();
     let msg4 = hub.fetch(&m4.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg4).await, hgl_ai_kit::Handled::Done);
     let got = store::read_records(&hub).await.unwrap();
@@ -130,7 +147,7 @@ async fn usage_keeps_the_newest_observation_and_labels() {
     // Racing readings from multiple hosts: newest observed_at wins.
     let mut set = tokio::task::JoinSet::new();
     for h in 12..20u32 {
-        let b = bridge.clone();
+        let b = bridge_of(&bus, &format!("host-{h}"));
         let hub_c = hub.clone();
         set.spawn(async move {
             let r = reading(
@@ -537,7 +554,6 @@ async fn usage_late_logins_and_same_second_ties() {
         unit: "usage".into(),
         hub: Arc::new(hub.clone()),
     };
-    let bridge = bus.connect("bridge");
     for round in 0..8u32 {
         let host = format!("race3-{round}");
         let t1 = reading(&host, &format!("r1-{round}"), "20261127T140000Z");
@@ -547,7 +563,7 @@ async fn usage_late_logins_and_same_second_ties() {
         for (idx, r) in [t3.clone(), t1.clone(), t2.clone()].into_iter().enumerate() {
             let svc = svc.clone();
             let ctx = ctx.clone();
-            let bridge = bridge.clone();
+            let bridge = bridge_of(&bus, &host);
             let hub = hub.clone();
             set.spawn(async move {
                 let mut d = reading_draft(&r);
@@ -582,7 +598,7 @@ async fn usage_late_logins_and_same_second_ties() {
         for (idx, r) in triple.iter().cloned().enumerate() {
             let svc = svc.clone();
             let ctx = ctx.clone();
-            let bridge = bridge.clone();
+            let bridge = bridge_of(&bus, &host);
             let hub = hub.clone();
             set.spawn(async move {
                 let mut d = reading_draft(&r);
@@ -1190,11 +1206,10 @@ async fn rewrite_recomputes_when_target_moved_and_reading_redelivery_supersedes(
         .unwrap();
 
     // Simulate redelivery of r2 at its own place after a crash before supersede ran.
-    let bridge = bus.connect("bridge");
     for (r, id) in [(&r1, "deliv-r1"), (&r2, "redeliv-r2")] {
         let mut d = reading_draft(r);
         d.body = strip_nulls(d.body);
-        bridge.publish(d.id(id)).await.unwrap();
+        bridge_of(&bus, &r.host).publish(d.id(id)).await.unwrap();
     }
     let sent = hub.fetch("redeliv-r2").await.unwrap().unwrap();
     // The doc has the exact place of that reading.
@@ -1481,7 +1496,6 @@ impl Hub for FaultHub {
 async fn f1_invalid_schema_valid_readings_are_refused_without_blocking() {
     let (bus, _) = MemoryHub::scripted();
     let hub = bus.connect("usage");
-    let bridge = bus.connect("bridge");
     let svc = UsageService::default();
     let ctx = hgl_ai_kit::Ctx {
         unit: "usage".into(),
@@ -1500,7 +1514,10 @@ async fn f1_invalid_schema_valid_readings_are_refused_without_blocking() {
         r.profile = profile.map(str::to_owned);
         let mut d = reading_draft(&r);
         d.body = strip_nulls(d.body);
-        let sent = bridge.publish(d.id(format!("f1-bad-{idx}"))).await.unwrap();
+        let sent = bridge_of(&bus, "host-a")
+            .publish(d.id(format!("f1-bad-{idx}")))
+            .await
+            .unwrap();
         let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
         assert!(
             matches!(
@@ -1514,7 +1531,10 @@ async fn f1_invalid_schema_valid_readings_are_refused_without_blocking() {
     let ok_r = reading("host-a", "f1-good", "20261218T160000Z");
     let mut d = reading_draft(&ok_r);
     d.body = strip_nulls(d.body);
-    let sent = bridge.publish(d.id("f1-good")).await.unwrap();
+    let sent = bridge_of(&bus, "host-a")
+        .publish(d.id("f1-good"))
+        .await
+        .unwrap();
     let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
     assert!(
@@ -1641,7 +1661,6 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
 async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() {
     let (bus, _) = MemoryHub::scripted();
     let hub = bus.connect("usage");
-    let bridge = bus.connect("bridge");
     let svc = UsageService::default();
     let ctx = hgl_ai_kit::Ctx {
         unit: "usage".into(),
@@ -1732,7 +1751,10 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
     past_until.buckets[0].resets_at = Some("20261219T013000Z".into());
     let mut d = reading_draft(&past_until);
     d.body = strip_nulls(d.body);
-    let sent = bridge.publish(d.id("f3-past-until")).await.unwrap();
+    let sent = bridge_of(&bus, "host-f3b")
+        .publish(d.id("f3-past-until"))
+        .await
+        .unwrap();
     let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
     let mut msg_past = msg.clone();
     msg_past.place = Place::new("EVT", 25);
@@ -1793,7 +1815,6 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
 async fn f4_forget_clears_fold_state_for_next_reading_through_handle() {
     let (bus, _) = MemoryHub::scripted();
     let hub = bus.connect("usage");
-    let bridge = bus.connect("bridge");
     let svc = UsageService::default();
     let ctx = hgl_ai_kit::Ctx {
         unit: "usage".into(),
@@ -1812,7 +1833,10 @@ async fn f4_forget_clears_fold_state_for_next_reading_through_handle() {
     }];
     let mut d = reading_draft(&bad);
     d.body = strip_nulls(d.body);
-    let sent1 = bridge.publish(d.id("f4-bad")).await.unwrap();
+    let sent1 = bridge_of(&bus, "host-f4")
+        .publish(d.id("f4-bad"))
+        .await
+        .unwrap();
     let msg1 = hub.fetch(&sent1.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg1).await, hgl_ai_kit::Handled::Done);
 
@@ -1852,7 +1876,10 @@ async fn f4_forget_clears_fold_state_for_next_reading_through_handle() {
     good.buckets[0].used_pct = 5.0;
     let mut d2 = reading_draft(&good);
     d2.body = strip_nulls(d2.body);
-    let sent2 = bridge.publish(d2.id("f4-good")).await.unwrap();
+    let sent2 = bridge_of(&bus, "host-f4")
+        .publish(d2.id("f4-good"))
+        .await
+        .unwrap();
     let msg2 = hub.fetch(&sent2.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg2).await, hgl_ai_kit::Handled::Done);
 
@@ -2092,7 +2119,6 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
 async fn f7_unreadable_rewrite_journal_does_not_block_other_accounts_or_start() {
     let (bus, _) = MemoryHub::scripted();
     let hub = bus.connect("usage");
-    let bridge = bus.connect("bridge");
     let svc = UsageService::default();
     let ctx = hgl_ai_kit::Ctx {
         unit: "usage".into(),
@@ -2118,7 +2144,10 @@ async fn f7_unreadable_rewrite_journal_does_not_block_other_accounts_or_start() 
     let y = reading("host-f7", "acct-y", "20261218T160000Z");
     let mut d = reading_draft(&y);
     d.body = strip_nulls(d.body);
-    let sent = bridge.publish(d.id("f7-y")).await.unwrap();
+    let sent = bridge_of(&bus, "host-f7")
+        .publish(d.id("f7-y"))
+        .await
+        .unwrap();
     let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
     assert!(
@@ -2146,10 +2175,9 @@ async fn f7_unreadable_rewrite_journal_does_not_block_other_accounts_or_start() 
     ));
 }
 
-/// A hub whose bridges have an identity for each host, and the service on it.
+/// A hub and the service on it.
 fn fixture() -> (MemoryHub, impl Hub + Clone, UsageService, hgl_ai_kit::Ctx) {
     let (bus, _) = MemoryHub::scripted();
-    bus.unit("bridge", "bridge", true);
     let hub = bus.connect("usage");
     let ctx = hgl_ai_kit::Ctx {
         unit: "usage".into(),
@@ -2166,10 +2194,9 @@ async fn give(
     r: &AccountReading,
     id: &str,
 ) -> u64 {
-    let bridge = bus.connect(&format!("bridge.{}", r.host));
     let mut d = reading_draft(r);
     d.body = strip_nulls(d.body);
-    let sent = bridge.publish(d.id(id)).await.unwrap();
+    let sent = bridge_of(bus, &r.host).publish(d.id(id)).await.unwrap();
     let msg = ctx.hub.fetch(&sent.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(ctx, &msg).await, hgl_ai_kit::Handled::Done);
     sent.place.seq
@@ -2634,7 +2661,7 @@ async fn override_reaches_the_service_and_says_what_it_did() {
     let mut holds = hub.doc_watch("doc.usage.stuck.evt-stuck").await.unwrap();
     let mut d = reading_draft(&stuck);
     d.body = strip_nulls(d.body);
-    bus.connect("bridge.host-1")
+    bridge_of(&bus, "host-1")
         .publish(d.id("evt-stuck"))
         .await
         .unwrap();
@@ -2662,4 +2689,98 @@ async fn override_reaches_the_service_and_says_what_it_did() {
     );
     assert!(stored(&hub, &stuck).await.place > 1);
     running.stop().await.unwrap();
+}
+
+/// hgl-ai#2987: a bridge reports its own host's logins only. Another host's is refused and
+/// writes nothing, and leaves that host's own account as it was.
+#[tokio::test]
+async fn a_reading_from_another_hosts_bridge_is_refused() {
+    let (bus, hub, svc, ctx) = fixture();
+    let own = reading("host-b", "own", "20261218T160000Z");
+    give(&bus, &svc, &ctx, &own, "own-1").await;
+    let before = stored(&hub, &own).await;
+
+    // The same login name and user, on an account that host-b's bridge never reported.
+    let forged = reading("host-b", "forged", "20261218T170000Z");
+    let mut d = reading_draft(&forged);
+    d.body = strip_nulls(d.body);
+    let sent = bridge_of(&bus, "host-a")
+        .publish(d.id("forged-1"))
+        .await
+        .unwrap();
+    let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
+    assert_eq!(msg.env.sender, "bridge.host-a");
+    assert_eq!(
+        svc.handle(&ctx, &msg).await,
+        hgl_ai_kit::Handled::Refused("wrong bridge host".into())
+    );
+    assert_eq!(
+        hub.doc_keys("doc.usage.").await.unwrap(),
+        [before.doc_name()]
+    );
+    assert_eq!(stored(&hub, &own).await, before);
+
+    // A sender that is no host's bridge is refused as well.
+    let mut anyone = msg.clone();
+    anyone.env.sender = "bridge".into();
+    assert_eq!(
+        svc.handle(&ctx, &anyone).await,
+        hgl_ai_kit::Handled::Refused("missing bridge host".into())
+    );
+}
+
+/// hgl-ai#2987: `usage label` in its own process, just before the service creates the
+/// account's first document, finds no document to update. The label, set or taken off, is
+/// in the document all the same; also where the service stops right after the create.
+#[tokio::test]
+async fn a_label_changed_during_the_first_write_is_in_the_document() {
+    for (n, (before, after, stop)) in [
+        (None, Some("max-1"), false),
+        (Some("old"), None, false),
+        (None, Some("max-1"), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (bus, hub, svc, ctx) = fixture();
+        let r = reading("host-1", &format!("label-{n}"), "20261218T160000Z");
+        if before.is_some() {
+            store::write_label(&hub, &r.account, before).await.unwrap();
+        }
+        let mut d = reading_draft(&r);
+        d.body = strip_nulls(d.body);
+        bridge_of(&bus, "host-1")
+            .publish(d.id("label-1"))
+            .await
+            .unwrap();
+        let msg = hub.fetch("label-1").await.unwrap().unwrap();
+
+        let name = usage_doc_name(r.runtime, &r.account);
+        // Held with the label it has read, before it creates the document.
+        let read = bus.gate(&format!("get:{}", label_doc_name(&r.account)));
+        let label = async {
+            read.reached().await;
+            assert!(hub.doc_get(&name).await.unwrap().is_none());
+            store::write_label(&hub, &r.account, after).await.unwrap();
+            // The next read of the document is the one after its create.
+            let created = stop.then(|| bus.gate(&format!("get:{name}")));
+            read.open();
+            match created {
+                Some(created) => created.reached().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            handled = svc.handle(&ctx, &msg) => {
+                assert!(!stop);
+                assert_eq!(handled, hgl_ai_kit::Handled::Done);
+            }
+            // Stopped after the create: the reading is given again.
+            () = label => {
+                assert_eq!(stored(&hub, &r).await.label, None);
+                assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
+            }
+        }
+        assert_eq!(stored(&hub, &r).await.label.as_deref(), after, "case {n}");
+    }
 }

@@ -138,6 +138,14 @@ impl UsageService {
         if !schema::accepts("evt.bridge.account.v1", &msg.body) {
             return Handled::Refused("invalid evt.bridge.account.v1".into());
         }
+        // Each host's bridge has its own identity, which the hub proves, and reports the
+        // logins of that host alone (hgl-ai#2987; the rules unit checks the same).
+        let Some(host) = msg.env.sender.strip_prefix("bridge.") else {
+            return Handled::Refused("missing bridge host".into());
+        };
+        if msg.body.get("host").is_some_and(|named| named != host) {
+            return Handled::Refused("wrong bridge host".into());
+        }
         if msg.body["signed_in"] == false {
             return Handled::Done;
         }
@@ -200,6 +208,7 @@ impl UsageService {
         if matches!(outcome, FoldOutcome::Redelivered)
             && let Some(rec) = written_record.as_ref()
         {
+            store::refresh_label(hub, rec).await?;
             store::supersede(hub, rec).await?;
         }
         Ok(Handled::Done)

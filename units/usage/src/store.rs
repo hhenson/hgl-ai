@@ -143,6 +143,31 @@ pub async fn write_label(hub: &dyn Hub, account: &str, label: Option<&str>) -> R
     Ok(())
 }
 
+/// Give `rec`'s document the label in force, where a `usage label` that ran before the
+/// document was there could not (hgl-ai#2987). The label is read after the document: one
+/// set later finds the document and updates it, and then this write conflicts or came first.
+pub async fn refresh_label(hub: &dyn Hub, rec: &UsageRecord) -> Result<()> {
+    let name = rec.doc_name();
+    loop {
+        let Some((mut held, revision)) = load_record(hub, &name).await? else {
+            return Ok(());
+        };
+        let label = read_label(hub, &rec.account).await?;
+        if held.label == label {
+            return Ok(());
+        }
+        held.label = label;
+        match hub
+            .doc_update(&name, serde_json::to_value(&held)?, revision)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// The runtimes that have a `doc.usage.account.<runtime>.<account>`, forgotten or not.
 pub(crate) async fn runtimes_of(hub: &dyn Hub, account: &str) -> Result<Vec<Runtime>> {
     let keys = hub.doc_keys(ACCOUNT_PREFIX).await?;

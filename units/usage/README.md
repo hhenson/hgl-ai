@@ -59,6 +59,7 @@ named in `#2398`):
 
 - `evt.bridge.account.v1` readings with `signed_in: false` succeed without
   writing `doc.usage.account.*`.
+- A reading counts only from the bridge of the host that it names (`bridge.<host>`).
 - A login's readings, and which of its accounts is current (`replaced_by`), go by
   `EVT` stream `place` alone. v2 went by `observed_at`, which a wrong clock or an
   idle account's old log can set back or ahead. Two logins of one vendor account
