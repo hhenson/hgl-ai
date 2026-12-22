@@ -207,6 +207,7 @@ mod tests {
             hub: None,
             logins: Default::default(),
             file: None,
+            played: None,
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now())
             .await

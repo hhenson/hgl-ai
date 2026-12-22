@@ -2,7 +2,7 @@
 // stay here with the unit tier's.
 #![cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 
-use hgl_ai_bridge::{Bridge, Options};
+use hgl_ai_bridge::{Bridge, Login, Options, Played, Tuning};
 use hgl_ai_kit::{
     self as kit, Clock, Draft, Message, Place, Running,
     hub::memory::{Ev, MemoryHub},
@@ -35,10 +35,15 @@ fn unit() -> UnitToml {
     UnitToml::load(Path::new("unit.toml")).unwrap()
 }
 fn rules(holds: Value) -> Value {
-    json!({"accounts":{"login":{"host":PLAYED_HOST,"user":"user","runtime":"codex"}},
+    json!({"accounts":{"login":{"host":PLAYED_HOST,"user":own(),"runtime":"codex"}},
         "models":{"model-a":{"family":"gpt"}},
         "seat":[{"name":"desk","role":"designer","model":"model-a","account":"login"}],
         "dispatch_hold":{"holds":holds}})
+}
+
+/// The user of every login here: a turn runs under the bridge's own only.
+fn own() -> String {
+    hgl_ai_bridge::own_user().unwrap()
 }
 
 /// The text of a task, as state folds it: a new session starts from it.
@@ -75,6 +80,50 @@ exec "ROLES" "$@"
     program
 }
 
+/// What the adaptor of each login says: signed in, with figures that stay young
+/// enough however far a test moves the clock, or what the file `usage.<login>`
+/// in `dir` has. With a file `native` it keeps no login directory.
+fn reads(dir: PathBuf) -> Played {
+    std::sync::Arc::new(move |host, login, words| {
+        if words[0] == "describe" {
+            let available = !dir.join("native").exists();
+            return (
+                0,
+                json!({"runtime":login.runtime,"login_dir":{"available":available},"proven":[]}),
+            );
+        }
+        let name = words[2];
+        if let Ok(said) = std::fs::read(dir.join(format!("usage.{name}"))) {
+            let said: Value = serde_json::from_slice(&said).unwrap();
+            return (i32::from(said.get("code").is_some()), said);
+        }
+        let figures = json!({"runtime":login.runtime,"account":"7a3c9e1b2d44","host":host,
+            "login":name,"observed_at":"20261217T000000Z","collected_at":"20261217T000004Z",
+            "source_age_s":4,"buckets":[{"scope":"all","window":"5h","used_pct":12.5}]});
+        (0, figures)
+    })
+}
+
+/// The two logins that the rules of these tests name.
+fn logins() -> std::collections::BTreeMap<String, Login> {
+    let login = |runtime: &str| Login {
+        runtime: runtime.into(),
+        user: own(),
+        login_dir: true,
+    };
+    [("login", "codex"), ("other", "claude")]
+        .map(|(name, runtime)| (name.to_owned(), login(runtime)))
+        .into()
+}
+
+/// The options of the bridge of another host.
+fn on(opts: &Options, host: &str) -> Options {
+    Options {
+        host: host.into(),
+        ..opts.clone()
+    }
+}
+
 fn options(dir: &Path, roles: PathBuf) -> Options {
     Options {
         host: PLAYED_HOST.into(),
@@ -83,10 +132,14 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         contracts: contracts(),
         models: Default::default(),
         adaptors: Default::default(),
-        tuning: Default::default(),
+        tuning: Tuning {
+            usage_age_s: u32::MAX,
+            ..Default::default()
+        },
         hub: None,
-        logins: Default::default(),
+        logins: logins(),
         file: None,
+        played: Some(reads(dir.into())),
     }
 }
 
@@ -145,7 +198,7 @@ fn example_rules() -> Value {
         ("claude-b", "host-b", "claude"),
         ("kimi-a", "host-a", "kimi"),
     ] {
-        rules["accounts"][name] = json!({"host":host,"user":"user","runtime":runtime});
+        rules["accounts"][name] = json!({"host":host,"user":own(),"runtime":runtime});
     }
     rules["models"] = json!({"model-a":{"family":"gpt"},"claude-opus-5-5":{"family":"claude"},
         "kimi-code/k3.1-pro":{"family":"kimi"}});
@@ -472,6 +525,10 @@ async fn a_note_has_one_turn_and_one_end_under_the_reserved_id() {
 async fn a_moved_note_does_not_delay_eligible_work_on_clear() {
     let mut h = H::new(json!([hold()])).await;
     let running = h.start().await;
+    // From here on only the hold keeps the notes.
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.account").len() == 2)
+        .await;
     let moved = h.send("moved").await;
     let local = h.send("local").await;
     h.state("held", Some(2)).await;
@@ -1227,7 +1284,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
         h.change(config).await;
         let mut running = h.start().await;
         h.p.hub
-            .until(|hub| messages(hub, "evt.bridge.seat").len() == count)
+            .until(|hub| messages(hub, "evt.bridge.seat").len() >= count)
             .await;
         let gate = h.p.hub.gate(&format!("put:{SEAT}"));
         h.p.clock.advance(chrono::Duration::seconds(30));
@@ -1474,8 +1531,7 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     let place = h.send("asking").await;
     admitted.reached().await;
     let turn = h.record().await["turn"]["id"].clone();
-    let mut opts = h.opts.clone();
-    opts.host = "second".into();
+    let opts = on(&h.opts, "second");
     let mut second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
         .await
         .unwrap();
@@ -1583,8 +1639,7 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     let mut builds = builder.requests("builder").await.unwrap();
     let tester = h.p.connect(&h.p.identity("tester"));
     let mut tests = tester.requests("tester").await.unwrap();
-    let mut opts = h.opts.clone();
-    opts.host = "second".into();
+    let mut opts = on(&h.opts, "second");
     opts.data_dir.push("second");
     let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
         .await
@@ -1799,8 +1854,7 @@ async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
     h.p.clock.advance(chrono::Duration::minutes(1));
 
     let start = |host: &str| {
-        let mut opts = h.opts.clone();
-        opts.host = host.into();
+        let mut opts = on(&h.opts, host);
         opts.data_dir.push(host);
         Bridge::start(
             h.p.connect(&format!("bridge.{host}")),
@@ -1857,8 +1911,7 @@ async fn restarting_with_a_sealed_claim_recovers_its_pending_event_before_drain(
 async fn retire_a_helped_claim(restart_successor: bool) {
     let mut h = H::new(json!([])).await;
     h.change(json!({})).await;
-    let mut opts = h.opts.clone();
-    opts.host = "second".into();
+    let mut opts = on(&h.opts, "second");
     opts.data_dir.push("second");
     let start_second =
         || Bridge::start(h.p.connect("bridge.second"), opts.clone(), h.p.clock.now());
@@ -2066,8 +2119,7 @@ async fn retire_without_saved_start(helped: bool) {
     }
     h.check_loop(&mut running).await;
     assert!(h.events("evt.bridge.drain").is_empty());
-    let mut opts = h.opts.clone();
-    opts.host = "first".into();
+    let mut opts = on(&h.opts, "first");
     opts.data_dir.push("first");
     let sender = Bridge::start(first.clone(), opts, h.p.clock.now())
         .await
@@ -2551,8 +2603,7 @@ async fn recover_event(kind: &str, sent: bool, moved: bool) {
         config["seat"][0]["role"] = json!("architect");
         h.change(config).await;
         h.p.clock.advance(chrono::Duration::minutes(3));
-        let mut opts = h.opts.clone();
-        opts.host = "second".into();
+        let mut opts = on(&h.opts, "second");
         opts.data_dir.push("second");
         let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
             .await
@@ -2669,8 +2720,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
     running.stop().await.unwrap();
     let mut replacement = None;
     let start_replacement = |h: &H| {
-        let mut opts = h.opts.clone();
-        opts.host = "second".into();
+        let mut opts = on(&h.opts, "second");
         opts.data_dir.push("second");
         Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
     };

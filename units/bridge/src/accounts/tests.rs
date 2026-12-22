@@ -341,14 +341,14 @@ async fn a_burst_of_turns_asks_once_and_a_reading_moves_the_next() {
 
     t.advance(600);
     for _ in 0..16 {
-        t.accounts.turn_ended(&account);
+        t.accounts.turn_ended(&account, None);
     }
-    t.accounts.turn_ended(&json!("another"));
+    t.accounts.turn_ended(&json!("another"), None);
     t.describe(true).await;
     let asked = t.next("usage").await;
     // Turns that end while it is read ask for one more, a minute after it.
     for _ in 0..16 {
-        t.accounts.turn_ended(&account);
+        t.accounts.turn_ended(&account, None);
     }
     t.advance(30);
     let result = figures(FIRST, OLD);
@@ -356,7 +356,7 @@ async fn a_burst_of_turns_asks_once_and_a_reading_moves_the_next() {
     t.reported(2).await;
     t.quiet().await;
     t.advance(59);
-    t.accounts.turn_ended(&account);
+    t.accounts.turn_ended(&account, None);
     t.quiet().await;
     t.advance(1);
     t.reading(0, figures(FIRST, OLD), 3).await;
@@ -415,6 +415,7 @@ fn another_users_adaptor_runs_through_installs_helper() {
         hub: None,
         logins: Default::default(),
         file: None,
+        played: None,
     };
     let of = |opts: &Options, own| Program::of(opts, &login("hgl"), own);
     assert_eq!(
@@ -445,4 +446,242 @@ async fn a_row_with_an_option_for_a_name_runs_nothing() {
     t.follow(&logins(&[("main", "-s")]), &Value::Null);
     t.shows("main", "warn", "is not valid").await;
     t.quiet().await;
+}
+
+/// A login of the bridge's own user, as one reading has it, and what the rules
+/// say of its account.
+struct Gate {
+    state: RunState,
+    cfg: SeatConfig,
+    task: Value,
+}
+
+const NOW: &str = "20261218T170000Z";
+
+impl Gate {
+    fn new() -> Self {
+        let user = own_user().unwrap();
+        let mut seen = Seen::new(&login(&user), true);
+        let mut found = figures(FIRST, OLD);
+        found["signed_in"] = json!(true);
+        seen.found = Some(found);
+        let state = RunState {
+            rules: json!({"accounts":{"main":{"host":PLAYED_HOST,"user":user,"runtime":"claude"}}}),
+            ..Default::default()
+        };
+        state.logins.0.lock().unwrap().insert("main".into(), seen);
+        let binding = json!({"number":1,"host":PLAYED_HOST,"account":"main","runtime":"claude",
+            "family":"claude","model":"opus"});
+        Self {
+            state,
+            cfg: SeatConfig {
+                name: "worker.impl.demo.12".into(),
+                role: "implementor".into(),
+                binding,
+                text: String::new(),
+            },
+            task: json!({"repo":"demo","issue":12}),
+        }
+    }
+
+    fn seen(self, change: impl FnOnce(&mut Seen)) -> Self {
+        change(self.state.logins.0.lock().unwrap().get_mut("main").unwrap());
+        self
+    }
+
+    fn found(self, change: impl FnOnce(&mut Value)) -> Self {
+        self.seen(|seen| change(seen.found.as_mut().unwrap()))
+    }
+
+    fn guard(mut self, change: impl FnOnce(&mut Value)) -> Self {
+        let mut guard = json!({"runtime":"claude","profile":"main","model":"opus","account":FIRST,
+            "max_age_s":3600,"limits":[{"scope":"all","window":"5h","stop_at_pct":90}]});
+        change(&mut guard);
+        self.state.rules["usage_dispatch"] = json!({"guards":{"impl":guard}});
+        self
+    }
+
+    fn bar_at(&self, now: &str) -> Option<Bar> {
+        let now = parse_stamp(now).unwrap();
+        self.state.barred(&self.cfg, &self.task, now)
+    }
+
+    fn allows(&self) {
+        assert_eq!(self.bar_at(NOW), None);
+    }
+
+    fn not(&self, why: &str) {
+        match self.bar_at(NOW) {
+            Some(Bar::Not(said)) if said.starts_with("login ") && said.contains(why) => {}
+            other => panic!("{why}: {other:?}"),
+        }
+    }
+
+    fn spent(&self, why: &str) {
+        match self.bar_at(NOW) {
+            Some(Bar::Spent(said)) if said.contains(why) => {}
+            other => panic!("{why}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_model_starts_only_under_the_login_that_the_rules_and_the_host_name() {
+    let new = Gate::new;
+    new().allows();
+    let mut c = new();
+    c.cfg.binding["account"] = json!("elsewhere");
+    c.not("login elsewhere: not registered on this host");
+    let mut c = new();
+    c.cfg.binding["runtime"] = json!("codex");
+    c.not("not as the rules have it");
+    let mut c = new();
+    c.state.rules["accounts"]["main"]["user"] = json!("someone");
+    c.not("not as the rules have it");
+    new()
+        .seen(|s| s.own = false)
+        .not("confined under the bridge's own user only");
+    new()
+        .seen(|s| s.shared = vec!["twin".into()])
+        .not("the same native login as twin");
+    new()
+        .found(|f| *f = json!({"signed_in":false}))
+        .not("not signed in");
+    new()
+        .found(|f| f["replaced_by"] = json!("0123456789ab"))
+        .not("replaced by 0123456789ab");
+    assert_eq!(
+        new().seen(|s| s.found = None).bar_at(NOW),
+        Some(Bar::Unread)
+    );
+    new()
+        .seen(|s| {
+            s.found = None;
+            s.fault = Some("usage gave no JSON".into());
+        })
+        .not("usage gave no JSON");
+
+    new().guard(|_| {}).allows();
+    // Also a guard for another model names the account.
+    for model in ["opus", "haiku"] {
+        let c = new().guard(|g| {
+            g["account"] = json!("0123456789ab");
+            g["model"] = json!(model);
+        });
+        c.not("signed in as 5e1f0c2a9b77, and the rules have 0123456789ab");
+    }
+
+    // The pin updater runs no model and has no login.
+    let mut c = new();
+    c.cfg.binding = json!({"number":1,"host":PLAYED_HOST});
+    c.allows();
+}
+
+#[test]
+fn figures_that_are_too_old_or_of_later_than_now_allow_nothing() {
+    let new = Gate::new;
+    // Collected at 16:20:04, and usage_age_s is an hour.
+    assert_eq!(new().bar_at("20261218T172004Z"), None);
+    let stale = |c: &Gate, now: &str| match c.bar_at(now) {
+        Some(Bar::Not(why)) => assert!(why.contains("figures of 20261218T162000Z are stale")),
+        other => panic!("{other:?}"),
+    };
+    stale(&new(), "20261218T172005Z");
+    stale(&new(), "20261218T162003Z");
+    let mut c = new();
+    c.state.tuning.usage_age_s = 60;
+    stale(&c, NOW);
+    // A guard counts from when the figures were true.
+    let c = new().guard(|g| g["max_age_s"] = json!(600));
+    assert_eq!(c.bar_at("20261218T163000Z"), None);
+    stale(&c, "20261218T163001Z");
+}
+
+#[test]
+fn a_spent_window_blocks_its_own_models_until_it_is_over() {
+    let new = Gate::new;
+    let bucket = |scope: &str, used: f64, resets: Option<&str>| {
+        let mut b = json!({"scope":scope,"window":"5h","used_pct":used});
+        if let Some(at) = resets {
+            b["resets_at"] = json!(at);
+        }
+        json!([b])
+    };
+    let with = |b: Value| new().found(|f| f["buckets"] = b);
+    with(bucket("all", 99.9, None)).allows();
+    with(bucket("all", 100.0, None)).spent("all 5h is 100% used");
+    with(bucket("opus", 100.0, Some("20261218T170001Z"))).spent("opus 5h");
+    with(bucket("opus", 100.0, Some(NOW))).allows();
+    with(bucket("haiku", 100.0, None)).allows();
+    with(json!([])).not("no figures");
+
+    let until = |scope: &str, at: &str| {
+        new().found(|f| {
+            f["exhaustion"] =
+                json!([{"scope":scope,"window":"week","observed_at":OLD,"resets_at":at}]);
+        })
+    };
+    until("all", "20261219T000000Z").spent("all is spent until 20261219T000000Z");
+    until("haiku", "20261219T000000Z").allows();
+    until("all", NOW).allows();
+
+    // The vendor's word for a limit ends with the full window.
+    let named = |b: Value| with(b).found(|f| f["limit_reached"] = json!("primary"));
+    named(bucket("all", 97.0, None)).spent("the limit primary is reached");
+    named(bucket("all", 100.0, Some(NOW))).allows();
+
+    let ran_out = |at: &str| new().seen(|s| s.ran_out = parse_stamp(at));
+    ran_out("20261218T162004Z").spent("ran out in a turn");
+    ran_out("20261218T162003Z").allows();
+}
+
+#[test]
+fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
+    let new = Gate::new;
+    let used = |pct: f64| new().found(|f| f["buckets"][0]["used_pct"] = json!(pct));
+    used(89.0).guard(|_| {}).allows();
+    used(90.0)
+        .guard(|_| {})
+        .spent("all 5h is 90% used, and 90% is the most");
+    used(90.0).guard(|g| g["model"] = json!("haiku")).allows();
+    let mut other = used(90.0).guard(|_| {});
+    other.state.rules["usage_dispatch"]["guards"]["impl"]["profile"] = json!("other");
+    other.allows();
+    new()
+        .guard(|g| g["limits"][0]["window"] = json!("week"))
+        .not("no figure of all week");
+
+    let waiver = |issue: u64, account: &str| json!([{"task":{"repo":"Demo","issue":issue},"account":account,"owner_comment":1}]);
+    let waived = |pct, w: Value| used(pct).guard(|g| g["waivers"] = w);
+    waived(95.0, waiver(12, FIRST)).allows();
+    waived(95.0, waiver(13, FIRST)).spent("95% used");
+    waived(95.0, waiver(12, "0123456789ab")).spent("95% used");
+    waived(100.0, waiver(12, FIRST)).spent("100% used");
+}
+
+/// A command that failed leaves the figures as they are, which only get older.
+/// An answer that is not this login's takes them away, and is asked again soon.
+#[tokio::test(start_paused = true)]
+async fn a_failed_reading_leaves_the_last_one_and_a_wrong_one_does_not() {
+    let mut t = T::new();
+    t.follow(&logins(&[("main", "hgl")]), &Value::Null);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+    let stands = |t: &T| {
+        let seen = t.accounts.shown.0.lock().unwrap();
+        seen["main"].found.is_some()
+    };
+    t.advance(900);
+    t.reading(1, json!({"error":"later","code":"rate-limited"}), 1)
+        .await;
+    assert!(stands(&t));
+    t.advance(900);
+    let mut foreign = figures(FIRST, OLD);
+    foreign["login"] = json!("other");
+    t.reading(0, foreign, 1).await;
+    assert!(!stands(&t));
+    t.advance(59);
+    t.quiet().await;
+    t.advance(1);
+    t.reading(0, figures(FIRST, OLD), 2).await;
+    assert!(stands(&t));
 }

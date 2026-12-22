@@ -4,6 +4,9 @@ use super::*;
 use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "integration")]
+#[path = "logins.rs"]
+mod logins;
 #[path = "settling.rs"]
 mod settling;
 
@@ -265,7 +268,7 @@ fn worker(role: &str) -> Seat {
 
 fn worker_rules() -> Value {
     let mut rules = rules(json!([]));
-    rules["accounts"]["other"] = json!({"host":"second","user":"user","runtime":"claude"});
+    rules["accounts"]["other"] = json!({"host":"second","user":own(),"runtime":"claude"});
     rules["models"] = json!({"model-a":{"family":"gpt"},"model-b":{"family":"claude"}});
     let models = json!([{"model":"model-a","accounts":["login"]},
         {"model":"model-b","accounts":["other"]}]);
@@ -328,8 +331,7 @@ impl W {
 
     /// The bridge of the other host, with a `roles` of its own.
     async fn second(&self) -> (Running, Script) {
-        let mut opts = self.h.opts.clone();
-        opts.host = "second".into();
+        let mut opts = on(&self.h.opts, "second");
         opts.data_dir.push("second");
         let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));

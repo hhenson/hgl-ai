@@ -791,6 +791,7 @@ impl Bound {
         }
         let journal = dispatch::journal(bus, &seat::document(&self.name), &self.seen).await?;
         let owing = bindings::owing(&self.seen, host).last();
+        let barred = state.barred(&cfg, &seat::task(&self.seat), now).is_some();
         let mut i = 0;
         while let Some(d) = self.pending.get(i) {
             let msg = d.message.as_ref().unwrap();
@@ -801,7 +802,8 @@ impl Bound {
                 continue;
             }
             let last = work::ends_task(msg, &self.seat);
-            if last && owes {
+            // Only a note that ends the task runs no model.
+            if (last && owes) || (!last && barred) {
                 i += 1;
                 continue;
             }
@@ -922,10 +924,13 @@ impl Bound {
         let mut body = seat_event(&self.name, binding, &state.rules, "idle")?;
         body["activity"] = json!(self.activity.advertise());
         body["binding"] = json!({"number":binding["number"],"host":binding["host"]});
-        let hold = cfg
-            .ok()
-            .and_then(|cfg| state.holding(&cfg, &seat::task(&self.seat)));
         let queued = self.pending.len();
+        let task = seat::task(&self.seat);
+        let hold = cfg.as_ref().ok().and_then(|cfg| state.holding(cfg, &task));
+        let login = cfg
+            .as_ref()
+            .ok()
+            .and_then(|cfg| state.login_status(cfg, &task, queued, bus.hub.clock().now()));
         let status = if self.running.is_some() {
             body["turn"] = turn_event(&self.seen["turn"]);
             "busy"
@@ -938,6 +943,11 @@ impl Bound {
             body["held"] =
                 json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":queued});
             "held"
+        } else if let Some((status, held)) = login {
+            if !held.is_null() {
+                body["held"] = held;
+            }
+            status
         } else if list(&self.seen, "asks").iter().any(dispatch::waiting) {
             "waiting"
         } else {

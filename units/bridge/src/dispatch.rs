@@ -623,6 +623,16 @@ impl SeatRt {
         }) {
             body["held"] = json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":self.pending.len()});
             "held"
+        } else if let Some((status, held)) = state.login_status(
+            &self.cfg,
+            &Value::Null,
+            self.pending.len(),
+            bus.hub.clock().now(),
+        ) {
+            if !held.is_null() {
+                body["held"] = held;
+            }
+            status
         } else if waits_on(&record.value, &self.topics).await {
             "waiting"
         } else {
@@ -661,14 +671,19 @@ impl SeatRt {
                 return Ok(());
             };
             let msg = d.message.as_ref().unwrap();
+            let topic = topics::name(&self.cfg.name, msg)?;
             if state.holding(&self.cfg, &task(msg)).is_some()
+                || (topic.is_none()
+                    && state
+                        .barred(&self.cfg, &task(msg), bus.hub.clock().now())
+                        .is_some())
                 || (waits(&bus.senders, &own, msg) && !for_topic(bus, &self.cfg.name, msg).await?)
                 || publishing(&bus.senders, &own, &seat_journal, msg)
             {
                 i += 1;
                 continue;
             }
-            if let Some(topic) = topics::name(&self.cfg.name, msg)? {
+            if let Some(topic) = topic {
                 // The topic's writes take this record in their turn.
                 drop(doc);
                 match self.on_topic(bus, state, opts, turns, i, &topic).await? {
@@ -834,6 +849,7 @@ mod tests {
             hub: None,
             logins: Default::default(),
             file: None,
+            played: None,
         };
         let p = kit::testing::player::Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let old = p.connect("bridge.first");

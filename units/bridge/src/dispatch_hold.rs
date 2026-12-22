@@ -149,6 +149,27 @@ impl RunState {
     pub fn holding(&self, cfg: &SeatConfig, task: &Value) -> Option<&Hold> {
         self.holds.iter().find(|h| h.covers(cfg, task))
     }
+
+    /// Why no model may start for the seat now, whatever holds there are.
+    pub fn barred(&self, cfg: &SeatConfig, task: &Value, now: Time) -> Option<accounts::Bar> {
+        self.logins.bar(cfg, task, self, now)
+    }
+
+    /// The state of a seat with no turn whose login allows none, and what its
+    /// event says of why. A first reading that is still out is not shown.
+    pub fn login_status(
+        &self,
+        cfg: &SeatConfig,
+        task: &Value,
+        queued: usize,
+        now: Time,
+    ) -> Option<(&'static str, Value)> {
+        match self.barred(cfg, task, now)? {
+            accounts::Bar::Unread => None,
+            accounts::Bar::Spent(_) => Some(("limited", Value::Null)),
+            accounts::Bar::Not(why) => Some(("held", json!({"reason":why,"queued":queued}))),
+        }
+    }
 }
 
 impl Bridge {
@@ -227,6 +248,7 @@ mod tests {
             hub: None,
             logins: Default::default(),
             file: None,
+            played: None,
         };
         let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
             "models":{"model-a":{"family":"claude"}}});

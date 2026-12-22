@@ -150,7 +150,7 @@ pub(super) async fn start(
     let rules = hub.doc_watch(RULES).await?;
     let drain = Drain::load(&bus, &host).await?;
     let boot_stamp = utc_stamp(boot);
-    let state = RunState {
+    let mut state = RunState {
         retiring_docs: hub.doc_keys(dispatch::CONTROL).await?,
         stopped: drain
             .rows
@@ -166,6 +166,7 @@ pub(super) async fn start(
     let mut reports = accounts::Accounts::default();
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
     let accounts = reports.shown();
+    state.logins = accounts.clone();
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
@@ -621,6 +622,7 @@ mod tests {
             hub: None,
             logins: Default::default(),
             file: None,
+            played: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let bus = Bus {
@@ -830,6 +832,7 @@ mod tests {
             hub: None,
             logins: Default::default(),
             file: None,
+            played: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let bus = Bus {
@@ -1075,6 +1078,7 @@ mod tests {
             hub: None,
             logins: Default::default(),
             file: None,
+            played: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let hub = p.connect(&p.identity("bridge"));
