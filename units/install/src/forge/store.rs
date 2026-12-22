@@ -5,9 +5,16 @@ use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+pub(super) fn stream_of(unit: &str) -> String {
+    format!("KV_{}", bucket(unit))
+}
+
 pub(super) fn required_streams() -> Result<Vec<String>> {
-    let layout = crate::hub::contracts()?;
-    Ok(layout
+    Ok(streams(&crate::hub::contracts()?))
+}
+
+pub(super) fn streams(layout: &hgl_ai_kit::testing::layout::Layout) -> Vec<String> {
+    layout
         .streams
         .iter()
         .map(|s| s.name.clone())
@@ -17,9 +24,9 @@ pub(super) fn required_streams() -> Result<Vec<String>> {
                 .units
                 .iter()
                 .filter(|u| u.identity.is_some())
-                .map(|u| format!("KV_{}", bucket(&u.unit))),
+                .map(|u| stream_of(&u.unit)),
         )
-        .collect())
+        .collect()
 }
 
 /// Record the logical size of every regular file, regardless of compression or sparse blocks.

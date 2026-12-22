@@ -43,9 +43,17 @@ pub const APPLICATIONS: &[&str] = &[
     "deploy-agent",
 ];
 
+/// Identities with a key and no service here. Forgejo runs the receiver as a
+/// Git hook, under its own login, so its key goes there (`install landing`).
+pub const KEYS_ONLY: &[&str] = &["receiver"];
+
 pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, String)>> {
     let mut out = vec![("operator".into(), layout.operator.clone())];
-    for &role in APPLICATIONS {
+    // Contracts from before such an identity give it no key.
+    let keys_only = KEYS_ONLY
+        .iter()
+        .filter(|name| layout.units.iter().any(|u| u.unit == **name));
+    for &role in APPLICATIONS.iter().chain(keys_only) {
         let account = if role == "deploy-agent" {
             "deploy"
         } else {
@@ -231,8 +239,44 @@ fn stream_limits(cfg: &Config) -> bool {
         && !cfg.sealed
 }
 
-pub async fn provision(js: &jetstream::Context, layout: &Layout, apply: bool) -> Result<()> {
-    if apply {
+/// What `provision` may do about a stream or bucket that is not there.
+pub enum Missing<'a> {
+    /// The first installation makes all of them.
+    Create,
+    Refuse,
+    /// The named units are new in the contracts. An apply makes their buckets.
+    Allow(&'a BTreeSet<String>),
+    /// Make the buckets of these units alone.
+    Add(&'a BTreeSet<String>),
+}
+
+fn absent(e: &jetstream::context::GetStreamError) -> bool {
+    use jetstream::context::GetStreamErrorKind as K;
+    matches!(e.kind(), K::JetStream(e) if e.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND)
+}
+
+/// The bucket of a unit as `Layout::apply` makes it. That call also brings
+/// every other stream to the layout, which an established hub must not get.
+async fn add_bucket(js: &jetstream::Context, unit: &str) -> Result<()> {
+    js.create_key_value(jetstream::kv::Config {
+        bucket: nats::bucket(unit),
+        history: nats::HISTORY,
+        max_value_size: nats::MAX_DOC_BYTES as i32,
+        storage: StorageType::File,
+        ..Default::default()
+    })
+    .await
+    .with_context(|| format!("cannot make the bucket of {unit}"))?;
+    report!("made the empty bucket of the new identity {unit}");
+    Ok(())
+}
+
+pub async fn provision(
+    js: &jetstream::Context,
+    layout: &Layout,
+    missing: Missing<'_>,
+) -> Result<()> {
+    if matches!(missing, Missing::Create) {
         let mut made = 0;
         layout
             .apply(js, |_| made += 1)
@@ -274,7 +318,20 @@ pub async fn provision(js: &jetstream::Context, layout: &Layout, apply: bool) ->
         "reply stream drift"
     );
     for u in layout.units.iter().filter(|u| u.identity.is_some()) {
-        let kv = js.get_key_value(nats::bucket(&u.unit)).await?;
+        let bucket = nats::bucket(&u.unit);
+        if let Missing::Allow(new) | Missing::Add(new) = &missing
+            && new.contains(&u.unit)
+            && let Err(e) = js.get_stream(format!("KV_{bucket}")).await
+        {
+            if !absent(&e) {
+                return Err(e.into());
+            }
+            if matches!(missing, Missing::Allow(_)) {
+                continue;
+            }
+            add_bucket(js, &u.unit).await?;
+        }
+        let kv = js.get_key_value(bucket).await?;
         let cfg = &kv.stream.cached_info().config;
         ensure!(
             cfg.storage == StorageType::File

@@ -22,9 +22,18 @@ fn valid_escapes(value: &str) -> bool {
     })
 }
 
-pub(crate) fn check_established(store: &Path) -> Result<()> {
+/// `new` names the units whose bucket this installation has yet to make.
+pub(crate) fn check_established(
+    store: &Path,
+    layout: &hgl_ai_kit::testing::layout::Layout,
+    new: &std::collections::BTreeSet<String>,
+) -> Result<()> {
     let root = store.join("jetstream/HUB/streams");
-    for stream in store::required_streams()? {
+    let new: Vec<_> = new.iter().map(|u| store::stream_of(u)).collect();
+    for stream in store::streams(layout) {
+        if new.contains(&stream) {
+            continue;
+        }
         for file in ["meta.inf", "meta.sum"] {
             ensure!(
                 root.join(&stream)

@@ -13,7 +13,7 @@ use hgl_ai_kit::{
 
 use crate::{
     Mode, Profile,
-    hub::{self, Keys},
+    hub::{self, Keys, Missing},
     managed::Managed,
 };
 
@@ -286,8 +286,45 @@ impl Retirement {
     }
 }
 
+// Units that the contracts added after this hub was set up. The record
+// outlives the config change, so an interrupted run can still make their
+// buckets. A bucket of any other unit that is missing is lost state.
+const ADDING: &str = "adding";
+
+fn adding(
+    managed: &Managed,
+    root: &Path,
+    layout: &Layout,
+    admin: &str,
+    old: &str,
+) -> Result<(std::collections::BTreeSet<String>, Option<String>)> {
+    let record = managed.read(&root.join(ADDING))?;
+    let mut new = std::collections::BTreeSet::new();
+    if let Some(text) = &record {
+        let mut lines = text.lines();
+        ensure!(lines.next() == Some(admin), "foreign record of new identities");
+        new.extend(lines.map(str::to_owned));
+    }
+    let conf =
+        crate::conf::parse(old).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+    let accounts = conf.get("accounts").context("missing accounts")?;
+    let units = layout.units.iter().filter(|u| u.identity.is_some());
+    for u in units.clone() {
+        if !accounts.entries().iter().any(|(name, _)| *name == u.unit) {
+            new.insert(u.unit.clone());
+        }
+    }
+    ensure!(
+        new.iter().all(|n| units.clone().any(|u| u.unit == *n)),
+        "an earlier run began to add an identity that these contracts lack, finish it with the installer that began it"
+    );
+    Ok((new, record))
+}
+
 struct Plan {
     initializing: bool,
+    adding: std::collections::BTreeSet<String>,
+    added: Option<String>,
     retiring: Vec<Retirement>,
     keys: Keys,
     conf: String,
@@ -377,6 +414,7 @@ impl Plan {
         } else {
             false
         };
+        let (mut new, mut added) = Default::default();
         if let Some(conf) = &old {
             let disk = hub::checked_name(conf)?;
             let names = journal
@@ -392,6 +430,9 @@ impl Plan {
                 },
                 "untracked disk generation"
             );
+            if !initializing {
+                (new, added) = adding(managed, root, layout, &admin.public_key(), conf)?;
+            }
             ensure!(
                 conf.contains(&format!(
                     r#"nkey: "{}" }}  # administrator"#,
@@ -419,7 +460,7 @@ impl Plan {
             }
             managed.check_store(root)?;
             if !initializing {
-                crate::forge::check_established(&store)?;
+                crate::forge::check_established(&store, layout, &new)?;
             }
         }
         if regular(&root.join("nats.pid"), p.uid)? {
@@ -610,6 +651,8 @@ impl Plan {
         }
         Ok(Self {
             initializing,
+            adding: new,
+            added,
             retiring,
             keys,
             conf,
@@ -687,6 +730,15 @@ impl Plan {
                 managed.write(path, data, None)?;
             }
         }
+        if !self.adding.is_empty() {
+            let mut record = self.keys.admin.public_key();
+            for unit in &self.adding {
+                record = record + "\n" + unit;
+            }
+            if self.added.as_ref() != Some(&record) {
+                managed.write(&root.join(ADDING), &record, self.added.as_deref())?;
+            }
+        }
         if self.config_changed {
             let intent = self.intent(running)?;
             managed.write(&root.join("generation"), &intent, self.journal.as_deref())?;
@@ -723,7 +775,10 @@ async fn check_removals(plan: &Plan, js: &async_nats::jetstream::Context) -> Res
 }
 
 pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
-    let layout = hub::contracts()?;
+    run_with(p, host, mode, hub::contracts()?).await
+}
+
+async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) -> Result<()> {
     let paths = Paths::open(p)?;
     let lock = paths.managed.dir(&paths.root)?;
     let lock =
@@ -737,7 +792,7 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
         let (running, js) = plan.keys.admin(&host.url()).await?;
         plan.accepts(&running)?;
         if !plan.initializing {
-            hub::provision(&js, &layout, false).await?;
+            hub::provision(&js, &layout, Missing::Allow(&plan.adding)).await?;
         }
         if running != name {
             check_removals(&plan, &js).await?;
@@ -762,6 +817,9 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
         plan.config_changed,
         !current
     );
+    for unit in &plan.adding {
+        report!("new identity {unit}: gets its own key and an empty bucket, existing keys and data stay");
+    }
     report!("applications stopped (including bridge, builder and tester), pending configuration");
     report!("#2479 pending: all units can read all events, notes and identified buckets");
     match mode {
@@ -803,7 +861,8 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
                     && plan.files.is_empty()
                     && !plan.config_changed
                     && current
-                    && !plan.initializing,
+                    && !plan.initializing
+                    && plan.adding.is_empty(),
                 "service drift"
             );
             if mode == Mode::RecoverRemoval {
@@ -844,9 +903,19 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
         paths.managed.write(&journal, &name, Some(&recorded))?;
     }
     paths.managed.check_store(&paths.root)?;
-    hub::provision(&js, &layout, mode == Mode::Apply && plan.initializing).await?;
+    let missing = match mode {
+        Mode::Apply if plan.initializing => Missing::Create,
+        Mode::Apply => Missing::Add(&plan.adding),
+        _ => Missing::Refuse,
+    };
+    hub::provision(&js, &layout, missing).await?;
+    if plan.added.is_some() || !plan.adding.is_empty() {
+        crate::forge::check_established(&paths.root.join("store"), &layout, &Default::default())?;
+        paths.managed.remove_temp(&paths.root.join(ADDING))?;
+        lock.sync_all()?;
+    }
     if plan.initializing {
-        crate::forge::check_established(&paths.root.join("store"))?;
+        crate::forge::check_established(&paths.root.join("store"), &layout, &Default::default())?;
         paths
             .managed
             .remove_temp(&paths.root.join("initializing"))?;
