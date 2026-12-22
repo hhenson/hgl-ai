@@ -857,6 +857,7 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels: &s.hold_labels,
             unit: &unit,
             work: &j.work,
             revoked: &|_, _| false,
@@ -1018,6 +1019,7 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels: &s.hold_labels,
             unit,
             work: &judged.work,
             revoked: &|_, _| false,
@@ -1093,6 +1095,10 @@ impl Lander {
                     UNPROVEN.into()
                 }
             };
+            // What the forge showed for this attempt alone, such as a hold.
+            if let Some(unmet) = e.downcast_ref::<Unmet>().filter(|u| u.is_on(7)) {
+                judged.standing.replace(7, unmet.clone().into());
+            }
             let body = judged.unproven(ask, place, &why)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
