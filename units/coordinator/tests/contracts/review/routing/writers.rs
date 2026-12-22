@@ -294,7 +294,12 @@ async fn paired_implementor_stamps_must_agree_in_either_order_after_reload() {
 async fn writer_envelopes_match_the_owing_turn_after_reload() {
     for index in 0..3 {
         for stamp in ["matching", "role", "account", "model"] {
-            for (reverse, legacy) in [(false, false), (true, false), (false, true)] {
+            for (reverse, legacy, archive) in [
+                (false, false, true),
+                (true, false, true),
+                (false, true, false),
+                (false, true, true),
+            ] {
                 let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
                 let answering = p.answer_requests(&unit).await;
                 let mut turns = replayed_writer("done-exact");
@@ -317,7 +322,7 @@ async fn writer_envelopes_match_the_owing_turn_after_reload() {
                     for m in &unstamped {
                         play(&ctx, m).await;
                     }
-                    slice_two(&p, &ctx, true).await;
+                    slice_two(&p, &ctx, archive).await;
                     for m in &mut turns {
                         inject(&p, m);
                     }
@@ -337,7 +342,7 @@ async fn writer_envelopes_match_the_owing_turn_after_reload() {
                 assert_eq!(
                     choice.is_ok(),
                     valid,
-                    "{index} {stamp} {reverse} {legacy}: {choice:?}"
+                    "{index} {stamp} {reverse} {legacy} {archive}: {choice:?}"
                 );
                 assert_eq!(asks(&p).len(), usize::from(valid));
                 assert!(answering.findings().is_empty());
