@@ -1,5 +1,5 @@
 //! Current open records at startup and an explicit read of one issue or PR.
-use super::{Delivery, ForgejoForge, Ingress, record, risk, sync::Origin};
+use super::{Delivery, ForgejoForge, Ingress, record, risk, sync::Origin, tiers};
 use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
 use axum::http::StatusCode;
 use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Reply, Unit, WayOutcome};
@@ -18,11 +18,16 @@ impl Unit for Reader {
         let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
         checks.push(self.0.risk.check());
         checks.push(self.0.pulls.check());
+        checks.push(self.0.tiers.check());
         checks
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> hgl_ai_kit::Handled {
-        super::ready::handle(&self.0, ctx.hub.as_ref(), msg).await
+        let hub = ctx.hub.as_ref();
+        if msg.env.kind == tiers::SUBJECT {
+            return tiers::handle(&self.0, hub, msg).await;
+        }
+        super::ready::handle(&self.0, hub, msg).await
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {

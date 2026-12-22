@@ -47,8 +47,8 @@ writer_id = 7
 The branch and issue must each be unique within the repository. A path
 ending in `/` allows a directory tree. Any other path names one file.
 Use the numeric ID of the dedicated forge writer. Its token needs to read
-its own identity, repository data and Git objects, and create pull
-requests. The adaptor makes no Git pushes.
+its own identity, repository data and Git objects, create pull
+requests and set labels. The adaptor makes no Git pushes.
 
 An implementor Ready from that bridge must name the task and exact live
 head. A structured seat must be the task's `impl` worker.
@@ -256,6 +256,31 @@ every_s = 300  # an open PR is read again after this
 ```
 
 Both work like those of `[forge.risk]` below. The health check `read` shows them.
+
+## Tier label
+
+The lander needs a `tier-N` label on the pull request. The coordinator computes
+the tier and names it as `tier` in its applied `candidate` decision
+(`evt.coordinator.decision`, #3382). The adaptor saves the newest decision of each
+PR in `doc.forge.tier.*`, and one worker adds `tier-N` to the PR on the forge if
+no tier label as high is there. It removes none: the highest governs. A decision
+that comes again writes nothing.
+
+Nothing is written where the task has no `[[forge.ready]]` row or its verified
+binding is with another PR, so nothing in a repository that v3 only follows, or
+where the PR is closed or its live head is no longer the decision's.
+
+`tier-1`, `tier-2` and `tier-3` must be defined in the repository, and the token
+must be able to set labels. Forgejo skips an undefined name without an error, so
+the answer is checked. While a label could not be written, the health check `tier`
+names the PR and the reason, and it is tried again. Other events do not wait.
+
+```toml
+[forge.tier]
+retry_s = 30   # the wait after a label that could not be written
+```
+
+It works like `[forge.risk]` below. The health check `tier` shows it.
 
 ## Risk evidence
 

@@ -8,6 +8,7 @@ provides = [
   "receiver-answer.v1", "receiver-refusal.v1"
 ]
 consumes = [
-  "evt.roles.ready.v1", "landing-attempt.v1", "receiver-question.v1"
+  "evt.roles.ready.v1", "evt.coordinator.decision.v2",
+  "landing-attempt.v1", "receiver-question.v1"
 ]
 commands = []

@@ -35,7 +35,14 @@ fn main() -> io::Result<()> {
     let mut out =
         fs::File::create(Path::new(&env::var_os("OUT_DIR").unwrap()).join("examples.rs"))?;
     writeln!(out, "&[")?;
-    for owner in ["common", "forge", "lander", "roles"] {
+    for owner in [
+        "bridge",
+        "common",
+        "coordinator",
+        "forge",
+        "lander",
+        "roles",
+    ] {
         let dir = root.join(owner);
         println!("cargo:rerun-if-changed={}", dir.display());
         collect(root, &dir, &mut out)?;
