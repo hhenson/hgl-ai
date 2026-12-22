@@ -1079,7 +1079,9 @@ async fn running_services_stay_only_if_the_hub_need_not_change() -> Result<()> {
     run_with(&p, &manager, Mode::Apply, before("receiver")?).await?;
 
     // The hub's own files give the profile that made it.
-    let mut found = profile(&p.home)?;
+    let (generation, mut found) = profile(&p.home)?;
+    let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
+    assert_eq!(generation, hub::checked_name(&conf)?);
     found.account = p.account.clone();
     assert_eq!(toml::to_string(&found)?, toml::to_string(&p)?);
     assert!(profile(dir.path()).is_err());

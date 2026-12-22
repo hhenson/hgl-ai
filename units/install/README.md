@@ -192,21 +192,33 @@ unsupported. The bridge owns admission for each real binding (#2684).
 ## First landing
 
 `install landing FILE`, run as root, is the owner's one step for v3's first
-landing (#2426, #3266). It works on a hub that already runs. It checks
-everything first and changes nothing until every check passes. Then it:
+landing (#2426, #3266). It works on a hub that already runs. All checks come
+first, and a refusal there has changed nothing. Then, in this order:
 
-1. installs the landing rules and the receiver program, both owned by root;
-2. applies the hub's plan, which gives `receiver` its key and empty bucket;
-3. stages the named services, starts the lander first and waits for each
-   one's health report;
-4. gives the forge's user the receiver's key and settings and installs the
-   two Git hooks (#3248, #3255), `reference-transaction` last.
+1. The landing rules and the receiver program, owned by root.
+2. A snapshot of the hub and of the forge's database, taken by the installer
+   that made the hub. Then the hub's upgrade, which gives `receiver` its key
+   and empty bucket. Then a snapshot by this installer. The hub stops for a
+   moment for each.
+3. On the forge: a user for the lander and one for the adaptor, what each may do
+   in the named repositories, their tokens, the webhook and its secret.
+4. The services are staged.
+5. The receiver's key, settings and two Git hooks (#3248, #3255). Before that the
+   receiver is asked, in a trial, about a push to a branch and one to `main` by
+   each user who may push `main` today. If it would stop one, nothing changes.
+   Only after the hooks may the v3 lander push `main`.
+6. The services start, the lander first. Each must report its health.
 
-It says what it did, or why it refused. It can run again: what is there stays,
-and a differing file of root's or another program's hook is refused. It reads
-and writes no file of v2. Root itself writes only step 1. The rest runs as the
-v3 service user or as the forge's user, and the key passes between them on a
-pipe.
+It says what it made and where, never a secret. Run again, it makes only what is
+missing. It replaces no other user, file or hook. It reads and writes no file of
+v2, and asks nothing. Root itself writes steps 1 and 2. The rest runs as the v3
+service user or as the forge's user, and secrets pass between them on pipes.
+
+`install landing FILE --undo` first takes the lander's right to push `main`
+away, then the hooks. Users, tokens, webhook and services stay. If the forge
+does not answer, the hooks stay too. To take them off by hand, stop the v3
+lander, remove `hooks/reference-transaction` in the repository's directory and
+then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
 
 ```toml
 account = "v3"                      # the v3 service login
@@ -218,34 +230,56 @@ step_wait = "10m"                   # the default, for each step
 path = "/reviewed/landing.toml"
 sha256 = "..."
 
-[program.lander]                    # as for `install stage`; also rules, forge, ...
+[snapshot]
+dir = "/backup/v3"                  # root's own, better on another disk
+[snapshot.installer]                # the one that made the running hub
+path = "/reviewed/before/hgl-ai-install"
+sha256 = "..."
+
+[forge]
+admin_token = "/srv/forge/admin.token" # an administrator's, 0600, the forge user's
+adaptor = "v3-forge"                # the default: the adaptor's user
+
+[program.lander]                    # as for `install stage`
 path = "/reviewed/hgl-ai-lander"
 sha256 = "..."
 manifest = "/reviewed/lander/unit.toml"
-[program.lander.settings]
+[program.lander.settings.forge]
+url = "https://forge.example/{repo}.git"
+credential = "~/secrets/lander.auth" # made here
+
+[program.forge]                     # and [program.rules], ...
+path = "/reviewed/hgl-ai-forge"
+sha256 = "..."
+manifest = "/reviewed/forge/unit.toml"
+[program.forge.settings]
+secret_file = "~/secrets/hook.secret" # made here
+token_file = "~/secrets/forge.token"  # made here
+# url, events, api_base, owner, repositories, ... as units/forge has them
 
 [receiver]
 path = "/reviewed/hgl-ai-forge"
 sha256 = "..."
 lander = "v3-lander"                # the v3 lander's own user on the forge
-repositories = ["owner/name"]
+repositories = ["owner/name"]       # where v3 lands: one first, more later
 service = "forgejo.service"         # the default
 # root, database and state come from the forge's settings unless given
 [receiver.settings]                 # further [receiver] settings, such as waits
 ```
 
-Needed first: the lander's own forge user, and every token and credential file
-that the settings name. The command makes none and lists what is missing. The
-lander's user must not be the one that v2 lands with: the receiver refuses
-its pushes to `main` that carry no mark.
-
-If the hub no longer holds its first event, the lander is not started
-(14 days, #2426). The lander itself records when `EVT` was made; this command
-cannot check that yet (#3270).
-
-To switch the receiver off, remove `hooks/reference-transaction` in the
-repository's directory, then `hooks/pre-receive.d/receiver`. Forgejo on SQLite
-only.
+- **Rights.** Both users are restricted: they see only the repositories they are
+  given. The lander's token may only write repositories. The adaptor's may only
+  read, unless `[[forge.ready]]` has rows. To change a token's rights remove its
+  file and run the command again. Remove the old token on the forge.
+- **Needed first.** The administrator's token file, `main` protected with named
+  users, webhooks to loopback allowed on the forge, and any other credential that
+  the settings name, such as the mirror's. What is missing is named.
+- **v2.** The list of users who may push `main` gets one more name. v2's own check
+  of that list expects its lander alone and reports the difference, and its
+  `forge provision` takes the name away again.
+- **Limits.** Forgejo on SQLite only. The lander is not started if the hub no longer
+  holds its first event (14 days, #2426). The lander records when `EVT` was made;
+  this command cannot check that yet (#3270).
 
 ## Host changes
 

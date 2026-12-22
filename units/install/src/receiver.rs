@@ -7,7 +7,7 @@ use crate::{
     managed::Managed,
     sys::{Cmd, RealSystem, System},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     Hub, UtcClock,
     hub::{cred::Credential, nats::NatsHub, new_id},
@@ -48,12 +48,16 @@ pub struct Request {
     pub settings: toml::Table,
     /// The receiver's key. Without it nothing is changed.
     pub credential: Option<String>,
+    /// Take the hooks off instead.
+    pub undo: bool,
 }
 
 struct Repository {
     name: String,
     id: u64,
     dir: PathBuf,
+    /// The users that the forge lets push main today, without v3's lander.
+    allowed: Vec<u64>,
 }
 
 struct Facts {
@@ -133,44 +137,106 @@ impl Request {
         self.state.join("receiver.toml")
     }
 
-    fn receive(&self, file: &Path, state: &Path, words: &[&str]) -> Result<String> {
+    fn receiver(&self, file: &Path, state: &Path, words: &[&str]) -> Result<Cmd> {
         let path = |p: &Path| -> Result<String> { Ok(p.to_str().context("bad path")?.to_owned()) };
-        let out = RealSystem.run(
-            &Cmd::new(path(&self.program)?)
-                .args(["receive", "--config"])
-                .arg(path(file)?)
-                .arg("--state")
-                .arg(path(state)?)
-                .args(["--push", "1"])
-                .args(words.iter().copied())
-                .bounded_output(1 << 20),
-        )?;
+        Ok(Cmd::new(path(&self.program)?)
+            .args(["receive", "--config"])
+            .arg(path(file)?)
+            .arg("--state")
+            .arg(path(state)?)
+            .args(["--push", "1"])
+            .args(words.iter().copied())
+            .bounded_output(1 << 20))
+    }
+
+    fn receive(&self, file: &Path, state: &Path, words: &[&str]) -> Result<String> {
+        let out = RealSystem.run(&self.receiver(file, state, words)?)?;
         ensure!(out.ok(), "the receiver refused `{}`", words.join(" "));
         Ok(out.stdout)
     }
 
+    /// Ask the receiver about pushes that nobody makes, as Git would. Its
+    /// answers use the state directory of the trial, and no ref moves.
+    fn try_pushes(&self, file: &Path, state: &Path, facts: &Facts) -> Result<()> {
+        for repo in &facts.repositories {
+            let dir = repo.dir.to_str().context("bad path")?;
+            let main = format!("refs/heads/{}", self.main());
+            let git = Cmd::new("git").args(["--git-dir", dir, "rev-parse", "--verify", &main]);
+            let out = RealSystem.run(&git)?;
+            ensure!(out.ok(), "{} has no {}", repo.name, self.main());
+            let head = out.stdout.trim();
+            self.receive(file, state, &["init", &repo.id.to_string()])?;
+            let ask = |user: u64, push: &str, phase: &str| -> Result<bool> {
+                let cmd = self
+                    .receiver(file, state, &[phase])?
+                    .env("GIT_DIR", dir)
+                    .env("GITEA_REPO_ID", repo.id.to_string())
+                    .env("GITEA_PUSHER_ID", user.to_string())
+                    .secret(format!("{push}\n"));
+                Ok(RealSystem.run(&cmd)?.ok())
+            };
+            let branch = format!(
+                "{} {head} refs/heads/hgl-v3-{}",
+                "0".repeat(head.len()),
+                new_id()
+            );
+            let to_main = format!("{head} {head} {main}");
+            for user in &repo.allowed {
+                for (push, what) in [(&branch, "a branch"), (&to_main, "main")] {
+                    for phase in ["pre-receive", "prepared", "aborted"] {
+                        ensure!(
+                            ask(*user, push, phase)?,
+                            "the receiver would stop an ordinary push to {what} of {} by \
+                             forge user number {user}",
+                            repo.name
+                        );
+                    }
+                }
+            }
+            ensure!(
+                !ask(facts.lander, &to_main, "pre-receive")?,
+                "the receiver would let the v3 lander push {} without a mark",
+                repo.name
+            );
+            report!(
+                "{}: the receiver lets today's {} user(s) of {} push as before",
+                repo.name,
+                repo.allowed.len(),
+                self.main()
+            );
+        }
+        Ok(())
+    }
+
+    fn main(&self) -> &str {
+        let main = self.settings.get("main").and_then(|v| v.as_str());
+        main.unwrap_or("main")
+    }
+
     /// The receiver reads the settings itself, in an empty state directory:
     /// with bad ones and no earlier good ones it refuses every push to main.
-    fn try_settings(&self, text: &str, tables: i64) -> Result<()> {
+    fn try_settings(&self, text: &str, facts: &Facts) -> Result<()> {
+        let tables = facts.tables;
         let dir = std::env::temp_dir().join(format!("hgl-receiver-{}", new_id()));
         drop(files::directory(&dir, true)?);
         let shown = (|| {
             let file = dir.join("receiver.toml");
             private(&file)?.write_all(text.as_bytes())?;
-            self.receive(&file, &dir, &["show"])
+            let shown = self
+                .receive(&file, &dir, &["show"])
+                .context("the receiver does not take the settings that it would get")?;
+            let shown: serde_json::Value = serde_json::from_str(&shown)
+                .map_err(|_| anyhow::anyhow!("the receiver showed no settings"))?;
+            ensure!(
+                shown["schema"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|v| v.as_i64() == Some(tables))),
+                "the forge's tables are version {tables}, which this receiver cannot read"
+            );
+            self.try_pushes(&file, &dir, facts)
         })();
         fs::remove_dir_all(&dir)?;
-        let shown: serde_json::Value = serde_json::from_str(
-            &shown.context("the receiver does not take the settings that it would get")?,
-        )
-        .map_err(|_| anyhow::anyhow!("the receiver showed no settings"))?;
-        ensure!(
-            shown["schema"]
-                .as_array()
-                .is_some_and(|all| all.iter().any(|v| v.as_i64() == Some(tables))),
-            "the forge's tables are version {tables}, which this receiver cannot read"
-        );
-        Ok(())
+        shown
     }
 
     fn facts(&self) -> Result<Facts> {
@@ -198,19 +264,20 @@ impl Request {
                 "select id, is_active, prohibit_login from user where lower_name = '{}'",
                 self.lander.to_lowercase()
             ),
-        )?)
-        .with_context(|| {
-            format!(
-                "the forge has no user {}. The v3 lander needs one of its own",
-                self.lander
-            )
-        })?;
-        ensure!(
-            user.get(1..) == Some(&["1".to_owned(), "0".to_owned()]),
-            "the forge user {} cannot sign in",
-            self.lander
-        );
-        let lander: u64 = user[0].parse()?;
+        )?);
+        let lander = match user {
+            Some(user) => {
+                ensure!(
+                    user.get(1..) == Some(&["1".to_owned(), "0".to_owned()]),
+                    "the forge user {} cannot sign in",
+                    self.lander
+                );
+                user[0].parse()?
+            }
+            // It is made after the checks. No user has this number.
+            None if self.credential.is_none() => u64::from(u32::MAX),
+            None => bail!("the forge has no user {}", self.lander),
+        };
         let mut repositories = Vec::new();
         for name in &self.repositories {
             ensure!(valid_repository(name), "invalid repository name {name:?}");
@@ -236,7 +303,7 @@ impl Request {
             );
             let main = fs::read_to_string(dir.join("hooks/pre-receive"));
             ensure!(
-                main.is_ok_and(|t| t.contains("pre-receive.d")),
+                main.is_ok_and(|t| t.contains("/hooks/${hookname}.d/")),
                 "{name} has no Forgejo hooks, so the receiver would not run"
             );
             for (hook, _) in HOOKS {
@@ -259,10 +326,32 @@ impl Request {
                     self.lander
                 );
             }
+            ensure!(
+                self.main()
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)),
+                "invalid main branch"
+            );
+            let allowed = one(sql(
+                &self.database,
+                &format!(
+                    "select whitelist_user_i_ds from protected_branch where repo_id = {id} \
+                     and branch_name = '{}' and can_push = 1 and enable_whitelist = 1",
+                    self.main()
+                ),
+            )?)
+            .and_then(|r| serde_json::from_str::<Vec<u64>>(r.first()?).ok())
+            .with_context(|| {
+                format!(
+                    "the forge names no users who may push {} of {name}",
+                    self.main()
+                )
+            })?;
             repositories.push(Repository {
                 name: name.clone(),
                 id,
                 dir,
+                allowed: allowed.into_iter().filter(|n| *n != lander).collect(),
             });
         }
         Ok(Facts {
@@ -342,10 +431,39 @@ fn put_hook(path: &Path, text: &str) -> Result<()> {
     done
 }
 
+/// The transaction's hook goes first: then no push meets half of the pair.
+fn undo(r: &Request, facts: &Facts) -> Result<()> {
+    for repo in &facts.repositories {
+        let mut removed = false;
+        for (hook, _) in HOOKS.iter().rev() {
+            let path = repo.dir.join("hooks").join(hook);
+            if r.old_hook(&path)?.is_some() {
+                fs::remove_file(&path)?;
+                fs::File::open(path.parent().unwrap())?.sync_all()?;
+                removed = true;
+            }
+        }
+        // Main moves without the receiver from here on. With the old record it
+        // would refuse every later push, once the hooks are back.
+        if r.state.join(format!("{}.id", repo.id)).exists() {
+            r.receive(&r.file(), &r.state, &["renew", &repo.id.to_string()])?;
+        }
+        report!(
+            "{}: the receiver hook is {}",
+            repo.name,
+            if removed { "off" } else { "not there" }
+        );
+    }
+    Ok(())
+}
+
 pub async fn run(r: &Request) -> Result<()> {
     let facts = r.facts()?;
+    if r.undo {
+        return undo(r, &facts);
+    }
     let config = r.config(facts.lander)?;
-    r.try_settings(&config, facts.tables)?;
+    r.try_settings(&config, &facts)?;
     let Some(key) = &r.credential else {
         for repo in &facts.repositories {
             report!("{} is ready for the receiver", repo.name);
@@ -412,7 +530,13 @@ mod fixtures {
 grep -q unknown "$3" && exit 1
 case $8 in
   show) echo '{"schema":[305]}' ;;
-  init) echo "$9" >>"$5/inits"; : >"$5/$9.id" ;;
+  init|renew) echo "$8 $9" >>"$5/ids"; : >"$5/$9.id" ;;
+  pre-receive|prepared|aborted)
+    read -r old new ref
+    [ -d "$GIT_DIR/objects" ] && [ "$new" != "$old" -o "$ref" = refs/heads/main ] || exit 2
+    grep -q "stops = $GITEA_PUSHER_ID" "$3" && exit 1
+    [ "$ref" = refs/heads/main ] && grep -q "^lander = $GITEA_PUSHER_ID$" "$3" && exit 1
+    exit 0 ;;
   *) exit 2 ;;
 esac
 "#;
@@ -443,14 +567,45 @@ esac
                    (4, 'gone', 0, 0);
                  create table repository (id integer, owner_id integer, lower_name text);
                  insert into repository values (11, 1, 'one'), (12, 1, 'two');
+                 create table protected_branch (repo_id integer, branch_name text,
+                   can_push integer, enable_whitelist integer, whitelist_user_i_ds text);
+                 insert into protected_branch values (11, 'main', 1, 1, '[2,3]'),
+                   (12, 'main', 1, 1, '[2]');
                  create table action (act_user_id integer, repo_id integer, op_type integer,
                    ref_name text);
                  insert into action values (2, 11, 5, 'refs/heads/main');",
             );
             for name in ["one", "two"] {
-                let hooks = at(&format!("repos/o/{name}.git/hooks"));
+                let repo = at(&format!("repos/o/{name}.git"));
+                let git = |args: &[&str]| {
+                    let out = std::process::Command::new("git")
+                        .env("GIT_DIR", &repo)
+                        .envs(["AUTHOR", "COMMITTER"].iter().flat_map(|who| {
+                            [
+                                ("NAME", "a"),
+                                ("EMAIL", "a@x"),
+                                ("DATE", "1700000000 +0000"),
+                            ]
+                            .map(|(k, v)| (format!("GIT_{who}_{k}"), v))
+                        }))
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "{args:?}");
+                    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+                };
+                fs::create_dir_all(&repo).unwrap();
+                git(&["init", "--quiet", "--bare", "--template="]);
+                let tree = git(&["hash-object", "-w", "-t", "tree", "/dev/null"]);
+                let first = git(&["commit-tree", "-m", "first", &tree]);
+                git(&["update-ref", "refs/heads/main", &first]);
+                let hooks = repo.join("hooks");
                 fs::create_dir_all(hooks.join("pre-receive.d")).unwrap();
-                fs::write(hooks.join("pre-receive"), "run hooks/pre-receive.d").unwrap();
+                fs::write(
+                    hooks.join("pre-receive"),
+                    "for hook in ${GIT_DIR}/hooks/${hookname}.d/*; do",
+                )
+                .unwrap();
                 fs::write(hooks.join("pre-receive.d/gitea"), "forge").unwrap();
             }
             let program = at("receiver");
@@ -468,6 +623,7 @@ esac
                 landing: "/etc/hgl-v3/landing.toml".into(),
                 settings: toml::from_str("hub_wait = \"5s\"").unwrap(),
                 credential: None,
+                undo: false,
             };
             Self { dir, request }
         }
@@ -484,7 +640,10 @@ esac
                 for entry in fs::read_dir(dir).unwrap() {
                     let path = entry.unwrap().path();
                     if path.is_dir() {
-                        dirs.push(path);
+                        // Git's own objects never change here.
+                        if !path.ends_with("objects") {
+                            dirs.push(path);
+                        }
                     } else if !path.ends_with("f.db") {
                         let mode = path.metadata().unwrap().mode() & 0o777;
                         out.push((path.clone(), fs::read_to_string(&path).unwrap(), mode));
@@ -527,7 +686,7 @@ esac
         };
         assert_eq!(file("receiver.key").1, key);
         assert_eq!(file("receiver.key").2, 0o600);
-        assert_eq!(file("inits").1, "11\n12\n");
+        assert_eq!(file("ids").1, "init 11\ninit 12\n");
         let config: toml::Table = toml::from_str(&file("receiver.toml").1).unwrap();
         let config = &config["receiver"];
         assert_eq!(config["lander"].as_integer(), Some(3));
@@ -557,6 +716,24 @@ esac
         assert!(text.contains("receiver-2"));
         let kept = fs::read_to_string(forge.hook("pre-receive.d/gitea")).unwrap();
         assert_eq!(kept, "forge");
+
+        // Off again, twice. The record of where main went starts anew, or the
+        // receiver would refuse every push to main once it is back.
+        forge.request.credential = None;
+        forge.request.undo = true;
+        for _ in 0..2 {
+            run(&forge.request).await.unwrap();
+            for (hook, _) in HOOKS {
+                assert!(!forge.hook(hook).exists());
+            }
+        }
+        assert!(forge.hook("pre-receive.d/gitea").exists());
+        let ids = fs::read_to_string(forge.request.state.join("ids")).unwrap();
+        assert!(ids.ends_with("renew 11\nrenew 12\n"), "{ids}");
+        forge.request.credential = Some(key);
+        forge.request.undo = false;
+        run(&forge.request).await.unwrap();
+        assert!(forge.hook("reference-transaction").exists());
     }
 
     #[tokio::test]
@@ -571,6 +748,19 @@ esac
         assert!(why.contains("already pushes to main"), "{why}");
         let why = forge.refused(|r| r.lander = "nobody".into()).await;
         assert!(why.contains("has no user nobody"), "{why}");
+        // Before the user is made, only the check may pass.
+        let mut early = forge.request.clone();
+        (early.lander, early.credential) = ("nobody".into(), None);
+        run(&early).await.unwrap();
+        // A receiver that would stop v2's own pushes, tried before it is on.
+        let why = forge
+            .refused(|r| drop(r.settings.insert("stops".into(), 2.into())))
+            .await;
+        assert!(why.contains("would stop an ordinary push"), "{why}");
+        let why = forge
+            .refused(|r| drop(r.settings.insert("main".into(), "other".into())))
+            .await;
+        assert!(why.contains("names no users who may push other"), "{why}");
         let why = forge.refused(|r| r.lander = "gone".into()).await;
         assert!(why.contains("cannot sign in"), "{why}");
         let why = forge.refused(|r| r.lander = "x' or 1=1 --".into()).await;

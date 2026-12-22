@@ -22,7 +22,6 @@ fn valid_escapes(value: &str) -> bool {
     })
 }
 
-/// `new` names the units whose bucket this installation has yet to make.
 /// The repositories and the SQLite database that the forge's settings name.
 /// Say nothing else of that file: it holds secrets.
 pub(crate) fn places(text: &str) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
@@ -42,6 +41,13 @@ pub(crate) fn places(text: &str) -> Result<(std::path::PathBuf, std::path::PathB
     Ok((path("repository", "ROOT")?, path("database", "PATH")?))
 }
 
+/// Forgejo sends no webhook to its own host unless its settings allow that.
+pub(crate) fn webhook_hosts(text: &str) -> Result<Option<String>> {
+    let ini = ini::Ini::parse(text)?;
+    Ok(ini.get("webhook", "ALLOWED_HOST_LIST").map(str::to_owned))
+}
+
+/// `new` names the units whose bucket this installation has yet to make.
 pub(crate) fn check_established(
     store: &Path,
     layout: &hgl_ai_kit::testing::layout::Layout,

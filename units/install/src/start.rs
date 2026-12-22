@@ -17,6 +17,23 @@ pub async fn first_event_is_there(js: &async_nats::jetstream::Context) -> Result
     Ok(())
 }
 
+/// Stop the hub for a snapshot, or start it again. Starting waits until it is
+/// ready. No service may lose it.
+pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()> {
+    if verb == "stop" {
+        for name in hub::APPLICATIONS {
+            let service = format!("hgl-v3-{name}.service");
+            let is = |ask: &str, yes: &str| control(&[ask, &service]).is_ok_and(|s| s == yes);
+            ensure!(
+                !is("is-active", "active") && !is("is-enabled", "enabled"),
+                "{name} uses the hub. Stop and disable the v3 services first"
+            );
+        }
+    }
+    control(&[verb, "hgl-v3-nats.service"]).with_context(|| format!("cannot {verb} the v3 hub"))?;
+    Ok(())
+}
+
 pub async fn run(
     host: &Host,
     names: &[&str],
@@ -82,6 +99,32 @@ async fn each(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn the_hub_stops_only_while_no_service_uses_it() {
+        let calls = RefCell::new(vec![]);
+        let control = |busy: &'static str| {
+            let calls = &calls;
+            move |args: &[&str]| -> Result<String> {
+                calls.borrow_mut().push(args.join(" "));
+                Ok(if args.join(" ") == busy { "active" } else { "" }.into())
+            }
+        };
+        let why = super::hub("stop", control("is-active hgl-v3-rules.service")).unwrap_err();
+        assert!(why.to_string().contains("rules uses the hub"));
+        assert!(!calls.take().iter().any(|c| c.starts_with("stop")));
+        super::hub("stop", control("none")).unwrap();
+        assert_eq!(calls.take().last().unwrap(), "stop hgl-v3-nats.service");
+        // Starting it again never depends on the services.
+        super::hub("start", control("is-active hgl-v3-rules.service")).unwrap();
+        assert_eq!(calls.take(), ["start hgl-v3-nats.service"]);
+    }
 }
 
 #[cfg(all(test, feature = "integration"))]

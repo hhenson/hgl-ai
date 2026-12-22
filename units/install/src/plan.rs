@@ -348,8 +348,9 @@ pub async fn admin(p: &Profile) -> Result<async_nats::jetstream::Context> {
     Ok(keys.admin(&p.url()).await?.1)
 }
 
-/// The profile of the hub that is installed here, from its own files.
-pub fn profile(home: &Path) -> Result<Profile> {
+/// The generation and the profile of the hub that is installed here, from its
+/// own files.
+pub fn profile(home: &Path) -> Result<(String, Profile)> {
     let uid = unsafe { libc::geteuid() };
     let managed = Managed::new(home, uid);
     let root = home.join(".local/share/hgl-v3/nats");
@@ -408,7 +409,7 @@ pub fn profile(home: &Path) -> Result<Profile> {
             .collect(),
         remove_hosts: vec![],
     };
-    Ok(profile)
+    Ok((hub::checked_name(&text)?, profile))
 }
 
 impl Plan {
