@@ -30,7 +30,7 @@ fn compiler_job_budgets_follow_the_platform() {
         ("fmt", 128, 256, 2),
         ("clippy", 512, 6144, 8),
         ("check-analyser-layers", 512, 3072, 4),
-        ("test", 448, 5376, 6),
+        ("test", 448, 5376, 8),
         ("test-full", 512, 6144, 8),
     ];
     let linux = [
@@ -40,7 +40,7 @@ fn compiler_job_budgets_follow_the_platform() {
         ("runtime-sanitize-test", 256, 1024, 2),
         ("sdk-plain", 768, 15360, 18),
         ("sdk-full", 768, 15360, 20),
-        ("sdk-sanitize", 1024, 20480, 21),
+        ("sdk-sanitize", 1024, 20480, 29),
         ("sdk-sanitize-full", 1536, 30720, 44),
         ("build-tool-test", 512, 3072, 4),
         ("core-cases", 1024, 9216, 11),

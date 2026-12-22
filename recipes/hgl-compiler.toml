@@ -24,13 +24,15 @@ env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRA
 # room for linkers and test processes alongside native compiles (#2035).
 #
 # Caps marked #2975 are about 1.3 times the highest peak in the hub's records
-# of 117 Linux and 130 macOS builds (2026-12-03 to 12-22, GiB; none hit a cap):
-#   sdk-sanitize 16.0, sdk-plain 13.2, runtime-sanitize 10.4, runtime-plain 10.3,
-#   core-cases 7.9, test 4.4 (macOS; Linux 3.3). sdk-full 12.5 comes from two
-#   runs at 12 jobs or fewer, so its cap keeps more room.
-# Linux admission reserves jobs x memory_per_job_mib or recent peaks, not the
-# cap. The SDK, core-cases and test estimates drop with their caps, at the
-# same maximum job count.
+# of 117 Linux builds (2026-12-03 to 12-22, GiB; none hit a cap):
+#   sdk-plain 13.2, runtime-sanitize 10.4, runtime-plain 10.3, core-cases 7.9.
+#   sdk-sanitize 21.8: a checkout with no gate list runs the full suite, so
+#   this is sdk-sanitize-full's peak. The gate list alone peaked at 16.0.
+#   sdk-full 12.5: two runs at 12 jobs or fewer, so its cap keeps more room.
+# Linux admission reserves the larger of jobs x memory_per_job_mib and the
+# recent peak plus margin, the latter clamped to the cap. The SDK, core-cases
+# and test estimates drop too, at the same maximum job count. test keeps its
+# cap: macOS reserves it and sizes sibling groups from it.
 
 # A pull request that changes a release note is a release cut (hgl-ai#2441): its gate
 # plans the nightly and its passing builds must hold the full suites the nightly runs,
@@ -156,7 +158,7 @@ run.macos = "cargo test --workspace --locked --config \"profile.dev.package.'*'.
 parallel_safe = true
 memory_per_job_mib = 448
 job_budget_mib = 5376
-memcap_gb = 6 # #2975
+memcap_gb = 8
 time = "60m"
 parser = "cargo"
 
@@ -399,7 +401,7 @@ cargo_group = "sdk-sanitize"
 parallel_safe = true
 memory_per_job_mib = 1024
 job_budget_mib = 20480
-memcap_gb = 21 # #2975
+memcap_gb = 29 # #2975
 time = "120m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
