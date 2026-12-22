@@ -704,7 +704,7 @@ impl Lane {
         let opts = driver::Options {
             admission: self.admission.as_ref().map(|h| h.build()),
             release: r["kind"] == "release",
-            times: r["times"].as_u64().unwrap_or(1) as u32,
+            times: crate::plan::times(&r["times"])?,
             only,
             trigger: r
                 .get("worktree_trigger")

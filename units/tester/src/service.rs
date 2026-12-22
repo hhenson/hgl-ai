@@ -749,7 +749,7 @@ impl Worker {
         crate::asker::check_build(r, &b)?;
         ensure!(b["replaced"].is_null(), "build replaced");
         if r["kind"] == "release" && r["purpose"] != "nightly" {
-            let name = crate::admit::identity(r, &b);
+            let name = crate::admit::identity(r, &b)?;
             d = advance(h.as_ref(), id, |r| r["fingerprint"] = name.clone().into()).await?;
             if let Some((leader, how)) =
                 admission::admit(h.as_ref(), &d.value, &name, cancel).await?

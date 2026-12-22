@@ -5,6 +5,8 @@ use hgl_ai_kit::{Hub, Message, clock::utc_stamp, hub::Seat};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod rehearsal;
+
 pub fn selectors(r: &Value) -> Result<Option<Vec<String>>> {
     let ask = &r["asked"];
     let body = ask.get("event").unwrap_or(&ask["request"]["body"]);
@@ -19,6 +21,19 @@ pub fn selectors(r: &Value) -> Result<Option<Vec<String>>> {
         "invalid named tests"
     );
     Ok(Some(names))
+}
+
+/// How often each test runs. The contracts take every spelling of a whole
+/// number, so `2.0` is two. Only a count that is absent means one.
+pub fn times(v: &Value) -> Result<u32> {
+    if v.is_null() {
+        return Ok(1);
+    }
+    let whole = |f: &f64| f.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(f);
+    v.as_f64()
+        .filter(whole)
+        .map(|f| f as u32)
+        .context("invalid test count")
 }
 
 fn initial(h: &dyn Hub, host: &str, id: &str, kind: &str, asked: Value, b: &Value) -> Value {
@@ -110,6 +125,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         // Keep the legacy request answerable during the contract transition.
         // It is never executed and cannot contribute a verdict.
         ensure!(m.env.sender == "deploy", "unsupported test kind");
+        rehearsal::check(h, lane, &body["set"]).await?;
         let about = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
         let repo = body["repo"].as_str().or(about).unwrap_or(&m.env.sender);
         let mut r = json!({"v":1,"id":id,"kind":kind,"repo":repo,"set":body["set"],"asked":asked,
@@ -207,6 +223,24 @@ pub fn same_ask(a: &Value, b: &Value) -> bool {
         && ["kind", "v", "sender", "role", "seat", "seat_parts", "about"]
             .iter()
             .all(|k| a["env"][k] == b["env"][k])
+}
+
+#[test]
+fn a_count_is_read_in_every_spelling_and_only_an_absent_one_is_one() {
+    let of = |text: &str| times(&serde_json::from_str(text).unwrap());
+    for (text, n) in [
+        ("null", 1),
+        ("1", 1),
+        ("2", 2),
+        ("2.0", 2),
+        ("2e0", 2),
+        ("1e3", 1000),
+    ] {
+        assert_eq!(of(text).unwrap(), n, "{text}");
+    }
+    for text in ["0", "-1", "1.5", "4294967296", "\"2\"", "[]"] {
+        assert!(of(text).is_err(), "{text}");
+    }
 }
 
 #[test]
