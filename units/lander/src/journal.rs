@@ -480,6 +480,7 @@ impl Journal {
             )
             .await?;
         ensure!(current == decision, "landing decision changed");
+        (gate.held)().await?;
         remote
             .accept(&record.staged, &record.mark, async || {
                 let hub = self.hub.clone();

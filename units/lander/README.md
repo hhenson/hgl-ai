@@ -60,8 +60,8 @@ document shows its removal by the owner of the pull request's repository.
   before the push asks again. Recovery after a push does not.
 - An event about the change that is delivered after the last read of the EVT
   tail stops the push too, though the document does not show it yet.
-- No status says `ready` before the answer to that request is judged. Until
-  then line 1 is `missing`, with the reason if the forge gave none or refused.
+- No status says `ready` before both checks of the attempt hold. Until then
+  line 1 is `missing`, with the reason if the forge gave none or refused.
 - No document, one being refreshed, an old one, an unknown closing set or
   unknown labels leave line 1 `missing`, and the ask waits. So does an event
   after the document's `through` that makes the forge read again. A comment or

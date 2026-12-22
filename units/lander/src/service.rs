@@ -16,7 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
+use futures::{StreamExt, future::LocalBoxFuture, future::join_all, stream::FuturesUnordered};
 use hgl_ai_kit::{
     Answer, Changed, Ctx, Draft, Handled, Hub, HubError, LeaseError, Message, Override, Place,
     Reply, Running, Service, State as Said, Time, Unit, WayOutcome, hub, way::Check,
@@ -739,6 +739,7 @@ impl Lander {
             work: &j.work,
             revoked: &|_, _| false,
             news: &|| false,
+            held: &|| Box::pin(async { Ok(()) }),
         };
         j.standing = judge
             .standing(
@@ -875,6 +876,14 @@ impl Lander {
         let staged = judged.staged.take().context("nothing staged")?;
         let unit = &judged.unit.as_ref().context("no gate unit")?.unit;
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let told = Cell::new(false);
+        let held = || -> LocalBoxFuture<'_, Result<()>> {
+            Box::pin(async {
+                self.tell(ask, &ready).await?;
+                told.set(true);
+                Ok(())
+            })
+        };
         let gate = Gate {
             events: &view.events,
             passed: &view.passed,
@@ -891,6 +900,7 @@ impl Lander {
                 let new = |m: &Message| m.place.seq > view.through && view.concerns(m);
                 heard.iter().flatten().any(new)
             },
+            held: &held,
         };
         let mut slot = r.slot.lock().await;
         if !slot.fenced {
@@ -903,16 +913,14 @@ impl Lander {
         // Used once, whatever comes of it.
         let mark = lane.mark.take().context("no mark")?;
         let last = Cell::new(view.through);
-        // The first check asks for the tail once. After it the proof holds.
-        let checks = Cell::new(0);
-        let unproven = lane.told.get(&ask.request).context("no status")?;
-        // The kit has no read of the EVT tail yet (#2649). A publication has
-        // a place, and every event before it a lower one.
+        // Each check reads the tail once, so a second read follows a first
+        // check that held.
+        let reads = Cell::new(0);
         let tail = async || {
-            let said = if checks.get() > 0 { &ready } else { unproven };
-            checks.set(checks.get() + 1);
-            let place = self.tell(ask, said).await?;
-            for seq in last.get() + 1..place {
+            reads.set(reads.get() + 1);
+            let place = self.hub.events_tail().await?.seq;
+            self.tail.fetch_max(place, Ordering::Relaxed);
+            for seq in last.get() + 1..=place {
                 let m = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
                 if m.is_none_or(|m| view.concerns(&m)) {
                     return Ok(place);
@@ -924,7 +932,10 @@ impl Lander {
         *r.heard.lock().expect("heard") = Some(Vec::new());
         let sent = journal.dispatch(remotes, staged, mark, &gate, tail).await;
         *r.heard.lock().expect("heard") = None;
-        let proven = checks.get() > 1;
+        let proven = reads.get() > 1;
+        if told.get() {
+            lane.told.insert(ask.request.clone(), ready.clone());
+        }
         // A lost answer is settled now, and never sent again.
         if let Err(e) = settle(journal, remotes).await {
             self.let_go(&ask.repo, &mut slot).await;
@@ -950,7 +961,7 @@ impl Lander {
                 }
             };
             let body = judged.unproven(ask, place, &why)?;
-            if proven || lane.told.get(&ask.request) != Some(&body) {
+            if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
             }
