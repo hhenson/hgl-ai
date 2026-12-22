@@ -351,7 +351,8 @@ A task ends once, by the first of these:
   as for a merge by the owner's hand, ends the task that the PR was proved
   to belong to. One that names another task, another PR or another head than
   the forge's merge is refused. One for a head that the forge has not yet
-  stated waits for it.
+  stated waits for it, and so does one that names no PR and has the head of
+  a PR that gave way to another.
 - Its issue is closed and no landing can follow: each of its PRs, if it has
   any, closed without a merge and is not open again. While one is open or
   merged the task waits, and its `park` decision says for what. Only the
@@ -363,11 +364,16 @@ whatever comes first.
 A closed PR alone ends nothing. The task's next PR takes its place. While two
 are open the second one's events are refused, so that it is seen, but kept
 for when the first closes. A Ready that names no PR counts only for the PR
-followed at its place.
+followed at its place: after the close at which the earlier one gave way,
+whatever becomes of that one later. A cut can leave a proved PR out of the
+task's row, so the proofs are read again before a closure ends the task.
 
-The forge can state a close and later a merge of one PR. If the task has
-ended by then, the lander's record corrects it: a second `task-end` decision
-supersedes the first, and the same seats get `note.landed.v1`.
+`pull-request-closed` confirms that a PR did not land: `units/forge` states a
+merge onto main only as `pull-request-merged`. A closed PR can still be opened
+again and land after the end. The lander's record, at the head that merged,
+then corrects it: a second `task-end` decision supersedes the first. A seat
+that has its `note.closed.v1` gets no second note, since the first has started
+its closing turn. The others get `note.landed.v1`.
 
 The end is one pool revision. It frees the place in N and every limit,
 drops pending work and saves the recipients: each worker and topic of the
@@ -375,7 +381,8 @@ task that the bridge documents show bound and not cleared. Delivery to a
 held seat cannot delay it. One `task-end` decision follows, even with nobody
 to tell, then one `note.landed.v1` or `note.closed.v1` for each seat. The row
 records each once sent. A restart checks its ID first, so none is repeated.
-A seat document whose key, `repo` or `issue` is not its seat's is passed over.
+A seat document whose key, `repo` or `issue` is not its seat's is passed over,
+also as proof of a bind.
 
 What went out before the end is recorded, and no more work is sent: a
 send-back whose note is out gets its decision. A bind with no known outcome

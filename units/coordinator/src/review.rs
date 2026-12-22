@@ -19,7 +19,7 @@ pub(crate) struct History {
     pull: Option<Pull>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     others: BTreeMap<u64, Pull>,
-    // Where the PR followed before this one closed.
+    // Where a later PR that was followed before this one closed.
     #[serde(default)]
     followed_from: u64,
     issue_labels: Option<Vec<String>>,
@@ -193,18 +193,37 @@ impl History {
             Some(head) => *head == l.head,
             None => p.current().head == Some(&l.head),
         };
-        let found = self.pulls().find(|p| match l.pr {
-            Some(n) => p.number == n,
-            None => head(p),
-        });
-        match found {
-            None if self.pulls().next().is_none() => Ok(true),
+        if self.pulls().next().is_none() {
+            return Ok(true);
+        }
+        let other = "landing at another head than its PR's merge";
+        let Some(n) = l.pr else {
+            // It names no PR, so a merge that is known decides. The head of
+            // a PR that gave way to another says nothing.
+            let mut merged = self.pulls().filter(|p| p.merged.is_some()).peekable();
+            return match merged.peek() {
+                Some(_) => merged.any(head).then_some(true).ok_or(other),
+                None => Ok(self.pull.as_ref().is_some_and(head)),
+            };
+        };
+        match self.pulls().find(|p| p.number == n) {
             None => Err("landing of another PR for task"),
-            Some(p) if p.merged.is_some() && !head(p) => {
-                Err("landing at another head than its PR's merge")
-            }
+            Some(p) if p.merged.is_some() && !head(p) => Err(other),
             Some(p) => Ok(head(p)),
         }
+    }
+
+    /// Take in a PR that was proved to be the task's while its row was not
+    /// saved.
+    pub fn adopt(&mut self, pull: Pull) {
+        self.others.insert(pull.number, pull);
+        self.follow();
+    }
+
+    /// What became of a PR after the task's end.
+    pub fn after_end(&mut self, o: &Observation) -> bool {
+        let pull = self.others.get_mut(&o.number);
+        pull.is_some_and(|p| p.after_close(o))
     }
 
     // A closed PR that did not merge gives way to the task's next one.
@@ -221,7 +240,10 @@ impl History {
         };
         let next = self.others.remove(&next);
         if let Some(old) = std::mem::replace(&mut self.pull, next) {
-            self.followed_from = self.followed_from.max(old.closed_at);
+            if self.pull.as_ref().is_some_and(|p| p.number < old.number) {
+                let closed = old.gave_way(u64::MAX).unwrap_or_default();
+                self.followed_from = self.followed_from.max(closed);
+            }
             self.others.insert(old.number, old);
         }
         true
@@ -229,11 +251,11 @@ impl History {
 
     // A Ready that names no PR belongs to the one followed at its place.
     // The close of an earlier PR can come late, and so can the Ready.
-    fn unnamed_after(&self, pr: u64) -> u64 {
+    // What becomes of that PR once it has given way takes no Ready back.
+    fn unnamed_after(&self, pull: &Pull) -> u64 {
         self.others
-            .range(..pr)
-            .filter(|(_, p)| p.closed)
-            .map(|(_, p)| p.closed_at)
+            .range(..pull.number)
+            .filter_map(|(_, p)| p.gave_way(pull.first()))
             .fold(self.followed_from, u64::max)
     }
 
@@ -245,7 +267,7 @@ impl History {
         at > pull.current().ready_after
             && match pr {
                 Some(n) => n == pull.number,
-                None => at > self.unnamed_after(pull.number),
+                None => at > self.unnamed_after(pull),
             }
     }
 
@@ -339,8 +361,7 @@ impl History {
             .into_iter()
             .flatten()
             .filter(|r| {
-                r.at > current.ready_after
-                    && (r.pr.is_some() || r.at > self.unnamed_after(pull.number))
+                r.at > current.ready_after && (r.pr.is_some() || r.at > self.unnamed_after(pull))
             })
             .peekable();
         claims.peek().ok_or("waiting for Ready at current head")?;

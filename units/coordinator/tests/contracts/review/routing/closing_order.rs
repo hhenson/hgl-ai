@@ -108,14 +108,21 @@ async fn a_pr_opened_again_keeps_its_task_until_it_closes_or_lands() {
     .await;
 }
 
+/// A PR closed with no merge, and then its issue. That is the task's end.
+async fn end_closed(ctx: &Ctx) {
+    play(ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(ctx, &issue(21, "issue-closed")).await;
+    assert!(ended(ctx).await);
+}
+
 #[tokio::test]
-async fn a_merge_stated_after_the_end_is_told_as_a_landing() {
-    for cut in [None, Some(0), Some(1), Some(2)] {
+async fn a_landing_after_the_end_is_recorded_and_no_seat_gets_a_second_note() {
+    for cut in [None, Some(0), Some(1)] {
         let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
         seats(&p).await;
-        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
-        play(&ctx, &issue(21, "issue-closed")).await;
+        end_closed(&ctx).await;
         assert_eq!(told(&p, "note.closed"), sorted(&own()));
+        // It was opened again, and merged.
         play(&ctx, &pull(22, 40, "pull-request-merged")).await;
         let landing = landed(23, Some(12), Some(40));
         if let Some(after) = cut {
@@ -127,13 +134,153 @@ async fn a_merge_stated_after_the_end_is_told_as_a_landing() {
         play(&ctx, &landing).await;
         play(&ctx, &landed(24, Some(12), Some(77))).await;
         assert!(ended(&ctx).await);
-        assert_eq!(told(&p, "note.landed"), sorted(&own()));
         assert_eq!(told(&p, "note.closed"), sorted(&own()));
+        assert!(all(&p, "note.landed").is_empty());
         let (closed, landed) = (decisions(&p, "closed"), decisions(&p, "landed"));
         assert_eq!((closed.len(), landed.len()), (1, 1));
         assert_eq!(landed[0].body["supersedes"], closed[0].env.id);
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+/// An inbox that takes one note and loses its answer.
+struct Unsaid;
+
+#[async_trait::async_trait]
+impl Notes for Unsaid {
+    async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+        Inbox.send(hub, seat, note).await?;
+        anyhow::bail!("lost acknowledgement")
+    }
+}
+
+#[tokio::test]
+async fn a_landing_reaches_only_the_seats_that_have_no_note_yet() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    seats(&p).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    let d = Dispatch {
+        notes: Arc::new(Unsaid),
+        ..service()
+    };
+    let cut = d.handle(&ctx, &issue(21, "issue-closed")).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    let first = told(&p, "note.closed");
+    assert_eq!(first.len(), 1);
+    play(&ctx, &landed(23, Some(12), Some(40))).await;
+    assert_eq!(told(&p, "note.closed"), first);
+    let mut every = [first, told(&p, "note.landed")].concat();
+    every.sort();
+    assert_eq!(every, sorted(&own()));
+}
+
+#[tokio::test]
+async fn a_landing_after_the_end_still_needs_the_head_that_merged() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    end_closed(&ctx).await;
+    let landing = at(landed(23, Some(12), Some(40)), NEXT);
+    // The forge has yet to state a merge at this head.
+    let early = service().handle(&ctx, &landing).await;
+    assert!(matches!(early, Handled::Stuck(_)), "{early:?}");
+    play(&ctx, &at(pull(22, 40, "pull-request-merged"), NEXT)).await;
+    refused(&ctx, &landed(24, Some(12), Some(40))).await;
+    assert!(decisions(&p, "landed").is_empty());
+    play(&ctx, &landing).await;
+    let said = decisions(&p, "landed");
+    assert_eq!(said.len(), 1);
+    let about = said[0].env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(NEXT));
+}
+
+#[tokio::test]
+async fn a_landing_that_names_no_pr_is_not_of_one_that_gave_way() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &second(pr(21, "opened-with-files", NEXT, Some(12)))).await;
+    let wrong = landed(22, Some(12), None);
+    let early = service().handle(&ctx, &wrong).await;
+    assert!(matches!(early, Handled::Stuck(_)), "{early:?}");
+    play(&ctx, &at(pull(23, 41, "pull-request-merged"), NEXT)).await;
+    refused(&ctx, &wrong).await;
+    assert!(!ended(&ctx).await);
+    play(&ctx, &at(landed(24, Some(12), None), NEXT)).await;
+    assert!(ended(&ctx).await);
+    assert_eq!(told(&p, "note.landed").len(), 1);
+}
+
+#[tokio::test]
+async fn a_pr_proved_in_a_delivery_that_was_cut_keeps_its_task() {
+    for pull_first in [true, false] {
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        // Its owner is saved, and the task's row is not.
+        p.hub.cut("doc.coordinator.pool", 0);
+        let opened = second(pr(19, "opened-with-files", NEXT, Some(12)));
+        let cut = service().handle(&ctx, &opened).await;
+        assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+        let mut ends = [
+            pull(20, 40, "pull-request-closed"),
+            issue(21, "issue-closed"),
+        ];
+        if !pull_first {
+            ends.reverse();
+        }
+        for m in &ends {
+            play(&ctx, m).await;
+        }
+        assert!(!ended(&ctx).await, "{pull_first}");
+        assert_eq!(one(&ctx).await.pr, Some(41));
+        play(&ctx, &opened).await;
+        play(&ctx, &at(landed(25, Some(12), Some(41)), NEXT)).await;
+        assert!(ended(&ctx).await);
+        assert_eq!(told(&p, "note.landed").len(), 1);
+        assert!(all(&p, "note.closed").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn what_becomes_of_an_earlier_pr_takes_no_ready_back() {
+    let events = [
+        pr(26, "opened", HEAD, None),
+        pull(27, 40, "pull-request-closed"),
+    ];
+    for order in [[0, 1], [1, 0]] {
+        let (p, unit, ctx, _) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        open_second(&ctx).await;
+        play(&ctx, &ready(24, HEAD, None)).await;
+        for i in order {
+            play(&ctx, &events[i]).await;
+            assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 24);
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_bind_shown_by_another_tasks_document_is_not_written() {
+    let (p, _, ctx, m) = setup_route(19, true, false).await;
+    let request = unanswered(&p, &ctx, &m).await;
+    let role = request.body["worker"]["role"].as_str().unwrap();
+    // The parts and the bind of #12's worker, in the document of #13's.
+    seat(&p, worker(role, "demo", 13), |d| {
+        d["seat"]["issue"] = json!(12);
+        let mut binding = request.body.clone();
+        binding.as_object_mut().unwrap().remove("worker");
+        d["bindings"] = json!([binding]);
+    })
+    .await;
+    let d = service();
+    let end = landed(20, Some(12), Some(40));
+    let (_, ()) = tokio::join!(d.handle(&ctx, &end), async {
+        asked(&p, 2).await;
+        let fence = all(&p, "req.bridge.bind").pop().unwrap();
+        assert_eq!(fence.body["void"], true);
+        p.clock.set(fence.env.until.unwrap());
+    });
+    assert!(ended(&ctx).await);
+    assert_eq!(told(&p, "note.landed"), [key(&own()[0])]);
+    assert!(decisions(&p, "review").is_empty());
 }
 
 #[tokio::test]

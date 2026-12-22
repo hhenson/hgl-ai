@@ -138,6 +138,9 @@ async fn service_plays_examples() {
     .assert_clean();
 }
 
+/// The bridge's document for the implementor of the labelled issue.
+const IMPL_DOC: &str = "doc.bridge.seat.worker.impl.hgl-ai.2385";
+
 async fn setup() -> (Player, UnitToml, Ctx, Message) {
     let mut p = Player::new(&contracts()).unwrap();
     let unit = UnitToml::load(&manifest()).unwrap();
@@ -427,7 +430,7 @@ async fn a_late_refusal_cannot_release_an_inflight_binding_without_a_fence() {
         .await;
         let d = dispatch();
         let bridge = p.connect("bridge.host-a");
-        let key = "doc.bridge.seat.race";
+        let key = IMPL_DOC;
         let (outcome, request) = tokio::join!(d.handle(&ctx, &m), async {
             p.hub.until(|h| !h.stored().is_empty()).await;
             let req = p.hub.stored()[0].decode().unwrap();
@@ -627,9 +630,10 @@ async fn a_started_task_keeps_its_class_during_label_edits_without_parking_again
         if visible {
             p.connect("bridge.host-a")
                 .doc_create(
-                    "doc.bridge.seat.assigned",
+                    IMPL_DOC,
                     json!({
-                        "seat":bind["worker"],"bindings":[bind]
+                        "seat":bind["worker"],"repo":bind["worker"]["repo"],
+                        "issue":bind["worker"]["issue"],"bindings":[bind]
                     }),
                 )
                 .await
@@ -837,9 +841,10 @@ async fn a_late_retry_refusal_cannot_undo_an_existing_bind() {
     let request = p.hub.stored()[0].decode().unwrap();
     let mut binding = request.body;
     let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
-    let seat = json!({"seat":worker, "bindings":[binding]});
+    let seat = json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],
+        "bindings":[binding]});
     p.connect("bridge.host-a")
-        .doc_create("doc.bridge.seat.bound", seat)
+        .doc_create(IMPL_DOC, seat)
         .await
         .unwrap();
     p.fixtures = p
@@ -869,7 +874,8 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
         assert!(matches!(result, Handled::Stuck(_)));
         let mut binding = request.body;
         let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
-        let mut seat = json!({"seat":worker,"bindings":[]});
+        let mut seat = json!({"seat":worker,"repo":worker["repo"],
+            "issue":worker["issue"],"bindings":[]});
         if fence == "cleared" {
             seat["cleared"] = json!(true);
         } else {
@@ -884,7 +890,7 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
             seat["bindings"] = json!([binding]);
         }
         p.connect("bridge.host-a")
-            .doc_create("doc.bridge.seat.fenced", seat)
+            .doc_create(IMPL_DOC, seat)
             .await
             .unwrap();
         p.fixtures = p
@@ -930,7 +936,7 @@ async fn unanswered_bind_with_running_turn(
     end["body"]["task"] = json!({"repo":worker["repo"],"issue":worker["issue"]});
     end["env"]["about"] = end["body"]["task"].clone();
     let finish = Message::decode(&serde_json::to_vec(&end).unwrap(), Place::new("EVT", 2)).unwrap();
-    let key = "doc.bridge.seat.busy";
+    let key = IMPL_DOC;
     let mut running =
         example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json")["turn"].clone();
     running["id"] = finish.body["id"].clone();
@@ -951,7 +957,7 @@ async fn cut_after_void_request(p: &Player, index: usize, finish: Option<&Messag
     p.hub.until(|h| h.stored().len() > index + 1).await;
     let fence = p.hub.stored()[index + 1].decode().unwrap();
     assert_eq!(fence.body["void"], true);
-    revise(p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+    revise(p, "bridge.host-a", IMPL_DOC, |doc| {
         doc.as_object_mut().unwrap().remove("turn");
         if let Some(finish) = finish {
             doc["turns"] = json!([{"id":finish.env.id,"body":finish.body}]);
@@ -1044,7 +1050,7 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
         let (mut p, _, ctx, mut m) = setup().await;
         let (request, mut finish) = unanswered_bind_with_running_turn(&p, &ctx, &m).await;
         if !waiting {
-            revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+            revise(&p, "bridge.host-a", IMPL_DOC, |doc| {
                 doc.as_object_mut().unwrap().remove("turn");
             })
             .await;
@@ -1201,7 +1207,7 @@ async fn a_removed_class_during_skip_survives_only_a_proven_write() {
         let (p, _, ctx, m) = setup().await;
         let (request, finish) = unanswered_bind_with_running_turn(&p, &ctx, &m).await;
         stall_void(&p, &ctx, &m).await;
-        revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+        revise(&p, "bridge.host-a", IMPL_DOC, |doc| {
             doc.as_object_mut().unwrap().remove("turn");
         })
         .await;
@@ -1213,7 +1219,7 @@ async fn a_removed_class_during_skip_survives_only_a_proven_write() {
         fold(&p, &edit).await;
         assert_eq!(dispatch().handle(&ctx, &edit).await, Handled::Done);
 
-        revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+        revise(&p, "bridge.host-a", IMPL_DOC, |doc| {
             if written {
                 let mut binding = request.body;
                 binding.as_object_mut().unwrap().remove("worker");
@@ -1260,7 +1266,7 @@ async fn a_second_wait_during_skip_recovers_a_label_between_turn_ends() {
     let mut second = first.clone();
     second.env.id.push('y');
     second.body["id"] = json!("20261219T090000Z-next");
-    revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+    revise(&p, "bridge.host-a", IMPL_DOC, |doc| {
         doc["turn"]["id"] = second.body["id"].clone();
     })
     .await;
@@ -1271,7 +1277,7 @@ async fn a_second_wait_during_skip_recovers_a_label_between_turn_ends() {
     inject(&p, &mut second);
     fold(&p, &second).await;
     timeline(&p, &[&m, &first, &skipped, &second]).await;
-    revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+    revise(&p, "bridge.host-a", IMPL_DOC, |doc| {
         doc.as_object_mut().unwrap().remove("turn");
         doc["voided"] = json!([1]);
     })
@@ -1300,7 +1306,7 @@ async fn a_running_turn_defers_admission_until_that_worker_finishes() {
     let d = dispatch();
     let mut end = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
     let worker = json!({"kind":"worker","role":"impl","repo":m.env.about.as_ref().unwrap().repo,"issue":m.body["number"]});
-    let key = "doc.bridge.seat.busy";
+    let key = IMPL_DOC;
     let mut running =
         example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json")["turn"].clone();
     running["id"] = end["body"]["id"].clone();
@@ -1424,9 +1430,10 @@ async fn frees_the_last_place(kind: &str, body: &Value) {
     let first = p.hub.stored()[0].decode().unwrap();
     p.connect("bridge.host-a")
         .doc_create(
-            "doc.bridge.seat.stale",
+            IMPL_DOC,
             json!({
-                "seat":first.body["worker"],"bindings":[first.body]
+                "seat":first.body["worker"],"repo":first.body["worker"]["repo"],
+                "issue":first.body["worker"]["issue"],"bindings":[first.body]
             }),
         )
         .await
@@ -1583,7 +1590,8 @@ async fn bound_helpers(
         p.connect("bridge.host-a")
             .doc_create(
                 &format!("doc.bridge.seat.{}", worker.seat().key().unwrap()),
-                json!({"seat":worker.parts(),"bindings":[bind]}),
+                json!({"seat":worker.parts(),"repo":worker.task.repo,"issue":worker.task.issue,
+                    "bindings":[bind]}),
             )
             .await
             .unwrap();

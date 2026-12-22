@@ -138,7 +138,7 @@ async fn landing_frees_the_reviewer_account_before_rerouting_other_prs() {
         issue: 77,
     };
     p.connect("bridge.host-b").doc_create(&format!("doc.bridge.seat.{}",worker.key().unwrap()),
-        json!({"seat":worker,"bindings":[{"number":1,"model":NEON,"account":"codex-b","host":"host-b"}]})).await.unwrap();
+        json!({"seat":worker,"repo":"demo","issue":77,"bindings":[{"number":1,"model":NEON,"account":"codex-b","host":"host-b"}]})).await.unwrap();
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
     assert!(asks(&p).is_empty());

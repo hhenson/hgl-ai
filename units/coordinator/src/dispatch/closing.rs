@@ -167,9 +167,22 @@ fn in_force(key: &str, doc: &Value, task: &Task) -> Result<Option<Seat>> {
         return Ok(None);
     }
     let seat: Seat = serde_json::from_value(doc["seat"].clone())?;
-    let named = json!({"repo":doc["repo"],"issue":doc["issue"]}) == json!(task);
-    let own = owns(&seat, task) && named && key == doc_key(&seat)?;
+    let own = owns(&seat, task) && names(doc, task) && key == doc_key(&seat)?;
     Ok(own.then_some(seat))
+}
+
+/// The worker's own document. One that names another task or other parts
+/// proves nothing of it.
+pub(super) async fn worker_doc(hub: &dyn Hub, w: &Worker) -> Result<Option<Value>> {
+    let doc = hub.doc_get(&doc_key(&w.seat())?).await?.map(|d| d.value);
+    Ok(doc.filter(|doc| {
+        serde_json::from_value::<Worker>(doc["seat"].clone()).is_ok_and(|seat| seat == *w)
+            && names(doc, &w.task)
+    }))
+}
+
+fn names(doc: &Value, task: &Task) -> bool {
+    json!({"repo":doc["repo"],"issue":doc["issue"]}) == json!(task)
 }
 
 fn doc_key(seat: &Seat) -> Result<String> {
@@ -194,6 +207,11 @@ impl Closing {
         pr.is_some_and(|n| self.retired.contains(&n))
     }
 
+    /// Ended with no landing, which the lander's record can still correct.
+    pub(super) fn unlanded(&self) -> bool {
+        self.end.as_ref().is_some_and(|e| e.landing.is_none())
+    }
+
     pub(super) fn ended_at(&self, trigger: u64) -> bool {
         self.end.as_ref().is_some_and(|e| e.trigger == trigger)
     }
@@ -207,6 +225,21 @@ impl Row {
         let issue = self.review.issue_state;
         let landed = self.closing.end.as_ref().filter(|e| e.landing.is_some());
         !issue.closed() && landed.is_none_or(|e| issue.opened > e.trigger)
+    }
+
+    /// Take in each PR that is proved to be the task's and is not in its
+    /// row. True if there was one.
+    pub(super) async fn reconcile_pulls(&mut self, hub: &dyn Hub) -> Result<bool> {
+        let mut found = false;
+        for staged in crate::pull::Observation::proved(hub, &self.task).await? {
+            let n = staged.pull.number;
+            if !self.review.knows(n) && !self.closing.retires(Some(n)) {
+                self.refusals.absorb(staged.refusals, self.task.issue);
+                self.review.adopt(staged.pull);
+                found = true;
+            }
+        }
+        Ok(found)
     }
 
     pub(super) async fn next(&mut self, hub: &dyn Hub) -> Result<()> {
@@ -237,8 +270,6 @@ impl Row {
     ) -> Result<Result<(), &'static str>> {
         match self.review.lands(l) {
             Ok(true) => Ok(Ok(())),
-            // Once the task has ended its PRs are followed no more.
-            Ok(false) if self.work.ended => Ok(Ok(())),
             Ok(false) => bail!("waiting for the forge to state the landed head"),
             Err(why) => {
                 // The PR is proved to be the task's, though not yet in its row.
@@ -257,8 +288,7 @@ impl Row {
 
     /// The landing of a PR of a task that ended without one.
     pub(super) fn corrects(&self, l: &Landing) -> bool {
-        let end = self.closing.end.as_ref();
-        end.is_some_and(|e| e.landing.is_none()) && l.pr.is_some_and(|n| self.review.knows(n))
+        self.closing.unlanded() && l.pr.is_some_and(|n| self.review.knows(n))
     }
 }
 
@@ -327,8 +357,9 @@ impl Journal {
         Ok(())
     }
 
-    /// The forge can state a close and then a merge of the same PR. The
-    /// lander's record then corrects an end without a landing.
+    /// A PR that closed can be opened again and land. The lander's record
+    /// then corrects an end without a landing. A seat that has its one note
+    /// gets no other: the first has started its closing turn.
     pub(super) async fn correct(
         &mut self,
         hub: &dyn Hub,
@@ -338,13 +369,17 @@ impl Journal {
         let row = &mut self.row;
         let end = row.closing.end.as_mut().context("task has not ended")?;
         let old = end.id(&row.task);
+        for i in 0..end.recipients.len() {
+            // A note can be out with its record lost.
+            let seat = &end.recipients[i].seat;
+            let note = end.note(&row.task, seat)?;
+            let out = routing::published(hub, &note, Some(seat)).await?;
+            end.recipients[i].sent |= out.is_some();
+        }
         end.supersedes = hub.fetch(&old).await?.map(|_| old);
         end.trigger = m.place.seq;
         end.landing = Some(landing);
         end.decided = false;
-        for r in &mut end.recipients {
-            r.sent = false;
-        }
         if let Some(land) = &mut row.routing.land {
             land.ended(m);
         }

@@ -99,7 +99,8 @@ async fn a_pin_takeover_settles_the_reviewers_lost_bind_first() {
                     let worker: Seat =
                         serde_json::from_value(first.body["worker"].clone()).unwrap();
                     let key = format!("doc.bridge.seat.{}", worker.key().unwrap());
-                    let voided = json!({"seat":worker,"bindings":[],"voided":[req.body["number"]]});
+                    let voided = json!({"seat":worker,"repo":"demo","issue":12,"bindings":[],
+                        "voided":[req.body["number"]]});
                     bridge.doc_create(&key, voided).await.unwrap();
                 }
                 bridge

@@ -222,7 +222,10 @@ async fn final_history(p: &Player, bindings: Value) {
     let worker: Seat = serde_json::from_value(seat.clone()).unwrap();
     let key = format!("doc.bridge.seat.{}", worker.key().unwrap());
     p.connect("bridge.host-b")
-        .doc_create(&key, json!({"seat":seat, "bindings":bindings}))
+        .doc_create(
+            &key,
+            json!({"seat":seat,"repo":seat["repo"],"issue":seat["issue"],"bindings":bindings}),
+        )
         .await
         .unwrap();
 }

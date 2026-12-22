@@ -306,12 +306,7 @@ async fn reconcile(
 ) -> Result<Evidence> {
     let binding = step.binding;
     let mut running = None;
-    for doc in documents(hub, "doc.bridge.seat.").await? {
-        if doc["seat"]["kind"] != "worker"
-            || serde_json::from_value::<Worker>(doc["seat"].clone())? != *step.worker
-        {
-            continue;
-        }
+    if let Some(doc) = closing::worker_doc(hub, step.worker).await? {
         // Look for our write first, even if another step has since bound
         // the worker. Otherwise a consumed number can never arrive late.
         let mut fenced = doc["cleared"] == true;
@@ -997,6 +992,11 @@ impl Dispatch {
                     journal.correct(hub, m, l).await?;
                     rev = journal.save(hub, Some(rev)).await?;
                 }
+                Fact::Pull(o)
+                    if journal.row.closing.unlanded() && journal.row.review.after_end(&o) =>
+                {
+                    rev = journal.save(hub, Some(rev)).await?;
+                }
                 _ if newer => rev = journal.save(hub, Some(rev)).await?,
                 _ => (),
             }
@@ -1063,6 +1063,9 @@ impl Dispatch {
                     Ok(true) => changed = true,
                 };
                 if row.review.over() {
+                    row.reconcile_pulls(hub).await?;
+                }
+                if row.review.over() {
                     journal.end(hub, m, None).await?;
                 }
                 false
@@ -1112,6 +1115,9 @@ impl Dispatch {
             }
             Fact::Closed(_, None) => {
                 changed = row.review.issue_state.close(trigger);
+                if row.review.over() {
+                    changed |= row.reconcile_pulls(hub).await?;
+                }
                 if row.review.over() {
                     journal.end(hub, m, None).await?;
                 }
