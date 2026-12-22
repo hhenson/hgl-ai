@@ -178,6 +178,11 @@ impl Tester {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
             "req.tester.override" => "override.tester.v2".into(),
+            "evt.builder.built" => {
+                // Failing v2 never falls back to v1, which ignores `notify_parts`.
+                ensure!(matches!(m.env.v, 1 | 2), "unsupported version");
+                format!("evt.builder.built.v{}", m.env.v)
+            }
             kind => format!("{kind}.v1"),
         };
         let errors = self.contracts.lock().unwrap().check(&id, &m.to_json());
@@ -558,6 +563,7 @@ impl Worker {
     fn check_submission(r: &Value) -> Result<&str> {
         let id = field(r, "id")?;
         crate::build::check_build_id(id)?;
+        crate::asker::of(r)?;
         ensure!(
             serde_json::to_vec(r)?.len() <= RUN_LIMIT - (64 << 10),
             "test request leaves no space for results"
@@ -700,6 +706,7 @@ impl Worker {
                 && lane::compatible(&b),
             "different build"
         );
+        crate::asker::check_build(r, &b)?;
         ensure!(b["replaced"].is_null(), "build replaced");
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b);
@@ -1031,6 +1038,13 @@ impl Worker {
             "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
                 let id = next_id(m, field(b, "id")?);
                 let r = plan::event(h, &self.lane.cfg.host, &id, m, b)?;
+                // A record that cannot be read ends the run with its reason.
+                let build = field(b, "id")?;
+                if crate::asker::of(&r)?.is_some()
+                    && let Ok(build) = retry_unreachable(h, &id, || self.lane.build(h, build)).await
+                {
+                    crate::asker::check_build(&r, &build)?;
+                }
                 self.submit(h, r).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {

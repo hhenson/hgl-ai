@@ -38,8 +38,20 @@ fn fixture(p: &Player, id: &str, name: &str) -> Value {
 }
 /// The builder's record of the build that `event` reports.
 fn build_doc(p: &Player, event: &Value) -> Value {
-    let mut doc = event["body"].clone();
-    doc["asked"] = fixture(p, "doc.builder.build.v2", "gate-pass-replaced.json")["asked"].clone();
+    let (mut doc, ask) = (event["body"].clone(), &event["env"]["about"]["ask"]);
+    let of = |name| fixture(p, "doc.builder.build.v2", name)["asked"].clone();
+    doc["asked"] = of("gate-pass-replaced.json");
+    if ask.is_string() {
+        doc["asked"] = of("ready-worker.json");
+        let env = doc["asked"]["request"]["env"].as_object_mut().unwrap();
+        env.insert("id".into(), ask.clone());
+        env.remove("seat_parts");
+        for (seat, at) in [("notify", "seat"), ("notify_parts", "seat_parts")] {
+            if let Some(v) = event["body"].get(seat) {
+                env.insert(at.into(), v.clone());
+            }
+        }
+    }
     doc
 }
 fn lane(dir: &Path) -> Lane {

@@ -1,0 +1,453 @@
+//! A completed run answers the seat and the ask that started it, once.
+use super::*;
+use hgl_ai_kit::hub::Seat;
+
+const BUILT: &str = "evt.builder.built.v2";
+const RUN: &str = "req.tester.run.v1";
+const RECORD: &str = "doc.tester.run.v2";
+
+fn worker_seat(role: &str, repo: &str) -> Value {
+    json!({"kind":"worker","role":role,"repo":repo,"issue":7})
+}
+
+fn finished(p: &Player) -> Vec<Value> {
+    let (examples, _) = p.contracts.examples(RECORD).unwrap();
+    examples
+        .into_iter()
+        .map(|e| {
+            let mut r = e.value;
+            r["host"] = "test-a".into();
+            if r["status"] == "stopped" {
+                r["status"] = "pass".into();
+                r["tests"] = json!({"passed":1,"failed":0,"skipped":0});
+            }
+            r
+        })
+        .collect()
+}
+
+fn asked(r: &Value) -> (Value, Value) {
+    let (event, env) = (&r["asked"]["event"], &r["asked"]["request"]["env"]);
+    let ask = if event.is_object() {
+        &event["ask"]
+    } else {
+        &env["id"]
+    };
+    let seat = match event["notify"].as_str() {
+        Some(name) => json!({"kind":"control","name":name}),
+        None if event.is_object() => event["notify_parts"].clone(),
+        None => env["seat_parts"].clone(),
+    };
+    (seat, ask.clone())
+}
+
+async fn save(h: &dyn Hub, r: &Value) {
+    let name = format!("doc.tester.run.{}", r["id"].as_str().unwrap());
+    h.doc_create(&name, r.clone()).await.unwrap();
+}
+
+/// Exactly one note, and one start where `started`, for the seat of `r`.
+fn check_answer(p: &Player, r: &Value, started: bool) {
+    let (seat, ask) = asked(r);
+    let of_run = |kind: &str, field: &str| -> Vec<Message> {
+        events(p, kind)
+            .into_iter()
+            .filter(|m| m.body[field] == r["id"])
+            .collect()
+    };
+    let notes = of_run("note.test", "id");
+    if seat.is_null() {
+        assert!(notes.is_empty());
+    } else {
+        assert_eq!(notes.len(), 1, "{r}");
+        let note = &notes[0];
+        assert_eq!(json!(note.env.recipient().unwrap()), seat);
+        assert_eq!(note.env.id, format!("test-{}", r["id"].as_str().unwrap()));
+        assert_eq!(json!(note.env.about.as_ref().unwrap().ask), ask);
+        assert_eq!(note.body["build"], r["build"]);
+        assert_eq!(note.body["status"], r["status"]);
+    }
+    if started {
+        let starts: Vec<_> = of_run("evt.tester.run", "run")
+            .into_iter()
+            .filter(|m| m.body["event"] == "started")
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].body["asker"], seat);
+        assert_eq!(starts[0].body["build"], r["build"]);
+        assert_eq!(json!(starts[0].env.about.as_ref().unwrap().ask), ask);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_answers_every_kind_of_seat_once_in_both_versions() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let h = p.connect("tester");
+    let mut runs = finished(&p);
+    // The first restart has yet to announce these runs. The others lack only a result.
+    for (i, r) in runs.iter_mut().enumerate() {
+        r["starting"] = true.into();
+        r["sent_start"] = (i % 2 == 1).into();
+    }
+    let mut failed = runs[0].clone();
+    failed["id"] = "20261220-120100-cd0010".into();
+    failed["status"] = "fail".into();
+    runs.push(failed);
+    for r in &runs {
+        save(h.as_ref(), r).await;
+    }
+    let mut not_run = runs[0].clone();
+    not_run["id"] = "20261220-120200-cd0011".into();
+    not_run["status"] = "not-run".into();
+    not_run["reason"] = "ended".into();
+    not_run["steps"] = json!([]);
+    save(h.as_ref(), &not_run).await;
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let w = worker(dir.path());
+        w.start(h.clone()).await.unwrap();
+        w.shutdown().await;
+    }
+    for r in &runs {
+        check_answer(&p, r, r["sent_start"] == false);
+    }
+    assert!(
+        events(&p, "note.test")
+            .iter()
+            .all(|m| m.body["id"] != not_run["id"])
+    );
+    assert_eq!(events(&p, "evt.tester.not_run").len(), 1);
+    // Two seats with one rendered name each got their own.
+    let mut subjects: Vec<_> = p
+        .hub
+        .stored()
+        .iter()
+        .filter(|s| s.subject.starts_with("note."))
+        .map(|s| s.subject.clone())
+        .collect();
+    subjects.sort();
+    subjects.dedup();
+    for seat in [
+        worker_seat("review", "final-x"),
+        worker_seat("review-final", "x"),
+    ] {
+        let seat: Seat = serde_json::from_value(seat).unwrap();
+        assert!(subjects.contains(&format!("note.{}", seat.key().unwrap())));
+    }
+    let errors = p.check_published(&UnitToml::load(&e.manifest()).unwrap());
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_with_a_wrong_target_publishes_nothing_on_restart() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let h = p.connect("tester");
+    let (_, bad) = p.contracts.examples(RECORD).unwrap();
+    for (i, e) in bad.iter().enumerate() {
+        let mut r = e.value.clone();
+        r["id"] = format!("20261220-130000-cd{i:04}").into();
+        r["host"] = "test-a".into();
+        r["status"] = "pass".into();
+        save(h.as_ref(), &r).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let w = worker(dir.path());
+    w.start(h.clone()).await.unwrap();
+    w.shutdown().await;
+    let sent = |s: &hgl_ai_kit::hub::memory::Stored| {
+        s.subject.starts_with("evt.") || s.subject.starts_with("note.")
+    };
+    let sent: Vec<_> = p.hub.stored().into_iter().filter(sent).collect();
+    assert!(sent.is_empty(), "{sent:?}");
+}
+
+/// A Ready build in v2, for `seat`, that reuses the packed build of `server`.
+async fn ready(p: &Player, seat: Value, id: &str, ask: &str, server: &Value) -> Value {
+    let mut built = fixture(p, BUILT, "ready-worker.json");
+    built["env"]["id"] = format!("built-{ask}").into();
+    built["env"]["about"]["ask"] = ask.into();
+    built["body"]["id"] = id.into();
+    built["body"]["notify_parts"] = seat;
+    for k in ["platform", "arch", "steps", "unit"] {
+        built["body"][k] = server["body"][k].clone();
+    }
+    let mut doc = build_doc(p, &built);
+    doc["reused"] = json!({"from":server["body"]["id"],"host":"build-a","how":"pass"});
+    p.connect("builder")
+        .doc_create(&format!("doc.builder.build.{id}"), doc)
+        .await
+        .unwrap();
+    built
+}
+
+#[tokio::test]
+async fn a_shared_result_answers_each_ask_and_a_replacement_keeps_its_own() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let (packed, server) = pack(&p).await;
+    let one = worker_seat("impl", "demo");
+    let two = json!({"kind":"topic","name":"designer","repo":"demo","issue":7});
+    let first = ready(
+        &p,
+        one.clone(),
+        "20261220-020100-ab0010",
+        "ask-one",
+        &packed,
+    )
+    .await;
+    let second = ready(
+        &p,
+        two.clone(),
+        "20261220-020200-ab0011",
+        "ask-two",
+        &packed,
+    )
+    .await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    for built in [&first, &second, &first] {
+        deliver(&mut p, &mut service, BUILT, built).await;
+        w.drained().await;
+    }
+    let answers = |p: &Player| -> Vec<(Value, Value, Value)> {
+        events(p, "note.test")
+            .iter()
+            .map(|m| {
+                assert_eq!(m.body["status"], "pass");
+                (
+                    json!(m.env.recipient().unwrap()),
+                    json!(m.env.about.as_ref().unwrap().ask),
+                    m.body["build"].clone(),
+                )
+            })
+            .collect()
+    };
+    let of = |built: &Value, seat: &Value| {
+        (
+            seat.clone(),
+            built["env"]["about"]["ask"].clone(),
+            built["body"]["id"].clone(),
+        )
+    };
+    assert_eq!(answers(&p), [of(&first, &one), of(&second, &two)]);
+    let notes = events(&p, "note.test");
+    assert_eq!(notes[1].body["reused"]["from"], notes[0].body["id"]);
+
+    let mut fresh = fixture(&p, "override.tester.v2", "fresh.json");
+    fresh["body"]["item"]["id"] = notes[1].body["id"].clone();
+    let reply = ask(&mut p, &mut service, "override.tester.v2", &fresh).await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    w.drained().await;
+    assert_eq!(answers(&p)[2..], [of(&second, &two)]);
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_event_must_restate_the_request_of_its_build() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (packed, server) = pack(&p).await;
+    let built = ready(
+        &p,
+        worker_seat("review", "final-x"),
+        "20261220-020100-ab0010",
+        "ask-one",
+        &packed,
+    )
+    .await;
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: p.connect("tester"),
+    };
+    let w = worker(dir.path());
+    w.start(ctx.hub.clone()).await.unwrap();
+    let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone());
+    let mut seat = built.clone();
+    seat["body"]["notify_parts"] = worker_seat("review-final", "x");
+    let mut ask = built.clone();
+    ask["env"]["about"]["ask"] = "ask-two".into();
+    for wrong in [&seat, &ask] {
+        let handled = tester.handle(&ctx, &message(wrong)).await;
+        assert!(
+            matches!(&handled, Handled::Stuck(e) if e == "build answers another ask"),
+            "{handled:?}"
+        );
+    }
+    // v1 has no parts. A failed v2 event is not read as v1.
+    let (_, bad) = p.contracts.examples(BUILT).unwrap();
+    let mut wrong: Vec<_> = bad.into_iter().map(|e| e.value).collect();
+    let mut old = built.clone();
+    old["env"]["v"] = 1.into();
+    let mut new = built.clone();
+    new["env"]["v"] = 3.into();
+    wrong.extend([old, new]);
+    for wrong in &wrong {
+        let handled = tester.handle(&ctx, &message(wrong)).await;
+        assert!(matches!(handled, Handled::Refused(_)), "{handled:?}");
+    }
+    let runs = ctx.hub.doc_keys("doc.tester.run.").await.unwrap();
+    assert!(runs.is_empty(), "{runs:?}");
+    w.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn direct_asks_of_a_worker_and_a_topic_are_answered_by_parts() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut asks = Vec::new();
+    for (i, seat) in [
+        worker_seat("review", "final-x"),
+        worker_seat("review-final", "x"),
+        json!({"kind":"topic","name":"designer","repo":"demo","issue":7}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut req = requests::custom(&p, &built);
+        req["env"]["id"] = format!("ask-{i}").into();
+        req["body"]["id"] = format!("20261220-110100-cd010{i}").into();
+        req["env"].as_object_mut().unwrap().remove("seat");
+        req["body"].as_object_mut().unwrap().remove("notify");
+        req["env"]["seat_parts"] = seat;
+        // A rendered name in the body is refused whatever it says.
+        let mut named = req.clone();
+        named["env"]["id"] = format!("named-{i}").into();
+        named["body"]["notify"] = "final-x-7-review".into();
+        assert_eq!(
+            ask(&mut p, &mut service, RUN, &named).await.state,
+            State::Refused
+        );
+        let reply = ask(&mut p, &mut service, RUN, &req).await;
+        assert_eq!(reply.state, State::Accepted, "{reply:?}");
+        w.drained().await;
+        asks.push(req);
+    }
+    // The run of one seat is not another's, though their names are one.
+    let mut other = asks[0].clone();
+    other["env"]["id"] = "ask-other".into();
+    other["env"]["seat_parts"] = asks[1]["env"]["seat_parts"].clone();
+    let refused = ask(&mut p, &mut service, RUN, &other).await;
+    assert_eq!(refused.state, State::Refused, "{refused:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let again = ask(&mut p, &mut service, RUN, &asks[0]).await;
+    assert!(again.repeated, "{again:?}");
+    w.drained().await;
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), asks.len());
+    for (note, req) in notes.iter().zip(&asks) {
+        assert_eq!(
+            json!(note.env.recipient().unwrap()),
+            req["env"]["seat_parts"]
+        );
+        assert_eq!(
+            json!(note.env.about.as_ref().unwrap().ask),
+            req["env"]["id"]
+        );
+        assert_eq!(note.body["id"], req["body"]["id"]);
+        assert_eq!(note.body["build"], built["body"]["id"]);
+    }
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_retry_answers_the_first_ask_of_a_worker() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (packed, server) = pack(&p).await;
+    let seat = worker_seat("impl", "demo");
+    let built = ready(
+        &p,
+        seat.clone(),
+        "20261220-020100-ab0010",
+        "ask-one",
+        &packed,
+    )
+    .await;
+    let mut old = finished(&p)
+        .into_iter()
+        .find(|r| r["purpose"] == "ready" && r["notify_parts"] == seat)
+        .unwrap();
+    old["build"] = built["body"]["id"].clone();
+    old["asked"]["event"]["build"] = built["body"]["id"].clone();
+    old["asked"]["event"]["ask"] = "ask-one".into();
+    old["status"] = "not-run".into();
+    old["reason"] = "ended".into();
+    old["published"] = true.into();
+    for k in ["platform", "arch", "unit"] {
+        old[k] = packed["body"][k].clone();
+    }
+    save(h.as_ref(), &old).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut again = fixture(&p, "req.tester.again.v1", "deploy.json");
+    again["body"]["id"] = old["id"].clone();
+    let reply = ask(&mut p, &mut service, "req.tester.again.v1", &again).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    w.drained().await;
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
+    assert_eq!(json!(notes[0].env.recipient().unwrap()), seat);
+    assert_eq!(
+        notes[0].env.about.as_ref().unwrap().ask.as_deref(),
+        Some("ask-one")
+    );
+    assert_ne!(notes[0].body["id"], old["id"]);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_result_with_a_wrong_target_is_not_reused() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let deliver_as = |id: &str| {
+        let mut next = built.clone();
+        next["env"]["id"] = id.into();
+        next
+    };
+    deliver_build(&mut p, &mut service, &deliver_as("gate-1")).await;
+    w.drained().await;
+    let first = events(&p, "evt.tester.verdict")[0].body["id"].clone();
+    let name = format!("doc.tester.run.{}", first.as_str().unwrap());
+    let mut doc = h.doc_get(&name).await.unwrap().unwrap();
+    doc.value["notify_parts"] = worker_seat("impl", "demo");
+    h.doc_update(&name, doc.value, doc.revision).await.unwrap();
+    for id in ["gate-2", "gate-3"] {
+        deliver_build(&mut p, &mut service, &deliver_as(id)).await;
+        w.drained().await;
+    }
+    let verdicts = events(&p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 3);
+    assert!(verdicts[1].body.get("reused").is_none());
+    assert_eq!(verdicts[2].body["reused"]["from"], verdicts[1].body["id"]);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}

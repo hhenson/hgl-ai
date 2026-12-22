@@ -30,6 +30,17 @@ retries transient reads on the hub clock and checks the saved ask.
 The worker claims the run by ID on its own connection. Restart
 or redelivery picks up a queued run if the handoff was interrupted.
 The admission document points at the run that did the work.
+
+A run for a role answers one seat and one ask, both frozen in `asked`.
+`asker` reads them there and refuses a record whose own target, ask or
+purpose says otherwise. A control seat is known by its name (`notify`),
+a worker or topic by its parts (`notify_parts`), never by a rendered name.
+Gate, release, artifact and night runs have no asker. A build event is
+read by the version it carries and must restate its build's request. The
+start event names the asker. A completed run sends `note.test` once, as
+`test-RUN` with the original ask in `about.ask`, also after reuse,
+`again`, `fresh` or a restart. A run that did not run sends no note.
+
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock

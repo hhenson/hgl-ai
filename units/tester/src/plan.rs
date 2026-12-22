@@ -1,7 +1,7 @@
 //! Freeze selectors at admission. Result rows are never selectors for a retry.
 use crate::lane::{Lane, field};
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, Message, clock::utc_stamp};
+use hgl_ai_kit::{Hub, Message, clock::utc_stamp, hub::Seat};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -56,7 +56,11 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
         event["worktree_trigger"] = if night { "nightly" } else { "full" }.into();
     }
     if custom || purpose == "ready" {
-        event["notify"] = field(b, "notify")?.into();
+        for k in ["notify", "notify_parts"] {
+            if let Some(v) = b.get(k) {
+                event[k] = v.clone()
+            }
+        }
         event["ask"] = m
             .env
             .about
@@ -64,6 +68,11 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
             .and_then(|a| a.ask.clone())
             .context("missing original ask")?
             .into();
+    } else {
+        ensure!(
+            crate::asker::target(b)?.is_none(),
+            "no seat asks for this run"
+        );
     }
     let mut r = initial(
         h,
@@ -73,7 +82,13 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
         json!({"event":event}),
         b,
     );
-    for k in ["purpose", "notify", "worktree_trigger", "times"] {
+    for k in [
+        "purpose",
+        "notify",
+        "notify_parts",
+        "worktree_trigger",
+        "times",
+    ] {
         if let Some(v) = event.get(k) {
             r[k] = v.clone()
         }
@@ -113,24 +128,22 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         );
         r["about"] = json!(a)
     }
-    if m.env.sender.starts_with("bridge.") || m.env.sender == "bridge" {
-        let seat = m.env.seat.as_deref().context("missing seat")?;
+    if crate::asker::from_bridge(&m.env.sender) {
         ensure!(
             m.env.role.is_some()
                 && m.env
                     .about
                     .as_ref()
-                    .is_some_and(|a| a.issue.is_some() && a.repo.is_some())
-                && body.get("notify").is_none_or(|v| v == seat),
-            "incomplete or inconsistent asker"
+                    .is_some_and(|a| a.issue.is_some() && a.repo.is_some()),
+            "incomplete asker"
         );
-        r["notify"] = seat.into();
+        match m.env.from_seat().context("missing seat")? {
+            Seat::Control { name } => r["notify"] = name.into(),
+            parts => r["notify_parts"] = json!(parts),
+        }
         r["about"]["ask"] = m.env.id.clone().into();
     } else {
-        ensure!(
-            m.env.sender == "operator" && body.get("notify").is_none(),
-            "unexpected sender or destination"
-        )
+        ensure!(m.env.sender == "operator", "unexpected sender")
     }
     for k in ["times", "purpose", "worktree_trigger"] {
         if let Some(v) = body.get(k) {
@@ -138,6 +151,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         }
     }
     selectors(&r)?;
+    crate::asker::of(&r)?;
     Ok(r)
 }
 
@@ -164,6 +178,7 @@ pub fn repeat(h: &dyn Hub, id: &str, old: &Value) -> Value {
         "purpose",
         "worktree_trigger",
         "notify",
+        "notify_parts",
         "set",
         "replaces",
     ] {
@@ -190,7 +205,7 @@ pub fn same_ask(a: &Value, b: &Value) -> bool {
     a.is_object()
         && b.is_object()
         && a["body"] == b["body"]
-        && ["kind", "v", "sender", "role", "seat", "about"]
+        && ["kind", "v", "sender", "role", "seat", "seat_parts", "about"]
             .iter()
             .all(|k| a["env"][k] == b["env"][k])
 }
@@ -205,6 +220,7 @@ fn a_retry_changes_delivery_but_not_the_ask() {
     assert!(same_ask(&first, &next));
     for (part, key) in [
         ("env", "seat"),
+        ("env", "seat_parts"),
         ("env", "role"),
         ("env", "sender"),
         ("env", "about"),
