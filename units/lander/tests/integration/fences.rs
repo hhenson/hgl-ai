@@ -25,23 +25,35 @@ async fn missed(journal: &mut Journal, r: &Rig) -> Result<()> {
 
 #[tokio::test]
 async fn head_moves_after_the_last_read_before_receiver_acceptance() -> Result<()> {
+    change_head_at_acceptance(false).await
+}
+
+#[tokio::test]
+async fn head_deleted_after_the_last_read_before_receiver_acceptance() -> Result<()> {
+    change_head_at_acceptance(true).await
+}
+
+async fn change_head_at_acceptance(delete: bool) -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let r = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &r).await?;
-    let other = commit(&r.primary, &[&r.staged.head], "next").await?;
+    let next = if delete {
+        None
+    } else {
+        Some(commit(&r.primary, &[&r.staged.head], "next").await?)
+    };
+    let pull = "refs/pull/34/head";
     let calls = std::cell::Cell::new(0);
     let position = async || {
         calls.set(calls.get() + 1);
         // At the final fence the merge objects have already arrived. Only
         // the receiver can observe a concurrent move from this point.
         if r.primary.commit_exists(&r.staged.merge).await? {
-            r.primary
-                .run_checked(
-                    &["update-ref", "refs/pull/34/head", &other, &r.staged.head],
-                    None,
-                    None,
-                )
-                .await?;
+            let args = match next.as_deref() {
+                Some(other) => ["update-ref", pull, other, &r.staged.head],
+                None => ["update-ref", "-d", pull, &r.staged.head],
+            };
+            r.primary.run_checked(&args, None, None).await?;
         }
         Ok(9)
     };
@@ -57,15 +69,19 @@ async fn head_moves_after_the_last_read_before_receiver_acceptance() -> Result<(
         .unwrap_err();
     assert!(err.to_string().contains("update-ref failed"), "{err}");
     assert_eq!(calls.get(), 3);
-    assert_eq!(r.primary.resolve_commit("refs/pull/34/head").await?, other);
-    missed(&mut journal, &r).await
+    assert_eq!(r.remote.ws.remote_ref(&r.remote.forge, pull).await?, next);
+    let event = journal.record().unwrap().landed_id();
+    missed(&mut journal, &r).await?;
+    assert!(hub.connect("lander").fetch(&event).await?.is_none());
+    Ok(())
 }
 
 #[tokio::test]
 async fn ordinary_git_endpoint_has_no_atomic_head_verifier() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
     let r = Rig::new().await?;
-    let plain = r.restart().await?;
-    let remote = Remotes::new(plain.forge, plain.mirror).await?;
+    let (mut journal, peers) = ready(&hub, &r).await?;
+    let remote = Remotes::new(r.remote.forge.clone(), r.remote.mirror.clone()).await?;
     let staged = remote
         .stage(34, &r.staged.main, &r.staged.head, Time::UNIX_EPOCH)
         .await?;
@@ -74,6 +90,20 @@ async fn ordinary_git_endpoint_has_no_atomic_head_verifier() -> Result<()> {
         err.to_string().contains("atomic PR head verification"),
         "{err}"
     );
+    let before = journal.queue().document();
+    let err = journal
+        .dispatch(&remote, staged, r.mark.clone(), &peers.gate(), async || {
+            Ok(9)
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("atomic PR head verification"),
+        "{err}"
+    );
+    assert_eq!(journal.queue().document(), before);
+    assert!(journal.record().is_none());
+    assert!(hub.connect("lander").doc_get(KEY).await?.unwrap().value["attempt"].is_null());
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
     Ok(())

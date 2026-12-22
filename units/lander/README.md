@@ -113,12 +113,14 @@ both refs before the next holder reconciles the missed push.
 
 ## Limits before live use
 
-- Live acceptance is closed. A normal Git push can omit an unchanged
+- Live acceptance is closed pending #2962. Dispatch refuses an unsupported
+  endpoint before saving an attempt. A normal Git push can omit an unchanged
   PR ref. The forge must verify the author's current head in the same
   transaction that moves main and the mark, or serialize all three.
   Only the integration receiver runs this transaction in a disposable
-  bare repository with `git update-ref --stdin`. Hub reads and the Git
-  transaction remain separate.
+  bare repository with `git update-ref --stdin`. Moving or deleting the PR
+  head after the last read leaves both updates unapplied in that test.
+  Hub reads and the Git transaction remain separate.
 - Accepted IDs accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot

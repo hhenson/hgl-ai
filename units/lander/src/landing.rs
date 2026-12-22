@@ -165,6 +165,20 @@ impl Remotes {
         self.accept(staged, expected_mark, async || Ok(())).await
     }
 
+    // #2962. Never create a recovery obligation for an endpoint that
+    // cannot compare the PR head as part of accepting main and the mark.
+    pub(crate) fn receiver(&self) -> Result<&GitWorkspace> {
+        #[cfg(feature = "integration")]
+        if let Some(primary) = &self.receiver {
+            ensure!(
+                self.forge.url == primary.path().to_str().context("primary path")?,
+                "wrong receiver"
+            );
+            return Ok(primary);
+        }
+        anyhow::bail!("forge lacks atomic PR head verification")
+    }
+
     /// A normal push omits an unchanged PR ref. Until the forge can check
     /// the authoritative head in the acceptance transaction, refuse live
     /// moves. A lost response still requires recovery, never a resend.
@@ -181,14 +195,7 @@ impl Remotes {
         }
         #[cfg(feature = "integration")]
         {
-            let primary = self
-                .receiver
-                .as_ref()
-                .context("forge lacks atomic PR head verification")?;
-            ensure!(
-                self.forge.url == primary.path().to_str().context("primary path")?,
-                "wrong receiver"
-            );
+            let primary = self.receiver()?;
             ensure!(
                 full_head(expected_mark)
                     && full_head(&staged.merge)
