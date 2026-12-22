@@ -61,7 +61,8 @@ fn walk(dir: &Path, extensions: &[&str], recurse: bool, out: &mut Vec<PathBuf>) 
 
 /// The integration test sources Cargo finds by itself in `tests/` (`NAME.rs` and
 /// `NAME/main.rs`, leaving out names that start with a dot, as Cargo does), as
-/// `tests/...` paths, sorted as paths.
+/// `tests/...` paths, sorted as paths. Any other entry that is neither a directory nor a
+/// regular file is an error, as in `data_files`: Cargo would follow a link.
 pub fn test_sources(dir: &Path) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
     for e in sorted(dir)? {
@@ -69,10 +70,17 @@ pub fn test_sources(dir: &Path) -> io::Result<Vec<String>> {
         if name.starts_with('.') {
             continue;
         }
-        if e.file_type()?.is_dir() {
-            if e.path().join("main.rs").exists() {
-                out.push(format!("tests/{name}/main.rs"));
+        let ty = e.file_type()?;
+        if ty.is_dir() {
+            let main = e.path().join("main.rs");
+            match fs::symlink_metadata(&main) {
+                Ok(meta) if meta.is_file() => out.push(format!("tests/{name}/main.rs")),
+                Ok(_) => return Err(not_regular(&main)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
+        } else if !ty.is_file() {
+            return Err(not_regular(&e.path()));
         } else if name.ends_with(".rs") {
             out.push(format!("tests/{name}"));
         }
@@ -178,5 +186,41 @@ mod tests {
                 "tests/suite/main.rs"
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_test_source_that_is_no_regular_file_is_an_error_that_names_it() {
+        use std::os::unix::fs::symlink;
+        type Make = fn(&Path);
+        let cases: [(&str, Make); 6] = [
+            ("suite", |at| symlink("real", at).unwrap()),
+            ("extra.rs", |at| symlink("one.rs", at).unwrap()),
+            ("gone.rs", |at| symlink("missing.rs", at).unwrap()),
+            ("more/main.rs", |at| symlink("../one.rs", at).unwrap()),
+            ("more/main.rs", |at| symlink("missing.rs", at).unwrap()),
+            ("more/main.rs", |at| fs::create_dir(at).unwrap()),
+        ];
+        let tests = || {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["real", "more"] {
+                fs::create_dir(dir.path().join(name)).unwrap();
+            }
+            for file in ["one.rs", "real/main.rs"] {
+                fs::write(dir.path().join(file), "").unwrap();
+            }
+            dir
+        };
+        assert_eq!(
+            test_sources(tests().path()).unwrap(),
+            ["tests/one.rs", "tests/real/main.rs"]
+        );
+        for (name, make) in cases {
+            let dir = tests();
+            let path = dir.path().join(name);
+            make(&path);
+            let err = test_sources(dir.path()).unwrap_err().to_string();
+            assert!(err.starts_with(&format!("{}: ", path.display())), "{err}");
+        }
     }
 }
