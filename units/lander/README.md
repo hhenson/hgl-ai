@@ -10,31 +10,42 @@ One loop for each repository of the landing settings, beside the kit's service:
 
 1. **Ask.** `req.lander.land` names repository, PR, head and task. It is saved
    under the repository's lease before the reply. A repeat changes nothing.
+   An ask that names another task than Forge does is refused, or ended if
+   Forge names the task later.
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
-   on the second host. A moved head, a conflict or a closed PR ends the ask.
+   on the second host. A moved head, a conflict, a closed PR or a head already
+   on `main` ends the ask.
 3. **Judge.** One judge gives the nine lines of `evt.lander.status`, published
    when they change, and the decision to land. An ask that waits for
    evidence holds up no other.
-4. **Gate.** The first ask that lacks only its gate gets a `req.builder.run`
-   for each platform of its unit. The request ID follows from the ask, head,
-   `main`, unit, platform and any replaced build, so a restart repeats the
-   request instead of adding one. A standing pass at the same head and `main`
+4. **Gate.** The first ask that lacks only its gate, and whose gate can be
+   planned, gets a `req.builder.run` for each platform of its unit. The
+   request ID follows from the ask, head, visit to that head, `main`, unit,
+   platform and any replaced build, so a restart repeats the request instead
+   of adding one. Work is replaced when its own record or that of the work it
+   reuses says so. The entry and the lease are checked again before a request. A standing pass at the same head and `main`
    is used again. A failed or refused gate ends the ask.
 5. **Land.** Check the evidence, save the attempt, check again, push `main`
    and the mark together, mirror, publish `evt.lander.landed`, clear the entry.
 6. **Restart.** Settle the saved attempt from Git before anything else. A push
    is never repeated and its outcome is stated under one event ID.
 
-`evt.lander.refused` ends an ask, once for each request. What can still change
+`evt.lander.refused` ends an ask, once for each request. The refusal is saved
+before it is stated. After an interruption that same refusal is stated, even
+if its reason has gone, and the ask cannot land. What can still change
 (a missing review, a freeze, an open question) is a status and the ask waits.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
 delivered stops every landing and fails the health check until `unskip`
-delivers it. The place of the lander's own status event stands for the EVT tail
+delivers it. A page or fact lost after it was saved stops the lander's start.
+The health check `evidence` is ok only when the next place is empty and an own
+event of this run is within what was read; otherwise it says what is unproven.
+The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
 
-`override drop` needs a sender that `landing.overriders` names. `override merge` is
+`override drop` needs a sender that `landing.overriders` names. Its answer waits
+until the journal shows what was saved. `override merge` is
 refused until #2962.
 
 ### Settings
@@ -46,15 +57,18 @@ refused until #2962.
 | `hub` | | URL and credential |
 | `landing` | | path of the landing file, read again at each use |
 | `forge`, `mirror` | | URL with `{repo}`; `credential`: a 0600 file with the Authorization value |
-| `figures.lease_seconds` | 120 | repository lease |
-| `figures.recheck_seconds` | 60 | longest wait before another look, at most a third of the lease |
+| `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
+| `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
+| `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
+| `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for the builder's reply |
 | `figures.git_seconds` | 60 | limit of one Git command |
-| `figures.page_bytes` | 131072 | size of an evidence page |
+| `figures.page_bytes` | 131072 | size of an evidence page, up to the hub's limit for a document |
 
 A change acts on the running service. A bad value keeps the last good one. The
-health check `settings` shows the figures in force. `hub` needs a restart.
+health check `settings` shows the figures in force and the length of each held
+lease. `hub` needs a restart.
 
 ## Operator commands
 
@@ -163,7 +177,10 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 
 `tests/integration/service.rs` runs the service against a played coordinator,
 builder, tester, bridge and a bare Git forge: one landing on JetStream, the
-rest on the memory hub, with a stop after each of the lander's own hub writes.
+rest on the memory hub. The lander is stopped at each write of a landing in
+turn: the dispatch journal, the public queue, the status, the landed event
+and the gate request. Each write of a refusal fails in turn. Interrupted
+evidence writes are unit tests of `history.rs`.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
