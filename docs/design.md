@@ -221,6 +221,7 @@ teams = ["owners"]                    # named teams, labels and webhooks must ex
 labels = ["ready"]
 webhooks = ["adaptor"]
 [forge.repositories.demo.protection]
+push_users = ["<second-lander-login>"] # may push main beside the lander; default none
 merge_users = ["<lander-login>"]      # merge_teams = [...] is also available
 required_statuses = ["gate"]          # unknown names are refused with this field named
 require_up_to_date = true              # refuse a branch behind main

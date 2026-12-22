@@ -869,7 +869,7 @@ this check on its loaded settings before processing asks.
 
 | Check | Required evidence |
 | --- | --- |
-| `doctor --landing protection` as the existing Forge administrator | GET main protection on the working forge for each served repository. Push and both allowlist switches on, push and merge users each exactly the configured lander, both team lists empty, deploy-key pushes off and administrators bound. |
+| `doctor --landing protection` as the existing Forge administrator | GET main protection on the working forge for each served repository. Push and both allowlist switches on, push users exactly the configured lander and that repository's `push_users`, merge users exactly the lander, both team lists empty, deploy-key pushes off and administrators bound. |
 | `doctor --landing preflight` as the installed lander | Fixed landing config, lander hub role and heartbeat key readable, authenticated distinct non-admin Forge identities, profile reads main, isolated landing Git workspace reads mirror `refs/heads/main` without global or system Git config or credential helpers. Compare those SHAs with forge main. |
 | `doctor --landing lander` as the installed lander | Repeat preflight and require active system unit under that account, matching MainPID, InvocationID and full running commit, no heartbeat errors, `last_round` age 0–120 seconds and matching gate digest, loaded targets and staging mirror routes. |
 | `doctor --landing coord` as the running coordinator with its own hub key | Same fresh heartbeat and running commit, SHA-256 of the full JSON gate map matches `gate_digest`, no competing runner in the served tables. |
@@ -2289,6 +2289,13 @@ not in the list (hgl-ai#1905).
    With none of those set, `landing_fields` / `protection_body` remain the lander-only default: a
    new rule asks for the landing fields only, and an existing rule is changed in those fields
    alone (pushes and merges for the lander only, no team, no deploy key, administrators bound).
+   `push_users` in `[forge.repositories.<name>.protection]` (default none) names further users who
+   may push `main` of that repository, such as a second lander (hgl-ai#3294); they get no right
+   to merge. Provision writes the lander and these names; `doctor` and `doctor --landing
+   protection` expect exactly those, in any order. Each user must exist on the forge and may
+   write to the repository: the forge refuses an unknown name and leaves out one without write
+   access. Before you take a user's push right away by hand, remove the name here, or the next
+   provision gives it back.
    Existing status checks and signing stay as they are. Configured required status names are
    recorded but not enforced until the per-repository landing slices enable them. Each step looks
    first, so a run stopped anywhere is finished by the next; two runs cannot overlap.
