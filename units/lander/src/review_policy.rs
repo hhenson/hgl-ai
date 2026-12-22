@@ -745,6 +745,11 @@ impl PolicyDoc {
         ))
     }
 
+    /// The live revision alone, to confirm an earlier [Self::read].
+    pub(crate) async fn current_revision(hub: &dyn Hub) -> anyhow::Result<Option<u64>> {
+        Ok(hub.doc_get(Self::RULES).await?.map(|d| d.revision.0))
+    }
+
     fn retained(current: &Doc, kept: Option<&Doc>) -> Self {
         let revision = current.revision.0;
         let mut freezes = BTreeMap::new();

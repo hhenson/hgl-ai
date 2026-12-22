@@ -1,5 +1,5 @@
 //! Operator client. Only the service can authorize or apply the request.
-use crate::{git::full_head, redact::single_line, schema};
+use crate::{git::full_head, redact::redact, schema};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, State,
@@ -85,6 +85,22 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
     Ok(Draft::new("req.lander.override", body).id(id.unwrap_or_else(hub::new_id)))
 }
 
+/// A peer's reason is untrusted. Show it only as short plain words that
+/// redaction leaves unchanged. Never try to mask part of an escaped value.
+fn refusal_reason(reason: Option<&str>) -> String {
+    let plain = |s: &str| {
+        !s.trim().is_empty()
+            && s.len() <= 200
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || " .,:;()#_-".contains(c))
+    };
+    match reason {
+        None => "refused".into(),
+        Some(s) if plain(s) && redact(s) == s => s.into(),
+        Some(_) => "reason withheld".into(),
+    }
+}
+
 pub async fn send(h: &dyn Hub, draft: Draft) -> Result<Done> {
     let id = draft.id.clone().context("missing override ID")?;
     let until = h.clock().now() + chrono::Duration::minutes(5);
@@ -110,7 +126,7 @@ pub async fn send(h: &dyn Hub, draft: Draft) -> Result<Done> {
     match reply.state {
         State::Done => Ok(Done::new(reply.body(&id), format!("override {id} done"))),
         State::Refused => {
-            let why = single_line(reply.reason.as_deref().unwrap_or("refused"), 512);
+            let why = refusal_reason(reply.reason.as_deref());
             let mut refusal = Reply::refused(&why);
             refusal.repeated = reply.repeated;
             Err(WithValue::new(
@@ -209,6 +225,24 @@ mod tests {
                 req.body,
                 json!({"way":way,"item":{"id":"event-1"},"reason":"why"})
             );
+        }
+    }
+
+    #[test]
+    fn refusals_show_only_plain_reasons() {
+        assert_eq!(refusal_reason(None), "refused");
+        assert_eq!(refusal_reason(Some("already handled")), "already handled");
+        for reason in [
+            r#"token=\"example\""#,
+            r#"token=\\\"example\\\""#,
+            "token=example",
+            "seed: example",
+            "see /home/someone/key",
+            "line\nbreak",
+            " ",
+            "a".repeat(201).as_str(),
+        ] {
+            assert_eq!(refusal_reason(Some(reason)), "reason withheld", "{reason}");
         }
     }
 

@@ -10,7 +10,7 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?i:\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,})",
         r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
         r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
-        r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
+        r#"(?:\\*"[^"\r\n]*"|\\*'[^'\r\n]*'|[^\s,'";]+)"#,
         r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
         r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#,
         r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
@@ -63,4 +63,20 @@ pub fn single_line(s: &str, max_bytes: usize) -> String {
         escaped.push_str(suffix);
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn escaped_quotes_do_not_end_an_assignment() {
+        for text in [
+            r#"token=\"example\""#,
+            r#"token=\\"example\\""#,
+            r"token=\'example\'",
+            r#"token="example""#,
+            "token=example",
+        ] {
+            assert_eq!(super::redact(text), "[redacted]", "{text}");
+        }
+    }
 }

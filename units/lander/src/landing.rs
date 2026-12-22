@@ -85,14 +85,21 @@ impl Remotes {
         Ok(remotes)
     }
 
-    /// The empty tree and previous mark are independent of any repository
-    /// contents. Use a distinct nonce even on retries with the same parent.
+    /// The empty tree is independent of any repository contents. Each mark
+    /// descends from the previous one, so the chain identifies the primary
+    /// without naming a host or path. Use a distinct nonce even on retries
+    /// with the same parent.
     async fn next_mark(&self, previous: &str) -> Result<String> {
         let tree = self.ws.run_checked(&["mktree"], None, Some(b"")).await?;
+        let parents: &[&str] = if previous.is_empty() {
+            &[]
+        } else {
+            &[previous]
+        };
         self.ws
             .commit_tree(
                 tree.trim(),
-                &[],
+                parents,
                 &format!("lander {} after {previous}", hub::new_id()),
                 &lander_identity(),
                 Time::UNIX_EPOCH,
@@ -100,19 +107,41 @@ impl Remotes {
             .await
     }
 
+    async fn current_mark(&self) -> Result<Option<String>> {
+        self.ws
+            .fetch_ref_history(&self.forge, MARK, "refs/hgl/mark")
+            .await
+    }
+
     /// The first Git action on startup or takeover. Losing the CAS means
     /// the caller must stop and reacquire before attempting any recovery.
     pub async fn advance_mark(&self) -> Result<String> {
-        let previous = self
-            .ws
-            .remote_ref(&self.forge, MARK)
-            .await?
-            .unwrap_or_default();
-        let next = self.next_mark(&previous).await?;
+        let previous = self.current_mark().await?.unwrap_or_default();
+        self.advance_from(&previous).await
+    }
+
+    async fn advance_from(&self, previous: &str) -> Result<String> {
+        let next = self.next_mark(previous).await?;
         self.ws
-            .push_ref(&self.forge, &next, MARK, Some(&previous))
+            .push_ref(&self.forge, &next, MARK, Some(previous))
             .await?;
         Ok(next)
+    }
+
+    /// The primary that took `mark` still holds it or a later mark. Check
+    /// this before any recovery ref operation. Another primary, even with
+    /// the same base, head and PR, leaves the attempt pending.
+    pub async fn bound(&self, mark: &str) -> Result<String> {
+        ensure!(full_head(mark), "invalid mark");
+        let current = self
+            .current_mark()
+            .await?
+            .context("attempt is not bound to this primary")?;
+        ensure!(
+            current == mark || self.ws.is_ancestor(mark, &current).await?,
+            "attempt is not bound to this primary"
+        );
+        Ok(current)
     }
 
     pub async fn stage(&self, pr: u64, main: &str, head: &str, now: Time) -> Result<Staged> {
@@ -226,6 +255,10 @@ impl Remotes {
                 "invalid attempt"
             );
             self.verify_merge(staged).await?;
+            ensure!(
+                self.current_mark().await?.as_deref() == Some(expected_mark),
+                "mark moved"
+            );
             let next = self.next_mark(expected_mark).await?;
             let pull = pull_ref(staged.pr);
             ensure!(
@@ -274,8 +307,9 @@ impl Remotes {
 
     /// A positive answer may be an ancestor: the owner may already have
     /// advanced main. No mirror or hub read can settle a primary move.
-    pub async fn resume(&self, staged: &Staged) -> Result<(String, bool)> {
-        let new_mark = self.advance_mark().await?;
+    pub async fn resume(&self, staged: &Staged, mark: &str) -> Result<(String, bool)> {
+        let current = self.bound(mark).await?;
+        let new_mark = self.advance_from(&current).await?;
         let landed = self.on_primary(staged).await?;
         if landed {
             self.advance_mirror(&staged.merge).await?;

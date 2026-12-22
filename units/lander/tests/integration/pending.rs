@@ -45,6 +45,21 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
             format!("lander: {error}")
         );
     }
+    let name = dir.path().join("token=example\nmissing.json");
+    let missing = Command::new(&program)
+        .args(["--json", "override", "--request"])
+        .arg(&name)
+        .output()?;
+    assert_eq!(missing.status.code(), Some(1));
+    let why = "cannot read the request file (entity not found)";
+    assert_eq!(
+        serde_json::from_slice::<Value>(&missing.stdout)?,
+        json!({"error": why})
+    );
+    assert_eq!(
+        String::from_utf8(missing.stderr)?,
+        format!("lander: {why}\n")
+    );
     assert_eq!(
         run_ways(&program)?,
         json!(["merge", "drop", "skip", "unskip"])
@@ -171,7 +186,11 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
         result = &mut result => panic!("override ended before delivery {result:?}"),
         next = reopened.next() => next.unwrap()?,
     };
-    let reply = Reply::refused(format!("token=example\n{}", "a".repeat(1024))).repeated();
+    let reply = Reply::refused(format!(
+        "token=\\\"example\\\" token=example\n{}",
+        "a".repeat(1024)
+    ))
+    .repeated();
     h2.answer(request.message.as_ref().unwrap(), reply.body("skip-1"))
         .await?;
     request.ack().await?;
@@ -180,14 +199,17 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
     let body: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(body["id"], "skip-1");
     assert_eq!(body["repeated"], true);
-    let why = body["reason"].as_str().unwrap();
-    assert!(why.starts_with("[redacted]") && why.len() <= 512 && why.ends_with('…'));
-    assert!(!body.to_string().contains("example"));
+    let why = "reason withheld";
+    assert_eq!(body["reason"], why);
     assert_eq!(body["error"], format!("override skip-1 refused: {why}"));
+    let stderr = String::from_utf8(output.stderr)?;
     assert_eq!(
-        String::from_utf8(output.stderr)?.trim(),
+        stderr.trim(),
         format!("lander: override skip-1 refused: {why}")
     );
+    for shown in [body.to_string(), stderr] {
+        assert!(!shown.contains("example"), "{shown}");
+    }
     assert!(next.release().await?);
     drop(first);
     drop(h);

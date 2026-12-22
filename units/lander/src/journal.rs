@@ -302,13 +302,31 @@ impl Journal {
         ensure!(current == decision, "landing decision changed");
         remote
             .accept(&record.staged, &record.mark, async || {
-                current
-                    .before_acceptance(self.hub.as_ref(), &facts, gate.settings)
+                let hub = self.hub.clone();
+                let rules = current
+                    .before_acceptance(hub.as_ref(), &facts, gate.settings)
                     .await?;
                 self.refresh().await?;
-                crate::tier::require_current(gate.events, current_evt().await?)
+                crate::tier::require_current(gate.events, current_evt().await?)?;
+                self.require_held()?;
+                current.unchanged(hub.as_ref()).await?;
+                crate::tier::require_current(gate.events, current_evt().await?)?;
+                // The last await. A former holder must stop here even
+                // before a successor advances the mark.
+                self.require_held()?;
+                current.settled(gate.settings, &rules, &record.ask.repo, hub.clock().now())
             })
             .await?;
+        Ok(())
+    }
+
+    /// The local deadline, without a read. A takeover still needs the
+    /// mark fence for a write already in flight.
+    fn require_held(&self) -> Result<()> {
+        ensure!(
+            self.hub.clock().now() < self.lease.record().until,
+            "lost dispatch lease"
+        );
         Ok(())
     }
 
@@ -321,7 +339,7 @@ impl Journal {
         };
         match record.state {
             State::Dispatched => {
-                let (_, landed) = remote.resume(&record.staged).await?;
+                let (_, landed) = remote.resume(&record.staged, &record.mark).await?;
                 let mut queue = self.queue.clone();
                 if landed {
                     record.state = State::Landed;
@@ -332,6 +350,7 @@ impl Journal {
                 self.save(queue, Some(record)).await?;
             }
             State::Landed => {
+                remote.bound(&record.mark).await?;
                 ensure!(
                     remote.on_primary(&record.staged).await?,
                     "saved landing missing from primary"

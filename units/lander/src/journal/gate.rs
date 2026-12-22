@@ -43,7 +43,7 @@ pub(super) struct Decision {
     questions: Questions,
 }
 
-async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<Judgement> {
+async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<(Judgement, PolicyDoc)> {
     let policy = PolicyDoc::read(hub).await;
     let review = facts.require_review(judge(
         policy.as_ref().map_err(String::as_str),
@@ -51,12 +51,17 @@ async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<Judgement> {
         &facts.receipts,
     ))?;
     let rules = policy.map_err(anyhow::Error::msg)?;
+    require_unfrozen(&rules, facts.target.repo, hub.clock().now())?;
+    Ok((review, rules))
+}
+
+fn require_unfrozen(rules: &PolicyDoc, repo: &str, now: hgl_ai_kit::Time) -> Result<()> {
     ensure!(
-        !rules.frozen(facts.target.repo, hub.clock().now()),
+        !rules.frozen(repo, now),
         "repository frozen at rules r{}",
         rules.revision()
     );
-    Ok(review)
+    Ok(())
 }
 
 impl Decision {
@@ -74,13 +79,13 @@ impl Decision {
         Ok(())
     }
 
-    async fn verify_rules(&self, hub: &dyn Hub, facts: &Checked<'_>) -> Result<()> {
-        let current = assess(hub, facts).await?;
+    async fn verify_rules(&self, hub: &dyn Hub, facts: &Checked<'_>) -> Result<PolicyDoc> {
+        let (current, rules) = assess(hub, facts).await?;
         ensure!(
             current == self.review,
             "rules changed during gate ({current})"
         );
-        Ok(())
+        Ok(rules)
     }
 
     // A replacement takes effect on the document write, even if its
@@ -91,10 +96,42 @@ impl Decision {
         hub: &dyn Hub,
         facts: &Checked<'_>,
         settings: &Path,
-    ) -> Result<()> {
+    ) -> Result<PolicyDoc> {
         self.questions.verify(hub).await?;
-        self.verify_rules(hub, facts).await?;
+        let rules = self.verify_rules(hub, facts).await?;
         self.verify_work(hub).await?;
+        self.verify_settings(settings)?;
+        Ok(rules)
+    }
+
+    /// The second collect. Each revision is per document and only rises,
+    /// so if this pass reads every revision [Self::before_acceptance]
+    /// compared, all of them held together at one instant between the
+    /// passes, after every other check. A write during the first pass is
+    /// seen here. A write after this read is after the decision; only the
+    /// receiver could fence it (#2962).
+    pub(super) async fn unchanged(&self, hub: &dyn Hub) -> Result<()> {
+        self.questions.verify(hub).await?;
+        ensure!(
+            PolicyDoc::current_revision(hub).await? == self.review.revision,
+            "rules changed during gate"
+        );
+        self.verify_work(hub).await
+    }
+
+    /// No await between these local checks and submission.
+    pub(super) fn settled(
+        &self,
+        settings: &Path,
+        rules: &PolicyDoc,
+        repo: &str,
+        now: hgl_ai_kit::Time,
+    ) -> Result<()> {
+        require_unfrozen(rules, repo, now)?;
+        self.verify_settings(settings)
+    }
+
+    fn verify_settings(&self, settings: &Path) -> Result<()> {
         ensure!(
             self.settings == std::fs::read_to_string(settings)?,
             "landing settings changed"
@@ -185,7 +222,7 @@ impl Gate<'_> {
                     .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
             },
         );
-        let review = assess(hub, &facts).await?;
+        let (review, _) = assess(hub, &facts).await?;
 
         let row = &file["github"]["gate"][&ask.repo]["units"][self.unit];
         let platforms: Vec<String> = serde_json::from_value(row["verdicts"].clone())?;

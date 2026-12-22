@@ -127,11 +127,12 @@ async fn change_head_at_acceptance(change: Change) -> Result<()> {
         }
     };
     let calls = std::cell::Cell::new(0);
+    let written = std::cell::Cell::new(false);
     let position = async || {
         calls.set(calls.get() + 1);
         // At the final fence the merge objects have already arrived. Only
         // the receiver can observe a concurrent move from this point.
-        if r.primary.commit_exists(&r.staged.merge).await? {
+        if r.primary.commit_exists(&r.staged.merge).await? && !written.replace(true) {
             for write in &writes {
                 r.primary
                     .run_checked(
@@ -155,7 +156,7 @@ async fn change_head_at_acceptance(change: Change) -> Result<()> {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("update-ref failed"), "{err}");
-    assert_eq!(calls.get(), 3);
+    assert_eq!(calls.get(), 4);
     for (name, value) in [pull, source, guard].into_iter().zip(expected) {
         assert_eq!(
             r.remote
@@ -298,6 +299,195 @@ async fn changes_during_the_post_save_rules_read_block_acceptance_without_an_eve
         missed(&mut journal, &r).await?;
         assert!(hub.connect("lander").fetch(&id).await?.is_none());
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    Replace(&'static str, &'static str),
+    Freeze,
+    Settings,
+}
+
+async fn write_late(hub: &MemoryHub, peers: &Peers, write: Late) {
+    match write {
+        Late::Replace(owner, key) => {
+            let h = hub.connect(owner);
+            let mut doc = h.doc_get(key).await.unwrap().unwrap();
+            doc.value["replaced"] = json!({"by":"20261220-070100-ab0009"});
+            h.doc_update(key, doc.value, doc.revision).await.unwrap();
+        }
+        Late::Freeze => {
+            let h = hub.connect("rules");
+            let key = "doc.rules.rules";
+            let rev = h.doc_get(key).await.unwrap().unwrap().revision;
+            h.doc_update(key, frozen_rules().unwrap(), rev)
+                .await
+                .unwrap();
+        }
+        Late::Settings => std::fs::write(peers.settings.path(), "").unwrap(),
+    }
+}
+
+// After transfer, hold one read of the first final pass. Each write
+// touches a dependency that pass has already compared, with no EVT.
+#[tokio::test]
+async fn writes_during_the_final_pass_block_acceptance_with_both_refs_unchanged() -> Result<()> {
+    const BUILD: &str = "doc.builder.build.20261220-070100-ab0005";
+    const RESTATED: &str = "doc.builder.build.20261220-070100-ab0006";
+    const RUN: &str = "doc.tester.run.20261220-070200-cd0005";
+    const LEASE: &str = "get:doc.lander.dispatch.demo";
+    let tester = "get:doc.tester.run.20261220-070200-cd0005";
+    let work = "work changed during gate";
+    let rules = "rules changed during gate";
+    let settings = "landing settings changed";
+    // The post-save check reads the tester record once before the fence.
+    // The final lease refresh is the first lease read after that check.
+    // The final local checks follow the fourth tail read.
+    for (point, skip, write, reuse, why, tail) in [
+        (tester, 1, Late::Replace("builder", BUILD), false, work, 3),
+        (tester, 1, Late::Replace("builder", BUILD), true, work, 3),
+        (tester, 1, Late::Replace("builder", RESTATED), true, work, 3),
+        (tester, 1, Late::Freeze, false, rules, 3),
+        (LEASE, 0, Late::Settings, false, settings, 4),
+        (LEASE, 0, Late::Freeze, false, rules, 3),
+        (LEASE, 0, Late::Replace("tester", RUN), false, work, 3),
+    ] {
+        let case = format!("{point} {write:?} {reuse}");
+        let (hub, _) = MemoryHub::scripted();
+        let r = Rig::new().await?;
+        let (mut journal, mut peers) = ready(&hub, &r).await?;
+        if reuse {
+            restate(&hub, &mut peers).await?;
+        }
+        let calls = std::cell::Cell::new(0);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let send = std::cell::RefCell::new(Some(tx));
+        let position = async || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                let gates: Vec<_> = (0..=skip).map(|_| hub.gate(point)).collect();
+                assert!(send.borrow_mut().take().unwrap().send(gates).is_ok());
+            }
+            Ok(peers.events.len() as u64)
+        };
+        let gate = peers.gate();
+        let dispatch =
+            journal.dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
+        let interleave = async {
+            let gates = rx.await.unwrap();
+            let (held, passed) = gates.split_last().unwrap();
+            for g in passed {
+                g.reached().await;
+                g.open();
+            }
+            held.reached().await;
+            assert!(r.primary.commit_exists(&r.staged.merge).await.unwrap());
+            write_late(&hub, &peers, write).await;
+            held.open();
+        };
+        let err = {
+            tokio::pin!(dispatch);
+            tokio::select! {
+                result = &mut dispatch => panic!("ended before the final pass {case} {result:?}"),
+                () = interleave => dispatch.await.unwrap_err(),
+            }
+        };
+        assert!(err.to_string().contains(why), "{case}: {err}");
+        assert_eq!(calls.get(), tail, "{case}");
+        let id = journal.record().unwrap().landed_id();
+        missed(&mut journal, &r).await?;
+        assert!(hub.connect("lander").fetch(&id).await?.is_none());
+    }
+    Ok(())
+}
+
+// The third tail read is the first pass's last; the fourth is the last
+// await before submission.
+#[tokio::test]
+async fn a_final_tail_read_that_outlives_the_lease_cannot_submit() -> Result<()> {
+    for late in [3, 4] {
+        let (hub, clock) = MemoryHub::scripted();
+        let r = Rig::new().await?;
+        let (mut journal, peers) = ready(&hub, &r).await?;
+        let calls = std::cell::Cell::new(0);
+        let position = async || {
+            calls.set(calls.get() + 1);
+            if calls.get() == late {
+                assert!(r.primary.commit_exists(&r.staged.merge).await?);
+                clock.advance(TTL);
+            }
+            Ok(peers.events.len() as u64)
+        };
+        let err = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                position,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("lost dispatch lease"),
+            "{late}: {err}"
+        );
+        assert_eq!(calls.get(), late);
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+        let id = journal.record().unwrap().landed_id();
+        let h = Arc::new(hub.connect("lander"));
+        let mut next = Journal::acquire(h.clone(), "demo", "second", TTL).await?;
+        missed(&mut next, &r).await?;
+        assert!(h.fetch(&id).await?.is_none());
+    }
+    Ok(())
+}
+
+// Both rigs build identical commits, so only the mark chain tells them
+// apart. Recovery on B must not settle A's attempt.
+#[tokio::test]
+async fn recovery_on_another_primary_leaves_the_attempt_pending() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let a = Rig::new().await?;
+    let b = Rig::new().await?;
+    assert_eq!(a.staged, b.staged);
+    assert_ne!(a.mark, b.mark);
+    let (mut journal, peers) = ready(&hub, &a).await?;
+    journal
+        .dispatch(
+            &a.remote,
+            a.staged.clone(),
+            a.mark.clone(),
+            &peers.gate(),
+            async || Ok(peers.events.len() as u64),
+        )
+        .await?;
+    assert_eq!(a.primary.resolve_commit(MAIN).await?, a.staged.merge);
+    // The success reply is lost. The record still says dispatched.
+    let id = journal.record().unwrap().landed_id();
+    let saved = hub.connect("lander").doc_get(KEY).await?.unwrap().value;
+    let refused = async |journal: &mut Journal| {
+        let err = journal.recover(&b.restart().await?).await.unwrap_err();
+        assert!(
+            err.to_string().contains("not bound to this primary"),
+            "{err}"
+        );
+        assert_eq!(b.primary.resolve_commit(MARK).await?, b.mark);
+        assert_eq!(b.primary.resolve_commit(MAIN).await?, b.staged.main);
+        assert!(journal.queue().asks()[0].under_way);
+        anyhow::Ok(())
+    };
+    refused(&mut journal).await?;
+    assert_eq!(
+        hub.connect("lander").doc_get(KEY).await?.unwrap().value,
+        saved
+    );
+    assert!(journal.recover(&a.restart().await?).await?.is_some());
+    refused(&mut journal).await?;
+    journal.finish(&a.restart().await?).await?;
+    assert!(hub.connect("lander").fetch(&id).await?.is_some());
     Ok(())
 }
 
