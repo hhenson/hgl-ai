@@ -200,6 +200,8 @@ pub struct Run {
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub mem_bytes: u64,
+    /// Cores' time of the whole turn, where it runs in a slice; `None` for no limit.
+    pub cpus: Option<u32>,
     /// The turn's original hard deadline, including launch and login checks.
     pub deadline: Instant,
     /// TERM to KILL.
@@ -620,7 +622,7 @@ async fn run_with_env(
     }
     if c.get_method() == Method::Scope {
         // A slice of its own, which the caps the agent runs join (`HGL_AI_SLICE`).
-        c = c.slice(turn_slice(marker));
+        c = c.slice(turn_slice(marker)).slice_cpus(limits.cpus);
     }
     let mut tree = TreeId {
         cgroup: None,

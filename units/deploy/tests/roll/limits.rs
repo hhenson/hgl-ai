@@ -87,7 +87,7 @@ impl History {
 }
 
 // Write `[deploy.limits]` as an operator does, while the programs run.
-fn write_limits(f: &Fleet, limits: &str) {
+pub(super) fn write_limits(f: &Fleet, limits: &str) {
     let path = f.opts.file.as_ref().unwrap();
     let mut file: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let limits = limits.parse::<toml::Table>().unwrap();

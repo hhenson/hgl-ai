@@ -219,6 +219,10 @@ pub struct Driven {
     pub unreachable: bool,
 }
 
+/// Set for a step the pool admitted: its memory is counted, so its caps take no share of the
+/// host (hgl-ai#3051). A build without a pool leaves it out.
+pub const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
+
 /// The variables every step sees: `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR`,
 /// plus `CARGO_TARGET_DIR` and `TMPDIR` inside its build workspace.
 /// Set `HGL_AI_STRUCTURE_BASE` when the checkout has a base so stacked gates

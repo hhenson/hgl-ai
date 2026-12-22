@@ -61,8 +61,9 @@ and the version's installation manifest.
 
 ## Limits
 
-The hub refuses a document above 1 MiB + 64 KiB. These figures keep both
-documents below that. Each is a setting in `[deploy.limits]` of the host file:
+The hub refuses a document above 1 MiB + 64 KiB. All but the last two of these
+figures keep both documents below that. Each is a setting in `[deploy.limits]`
+of the host file:
 
 | Setting | Default | Acts on |
 | --- | --- | --- |
@@ -74,11 +75,15 @@ documents below that. Each is a setting in `[deploy.limits]` of the host file:
 | `requests` | 512 | Unsigned request IDs remembered. An older request is refused. |
 | `signed` | 1024 | Signed orders from elsewhere, for good. |
 | `restarts` | 16 | Finished restarts kept per host. |
+| `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
+| `health_restored_seconds` | 30 | The least time to ask a version already put back. |
 
 The service and each agent read their own host's file again at each use, so a
-change needs no restart. It counts from the next event or tick. All the
-figures are checked together: `0 < rest < retire < warn < pressure <= 0.926`,
-each count is at least 1, and full request histories and queues must fit below
+change needs no restart. It counts from the next event or tick. A health check
+under way ends with the figures that it began with. All the figures are
+checked together: `0 < rest < retire < warn < pressure <= 0.926`,
+`0 < health_every_seconds <= health_restored_seconds <= 300`, each count is at
+least 1, and full request histories and queues must fit below
 `warn`. If the file is refused, the last good figures stay, also over a
 restart. The set and each host report hold the figures in force under
 `limits`, with the reason in `refused`. `deploy status` shows both, and health
@@ -135,9 +140,16 @@ directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
 per line. `systemd-pair` expects a protected `labels` file with the two
 notify service names. The service manager must drain on stop. A macOS
 installation needs a native helper implementing the same verbs and receipts.
-The agent checks a fresh up event for the host and boot, then requests
-health from that host. Command checks receive the agent's selected host
-file and only the lookup variables `HOME`, `XDG_CONFIG_HOME` and `PATH`.
+The agent checks a fresh up event for the host and boot, then requests health
+from that host. During a hand-over the old process can answer too, so only an
+answer with the `id` of that up event counts. The agent asks again every
+`health_every_seconds` until 300 seconds after the hand-over, then the roll
+has failed, also when the agent was away meanwhile. A version put back whose
+start is recorded still gets `health_restored_seconds` then. A version whose
+kit does not give the `id` cannot be verified as a service: it is rolled back.
+It can still be the version put back, as it then runs alone. Command checks
+receive the agent's selected host file and only the lookup variables `HOME`,
+`XDG_CONFIG_HOME` and `PATH`.
 
 ## Verification
 
