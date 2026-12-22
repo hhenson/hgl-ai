@@ -636,9 +636,9 @@ impl Plan {
     }
 
     // A package keeps every version that its release tree packs. The first
-    // event of a landing can still come and put another one before it, so some
-    // landings before each latest one stay with it: those of a unit, and those
-    // of a unit before each release in use. `landings` has their count.
+    // event of a landing can still come and put another one before it, so the
+    // landing before each latest one stays with it: that of a unit, and that
+    // of a unit before each release in use.
     fn live_versions(&self, hosts: &Map<String, Host>) -> Set<(String, String)> {
         let mut live = Set::new();
         let mut add = |unit: &str, version: &str| {
@@ -671,8 +671,7 @@ impl Plan {
         }
         let units: Vec<_> = self.places.iter().flat_map(|p| p.landings.keys()).collect();
         let latest = |unit: &str, end: u64| {
-            let landings = self.landings_to(unit, end).into_iter();
-            let landings = landings.take(self.limits.landings);
+            let landings = self.landings_to(unit, end).into_iter().take(2);
             let of = |(version, _): (&String, u64)| (unit.to_owned(), version.clone());
             landings.map(of).collect::<Vec<_>>()
         };
