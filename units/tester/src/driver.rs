@@ -197,14 +197,29 @@ fn drive_at_width<const WIDTH: usize>(
     };
     let platform = exec.platform();
     let left_out = |step: &Step| scope_exclusion(step, platform, opts);
+    let named = opts.only.is_some();
+    // Whoever names a step is shown what became of it, so the plan keeps one
+    // that its trigger leaves out. A processor is refused, as a platform is.
+    if let Some(step) = steps
+        .iter()
+        .find(|s| named && !s.on_arch(Some(std::env::consts::ARCH)))
+    {
+        let why = format!(
+            "step {:?} does not run on {}",
+            step.name,
+            std::env::consts::ARCH
+        );
+        return failed(s, why);
+    }
     let planned: Vec<_> = steps
         .into_iter()
-        .filter(|step| left_out(step).is_none())
+        .filter(|step| named || left_out(step).is_none())
         .map(|step| {
             (
                 step,
                 selection::StepPlan {
                     omitted: opts.without.as_ref() == Some(&step.name),
+                    trigger_skip: left_out(step).and_then(|_| step.trigger_skip(&opts.trigger)),
                     ..Default::default()
                 },
             )
@@ -227,11 +242,8 @@ fn drive_at_width<const WIDTH: usize>(
             ))
         })
         .collect();
-    if planned.is_empty()
-        || opts
-            .only
-            .as_ref()
-            .is_some_and(|o| o.len() != planned.len() && opts.trigger == Trigger::Manual)
+    if planned.iter().all(|(_, plan)| plan.trigger_skip.is_some())
+        || opts.only.as_ref().is_some_and(|o| o.len() != planned.len())
     {
         return failed(s, "no matching test plan for this platform".into());
     }
