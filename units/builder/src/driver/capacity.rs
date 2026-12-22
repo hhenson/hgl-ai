@@ -1,10 +1,8 @@
 //! Dispatch uses changes in host CPU counters and a fresh MemAvailable.
+use super::figures::Times;
 use crate::recipe::Step;
 use std::io;
 use std::time::Duration;
-
-/// Ignore tiny tick deltas when several builds dispatch together.
-const BURST: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct TickDelta<T> {
@@ -35,6 +33,7 @@ pub(super) struct CpuWindow<T = (u64, u64)> {
     average: TickDelta<T>,
     recent: TickDelta<T>,
     pub since: Option<Duration>,
+    pub times: Times,
 }
 
 impl<T: Copy> CpuWindow<T> {
@@ -47,19 +46,24 @@ impl<T: Copy> CpuWindow<T> {
         cores: usize,
         now: Duration,
         ticks: T,
-        minimum: Duration,
         idle: impl Fn(T, T) -> Option<usize>,
     ) -> usize {
-        self.average.observe(now, ticks, minimum, &idle);
+        let Times {
+            average,
+            recent,
+            poll,
+        } = self.times;
+        self.average.observe(now, ticks, average, &idle);
         // Missing the ledger wake can leave only a long average, even if
         // that average starts at launch. Require a recent observation
-        // before releasing any grants. Allow one burst of coalesced reads.
-        self.recent.observe(now, ticks, BURST, idle);
+        // before releasing any grants. Allow one burst of coalesced reads:
+        // tiny tick deltas are ignored when several builds dispatch together.
+        self.recent.observe(now, ticks, recent, idle);
         self.since = self
             .recent
             .idle
             .map(|(_, since)| since)
-            .filter(|&since| now.saturating_sub(since) <= super::schedule::LEDGER_POLL + BURST);
+            .filter(|&since| now.saturating_sub(since) <= poll + recent);
         let average = self.average.idle.map_or(cores, |(n, _)| n);
         self.recent.idle.map_or(average, |(n, _)| n.min(average))
     }
@@ -92,7 +96,6 @@ impl CpuWindow {
             cores,
             now,
             (total, idle),
-            Duration::from_secs(2),
             |(before, prev_idle), (total, idle)| {
                 let elapsed = total.checked_sub(before)?;
                 let free = idle.checked_sub(prev_idle)?;
@@ -142,9 +145,10 @@ impl Capacity {
     /// The idle cores at dispatch, shared by the groups `starting` together.
     /// The grant is fixed for the step's life, so `min_jobs` keeps a long step
     /// from holding the busy moment's share after its siblings end
-    /// (hgl-ai#3076). Memory still bounds it.
-    pub fn jobs(self, step: &Step, starting: usize) -> usize {
-        let floor = step.min_jobs.map_or(2, |n| n as usize);
+    /// (hgl-ai#3076), and `least` does so for a step without it. Memory still
+    /// bounds it.
+    pub fn jobs(self, step: &Step, starting: usize, least: usize) -> usize {
+        let floor = step.min_jobs.map_or(least, |n| n as usize).max(1);
         let cores = (self.cores / starting).max(floor);
         if step.memory_per_job_mib.is_none() {
             return cores;
@@ -224,13 +228,16 @@ impl Growth {
         self.largest = self.largest.max(bytes);
     }
 
-    /// What to hold back: `percent` (`step_growth_percent`) of the sum, rounded
-    /// up, and at least the largest growth of one step. Peaks are short and
-    /// rarely coincide, so the whole sum idles the host; any one step can still
-    /// reach its reservation. The host reserve stays outside this share.
-    pub fn held(self, percent: u32) -> u64 {
-        let share = (u128::from(self.total) * u128::from(percent)).div_ceil(100) as u64;
-        share.max(self.largest)
+    /// What to hold back: `percent` (`step_growth_percent`) of the sum, and at least
+    /// `least` percent (`step_growth_largest_percent`) of the largest growth of one
+    /// step, both rounded up. Peaks are short and rarely coincide, so the whole sum
+    /// idles the host; any one step can still reach its reservation. The host
+    /// reserve stays outside this share.
+    pub fn held(self, percent: u32, least: u32) -> u64 {
+        let share = |bytes: u64, percent: u32| {
+            (u128::from(bytes) * u128::from(percent)).div_ceil(100) as u64
+        };
+        share(self.total, percent).max(share(self.largest, least))
     }
 }
 
@@ -361,7 +368,7 @@ mod tests {
                 cores,
                 since: None,
             };
-            free.jobs(step, starting)
+            free.jobs(step, starting, 2)
         };
         let plain = step("memory_per_job_mib=512\njob_budget_mib=6144");
         let long = step("memory_per_job_mib=512\njob_budget_mib=6144\nmin_jobs=8");
@@ -412,7 +419,7 @@ mod tests {
         let held = |steps: &[u64], percent| {
             let mut growth = Growth::default();
             steps.iter().for_each(|&bytes| growth.add(bytes));
-            growth.held(percent)
+            growth.held(percent, 100)
         };
         for (percent, bytes) in [(0, 20), (25, 25), (50, 50), (100, 100)] {
             assert_eq!(held(&[20; 5], percent), bytes, "{percent}");
@@ -424,6 +431,11 @@ mod tests {
         // Rounded up: a quarter of 9 is 3. The largest sum does not overflow.
         assert_eq!(held(&[1; 9], 25), 3);
         assert_eq!(held(&[u64::MAX, u64::MAX], 100), u64::MAX);
+        // The floor is a figure too: half of the largest, and none.
+        let mut growth = Growth::default();
+        [60, 11].iter().for_each(|&bytes| growth.add(bytes));
+        assert_eq!((growth.held(0, 50), growth.held(0, 0)), (30, 0));
+        assert_eq!(growth.held(100, 0), 71);
     }
 
     #[test]

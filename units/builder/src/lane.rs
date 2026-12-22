@@ -316,7 +316,6 @@ impl Lane {
                     cfg!(target_os = "macos"),
                     #[cfg(target_os = "macos")]
                     crate::exec::record::Records::new(cfg.root.join("records")),
-                    cfg.resources.step_pool_gib.unwrap_or(u32::MAX),
                     &cfg.resources,
                     &cfg.root.join("ledger"),
                     &cfg.root.join("logs"),
@@ -348,6 +347,10 @@ impl Lane {
     pub fn shell_marker(&self, user: &str) -> Result<PathBuf> {
         crate::build::check_build_id(user)?;
         Ok(self.cfg.root.join("shell-users").join(user))
+    }
+    /// The step pool, on a native lane that has one.
+    pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
+        self.admission.as_ref()
     }
     pub fn reclaim_shells(&self) -> Result<()> {
         let dir = self.cfg.root.join("shell-users");

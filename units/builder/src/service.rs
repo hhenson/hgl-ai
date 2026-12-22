@@ -30,6 +30,7 @@ mod owner;
 pub(crate) use owner::waits_doc;
 mod progress;
 mod queue;
+pub(crate) mod resources;
 mod routing;
 #[cfg(test)]
 mod tests;

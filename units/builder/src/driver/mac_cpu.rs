@@ -1,6 +1,6 @@
 //! CPU capacity for a native macOS pool. Darwin's four host tick counts
 //! are cumulative across all processors and wrap independently.
-use super::capacity::CpuWindow;
+use super::{capacity::CpuWindow, figures::Times};
 use std::io;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
@@ -38,16 +38,17 @@ fn idle(cores: usize, before: [u32; 4], after: [u32; 4]) -> Option<usize> {
 /// Take the first reading at pool startup. Dispatches in one burst share
 /// a reading, so tiny deltas never replace a useful idle fraction. The last
 /// value says whether the count came from a tick delta yet.
-pub(super) fn free(cores: usize, now: Duration) -> io::Result<(usize, Option<Duration>, bool)> {
+pub(super) fn free(
+    cores: usize,
+    now: Duration,
+    times: Times,
+) -> io::Result<(usize, Option<Duration>, bool)> {
     static LAST: LazyLock<Mutex<CpuWindow<[u32; 4]>>> = LazyLock::new(Default::default);
     let mut last = LAST.lock().unwrap();
-    let n = last.observe(
-        cores,
-        now,
-        ticks()?,
-        Duration::from_secs(1),
-        |before, current| idle(cores, before, current),
-    );
+    last.times = times;
+    let n = last.observe(cores, now, ticks()?, |before, current| {
+        idle(cores, before, current)
+    });
     Ok((n, last.since, last.measured()))
 }
 

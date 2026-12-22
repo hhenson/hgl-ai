@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-const HISTORY: usize = 10;
+/// Passing runs kept for each step: the most that `step_peak_runs` can use.
+pub(super) const KEPT: usize = 50;
 
 /// Peaks by repository, step and build id. The id starts with the run's time,
 /// so the last ids are the newest runs, and merging two histories is a union.
@@ -89,7 +90,7 @@ impl Peaks {
         let steps = self.saved.entry(repo.into()).or_default();
         let recent = steps.entry(step.into()).or_default();
         recent.insert(id.into(), peak);
-        if recent.len() > HISTORY {
+        if recent.len() > KEPT {
             recent.pop_first();
         }
     }
@@ -141,8 +142,10 @@ impl Peaks {
         crate::store::write_atomic(file, &serde_json::to_vec(&self.saved)?)
     }
 
-    pub fn expected(&self, repo: &str, step: &str, margin: u32) -> Option<u64> {
-        let peak = *self.saved.get(repo)?.get(step)?.values().max()?;
+    /// The highest of the step's last `runs` peaks and `margin` percent more.
+    pub fn expected(&self, repo: &str, step: &str, runs: usize, margin: u32) -> Option<u64> {
+        let recent = self.saved.get(repo)?.get(step)?.values();
+        let peak = *recent.rev().take(runs).max()?;
         Some(peak.saturating_add(peak.saturating_mul(u64::from(margin)).div_ceil(100)))
     }
 }
@@ -169,8 +172,8 @@ mod tests {
         std::fs::write(task.join("unit"), "common").unwrap();
         std::fs::write(index.join(&run.id), task.to_str().unwrap()).unwrap();
         let from_task = Peaks::load(&dir.path().join("logs"));
-        assert_eq!(from_task.expected("demo/common", "test", 10), Some(55));
-        assert_eq!(from_task.expected("demo/other", "test", 10), None);
+        assert_eq!(from_task.expected("demo/common", "test", 10, 10), Some(55));
+        assert_eq!(from_task.expected("demo/other", "test", 10, 10), None);
         run.reused = Some(crate::build::Reused {
             from: run.id.clone(),
             host: run.host.clone(),
@@ -180,7 +183,7 @@ mod tests {
         run.steps[0].peak_bytes = Some(100);
         crate::store::write_builder_final(&dir.path().join(&run.id), &run, 2).unwrap();
         assert_eq!(
-            Peaks::load(dir.path()).expected("demo", "test", 10),
+            Peaks::load(dir.path()).expected("demo", "test", 10, 10),
             Some(55)
         );
         run.reused = None;
@@ -191,7 +194,7 @@ mod tests {
             crate::store::write_builder_final(&dir.path().join(&run.id), &run, i).unwrap();
         }
         assert_eq!(
-            Peaks::load(dir.path()).expected("demo", "test", 10),
+            Peaks::load(dir.path()).expected("demo", "test", 10, 10),
             Some(11)
         );
     }
@@ -207,13 +210,17 @@ mod tests {
         step.status = StepStatus::Fail;
         step.peak_bytes = Some(500);
         assert!(!peaks.record("demo", "run-10", &step));
-        assert_eq!(peaks.expected("demo", "test", 10), Some(99));
-        assert_eq!(peaks.expected("other", "test", 10), None);
-        assert_eq!(peaks.expected("demo", "fmt", 10), None);
+        assert_eq!(peaks.expected("demo", "test", 10, 10), Some(99));
+        assert_eq!(peaks.expected("other", "test", 10, 10), None);
+        assert_eq!(peaks.expected("demo", "fmt", 10, 10), None);
         step.status = StepStatus::Pass;
         step.peak_bytes = Some(20);
         peaks.record("demo", "run-11", &step);
-        assert_eq!(peaks.expected("demo", "test", 25), Some(25));
+        assert_eq!(peaks.expected("demo", "test", 10, 25), Some(25));
+        // Other counts of runs: the last two, more than there were, and none.
+        assert_eq!(peaks.expected("demo", "test", 2, 0), Some(20));
+        assert_eq!(peaks.expected("demo", "test", 30, 0), Some(90));
+        assert_eq!(peaks.expected("demo", "test", 0, 0), None);
     }
 
     /// hgl-ai#3154: the incoming builder had read its history before the
@@ -235,20 +242,20 @@ mod tests {
             peaks.publish().unwrap();
         };
         pass(&mut old, "run-1", "compiler", 22);
-        assert_eq!(new.expected("demo", "compiler", 0), None);
+        assert_eq!(new.expected("demo", "compiler", 10, 0), None);
         new.refresh();
-        assert_eq!(new.expected("demo", "compiler", 0), Some(22));
+        assert_eq!(new.expected("demo", "compiler", 10, 0), Some(22));
         // Each writes what the other wrote before it.
         pass(&mut new, "run-2", "test", 7);
         pass(&mut old, "run-3", "fmt", 1);
         for step in ["compiler", "test", "fmt"] {
-            assert!(open().expected("demo", step, 0).is_some(), "{step}");
+            assert!(open().expected("demo", step, 10, 0).is_some(), "{step}");
         }
         std::fs::write(&file, "{").unwrap();
         new.refresh();
-        assert_eq!(new.expected("demo", "compiler", 0), Some(22));
+        assert_eq!(new.expected("demo", "compiler", 10, 0), Some(22));
         // The next pass writes a whole file again.
         pass(&mut new, "run-4", "compiler", 23);
-        assert_eq!(open().expected("demo", "compiler", 0), Some(23));
+        assert_eq!(open().expected("demo", "compiler", 10, 0), Some(23));
     }
 }

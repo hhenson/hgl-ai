@@ -2,16 +2,29 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 pub mod lan;
-#[derive(Default, Debug, Clone, Deserialize)]
-#[serde(default)]
+/// `resources`: the figures of the step admission rules at the builder's start
+/// (`driver::figures`). An absent one has its default, and a misspelt one is refused.
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Builder {
+    /// Builds at a time. A restart applies a change.
     pub concurrency: u32,
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
-    pub step_peak_margin_percent: Option<u32>,
-    /// Share of the running steps' summed growth held back, 0 to 100 (default 25).
+    pub step_small_mib: Option<u32>,
+    pub step_small_total_mib: Option<u32>,
     pub step_growth_percent: Option<u32>,
+    pub step_growth_largest_percent: Option<u32>,
+    pub step_peak_margin_percent: Option<u32>,
+    pub step_peak_runs: Option<u32>,
+    pub step_min_jobs: Option<u32>,
+    pub step_sdk_jobs: Option<u32>,
+    pub step_max_parallel: Option<u32>,
+    pub step_cpu_sample_ms: Option<u32>,
+    pub step_cpu_burst_ms: Option<u32>,
+    pub step_poll_ms: Option<u32>,
+    pub step_reprobe_heartbeats: Option<u32>,
 }
 pub fn expand(s: &str) -> std::io::Result<PathBuf> {
     match s.strip_prefix("~/") {

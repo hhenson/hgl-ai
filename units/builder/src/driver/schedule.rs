@@ -13,9 +13,6 @@ use super::step::{Completion, StepContext};
 use crate::exec::{Cancel, HostError, StepSpec};
 use crate::render::waiting;
 
-/// How often a build waiting on a step pool shared with another builder process looks
-/// again for the bytes that process released.
-pub(super) const LEDGER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// How far a waiting step's pool figures move before its build record shows them again.
 const WAIT_REPORT_BYTES: u64 = 4 << 30;
 const WAIT_CORE_DELTA: u32 = 16;
@@ -527,6 +524,10 @@ pub(super) fn run(
         let _on_stop = external.hook(wake());
         let admission = ctx.opts.admission.as_ref().zip(client.as_ref());
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
+        let poll = || {
+            let rules = ctx.opts.admission.as_ref().map(|a| a.host.rules());
+            rules.map_or_else(Default::default, |r| r.times).poll
+        };
         let mut running = 0;
         loop {
             let width = admission.map_or(width, |(policy, _)| policy.width());
@@ -545,8 +546,8 @@ pub(super) fn run(
                         continue;
                     }
                     // Another builder process's release wakes nobody here: a shared
-                    // pool looks again each second (hgl-ai#1530).
-                    Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
+                    // pool looks again each `step_poll_ms` (hgl-ai#1530).
+                    Err(Idle::Wait) if shared => match rx.recv_timeout(poll()) {
                         Ok(event) => (None, event),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if let Some((policy, _)) = admission {
