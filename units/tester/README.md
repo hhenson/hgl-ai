@@ -154,8 +154,11 @@ section with `host`, `root` and `contracts`.
 `resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
 artifact or a recipe. `progress_wait_seconds` (0 to 600, default 5) is
-how long an ended run waits for its last progress events. The service logs
-both values at its start. `HGL_AI_CAP` selects the cap program.
+how long an ended run waits for its last progress events. The running
+service reads both again before each use, so a change needs no restart. A
+value out of range, or a file that does not load, keeps the last good ones.
+The service's own `health` shows the values in force, and the log has each
+change. `HGL_AI_CAP` selects the cap program.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index

@@ -161,6 +161,7 @@ async fn serve_gives_the_same_host_boot_at_each_start() {
         .await
         .unwrap();
     let host = utc_stamp(way::boot().unwrap());
+    let mut places = Vec::new();
     for _ in 0..2 {
         let cfg = serde_json::from_value(cfg.clone()).unwrap();
         let mut served = tokio::spawn(crate::cli::serve(p.connect("tester"), cfg));
@@ -168,7 +169,12 @@ async fn serve_gives_the_same_host_boot_at_each_start() {
             up = ups.next() => up.unwrap().unwrap(),
             result = &mut served => panic!("serve returned before up: {result:?}"),
         };
-        assert_eq!(up.message.unwrap().body["boot"], host.as_str());
+        // Settled, so that the next start is not judged by this message.
+        up.ack().await.unwrap();
+        let up = up.message.unwrap();
+        assert_eq!(up.body["boot"], host.as_str());
+        assert!(!places.contains(&up.place), "{places:?}");
+        places.push(up.place);
         served.abort();
         assert!(served.await.unwrap_err().is_cancelled());
         p.clock.advance(chrono::Duration::seconds(90));
