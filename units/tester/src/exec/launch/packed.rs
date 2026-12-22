@@ -116,8 +116,8 @@ pub(crate) fn command_in(
 /// lead out through a link, so the boundary holds for what a path resolves to.
 struct Boundary(PathBuf);
 
-/// The links that Linux itself follows in one path.
-const MAX_LINKS: u32 = 40;
+/// Where each link followed by hand ends; `None` while that is not known.
+type Ends = BTreeMap<PathBuf, Option<PathBuf>>;
 
 impl Boundary {
     fn new(root: &Path) -> io::Result<Self> {
@@ -138,6 +138,7 @@ impl Boundary {
     /// later use. A dangling link counts by where its target would be.
     fn check_links(&self) -> io::Result<()> {
         let mut dirs = vec![self.0.clone()];
+        let mut ends = Ends::new();
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir)? {
                 let entry = entry?;
@@ -147,7 +148,7 @@ impl Boundary {
                 } else if kind.is_symlink() {
                     match self.resolve(&entry.path()) {
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            self.check_dangling(&entry.path())?;
+                            self.check_dangling(&entry.path(), &mut ends)?;
                         }
                         other => drop(other?),
                     }
@@ -158,18 +159,22 @@ impl Boundary {
     }
 
     /// Follow `link` by hand. A name that does not exist yet stands for a
-    /// file or directory that can still be made there.
-    fn check_dangling(&self, link: &Path) -> io::Result<()> {
+    /// file or directory that can still be made there. Each link is followed
+    /// once, and one that needs its own end has none, so no count is needed.
+    fn check_dangling(&self, link: &Path, ends: &mut Ends) -> io::Result<()> {
         use std::path::Component;
         let mut at = PathBuf::new();
-        let mut rest = vec![link.to_owned()];
-        let mut links = 0;
-        while let Some(path) = rest.pop() {
+        // What is left of each path, and the link whose target it is.
+        let mut rest = vec![(link.to_owned(), None)];
+        while let Some((path, of)) = rest.pop() {
             let mut parts = path.components();
             let Some(part) = parts.next() else {
+                if let Some(link) = of {
+                    ends.insert(link, Some(at.clone()));
+                }
                 continue;
             };
-            rest.push(parts.as_path().to_owned());
+            rest.push((parts.as_path().to_owned(), of));
             match part {
                 Component::ParentDir => drop(at.pop()),
                 Component::CurDir => {}
@@ -179,14 +184,16 @@ impl Boundary {
                 continue;
             }
             match std::fs::read_link(&at) {
-                Ok(target) => {
-                    links += 1;
-                    if links > MAX_LINKS {
-                        return Err(io::Error::other("too many links"));
+                Ok(target) => match ends.get(&at) {
+                    Some(Some(end)) => at = end.clone(),
+                    Some(None) => return Err(io::Error::other("link leads to itself")),
+                    None => {
+                        ends.insert(at.clone(), None);
+                        let link = at.clone();
+                        at.pop();
+                        rest.push((target, Some(link)));
                     }
-                    at.pop();
-                    rest.push(target);
-                }
+                },
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -455,12 +462,22 @@ mod tests {
             (PathBuf::from("../../../new"), false),
             (p.outside.join("new"), false),
             (PathBuf::from("link/new"), false),
+            (PathBuf::from("new/../link"), false),
+            (PathBuf::from("later/../units/demo/later"), true),
         ] {
             symlink(&target, &link).unwrap();
-            let got = boundary.check_dangling(&link);
+            let got = boundary.check_dangling(&link, &mut Ends::new());
             assert_eq!(got.is_ok(), inside, "{target:?}: {got:?}");
             fs::remove_file(&link).unwrap();
         }
+        // A long chain has an end. Each link names the one before it twice,
+        // so following every mention would never finish.
+        symlink("new", demo.join("l0")).unwrap();
+        for n in 1..100 {
+            let target = format!("missing/../l{0}/../l{0}", n - 1);
+            symlink(target, demo.join(format!("l{n}"))).unwrap();
+        }
+        boundary.check_links().unwrap();
         // The archive can supply what an absolute link of the pack waits for.
         let source = p.dir.path().join("source");
         fs::create_dir(&source).unwrap();
