@@ -45,12 +45,16 @@ fn pending(r: &Value) -> bool {
 }
 const MISSING_INPUT: &str = "release input unavailable";
 
+// It ended before any builder had it: the platform has none, or none is up.
+fn unplaced(r: &Value) -> bool {
+    r["status"] == "not-run" && (r["not_run_cause"] == "no-builder" || r["away"].is_string())
+}
+
 // No work exists to bind these retries to the reporting host. Reapply
 // the original ask, including any host, tree or artifact constraint.
 fn place_retry(r: &Value) -> bool {
     let b = asked_body(&r["asked"]);
-    r["not_run_cause"] == "no-builder"
-        || (r["status"] == "not-run" && r["away"].is_string())
+    unplaced(r)
         || (r["status"] == "not-run"
             && r["unit"] == "release"
             && r["reason"] == MISSING_INPUT

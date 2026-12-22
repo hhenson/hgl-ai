@@ -162,9 +162,7 @@ async fn a_request_with_no_live_builder_is_not_run_with_the_reason() {
     service.stop().await.unwrap();
 
     // Once it is back, a retry goes to it.
-    let mut again = placement::gate();
-    again.env.kind = "req.builder.again".into();
-    again.body = json!({"id":FIRST});
+    let again = again(FIRST);
     let why = mac.worker.request(mac.h.clone(), &again).await.unwrap_err();
     assert!(
         why.to_string().starts_with("builder host-a is away"),
@@ -182,56 +180,138 @@ async fn a_request_with_no_live_builder_is_not_run_with_the_reason() {
     stop(&linux.worker).await;
 }
 
+fn again(id: &str) -> Message {
+    let mut ask = placement::gate();
+    ask.env.kind = "req.builder.again".into();
+    ask.body = json!({"id":id});
+    ask
+}
+
+/// The landed build `id` ended because host-a is away, and says so once.
+async fn ended_away(memory: &MemoryHub, h: &dyn Hub, id: &str, why: &str) {
+    let row = get(h, id).await.unwrap().value;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["reason"], why);
+    assert!(row["not_run_cause"].is_null());
+    assert_eq!(row["published"], true);
+    let events: Vec<_> = memory
+        .stored()
+        .iter()
+        .map(|m| m.decode().unwrap())
+        .filter(|m| m.env.kind == "evt.builder.not_run" && m.body["id"] == id)
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body["reason"], why);
+    assert_eq!(events[0].body["platform"], "linux");
+    assert_eq!(events[0].body["arch"], "x86_64");
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_landed_artifact_waits_for_the_only_builder_or_its_retirement() {
-    for retired in [false, true] {
+async fn a_landed_artifact_with_no_live_builder_is_not_run_until_asked_again() {
+    let (memory, _) = fleet();
+    let mac = Site::new(&memory, MAC).await;
+    let h = mac.h.as_ref();
+    let (event, id, claim) = landing();
+    mac.worker.handle(mac.h.clone(), &event).await.unwrap();
+    let why = "builder host-a is away: it never started";
+    ended_away(&memory, h, &id, why).await;
+    // The claim is not for the builder that is away.
+    assert_eq!(doc(h, &claim).await["host"], MAC);
+
+    // host-a comes back and gets the landing too: it does not run the build.
+    let linux = Site::new(&memory, LINUX).await;
+    linux.control("draining").await;
+    linux.worker.handle(linux.h.clone(), &event).await.unwrap();
+    for site in [&linux, &mac] {
+        let worker = &site.worker;
+        worker.resume_artifacts(site.h.clone(), true).await.unwrap();
+        worker.reconcile_runs(site.h.clone()).await.unwrap();
+    }
+    assert!(linux.worker.active.lock().unwrap().is_empty());
+    ended_away(&memory, h, &id, why).await;
+
+    let ask = again(&id);
+    let host = mac.worker.route(h, &ask).await.unwrap();
+    assert_eq!(host.as_deref(), Some(LINUX));
+    linux.worker.request(linux.h.clone(), &ask).await.unwrap();
+    let row = get(h, &next_id(&ask, "again")).await.unwrap().value;
+    assert_eq!(
+        (&row["host"], &row["status"], &row["retry_of"]),
+        (&json!(LINUX), &json!("queued"), &json!(id))
+    );
+    stop(&linux.worker).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_publishes_a_landed_artifact_that_ended_as_away() {
+    // A crash after the claim was settled, and one after the build was written.
+    for written in [false, true] {
         let (memory, _) = fleet();
         let mac = Site::new(&memory, MAC).await;
         let h = mac.h.as_ref();
         let (event, id, claim) = landing();
-        mac.worker.handle(mac.h.clone(), &event).await.unwrap();
-        for startup in [false, true] {
-            mac.worker
-                .resume_artifacts(mac.h.clone(), startup)
-                .await
-                .unwrap();
+        let asked = json!({"event":{"body":{"id":id,"purpose":"artifact","repo":"demo",
+            "unit":"demo","head":"a".repeat(40),"platform":"linux","arch":"x86_64"}}});
+        let mut row = mac.worker.initial(h, &id, asked.clone());
+        row["landing"] = event.env.about.as_ref().unwrap().issue.unwrap().into();
+        row["platform"] = "linux".into();
+        row["arch"] = "x86_64".into();
+        row["away"] = LINUX.into();
+        not_run(h, &mut row, "builder host-a is away", None);
+        let settled = json!({"host":MAC,"unsupported":true,"asked":asked,
+            "landing":row["landing"],"submission":row});
+        h.doc_create(&claim, settled).await.unwrap();
+        if written {
+            h.doc_create(&key(&id), row).await.unwrap();
         }
-        let held = doc(h, &claim).await;
-        assert_eq!(held["host"], LINUX);
-        assert!(held["submission"].is_null());
-        assert_eq!(queued(&memory, &id), 0);
-        if retired {
-            // As `builder retire --host host-a` on host-b does.
-            let control = format!("doc.builder.control.{LINUX}");
-            owner::replace(h, &control, json!({"state":"retired"}))
-                .await
-                .unwrap();
-            mac.worker
-                .resume_artifacts(mac.h.clone(), false)
-                .await
-                .unwrap();
-            let row = get(h, &id).await.unwrap().value;
-            assert_eq!(row["not_run_cause"], "no-builder");
-            continue;
-        }
-        let linux = Site::new(&memory, LINUX).await;
-        linux.control("draining").await;
-        linux
-            .worker
-            .resume_artifacts(linux.h.clone(), true)
-            .await
-            .unwrap();
-        let row = get(h, &id).await.unwrap().value;
-        assert_eq!(
-            (&row["host"], &row["status"]),
-            (&json!(LINUX), &json!("queued"))
-        );
-        stop(&linux.worker).await;
+        let worker = &mac.worker;
+        worker.resume_artifacts(mac.h.clone(), true).await.unwrap();
+        ended_away(&memory, h, &id, "builder host-a is away").await;
     }
 }
 
+// The removal runs the tree command.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
-async fn a_release_waits_for_the_builder_that_has_its_inputs() {
+async fn a_landed_task_keeps_its_place_until_the_away_builder_is_retired() {
+    let (memory, _) = fleet();
+    let mut mac = Site::new(&memory, MAC).await;
+    let mut cfg = mac.worker.lane.cfg.clone();
+    let stub = fs::canonicalize("tests/support/tree").unwrap();
+    let tree = cfg.root.join("tree");
+    std::os::unix::fs::symlink(stub, &tree).unwrap();
+    let removed = cfg.root.join("removed");
+    cfg.tree = tree;
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = mac.worker.lane.exec.clone();
+    lane.arch = mac.worker.lane.arch.clone();
+    mac.worker = Worker::new(lane);
+    let h = mac.h.as_ref();
+    let (event, _, _) = landing();
+    mac.worker.handle(mac.h.clone(), &event).await.unwrap();
+    let issue = event.env.about.as_ref().unwrap().issue.unwrap();
+    let over = json!({"ended":true});
+    mac.worker
+        .record_landing(h, "demo", issue, over)
+        .await
+        .unwrap();
+    let place = format!("doc.builder.retire.{MAC}.demo.{issue}");
+    assert!(doc(h, &place).await["done"].is_null());
+    assert!(!removed.exists());
+    // As `builder retire --host host-a` on host-b does.
+    let control = format!("doc.builder.control.{LINUX}");
+    owner::replace(h, &control, json!({"state":"retired"}))
+        .await
+        .unwrap();
+    mac.worker.resume_landings(h).await.unwrap();
+    let row = doc(h, &place).await;
+    assert_eq!(row["done"], true, "{row}");
+    let gone = fs::read_to_string(removed).unwrap();
+    assert_eq!(gone, format!("{MAC}=demo={issue}\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_whose_inputs_are_on_a_dead_builder_is_not_run_until_asked_again() {
     let (memory, clock) = fleet();
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
@@ -258,13 +338,20 @@ async fn a_release_waits_for_the_builder_that_has_its_inputs() {
     event.body["units"] = json!([{"unit":"release","platforms":["linux-x86_64"]}]);
     let id = next_id(&event, "release-linux-x86_64");
     let claim = format!("doc.builder.artifact-owner.{id}");
+    let last = utc_stamp(alive::seen(h, LINUX).await.unwrap().0.unwrap());
     peer.handle(b.h.clone(), &event).await.unwrap();
-    peer.resume_artifacts(b.h.clone(), false).await.unwrap();
-    assert_eq!(doc(h, &claim).await["host"], LINUX);
-    assert_eq!(queued(&memory, &id), 0);
+    let why = format!("builder host-a is away: last seen {last}");
+    ended_away(&memory, h, &id, &why).await;
+    assert_eq!(doc(h, &claim).await["host"], MAC);
     alive::beat(a.h.as_ref(), LINUX).await.unwrap();
     owner.handle(a.h.clone(), &event).await.unwrap();
-    assert_eq!(get(h, &id).await.unwrap().value["host"], LINUX);
+    assert!(owner.active.lock().unwrap().is_empty());
+    let ask = again(&id);
+    let host = peer.route(h, &ask).await.unwrap();
+    assert_eq!(host.as_deref(), Some(LINUX));
+    owner.request(a.h.clone(), &ask).await.unwrap();
+    let row = get(h, &next_id(&ask, "again")).await.unwrap().value;
+    assert_eq!(row["host"], LINUX);
     stop(&owner).await;
     stop(&peer).await;
 }

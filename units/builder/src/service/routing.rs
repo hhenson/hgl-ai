@@ -42,6 +42,23 @@ impl Placement {
     }
 }
 
+/// End `r` as not run, as only `builder` could serve it and it is away.
+pub(super) fn away(h: &dyn Hub, r: &mut Value, builder: &BuilderRecord, reason: &str) {
+    // Not `no-builder`, which says that the platform has none at all.
+    r["platform"] = json!(builder.platform);
+    r["arch"] = json!(builder.arch);
+    r["away"] = builder.label.clone().into();
+    not_run(h, r, reason, None);
+}
+
+/// The state that the operator gave the builder of `host`.
+pub(super) async fn control(h: &dyn Hub, host: &str) -> Result<String> {
+    match h.doc_get(&format!("doc.builder.control.{host}")).await? {
+        None => Ok("active".into()),
+        Some(d) => Ok(field(&d.value, "state")?.to_owned()),
+    }
+}
+
 impl Worker {
     pub(super) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
         ensure!(
@@ -67,12 +84,8 @@ impl Worker {
             if *host == lane.cfg.host && (!lane.available() || self.shutdown.is_cancelled()) {
                 continue;
             }
-            let control = h.doc_get(&format!("doc.builder.control.{host}")).await?;
-            let state = match &control {
-                None => "active",
-                Some(d) => field(&d.value, "state")?,
-            };
-            if !matches!(state, "active" | "draining") {
+            let state = control(h, host).await?;
+            if !matches!(state.as_str(), "active" | "draining") {
                 continue;
             }
             let (seen, alive) = if *host == lane.cfg.host {
@@ -523,11 +536,7 @@ impl Worker {
             }
             (_, Placement::Unsupported) if m.env.host.is_none() => unsupported(h, r),
             (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
-                // Not `no-builder`, which says that the platform has none at all.
-                r["platform"] = json!(builder.platform);
-                r["arch"] = json!(builder.arch);
-                r["away"] = builder.label.into();
-                not_run(h, r, &reason, None)
+                away(h, r, &builder, &reason)
             }
             _ => bail!("builder no longer eligible"),
         }

@@ -85,11 +85,12 @@ A running builder whose executor is available writes
 it, by the hub's time of the write, its peers take it as away and give it
 no work. An artifact claim that it has not submitted moves to a live
 builder that can serve it. A submitted one stays. With no live builder
-for it, a request ends as not run with the builder and the reason, and
-`again` places it anew. This has no `no-builder` cause, which says that
-the platform has no builder at all. A landed artifact waits instead,
-until a builder can serve it or the one away is retired. So does a
-release whose inputs only that builder has. A read or retry of work on
+for it, a request or a landed artifact ends as not run with the builder
+and the reason. So does a release whose inputs only that builder has.
+`again` places it anew, and a builder that comes back does not run it by
+itself. This has no `no-builder` cause, which says that the platform has
+no builder at all. The landed task's place stays until the retry has a
+result or the builder that was away is retired. A read or retry of work on
 a builder that is away is refused with the reason. The kit keeps the
 first destination of a request, so one passed on just before its builder
 goes down gets no answer: ask again under a new envelope id. Update all

@@ -120,15 +120,8 @@ impl Worker {
                 );
                 Some(field(&old.value, "host")?.to_owned())
             } else {
-                match self
-                    .recheck_claim(h.as_ref(), asked_body(&asked), None)
+                self.select(h.as_ref(), asked_body(&asked), None, None)
                     .await?
-                {
-                    routing::Placement::InvalidSteps(..) => None,
-                    // It waits for this builder, or for another one that can serve it.
-                    routing::Placement::Away(builder, _) => Some(builder.label),
-                    placement => placement.host(),
-                }
             };
             let candidate = json!({"host":selected.as_ref().unwrap_or(&self.lane.cfg.host),
                 "unsupported":selected.is_none(), "asked":asked, "landing":issue});
@@ -167,7 +160,7 @@ impl Worker {
                         && row["platform"] == body["platform"]
                         && row["arch"] == body["arch"]
                         && if claim.value["unsupported"] == true {
-                            row["status"] == "not-run" && row["not_run_cause"] == "no-builder"
+                            unplaced(row)
                         } else {
                             row["status"] == "queued"
                         },
@@ -193,10 +186,7 @@ impl Worker {
                 if owner == here && d.value["status"] == "queued" {
                     // The create may have succeeded just before a lost reply.
                     self.dispatch(h, id.into());
-                } else if owner == here
-                    && d.value["not_run_cause"] == "no-builder"
-                    && d.value["published"] != true
-                {
+                } else if owner == here && unplaced(&d.value) && d.value["published"] != true {
                     publish(h.as_ref(), &d.value).await?;
                     self.artifact_ended(h.as_ref(), id).await?;
                 }
@@ -212,7 +202,7 @@ impl Worker {
                         self.retry_claim(name);
                         return Err(e.into());
                     }
-                    Ok(_) if submission["not_run_cause"] == "no-builder" => {
+                    Ok(_) if unplaced(submission) => {
                         publish(h.as_ref(), submission).await?;
                         self.artifact_ended(h.as_ref(), id).await?;
                     }
@@ -236,14 +226,23 @@ impl Worker {
                 let placement = self
                     .recheck_claim(h.as_ref(), body, (!unplaced).then_some(owner))
                     .await?;
-                // No one asks for a landed artifact again, so it waits for a builder
-                // that is away. `builder retire` ends that.
-                if matches!(
-                    placement,
-                    routing::Placement::AwaitingPackages(_) | routing::Placement::Away(..)
-                ) {
+                if matches!(placement, routing::Placement::AwaitingPackages(_)) {
                     self.retry_claim(name);
                     return Ok(());
+                }
+                // Settle it in one write. A builder that comes back finds the
+                // claim taken, and only `again` places the build anew.
+                if let routing::Placement::Away(builder, reason) = &placement {
+                    let mut r = self.initial(h.as_ref(), id, asked.clone());
+                    r["landing"] = issue.into();
+                    routing::away(h.as_ref(), &mut r, builder, reason);
+                    claim.value["host"] = here.clone().into();
+                    claim.value["unsupported"] = true.into();
+                    claim.value["submission"] = r;
+                    match h.doc_update(name, claim.value, claim.revision).await {
+                        Ok(_) | Err(HubError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 let selected = placement.host();
                 let next = selected.as_ref().unwrap_or(here);
@@ -426,8 +425,14 @@ impl Worker {
                     "wrong landing artifact"
                 );
             }
+            // Nothing can run it again on a builder that was away and then retired.
+            let retired = match build.value["away"].as_str() {
+                Some(host) => routing::control(h, host).await? == "retired",
+                None => false,
+            };
             if !judged(&build.value)
                 && build.value["not_run_cause"] != "no-builder"
+                && !retired
                 && !records(h).await?.iter().any(|r| {
                     r["retry_of"] == *id && r["landing"] == build.value["landing"] && judged(r)
                 })
