@@ -33,14 +33,11 @@ impl Parser {
         if !self.quota_hint && !self.rate_limit_hint {
             return None;
         }
-        let mut m = serde_json::Map::new();
-        m.insert("line".into(), "limit".into());
-        m.insert("quota".into(), self.quota_hint.into());
-        m.insert("rate_limit".into(), self.rate_limit_hint.into());
-        if let Some(r) = &self.resets_hint {
-            m.insert("resets".into(), r.clone().into());
-        }
-        Some(m)
+        Some(limit_line(
+            self.quota_hint,
+            self.rate_limit_hint,
+            self.resets_hint.as_deref(),
+        ))
     }
 
     pub fn line(&mut self, line: &str) {
@@ -72,15 +69,27 @@ impl Parser {
                     .map(|t| hgl_ai_kit::clock::utc_stamp(t.to_utc()));
                 let ok = str_at(r, "status") == Some("SUCCESS");
                 self.p.result_ok = Some(ok);
-                if !ok {
+                if ok {
+                    // The CLI recovered from what earlier error events said.
+                    self.p.error = None;
+                    self.quota_hint = false;
+                    self.rate_limit_hint = false;
+                    self.refusal_hint = false;
+                    self.resets_hint = None;
+                } else {
                     self.refusal_hint |= str_at(r, "status").is_some_and(refusal);
                     let msg = ["error", "message", "status"]
                         .iter()
                         .find_map(|k| str_at(r, k))
                         .unwrap_or("error result");
-                    self.error(msg);
-                    if is_quota(&r.to_string()) {
-                        self.quota_hint = true;
+                    self.set_error(msg);
+                    // Never the response: the model wrote it. An error can be an object.
+                    for k in ["error", "message", "status"] {
+                        match &r[k] {
+                            Value::Null => {}
+                            Value::String(s) => self.limits(s),
+                            v => self.limits(&v.to_string()),
+                        }
                     }
                 }
             }
@@ -97,6 +106,12 @@ impl Parser {
     }
 
     fn error(&mut self, msg: &str) {
+        self.limits(msg);
+        self.set_error(msg);
+    }
+
+    /// Read an error's wording for a spent allowance or a rate limit.
+    fn limits(&mut self, msg: &str) {
         if is_quota(msg) {
             self.quota_hint = true;
         }
@@ -104,7 +119,6 @@ impl Parser {
             self.quota_hint = true;
             self.rate_limit_hint = true;
         }
-        self.set_error(msg);
     }
 
     /// Record the message without reading it for quota wording.
@@ -136,6 +150,22 @@ impl Parser {
         }
         self.p
     }
+}
+
+/// The limit line of cmd.seat.run.v1, from the stream or the whole run.
+pub(super) fn limit_line(
+    quota: bool,
+    rate_limit: bool,
+    resets: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    m.insert("line".into(), "limit".into());
+    m.insert("quota".into(), quota.into());
+    m.insert("rate_limit".into(), rate_limit.into());
+    if let Some(r) = resets {
+        m.insert("resets".into(), r.into());
+    }
+    m
 }
 
 fn refusal(msg: &str) -> bool {
@@ -279,6 +309,54 @@ mod tests {
         let diagnostic = r#"AGY_ERROR: {"status":"UNAUTHENTICATED","short_error":"expired"}"#;
         assert!(parse("", false, diagnostic).refused);
         assert!(!parse(AGY_OK, true, diagnostic).refused);
+    }
+
+    /// #2805: the response is the model's text, whatever it quotes.
+    #[test]
+    fn only_the_error_fields_of_a_result_are_read_for_quota() {
+        let result = |fields: &str| {
+            let line = format!(
+                r#"{{"event":"result","result":{{"response":"RESOURCE_EXHAUSTED: rate limit, quota exceeded",{fields}}}}}"#
+            );
+            parse(&line, false, "")
+        };
+        let p = result(r#""status":"ERROR","error":"tool crashed""#);
+        assert!(!p.quota && !p.rate_limit, "{p:?}");
+        assert_eq!(p.error.as_deref(), Some("tool crashed"));
+        for fields in [
+            r#""status":"RESOURCE_EXHAUSTED","error":"try later""#,
+            r#""status":"ERROR","error":"failed","message":"quota exceeded""#,
+            r#""status":"ERROR","error":{"status":"RESOURCE_EXHAUSTED","code":8}"#,
+        ] {
+            let p = result(fields);
+            assert!(p.quota && !p.rate_limit, "{fields}: {p:?}");
+        }
+        let p = result(r#""status":"ERROR","error":"rate limit exceeded""#);
+        assert!(p.quota && p.rate_limit, "{p:?}");
+    }
+
+    /// #2805: a later SUCCESS ends what an error event said.
+    #[test]
+    fn a_recovered_turn_keeps_no_error_or_limit() {
+        let mut p = Parser::new();
+        p.line(r#"{"event":"error","message":"rate limit exceeded","status":"PERMISSION_DENIED"}"#);
+        assert!(p.limit().is_some());
+        p.line(r#"{"event":"result","result":{"status":"SUCCESS","response":"OK","resets_at":"2026-12-03T13:55:17Z"}}"#);
+        assert_eq!(p.limit(), None);
+        let clean = |p: &Parsed| {
+            assert!(
+                !p.quota && !p.rate_limit && !p.refused && !p.network,
+                "{p:?}"
+            );
+            assert_eq!((&p.error, &p.resets), (&None, &None));
+        };
+        let text = r#"{"event":"error","message":"rate limit exceeded","status":"PERMISSION_DENIED"}
+{"event":"result","result":{"status":"SUCCESS","response":"OK"}}"#;
+        let ok = p.finish(true, "");
+        assert!(ok.success(true));
+        clean(&ok);
+        // A crash after it is only a crash.
+        clean(&parse(text, false, "panicked"));
     }
 
     #[test]

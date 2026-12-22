@@ -564,12 +564,31 @@ fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
 /// The binding's directory, made ready: cap is given it before the run.
 fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
-    let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
+    let account = str_of(req, "account");
+    let login = login_of(cfg, account, Some("no-login"))?;
+    let token = runtime(crate::agy::auth::active(cfg))?.map_err(|e| refuse(None, e.why))?;
+    if token.is_none() {
+        // A signed-out turn cannot start, so say it before cap does (#2806).
+        // Leave no link to a stale token behind.
+        let unlinked = session::hold(&login, &b).and_then(|held| match held {
+            Some(dir) => session::link_login(&cfg.home, &dir, None),
+            None => Ok(()),
+        });
+        if let Err(e) = unlinked {
+            tracing::warn!("unlinking the binding's login: {e}");
+        }
+        return Err(refuse(
+            Some("no-login"),
+            format!("the login of {account} is not signed in"),
+        ));
+    }
     let dir = session::prepare(&login, &b)
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
-    let token = runtime(crate::agy::auth::active(cfg))?.map_err(|e| refuse(None, e.why))?;
     session::link_login(&cfg.home, &dir, token)
         .map_err(|e| refuse(None, format!("binding login: {e}")))?;
+    if let Err(e) = session::clear_kept(&login, &b, &dir) {
+        tracing::warn!("clearing the forgotten mark: {e}");
+    }
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
@@ -769,12 +788,14 @@ mod tests {
             );
         }
         let ok = json!({"account": "agy-a", "binding": worker()});
-        let dir = where_(&cfg, &ok).unwrap()["dir"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(Path::new(&dir).is_dir());
-        assert!(dir.ends_with("sessions/worker.impl.demo.12.2"), "{dir}");
+        // #2806: signed out, there is nothing to prepare.
+        let e = where_(&cfg, &ok).unwrap_err();
+        assert_eq!(code(&e), "no-login");
+        assert_eq!(e.to_string(), "the login of agy-a is not signed in");
+        assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": false}));
+        let login = cfg.checked("agy-a").unwrap();
+        drop(session::prepare(&login, &binding_of(&ok).unwrap()).unwrap());
+        assert!(login.join("sessions/worker.impl.demo.12.2").is_dir());
         assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": true}));
         assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": false}));
         let missing = json!({"account": "agy-b", "binding": worker()});

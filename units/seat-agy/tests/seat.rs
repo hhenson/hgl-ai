@@ -125,7 +125,7 @@ impl Host {
             .env("PATH", "/usr/bin:/bin")
             .env("GEMINI_API_KEY", "wrong")
             .env("HGL_AI_HUB_CREDENTIAL", "forbidden")
-            .env("CARGO_HOME", self.root.join(".cargo"))
+            .env("CARGO_HOME", self.root.join("host-cargo"))
             .env("GIT_CONFIG_GLOBAL", self.root.join(".gitconfig"))
             .env("GH_CONFIG_DIR", self.root.join(".config/gh"))
             .envs(ENV)
@@ -484,27 +484,16 @@ fn a_turn_keeps_tool_binaries_but_uses_its_own_cargo_state() {
     assert_eq!(out.code, 0, "{}", out.stdout);
     assert!(dir.join(".cargo/registry/cache").is_file());
     assert!(!h.root.join(".cargo/registry").exists());
+    assert!(!h.root.join("host-cargo").exists());
 }
 
 #[tokio::test]
 async fn the_final_result_restores_the_tag_after_turn_edits() {
-    use hgl_ai_seat_agy::agy::{Config, run, session::TAG};
+    use hgl_ai_seat_agy::agy::{run, session::TAG};
     let h = Host::new();
     h.signed_in("agy-a");
     let dir = h.where_("agy-a", 1);
-    let mut ctx = hgl_ai_kit::command::Ctx::default();
-    ctx.env.insert("HOME".into(), h.root.clone().into());
-    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
-    let cfg = Config::load(&h.host_file, &ctx).unwrap();
-    let args = run::Args {
-        account: Some("agy-a".into()),
-        serves: Some("impl-demo#12".into()),
-        binding: Some(h.binding_file(1)),
-        cwd: Some(h.cwd.clone()),
-        model: Some(NEON.into()),
-        ..Default::default()
-    };
-    let ready = run::check(&cfg, &args).await.unwrap();
+    let (cfg, ready) = turn(&h).await;
     let tag = dir.join(TAG);
     for delete in [false, true] {
         let mut before = None;
@@ -522,6 +511,221 @@ async fn the_final_result_restores_the_tag_after_turn_edits() {
         assert!(ok, "{result}");
         assert_eq!(fs::read(&tag).unwrap(), before.unwrap());
     }
+}
+
+/// #2801: the turn holds its binding to its end, so no other command reads,
+/// replaces or removes the directory under it.
+#[tokio::test]
+async fn a_running_turn_keeps_every_other_command_off_its_binding() {
+    use hgl_ai_seat_agy::agy::run;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    let bundle = h.root.join("bundle");
+    fs::write(&bundle, "C9\nother").unwrap();
+    let out = h.root.join("out");
+    let b = binding(1);
+    let tags = json!({"runtime":"agy","runtime_version":"1.6.1","account":"agy-a","model":NEON});
+    let requests = [
+        ("where", json!({"account":"agy-a","binding":b})),
+        (
+            "export",
+            json!({"account":"agy-a","binding":b,"session":"C1","out":out}),
+        ),
+        (
+            "import",
+            json!({"account":"agy-a","binding":b,"tags":tags,"model":NEON,"level":"full","in":bundle}),
+        ),
+        ("forget", json!({"account":"agy-a","binding":b})),
+    ];
+    let (cfg, ready) = turn(&h).await;
+    let mut started = false;
+    let (ok, result) = run::run(&cfg, &ready, b"go", |line| {
+        if line["line"] == "started" {
+            started = true;
+            for (verb, req) in &requests {
+                let out = h.request(verb, req.clone());
+                assert_eq!(out.code, 1, "{verb}: {}", out.stdout);
+                let error = out.result()["error"].as_str().unwrap();
+                assert!(
+                    error.contains("in use by another command"),
+                    "{verb}: {error}"
+                );
+            }
+            let second = h.run("agy-a", 1, NEON, Some("C1"), "go");
+            let why = second.result()["ended"]["why"].as_str().unwrap();
+            assert!(why.contains("in use by another command"), "{why}");
+        }
+    })
+    .await;
+    assert!(ok && started, "{result}");
+    assert!(dir.join(NATIVE).join("conversations/C1.pb").is_file());
+    assert!(!out.exists());
+    for (verb, req) in requests {
+        assert_eq!(h.request(verb, req).code, 0, "{verb}");
+    }
+    assert!(!dir.exists());
+}
+
+/// A turn of binding 1, checked in this process.
+async fn turn(
+    h: &Host,
+) -> (
+    hgl_ai_seat_agy::agy::Config,
+    hgl_ai_seat_agy::agy::run::Ready,
+) {
+    use hgl_ai_seat_agy::agy::run;
+    let cfg = config(h);
+    let args = run::Args {
+        account: Some("agy-a".into()),
+        serves: Some("impl-demo#12".into()),
+        binding: Some(h.binding_file(1)),
+        cwd: Some(h.cwd.clone()),
+        model: Some(NEON.into()),
+        ..Default::default()
+    };
+    let ready = run::check(&cfg, &args).await.unwrap();
+    (cfg, ready)
+}
+
+fn config(h: &Host) -> hgl_ai_seat_agy::agy::Config {
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    hgl_ai_seat_agy::agy::Config::load(&h.host_file, &ctx).unwrap()
+}
+
+/// #2803: a turn's new session is not the one that was forgotten.
+#[test]
+fn a_fresh_turn_after_forget_clears_its_session_from_the_record() {
+    use hgl_ai_seat_agy::agy::session::TAG;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let name = "gemini-4-neon-[impl-demo#12]";
+    let resumed = |session: &str| {
+        let out = h.run("agy-a", 1, NEON, Some(session), "go");
+        assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+        out.result()["ended"]["why"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    for session in ["C1", name] {
+        let why = resumed(session);
+        assert!(why.contains("the session was forgotten"), "{why}");
+    }
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    let dir = h.root.join("logins/agy-a/sessions/worker.impl.demo.12.1");
+    fs::remove_file(dir.join(TAG)).unwrap();
+    for session in ["C1", name] {
+        let why = resumed(session);
+        assert!(why.contains("not a session of this binding"), "{why}");
+    }
+}
+
+/// A FIFO that the stand-in's processes read until the returned file closes.
+fn fifo(path: &Path) -> fs::File {
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: the name is a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
+}
+
+/// The groups the stand-in led since the last call, each of them gone.
+fn assert_groups_gone(h: &Host, count: usize) {
+    use hgl_ai_kit::adaptor::proc::{TreeId, members};
+    let file = h.root.join("groups");
+    let groups = fs::read_to_string(&file).unwrap();
+    assert_eq!(groups.lines().count(), count, "{groups}");
+    for group in groups.lines() {
+        let tree = TreeId {
+            marker: None,
+            pgid: Some(group.parse().unwrap()),
+        };
+        assert_eq!(members(&tree), [0i32; 0], "group {group} is left");
+    }
+    fs::remove_file(file).unwrap();
+}
+
+/// #2804: the CLI's exit ends each call, although a helper in its group still
+/// holds the output, and the helper goes with it.
+#[test]
+fn a_helper_holding_the_output_neither_delays_a_command_nor_outlives_it() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let _open = fifo(&h.root.join("helper"));
+    // Each command, and how often it starts the CLI.
+    let describe = h.call(&["describe", "--json"], b"");
+    assert_eq!(describe.result()["version"], "1.6.1", "{}", describe.stdout);
+    assert_groups_gone(&h, 1);
+    let usage = h.call(&["usage", "--account", "agy-a"], b"");
+    assert_eq!(usage.code, 0, "{}", usage.stdout);
+    assert_groups_gone(&h, 3);
+    let login = h.pasted_login();
+    assert_eq!(login.code, 0, "{}", login.stdout);
+    assert_groups_gone(&h, 2);
+}
+
+/// #2804: nobody is waited for once the CLI has ended, and an old token does
+/// not make its early end a sign-in.
+#[tokio::test]
+async fn a_login_whose_cli_ends_early_is_refused_at_once() {
+    use hgl_ai_seat_agy::agy::login::login;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let _open = fifo(&h.root.join("helper"));
+    let cfg = config(&h);
+    for (mode, shown, why) in [
+        ("silent-login", 0, "the CLI showed no address"),
+        ("hasty-login", 1, "the CLI ended before it had the code"),
+    ] {
+        let file = h.root.join(mode);
+        fs::write(&file, "").unwrap();
+        let mut lines = 0;
+        let failed = login(
+            &cfg,
+            "agy-a",
+            "pasted",
+            std::future::pending(),
+            |_| lines += 1,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((failed.code, failed.error.as_str()), (Some("refused"), why));
+        assert_eq!(lines, shown);
+        assert_groups_gone(&h, 1);
+        fs::remove_file(file).unwrap();
+    }
+}
+
+/// #2804: a CLI that never ends is killed with its helper at the time limit.
+/// Only the clock moves, once the CLI says that it runs.
+#[tokio::test]
+async fn a_timed_out_check_takes_the_whole_group_with_it() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let _open = fifo(&h.root.join("helper"));
+    let hang = h.root.join("hang");
+    drop(fifo(&hang));
+    let cfg = config(&h);
+    tokio::time::pause();
+    let started = tokio::task::spawn_blocking(move || fs::read_to_string(hang).unwrap());
+    let version = hgl_ai_seat_agy::agy::version(&cfg);
+    tokio::pin!(version);
+    tokio::select! {
+        v = &mut version => panic!("ended before its limit: {v:?}"),
+        s = started => assert_eq!(s.unwrap(), "started\n"),
+    }
+    tokio::time::advance(cfg.usage_timeout).await;
+    tokio::time::resume();
+    let why = version.await.unwrap_err().why;
+    assert_eq!(why, "the CLI's version was not given in time");
+    assert_groups_gone(&h, 1);
 }
 
 #[test]
@@ -681,16 +885,18 @@ fn forget_clears_the_store_after_native_login_removal() {
 fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
     let h = Host::new();
     h.signed_in("agy-a");
-    for prompt in ["quota", "typed", "refusal", "crash"] {
+    for prompt in ["quota", "typed", "late-limit", "refusal", "crash"] {
         let out = h.run("agy-a", 1, NEON, None, prompt);
         assert_eq!(out.code, 1);
         let r = out.result();
-        let quota = matches!(prompt, "quota" | "typed");
+        let quota = matches!(prompt, "quota" | "typed" | "late-limit");
         assert_eq!(r["quota"], quota, "{r}");
         assert_eq!(kinds(&out).contains(&"limit"), quota);
         assert_eq!(r["refused"] == true, prompt == "refusal");
-        if prompt == "quota" {
+        if matches!(prompt, "quota" | "late-limit") {
             assert_eq!(r["resets"], "20261203T135517Z");
+            let limit = out.lines.iter().find(|l| l["line"] == "limit").unwrap();
+            assert_eq!(limit["resets"], r["resets"], "{}", out.stdout);
         }
         if prompt == "crash" {
             assert_eq!(r["ended"]["status"], 9);
@@ -778,7 +984,9 @@ fn stale_sibling_credentials_cannot_replace_a_missing_or_blank_active_token() {
                 .join("logins/agy-a/sessions/worker.impl.demo.12.2")
                 .exists()
         );
-        h.where_("agy-a", 1);
+        let out = h.request("where", json!({"account":"agy-a","binding":binding(1)}));
+        assert_eq!(out.code, 1, "{}", out.stdout);
+        assert_eq!(out.result()["code"], "no-login");
         for name in [active, stale, SIDECAR] {
             assert!(!existing.join(name).is_symlink());
         }
@@ -958,16 +1166,7 @@ fn reimport_clears_only_the_restored_name_and_id_from_forgotten_sessions() {
 }
 
 #[test]
-fn blocked_conversation_keeps_the_forgotten_record_until_retry() {
-    check_blocked_import(false);
-}
-
-#[test]
-fn blocked_tag_keeps_the_forgotten_record_until_retry() {
-    check_blocked_import(true);
-}
-
-fn check_blocked_import(block_tag: bool) {
+fn a_blocked_import_keeps_the_forgotten_record_until_retry() {
     use hgl_ai_seat_agy::agy::session::TAG;
     let h = Host::new();
     h.signed_in("agy-a");
@@ -977,8 +1176,9 @@ fn check_blocked_import(block_tag: bool) {
     let dir = h.where_("agy-a", 1);
     let conversation = dir.join(NATIVE).join("conversations/C1.pb");
     let tag = dir.join(TAG);
-    let blocked = if block_tag { &tag } else { &conversation };
-    fs::create_dir(blocked).unwrap();
+    let blocked = conversation.parent().unwrap();
+    fs::remove_dir(blocked).unwrap();
+    fs::write(blocked, "").unwrap();
     let file = h.root.join("bundle");
     fs::write(&file, "C1\nrestored").unwrap();
     let tags = json!({"runtime":"agy","runtime_version":"1.6.1","account":"agy-a","model":NEON});
@@ -991,7 +1191,7 @@ fn check_blocked_import(block_tag: bool) {
     for session in ["C1", "gemini-4-neon-[impl-demo#12]"] {
         assert_eq!(export(session).result()["code"], "forgotten");
     }
-    fs::remove_dir(blocked).unwrap();
+    fs::remove_file(blocked).unwrap();
     assert!(!conversation.exists() && !tag.exists());
     let retry = h.request("import", import);
     assert_eq!(retry.code, 0, "{}", retry.stdout);

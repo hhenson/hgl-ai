@@ -1,0 +1,132 @@
+//! A bounded CLI call apart from a turn: `login`, `--version`, `models` and
+//! `/usage`. A helper the CLI leaves behind can hold its pipes open, so its
+//! exit ends the call and takes the rest of its process group with it (#2804).
+use hgl_ai_kit::adaptor::proc::{self, TreeId};
+use std::{
+    io,
+    process::{Command, ExitStatus},
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+
+/// How long to wait for a killed group to be gone.
+const GONE: Duration = Duration::from_secs(5);
+/// How long output may stay open after the exit, as in the kit's `proc::run`.
+/// Only a helper that left the group can still hold it.
+pub(super) const DRAIN: Duration = Duration::from_secs(2);
+
+/// A CLI from `unattended::command`, which leads its own session and group.
+pub(super) struct Cli {
+    pub child: tokio::process::Child,
+    group: Option<i32>,
+}
+
+impl Cli {
+    pub fn spawn(cmd: Command) -> io::Result<Self> {
+        let child = tokio::process::Command::from(cmd)
+            .kill_on_drop(true)
+            .spawn()?;
+        let group = child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .filter(|g| *g > 1);
+        Ok(Cli { child, group })
+    }
+
+    /// Wait for the exit, then end what is left of the group. Can be
+    /// cancelled and called again.
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait().await;
+        self.reap().await;
+        status
+    }
+
+    /// End the CLI with its whole group.
+    pub async fn kill(&mut self) {
+        self.signal();
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.reap().await;
+    }
+
+    /// Kill the group while the CLI is not yet waited for, so it is still its own.
+    fn signal(&self) {
+        if self.child.id().is_some()
+            && let Some(g) = self.group
+        {
+            // SAFETY: killpg(2) only sends a signal.
+            unsafe { libc::killpg(g, libc::SIGKILL) };
+        }
+    }
+
+    async fn reap(&self) {
+        if self.group.is_some() {
+            let tree = TreeId {
+                marker: None,
+                pgid: self.group,
+            };
+            proc::reap(&tree, Duration::ZERO, GONE).await;
+        }
+    }
+}
+
+/// A cancelled call leaves no helper either.
+impl Drop for Cli {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+pub(super) enum Failure {
+    Start(io::Error),
+    Read(io::Error),
+    Wait(io::Error),
+    TooLarge,
+    TimedOut,
+}
+
+/// Run `cmd` to its exit: whether it succeeded, and at most `limit` bytes of stdout.
+pub(super) async fn output(
+    cmd: Command,
+    limit: usize,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>), Failure> {
+    let mut cli = Cli::spawn(cmd).map_err(Failure::Start)?;
+    let mut stdout = cli.child.stdout.take().expect("piped");
+    let done = tokio::time::timeout(timeout, async {
+        let mut bytes = Vec::new();
+        let status = tokio::select! {
+            read = read(&mut stdout, &mut bytes, limit) => {
+                read?;
+                cli.wait().await
+            }
+            status = cli.wait() => status,
+        }
+        .map_err(Failure::Wait)?;
+        // What the CLI wrote before its exit is still in the pipe.
+        if let Ok(read) = tokio::time::timeout(DRAIN, read(&mut stdout, &mut bytes, limit)).await {
+            read?;
+        }
+        Ok((status.success(), bytes))
+    })
+    .await
+    .unwrap_or(Err(Failure::TimedOut));
+    if done.is_err() {
+        cli.kill().await;
+    }
+    done
+}
+
+// read_buf keeps what it read when the call is cancelled.
+async fn read(
+    stdout: &mut (impl AsyncRead + Unpin),
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), Failure> {
+    while stdout.read_buf(bytes).await.map_err(Failure::Read)? > 0 {
+        if bytes.len() > limit {
+            return Err(Failure::TooLarge);
+        }
+    }
+    Ok(())
+}

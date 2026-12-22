@@ -1,79 +1,105 @@
 //! Keep an incomplete import unavailable even when rollback itself fails.
 //! The staged forgotten record doubles as the pending flag. Renaming it
 //! into place commits the import in the same operation that clears the flag.
-use super::{MAX_BUNDLE, MAX_TAG, TAG, conversation, local, open_session_file, read, stage, write};
-use std::{fs, io, os::unix::fs::OpenOptionsExt, path::Path};
+//!
+//! A turn can write here and over the session files, so nothing in them may
+//! wedge import or forget (#2801). The caller holds the binding.
+use super::{TAG, conversation, local, read, stage, write};
+use std::{fs, io, os::unix::fs::PermissionsExt as _, path::Path};
 
 const WORK: &str = ".hgl-import";
 const PENDING: &str = "pending";
 
-// Serialize recovery with other imports and forget. A retry must never
-// roll back another import that is still in progress.
-pub(super) fn lock_and_recover(dir: &Path) -> io::Result<fs::File> {
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(dir)?;
-    lock.try_lock()?;
-    recover(dir)?;
-    Ok(lock)
-}
-
 pub(super) fn check(dir: &Path) -> io::Result<()> {
     let work = local(dir, Path::new(WORK))?;
-    match work.join(PENDING).symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+    if there(&work.join(PENDING))? {
+        return Err(io::Error::other("incomplete session import, retry import"));
+    }
+    Ok(())
+}
+
+/// Whether anything has this name, without following a link.
+fn there(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
-        Ok(_) => Err(io::Error::other("incomplete session import, retry import")),
     }
 }
 
-fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+/// Remove whatever a turn left at `path`, never through a link. A directory
+/// may have lost its owner's permissions.
+pub(super) fn remove(path: &Path) -> io::Result<()> {
+    if !there(path)? {
+        return Ok(());
+    }
+    if !path.symlink_metadata()?.is_dir() {
+        return fs::remove_file(path);
+    }
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            open_up(path)?;
+            fs::remove_dir_all(path)
+        }
         result => result,
     }
 }
 
-// A saved file is consumed only by a successful rename. No backup and no
-// absence record means this step was never reached or already restored.
-fn save(path: &Path, backup: &Path, max: u64) -> io::Result<()> {
-    match open_session_file(path, max) {
-        Ok(_) => fs::rename(path, backup),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            write(&backup.with_extension("absent"), b"")
+fn open_up(dir: &Path) -> io::Result<()> {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            open_up(&entry.path())?;
         }
-        Err(e) => Err(e),
     }
+    Ok(())
 }
 
-fn restore(path: &Path, backup: &Path, max: u64) -> io::Result<()> {
-    if backup.with_extension("absent").try_exists()? {
-        return remove_if_present(path);
+// A saved file is consumed only by a successful rename. No backup and no
+// absence record means this step was never reached or already restored.
+// Anything but a regular file is a turn's, and no session to restore.
+fn save(path: &Path, backup: &Path) -> io::Result<()> {
+    if there(path)? && path.symlink_metadata()?.is_file() {
+        return fs::rename(path, backup);
     }
-    match open_session_file(backup, max) {
-        Ok(_) => fs::rename(backup, path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    remove(path)?;
+    write(&backup.with_extension("absent"), b"")
+}
+
+fn restore(path: &Path, backup: &Path) -> io::Result<()> {
+    if there(&backup.with_extension("absent"))? {
+        return remove(path);
     }
+    if there(backup)? {
+        remove(path)?;
+        fs::rename(backup, path)?;
+    }
+    Ok(())
 }
 
 // Recovery accepts only a conversation id from the binding. It never uses
 // a saved path or publishes a saved record outside this turn-writable home.
-fn recover(dir: &Path) -> io::Result<()> {
-    let work = local(dir, Path::new(WORK))?;
-    if !work.try_exists()? {
-        return Ok(());
+pub(super) fn recover(dir: &Path) -> io::Result<()> {
+    let work = dir.join(WORK);
+    if there(&work)? && work.symlink_metadata()?.is_dir() {
+        let flag = work.join(PENDING);
+        if there(&flag)? {
+            let id = String::from_utf8(read(&work.join("id"), 128)?).map_err(io::Error::other)?;
+            restore(&conversation(dir, &id)?, &work.join("data"))?;
+            restore(&dir.join(TAG), &work.join("tag"))?;
+            remove(&flag)?;
+        }
     }
-    let flag = local(&work, Path::new(PENDING))?;
-    if flag.try_exists()? {
-        let id = String::from_utf8(read(&work.join("id"), 128)?).map_err(io::Error::other)?;
-        let file = conversation(dir, &id)?;
-        restore(&file, &work.join("data"), MAX_BUNDLE)?;
-        restore(&dir.join(TAG), &work.join("tag"), MAX_TAG)?;
-        fs::remove_file(flag)?;
-    }
-    fs::remove_dir_all(work)
+    remove(&work)
+}
+
+/// Recover the prior session, or drop a record that names none: a turn wrote it.
+pub(super) fn recover_or_discard(dir: &Path) -> io::Result<()> {
+    recover(dir).or_else(|e| {
+        tracing::warn!("discarding the import record: {e}");
+        remove(&dir.join(WORK))
+    })
 }
 
 pub(super) fn install(
@@ -96,9 +122,9 @@ pub(super) fn install(
     let _ = tmp.keep();
 
     let result = (|| {
-        save(&file, &work.join("data"), MAX_BUNDLE)?;
+        save(&file, &work.join("data"))?;
         staged_data.persist(&file)?;
-        save(&tag, &work.join("tag"), MAX_TAG)?;
+        save(&tag, &work.join("tag"))?;
         staged_tag.persist(&tag)?;
         commit(&work.join(PENDING))
     })();

@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod capture;
+mod child;
 pub mod command;
 pub mod login;
 pub mod parser;
@@ -104,6 +105,9 @@ pub struct Settings {
 #[derive(Clone)]
 pub struct Config {
     pub env: Vec<(OsString, OsString)>,
+    /// The host's `CARGO_HOME`, which `env` leaves out: its binaries go on a
+    /// turn's `PATH`, while Cargo's state stays in the binding.
+    pub cargo_home: Option<OsString>,
     pub account: Option<String>,
     pub home: PathBuf,
     pub logins: Logins,
@@ -207,6 +211,7 @@ impl Config {
         env.push(("HOME".into(), home.clone().into()));
         Ok(Config {
             env,
+            cargo_home: ctx.env.get(OsStr::new("CARGO_HOME")).cloned(),
             account: s.account.clone(),
             home: home.clone(),
             logins: Logins {
@@ -259,44 +264,27 @@ impl NoVersion {
 }
 
 /// The most of `agy --version`'s output read.
-const MAX_VERSION_OUTPUT: u64 = 4096;
+const MAX_VERSION_OUTPUT: usize = 4096;
 
 /// The CLI version reported by `agy --version`.
 pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt as _;
-    let base = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
+    use child::Failure;
+    let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
-    let mut cmd = tokio::process::Command::from(base);
-    cmd.arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => NoVersion {
-            not_installed: true,
-            why: "the CLI is not installed".into(),
-        },
-        _ => NoVersion::other(format!("could not start the CLI: {e}")),
-    })?;
-    let stdout = child.stdout.take();
-    let read = async {
-        let mut bytes = Vec::new();
-        if let Some(s) = stdout {
-            s.take(MAX_VERSION_OUTPUT)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|e| NoVersion::other(format!("reading the CLI's version: {e}")))?;
-        }
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| NoVersion::other(format!("waiting for the CLI: {e}")))?;
-        Ok::<_, NoVersion>((status.success(), bytes))
-    };
-    let (ok, bytes) = tokio::time::timeout(cfg.usage_timeout, read)
+    cmd.arg("--version").stderr(std::process::Stdio::null());
+    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout)
         .await
-        .map_err(|_| NoVersion::other("the CLI's version was not given in time"))??;
+        .map_err(|e| match e {
+            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
+                not_installed: true,
+                why: "the CLI is not installed".into(),
+            },
+            Failure::Start(e) => NoVersion::other(format!("could not start the CLI: {e}")),
+            Failure::Read(e) => NoVersion::other(format!("reading the CLI's version: {e}")),
+            Failure::Wait(e) => NoVersion::other(format!("waiting for the CLI: {e}")),
+            Failure::TooLarge => NoVersion::other("the CLI gave no version"),
+            Failure::TimedOut => NoVersion::other("the CLI's version was not given in time"),
+        })?;
     version_of(&String::from_utf8_lossy(&bytes))
         .filter(|_| ok)
         .ok_or_else(|| NoVersion::other("the CLI gave no version"))
@@ -399,6 +387,34 @@ mod tests {
             c.logins.native.unwrap().as_os_str(),
             "/u/v/.gemini/antigravity-cli"
         );
+    }
+
+    /// #2802: the host's Cargo binaries, but not its Cargo state.
+    #[test]
+    fn a_turn_finds_the_hosts_cargo_home_only_on_its_path() {
+        let ctx = Ctx {
+            env: [
+                ("HOME", "/u"),
+                ("PATH", "/bin"),
+                ("CARGO_HOME", "/opt/rust"),
+            ]
+            .map(|(k, v)| (k.into(), v.into()))
+            .into(),
+            ..Ctx::default()
+        };
+        let cfg = Config::resolve(&Settings::default(), &ctx).unwrap();
+        let input = command::TurnInput {
+            prompt: b"go",
+            model: "gemini-4-neon",
+            effort: None,
+            resume: None,
+            cwd: std::path::Path::new("/"),
+            writable: &[],
+        };
+        let spec = command::command(&cfg.program, &input, &cfg.env, cfg.cargo_home.as_deref());
+        let path = spec.env.iter().rev().find(|(k, _)| k == "PATH").unwrap();
+        assert_eq!(path.1, "/bin:/opt/rust/bin");
+        assert!(spec.env.iter().all(|(k, _)| k != "CARGO_HOME"));
     }
 
     /// #2793: Seatbelt's scratch HOME must not move the native home.

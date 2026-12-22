@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Read, Write},
+    ops::Deref,
     os::{
         fd::OwnedFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -97,12 +98,95 @@ pub(super) fn directory(login: &Path, b: &Binding) -> io::Result<PathBuf> {
     binding_path(login, login::binding_dir(login, b))
 }
 
-pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
+/// A binding's directory, held by one command at a time: a turn to its end,
+/// `where`, `export`, `import` and `forget` (#2801). Another command is refused
+/// at once, since a turn may hold it for hours.
+///
+/// The lock is on the directory itself. Cap opens nothing beside it to a
+/// confined turn, so a lock file would have to be in it, where the turn could
+/// replace it. `lock` makes up for `forget` removing the locked directory.
+pub struct Held {
+    dir: PathBuf,
+    lock: fs::File,
+}
+
+impl Deref for Held {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.dir
+    }
+}
+
+// A process forked meanwhile can still share the descriptor: closing ours
+// alone would not unlock.
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
+}
+
+/// Lock `dir` if it is there. `opened` runs between the open and the lock.
+fn lock(dir: &Path, mut opened: impl FnMut()) -> io::Result<Option<Held>> {
+    loop {
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+        {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            file => file?,
+        };
+        opened();
+        file.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => {
+                io::Error::other("the binding is in use by another command")
+            }
+            fs::TryLockError::Error(e) => e,
+        })?;
+        let held = Held {
+            dir: dir.into(),
+            lock: file,
+        };
+        // Forget can have removed the directory since the open. A lock on
+        // the removed one excludes nobody from its successor.
+        let mine = held.lock.metadata()?;
+        match dir.symlink_metadata() {
+            Ok(now) if (now.dev(), now.ino()) == (mine.dev(), mine.ino()) => return Ok(Some(held)),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+}
+
+/// Hold the binding's directory; `None` if there is none.
+pub fn hold(login: &Path, b: &Binding) -> io::Result<Option<Held>> {
+    lock(&directory(login, b)?, || {})
+}
+
+/// Hold the binding's directory, made if it is not there.
+fn hold_new(login: &Path, b: &Binding) -> io::Result<Held> {
     let dir = directory(login, b)?;
-    transaction::check(&dir)?;
-    let conversations = local(&dir, Path::new(CONVERSATIONS))?;
-    private_dir(&conversations)?;
-    Ok(dir)
+    loop {
+        private_dir(&dir)?;
+        if let Some(held) = lock(&dir, || {})? {
+            return Ok(held);
+        }
+    }
+}
+
+fn conversations(dir: &Path) -> io::Result<()> {
+    private_dir(&local(dir, Path::new(CONVERSATIONS))?)
+}
+
+/// Make a held binding ready for a turn.
+pub fn ready(held: Held) -> io::Result<Held> {
+    transaction::check(&held)?;
+    conversations(&held)?;
+    Ok(held)
+}
+
+pub fn prepare(login: &Path, b: &Binding) -> io::Result<Held> {
+    ready(hold_new(login, b)?)
 }
 
 /// A login name in the binding, never followed.
@@ -194,15 +278,12 @@ pub(super) fn prepared_login(native: &Path, dir: &Path) -> io::Result<Option<&'s
     };
     let unified = link(auth::UNIFIED)?;
     let legacy = link(auth::LEGACY)?;
+    // The sidecar is optional. The CLI can rotate or remove it after where,
+    // and cap may not grant it, so only its link is checked (#2806).
     let sidecar = link(auth::SIDECAR)?;
     let (name, source) = match (unified, legacy, sidecar) {
         (None, None, None) => return Ok(None),
-        (Some(file), None, sidecar) => {
-            if sidecar.is_some_and(|p| auth::read(&p).is_none()) {
-                return Err(io::Error::other("unreadable login sidecar"));
-            }
-            (auth::UNIFIED, file)
-        }
+        (Some(file), None, _) => (auth::UNIFIED, file),
         (None, Some(file), None) if file.is_absolute() => (auth::LEGACY, file),
         (Some(file), Some(alias), None) if alias == Path::new(auth::UNIFIED) => {
             (auth::LEGACY, file)
@@ -234,7 +315,9 @@ fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::R
         let src = native.join(name);
         let wanted = Some(name) == token
             || (name == auth::UNIFIED && alias)
-            || (name == auth::SIDECAR && token == Some(auth::UNIFIED) && src.exists());
+            || (name == auth::SIDECAR
+                && token == Some(auth::UNIFIED)
+                && src.symlink_metadata().is_ok_and(|m| m.is_file()));
         // Reproduce the migration alias locally. Only regular native files
         // ever receive absolute links (and a read grant from cap).
         let link = if alias && name == auth::LEGACY {
@@ -242,7 +325,11 @@ fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::R
         } else {
             &src
         };
-        if wanted && link.is_absolute() && !src.symlink_metadata()?.is_file() {
+        if wanted
+            && name != auth::SIDECAR
+            && link.is_absolute()
+            && !src.symlink_metadata()?.is_file()
+        {
             return Err(io::Error::other("unsafe login file"));
         }
         match binding_link(target, native, name)? {
@@ -341,13 +428,37 @@ fn selected(dir: &Path, b: &Binding, session: &str) -> Result<Tag, Refusal> {
         .ok_or_else(|| Refusal::new("no-session", "not a session of this binding"))
 }
 
-pub fn resume(login: &Path, b: &Binding, session: &str, model: &str) -> Result<String, Refusal> {
-    let dir = directory(login, b).map_err(|e| Refusal::io("binding", e))?;
-    let tag = selected(&dir, b, session)?;
+/// Hold the binding and select its session. One that is not there may be
+/// one that was forgotten.
+fn hold_session(login: &Path, b: &Binding, session: &str) -> Result<(Held, Tag), Refusal> {
+    let found = match hold(login, b).map_err(|e| Refusal::io("binding", e))? {
+        Some(held) => selected(&held, b, session).map(|tag| (held, tag)),
+        None => Err(Refusal::new("no-session", "not a session of this binding")),
+    };
+    found.map_err(|e| {
+        if binding_path(login, login::forgotten_mark(login, b))
+            .and_then(fs::read_to_string)
+            .is_ok_and(|m| m.lines().any(|s| s == session))
+        {
+            Refusal::new("forgotten", "the session was forgotten")
+        } else {
+            e
+        }
+    })
+}
+
+/// The held binding and the id of its `session`, to continue it.
+pub fn resume(
+    login: &Path,
+    b: &Binding,
+    session: &str,
+    model: &str,
+) -> Result<(Held, String), Refusal> {
+    let (held, tag) = hold_session(login, b, session)?;
     if tag.model != model {
         return Err(Refusal::new("no-session", "wrong model for this binding"));
     }
-    Ok(tag.id)
+    Ok((held, tag.id))
 }
 
 pub struct Exported {
@@ -359,17 +470,7 @@ pub struct Exported {
 
 /// Prefix the opaque vendor file with its id to restore its name on import.
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
-    let dir = directory(login, b).map_err(|e| Refusal::io("binding", e))?;
-    let tag = selected(&dir, b, session).map_err(|err| {
-        if binding_path(login, login::forgotten_mark(login, b))
-            .and_then(fs::read_to_string)
-            .is_ok_and(|m| m.lines().any(|s| s == session))
-        {
-            Refusal::new("forgotten", "the session was forgotten")
-        } else {
-            err
-        }
-    })?;
+    let (dir, tag) = hold_session(login, b, session)?;
     let mut bytes = format!("{}\n", tag.id).into_bytes();
     let content = conversation(&dir, &tag.id)
         .and_then(|p| read(&p, MAX_BUNDLE - bytes.len() as u64))
@@ -453,10 +554,11 @@ pub fn import(
     // Check the encoded size before replacing even an existing conversation.
     let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
     let saving = |e: io::Error| Refusal::io("saving conversation", e);
-    let dir = directory(login, b).map_err(saving)?;
-    private_dir(&dir).map_err(saving)?;
-    let _lock = transaction::lock_and_recover(&dir).map_err(saving)?;
-    prepare(login, b).map_err(saving)?;
+    let dir = hold_new(login, b).map_err(saving)?;
+    // A blocked conversation directory fails here, before the prior session's
+    // record could be taken for a turn's and dropped.
+    conversations(&dir).map_err(saving)?;
+    transaction::recover_or_discard(&dir).map_err(saving)?;
     let mark = updated_record(login, b, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
     let record = mark.as_ref().map_or(&[][..], |(_, text)| text.as_bytes());
     transaction::install(&dir, &tag.id, &data, &encoded, record, |flag| match &mark {
@@ -467,7 +569,25 @@ pub fn import(
     Ok(tag)
 }
 
-// Reimport restores this id and name, leaving other entries intact.
+/// The binding has the session of `tag`, so its id and name are no longer
+/// forgotten (#2803).
+pub fn clear_forgotten(login: &Path, b: &Binding, tag: &Tag) -> io::Result<()> {
+    match updated_record(login, b, tag)? {
+        Some((mark, text)) => write(&mark, text.as_bytes()),
+        None => Ok(()),
+    }
+}
+
+/// `clear_forgotten` for the session that `dir` has: cap keeps a confined
+/// turn from the record, so the next `where` clears it.
+pub fn clear_kept(login: &Path, b: &Binding, dir: &Held) -> io::Result<()> {
+    match read_tag(dir, b).filter(|t| selected(dir, b, &t.id).is_ok()) {
+        Some(tag) => clear_forgotten(login, b, &tag),
+        None => Ok(()),
+    }
+}
+
+// Reimport or a new turn restores this id and name, leaving other entries intact.
 fn updated_record(login: &Path, b: &Binding, tag: &Tag) -> io::Result<Option<(PathBuf, String)>> {
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
     let text = match fs::read_to_string(&mark) {
@@ -496,13 +616,14 @@ struct Message {
 /// it held are noted, so that a forgotten session is not continued. `false`: there was
 /// nothing to forget.
 pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
-    let dir = directory(login, b)?;
-    match fs::symlink_metadata(&dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
+    let Some(dir) = hold(login, b)? else {
+        return Ok(false);
+    };
+    // The directory goes whatever a turn left in it. Recovery only finds the
+    // name of the prior session.
+    if let Err(e) = transaction::recover(&dir) {
+        tracing::warn!("forgetting with an unrecovered import: {e}");
     }
-    let _lock = transaction::lock_and_recover(&dir)?;
     let tag = read_tag(&dir, b);
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
     if let Some(parent) = mark.parent() {
@@ -515,7 +636,7 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
             .open(&mark)?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
-    std::fs::remove_dir_all(&dir)?;
+    transaction::remove(&dir)?;
     Ok(true)
 }
 
@@ -559,7 +680,7 @@ mod tests {
             if forgotten {
                 assert!(forget(login, &binding).unwrap());
             }
-            let dir = prepare(login, &binding).unwrap();
+            let dir = prepare(login, &binding).unwrap().to_path_buf();
             let data = conversation(&dir, "C1").unwrap();
             let parent = data.parent().unwrap();
             let moved = dir.join("moved");
@@ -593,14 +714,220 @@ mod tests {
             }
             assert!(prepare(login, &binding).is_err());
             if !forgotten {
-                let _lock = transaction::lock_and_recover(&dir).unwrap();
+                transaction::recover(&dir).unwrap();
                 assert_eq!(fs::read(&data).unwrap(), b"original");
                 assert_eq!(read_tag(&dir, &binding).unwrap(), original);
             }
             full(b"C1\nretry").unwrap();
-            assert_eq!(resume(login, &binding, "C1", "model").unwrap(), "C1");
+            assert_eq!(resume(login, &binding, "C1", "model").unwrap().1, "C1");
             export(login, &binding, &original.name, &out).unwrap();
             assert_eq!(fs::read(out).unwrap(), b"C1\nretry");
+        }
+    }
+
+    fn worker() -> Binding {
+        Binding::from_value(&json!({
+            "seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},"number":1
+        }))
+        .unwrap()
+    }
+
+    fn import_as(login: &Path, bytes: &[u8]) -> Result<Tag, Refusal> {
+        import(
+            login,
+            &worker(),
+            bytes,
+            Level::Full,
+            "model",
+            "1.6",
+            "model",
+        )
+    }
+
+    /// #2801: a turn has the binding as its HOME and can leave anything in it.
+    #[test]
+    fn what_a_turn_left_in_the_binding_never_wedges_import_or_forget() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("kept");
+        fs::write(&kept, "kept").unwrap();
+        let locked = |dir: &Path| {
+            fs::create_dir_all(dir.join("inner")).unwrap();
+            fs::write(dir.join("inner/file"), "x").unwrap();
+            for d in [&dir.join("inner"), dir] {
+                fs::set_permissions(d, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        };
+        let record = |dir: &Path, id: &str| {
+            fs::create_dir(dir.join(".hgl-import")).unwrap();
+            fs::write(dir.join(".hgl-import/pending"), "").unwrap();
+            fs::write(dir.join(".hgl-import/id"), id).unwrap();
+        };
+        let work = |dir: &Path| dir.join(".hgl-import");
+        let retag = |dir: &Path| {
+            fs::remove_file(dir.join(TAG)).unwrap();
+            dir.join(TAG)
+        };
+        type Leave<'a> = &'a dyn Fn(&Path);
+        let cases: [(&str, Leave); 11] = [
+            ("record without an id", &|d| {
+                fs::create_dir_all(work(d).join("pending")).unwrap()
+            }),
+            ("record of a path", &|d| record(d, "../../other")),
+            ("record with a directory for a backup", &|d| {
+                record(d, "C1");
+                locked(&work(d).join("data"));
+            }),
+            ("record is a file", &|d| fs::write(work(d), "x").unwrap()),
+            ("record is a link", &|d| {
+                symlink(outside.path(), work(d)).unwrap()
+            }),
+            ("record is locked", &|d| locked(&work(d))),
+            ("tag is a link", &|d| symlink(&kept, retag(d)).unwrap()),
+            ("tag is a directory", &|d| locked(&retag(d))),
+            ("tag is oversized", &|d| {
+                fs::write(retag(d), vec![b' '; MAX_TAG as usize + 1]).unwrap()
+            }),
+            ("tag has a second name", &|d| {
+                fs::hard_link(d.join(TAG), d.join("second")).unwrap()
+            }),
+            ("conversation is a directory", &|d| {
+                let file = conversation(d, "C1").unwrap();
+                fs::remove_file(&file).unwrap();
+                locked(&file);
+            }),
+        ];
+        for (name, leave) in cases {
+            for forgets in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let login = root.path();
+                import_as(login, b"C1\noriginal").unwrap();
+                let dir = directory(login, &worker()).unwrap();
+                leave(&dir);
+                if forgets {
+                    assert!(forget(login, &worker()).expect(name), "{name}");
+                    assert!(!dir.exists(), "{name}");
+                } else {
+                    import_as(login, b"C1\nnew").expect(name);
+                    let out = login.join("bundle");
+                    export(login, &worker(), "C1", &out).expect(name);
+                    assert_eq!(fs::read(out).unwrap(), b"C1\nnew", "{name}");
+                    assert!(!work(&dir).exists(), "{name}");
+                }
+                assert_eq!(fs::read(&kept).unwrap(), b"kept", "{name}");
+                assert_eq!(outside.path().read_dir().unwrap().count(), 1, "{name}");
+            }
+        }
+    }
+
+    /// #2801: one command at a time holds a binding.
+    #[test]
+    fn a_held_binding_refuses_every_other_command() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        import_as(login, b"C1\noriginal").unwrap();
+        let held = prepare(login, &b).unwrap();
+        let out = login.join("bundle");
+        for error in [
+            prepare(login, &b).err().unwrap().to_string(),
+            forget(login, &b).unwrap_err().to_string(),
+            import_as(login, b"C1\nnew").unwrap_err().error,
+            export(login, &b, "C1", &out).err().unwrap().error,
+            resume(login, &b, "C1", "model").err().unwrap().error,
+        ] {
+            assert!(error.contains("in use by another command"), "{error}");
+        }
+        assert!(!out.exists());
+        assert_eq!(
+            fs::read(conversation(&held, "C1").unwrap()).unwrap(),
+            b"original"
+        );
+        // Another binding under the login is free.
+        let other = Binding::from_value(&json!({
+            "seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},"number":2
+        }))
+        .unwrap();
+        drop(prepare(login, &other).unwrap());
+        drop(held);
+        export(login, &b, "C1", &out).unwrap();
+        assert!(forget(login, &b).unwrap());
+    }
+
+    /// Forget removes the directory that carries the lock. A command that had
+    /// already opened it must not take the lock of the removed one.
+    #[test]
+    fn a_lock_on_a_removed_binding_moves_to_its_successor() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("binding");
+        for again in [true, false] {
+            private_dir(&dir).unwrap();
+            let mut opens = 0;
+            let held = lock(&dir, || {
+                opens += 1;
+                if opens == 1 {
+                    // Keep the removed inode's number from being used again.
+                    fs::rename(&dir, root.path().join(format!("removed-{again}"))).unwrap();
+                    if again {
+                        private_dir(&dir).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+            assert_eq!(held.is_some(), again);
+            if let Some(held) = held {
+                assert_eq!(
+                    held.lock.metadata().unwrap().ino(),
+                    dir.metadata().unwrap().ino()
+                );
+                assert!(lock(&dir, || {}).is_err());
+                drop(held);
+                fs::remove_dir(&dir).unwrap();
+            }
+        }
+    }
+
+    /// #2803: resume says what export says, and a new session is not forgotten.
+    #[test]
+    fn a_forgotten_session_is_told_until_the_binding_has_it_again() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        let name = b.session_name("model");
+        let code = |session: &str| {
+            let resumed = resume(login, &b, session, "model").err().unwrap().code;
+            let out = login.join("bundle");
+            let exported = export(login, &b, session, &out).err().unwrap().code;
+            assert_eq!(resumed, exported);
+            resumed
+        };
+        for id in ["C0", "C1"] {
+            import_as(login, format!("{id}\ndata").as_bytes()).unwrap();
+            assert!(forget(login, &b).unwrap());
+        }
+        for session in ["C0", "C1", &name] {
+            assert_eq!(code(session), Some("forgotten"));
+        }
+        assert_eq!(code("C2"), Some("no-session"));
+        // A confined turn kept C1 but could not clear the record: where does.
+        let dir = prepare(login, &b).unwrap();
+        fs::write(conversation(&dir, "C1").unwrap(), "data").unwrap();
+        let tag = Tag {
+            name: name.clone(),
+            id: "C1".into(),
+            model: "model".into(),
+            runtime_version: None,
+        };
+        write_tag(&dir, &tag).unwrap();
+        clear_kept(login, &b, &dir).unwrap();
+        fs::remove_file(dir.join(TAG)).unwrap();
+        drop(dir);
+        for (session, expected) in [
+            ("C0", "forgotten"),
+            ("C1", "no-session"),
+            (&name, "no-session"),
+        ] {
+            assert_eq!(code(session), Some(expected));
         }
     }
 
@@ -618,8 +945,8 @@ mod tests {
             };
             let one = binding("demo");
             let two = binding("Demo");
-            let a = prepare(login, &one).unwrap();
-            let b = prepare(login, &two).unwrap();
+            let a = prepare(login, &one).unwrap().to_path_buf();
+            let b = prepare(login, &two).unwrap().to_path_buf();
             assert!(
                 !a.to_string_lossy()
                     .eq_ignore_ascii_case(&b.to_string_lossy())
@@ -630,7 +957,7 @@ mod tests {
             }
             assert!(forget(login, &one).unwrap());
             assert!(!a.exists());
-            assert_eq!(resume(login, &two, "C2", "model").unwrap(), "C2");
+            assert_eq!(resume(login, &two, "C2", "model").unwrap().1, "C2");
             let code = |binding| {
                 export(login, binding, "C1", &login.join("bundle"))
                     .err()

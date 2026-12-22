@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::command::{TurnInput, command};
-use super::parser::Parser;
+use super::parser::{Parser, limit_line};
 use super::session::{self, Tag};
 use super::{Config, SECRET_KEYS, UNATTENDED, auth};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
@@ -152,6 +152,9 @@ async fn check_with_policy(
     }
     .map_err(login_error)?;
     let dir = session::directory(&login, &binding).map_err(|e| e.to_string())?;
+    // Held for the reads and the probe here. The turn holds it anew and
+    // checks the login again.
+    let _held = session::hold(&login, &binding).map_err(|e| e.to_string())?;
     let pinned = if seatbelt {
         session::prepared_login(&native, &dir).map_err(|e| e.to_string())?
     } else {
@@ -250,9 +253,9 @@ pub async fn run(
     mut out: impl FnMut(&Value),
 ) -> (bool, Value) {
     // A refused `--resume` is refused before the binding's directory is made.
-    let resume = match &r.resume {
+    let (held, resume) = match &r.resume {
         Some(s) => match session::resume(&r.login, &r.binding, s, &r.model) {
-            Ok(id) => Some(id),
+            Ok((held, id)) => (session::ready(held), Some(id)),
             Err(refusal) => {
                 return (
                     false,
@@ -260,10 +263,12 @@ pub async fn run(
                 );
             }
         },
-        None => None,
+        None => (session::prepare(&r.login, &r.binding), None),
     };
-    let dir = match session::prepare(&r.login, &r.binding) {
-        Ok(dir) => dir,
+    // Held until the capture is written: no other command may read, replace
+    // or remove the directory under the turn.
+    let dir = match held {
+        Ok(held) => held,
         Err(e) => {
             return (
                 false,
@@ -279,7 +284,7 @@ pub async fn run(
         cwd: &r.cwd,
         writable: &r.writable,
     };
-    let mut spec = command(&cfg.program, &input, &cfg.env);
+    let mut spec = command(&cfg.program, &input, &cfg.env, cfg.cargo_home.as_deref());
     // command() kept the Cargo binaries on PATH. Only the toolchain stays
     // under the original home. Cargo state and Git config follow the binding.
     if !spec.env.iter().any(|(k, _)| k == "RUSTUP_HOME") {
@@ -291,7 +296,7 @@ pub async fn run(
         Some(v) => Some(v.clone()),
         None => probe_version(cfg, &dir).await.ok(),
     };
-    spec.env.push(("HOME".into(), dir.clone().into()));
+    spec.env.push(("HOME".into(), dir.to_path_buf().into()));
     if let Err(e) = verify_login(cfg, &dir, version.as_deref(), r.pinned) {
         return (false, cannot_start(&format!("binding login: {e}")));
     }
@@ -360,12 +365,24 @@ pub async fn run(
 
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
     if limit.is_none() && (parsed.quota || parsed.rate_limit) {
-        out(&json!({"line":"limit","quota":parsed.quota,"rate_limit":parsed.rate_limit}));
+        out(&Value::Object(limit_line(
+            parsed.quota,
+            parsed.rate_limit,
+            parsed.resets.as_deref(),
+        )));
     }
     if saved.is_ok()
         && let Some(id) = &parsed.session_id
     {
-        saved = session::write_tag(&dir, &tag_of(id));
+        let tag = tag_of(id);
+        saved = session::write_tag(&dir, &tag);
+        // A confined turn cannot reach the record. The next where clears it.
+        if saved.is_ok()
+            && let Err(e) = session::clear_forgotten(&r.login, &r.binding, &tag)
+            && e.kind() != std::io::ErrorKind::PermissionDenied
+        {
+            tracing::warn!("clearing the forgotten mark: {e}");
+        }
     }
     if let Err(e) = saved {
         parsed.session_id = None;
@@ -631,7 +648,9 @@ mod tests {
         // `where`, outside Seatbelt.
         let outside = at(&user, None);
         let binding = read_binding(&file).unwrap();
-        let dir = session::prepare(&outside.checked("agy-a").unwrap(), &binding).unwrap();
+        let dir = session::prepare(&outside.checked("agy-a").unwrap(), &binding)
+            .unwrap()
+            .to_path_buf();
         session::link_login(&outside.home, &dir, Some(auth::UNIFIED)).unwrap();
         let args = Args::parse(&full(&user, &file)).unwrap();
         let no_probe = async |_: &Config, _: &Path| -> Result<String, String> {
@@ -664,7 +683,7 @@ mod tests {
             cwd: &user,
             writable: &[],
         };
-        let spec = command(&inside.program, &input, &inside.env);
+        let spec = command(&inside.program, &input, &inside.env, None);
         let path = spec.env.iter().rev().find(|(k, _)| k == "PATH").unwrap();
         let parts: Vec<_> = std::env::split_paths(&path.1).collect();
         assert!(parts.contains(&user.join(".cargo/bin")), "{parts:?}");
@@ -685,7 +704,8 @@ mod tests {
                 &cfg.checked("agy-a").unwrap(),
                 &read_binding(&file).unwrap(),
             )
-            .unwrap();
+            .unwrap()
+            .to_path_buf();
             session::link_login(&cfg.home, &dir, Some(name)).unwrap();
 
             // Make a full native scan fail. Neither the legacy name nor
@@ -712,6 +732,62 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// #2806: only the token is needed. The sidecar can be gone, too large or
+    /// unreadable once where has linked it, but its link must still be ours.
+    #[tokio::test]
+    async fn an_unusable_optional_sidecar_does_not_stop_a_prepared_turn() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let (cfg, file) = setup(d.path());
+        let args = Args::parse(&full(d.path(), &file)).unwrap();
+        let native = cfg.home.join(auth::NATIVE);
+        let sidecar = native.join(auth::SIDECAR);
+        let private = |bytes: &[u8]| {
+            fs::write(&sidecar, bytes).unwrap();
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        private(b"session");
+        let dir = session::prepare(
+            &cfg.checked("agy-a").unwrap(),
+            &read_binding(&file).unwrap(),
+        )
+        .unwrap()
+        .to_path_buf();
+        session::link_login(&cfg.home, &dir, Some(auth::UNIFIED)).unwrap();
+        let link = dir.join(auth::NATIVE).join(auth::SIDECAR);
+        assert_eq!(link.read_link().unwrap(), sidecar);
+        let no_probe = async |_: &Config, _: &Path| -> Result<String, String> {
+            panic!("prepared login must not need a native layout probe")
+        };
+        for state in ["ungranted", "oversized", "gone"] {
+            match state {
+                "ungranted" => {
+                    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o000)).unwrap()
+                }
+                "oversized" => {
+                    fs::remove_file(&sidecar).unwrap();
+                    private(&vec![b'x'; 256 * 1024 + 1]);
+                }
+                _ => fs::remove_file(&sidecar).unwrap(),
+            }
+            let ready = check_with_policy(&cfg, &args, true, no_probe)
+                .await
+                .expect(state);
+            assert_eq!(ready.pinned, Some(auth::UNIFIED), "{state}");
+            verify_login(&cfg, &dir, Some("1.6.1"), ready.pinned).expect(state);
+        }
+        // Where links none that is not there, and a foreign link is refused.
+        session::link_login(&cfg.home, &dir, Some(auth::UNIFIED)).unwrap();
+        assert!(!link.is_symlink());
+        symlink(&file, &link).unwrap();
+        assert!(
+            check_with_policy(&cfg, &args, true, no_probe)
+                .await
+                .is_err()
+        );
     }
 
     /// #2794: a turn may write a regular file over a binding link, as a token
@@ -741,7 +817,8 @@ mod tests {
                     &cfg.checked("agy-a").unwrap(),
                     &read_binding(&file).unwrap(),
                 )
-                .unwrap();
+                .unwrap()
+                .to_path_buf();
                 let target = dir.join(auth::NATIVE);
                 let write = || {
                     // As the CLI replaces a file: a new file renamed over the name.

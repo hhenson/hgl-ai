@@ -1,5 +1,5 @@
 //! Agy's arm of v2 command_with_env, and config's model_args.
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use hgl_ai_kit::adaptor::proc::CmdSpec;
@@ -41,15 +41,22 @@ pub fn seatbelt() -> bool {
     false
 }
 
-/// The command line; the caller adds the login's directory.
-pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]) -> CmdSpec {
-    command_with_policy(program, t, inherited, seatbelt())
+/// The command line; the caller adds the login's directory. `cargo_home` is the
+/// host's `CARGO_HOME`, for its binaries alone: `inherited` leaves it out (#2802).
+pub fn command(
+    program: &Path,
+    t: &TurnInput,
+    inherited: &[(OsString, OsString)],
+    cargo_home: Option<&OsStr>,
+) -> CmdSpec {
+    command_with_policy(program, t, inherited, cargo_home, seatbelt())
 }
 
 fn command_with_policy(
     program: &Path,
     t: &TurnInput,
     inherited: &[(OsString, OsString)],
+    cargo_home: Option<&OsStr>,
     confined: bool,
 ) -> CmdSpec {
     let mut a: Vec<OsString> = Vec::new();
@@ -85,7 +92,7 @@ fn command_with_policy(
             .map(|(_, v)| v.clone())
     };
     let mut env = inherited.to_vec();
-    if let Some(path) = cargo_path(var("PATH"), var("CARGO_HOME"), var("HOME")) {
+    if let Some(path) = cargo_path(var("PATH"), cargo_home, var("HOME")) {
         env.push(("PATH".into(), path));
     }
 
@@ -124,13 +131,13 @@ fn agy_input(prompt: &str) -> Vec<u8> {
 // relying on a login profile. Keep the service's tool search order.
 fn cargo_path(
     path: Option<OsString>,
-    cargo_home: Option<OsString>,
+    cargo_home: Option<&OsStr>,
     home: Option<OsString>,
 ) -> Option<OsString> {
     let path = path?;
     let cargo = cargo_home
-        .filter(|p| !p.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| {
             // v2's `AccountPaths::cargo_home`: `$HOME`'s `.cargo`.
             home.filter(|p| !p.is_empty())
@@ -169,8 +176,8 @@ mod tests {
             cwd: Path::new("/x"),
             writable: &w,
         };
-        let c = command_with_policy(Path::new("agy"), &t, &[], false);
-        let confined = command_with_policy(Path::new("agy"), &t, &[], true);
+        let c = command_with_policy(Path::new("agy"), &t, &[], None, false);
+        let confined = command_with_policy(Path::new("agy"), &t, &[], None, true);
         let mut expected = strs(&c);
         expected.insert(11, "--sandbox=false".into());
         assert_eq!(strs(&confined), expected);
@@ -207,7 +214,7 @@ mod tests {
             resume: None,
             ..t
         };
-        let a = strs(&command(Path::new("agy"), &t, &[]));
+        let a = strs(&command(Path::new("agy"), &t, &[], None));
         assert_eq!(a[4..6], ["--model", "claude-opus-5-5-high"]);
         assert_eq!(agy_model(t.model, Some("high")), t.model);
         assert!(!a.iter().any(|x| x.contains("PROMPT")));
@@ -226,8 +233,17 @@ mod tests {
                 PathBuf::from("/user/.cargo/bin")
             ]
         );
-        let path = cargo_path(Some(path), Some("/opt/rust".into()), Some("/user".into())).unwrap();
+        let path =
+            cargo_path(Some(path), Some("/opt/rust".as_ref()), Some("/user".into())).unwrap();
         assert!(std::env::split_paths(&path).any(|p| p == Path::new("/opt/rust/bin")));
+        for unusable in ["", "rust"] {
+            let path = cargo_path(
+                Some("/bin".into()),
+                Some(unusable.as_ref()),
+                Some("/user".into()),
+            );
+            assert_eq!(path.unwrap(), "/bin:/user/.cargo/bin");
+        }
         let path = cargo_path(
             Some("/user/.cargo/bin:/bin".into()),
             None,
@@ -256,6 +272,7 @@ mod tests {
                 ("PATH".into(), "/usr/bin:/bin".into()),
                 ("HOME".into(), "/user".into()),
             ],
+            None,
         );
         assert!(
             c.env
