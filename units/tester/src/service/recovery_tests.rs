@@ -545,3 +545,82 @@ async fn legacy_cleanup_reclaims_only_task_runs_before_dropping_indexes() {
     assert!(primary.join("src/file").is_file());
     assert!(gate_run.join("file").is_file());
 }
+
+#[tokio::test]
+async fn an_outcome_that_lost_the_race_publishes_the_one_that_won() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let (run, summary) = running(&p, h.as_ref(), false).await;
+    let id = field(&run, "id").unwrap();
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.compete(&key(id), 0, |r| {
+        r["status"] = "not-run".into();
+        r["reason"] = "ended".into();
+        r["not_run_cause"] = "ended".into();
+    });
+    w.finish(cut.as_ref(), id, &Ok(summary)).await.unwrap();
+    assert!(cut.competed());
+    check_ended(&p, h.as_ref(), id, root.path()).await;
+    let saved = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(saved["steps"], json!([]));
+    let rates = crate::flakes::rates(vec![saved], h.clock().now()).unwrap();
+    assert_eq!(rates, json!({}));
+}
+
+#[tokio::test]
+async fn closure_converges_with_publication_and_answers_logs_from_its_tombstone() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let (run, summary) = running(&p, h.as_ref(), false).await;
+    let id = field(&run, "id").unwrap();
+    let dir = w.lane.take(&run).unwrap();
+    crate::store::write_final(&dir, &summary).unwrap();
+    w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
+    let mut log = p
+        .contracts
+        .examples("req.tester.log.v1")
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.file.ends_with("step.json"))
+        .unwrap()
+        .value;
+    log["body"]["id"] = id.into();
+    let log = Message::decode(
+        &serde_json::to_vec(&log).unwrap(),
+        hgl_ai_kit::Place::new("examples", 1),
+    )
+    .unwrap();
+    // Missing output alone is no closure.
+    let held = dir.with_extension("held");
+    std::fs::rename(&dir, &held).unwrap();
+    assert!(w.request(h.as_ref(), &log).await.is_err());
+    std::fs::rename(&held, &dir).unwrap();
+
+    // The output is gone, and the write that says so is lost.
+    let close = closure(&p);
+    p.hub.cut(&key(id), 0);
+    assert!(w.handle(h.as_ref(), &close).await.is_err());
+    assert!(!dir.exists());
+    assert_ne!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
+    let gone = json!({"gone":"with-task","task":task(&run)});
+    let reply = w.request(h.as_ref(), &log).await.unwrap();
+    assert_eq!(reply.value.as_ref(), Some(&gone));
+
+    // Another writer marks a flag while the closure is repeated.
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.compete(&key(id), 0, |r| r["sent_end"] = "rival".into());
+    w.handle(cut.as_ref(), &close).await.unwrap();
+    assert!(cut.competed());
+    let saved = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(saved["gone"], true);
+    assert_eq!(saved["sent_end"], "rival");
+    assert_eq!(saved["status"], "pass");
+    assert_eq!(w.request(h.as_ref(), &log).await.unwrap(), reply);
+}

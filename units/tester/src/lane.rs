@@ -264,6 +264,12 @@ impl Lane {
         );
         Ok(Some(s))
     }
+    pub fn has_output(&self, id: &str) -> Result<bool> {
+        Ok(match self.indexed(id)? {
+            Some(dir) => dir.try_exists()?,
+            None => false,
+        })
+    }
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;
         crate::log::saved_redacted(
