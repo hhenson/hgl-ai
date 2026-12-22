@@ -228,8 +228,9 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
     let mut history = crate::cap::History::default();
     let cadence = Duration::from_secs(60);
     let (first, _) = fx
-        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .run(history.publish(&forge, &bus, &fx.s, &round, |_| cadence.as_secs()))
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(first.repos["demo"].count, 0);
     assert!(first.pending.is_empty());
@@ -239,8 +240,9 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
     bus.send(&note).await.unwrap();
     let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
     let (next, _) = fx
-        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .run(history.publish(&forge, &bus, &fx.s, &round, |_| cadence.as_secs()))
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(next.repos["demo"].tasks, [900]);
     delivery.ack().await.unwrap();
@@ -259,8 +261,9 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
     .await
     .unwrap();
     let (admitted, work) = fx
-        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .run(history.publish(&forge, &bus, &fx.s, &round, |_| cadence.as_secs()))
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(admitted.repos["demo"].tasks, [900]);
     assert!(work.pending.is_empty());
@@ -277,8 +280,9 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
         .unwrap();
     let mut history = crate::cap::History::default();
     let (recovered, _) = fx
-        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .run(history.publish(&forge, &bus, &fx.s, &round, |_| cadence.as_secs()))
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(recovered.repos["demo"].tasks, [900]);
     assert_eq!(recovered.pending[0].seq, delivery.seq);
@@ -293,8 +297,9 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
     assert!(released.repos["demo"].tasks.is_empty());
     assert!(work.pending.is_empty());
     let (after_end, _) = fx
-        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .run(history.publish(&forge, &bus, &fx.s, &round, |_| cadence.as_secs()))
         .await
+        .unwrap()
         .unwrap();
     assert!(after_end.pending.is_empty());
 
@@ -303,8 +308,9 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
     legacy.task.issue = 901;
     legacy.seq = None;
     bus.tree_put(&legacy).await.unwrap();
-    fx.run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+    fx.run(history.publish(&forge, &bus, &fx.s, &round, |_| cadence.as_secs()))
         .await
+        .unwrap()
         .unwrap();
     bus.tree_del(&legacy.key()).await.unwrap();
     let (held, _) = refresh(&fx, &bus, &[]).await.unwrap();
@@ -352,8 +358,9 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
     bus.send(&note).await.unwrap();
     for _ in 0..2 {
         let (snapshot, _) = fx
-            .run(history.publish(&forge, &bus, settings, &round, cadence))
+            .run(history.publish(&forge, &bus, settings, &round, |_| cadence.as_secs()))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(snapshot.repos["demo"].tasks, [99]);
         let (read, work) = refresh(&fx, &bus, &[]).await.unwrap();
@@ -377,8 +384,9 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
     assert!(read.repos["demo"].available());
     round.repos[0].complete = false;
     let (incomplete, _) = fx
-        .run(history.publish(&forge, &bus, settings, &round, cadence))
+        .run(history.publish(&forge, &bus, settings, &round, |_| cadence.as_secs()))
         .await
+        .unwrap()
         .unwrap();
     assert!(crate::cap::check_limit(settings, &incomplete, "demo").is_err());
 }

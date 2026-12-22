@@ -3,37 +3,128 @@ use super::*;
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn coordinator_runs_train_hook_once_and_never_under_hold() {
+    use hgl_ai_proto::capacity::{KEY, Snapshot};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let mut s = settings();
     s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    s.open_pr_caps.insert("alpha".into(), 5);
+    let mut batch: serde_json::Value = serde_json::from_str(&fixture("coord-batch.json")).unwrap();
+    batch["data"]["r0"]["pullRequests"]["pageInfo"] = serde_json::json!({"hasNextPage": false});
     let gh = FakeGh::default()
         .on("auth status", "")
         .on("query Backlog", &fixture("backlog-batch.json"))
         .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &fixture("coord-batch.json"));
+        .on("graphql", &batch.to_string());
     let opts = CoordOpts {
         once: true,
         dry_run: false,
         interval: coord::MIN_INTERVAL,
     };
     let calls = AtomicUsize::new(0);
-    coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
-        calls.fetch_add(1, Ordering::SeqCst);
-    })
+    Box::pin(coord::run_with_hook(
+        &gh,
+        &s,
+        Some(&b),
+        &opts,
+        &mut Vec::new(),
+        &(),
+        || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+        },
+    ))
     .await
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let caps = b.state_get(KEY).await.unwrap().unwrap();
+    let published: Snapshot = serde_json::from_str(&caps.value).unwrap();
+    let current = Snapshot::read(&caps.value, published.observed + 22 * 60).unwrap();
+    let alpha = &current.repos["alpha"];
+    assert_eq!(alpha.cap, Some(5));
+    assert_eq!(alpha.count, 4);
+    assert!(alpha.available());
+
+    Box::pin(coord::run_with_hook(
+        &gh,
+        &s,
+        Some(&b),
+        &opts,
+        &mut Vec::new(),
+        &(),
+        || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            b.state_put(state::KEY_HOLD, "2100-01-01T00:00:00Z")
+                .await
+                .unwrap();
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        b.state_get(KEY).await.unwrap().unwrap().revision,
+        caps.revision
+    );
+
+    Box::pin(coord::run_with_hook(
+        &gh,
+        &s,
+        Some(&b),
+        &opts,
+        &mut Vec::new(),
+        &(),
+        || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        b.state_get(KEY).await.unwrap().unwrap().revision,
+        caps.revision
+    );
+
+    // The broker must also reject a write if the hold arrives after its final read.
+    b.state_del(state::KEY_HOLD).await.unwrap();
+    let before_commit = b.pause_write_fixture("commit:caps", 0);
+    let mut out = Vec::new();
+    let mut round = Box::pin(coord::run(&gh, &s, Some(&b), &opts, &mut out));
+    tokio::select! {
+        result = &mut round => panic!("round completed before the capacity write: {result:?}"),
+        _ = before_commit.wait() => {}
+    }
     b.state_put(state::KEY_HOLD, "2100-01-01T00:00:00Z")
         .await
         .unwrap();
-    coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
-        calls.fetch_add(1, Ordering::SeqCst);
-    })
-    .await
-    .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let (result, _) = tokio::join!(round, before_commit.wait());
+    result.unwrap();
+    assert_eq!(
+        b.state_get(KEY).await.unwrap().unwrap().revision,
+        caps.revision
+    );
+
+    b.state_del(state::KEY_HOLD).await.unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    let kv = js.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
+    let result = Box::pin(coord::run_with_hook(
+        &gh,
+        &s,
+        Some(&b),
+        &opts,
+        &mut Vec::new(),
+        &(),
+        || async {
+            kv.put(state::KEY_HOLD, vec![0xff].into()).await.unwrap();
+        },
+    ))
+    .await;
+    assert!(matches!(result, Err(Error::Bus(_))));
+    assert_eq!(
+        b.state_get(KEY).await.unwrap().unwrap().revision,
+        caps.revision
+    );
 }
 
 #[cfg(feature = "integration-tests")]
