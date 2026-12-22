@@ -23,8 +23,9 @@ A batch may cross areas where each member alone keeps `one-area` (`src/batch.rs`
 each member must keep it even where their sum does. Its commits prove it: from the tip to
 the base each one is a merge whose subject is `Batch: merge #PR at HEAD` or `Batch ID:
 merge #PR`, and holds what git's own merge of its parents holds, but for paths that
-conflicted. A member is judged by its pull request's own diff and by what it changes once
-merged onto the base. An earlier member is its base only where its head holds that
+conflicted. A change with one such merge that is not proved is refused, whatever it
+touches. A member is judged by its pull request's own diff and by what it changes once
+merged onto the base, where a path that conflicts counts as changed. An earlier member is its base only where its head holds that
 member's. The check does not ask the forge whether a merged head is that pull request's:
 the batch review does.
 

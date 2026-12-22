@@ -172,7 +172,8 @@ pub fn check(input: &Input) -> Result<Report> {
         Some((root, base)) => batch::read(root, base)?,
         None => Batch::No,
     };
-    let why = match batch {
+    let crossed = crossing(&diff);
+    let message = match batch {
         Batch::Of(members) => {
             for member in &members {
                 let (at, (file, names)) = if let Some(crossed) = crossing(&member.own) {
@@ -193,15 +194,21 @@ pub fn check(input: &Input) -> Result<Report> {
             }
             return Ok(report);
         }
-        Batch::Unproven(why) => format!(" and is no batch: {why}"),
-        Batch::No => String::new(),
+        // Refused whatever it touches: its sum may hide a member that crosses areas.
+        Batch::Unproven(why) => Some(format!(
+            "{ONE_AREA} this one touches {} and is no batch: {why}",
+            areas.keys().cloned().collect::<Vec<_>>().join(" ")
+        )),
+        Batch::No => crossed
+            .as_ref()
+            .map(|(_, names)| format!("{ONE_AREA} this one touches {names}")),
     };
-    if let Some((file, names)) = crossing(&diff) {
-        report.push(Finding::new(
-            "one-area",
-            file,
-            format!("{ONE_AREA} this one touches {names}{why}"),
-        ));
+    if let Some(message) = message {
+        let file = match crossed {
+            Some((file, _)) => file,
+            None => touched.first().map_or(".", |path| path).to_owned(),
+        };
+        report.push(Finding::new("one-area", file, message));
     }
     Ok(report)
 }
