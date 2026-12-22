@@ -781,3 +781,93 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
         assert_eq!(answer.is_some(), answers);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
+    let (memory, clock) = MemoryHub::scripted();
+    memory.rights(&toml::from_str(include_str!("../../../../contracts/builder/hub.toml")).unwrap());
+    let h: Bus = Arc::new(memory.connect("builder"));
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("host.toml");
+    let set = |waits: &str| std::fs::write(&file, format!("[builder.waits]\n{waits}")).unwrap();
+    let start = async |h: &Bus| {
+        let mut cfg: crate::lane::Settings = serde_json::from_value(
+            json!({"host":"host-a","root":root.path().join("root"),"contracts":"unused",
+                "tree":"unused","checks":"unused","toolchain":"example"}),
+        )
+        .unwrap();
+        cfg.waits = crate::waits::Live::of(file.clone());
+        let worker = Worker::new(Lane::for_shell(cfg).await.unwrap());
+        let task = worker.start(h.clone()).await.unwrap();
+        (worker, task)
+    };
+    let watch = h.doc_watch(&waits_doc("host-a")).await.unwrap();
+    let mut watch = watch.map(|doc| {
+        let mut shown = doc.unwrap().value;
+        let owner = shown.as_object_mut().unwrap().remove("owner");
+        assert!(owner.unwrap().is_i64());
+        shown
+    });
+
+    set("kept_retry = '1h'");
+    let (worker, task) = start(&h).await;
+    let shown = watch.next().await.unwrap();
+    let first = json!({"reread":"30s","kept_retry":"3600s","remote_grace":"10s"});
+    assert_eq!(shown, json!({ "in_force": first }));
+
+    // A wait that runs takes up the change, without a restart.
+    let retry = worker.clone();
+    let clock_now = h.clock();
+    let kept = tokio::spawn(async move {
+        let waits = &retry.lane.cfg.waits;
+        waits.pause(clock_now.as_ref(), |w| w.kept_retry).await;
+    });
+    tokio::task::yield_now().await;
+    set("kept_retry = '30s'");
+    clock.advance(chrono::Duration::seconds(30));
+    let shown = watch.next().await.unwrap();
+    let good = json!({"reread":"30s","kept_retry":"30s","remote_grace":"10s"});
+    assert_eq!(shown, json!({ "in_force": good }));
+    kept.await.unwrap();
+
+    set("kept_retry = '0s'");
+    clock.advance(chrono::Duration::seconds(30));
+    let bad = json!({"in_force":good,"refused":"waits.kept_retry is not from 1s to 3600s"});
+    assert_eq!(watch.next().await.unwrap(), bad);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    // So does a builder that starts with the bad table.
+    let (_worker, task) = start(&h).await;
+    assert_eq!(watch.next().await.unwrap(), bad);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_checkout_is_kept_when_the_ended_build_cannot_be_published() {
+    let (memory, _) = MemoryHub::scripted();
+    let h = memory.connect("builder");
+    let root = tempfile::tempdir().unwrap();
+    let kept = |worker: &Worker| worker.kept.has(FIRST);
+    for (id, taking) in [(FIRST, true), (SECOND, false)] {
+        let mut row = record(id, "running");
+        if taking {
+            row["taking_tree"] = true.into();
+        }
+        h.doc_create(&key(id), row).await.unwrap();
+        let first = worker(root.path()).await;
+        let d = get(&h, id).await.unwrap();
+        assert!(!kept(&first));
+        memory.cut("evt.builder.not_run", 0);
+        first.finish(&h, d, Some("ended")).await.unwrap_err();
+        let row = get(&h, id).await.unwrap().value;
+        assert_eq!(row["status"], "not-run");
+        assert!(row["published"].is_null());
+        assert_eq!(kept(&first), taking);
+        // A restart finds it in the ended row.
+        let next = worker(root.path()).await;
+        memory.cut("evt.builder.not_run", 0);
+        next.recover(&h, id, None).await.unwrap_err();
+        assert_eq!(kept(&next), taking);
+    }
+}

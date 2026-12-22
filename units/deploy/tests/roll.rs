@@ -18,6 +18,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/hand_over.rs"]
+mod hand_over;
 #[path = "roll/limits.rs"]
 mod limits;
 
@@ -1326,11 +1328,10 @@ async fn heartbeat_proof_binds_the_slot_the_bytes_and_the_switch() {
         let m = delivery.message.as_ref().unwrap();
         assert_eq!(m.env.kind, "req.builder.health");
         assert_eq!(m.env.host.as_deref(), Some("demo"));
+        let mut health = example("common/health.v1.examples/ok/healthy");
+        health["id"] = p.up["demo"]["builder"]["id"].clone();
         builder
-            .answer(
-                m,
-                Reply::value(example("common/health.v1.examples/ok/healthy")).body(&m.env.id),
-            )
+            .answer(m, Reply::value(health).body(&m.env.id))
             .await
             .unwrap();
         delivery.ack().await.unwrap();

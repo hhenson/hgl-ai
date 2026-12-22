@@ -4,6 +4,7 @@ use hgl_ai_kit::{Hub, Running};
 use std::sync::Arc;
 
 use crate::cut;
+mod converge;
 mod overrides;
 mod replay;
 mod requests;

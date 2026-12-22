@@ -582,6 +582,11 @@ pub trait Executor: Send + Sync {
     ) -> Vec<PathBuf>;
     /// Remove the job directory and its worktree. Always called after `prepare` succeeded.
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError>;
+    /// End every command that may still write in the checkout `dir` (in any, for `None`).
+    /// `Ok` is proof that none does.
+    fn settle(&self, _dir: Option<&str>) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Bind the lane's hub lease `(locks, generation)` to this executor before its takeover
     /// (BUILD-19: `owner/<locks>.<generation>` on a remote). No-op for executors that do
     /// not use remote owner markers.

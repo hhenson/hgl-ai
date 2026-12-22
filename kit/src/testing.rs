@@ -2,6 +2,8 @@
 
 pub mod command_player;
 pub mod contract;
+#[cfg(test)]
+pub(crate) mod data;
 pub mod hub_process;
 pub mod hub_suite;
 pub mod layout;
