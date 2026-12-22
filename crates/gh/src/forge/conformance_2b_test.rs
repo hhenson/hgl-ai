@@ -1034,6 +1034,23 @@ async fn github_config_reads_keep_their_bounds() {
 }
 
 #[tokio::test]
+async fn github_paths_at_lists_the_files_of_a_whole_tree_only() {
+    let node =
+        |path: &str, kind: &str| json!({"path": path, "mode": "1", "type": kind, "sha": OTHER});
+    for truncated in [false, true] {
+        let gh = FakeGh::default().on(
+            &format!("repos/org-alpha/alpha/git/trees/{HEAD}?recursive=1"),
+            &json!({"truncated": truncated, "tree": [node("a", "tree"), node("a/b.rs", "blob")]})
+                .to_string(),
+        );
+        let forge = GithubForge::new(&gh, "org-alpha");
+        let paths = forge.paths_at("alpha", HEAD).await;
+        assert_eq!(paths.ok(), (!truncated).then(|| vec!["a/b.rs".to_owned()]));
+        assert!(forge.paths_at("alpha", "main").await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn github_file_at_and_moved_past() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let at = |path: &str| format!("repos/org-alpha/alpha/contents/{path}?ref={HEAD}");

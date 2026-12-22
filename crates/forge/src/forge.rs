@@ -1731,6 +1731,15 @@ pub trait Forge: Sync {
         sha: &str,
     ) -> impl Future<Output = Result<Vec<String>>> + Send;
 
+    /// The path of every file in the tree of commit `rev` of `repo`, from a complete listing.
+    fn paths_at(
+        &self,
+        _repo: &str,
+        _rev: &str,
+    ) -> impl Future<Output = Result<Vec<String>>> + Send {
+        async { Err(Error::Unsupported("paths_at".into())) }
+    }
+
     /// The file at `path` in commit `rev` of `repo`, or `Ok(None)` when `path` is absent
     /// there. Bounded to a configuration file; another kind of entry is an error.
     fn file_at(
@@ -2703,6 +2712,13 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
+    async fn paths_at(&self, repo: &str, rev: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Github(f) => f.paths_at(repo, rev).await,
+            Self::Forgejo(f) => f.paths_at(repo, rev).await,
+        }
+    }
+
     async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<RepoFile>> {
         match self {
             Self::Github(f) => f.file_at(repo, path, rev).await,
@@ -3102,6 +3118,11 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn config_commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
         self.guard.check("reading commit parents").await?;
         self.forge.config_commit_parents(repo, sha).await
+    }
+
+    async fn paths_at(&self, repo: &str, rev: &str) -> Result<Vec<String>> {
+        self.guard.check("listing repository files").await?;
+        self.forge.paths_at(repo, rev).await
     }
 
     async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<RepoFile>> {
