@@ -11,11 +11,16 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::Clock as _;
+use crate::clock::utc_stamp;
 use crate::command::{self, Arg, Command};
-use crate::hub::{Hub, matches};
+use crate::hub::memory::{Ev, MemoryHub};
+use crate::hub::{Hub, Place, matches};
 use crate::service::{Handled, Running, Status};
 use crate::testing::hub_process::OwnedDir;
-use crate::testing::player::{Answering, Contracts, Player, UnitToml, split_version};
+use crate::testing::player::{
+    Answering, Contracts, ENVELOPE, Example, OPERATOR, Player, UnitToml, split_version,
+};
 use crate::way::{Reply, SKIP, State, UNSKIP};
 
 /// The directory that holds `contracts/` and `kit/`: that of the pack, for a test program
@@ -181,6 +186,8 @@ where
             Err(e) => r.findings.push(e),
         }
     }
+    let by_envelope = unit.consumes.iter().any(|id| id == ENVELOPE)
+        && !running.filters().iter().any(|f| f.starts_with("note."));
     for id in &unit.consumes {
         if !id.starts_with("evt.") && !id.starts_with("note.") {
             continue;
@@ -195,6 +202,10 @@ where
             true => note_seat.is_some(),
             false => running.filters().iter().any(|f| matches(f, kind)),
         };
+        // Given to its inboxes, or its own event, which it fetches by its id.
+        if !reads && ((by_envelope && kind.starts_with("note.")) || unit.provides.contains(id)) {
+            continue;
+        }
         if !reads {
             r.findings
                 .push(format!("{name} consumes {id} but reads no subject of it"));
@@ -217,10 +228,115 @@ where
         }
         ask_examples(&mut player, &mut running, &answering, id, &mut r).await;
     }
+    // Last: a note can move on what a request's example is about, such as a seat's wait.
+    let mut notes = Vec::new();
+    if by_envelope {
+        notes = give_to_inboxes(&mut player, &mut running, &answering, &unit, &mut r).await;
+    }
     end(running, &answering, &name, &mut r).await;
     drop(answering);
+    for (from, place) in notes {
+        if player.hub.events(&place).contains(&Ev::Term) {
+            r.findings.push(format!(
+                "{from}: {name} refuses a note it takes by its envelope"
+            ));
+        }
+    }
     r.findings.extend(player.check_published(&unit));
     r
+}
+
+/// The notes of a unit that takes them by their envelopes alone ([`ENVELOPE`]), given to the
+/// inboxes it opened as it runs: to each, one of a kind that no contract names; and to the
+/// first, each `ok` example of the notes that it consumes. It has each one given to it,
+/// and holds it or settles it as it does. It does not read their bodies, so a `bad` example
+/// is not given: it is in [`Report::not_run`]. The first inbox is waited for: the unit has
+/// what opens it, such as a seat, by the player's fixtures.
+async fn give_to_inboxes(
+    player: &mut Player,
+    running: &mut Running,
+    answering: &Answering,
+    unit: &UnitToml,
+    r: &mut Report,
+) -> Vec<(String, Place)> {
+    let mut given = Vec::new();
+    let hub = player.hub.clone();
+    let ended = |r: &mut Report| {
+        r.findings
+            .push(format!("{} ended before it took a note", unit.name));
+    };
+    // Refused, it is a finding already ([`Player::refused_reads`]).
+    let opened = |h: &MemoryHub| {
+        !h.note_inboxes(&unit.name).is_empty() || !player.refused_reads(unit).is_empty()
+    };
+    if !on_the_hub(running, answering, &hub, opened).await {
+        ended(r);
+        return given;
+    }
+    if hub.note_inboxes(&unit.name).is_empty() {
+        return given;
+    }
+    let mut notes = Vec::new();
+    for filters in hub.note_inboxes(&unit.name) {
+        // A wildcard takes the player's own seat.
+        let seat = filters[0].trim_start_matches("note.");
+        let seat = match seat.contains(['*', '>']) {
+            true => player.seat.clone(),
+            false => seat.to_owned(),
+        };
+        let note = json!({
+            "env": { "id": "", "kind": "note.x-kit-unread", "v": 1, "sender": OPERATOR,
+                     "time": utc_stamp(player.clock.now()) },
+            "body": {},
+        });
+        notes.push((format!("{ENVELOPE} to {seat}"), seat, note));
+    }
+    let first = notes[0].1.clone();
+    for id in unit.consumes.iter().filter(|id| id.starts_with("note.")) {
+        match player.contracts.examples(id) {
+            Ok((ok, bad)) => {
+                let example =
+                    |ex: Example| (ex.file.display().to_string(), first.clone(), ex.value);
+                notes.extend(ok.into_iter().map(example));
+                let files = bad.iter().map(|ex| ex.file.display().to_string());
+                r.not_run.extend(files);
+            }
+            Err(e) => r.findings.push(e),
+        }
+    }
+    for (from, seat, note) in notes {
+        player.seat = seat;
+        let place = match player.give(&note, true) {
+            Ok((_, place)) => place,
+            Err(e) => {
+                r.findings.push(format!("{from}: {e}"));
+                continue;
+            }
+        };
+        if !on_the_hub(running, answering, &hub, |h| h.given(&place) > 0).await {
+            ended(r);
+            break;
+        }
+        r.played.push(from.clone());
+        given.push((from, place));
+    }
+    given
+}
+
+/// Wait on the hub until `done`; `false` where the service ended first, or the player could
+/// not answer what it asked.
+async fn on_the_hub(
+    running: &mut Running,
+    answering: &Answering,
+    hub: &MemoryHub,
+    done: impl Fn(&MemoryHub) -> bool,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = hub.until(done) => true,
+        () = answering.failed() => false,
+        _ = running.wait(|_| false) => false,
+    }
 }
 
 /// Stop the service first, so that all it does is in what is checked; or end it, where

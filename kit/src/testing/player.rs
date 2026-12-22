@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::clock::{parse_stamp, utc_stamp};
 use crate::hub::memory::MemoryHub;
-use crate::hub::{Hub, Message, Place, check_name, host_subject, is_host, unit_of};
+use crate::hub::{Hub, Message, Place, Seat, check_name, host_subject, is_host, unit_of};
 use crate::testing::schema::Schemas;
 use crate::way::Reply;
 use crate::{Clock, ScriptedClock, Time};
@@ -26,6 +26,10 @@ pub const PLAYED_SEAT: &str = "played-to";
 
 /// The host that the player runs a unit on, where the unit runs on each.
 pub const PLAYED_HOST: &str = "played-host";
+
+/// In a unit's `consumes`: it takes notes of any kind and reads their envelopes alone, by
+/// inboxes that it may open as it runs, one for each seat it serves.
+pub const ENVELOPE: &str = "envelope.v1";
 
 /// The field that the player adds to an `ok` example: one a reader does not know.
 pub const UNKNOWN: &str = "x-kit-unknown";
@@ -432,7 +436,8 @@ pub struct DocCase {
 }
 
 /// What a `unit.toml`'s `consumes` lets the unit read, as the memory hub reads a filter:
-/// an event by its subject, a document by its contract's name and `.>`, and any note.
+/// an event by its subject, a document by its contract's name and `.>`, and any note, where
+/// it names a note or [`ENVELOPE`].
 pub fn reads_of(unit: &UnitToml) -> Vec<String> {
     let mut reads = Vec::new();
     for id in &unit.consumes {
@@ -446,6 +451,8 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
         reads.extend(match stem {
             "up" => Some("evt.*.up".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
+            // The envelope alone: notes, whose bodies it leaves to another.
+            "envelope" => Some("note.>".to_owned()),
             s if s.starts_with("evt.") => Some(s.to_owned()),
             s if s.starts_with("doc.") => Some(format!("{s}.>")),
             s if s.starts_with("note.") => Some("note.>".to_owned()),
@@ -502,12 +509,23 @@ fn reply_to(replies: &BTreeMap<String, Reply>, request: &Message) -> Reply {
     replies.get(&id).cloned().unwrap_or_else(Reply::accepted)
 }
 
+/// Send the note of `env` to `seat`: a control seat's name, or a seat's key.
+fn address(seat: &str, env: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    if seat.contains('.') {
+        env.remove("to");
+        env.insert("to_parts".into(), json!(Seat::from_key(seat)?));
+    } else {
+        env.insert("to".into(), seat.into());
+    }
+    Ok(())
+}
+
 /// The hub in memory with the contracts at hand.
 pub struct Player {
     pub hub: MemoryHub,
     pub clock: ScriptedClock,
     pub contracts: Contracts,
-    /// The seat a note is given to.
+    /// The seat a note is given to: a control seat's name, or a seat's key.
     pub seat: String,
     /// The documents and the replies that the unit's dependencies are given.
     pub fixtures: Fixtures,
@@ -586,7 +604,7 @@ impl Player {
         env.insert("id".into(), id.clone().into());
         let subject = match kind.split('.').next() {
             Some("note") => {
-                env.insert("to".into(), self.seat.clone().into());
+                address(&self.seat, env)?;
                 format!("note.{}", self.seat)
             }
             Some("req") => {
@@ -653,7 +671,7 @@ impl Player {
             env.insert("id".into(), fresh.clone().into());
             env.insert(UNKNOWN.into(), json!({ "later": true }));
             if subject.starts_with("note.") {
-                env.insert("to".into(), self.seat.clone().into());
+                address(&self.seat, env)?;
             }
             if request {
                 env.insert("until".into(), utc_stamp(self.until()).into());

@@ -538,6 +538,33 @@ impl MemoryHub {
             .collect()
     }
 
+    /// The note filters of each durable that `unit` reads notes by, in the order of the
+    /// durables' names: the inboxes that it has opened.
+    pub fn note_inboxes(&self, unit: &str) -> Vec<Vec<String>> {
+        let state = self.lock();
+        let mut found: Vec<_> = state
+            .consumers
+            .iter()
+            .filter(|(name, c)| {
+                let (who, _) = name.split_once('\0').unwrap_or((name, ""));
+                !c.note_filters.is_empty() && state.unit(who).as_deref() == Some(unit)
+            })
+            .map(|(name, c)| (name, c.note_filters.clone()))
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, filters)| filters).collect()
+    }
+
+    /// How often the message at `place` was given to a reader.
+    pub fn given(&self, place: &Place) -> u64 {
+        let state = self.lock();
+        let order = state.messages.iter().find(|m| m.place == *place);
+        order.map_or(0, |m| {
+            let given = state.consumers.values().map(|c| c.delivered.get(&m.order));
+            given.flatten().sum()
+        })
+    }
+
     pub fn progress_count(&self, place: &Place) -> usize {
         let state = self.lock();
         let progress = |(p, e): &&(Place, Ev)| p == place && *e == Ev::Progress;
@@ -619,6 +646,10 @@ impl MemoryHub {
                         })
                     };
                     if let Some((stored, delivered)) = next {
+                        if stored.place.stream == NOTES {
+                            // For who waits until a note is given ([`MemoryHub::given`]).
+                            hub.bump();
+                        }
                         if inbox.is_some() && !filters.contains(&stored.subject) {
                             return Err(HubError::Invalid(
                                 "note delivered outside the seat's inbox subjects".into(),
@@ -768,10 +799,13 @@ impl MemoryClient {
 
     /// [`Self::check_read`] of `wanted`, where a refusal names `reported`.
     fn check_read_as(&self, wanted: &str, reported: &str) -> Result<()> {
-        match self.hub.lock().may_read(&self.identity, wanted, reported) {
-            true => Ok(()),
-            false => Err(State::denied(&self.identity, reported)),
+        let open = (self.hub.lock()).may_read(&self.identity, wanted, reported);
+        if open {
+            return Ok(());
         }
+        // For who waits on what the reader would do next ([`MemoryHub::until`]).
+        self.hub.bump();
+        Err(State::denied(&self.identity, reported))
     }
 
     /// Store a stamped message once for its id in its stream; a request once for its
@@ -1183,9 +1217,12 @@ impl Hub for MemoryClient {
         } else {
             check_inbox_filters(durable, &c.note_filters, &filters)?;
         }
+        let (opened_pending, opened_through) = (c.pending_notes.len(), c.note_through);
+        drop(state);
+        self.hub.bump();
         Ok(NoteInbox {
-            opened_pending: c.pending_notes.len(),
-            opened_through: c.note_through,
+            opened_pending,
+            opened_through,
             deliveries: self.hub.deliveries(name, filters, Some(durable.to_owned())),
         })
     }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use hgl_ai_kit::command::{self, Command, Done};
+use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::player::{Fixtures, OPERATOR, Player};
 use hgl_ai_kit::{
@@ -1903,4 +1904,156 @@ fn a_unit_with_no_file_has_nothing_played() {
     let report = contract::files(&contracts(), &toml, |_, _| Ok(()));
     assert!(report.findings.is_empty() && report.played.is_empty());
     assert!(std::panic::catch_unwind(|| report.assert_clean()).is_err());
+}
+
+/// Takes notes for each seat that the shelf names, by an inbox that it opens as the shelf
+/// changes, and reads their envelopes alone.
+struct Rooms(tokio::task::JoinHandle<()>);
+
+#[async_trait]
+impl Unit for Rooms {}
+
+impl Drop for Rooms {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// `term`: it refuses each note instead.
+async fn rooms(
+    hub: std::sync::Arc<dyn hgl_ai_kit::Hub>,
+    term: bool,
+) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
+    use futures::StreamExt as _;
+    let mut shelf = hub.doc_watch("doc.keeper.shelf.main").await?;
+    let reader = hub.clone();
+    let task = tokio::spawn(async move {
+        let mut inboxes = futures::stream::SelectAll::new();
+        let mut open = std::collections::BTreeSet::new();
+        loop {
+            tokio::select! {
+                doc = shelf.next() => {
+                    for seat in doc.unwrap().unwrap().value["of"].as_str().unwrap().split(' ') {
+                        let seat = seat.to_owned();
+                        if open.insert(seat.clone()) {
+                            let to = hgl_ai_kit::Seat::Control { name: seat.clone() };
+                            let Ok(inbox) = reader.note_inbox(&seat, &to).await else {
+                                return;
+                            };
+                            inboxes.push(inbox.deliveries);
+                        }
+                    }
+                }
+                Some(d) = inboxes.next() => {
+                    let d = d.unwrap();
+                    match term {
+                        true => d.term().await.unwrap(),
+                        false => d.ack().await.unwrap(),
+                    }
+                }
+            }
+        }
+    });
+    Service::new("rooms", "v1", hub)
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .start(Rooms(task))
+        .await
+}
+
+const ROOMS: &str =
+    "name = \"rooms\"\nconsumes = [\"envelope.v1\", \"note.assign.v1\", \"doc.keeper.shelf.v1\"]\n";
+
+fn shelf(seats: &str) -> Fixtures {
+    Fixtures::new().doc("doc.keeper.shelf.v1", "main", json!({ "of": seats }))
+}
+
+/// A unit that names `envelope.v1` takes notes by inboxes that it opens as it runs: each
+/// is given a note, and the examples of the notes that it names are taken. Its manifest
+/// alone grants the reads, and nothing is said of a note's body (hgl-ai#2540).
+#[tokio::test]
+async fn a_unit_takes_notes_by_their_envelopes_in_inboxes_of_its_own() {
+    let mut roots = contracts();
+    roots.push(data::contracts().join("roles"));
+    let run = async |term| {
+        let toml = unit_toml(ROOMS);
+        let prepare = |p: &mut Player| p.fixtures = shelf("desk den");
+        contract::service_with(&roots, &toml, prepare, |hub| rooms(hub, term)).await
+    };
+    let report = run(false).await;
+    report.assert_clean();
+    let played = report.played.join("\n");
+    for from in [
+        "envelope.v1 to control.den",
+        "envelope.v1 to control.desk",
+        "note.assign.v1.examples/ok/",
+    ] {
+        assert!(played.contains(from), "{from}: {played}");
+    }
+    let bad = |p: &String| p.contains("note.assign.v1.examples/bad/");
+    assert!(report.not_run.iter().any(bad) && !report.played.iter().any(bad));
+    let all = run(true).await.findings.join("\n");
+    assert!(
+        all.contains("envelope.v1 to control.den: rooms refuses a note"),
+        "{all}"
+    );
+}
+
+fn manifest(consumes: &str) -> hgl_ai_kit::testing::player::UnitToml {
+    let toml = unit_toml(&format!("name = \"rooms\"\nconsumes = [{consumes}]\n"));
+    hgl_ai_kit::testing::player::UnitToml::load(&toml).unwrap()
+}
+
+/// A seat that comes later, as by a change of the rules, is read under the same manifest.
+#[tokio::test]
+async fn an_inbox_opened_later_is_read_by_the_manifest() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let unit = manifest("\"envelope.v1\", \"doc.keeper.shelf.v1\"");
+    player.limit_reads(&unit);
+    player.fixtures = shelf("hall");
+    assert!(player.supply_docs(&unit).await.is_empty());
+    let running = rooms(player.connect("rooms"), false).await.unwrap();
+    let hub = player.hub.clone();
+    let open = async |n| {
+        let opened = |h: &MemoryHub| h.note_inboxes("rooms").len() == n;
+        hub.until(|h| opened(h) || !h.refused_reads().is_empty())
+            .await;
+        assert!(opened(&hub), "{:?}", hub.refused_reads());
+    };
+    open(1).await;
+    let keeper = player.connect(&player.identity("keeper"));
+    let doc = keeper.doc_get("doc.keeper.shelf.main").await.unwrap();
+    let revision = doc.unwrap().revision;
+    let next = json!({ "of": "hall loft" });
+    keeper
+        .doc_update("doc.keeper.shelf.main", next, revision)
+        .await
+        .unwrap();
+    open(2).await;
+    player.seat = "loft".into();
+    let note = json!({
+        "env": { "id": "", "kind": "note.note", "v": 1, "time": "20261218T000000Z",
+                 "sender": "operator" },
+        "body": {},
+    });
+    let (_, place) = player.give(&note, true).unwrap();
+    hub.until(|h| !h.events(&place).is_empty()).await;
+    assert_eq!(hub.given(&place), 1);
+    assert!(player.refused_reads(&unit).is_empty());
+    running.stop().await.unwrap();
+}
+
+/// A manifest with neither `envelope.v1` nor a note opens no inbox.
+#[tokio::test]
+async fn an_inbox_that_the_manifest_does_not_declare_is_refused() {
+    let player = Player::new(&contracts()).unwrap();
+    let unit = manifest("\"doc.keeper.shelf.v1\"");
+    player.limit_reads(&unit);
+    let seat = hgl_ai_kit::Seat::Control {
+        name: "hall".into(),
+    };
+    let opened = player.connect("rooms").note_inbox("hall", &seat).await;
+    assert!(matches!(opened, Err(hgl_ai_kit::HubError::Denied { .. })));
+    let refused = player.refused_reads(&unit);
+    assert!(refused[0].contains("rooms reads note.control.hall"));
 }

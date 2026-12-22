@@ -165,6 +165,15 @@ value holds, such as `<repo>.<n>`) give the key of a contract's examples, and a 
 is not a document's is a finding. A service has one value for each name: a contract's good
 fixtures in place of its examples.
 
+A unit that names `envelope.v1` in its `consumes`, and has no static filter of notes,
+takes notes of any kind by inboxes that it opens as it runs, and reads their envelopes
+alone. The player waits for the first inbox, so `prepare` gives what opens it, and gives
+each inbox a note of a kind that no contract names, and the first the `ok` examples of the
+notes in `consumes`. The unit is to take each and not terminate it; it may hold it. The
+`bad` examples are in `not_run`: it reads no body. A `consumes` with neither `envelope.v1`
+nor a note grants no inbox. An event that a unit also provides, and has no filter for, is
+its own, which it fetches by its id: no example is given.
+
 A file that a unit reads is given by its own start, which knows its path and form:
 `contract::files` gives each consumed `file.` example to the unit's reader, as the value
 it reads as, and expects it to accept each `ok` one and refuse each `bad` one.
