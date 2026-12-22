@@ -3830,6 +3830,53 @@ async fn a_projected_pass_covers_a_land_ask_only_as_the_gate_would_reuse_it() {
     }
 }
 
+/// hgl-ai#2932: citations are counted under one recipe revision. One activated before the
+/// check ends refuses it, or two platforms could count under two recipes.
+#[tokio::test]
+async fn a_recipe_activated_during_a_citation_check_refuses_it() {
+    for case in ["ask", "cited", "none"] {
+        let mut t = Rig::manual(false).await;
+        let bus = &t.r.b;
+        let report = t.ask("7 8").await;
+        let jobs = t.jobs().await;
+        let (pos, job) = (&report.positions[1], &jobs[1]);
+        let base_tree = pos.base_tree.as_deref();
+        t.finish_on(job, &json!(pos.tree), base_tree, BuildStatus::Pass)
+            .await;
+        t.main = t.land(&t.main, &t.r.head);
+        let forge = || {
+            let mut fx = t.queue_forge(true);
+            if case == "none" {
+                fx.api.set(|r| r.change_file(8, "b.txt", "before\n", "b\n"));
+                fx.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec![r"^b\.txt$".into()];
+            }
+            fx
+        };
+        let check = async |fx: &Fixture| {
+            let builds = match case {
+                "cited" => {
+                    let ids = [job.id.clone()].into_iter().collect();
+                    return verify(fx, bus, 8, &t.b, &ids).await.map(|_| ());
+                }
+                "ask" => format!("{} {}", t.r.name, job.id),
+                _ => "none".into(),
+            };
+            let ask = format!("Land: demo#8 head {}\nBuilds: {builds}\n", t.b);
+            verify_ask(fx, bus, 8, &t.b, ask).await.map(|_| ())
+        };
+        check(&forge())
+            .await
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        // At the last forge read, after every citation was counted.
+        let fx = forge();
+        let next = format!("{GATE_RECIPE}[[step]]\nname = 'more'\nrun = 'true'\n");
+        super::landing_tree::switch_recipe_on_read(&t, &fx, "branches/main", 2, next).await;
+        let err = check(&fx).await.unwrap_err().to_string();
+        assert!(err.contains("recipe changed"), "{case}: {err}");
+        t.r.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base() {
     let mut t = Rig::manual(false).await;

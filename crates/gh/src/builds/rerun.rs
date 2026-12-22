@@ -68,7 +68,8 @@ pub(super) async fn replacement(
 
 pub(crate) type Failures = BTreeMap<String, Option<Replacement>>;
 
-/// An exact failure takes precedence over citations of other scopes or pairs.
+/// An exact failure under recipe revision `recipe` takes precedence over citations of other
+/// scopes or pairs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn failures(
     bus: &Bus,
@@ -78,15 +79,10 @@ pub(crate) async fn failures(
     head: &str,
     main: &str,
     tree: &str,
+    recipe: u64,
     names: &[String],
 ) -> Result<Failures> {
     let mut found = BTreeMap::new();
-    let Some(recipe) = store::recipe_get(bus, repo, None)
-        .await
-        .map_err(store_err)?
-    else {
-        return Ok(found);
-    };
     for name in names {
         let w = Want {
             forge: None,
@@ -95,7 +91,7 @@ pub(crate) async fn failures(
             head,
             main,
             name,
-            recipe: recipe.revision,
+            recipe,
         };
         let mut value = store::recorded_verdict(bus, &w.key(), head, main)
             .await
