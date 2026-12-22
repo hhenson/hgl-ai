@@ -483,7 +483,9 @@ fn service(unit_text: &str) -> Option<Service> {
             "Environment" => variables.extend(forgejo_variables(v)?),
             // Variables from elsewhere and helper commands, which a prefix
             // can run as root, are not part of the reviewed launch.
-            key @ ("EnvironmentFile" | "PassEnvironment" | "ExecStartPre" | "ExecStartPost") => {
+            key @ ("EnvironmentFile" | "PassEnvironment" | "ExecCondition" | "ExecStartPre"
+            | "ExecStartPost" | "ExecReload" | "ExecReloadPost" | "ExecStop"
+            | "ExecStopPost") => {
                 if v.is_empty() {
                     refused.remove(key);
                 } else {
@@ -734,6 +736,16 @@ mod tests {
             ("ExecStartPre", "+/bin/true"),
             ("ExecStartPost", "!/bin/true"),
             ("ExecStartPost", "-+/bin/true"),
+            ("ExecCondition", "/bin/true"),
+            ("ExecCondition", "+/bin/true"),
+            ("ExecReload", "/bin/kill -HUP $MAINPID"),
+            ("ExecReload", "+/bin/true"),
+            ("ExecReloadPost", "/bin/true"),
+            ("ExecReloadPost", "!/bin/true"),
+            ("ExecStop", "/bin/true"),
+            ("ExecStop", "-+/bin/true"),
+            ("ExecStopPost", "/bin/true"),
+            ("ExecStopPost", "+/bin/true"),
             ("Group", "root"),
             ("Group", "0"),
             ("Group", "00"),
