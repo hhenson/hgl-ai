@@ -273,6 +273,9 @@ both refs before the next holder reconciles the missed push.
   keeps the refused subject.
 - The receiver does not cover the labels of a closing issue in another
   repository. Only its events and the risk document do.
+- The receiver refuses a question that names an issue which is gone. If the risk
+  document still names it, the ask waits with that reason until the forge reads
+  the risk again: after an event, at a reconciliation or for another asker.
 - A change on the forge that is neither published to the hub nor among the
   receiver's facts, and that came before the question, is not seen.
 - A PR that was open before the lander first ran needs its evidence again: nothing

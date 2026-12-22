@@ -301,6 +301,8 @@ async fn an_edit_delivered_during_the_last_read_stops_the_push() -> Result<()> {
         done = act => done?,
         ended = lander.work() => panic!("{ended:?}"),
     }
+    // The lander stopped it, not the receiver.
+    assert!(attempts(&fleet.rig.primary).is_empty());
     assert!(stated(&hub, LANDED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     running.stop().await?;
