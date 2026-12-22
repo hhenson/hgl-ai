@@ -43,6 +43,12 @@ fn build_doc(p: &Player, event: &Value) -> Value {
     doc["asked"] = of("gate-pass-replaced.json");
     if ask.is_string() {
         doc["asked"] = of("ready-worker.json");
+        let body = &mut doc["asked"]["request"]["body"];
+        for k in ["purpose", "test", "for"] {
+            if let Some(v) = event["body"].get(k) {
+                body[k] = v.clone();
+            }
+        }
         let env = doc["asked"]["request"]["env"].as_object_mut().unwrap();
         env.insert("id".into(), ask.clone());
         env.remove("seat_parts");
