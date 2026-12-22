@@ -414,7 +414,13 @@ async fn checkout_conflicts_follow_the_target_sha_but_credit_requires_a_fresh_vi
 
 #[tokio::test]
 async fn an_indexed_answer_id_keeps_one_answer_in_either_delivery_order() {
-    for (case, conflict) in [("changed", true), ("early", true), ("exact", false)] {
+    for (case, conflict) in [
+        ("changed", true),
+        ("early", true),
+        ("exact", false),
+        ("time", false),
+        ("time-early", false),
+    ] {
         let (p, unit, ctx, m) = setup_route(19, true, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
@@ -422,11 +428,14 @@ async fn an_indexed_answer_id_keeps_one_answer_in_either_delivery_order() {
         inject(&p, &mut first);
         let mut copy = first.clone();
         copy.place.seq = first.place.seq + 1;
-        if case != "exact" {
-            copy.body["limitations"] = json!("new limitations");
+        match case {
+            "changed" | "early" => copy.body["limitations"] = json!("new limitations"),
+            // Published again later: only the envelope clock differs.
+            "time" | "time-early" => copy.env.time += chrono::TimeDelta::seconds(5),
+            _ => (),
         }
-        // The changed copy can arrive before the indexed original.
-        if case == "early" {
+        // The copy can arrive before the indexed original.
+        if case.ends_with("early") {
             play(&ctx, &copy).await;
             play(&ctx, &first).await;
         } else {

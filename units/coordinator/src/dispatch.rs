@@ -1016,27 +1016,41 @@ impl Unit for Dispatch {
             {
                 // The retained ID can resolve before either delivery was
                 // folded. A conflicting copy must invalidate the writer
-                // even if the original has already been acknowledged, and
-                // whichever copy claims the writer evidence.
+                // even if the original has already been acknowledged. Mark
+                // the task each copy claims writer evidence for, which may
+                // differ from the task the other copy names.
                 if first.body != m.body || crate::writers::fixed(first) != crate::writers::fixed(m)
                 {
-                    let task = match (fact(first), fact(m)) {
-                        (Ok(Fact::Turn(task)), _) | (_, Ok(Fact::Turn(task))) => task,
-                        _ => return Handled::Refused("inconsistent event identity".into()),
-                    };
-                    return match self
-                        .handle_fact(ctx.hub.as_ref(), m, Fact::WriterConflict(task))
-                        .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(e) => Handled::Stuck(e.to_string()),
-                    };
+                    let mut tasks = Vec::new();
+                    for copy in [first, m] {
+                        if writes(copy)
+                            && let Ok(Fact::Turn(task)) = fact(copy)
+                            && !tasks.contains(&task)
+                        {
+                            tasks.push(task);
+                        }
+                    }
+                    if tasks.is_empty() {
+                        return Handled::Refused("inconsistent event identity".into());
+                    }
+                    for task in tasks {
+                        match self
+                            .handle_fact(ctx.hub.as_ref(), m, Fact::WriterConflict(task))
+                            .await
+                        {
+                            Ok(Handled::Done) => (),
+                            Ok(outcome) => return outcome,
+                            Err(e) => return Handled::Stuck(e.to_string()),
+                        }
+                    }
+                    return Handled::Done;
                 }
                 first
             }
             // Two authenticated answers for one target under one EVT ID
-            // contradict each other, in either delivery order. Exact copies
-            // fall through to the original below.
+            // contradict each other, in either delivery order. A copy with
+            // the same fixed envelope and body is the original published
+            // again, like an exact copy, and keeps the first place.
             Some(first)
                 if first.place.seq <= m.place.seq
                     && (first.env != m.env || first.body != m.body)
@@ -1044,13 +1058,17 @@ impl Unit for Dispatch {
                         (fact(first), fact(m))
                     && task == again =>
             {
-                return match self
-                    .handle_fact(ctx.hub.as_ref(), m, Fact::ReceiptConflict(task))
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(e) => Handled::Stuck(e.to_string()),
-                };
+                if first.env.fixed() == m.env.fixed() && first.body == m.body {
+                    first
+                } else {
+                    return match self
+                        .handle_fact(ctx.hub.as_ref(), m, Fact::ReceiptConflict(task))
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(e) => Handled::Stuck(e.to_string()),
+                    };
+                }
             }
             Some(first)
                 if first.env != m.env

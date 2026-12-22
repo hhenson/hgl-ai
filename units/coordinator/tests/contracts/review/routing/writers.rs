@@ -698,3 +698,38 @@ async fn an_indexed_reading_turn_cannot_become_a_writer_under_its_id() {
         assert!(answering.findings().is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_reused_reading_turn_id_marks_the_task_its_writer_copy_names() {
+    for (case, valid) in [("other-task", false), ("own-end", true)] {
+        let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut turns = replayed_writer("end-exact");
+        turns.pop();
+        for m in &turns {
+            play(&ctx, m).await;
+        }
+        // A reading turn on task 13 is the retained event for this ID.
+        let mut reader = writer(20);
+        reader.env.id = "reader-end".into();
+        reader.body["id"] = json!("20261219T090000Z-reader");
+        reader.body["can_write"] = json!(false);
+        reader.body["task"]["issue"] = json!(13);
+        reader.body["seat"]["issue"] = json!(13);
+        reader.env.about.as_mut().unwrap().issue = Some(13);
+        inject(&p, &mut reader);
+        if case == "other-task" {
+            // Under that ID, a write-capable copy of task 12's own end.
+            let mut copy = turns[1].clone();
+            copy.env.id = reader.env.id.clone();
+            copy.place.seq = 21;
+            play(&ctx, &copy).await;
+        }
+        play(&ctx, &reader).await;
+        play(&ctx, &ready(30, HEAD, Some(40))).await;
+        let choice = one(&ctx).await.choice;
+        assert_eq!(choice.is_ok(), valid, "{case}: {choice:?}");
+        assert_eq!(asks(&p).len(), usize::from(valid), "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}
