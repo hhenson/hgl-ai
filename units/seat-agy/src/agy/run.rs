@@ -20,7 +20,7 @@ use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::Capture;
 use hgl_ai_kit::adaptor::login::LoginError;
 use hgl_ai_kit::adaptor::proc::{self, Ended};
-use hgl_ai_kit::adaptor::turn::ended;
+use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
 /// The longest prompt read from stdin.
 pub const MAX_PROMPT: usize = 16 << 20;
@@ -407,6 +407,7 @@ pub async fn run(
         }
         parsed.error = Some(super::run_error(&why));
     }
+    settle(&mut parsed, ran.reaped);
     let success = parsed.success(ran.ended.success());
     let mut result = parsed.fields();
     result.insert("line".into(), "result".into());
@@ -426,6 +427,21 @@ pub async fn run(
         }
     }
     (success, Value::Object(result))
+}
+
+/// A run whose processes could not be verified to have ended is no success, whatever
+/// the CLI said: the tree may still change (#3020).
+fn settle(parsed: &mut Parsed, reaped: bool) {
+    if reaped {
+        return;
+    }
+    let mut why = String::from("a process of the run may still be running");
+    if let Some(error) = parsed.error.take() {
+        why.push_str(". ");
+        why.push_str(&error);
+    }
+    parsed.result_ok = Some(false);
+    parsed.error = Some(why.chars().take(500).collect());
 }
 
 #[cfg(test)]
@@ -882,6 +898,26 @@ mod tests {
                 }
                 assert!(fs::read(&file).unwrap().starts_with(b"{"));
             }
+        }
+    }
+
+    /// #3020: the CLI's own success does not cover a process that it left behind.
+    #[test]
+    fn a_run_whose_cleanup_is_unverified_is_no_success() {
+        for error in [None, Some("e".repeat(500))] {
+            let mut parsed = Parsed {
+                result_ok: Some(true),
+                error,
+                ..Default::default()
+            };
+            assert!(parsed.success(true));
+            settle(&mut parsed, true);
+            assert!(parsed.success(true));
+            settle(&mut parsed, false);
+            assert!(!parsed.success(true));
+            let error = parsed.error.unwrap();
+            assert!(error.starts_with("a process of the run may still be running"));
+            assert!(error.chars().count() <= 500);
         }
     }
 }
