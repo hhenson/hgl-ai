@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "receiver-answer.v1: the receiver's answer to a receiver-question.v1. A part: an example is the value. New in v3; v2 has none. It is one line of the refused push's error output, `hgl-receiver ` and this value as JSON; Git puts `remote: ` before it. The lander copies its values into a landing-attempt.v1 and reads nothing out of a digest. It asks first and reads the evidence after, so that a later change is refused.",
+  "type": "object",
+  "properties": {
+    "receiver": {
+      "description": "The identity of this repository's receiver. A copy of the repository or a restored backup has another.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "source": {
+      "description": "The pull request's source branch and the forge's facts, read together. Absent where the question named no pull request.",
+      "type": "object",
+      "properties": {
+        "pr": {"description": "The pull request that was asked about.", "type": "integer", "minimum": 1},
+        "head": {"description": "The commit that the source branch is at.", "type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "visit": {"description": "Names the branch's newest move. A branch that left a commit and came back is at another visit.", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "facts": {"description": "A digest of the state and labels of the pull request and of each issue asked about, the reviews with their dismissal, and which review threads are resolved.", "type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["pr", "head", "visit", "facts"]
+    }
+  },
+  "required": ["receiver"]
+}

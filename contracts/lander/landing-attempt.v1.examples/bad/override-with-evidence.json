@@ -1,0 +1,52 @@
+{
+  "v": 1,
+  "receiver": "454349e422f05297191ead13e21d3db5",
+  "nonce": "n-0001",
+  "land": {
+    "pr": 12,
+    "base": "3e23e8160039594a33894f6564e1b1348bbd7a00",
+    "head": "aaa9402664f1a41f40ebbc52c9993eb66aeb3666",
+    "visit": "4c94485e0c21ae6c41ce1dfe7b6bfaceea5ab68e40a2476f50208e526f506080",
+    "by": "override",
+    "evidence": {
+      "issues": [
+        7,
+        9
+      ],
+      "facts": "252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f111",
+      "hub": [
+        {
+          "stream": "EVT",
+          "subject": "evt.roles.receipt",
+          "after": 4100
+        },
+        {
+          "stream": "EVT",
+          "subject": "evt.builder.>",
+          "after": 4100
+        },
+        {
+          "stream": "KV_doc_rules",
+          "subject": "$KV.doc_rules.rules",
+          "after": 31
+        },
+        {
+          "stream": "KV_doc_builder",
+          "subject": "$KV.doc_builder.build.20261222-120000-ab0001",
+          "after": 870
+        },
+        {
+          "stream": "KV_doc_tester",
+          "subject": "$KV.doc_tester.run.>",
+          "after": 512
+        },
+        {
+          "stream": "KV_doc_owner",
+          "subject": "$KV.doc_owner.thread.>",
+          "after": 0
+        }
+      ],
+      "settings": "043a718774c572bd8a25adbeb1bfcd5c0256ae11cecf9f9c3f925d0e52beaf89"
+    }
+  }
+}
