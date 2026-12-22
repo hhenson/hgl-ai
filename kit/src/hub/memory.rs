@@ -157,7 +157,8 @@ struct State {
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
-/// read and before it returns; `put:<doc>`, an update before it is written, and
+/// read and before it returns; `create:<doc>` and `put:<doc>`, a first write and an
+/// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
@@ -1294,6 +1295,7 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.hub.pass(&format!("create:{name}")).await;
         self.write(name, DocWrite::Create(value))
     }
 

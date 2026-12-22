@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::json;
 
+use crate::clock::utc_stamp;
 use crate::hub::memory::MemoryHub;
 use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision, SendReceipt};
 use crate::{
@@ -832,6 +833,24 @@ pub async fn answers_what_it_did_when_given_again_late(f: &dyn Fixture) {
         );
         assert_eq!(asker.doc_get(&name).await.unwrap().unwrap(), before);
         count();
+    }
+    // Another request under its id, which the hub no longer knows as a repeat, is refused
+    // in time and late; the first is still asked.
+    let again = |stop: &str| {
+        let env = json!({ "id": "stopped-after", "kind": "req.answerer.add", "v": 1,
+            "time": utc_stamp(clock.now()), "sender": "asker", "until": utc_stamp(until()) });
+        serde_json::to_vec(&json!({ "env": env, "body": { "stop": stop } })).unwrap()
+    };
+    for (stop, wait, asked) in [
+        ("changed", chrono::Duration::zero(), 0),
+        ("changed", late, 0),
+        (AFTER_ITS_ANSWER, late, 1),
+    ] {
+        let bytes = again(stop);
+        clock.advance(wait);
+        let place = f.inject("req.answerer.add", bytes).await;
+        service.wait(|s| s.settled.contains(&place)).await;
+        assert_eq!(count(), asked, "{stop} after {wait}");
     }
     service.stop().await.unwrap();
 }

@@ -52,9 +52,9 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
-    Seat, SendReceipt, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
-    check_message_stream, check_name, event_step, first_after, gap_before, is_host, is_sender,
-    is_token, reply_kind, unit_of,
+    Seat, SendReceipt, binding, check_durable, check_event_filters, check_inbox_filters,
+    check_kv_key, check_message_stream, check_name, event_step, first_after, gap_before, is_host,
+    is_sender, is_token, reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -877,21 +877,6 @@ fn place_of(msg: &jetstream::Message) -> Result<(Place, u64)> {
     let delivered = u64::try_from(i.delivered).unwrap_or(1);
     let place = stored_place(i.stream, i.stream_sequence, i.published)?;
     Ok((place, delivered))
-}
-
-/// What `msg` fixed: the hex SHA-256 of its fixed envelope and its body. A request asked
-/// again under its id is the same request only where this is the same.
-fn binding(msg: &Message) -> String {
-    let mut env = msg.env.fixed();
-    if msg.env.passed
-        && let Some(fields) = env.as_object_mut()
-    {
-        // Only the unit's private pass subject can attest that the asker named no host.
-        fields.remove("host");
-    }
-    let fixed = serde_json::json!({ "env": env, "body": msg.body });
-    let digest = sha2::Sha256::digest(fixed.to_string().as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `r`, the reply on the reply subject of the request `kind` of `id` whose binding is
