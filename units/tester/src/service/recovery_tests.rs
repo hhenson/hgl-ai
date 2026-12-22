@@ -792,12 +792,12 @@ async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
         // For the issue the older one used the task's directory; now a run
         // without a task has its own.
         let mut gate = run.clone();
-        gate["purpose"] = "gate".into();
+        planned_for(&mut gate, "gate");
         gate["about"] = json!({"repo":"demo","pr":12});
         let dir = w.lane.take(if older { &run } else { &gate }).unwrap();
         crate::store::write_final(&dir, &summary).unwrap();
         amend(h.as_ref(), id, |r| {
-            r["purpose"] = gate["purpose"].clone();
+            planned_for(r, "gate");
             r["about"] = gate["about"].clone();
             if older {
                 r["freed"] = true.into();
