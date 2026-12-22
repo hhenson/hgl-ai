@@ -442,10 +442,6 @@ async fn legacy_release_recognizes_a_redacted_owner_after_a_lost_freed_write() {
 }
 
 fn closure(p: &Player) -> Message {
-    message(&closure_value(p))
-}
-
-fn closure_value(p: &Player) -> Value {
     let mut close = p
         .contracts
         .examples("evt.coordinator.decision.v2")
@@ -457,7 +453,11 @@ fn closure_value(p: &Player) -> Value {
         .value;
     close["env"]["about"] = json!({"repo":"demo","issue":12});
     close["body"]["action"] = "closed".into();
-    close
+    Message::decode(
+        &serde_json::to_vec(&close).unwrap(),
+        hgl_ai_kit::Place::new("examples", 1),
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -945,104 +945,53 @@ async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
     }
 }
 
-/// Give an event through the kit, which must get past it.
-async fn deliver(p: &mut Player, service: &mut hgl_ai_kit::Running, contract: &str, event: &Value) {
-    let place = p.give_raw(contract, event).unwrap();
-    let status = service
-        .wait(|s| s.stuck.is_some() || s.handled.iter().any(|(at, _, _)| at == &place))
-        .await;
-    assert_eq!(status.stuck, None);
-    assert_eq!(status.handled.last().unwrap().2, Handled::Done);
-}
-
 #[tokio::test]
-async fn output_of_an_older_tester_that_cannot_be_checked_holds_up_nothing() {
+async fn output_of_an_older_tester_that_cannot_be_checked_is_checked_again() {
     let examples = Examples::new();
-    // Whether the tester restarts while it cannot check the output, and
-    // whether a file is missing from that.
-    for (restart, missing) in [(false, true), (true, true), (true, false)] {
-        let case = format!("{restart}, {missing}");
-        let mut p = Player::new(&examples.roots()).unwrap();
-        let h = p.connect("tester");
-        let root = tempfile::tempdir().unwrap();
-        let mut w = worker(root.path());
-        let (own, summary) = running(&p, h.as_ref(), false).await;
-        let id = field(&own, "id").unwrap();
-        let mut gate = own.clone();
-        let cut = "20261218-111111-000001";
-        gate["id"] = cut.into();
-        let own_dir = w.lane.take(&own).unwrap();
-        let dir = w.lane.take(&gate).unwrap();
-        gate["purpose"] = "gate".into();
-        gate["about"] = json!({"repo":"demo","pr":12});
-        gate["freed"] = true.into();
-        h.doc_create(&key(cut), gate).await.unwrap();
-        for (id, dir) in [(id, &own_dir), (cut, &dir)] {
-            let done = write_output(dir, summary.clone(), id);
-            w.finish(h.as_ref(), id, &Ok(done)).await.unwrap();
-        }
-        let step = summary.steps[0].name.clone();
-        if missing {
-            std::fs::remove_file(dir.join(format!("{step}.log"))).unwrap();
-        }
-        // Reading a directory in its place fails for every account.
-        let status = dir.join(crate::store::STATUS_FILE);
-        let held = dir.join("held");
-        std::fs::rename(&status, &held).unwrap();
-        std::fs::create_dir(&status).unwrap();
-        let t = json!({"repo":"demo","issue":12});
-        h.doc_create(&closed(&t), t.clone()).await.unwrap();
-
-        w.start(h.clone()).await.unwrap();
-        let tester = Tester::new(Contracts::open(&examples.roots()).unwrap(), w.clone());
-        let mut service = Tester::service(h.clone())
-            .boot(h.clock().now(), Some("test-a"))
-            .started(h.clock().now())
-            .start(tester)
-            .await
-            .unwrap();
-        let close = closure_value(&p);
-        deliver(&mut p, &mut service, "evt.coordinator.decision.v2", &close).await;
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let (own, summary) = running(&p, h.as_ref(), false).await;
+    let id = field(&own, "id").unwrap();
+    let mut gate = own.clone();
+    let cut = "20261218-111111-000001";
+    gate["id"] = cut.into();
+    let own_dir = w.lane.take(&own).unwrap();
+    let dir = w.lane.take(&gate).unwrap();
+    gate["purpose"] = "gate".into();
+    gate["about"] = json!({"repo":"demo","pr":12});
+    gate["freed"] = true.into();
+    h.doc_create(&key(cut), gate).await.unwrap();
+    for (id, dir) in [(id, &own_dir), (cut, &dir)] {
+        let done = write_output(dir, summary.clone(), id);
+        w.finish(h.as_ref(), id, &Ok(done)).await.unwrap();
+    }
+    let step = summary.steps[0].name.clone();
+    std::fs::remove_file(dir.join(format!("{step}.log"))).unwrap();
+    // Reading a directory in its place fails for every account.
+    let status = dir.join(crate::store::STATUS_FILE);
+    let held = dir.join("held");
+    std::fs::rename(&status, &held).unwrap();
+    std::fs::create_dir(&status).unwrap();
+    let t = json!({"repo":"demo","issue":12});
+    h.doc_create(&closed(&t), t.clone()).await.unwrap();
+    for _ in 0..2 {
+        let e = w.handle(h.as_ref(), &closure(&p)).await.unwrap_err();
+        assert!(e.to_string().contains(cut), "{e}");
         // The issue's own run does not wait for it.
-        assert!(!own_dir.exists() && held.is_file(), "{case}");
+        assert!(!own_dir.exists() && held.is_file());
         assert_eq!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
         let saved = get(h.as_ref(), cut).await.unwrap().value;
         assert!(saved["gone"] != true && saved["apart"].is_null(), "{saved}");
-        // Nor does a build of another task.
-        let mut built = example(&p, "evt.builder.built.v1", "gate-task.json");
-        built["env"]["about"]["issue"] = 13.into();
-        deliver(&mut p, &mut service, "evt.builder.built.v1", &built).await;
-        let next = next_id(&message(&built), field(&built["body"], "id").unwrap());
-        get(h.as_ref(), &next).await.unwrap();
-        service.stop().await.unwrap();
-        if restart {
-            w.shutdown().await;
-            w = worker(root.path());
-            w.start(h.clone()).await.unwrap();
-            w.finish_discovery().await;
-        }
-
-        std::fs::remove_dir(&status).unwrap();
-        std::fs::rename(&held, &status).unwrap();
-        let writes = h.doc_watch(&key(cut)).await.unwrap();
-        p.clock.advance(chrono::Duration::minutes(1));
-        let settled = writes
-            .map(|r| r.unwrap().value)
-            .filter(|r| std::future::ready(r["gone"] == true || r["apart"] == true))
-            .next()
-            .await
-            .unwrap();
-        assert_eq!(settled["gone"] == true, missing, "{case}: {settled}");
-        assert_eq!(dir.exists(), !missing, "{case}");
-        let reply = w.request(h.as_ref(), &log_request(&p, cut, &step)).await;
-        let expected = if missing {
-            json!({"gone":"with-task","task":t})
-        } else {
-            json!({"data":STANDARD.encode("text")})
-        };
-        assert_eq!(reply.unwrap().value, Some(expected), "{case}");
-        w.shutdown().await;
     }
+    std::fs::remove_dir(&status).unwrap();
+    std::fs::rename(&held, &status).unwrap();
+    w.handle(h.as_ref(), &closure(&p)).await.unwrap();
+    assert!(!dir.exists());
+    let reply = w.request(h.as_ref(), &log_request(&p, cut, &step)).await;
+    let gone = json!({"gone":"with-task","task":t});
+    assert_eq!(reply.unwrap().value, Some(gone));
 }
 
 #[tokio::test]

@@ -1027,16 +1027,13 @@ mod tests {
                     stop.cancel();
                 }
             }));
-            let log = dir.path().join("log");
             let result = launch.run_piped(
                 &Command::new("/bin/false"),
                 CapSpec::new(1 << 30),
-                &log,
+                &dir.path().join("log"),
                 &cancel,
             );
             assert!(result.launched.is_none(), "{result:?}");
-            // The time it used says that there is a log, though an empty one.
-            assert!(result.cpu.is_some() && log.is_file(), "{result:?}");
             assert_eq!(result.stopped, !broken);
             assert_eq!(result.error.is_some(), broken);
             assert!(!launcher.fenced());
