@@ -27,8 +27,10 @@
 # `cargo run -p hgl-ai-ci` (its tests set it).
 # In a build (HGL_AI_BUILD_ID and HGL_AI_BUILD_DIR), a second attempt runs only the
 # targets that have not passed (hgl-ai#3322); the file checks run every time.
-# Targets run side by side, HGL_AI_V3_AT_ONCE of them (default 4; 1 is one by one). They
-# share one Cargo directory, so their builds take turns and their tests overlap, each with
+# Targets run side by side, HGL_AI_V3_AT_ONCE of them (default 4; 1 is one by one). Each has
+# its own CARGO_TARGET_DIR, v3-targets/<target> in the caller's, since two units may build a
+# program of one name (hgl-ai#3504). They share one CARGO_BUILD_BUILD_DIR, so nothing is
+# compiled twice, their builds take turns and their tests overlap, each with
 # HGL_AI_V3_TEST_SHARE percent (default 50) of RUST_TEST_THREADS. Each target's output is
 # printed whole when it ends. The units' release builds are at optimisation level
 # HGL_AI_V3_RELEASE_OPT (0 to 3, default 0): the gate proves that they build, and runs none.
@@ -573,6 +575,8 @@ key_of() {
   case $1 in units/*) echo "unit-${1#units/}" ;; *) echo "$1" ;; esac
 }
 run_target() {
+  CARGO_TARGET_DIR=$programs/$key
+  export CARGO_TARGET_DIR
   case $integration:$1 in
     1:landing) target landing integrate integration/landing sh run.sh ;;
     1:kit) target kit integrate_target kit ;;
@@ -641,10 +645,22 @@ report() {
   : >"$scratch/reported"
 }
 
+# Cargo reads a relative directory from where it runs, and each target runs in its own.
+absolute() {
+  case $1 in /*) echo "$1" ;; *) echo "$root/$1" ;; esac
+}
+# The programs that Cargo hands out are named without their package: they are each target's
+# own. What it compiles is named by package, and is shared.
+programs=$(absolute "${CARGO_TARGET_DIR:-target}")
+CARGO_BUILD_BUILD_DIR=$(absolute "${CARGO_BUILD_BUILD_DIR:-$programs}")
+export CARGO_BUILD_BUILD_DIR
+programs=$programs/v3-targets
+
 runner=
 [ -z "$recipes" ] || prepare_runner
 [ -z "$recipes" ] || say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"
 [ -z "$targets" ] || say "runs $at_once at once (HGL_AI_V3_AT_ONCE)$threads"
+[ -z "$targets" ] || say "programs in $programs/<target>, one build directory: $CARGO_BUILD_BUILD_DIR"
 lanes | report
 [ -f "$scratch/reported" ] || die "the targets' results were not read"
 if [ -s "$scratch/failed" ]; then

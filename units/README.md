@@ -95,6 +95,9 @@ it.
   (`integration/landing/`). `v3-hub` lints that package when it, the kit or the
   contracts change.
 - **The kit:** the same in `kit/`, then each unit.
+- **Side by side:** each target has its own `CARGO_TARGET_DIR`, so it never runs a
+  program of the same name that another unit built (hgl-ai#3504). All share one
+  `CARGO_BUILD_BUILD_DIR`, so nothing is compiled twice.
 - **The contracts:** by `hgl-ai-ci v3-contracts`, each JSON file under `contracts/`
   parses, and each `<id>.schema.json` has `ok` and `bad` examples. Where the kit has
   its test target `contracts` (`kit/tests/contracts.rs`), that runs in place of this:
