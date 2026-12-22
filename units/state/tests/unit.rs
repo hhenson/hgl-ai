@@ -4,6 +4,11 @@ use hgl_ai_state::{Projector, command};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+#[path = "support/inputs.rs"]
+mod inputs;
+#[path = "support/staged.rs"]
+mod staged;
+
 fn example(id: &str, name: &str) -> Value {
     let owner = if id.starts_with("evt.") || id.starts_with("req.") {
         id.split('.').nth(1).unwrap()
@@ -12,13 +17,8 @@ fn example(id: &str, name: &str) -> Value {
     } else {
         "common"
     };
-    serde_json::from_slice(
-        &std::fs::read(format!(
-            "../../contracts/{owner}/{id}.examples/ok/{name}.json"
-        ))
-        .unwrap(),
-    )
-    .unwrap()
+    let file = format!("{owner}/{id}.examples/ok/{name}.json");
+    serde_json::from_str(&inputs::CONTRACTS[&file]).unwrap()
 }
 fn msg(mut v: Value, seq: u64) -> Message {
     v["env"]["id"] = json!(format!("event-{seq}"));
@@ -407,8 +407,6 @@ async fn a_task_counts_once_from_assignment_through_rework_and_landing() {
 #[tokio::test]
 async fn host_trees_keep_builder_tasks_and_idle_main() {
     use hgl_ai_kit::testing::schema::Schemas;
-    use std::path::Path;
-
     let (_, c) = context();
     let mut host = example("evt.bridge.host.v1", "host");
     let trees = json!([
@@ -431,11 +429,10 @@ async fn host_trees_keep_builder_tasks_and_idle_main() {
         expected[i]["review"] = json!(false);
     }
     assert_eq!(doc["trees"], expected);
-    let mut schemas = Schemas::new(&["../../contracts".into()]);
-    let errors = schemas.validate(
-        Path::new("../../contracts/state/doc.state.host.v1.schema.json"),
-        &doc,
-    );
+    let staged = staged::Staged::new(|name| name.ends_with(".schema.json"));
+    let contracts = staged.contracts();
+    let mut schemas = Schemas::new(std::slice::from_ref(&contracts));
+    let errors = schemas.validate(&contracts.join("state/doc.state.host.v1.schema.json"), &doc);
     assert!(errors.is_empty(), "{errors:?}");
 }
 

@@ -111,3 +111,6 @@ Legacy note fields require a string seat. Worker bindings remain structured.
 
 Run `sh ci/v3-gate.sh --hub state` on Linux. The default tests use a
 scripted hub. Feature `integration` adds the program and live JetStream.
+The test programs embed the contracts, and `tests.toml` runs them from a
+build's pack with no checkout. The integration tier takes the program from
+the pack's `bin/`.

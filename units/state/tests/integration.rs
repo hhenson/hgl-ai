@@ -11,10 +11,31 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    path::Path,
+    path::PathBuf,
     process::{Child, Command},
     sync::Arc,
 };
+
+#[path = "support/inputs.rs"]
+mod inputs;
+#[path = "support/staged.rs"]
+mod staged;
+
+fn layout() -> Layout {
+    let staged = staged::Staged::new(|name| name.ends_with("hub.toml"));
+    Layout::read(&staged.contracts()).unwrap()
+}
+
+/// `bin/hgl-ai-state` beside the pack's `tests/`, else Cargo's. A pack without
+/// it fails, and never falls back to the build that made it.
+fn binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        return dir.parent().unwrap().join("bin/hgl-ai-state");
+    }
+    env!("CARGO_BIN_EXE_hgl-ai-state").into()
+}
 
 struct Daemon(Child);
 impl Drop for Daemon {
@@ -26,8 +47,7 @@ impl Drop for Daemon {
 
 #[tokio::test]
 async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
-    let root = Path::new("../../contracts");
-    let layout = Layout::read(root).unwrap();
+    let layout = layout();
     let live = LaidOut::start(&layout, &["state", "forge", "rules"]).await;
     let dir = OwnedDir::new("state").unwrap();
     let credential = dir.path().join("key");
@@ -43,7 +63,7 @@ async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
     )
     .unwrap();
     let command = || {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_hgl-ai-state"));
+        let mut c = Command::new(binary());
         c.env("HGL_AI_HOST_FILE", &settings);
         c
     };
@@ -52,8 +72,8 @@ async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
     let key = "doc.state.task.hgl-ai.2385";
     let mut writes = state.doc_watch(key).await.unwrap();
     let publish = |name: &str| {
-        let file = root.join(format!("forge/evt.forge.issue.v1.examples/ok/{name}.json"));
-        let v: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        let file = format!("forge/evt.forge.issue.v1.examples/ok/{name}.json");
+        let v: Value = serde_json::from_str(&inputs::CONTRACTS[&file]).unwrap();
         Draft::new("evt.forge.issue", v["body"].clone())
             .about(serde_json::from_value(v["env"]["about"].clone()).unwrap())
             .id(v["env"]["id"].as_str().unwrap())
@@ -126,7 +146,7 @@ mod support;
 
 #[tokio::test]
 async fn two_large_skips_fit_live_jetstream_and_replay() {
-    let layout = Layout::read(Path::new("../../contracts")).unwrap();
+    let layout = layout();
     let live = LaidOut::start(&layout, &["state"]).await;
     let c = Ctx {
         unit: "state".into(),
@@ -137,7 +157,7 @@ async fn two_large_skips_fit_live_jetstream_and_replay() {
 
 #[tokio::test]
 async fn oversized_rebuild_keeps_the_live_document_unchanged() {
-    let layout = Layout::read(Path::new("../../contracts")).unwrap();
+    let layout = layout();
     let live = LaidOut::start(&layout, &["state"]).await;
     let c = Ctx {
         unit: "state".into(),
@@ -149,7 +169,7 @@ async fn oversized_rebuild_keeps_the_live_document_unchanged() {
 #[tokio::test]
 async fn live_rebuild_redelivery_returns_the_original_revision() {
     use hgl_ai_kit::{Message, Place, WayOutcome};
-    let layout = Layout::read(Path::new("../../contracts")).unwrap();
+    let layout = layout();
     let live = LaidOut::start(&layout, &["state"]).await;
     let c = Ctx {
         unit: "state".into(),
