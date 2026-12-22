@@ -109,11 +109,17 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         // Keep the legacy request answerable during the contract transition.
         // It is never executed and cannot contribute a verdict.
         ensure!(m.env.sender == "deploy", "unsupported test kind");
-        return Ok(
-            json!({"v":1,"id":id,"kind":kind,"repo":m.env.about.as_ref().and_then(|a|a.repo.as_deref()).unwrap_or(&m.env.sender),"set":body["set"],"asked":asked,
+        let about = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
+        let repo = body["repo"].as_str().or(about).unwrap_or(&m.env.sender);
+        let mut r = json!({"v":1,"id":id,"kind":kind,"repo":repo,"set":body["set"],"asked":asked,
             "host":host,"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"executor":"local",
-            "started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"}),
-        );
+            "started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"});
+        for k in ["times", "build"] {
+            if let Some(v) = body.get(k) {
+                r[k] = v.clone()
+            }
+        }
+        return Ok(r);
     }
     let b = lane.build(h, field(body, "build")?).await?;
     ensure!(
