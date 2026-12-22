@@ -4,7 +4,10 @@ Runs the packed programs of a passing unit build. A release run reads
 the whole platform recipe in `artifacts/pack/tests.toml`. Nightly ticks
 select the suites whose `on` names `nightly` on the newest artifact of
 each unit. An artifact built with an omission is passed over, and a unit
-whose packed `tests.toml` has no such suite gets no run.
+whose packed `tests.toml` has no such suite gets no run. A recipe that
+cannot be read in time, or that names another repository or unit, does not
+cancel the night: the run ends with that reason. A host that cannot read
+the builder's contract plans nothing, and the tick is tried again.
 Before queuing any run, the tester saves the tick's selections and run
 IDs in a private hub document. Redelivery uses that plan even if newer
 artifacts have arrived.
@@ -130,7 +133,9 @@ Pass the published source unchanged to `hgl-ai test log --step`.
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
 section with `host`, `root` and `contracts`.
-`resources` and `sdk` are optional. `HGL_AI_CAP` selects the cap program.
+`resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
+default 300) is how long the builder may take to answer one read of an
+artifact or a recipe. The service logs the value at its start. `HGL_AI_CAP` selects the cap program.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
