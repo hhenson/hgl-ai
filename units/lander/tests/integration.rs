@@ -109,11 +109,21 @@ async fn lost_reply_after_atomic_move_finishes_the_identical_merge() -> Result<(
     r.primary
         .run_checked(&["update-ref", MAIN, &later], None, None)
         .await?;
-    let (mark, landed) = r.restart().await?.resume(&r.staged, &r.mark).await?;
+    let (mark, landed) = r
+        .restart()
+        .await?
+        .resume(&r.staged, &r.mark, r.primary.repository_id())
+        .await?;
     assert!(landed);
     assert_ne!(mark, next);
     assert_eq!(r._mirror.resolve_commit(MAIN).await?, *m);
-    assert!(r.restart().await?.resume(&r.staged, &r.mark).await?.1);
+    assert!(
+        r.restart()
+            .await?
+            .resume(&r.staged, &r.mark, r.primary.repository_id())
+            .await?
+            .1
+    );
     assert_eq!(r.primary.resolve_commit(MAIN).await?, later);
     Ok(())
 }
@@ -122,7 +132,9 @@ async fn lost_reply_after_atomic_move_finishes_the_identical_merge() -> Result<(
 async fn lost_push_fenced_before_read_rejects_the_late_move_whole() -> Result<()> {
     let r = Rig::new().await?;
     let restart = r.restart().await?;
-    let (new, landed) = restart.resume(&r.staged, &r.mark).await?;
+    let (new, landed) = restart
+        .resume(&r.staged, &r.mark, r.primary.repository_id())
+        .await?;
     assert!(!landed);
     assert!(r.remote.push_ref_fenced(&r.staged, &r.mark).await.is_err());
     assert_eq!(r.primary.resolve_commit(MARK).await?, new);
@@ -139,18 +151,42 @@ async fn recovery_verifies_both_parents_in_order_and_tree_before_mirroring() -> 
     let r = Rig::new().await?;
     let mut invalid = r.staged.clone();
     invalid.merge.clone_from(&invalid.main);
-    assert!(r.restart().await?.resume(&invalid, &r.mark).await.is_err());
+    assert!(
+        r.restart()
+            .await?
+            .resume(&invalid, &r.mark, r.primary.repository_id())
+            .await
+            .is_err()
+    );
     let mark = r.remote.advance_mark().await?;
     r.remote.push_ref_fenced(&r.staged, &mark).await?;
     let mut wrong = r.staged.clone();
     std::mem::swap(&mut wrong.head, &mut wrong.main);
-    assert!(r.restart().await?.resume(&wrong, &r.mark).await.is_err());
+    assert!(
+        r.restart()
+            .await?
+            .resume(&wrong, &r.mark, r.primary.repository_id())
+            .await
+            .is_err()
+    );
     wrong = r.staged.clone();
     wrong.tree = r.primary.tree_of(&wrong.main).await?;
     assert_ne!(wrong.tree, r.staged.tree);
-    assert!(r.restart().await?.resume(&wrong, &r.mark).await.is_err());
+    assert!(
+        r.restart()
+            .await?
+            .resume(&wrong, &r.mark, r.primary.repository_id())
+            .await
+            .is_err()
+    );
     assert_eq!(r.remote.ws.remote_ref(&r.remote.mirror, MAIN).await?, None);
-    assert!(r.restart().await?.resume(&r.staged, &r.mark).await?.1);
+    assert!(
+        r.restart()
+            .await?
+            .resume(&r.staged, &r.mark, r.primary.repository_id())
+            .await?
+            .1
+    );
     Ok(())
 }
 

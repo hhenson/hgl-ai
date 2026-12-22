@@ -366,7 +366,9 @@ impl Journal {
         };
         match record.state {
             State::Dispatched => {
-                let (_, landed) = remote.resume(&record.staged, &record.mark).await?;
+                let (_, landed) = remote
+                    .resume(&record.staged, &record.mark, &record.primary)
+                    .await?;
                 let mut queue = self.queue.clone();
                 if landed {
                     record.state = State::Landed;

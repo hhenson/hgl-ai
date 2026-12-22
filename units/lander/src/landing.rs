@@ -323,7 +323,18 @@ impl Remotes {
 
     /// A positive answer may be an ancestor: the owner may already have
     /// advanced main. No mirror or hub read can settle a primary move.
-    pub async fn resume(&self, staged: &Staged, mark: &str) -> Result<(String, bool)> {
+    /// `primary` is the saved identity: this mutating entry point checks
+    /// it itself, before any ref operation, as the journal does.
+    pub async fn resume(
+        &self,
+        staged: &Staged,
+        mark: &str,
+        primary: &str,
+    ) -> Result<(String, bool)> {
+        ensure!(
+            self.primary_id()? == primary,
+            "attempt is not bound to this primary"
+        );
         let current = self.bound(mark).await?;
         let new_mark = self.advance_from(&current).await?;
         let landed = self.on_primary(staged).await?;

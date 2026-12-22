@@ -348,3 +348,45 @@ async fn a_primary_simulator_redirected_to_a_copy_cannot_settle_a_lost_success()
     assert!(hub.connect("lander").fetch(&id).await?.is_some());
     Ok(())
 }
+
+// The public Git entry point checks the saved identity itself, so it
+// cannot report a miss from a copy even when called outside the journal.
+#[tokio::test]
+async fn resume_refuses_a_copy_or_redirected_endpoint_before_any_ref_action() -> Result<()> {
+    let a = Rig::new().await?;
+    let stale = stale_copy(&a).await?;
+    let next = a.remote.push_ref_fenced(&a.staged, &a.mark).await?;
+    let redirected = redirect(&a, &stale).await?;
+    let shown = copy_refs(&stale).await?;
+    let on_a = copy_refs(&a.remote).await?;
+    assert_eq!(on_a, [Some(a.staged.merge.clone()), Some(next)]);
+    let primary = a.primary.repository_id();
+    for remote in [&redirected, &stale] {
+        for _ in 0..2 {
+            let err = remote
+                .resume(&a.staged, &a.mark, primary)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("not bound to this primary"),
+                "{err}"
+            );
+            assert_eq!(copy_refs(&stale).await?, shown);
+            assert_eq!(copy_refs(&a.remote).await?, on_a);
+        }
+    }
+    assert!(
+        a.remote
+            .ws
+            .remote_ref(&a.remote.mirror, MAIN)
+            .await?
+            .is_none()
+    );
+    let (_, landed) = a
+        .restart()
+        .await?
+        .resume(&a.staged, &a.mark, primary)
+        .await?;
+    assert!(landed);
+    Ok(())
+}
