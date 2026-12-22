@@ -125,7 +125,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         let mut record = d.value;
         record["id"] = user.clone().into();
         let result = (|| -> Result<_> {
-            let (ws, _) = lane.take(&record)?;
+            let (ws, _) = lane.take(&record, &Default::default())?;
             Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
         })();
         // The builder frees what the marker still names.

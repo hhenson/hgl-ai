@@ -185,7 +185,7 @@ impl Worker {
                 );
                 if owner == here && d.value["status"] == "queued" {
                     // The create may have succeeded just before a lost reply.
-                    self.dispatch(h, id.into());
+                    self.start_claimed(h, id, name).await?;
                 } else if unplaced(&d.value) && d.value["published"] != true {
                     // Whoever finds it finishes it: its reporter may be gone.
                     publish(h.as_ref(), &d.value).await?;
@@ -208,7 +208,7 @@ impl Worker {
                         publish(h.as_ref(), submission).await?;
                         self.artifact_ended(h.as_ref(), id).await?;
                     }
-                    Ok(_) => self.dispatch(h, id.into()),
+                    Ok(_) => self.start_claimed(h, id, name).await?,
                 }
                 return Ok(());
             }
@@ -277,6 +277,14 @@ impl Worker {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    async fn start_claimed(&self, h: Bus, id: &str, name: &str) -> Result<()> {
+        let started = self.start_queued(h, id).await;
+        if started.is_err() {
+            self.retry_claim(name);
+        }
+        started
     }
 
     fn retry_claim(&self, name: &str) {

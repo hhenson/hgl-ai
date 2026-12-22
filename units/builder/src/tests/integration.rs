@@ -561,7 +561,7 @@ async fn restart_releases_only_the_tree_owned_by_the_interrupted_build() {
     git(&src, &["remote", "add", "origin", "."]);
     let head = git(&src, &["rev-parse", "HEAD"]);
     let mut record = json!({"id":id,"host":"host-a","repo":"demo","issue":12,"head":head,"purpose":"iterate","asked":{"request":{"body":{"tree":key}}},"status":"running","taking_tree":true,"unit":"demo","platform":"linux","arch":"x86_64","executor":"local","started_at":"20261218T163500Z","steps":[],"log_dir":"","v":1});
-    lane.take(&record).unwrap();
+    lane.take(&record, &Default::default()).unwrap();
     let copy: Value = serde_json::from_slice(&fs::read(root.join("copy.json")).unwrap()).unwrap();
     assert_eq!(
         copy,
@@ -639,7 +639,7 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
 pub(crate) struct LinkedFixture {
     _temp: tempfile::TempDir,
     pub root: std::path::PathBuf,
-    common: std::path::PathBuf,
+    pub common: std::path::PathBuf,
     pub lane: Lane,
     pub head: String,
     empty: String,
@@ -686,9 +686,14 @@ impl LinkedFixture {
         .unwrap();
         fs::write(root.join("list.json"), "[]").unwrap();
         let checks = Path::new("tests/support/checks").canonicalize().unwrap();
-        let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
-        "contracts":"unused","tree":tree,"checks":checks,"toolchain":"fixture"}))
+        let mut cfg: crate::lane::Settings = serde_json::from_value(
+            json!({"host":"host-a","root":root.join("service"),"contracts":"unused",
+            "tree":tree,"checks":checks,"toolchain":"fixture"}),
+        )
         .unwrap();
+        let file = root.join("host.toml");
+        fs::write(&file, "[builder]\n").unwrap();
+        cfg.waits = crate::waits::Live::of(file);
         let lane = Lane::new(cfg).await.unwrap();
         Self {
             _temp: temp,
@@ -726,6 +731,49 @@ impl LinkedFixture {
             common.to_str().unwrap()
         );
         src
+    }
+
+    /// Make the server of the shared clone hang in the first fetch. The two pipes tell
+    /// when it has started, and let it go on.
+    pub fn hang_fetch(&self) -> (std::path::PathBuf, fs::File) {
+        let pipe = |name: &str| {
+            let path = self.root.join(name);
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            path
+        };
+        let (reached, release) = (pipe("reached"), pipe("release"));
+        let server = self.root.join("upload-pack");
+        let script = format!(
+            "#!/bin/sh\nif mkdir '{0}/hung'; then echo reached > '{0}/reached'; read -r _ < '{0}/release'; fi\n\
+             exec git-upload-pack \"$@\"\n",
+            self.root.display()
+        );
+        fs::write(&server, script).unwrap();
+        fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let key = "remote.origin.uploadpack";
+        git(&self.common, &["config", key, server.to_str().unwrap()]);
+        // Open for both, so that neither end waits for the other.
+        let release = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(release)
+            .unwrap();
+        (reached, release)
+    }
+
+    /// The locks of a fetch: the builder's own and tree's.
+    pub fn fetch_locks(&self) -> [std::path::PathBuf; 2] {
+        [
+            self.root.join("service/tree-fetch/hgl-ai.lock"),
+            self.root
+                .join("tree root: shared/clones/.locks/hgl-ai.lock"),
+        ]
     }
 
     pub fn play(&self, command: &str, key: &str, src: &Path) {
@@ -801,7 +849,7 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
             lane.refresh_recipe("demo").unwrap();
         });
         start.wait();
-        lane.take(&record).unwrap();
+        lane.take(&record, &Default::default()).unwrap();
         activate.join().unwrap();
     });
     assert_eq!(git(&task, &["rev-parse", "origin/main"]), expected);
@@ -810,7 +858,9 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
     // Each runs in the clone, and needs no grant of its checkout.
     assert!(fetches.lines().all(|line| Path::new(line) == common));
     // The cap stub can now protect the shared objects without racing fetch.
-    let job = lane.prepare(&record, Value::Null).unwrap();
+    let job = lane
+        .prepare(&record, Value::Null, &Default::default())
+        .unwrap();
     let summary = lane
         .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
         .unwrap();
@@ -824,13 +874,19 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
     assert_eq!(fs::read(registration.join("index.lock")).unwrap(), b"held");
     // Neither a foreign checkout nor a redirected common directory may
     // cause a writable grant.
-    assert!(lane.fetch_main(task.to_str().unwrap(), "other").is_err());
+    assert!(
+        lane.fetch_main(task.to_str().unwrap(), "other", &Default::default())
+            .is_err()
+    );
     fs::write(
         common.join("worktrees/task/commondir"),
         origin.to_str().unwrap(),
     )
     .unwrap();
-    assert!(lane.fetch_main(task.to_str().unwrap(), "hgl-ai").is_err());
+    assert!(
+        lane.fetch_main(task.to_str().unwrap(), "hgl-ai", &Default::default())
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -856,7 +912,10 @@ async fn linked_gate_verifies_merge_with_read_only_objects() {
         "base":base,"unit":"demo","purpose":"gate","asked":{"request":{
         "env":{"about":{"issue":12,"pr":34}},"body":{"issue":34,"repo":"hgl-ai",
         "base":base,"head":head,"unit":"demo","purpose":"gate"}}}});
-    let job = fixture.lane.prepare(&record, Value::Null).unwrap();
+    let job = fixture
+        .lane
+        .prepare(&record, Value::Null, &Default::default())
+        .unwrap();
     assert_eq!(job.tree, git(&origin, &["rev-parse", "HEAD^{tree}"]));
     assert_proofs(&gate, &["merge-tree", "write-tree"]);
 }
@@ -870,7 +929,7 @@ async fn linked_empty_commit_without_index_uses_private_objects() {
     fixture.play("make", "host-a=hgl-ai=13", &src);
     let record = json!({"id":"20261218-163500-4c2a21","repo":"hgl-ai","issue":13,
         "head":fixture.empty,"purpose":"iterate"});
-    let (ws, _) = fixture.lane.take(&record).unwrap();
+    let (ws, _) = fixture.lane.take(&record, &Default::default()).unwrap();
     let meta = crate::driver::Meta {
         repo: "hgl-ai".into(),
         head: Some(fixture.empty.clone()),
@@ -908,8 +967,14 @@ async fn an_unbased_fallback_shares_no_admission_across_a_moving_main() {
             "purpose":"iterate"}}}})
     };
     let (one, two) = ("20261218-163500-4c2a30", "20261218-163500-4c2a31");
-    let first = fixture.lane.prepare(&record(one), Value::Null).unwrap();
-    let second = fixture.lane.prepare(&record(two), Value::Null).unwrap();
+    let first = fixture
+        .lane
+        .prepare(&record(one), Value::Null, &Default::default())
+        .unwrap();
+    let second = fixture
+        .lane
+        .prepare(&record(two), Value::Null, &Default::default())
+        .unwrap();
     assert!(first.ws.base_sha.is_none());
     assert_eq!(
         (&first.tree, &first.checked_base),
@@ -978,7 +1043,10 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
         assert!(why.starts_with("the checkout is not free"), "{why}");
         assert!(!asked("make") && !asked("copy") && !root.join("removed").exists());
     };
-    let take = |record: &Value| lane.take(record).map(|_| ());
+    let take = |record: &Value| {
+        lane.take(record, &crate::exec::Cancel::default())
+            .map(|_| ())
+    };
     let (key, at) = ("host-a=hgl-ai=12", row("host-a=hgl-ai=12", &task));
     for rows in [
         // It has no row, or another host's: the command may be in the new place.
@@ -1009,12 +1077,16 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     let mut thirteen = record.clone();
     thirteen["id"] = "20261218-163500-4c2a51".into();
     thirteen["issue"] = 13.into();
-    lane.take(&thirteen).unwrap();
+    lane.take(&thirteen, &crate::exec::Cancel::default())
+        .unwrap();
     assert!(asked("make"));
     fs::remove_file(root.join("make.json")).unwrap();
     // tree gives a directory of the command under another key.
     fixture.play("make", "host-a=hgl-ai=13", &task);
-    let why = lane.take(&thirteen).unwrap_err().to_string();
+    let why = lane
+        .take(&thirteen, &crate::exec::Cancel::default())
+        .unwrap_err()
+        .to_string();
     assert!(why.starts_with("the checkout is not free"), "{why}");
     fs::remove_file(root.join("make.json")).unwrap();
 
@@ -1023,9 +1095,15 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     fs::write(torn, "torn").unwrap();
     fixture.lane.exec.take_over(&cancel).unwrap();
     let lane = &fixture.lane;
-    refused(lane.take(&thirteen).map(|_| ()));
+    refused(
+        lane.take(&thirteen, &crate::exec::Cancel::default())
+            .map(|_| ()),
+    );
     list(json!([at, row("host-a=hgl-ai=13", &other)]));
-    refused(lane.take(&thirteen).map(|_| ()));
+    refused(
+        lane.take(&thirteen, &crate::exec::Cancel::default())
+            .map(|_| ()),
+    );
     refused(lane.remove_ended_place("host-a=hgl-ai=13"));
 }
 
@@ -1113,7 +1191,10 @@ denied 'cat "$common/../../../secret"'
     let record = json!({"id":"20261218-163500-4c2a40","repo":"hgl-ai","issue":12,"head":head,
         "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"issue":12,
         "repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
-    let job = fixture.lane.prepare(&record, Value::Null).unwrap();
+    let job = fixture
+        .lane
+        .prepare(&record, Value::Null, &Default::default())
+        .unwrap();
     assert_eq!(
         git(&task, &["rev-parse", "origin/main"]),
         git(&origin, &["rev-parse", "main"])
@@ -1258,7 +1339,7 @@ fn real_cap_fetches_main_with_the_settings_of_the_linked_checkout() {
         git(&upstream, &["update-ref", "refs/heads/main", &commit]);
         let include = format!("[includeIf \"{condition}\"]\n path = forge\n");
         fs::write(&config, include).unwrap();
-        let fetched = local.fetch_main(checkout, "demo");
+        let fetched = local.fetch_main(checkout, "demo", &Default::default());
         assert_eq!(fetched.is_ok(), holds, "{condition}: {fetched:?}");
         if holds {
             assert_eq!(git(&clone, &["rev-parse", "origin/main"]), commit);

@@ -58,6 +58,7 @@ const PIPED_LOG_BYTES: u64 = 64 << 20;
 
 /// A captured command's memory: Git's, with no time limit (as before it was recorded).
 const CAPTURE_MEM: u64 = 8 << 30;
+const CAPTURE_TIME: Duration = Duration::from_secs(1800);
 
 /// Starts a lane's children; see the module documentation.
 #[derive(Clone, Default)]
@@ -872,7 +873,7 @@ impl Launch {
         limit: u64,
         cancel: &Cancel,
     ) -> io::Result<String> {
-        let output = self.git_output(cmd, limit, cancel)?;
+        let output = self.git_output(cmd, limit, CAPTURE_TIME, cancel)?;
         if !output.status.success() {
             return Err(io::Error::other("Git query failed"));
         }
@@ -890,7 +891,17 @@ impl Launch {
         if self.recorded.is_none() {
             return busy_retry(|| self.tag(cmd).stdin(Stdio::null()).output());
         }
-        self.git_output(cmd, 64 << 20, &Cancel::default())
+        self.git_output(cmd, 64 << 20, CAPTURE_TIME, &Cancel::default())
+    }
+
+    /// [`Launch::capture`] with a limit of its own, which a cancel ends.
+    pub(super) fn capture_within(
+        self,
+        cmd: &Command,
+        time: Duration,
+        cancel: &Cancel,
+    ) -> io::Result<Output> {
+        self.git_output(cmd, 64 << 20, time, cancel)
     }
 
     /// `cmd` with its Git configuration in a private directory of this launch. The
@@ -912,7 +923,13 @@ impl Launch {
         Ok((tmp, cmd))
     }
 
-    fn git_output(mut self, cmd: &Command, limit: u64, cancel: &Cancel) -> io::Result<Output> {
+    fn git_output(
+        mut self,
+        cmd: &Command,
+        limit: u64,
+        time: Duration,
+        cancel: &Cancel,
+    ) -> io::Result<Output> {
         use std::io::{Read, Seek};
         use std::os::unix::process::ExitStatusExt;
         let names = |verbs: &[&str]| cmd.get_args().any(|a| verbs.iter().any(|v| a == *v));
@@ -938,7 +955,7 @@ impl Launch {
             &cmd,
             CapSpec::new(CAPTURE_MEM)
                 .with_address_limit(false)
-                .with_time(Duration::from_secs(1800)),
+                .with_time(time),
             file.try_clone()?.into(),
             Box::new(io::sink()),
             cancel,

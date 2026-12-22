@@ -108,6 +108,9 @@ pub struct Lane {
     connection: std::sync::Mutex<Option<Connection>>,
     pub arch: String,
     workspaces: std::sync::Mutex<BTreeMap<String, Workspace>>,
+    /// The builds that asked tree for a checkout and have not given it back. tree can
+    /// give one that the build then has no workspace for.
+    taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// One for each checkout that was given back: see [`Lane::free_at`].
     releases: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
     admission: Option<Arc<driver::admission::Host>>,
@@ -328,6 +331,7 @@ impl Lane {
         };
         let lane = Self {
             workspaces: Default::default(),
+            taking: Default::default(),
             releases: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
@@ -432,7 +436,7 @@ impl Lane {
         ensure!(out.ok, "cannot verify checkout ({})", args[0]);
         Ok(out.stdout.trim_end().into())
     }
-    pub(crate) fn fetch_main(&self, src: &str, repo: &str) -> Result<()> {
+    pub(crate) fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<()> {
         ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         // A task, main and recipe activation all update the same ref. Include
         // shell processes and proxied builds without locking unrelated repos.
@@ -441,10 +445,16 @@ impl Lane {
             .root
             .join("tree-fetch")
             .join(format!("{repo}.lock"));
-        let _held = crate::lock::FileLock::lock(&lock)?;
-        self.exec
-            .fetch_main(src, repo)
-            .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
+        let fetched = crate::exec::ResourceWait::unbounded("the fetch of main", cancel)
+            .lock(&lock)
+            .map_err(anyhow::Error::msg)
+            .and_then(|_held| {
+                self.exec
+                    .fetch_main(src, repo, cancel)
+                    .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
+            });
+        ensure!(!cancel.is_cancelled(), "ended");
+        fetched
     }
     /// Give the tree back. `false`: a command of this build may still write in it, so it
     /// stays the build's. The caller tries again later.
@@ -502,7 +512,25 @@ impl Lane {
             "invalid tree free result"
         );
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
+        self.taking.lock().unwrap().remove(id);
         Ok(true)
+    }
+
+    /// Whether build `id` asked for a checkout here and may still have it.
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        self.taking.lock().unwrap().contains(id)
+    }
+
+    /// The builds that have a checkout on this host, by tree's own list.
+    pub(crate) fn build_users(&self) -> Result<std::collections::BTreeSet<String>> {
+        let rows = self.tree("list", &[], None)?;
+        let users = rows.as_array().context("invalid tree list")?.iter();
+        Ok(users
+            .filter(|row| row["host"] == self.cfg.host && row["user"]["kind"] == "build")
+            .filter_map(|row| row["user"]["build"].as_str())
+            .filter(|id| crate::build::check_build_id(id).is_ok())
+            .map(str::to_owned)
+            .collect())
     }
 
     // Recovery also covers a lost make/copy reply. Never give back a
@@ -518,6 +546,9 @@ impl Lane {
                 let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
                 freed &= self.free_at(field(row, "key")?, id, dir)?;
             }
+        }
+        if freed {
+            self.taking.lock().unwrap().remove(id);
         }
         Ok(freed)
     }
@@ -586,7 +617,7 @@ impl Lane {
             .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))
     }
 
-    pub fn take(&self, record: &Value) -> Result<(Workspace, String)> {
+    pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -594,6 +625,7 @@ impl Lane {
         let main = matches!(field(record, "purpose")?, "artifact" | "release");
         let mut expected = format!("{}={repo}", self.cfg.host);
         let mut base_sha = None;
+        self.taking.lock().unwrap().insert(id.into());
         let result = if main {
             self.change_tree(
                 "make",
@@ -669,7 +701,7 @@ impl Lane {
         // tree has named the place of a new checkout only now.
         self.settle(&dir)?;
         let src = format!("{dir}/src");
-        self.fetch_main(&src, repo)?;
+        self.fetch_main(&src, repo, cancel)?;
         if main {
             self.git(&src, &["merge-base", "--is-ancestor", head, "origin/main"])?;
             ensure!(
@@ -776,14 +808,14 @@ impl Lane {
         );
         Ok(recipe)
     }
-    pub fn prepare(&self, record: &Value, packed: Value) -> Result<Prepared> {
+    pub fn prepare(&self, record: &Value, packed: Value, cancel: &Cancel) -> Result<Prepared> {
         let b = request::asked_body(&record["asked"]);
         let head = field(record, "head")?;
         let unit = field(record, "unit")?;
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let purpose = field(record, "purpose")?;
-        let (ws, tree_key) = self.take(record)?;
+        let (ws, tree_key) = self.take(record, cancel)?;
         let dir = format!("units/{unit}");
         let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
         let mut meta = Meta {
@@ -1119,7 +1151,7 @@ impl Lane {
             let dir = self.checkout_dir(&result)?;
             self.settle(&dir)?;
             let src = &format!("{dir}/src");
-            self.fetch_main(src, "hgl-ai")?;
+            self.fetch_main(src, "hgl-ai", &Cancel::default())?;
             let head = self.git(src, &["rev-parse", "origin/main"])?;
             crate::check_head(&head)?;
             self.landed_recipe(src, unit, &head, true)?;

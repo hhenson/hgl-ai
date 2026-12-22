@@ -18,6 +18,9 @@ pub struct Waits {
     /// Between two tries to free a checkout that a command may still write.
     #[serde(with = "text")]
     pub kept_retry: Duration,
+    /// The limit of one fetch of main. It holds locks that other builds wait for.
+    #[serde(with = "text")]
+    pub fetch_main: Duration,
     /// Between TERM and KILL for what a remote command left.
     #[serde(with = "text")]
     pub remote_grace: Duration,
@@ -38,6 +41,7 @@ impl Default for Waits {
         Self {
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
+            fetch_main: Duration::from_secs(600),
             remote_grace: Duration::from_secs(10),
             cap_grace: Duration::from_secs(25),
             alive_every: Duration::from_secs(30),
@@ -56,6 +60,7 @@ impl Waits {
             let field = match key.as_str() {
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
+                "fetch_main" => &mut waits.fetch_main,
                 "remote_grace" => &mut waits.remote_grace,
                 "cap_grace" => &mut waits.cap_grace,
                 "alive_every" => &mut waits.alive_every,
@@ -80,6 +85,7 @@ impl Waits {
         };
         within("reread", self.reread, 1, 3600)?;
         within("kept_retry", self.kept_retry, 1, 3600)?;
+        within("fetch_main", self.fetch_main, 10, 3600)?;
         // cap gives its own command 5 s after a TERM, and the remote kill as a whole has
         // 30 s to answer.
         within("remote_grace", self.remote_grace, 6, 20)?;
@@ -246,6 +252,10 @@ mod tests {
             (
                 "[builder.waits]\nkept_retry = '0s'\n",
                 "waits.kept_retry is not from 1s to 3600s",
+            ),
+            (
+                "[builder.waits]\nfetch_main = '9s'\n",
+                "waits.fetch_main is not from 10s to 3600s",
             ),
             (
                 "[builder.waits]\nremote_grace = '5s'\n",

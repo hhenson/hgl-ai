@@ -17,7 +17,9 @@ fn record(id: &str, status: &str) -> Value {
     "started_at":"20261218T163500Z","log_dir":"","steps":[],"fingerprint":CLAIM})
 }
 fn hub() -> (MemoryHub, Bus) {
-    let (hub, _) = MemoryHub::scripted();
+    on(MemoryHub::scripted().0)
+}
+fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
     hub.rights(&toml::from_str(include_str!("../../../../contracts/builder/hub.toml")).unwrap());
     let client = Arc::new(hub.connect("builder"));
     (hub, client)
@@ -166,13 +168,193 @@ async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
 
 struct Activation;
 impl Admin for Activation {
-    fn remove_place(&self, _: &str) -> Result<Value> {
-        unreachable!()
+    fn remove_place(&self, key: &str) -> Result<Value> {
+        Ok(json!({"key":key,"marked":true}))
     }
     fn refresh(&self, unit: &str) -> Result<()> {
         assert_eq!(unit, "demo");
         Ok(())
     }
+}
+
+fn message(body: &Value) -> Message {
+    let m = json!({"env":{"id":"ask","v":2,"kind":"req.builder.override",
+        "time":"20261218T172001Z","sender":"operator"},"body":body});
+    Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap()
+}
+
+/// hgl-ai#3028, item 1
+#[tokio::test(start_paused = true)]
+async fn a_tree_removal_leaves_a_waiting_build_its_record() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await.with_admin(Arc::new(Activation));
+    for (id, status) in [(FIRST, "pass"), (SECOND, "running"), (THIRD, "queued")] {
+        let mut r = record(id, status);
+        r["issue"] = 13.into();
+        h.doc_create(&key(id), r).await.unwrap();
+    }
+    // SECOND freed its tree and waits for another task's build.
+    let waiting = get(h.as_ref(), SECOND).await.unwrap();
+    let place = "host-a=demo=13";
+    let body =
+        json!({"way":"tree-remove","item":{"id":place,"host":"host-a"},"reason":"stale place"});
+    let ov = serde_json::from_value(body.clone()).unwrap();
+    worker.way(h.clone(), &message(&body), &ov).await.unwrap();
+    for (id, gone) in [(FIRST, true), (SECOND, false), (THIRD, false)] {
+        let row = get(h.as_ref(), id).await.unwrap().value;
+        assert_eq!(row["gone"] == true, gone, "{row}");
+    }
+    let leader: Summary = serde_json::from_value(record(FIRST, "pass")).unwrap();
+    let own: Summary = serde_json::from_value(waiting.value.clone()).unwrap();
+    let answer = admit::answer(own, &leader, ReuseKind::Attached, h.clock().now());
+    worker
+        .complete(h.as_ref(), waiting, answer, &Cancel::default())
+        .await
+        .unwrap();
+    let row = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(
+        (&row["status"], &row["reused"]["from"]),
+        (&"pass".into(), &FIRST.into())
+    );
+}
+
+/// hgl-ai#3028, item 2: `builder.lock` does not cover another machine or root.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
+    let (memory, h) = hub();
+    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (first, second) = (worker(roots[0].path()).await, worker(roots[1].path()).await);
+    let _busy = first.slots.acquire().await.unwrap();
+    let _slot = second.slots.acquire().await.unwrap();
+    let ownership = first.start(h.clone()).await.unwrap();
+    let mut r = record(FIRST, "queued");
+    r["head"] = "1".repeat(40).into();
+    first.submit(h.clone(), r.clone()).await.unwrap();
+    let next = second.start(h.clone()).await.unwrap();
+    let error = ownership.await.unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "successor took over");
+    first.drained().await;
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+    assert!(memory.stored().is_empty());
+    // What the first is still asked goes to the second, which had looked at the queue.
+    r["id"] = SECOND.into();
+    // It is not accepted while the second may have missed it.
+    memory.cut(&owner::late_doc("host-a"), 0);
+    first.submit(h.clone(), r.clone()).await.unwrap_err();
+    assert!(first.submit(h.clone(), r).await.unwrap().repeated);
+    first.drained().await;
+    let owner = second.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let mut late = h.doc_watch(&key(SECOND)).await.unwrap();
+    while late.next().await.unwrap().unwrap().value["owner"] != owner {
+        assert!(!next.is_finished());
+    }
+    assert!(second.active.lock().unwrap().contains_key(SECOND));
+    next.abort();
+}
+
+/// hgl-ai#3028, item 2: the first builder has not heard of the takeover yet.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_takeover_ends_the_writes_that_were_under_way() {
+    let (_, h) = hub();
+    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (first, second) = (worker(roots[0].path()).await, worker(roots[1].path()).await);
+    let _busy = first.slots.acquire().await.unwrap();
+    let _slot = second.slots.acquire().await.unwrap();
+    first.start(h.clone()).await.unwrap().abort();
+    let mut r = record(FIRST, "queued");
+    r["head"] = "1".repeat(40).into();
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut read = get(h.as_ref(), FIRST).await.unwrap();
+    let next = second.start(h.clone()).await.unwrap();
+    assert!(!first.fenced.is_cancelled());
+
+    read.value["status"] = "running".into();
+    let late = first.save(h.as_ref(), &mut read).await.unwrap_err();
+    assert!(
+        matches!(late.downcast_ref(), Some(HubError::Conflict { .. })),
+        "{late}"
+    );
+    let failed = Some(anyhow::anyhow!("a build error"));
+    let late = first.recover(h.as_ref(), FIRST, failed).await.unwrap_err();
+    assert_eq!(late.to_string(), "successor took over");
+    assert!(first.lost(h.as_ref(), FIRST).await && !second.lost(h.as_ref(), FIRST).await);
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+    next.abort();
+}
+
+/// A scripted clock that tells how long each wait is, once it is armed.
+#[cfg(feature = "integration")]
+struct Waits {
+    clock: hgl_ai_kit::clock::ScriptedClock,
+    armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
+}
+
+#[cfg(feature = "integration")]
+#[async_trait]
+impl hgl_ai_kit::Clock for Waits {
+    fn now(&self) -> hgl_ai_kit::clock::Time {
+        self.clock.now()
+    }
+    async fn until(&self, time: hgl_ai_kit::clock::Time) {
+        let _ = self.armed.send(time - self.clock.now());
+        self.clock.until(time).await;
+    }
+}
+
+/// hgl-ai#3028, item 3
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_failed_listing_of_the_landings_is_tried_again() {
+    let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+    let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let memory = MemoryHub::new(Arc::new(Waits {
+        clock: clock.clone(),
+        armed,
+    }));
+    // An identity whose reads of the builder's documents the test can refuse.
+    memory.grant("lane", "doc.builder.>");
+    let h: Bus = Arc::new(memory.connect("lane"));
+    let root = tempfile::tempdir().unwrap();
+    // Tree works, so only the refused listing needs a retry.
+    let tree = root.path().join("tree");
+    let stand_in = std::fs::canonicalize("tests/support/tree").unwrap();
+    std::os::unix::fs::symlink(stand_in, &tree).unwrap();
+    std::fs::write(root.path().join("list.json"), "[]").unwrap();
+    // The retry is the only wait of 30 seconds.
+    let file = root.path().join("host.toml");
+    let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
+    std::fs::write(&file, others).unwrap();
+    let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
+        "root":root.path(),"contracts":"unused","tree":tree,"checks":"unused",
+        "toolchain":"example"}))
+    .unwrap();
+    cfg.waits = crate::waits::Live::of(file);
+    let worker = Worker::new(Lane::new(cfg).await.unwrap());
+    let ownership = worker.start(h.clone()).await.unwrap();
+    let name = "doc.builder.landing.demo.12";
+    let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"salvaged":true});
+    h.doc_create(name, row).await.unwrap();
+    memory.reads("lane", &["doc.builder.owner.>".into()]);
+    worker.retry_landing.notify_one();
+    let mut armed = async || {
+        let retry = async { while waits.recv().await.unwrap() != chrono::Duration::seconds(30) {} };
+        serving::soon("the retry", retry).await;
+        clock.advance(chrono::Duration::seconds(30));
+    };
+    armed().await;
+    // The refused listing arms the next one.
+    let listing = ("lane".to_owned(), "doc.builder.landing.>".to_owned());
+    armed().await;
+    assert!(memory.refused_reads().contains(&listing));
+    memory.reads("lane", &["doc.builder.>".into()]);
+    let mut landing = h.doc_watch(name).await.unwrap();
+    while landing.next().await.unwrap().unwrap().value["done"] != true {}
+    ownership.abort();
 }
 
 /// hgl-ai#3023
@@ -183,10 +365,7 @@ async fn an_activation_during_a_main_build_leaves_its_end_answerable() {
     let worker = worker(root.path()).await.with_admin(Arc::new(Activation));
     let way = |body: Value| {
         let ov: Override = serde_json::from_value(body.clone()).unwrap();
-        let m = json!({"env":{"id":"ask","v":2,"kind":"req.builder.override",
-            "time":"20261218T172001Z","sender":"operator"},"body":body});
-        let m =
-            Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap();
+        let m = message(&body);
         let (worker, h) = (worker.clone(), h.clone());
         async move { worker.way(h, &m, &ov).await }
     };
@@ -960,7 +1139,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     set("kept_retry = '1h'");
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
-    let first = json!({"reread":"30s","kept_retry":"3600s","remote_grace":"10s",
+    let first = json!({"reread":"30s","kept_retry":"3600s","fetch_main":"600s","remote_grace":"10s",
         "cap_grace":"25s","alive_every":"30s","alive_for":"120s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
@@ -975,7 +1154,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     set("kept_retry = '30s'");
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
-    let good = json!({"reread":"30s","kept_retry":"30s","remote_grace":"10s",
+    let good = json!({"reread":"30s","kept_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "cap_grace":"25s","alive_every":"30s","alive_for":"120s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();

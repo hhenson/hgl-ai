@@ -737,6 +737,41 @@ fn gate_retries_before_fail_fast_and_keeps_both_logs() {
     }
 }
 
+/// hgl-ai#3009
+#[test]
+fn a_retry_that_cannot_start_leaves_the_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut build = Build::new(&[("unit", &[])]);
+    build.opts.gate = true;
+    let first = AtomicBool::new(true);
+    let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+        if first.swap(false, Ordering::SeqCst) {
+            std::fs::write(log, "error: first").unwrap();
+            return StepRun {
+                exit: Some(1),
+                ..Default::default()
+            };
+        }
+        StepRun {
+            error: Some("cap could not start command".into()),
+            ..Default::default()
+        }
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert!(!first.load(Ordering::SeqCst));
+    assert_eq!(s.status, BuildStatus::Fail);
+    let unit = &s.steps[0];
+    assert_eq!((unit.status, unit.exit), (StepStatus::Fail, Some(1)));
+    assert_eq!(
+        unit.reason.as_deref(),
+        Some("the retry could not start: cap could not start command")
+    );
+    assert!(unit.first_attempt.is_none() && !unit.flaky);
+    assert_eq!(s.errors_total, 1);
+    let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+    assert_eq!(log, b"error: first");
+}
+
 #[test]
 fn replay_matching_tree_platform_and_step_outcomes() {
     use std::sync::atomic::{AtomicUsize, Ordering};

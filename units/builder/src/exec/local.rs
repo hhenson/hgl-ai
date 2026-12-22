@@ -1503,8 +1503,8 @@ impl Executor for Local {
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
-    fn fetch_main(&self, src: &str, repo: &str) -> Result<(), HostError> {
-        self.fetch_tree_main(Path::new(src), repo)
+    fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
+        self.fetch_tree_main(Path::new(src), repo, cancel)
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
@@ -1754,7 +1754,7 @@ cargo fetch --offline --locked --target "$host""#;
         let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
         let mut out = Vec::new();
-        let mut total = 0u64;
+        let mut total = target.kept_bytes();
         for p in patterns {
             let p = expand_vars(p, env);
             let full = if Path::new(&p).is_absolute() {
@@ -1807,9 +1807,15 @@ cargo fetch --offline --locked --target "$host""#;
                 if !target.seen.insert((dir.join(&n), version)) {
                     continue;
                 }
-                let budget = ARTIFACT_LIMIT - total;
+                let to = dest.join(&n);
+                let budget = ARTIFACT_LIMIT.saturating_sub(total);
+                let count = out.len() + target.kept.len();
                 // The copy limit must not truncate the first attempt's inventory.
-                if out.len() >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
+                if count >= ARTIFACT_FILES
+                    || !meta.is_file()
+                    || meta.len() > budget
+                    || target.keeps(&to)
+                {
                     continue;
                 }
                 if std::fs::create_dir_all(dest).is_err() {
@@ -1823,7 +1829,6 @@ cargo fetch --offline --locked --target "$host""#;
                 let Ok(bytes) = std::io::copy(&mut file.take(budget + 1), &mut tmp) else {
                     continue;
                 };
-                let to = dest.join(&n);
                 use std::os::unix::fs::PermissionsExt;
                 let permissions =
                     std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
@@ -2009,6 +2014,13 @@ cargo fetch --offline --locked --target "$host""#;
         // Every writable root of this generation is a directory of the lane's own before
         // anything is made in it (hgl-ai#778 r3 7180 F4).
         self.own_roots()?;
+        // What a crash cut off while it was published. An outgoing builder that still
+        // runs a command may publish too: then a later start removes them.
+        if survey.live == 0
+            && let Err(e) = super::source::drop_partials(&self.sources_dir().join("archives"))
+        {
+            tracing::warn!("removing partial source archives: {e}");
+        }
         if let Some(cache) = hgraph_sdk::Cache::configured(self)
             && let Err(e) = cache.startup()
         {
@@ -2533,6 +2545,54 @@ mod tests {
         .unwrap();
         assert!(local.take_over(&Cancel::default()).unwrap().replaced);
         assert_eq!(local.generation(), Some(3));
+    }
+
+    /// hgl-ai#3017
+    #[test]
+    fn a_kept_root_loses_the_archives_that_a_crash_cut_off() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        let archives = root.join("sources.1/archives");
+        // The first start has no archive directory yet.
+        assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
+        std::fs::create_dir_all(archives.join(".partial-dir")).unwrap();
+        let sum = "0".repeat(64);
+        let partial = format!(".partial-{sum}-1-0");
+        let outside = fixture.path().join("outside");
+        for file in [
+            &archives.join(&partial),
+            &archives.join(&sum),
+            &archives.join("notes"),
+            &outside,
+        ] {
+            std::fs::write(file, b"archive").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, archives.join(".partial-link")).unwrap();
+        let names = || {
+            let entries = std::fs::read_dir(&archives).unwrap();
+            entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let all = names();
+
+        // An outgoing builder may still publish.
+        let records = crate::exec::record::Records::new(root.join("records"));
+        let live = records
+            .create(record("00112233445566778899aabbccddeeff", &[&root]))
+            .unwrap();
+        assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
+        assert_eq!(names(), all);
+        live.remove().unwrap();
+
+        assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
+        let mut kept = all;
+        assert!(kept.remove(&partial));
+        assert_eq!(names(), kept);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"archive");
     }
 
     /// BUILD-19: cleanup removes this generation's job directories and older generations

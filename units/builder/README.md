@@ -40,10 +40,21 @@ the key and never its value.
 | --- | --- | --- | --- |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
+| `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `cap_grace` | `25s` | 21 s to 5 min | for a former builder's cap to end its command after a TERM, at a start |
 | `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
 | `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
+
+A start takes over each pending build record of its host by writing its
+owner revision (`owner`) in it. After that a former builder of the host
+cannot write the record. A build that the former builder still accepts goes
+to the new one, woken by `doc.builder.late.<host>`. The former builder
+accepts it only once that wake is written. The same wake has the new one
+free each checkout that tree still lists for an ended build, as does every
+start. A successor on another machine cannot see such a checkout, so the
+former builder also tries again every `waits.kept_retry`. Its stop waits for
+that, except where a command may still write there.
 
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
