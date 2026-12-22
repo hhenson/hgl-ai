@@ -1316,24 +1316,128 @@ async fn a_new_lease_length_acts_on_the_running_lander_and_is_shown() -> Result<
         let until = lease["until"].as_str().and_then(|t| t.parse::<Time>().ok());
         until.is_some_and(|t| t - fleet.clock.now() == chrono::Duration::seconds(most))
     };
-    let shown = async || {
-        let health = Draft::new("req.lander.health", json!({}));
-        let until = fleet.clock.now() + seconds(300);
-        let answer = fleet.hub("operator").request(health, until).await?;
-        let Answer::Reply(m) = answer else {
-            panic!("no health")
-        };
-        Ok::<_, anyhow::Error>(m.body.to_string())
-    };
     until(&lander, &hub, |hub| held(hub, 120)).await;
-    assert!(shown().await?.contains("demo holds a lease of 120 s"));
+    assert!(
+        health(&fleet)
+            .await?
+            .contains("demo holds a lease of 120 s")
+    );
     fleet.figures("lease_seconds=300")?;
     // The new figure is configured, and this lease is still the old one.
-    let health = shown().await?;
-    assert!(health.contains("lease_seconds 300") && health.contains("a lease of 120 s"));
+    let now = health(&fleet).await?;
+    assert!(now.contains("lease_seconds 300") && now.contains("a lease of 120 s"));
     fleet.clock.advance(seconds(40));
     until(&lander, &hub, |hub| held(hub, 300)).await;
-    assert!(shown().await?.contains("demo holds a lease of 300 s"));
+    assert!(
+        health(&fleet)
+            .await?
+            .contains("demo holds a lease of 300 s")
+    );
+    running.stop().await?;
+    Ok(())
+}
+
+async fn health(fleet: &Fleet) -> Result<String> {
+    let health = Draft::new("req.lander.health", json!({}));
+    let until = fleet.clock.now() + seconds(300);
+    let answer = fleet.hub("operator").request(health, until).await?;
+    let Answer::Reply(m) = answer else {
+        anyhow::bail!("no health")
+    };
+    Ok(m.body.to_string())
+}
+
+const REMADE: &str = "EVT was made again at";
+
+/// The ask lacks one fact. The EVT made again gives it at the very next
+/// place, so by the places alone the evidence would be complete.
+#[tokio::test]
+async fn nothing_lands_on_an_evt_made_again() -> Result<()> {
+    for restarted in [false, true] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        let mut facts = fleet.facts().await?;
+        let last = facts.pop().unwrap();
+        fleet.publish(&facts).await?;
+        let (mut lander, mut running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        until(&lander, &hub, |hub| !stated(hub, STATUS).is_empty()).await;
+        let through = fleet.hub("lander").events_tail().await?.seq;
+        hub.until(|hub| {
+            let mut w = hub.writes().into_iter();
+            w.any(|w| w.name == "doc.lander.evidence" && w.value["through"] == through)
+        })
+        .await;
+        assert!(!health(&fleet).await?.contains(REMADE));
+
+        let remake = async || {
+            hub.remake_stream("EVT");
+            for _ in 0..through {
+                let filler = Draft::new("evt.forge.comment", json!({}));
+                fleet.hub("forge").publish(filler).await?;
+            }
+            let forge = fleet.hub(&last.env.sender);
+            forge.publish(jetstream::draft(&last)).await
+        };
+        if restarted {
+            running.stop().await?;
+            remake().await?;
+            // The lease of the one that stopped ends.
+            fleet.clock.advance(seconds(600));
+            (lander, running) = fleet.start(fleet.site()).await?;
+        } else {
+            remake().await?;
+        }
+        let shown = health(&fleet).await?;
+        assert!(shown.contains(REMADE), "{shown}");
+        for _ in 0..2 {
+            tokio::select! {
+                biased;
+                () = idle.notified() => {}
+                () = hub.until(|h| !stated(h, GATE).is_empty()) => panic!("a gate"),
+                ended = lander.work() => panic!("{ended:?}"),
+            }
+            fleet.clock.advance(seconds(RETRY));
+        }
+        // The remake took what was stated before. Nothing was judged since.
+        for kind in [STATUS, GATE, REFUSED, LANDED] {
+            assert!(stated(&hub, kind).is_empty(), "{kind}");
+        }
+        assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The last judgement reads the tail after the attempt is saved.
+#[tokio::test]
+async fn an_evt_made_again_after_the_attempt_was_saved_stops_the_push() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        loop {
+            let written = hub.gate(&format!("wrote:{KEY}"));
+            written.reached().await;
+            let done = saved(&hub);
+            if done {
+                hub.remake_stream("EVT");
+            }
+            written.open();
+            if done {
+                return idle.notified().await;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = act => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    assert!(health(&fleet).await?.contains(REMADE));
     running.stop().await?;
     Ok(())
 }

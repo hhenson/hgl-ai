@@ -177,8 +177,14 @@ async fn settle(journal: &mut Journal, remotes: &Remotes) -> Result<()> {
 impl Lander {
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
+        let history = History::load(hub.clone()).await?;
+        // It runs all the same: the health check says so too, and a push made
+        // before can still be settled.
+        if let Err(why) = crate::history::same_evt(hub.as_ref(), history.made()).await {
+            tracing::error!(why = %redact(&why.to_string()), "evidence not confirmed");
+        }
         Ok(Arc::new(Self {
-            history: Mutex::new(History::load(hub.clone()).await?),
+            history: Mutex::new(history),
             // Envelopes carry whole seconds.
             started: Time::from_timestamp(hub.clock().now().timestamp(), 0).context("no time")?,
             hub,
@@ -649,6 +655,7 @@ impl Lander {
         place: (usize, usize),
         gating: &mut bool,
     ) -> Result<Next> {
+        self.same_evt().await?;
         let target = Target {
             repo: &ask.repo,
             issue: ask.task(),
@@ -728,11 +735,20 @@ impl Lander {
             .await
     }
 
+    /// The copy of the events is of the EVT that the hub has now.
+    async fn same_evt(&self) -> Result<()> {
+        let made = self.history.lock().await.made();
+        crate::history::same_evt(self.hub.as_ref(), made).await
+    }
+
+    /// The place of the status bounds what a judgement rests on. In an EVT
+    /// made again it would be a low one, with nothing left to read before it.
     async fn tell(&self, ask: &LandAsk, body: &Value) -> Result<u64> {
         let event = Draft::new("evt.lander.status", body.clone())
             .id(format!("status-{}", hub::new_id()))
             .about(ask.about());
         let place = self.hub.publish(event).await?.place.seq;
+        self.same_evt().await?;
         self.tail.fetch_max(place, Ordering::Relaxed);
         Ok(place)
     }
@@ -1099,8 +1115,23 @@ fn over(ask: &LandAsk, view: &View, task: Option<u64>) -> Option<anyhow::Error> 
 
 /// Whether every place so far was read. The tail has no reader yet (#2649):
 /// the lander's own newest event and the next place stand for it.
-async fn caught_up(hub: &dyn Hub, history: (u64, Option<(u64, u64)>), tail: u64) -> Check {
-    let (read, missing) = history;
+async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<(u64, u64)>), tail: u64) -> Check {
+    let (made, read, missing) = history;
+    if let Err(e) = crate::history::same_evt(hub, made).await {
+        let why = redact(&e.to_string());
+        return match e.is::<crate::history::Remade>() {
+            true => Check::fail(
+                "evidence",
+                why,
+                "ask the architect (hgl-ai#3257). Do not reset or edit the evidence by hand",
+            ),
+            false => Check::warn(
+                "evidence",
+                format!("not known whether EVT is still the same: {why}"),
+                "see that the hub answers",
+            ),
+        };
+    }
     let through = format!("read through EVT {read}");
     if let Some((a, b)) = missing {
         return Check::fail(
@@ -1141,7 +1172,8 @@ impl Unit for Front {
         }];
         let history = {
             let history = lander.history.lock().await;
-            (history.through(), history.missing().first().copied())
+            let missing = history.missing().first().copied();
+            (history.made(), history.through(), missing)
         };
         let tail = lander.tail.load(Ordering::Relaxed);
         checks.push(caught_up(lander.hub.as_ref(), history, tail).await);

@@ -45,7 +45,11 @@ if its reason has gone, and the ask cannot land. What can still change
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
 delivered stops every landing and fails the health check until `unskip`
-delivers it. A page or fact lost after it was saved stops the lander's start.
+delivers it. The copy also keeps the time when the hub made `EVT`, saved before
+the first event is taken. It is compared at each start, before each judgement
+and at each reading of the tail. If `EVT` was made again, nothing lands and
+`evidence` fails until the way out of #3257 exists: do not reset the copy by
+hand. A page or fact lost after it was saved stops the lander's start.
 The health check `evidence` is ok only when the next place is empty and an own
 event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail

@@ -7,7 +7,7 @@ use crate::{
     risk::{Issues, short},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, hub};
+use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -81,8 +81,11 @@ pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
         .any(|(r, n)| r.as_deref().is_none_or(|r| r == repo) && (*n == issue || *n == pr))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Head {
+    /// When the hub made the EVT that every place here is of. It is asked
+    /// for and saved before the first event is taken, and never changed.
+    made: Time,
     /// Every place up to here was delivered or is in `missing`.
     through: u64,
     /// Places passed without a delivery, as inclusive ranges.
@@ -95,6 +98,16 @@ struct Head {
 }
 
 impl Head {
+    fn new(made: Time) -> Self {
+        Self {
+            made,
+            through: 0,
+            missing: Vec::new(),
+            pages: Vec::new(),
+            facts: 0,
+        }
+    }
+
     fn fill(&mut self, seq: u64) {
         self.missing = std::mem::take(&mut self.missing)
             .into_iter()
@@ -114,10 +127,42 @@ impl Head {
     }
 }
 
+/// EVT was deleted and made again since the copy was begun. Its places start
+/// again, so the copy says nothing about them.
+#[derive(Debug)]
+pub struct Remade {
+    saved: Time,
+    now: Time,
+}
+
+impl std::fmt::Display for Remade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { saved, now } = self;
+        write!(
+            f,
+            "EVT was made again at {now:?}, the evidence is of the one made at {saved:?}: \
+             nothing lands"
+        )
+    }
+}
+
+impl std::error::Error for Remade {}
+
+async fn evt_made(hub: &dyn Hub) -> Result<Time, HubError> {
+    Ok(hub.stream_state("evt.>").await?.created)
+}
+
+/// Whether EVT is still the one made at `saved`: a [Remade] if it is not.
+pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
+    let now = evt_made(hub).await?;
+    ensure!(now == saved, Remade { saved, now });
+    Ok(())
+}
+
 pub struct History {
     hub: Arc<dyn Hub>,
     head: Head,
-    head_revision: Option<Revision>,
+    head_revision: Revision,
     page_revision: Option<Revision>,
     page: Vec<Value>,
     facts: BTreeMap<u64, Message>,
@@ -132,13 +177,21 @@ impl History {
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
     pub async fn load(hub: Arc<dyn Hub>) -> Result<Self> {
-        let (head, head_revision) = match hub.doc_get(HEAD).await? {
-            Some(doc) => (
-                serde_json::from_value(doc.value).context("invalid evidence head")?,
-                Some(doc.revision),
-            ),
-            None => (Head::default(), None),
+        let saved = match hub.doc_get(HEAD).await? {
+            None => {
+                let head = json!(Head::new(evt_made(hub.as_ref()).await?));
+                match hub.doc_create(HEAD, head).await {
+                    // Another instance was first.
+                    Ok(_) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                hub.doc_get(HEAD).await?
+            }
+            saved => saved,
         };
+        let saved = saved.context("lost evidence head")?;
+        let head: Head = serde_json::from_value(saved.value).context("invalid evidence head")?;
+        let head_revision = saved.revision;
         let mut history = Self {
             hub: hub.clone(),
             head,
@@ -244,10 +297,15 @@ impl History {
         Ok(false)
     }
 
+    /// When the EVT that this is a copy of was made.
+    pub fn made(&self) -> Time {
+        self.head.made
+    }
+
     async fn save_head(&mut self, head: Head) -> Result<()> {
         let value = serde_json::to_value(&head)?;
-        let revision = write(self.hub.as_ref(), HEAD, value, self.head_revision).await?;
-        self.head_revision = Some(revision);
+        let at = Some(self.head_revision);
+        self.head_revision = write(self.hub.as_ref(), HEAD, value, at).await?;
         self.head = head;
         Ok(())
     }

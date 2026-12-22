@@ -210,3 +210,43 @@ async fn a_lost_page_or_fact_is_an_error_and_never_a_passed_place() {
         assert!(e.to_string().starts_with("lost evidence"), "{e}");
     }
 }
+
+#[tokio::test]
+async fn the_time_evt_was_made_is_saved_before_the_first_event_and_kept() {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let made = own.stream_state("evt.>").await.unwrap().created;
+    assert_eq!(load(&hub).await.made(), made);
+    let saved = own.doc_get(HEAD).await.unwrap().unwrap();
+    assert_eq!(saved.value["through"], 0);
+    same_evt(&own, made).await.unwrap();
+
+    hub.remake_stream("EVT");
+    let mut h = load(&hub).await;
+    let m = event(&hub, "evt.forge.pr", 1).await;
+    h.take(&m, BIG).await.unwrap();
+    for h in [&h, &load(&hub).await] {
+        assert_eq!(h.made(), made);
+        let e = same_evt(&own, h.made()).await.unwrap_err();
+        assert!(e.is::<Remade>(), "{e}");
+    }
+
+    let doc = own.doc_get(HEAD).await.unwrap().unwrap();
+    let mut value = doc.value;
+    value.as_object_mut().unwrap().remove("made");
+    own.doc_update(HEAD, value, doc.revision).await.unwrap();
+    assert!(History::load(Arc::new(own)).await.is_err());
+}
+
+#[tokio::test]
+async fn two_first_starts_agree_on_one_time() {
+    let (hub, _) = MemoryHub::scripted();
+    let (first, second) = tokio::join!(load(&hub), load(&hub));
+    assert_eq!(first.head, second.head);
+    // An unread time is an error, and nothing is saved without it.
+    let (hub, _) = MemoryHub::scripted();
+    hub.cut("stream:EVT", 0);
+    let own = hub.connect("lander");
+    assert!(History::load(Arc::new(own)).await.is_err());
+    assert!(hub.writes().is_empty());
+}

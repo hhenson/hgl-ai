@@ -10,8 +10,9 @@ async fn evidence_is_ok_only_where_it_is_known_to_reach_the_newest_place() -> Re
         forge.publish(event).await?;
     }
     let own = hub.connect("lander");
+    let made = own.stream_state("evt.>").await?.created;
     let check = async |through, missing, tail| {
-        let check = caught_up(&own, (through, missing), tail).await;
+        let check = caught_up(&own, (made, through, missing), tail).await;
         serde_json::to_value(check).unwrap().to_string()
     };
     let ok = check(3, None, 3).await;
@@ -27,5 +28,11 @@ async fn evidence_is_ok_only_where_it_is_known_to_reach_the_newest_place() -> Re
         assert!(said.contains(why), "{said}");
         assert!(!said.contains("\"ok\""), "{said}");
     }
+    hub.cut("stream:EVT", 0);
+    let unread = check(3, None, 3).await;
+    assert!(unread.contains("not known whether"), "{unread}");
+    hub.remake_stream("EVT");
+    let remade = check(3, None, 3).await;
+    assert!(remade.contains("\"fail\"") && remade.contains("made again"));
     Ok(())
 }
