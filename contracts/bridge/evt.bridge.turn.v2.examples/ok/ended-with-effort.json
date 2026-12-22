@@ -1,0 +1,54 @@
+{
+  "env": {
+    "id": "evt-0482-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 2,
+    "time": "20261219T114430Z",
+    "sender": "bridge.host-b",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "phase": "ended",
+    "id": "20261219T113430Z-host-b-review-final-demo-12-2-2",
+    "host": "host-b",
+    "seat": {
+      "kind": "worker",
+      "role": "review-final",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "reviewer",
+    "runtime": "codex",
+    "family": "gpt",
+    "model": "gpt-6.2-sol",
+    "effort": "xhigh",
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+    },
+    "started_at": "20261219T113430Z",
+    "ended_at": "20261219T114430Z",
+    "duration_ms": 600000,
+    "outcome": "clean",
+    "notes": [
+      {
+        "id": "note-0483-7c1e",
+        "seq": 116240,
+        "kind": "review",
+        "from": "coordinator"
+      }
+    ],
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "binding": 2,
+    "account": "codex-b",
+    "can_write": false
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "issue-31-edit",
+    "kind": "evt.forge.issue",
+    "v": 1,
+    "time": "20261219T094000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo"
+    }
+  },
+  "body": {
+    "kind": "issue-edited",
+    "number": 31,
+    "title": "Raw terminal log",
+    "at": "2026-12-19T09:40:00Z",
+    "revision": {
+      "updated_at": "2026-12-19T09:40:00Z",
+      "fingerprint": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    "wire_cut": {
+      "prefix": "\u0001\u0002 log with control characters \u0001\u0002",
+      "original_bytes": 262144
+    }
+  }
+}

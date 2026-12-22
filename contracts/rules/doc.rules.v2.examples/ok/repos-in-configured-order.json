@@ -1,0 +1,11 @@
+{
+  "repos": [
+    "hgl_spec",
+    "hgl-ai",
+    "hgl_core",
+    "hgl-compiler"
+  ],
+  "queue_priority": [
+    "hgl_core"
+  ]
+}

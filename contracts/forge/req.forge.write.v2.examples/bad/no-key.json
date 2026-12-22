@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "fw-20261218-202",
+    "kind": "req.forge.write",
+    "v": 2,
+    "time": "20261218T170000Z",
+    "sender": "bridge.build-1",
+    "seat": "impl-1",
+    "role": "implementor",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.bridge.build-1.fw-20261218-202"
+  },
+  "body": {
+    "op": "post_comment",
+    "repo": "hgl-ai",
+    "number": 2385,
+    "body": "Validation: the contracts' examples, local."
+  }
+}
