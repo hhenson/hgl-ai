@@ -1,31 +1,63 @@
 //! Redaction for diagnostics and model evidence.
 
 use regex::Regex;
+use std::ops::Range;
 use std::sync::LazyLock;
 
-static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
-        r"|(?i:\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
-        r"|(?i:\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,})",
-        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
-        // A name can have a prefix, as in DB_PASSWORD. `seed` takes none: a
-        // reader needs a test's random_seed (hgl-ai#2982).
-        r"|(?i:\b(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key",
-        r"|(?:access[_-]?)?token|secret(?:[_-]access[_-]key)?)|seed)",
-        r#"["']?[ \t]*[:=][ \t]*)"#,
+/// One sensitive shape each: credentials, then home paths.
+const SHAPES: [&str; 8] = [
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+    r"\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,}",
+    r"\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,}",
+    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
+    // A name may have a prefix, as an environment variable has. `seed` takes none:
+    // a failing test's `random_seed=42` is evidence. After such a name a Bearer
+    // value is masked at any length, and so is the value of a second name.
+    concat!(
+        r"(?:\b(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key|(?:access[_-]?)?token",
+        r#"|secret(?:[_-]access[_-]key)?)|seed)["']?[ \t]*[:=][ \t]*(?:Bearer[ \t]+)?)+"#,
         r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
-        r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
-        r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#,
-        r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
-    ))
-    .expect("credential patterns")
+    ),
+    r"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,}",
+    r"\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@",
+    r#"(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+"#,
+];
+
+static SENSITIVE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let shape = |s: &&str| Regex::new(&format!("(?is){s}")).expect("sensitive pattern");
+    SHAPES.iter().map(shape).collect()
 });
+
+/// The byte ranges of `SHAPES` in `s`, in order. Each shape is looked for in the whole
+/// text and ranges that overlap become one, so a name assignment that ends inside a
+/// longer secret does not leave the rest of it readable (hgl-ai#3460).
+fn spans(s: &str) -> Vec<Range<usize>> {
+    let found = SENSITIVE.iter().flat_map(|shape| shape.find_iter(s));
+    let mut found: Vec<_> = found.map(|m| m.range()).collect();
+    found.sort_unstable_by_key(|m| m.start);
+    let mut spans: Vec<Range<usize>> = Vec::with_capacity(found.len());
+    for m in found {
+        match spans.last_mut() {
+            Some(last) if m.start < last.end => last.end = last.end.max(m.end),
+            _ => spans.push(m),
+        }
+    }
+    spans
+}
 
 /// Mask known credential shapes and local home paths.
 pub fn redact(s: &str) -> String {
-    SENSITIVE.replace_all(s, "[redacted]").into_owned()
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    for span in spans(s) {
+        out.push_str(&s[at..span.start]);
+        out.push_str("[redacted]");
+        at = span.end;
+    }
+    out.push_str(&s[at..]);
+    out
 }
+
 /// Characters a rendered line shows only escaped: Unicode other (control,
 /// format, surrogate, private, unassigned), marks and separators but the space.
 /// The regex crate's tables are pinned by `Cargo.lock`, so the set does not
@@ -105,34 +137,23 @@ pub fn bound(mut escaped: String, max_bytes: usize) -> String {
 mod tests {
     use super::*;
 
-    // The rows of hgl-ai#2982.
+    /// The case list of hgl-ai#2982 and hgl-ai#3460. The units that mask keep this file
+    /// the same.
+    fn cases() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/fixtures/redaction.json")).unwrap()
+    }
+
     #[test]
-    fn a_secret_is_masked_under_a_prefixed_name() {
-        for secret in [
-            "token=abc123",
-            "my-token=abc",
-            "GITHUB_TOKEN=abc123",
-            "DB_PASSWORD=hunter2",
-            "HUB_SECRET: hunter2",
-            "client_secret=xyz",
-            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG",
-            "GITHUB_TOKEN=ghp_abcdefghijklmnop1234",
-            "__TOKEN=x1",
-            "A_B_API_KEY='x y'",
-            "seed=42",
-        ] {
-            assert_eq!(redact(secret), "[redacted]");
-            let inside = redact(&format!("env {secret}, then more"));
-            assert_eq!(inside, "env [redacted], then more");
+    fn the_shared_cases_are_masked() {
+        let text = |case: &serde_json::Value, key: &str| case[key].as_str().unwrap().to_owned();
+        for case in cases()["inline"].as_array().unwrap() {
+            let (raw, masked) = (text(case, "text"), text(case, "masked"));
+            assert_eq!(redact(&raw), masked, "{raw}");
+            let line = redact(&format!("env: A=1 {raw}\nB=2, end"));
+            assert_eq!(line, format!("env: A=1 {masked}\nB=2, end"));
         }
-        assert_eq!(redact(r#"{"client_secret": "xyz"}"#), r#"{"[redacted]}"#);
-        for plain in [
-            "random_seed=42",
-            "tokens=5",
-            "mytoken=5",
-            "DB_PASSWORD_FILE=/run/x",
-        ] {
-            assert_eq!(redact(plain), plain);
+        for case in cases()["whole"].as_array().unwrap() {
+            assert_eq!(redact(&text(case, "text")), text(case, "masked"));
         }
     }
 
