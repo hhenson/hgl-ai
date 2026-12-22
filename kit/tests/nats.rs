@@ -694,8 +694,9 @@ async fn a_request_whose_reply_cannot_be_stored_now_is_kept() {
         f.clock.advance(chrono::Duration::seconds(31));
     });
     assert_eq!(none, Answer::NoAnswer { id: "large".into() });
-    assert_eq!(kept().await, 0);
+    // Its status comes before its acknowledgement, which the stop waits for.
     service.stop().await.unwrap();
+    assert_eq!(kept().await, 0);
 }
 
 /// A document that the hub could not make is not refused: the hub is away, whether the
