@@ -11,9 +11,13 @@ fn worker_seat(role: &str, repo: &str) -> Value {
 }
 
 fn finished(p: &Player) -> Vec<Value> {
-    let (examples, _) = p.contracts.examples(RECORD).unwrap();
-    // The first version has control seats only: a direct ask and two builds.
     let (first, _) = p.contracts.examples("doc.tester.run.v1").unwrap();
+    // The second version keeps copies of the first one's runs: take each run once.
+    let copied: Vec<Value> = first.iter().map(|e| e.value["id"].clone()).collect();
+    let (mut second, _) = p.contracts.examples(RECORD).unwrap();
+    second.retain(|e| !copied.contains(&e.value["id"]));
+    assert!(!second.is_empty());
+    // The first version has control seats only: a direct ask and two builds.
     let first = first.into_iter().filter(|e| {
         [
             "custom-failed-kept",
@@ -24,7 +28,7 @@ fn finished(p: &Player) -> Vec<Value> {
         .any(|name| e.file.file_stem().unwrap() == *name)
     });
     first
-        .chain(examples)
+        .chain(second)
         .map(|e| {
             let mut r = e.value;
             r["host"] = "test-a".into();
