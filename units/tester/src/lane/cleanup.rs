@@ -16,12 +16,18 @@ const REMOVE_OPEN: usize = 32;
 
 /// Remove `root` whole. One that is missing is no failure.
 pub(crate) fn task(root: &Path) -> Result<()> {
+    task_except(root, &[])
+}
+
+/// Remove what is in `root`, but for the entries `keep`. Without any of them
+/// `root` goes too.
+pub(super) fn task_except(root: &Path, keep: &[String]) -> Result<()> {
     let parent = open(
         root.parent().unwrap(),
         OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    remove(&parent, root.file_name().unwrap())
+    remove(&parent, root.file_name().unwrap(), keep)
 }
 
 /// The primary checkout and runs directory belong to tree. Never chmod
@@ -38,12 +44,12 @@ pub(super) fn legacy(primary: &Path, ids: &[String]) -> Result<()> {
         other => other?,
     };
     for id in ids {
-        remove(&runs, OsStr::new(id))?;
+        remove(&runs, OsStr::new(id), &[])?;
     }
     Ok(())
 }
 
-fn remove(parent: &impl AsFd, name: &OsStr) -> Result<()> {
+fn remove(parent: &impl AsFd, name: &OsStr, keep: &[String]) -> Result<()> {
     let name = CString::new(name.as_bytes()).map_err(|_| Errno::INVAL)?;
     let st = match statat(parent, &name, AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => return Ok(()),
@@ -55,8 +61,13 @@ fn remove(parent: &impl AsFd, name: &OsStr) -> Result<()> {
     let top = open_owned(parent, &name, &st)?;
     let mut moved = 0;
     loop {
-        let names = dir_names(&top)?;
+        let mut names = dir_names(&top)?;
+        let all = names.len();
+        names.retain(|n| !keep.iter().any(|k| k.as_bytes() == n.to_bytes()));
         if names.is_empty() {
+            if all > 0 {
+                return Ok(());
+            }
             break;
         }
         for child in names {

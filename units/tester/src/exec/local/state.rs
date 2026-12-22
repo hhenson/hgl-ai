@@ -7,7 +7,7 @@ use crate::{
     lane::cleanup,
 };
 use std::{
-    collections::{BTreeMap, btree_map::Entry as MapEntry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry as MapEntry},
     fs,
     io::{Error, ErrorKind, Result},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -37,8 +37,9 @@ type Tree = BTreeMap<PathBuf, Entry>;
 /// What a finished step changed, still in its own workspace.
 struct Changes {
     root: PathBuf,
-    before: Tree,
     written: Tree,
+    /// The directories of `written` that the step found, and did not make.
+    found: BTreeSet<PathBuf>,
     /// Only the top of each removed tree.
     removed: Vec<PathBuf>,
 }
@@ -101,7 +102,7 @@ impl States {
             plan.replay(name, changes)?;
         }
         plan.write(root, cancel)?;
-        scan(root, true)
+        scan(root, Access::Restored)
     }
 
     /// The step has ended. Keep its changes if another step builds on them.
@@ -125,7 +126,7 @@ impl States {
 
 impl Changes {
     fn new(root: &Path, before: Tree) -> Result<Self> {
-        let after = scan(root, false)?;
+        let after = scan(root, Access::Opened)?;
         let removed = before
             .keys()
             .filter(|p| !after.contains_key(*p) && parent(&after, p) == Parent::Dir)
@@ -142,10 +143,16 @@ impl Changes {
                 chmod(&root.join(path), entry.mode | 0o400)?;
             }
         }
+        let is_dir = |tree: &Tree, p| tree.get(p).is_some_and(|e: &Entry| e.kind == Kind::Dir);
+        let found = written
+            .keys()
+            .filter(|p| is_dir(&written, *p) && is_dir(&before, *p))
+            .cloned()
+            .collect();
         Ok(Self {
             root: root.to_owned(),
-            before,
             written,
+            found,
             removed,
         })
     }
@@ -158,17 +165,18 @@ enum Parent {
     Missing,
 }
 
-/// What `tree` has above `path`. The workspace itself is a directory.
+/// What `tree` has above `path`: `Other` if any part of the way there is no
+/// directory. The workspace itself is one.
 fn parent(tree: &Tree, path: &Path) -> Parent {
-    match path.parent() {
-        None => Parent::Missing,
-        Some(p) if p.as_os_str().is_empty() => Parent::Dir,
-        Some(p) => match tree.get(p) {
-            Some(e) if e.kind == Kind::Dir => Parent::Dir,
-            Some(_) => Parent::Other,
-            None => Parent::Missing,
-        },
+    let mut found = Parent::Dir;
+    for above in path.ancestors().skip(1) {
+        match tree.get(above) {
+            Some(e) if e.kind != Kind::Dir => return Parent::Other,
+            None if !above.as_os_str().is_empty() => found = Parent::Missing,
+            _ => {}
+        }
     }
+    found
 }
 
 /// The whole content of a new workspace, settled before any of it is written.
@@ -190,7 +198,7 @@ impl Plan {
         let kind = Kind::Dir;
         self.sources.push((from.to_owned(), name));
         self.put(PathBuf::from(name), Entry { kind, mode });
-        for (path, entry) in scan(from, true)? {
+        for (path, entry) in scan(from, Access::ReadOnly)? {
             self.put(Path::new(name).join(path), entry);
         }
         Ok(())
@@ -227,11 +235,11 @@ impl Plan {
             self.remove(path);
         }
         for (path, entry) in &changes.written {
-            let is_dir = |tree: &Tree| tree.get(path).is_some_and(|e| e.kind == Kind::Dir);
             let dir = entry.kind == Kind::Dir;
             // A step that only changed a directory's mode does not make it.
-            let kept = dir && is_dir(&changes.before) && !is_dir(&self.tree);
-            if kept || parent(&self.tree, path) != Parent::Dir {
+            let gone = changes.found.contains(path)
+                && self.tree.get(path).is_none_or(|e| e.kind != Kind::Dir);
+            if gone || parent(&self.tree, path) != Parent::Dir {
                 return Err(conflict(path));
             }
             if !dir {
@@ -301,9 +309,19 @@ fn chmod(path: &Path, mode: u32) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-/// Every directory, link and file below `root`, parents first. A directory
-/// closed to its owner is opened to read it, and closed again if `restore`.
-fn scan(root: &Path, restore: bool) -> Result<Tree> {
+/// What a scan may do to a directory that is closed to its owner.
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    /// Nothing: others read the same files at the same time.
+    ReadOnly,
+    /// Open it, and close it again at the end.
+    Restored,
+    /// Open it for good.
+    Opened,
+}
+
+/// Every directory, link and file below `root`, parents first.
+fn scan(root: &Path, access: Access) -> Result<Tree> {
     let mut tree = Tree::new();
     let mut dirs = vec![PathBuf::new()];
     let mut opened = Vec::new();
@@ -314,8 +332,8 @@ fn scan(root: &Path, restore: bool) -> Result<Tree> {
             let meta = entry.metadata()?;
             let mode = meta.mode() & 0o7777;
             let kind = if meta.is_dir() {
-                if mode & 0o700 != 0o700 {
-                    chmod(&entry.path(), mode | 0o700)?;
+                if access != Access::ReadOnly && mode & 0o500 != 0o500 {
+                    chmod(&entry.path(), mode | 0o500)?;
                     opened.push((entry.path(), mode));
                 }
                 dirs.push(path.clone());
@@ -336,7 +354,7 @@ fn scan(root: &Path, restore: bool) -> Result<Tree> {
             tree.insert(path, Entry { kind, mode });
         }
     }
-    if restore {
+    if access == Access::Restored {
         for (dir, mode) in opened.iter().rev() {
             chmod(dir, *mode)?;
         }
@@ -504,8 +522,10 @@ mod tests {
     fn no_change_is_replayed_through_a_link_of_another_prerequisite() {
         let run = Run::new();
         let outside = run.dir.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        for name in ["one", "two"] {
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::create_dir(Path::new(&run.ws.src).join("data/sub")).unwrap();
+        fs::write(Path::new(&run.ws.src).join("data/sub/three"), "packed").unwrap();
+        for name in ["one", "two", "sub/three"] {
             fs::write(outside.join(name), "outside").unwrap();
         }
         let a = run.attempt(0, "link", &[]);
@@ -513,10 +533,13 @@ mod tests {
         symlink(&outside, Path::new(&a.src).join("data")).unwrap();
         run.states.settle("link", true);
         type Change = fn(&Path);
-        let changes: [(&str, Change); 4] = [
+        let changes: [(&str, Change); 5] = [
             ("write", |data| fs::write(data.join("one"), "b").unwrap()),
             ("add", |data| fs::write(data.join("new"), "b").unwrap()),
             ("remove", |data| fs::remove_file(data.join("two")).unwrap()),
+            ("remove-below", |data| {
+                fs::remove_file(data.join("sub/three")).unwrap();
+            }),
             ("chmod", |data| chmod(data, 0o711).unwrap()),
         ];
         for (index, (name, change)) in changes.into_iter().enumerate() {
@@ -529,16 +552,35 @@ mod tests {
                 .unwrap_err();
             assert!(e.to_string().contains(name), "{e}");
         }
-        for name in ["one", "two"] {
+        for name in ["one", "two", "sub/three"] {
             let kept = fs::read_to_string(outside.join(name)).unwrap();
             assert_eq!(kept, "outside");
         }
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 3);
         // Alone, or as the later change, the link itself is a valid state.
         for after in [&["link"][..], &["write", "link"]] {
             let c = run.attempt(9, "c", after);
             let data = Path::new(&c.src).join("data");
             assert_eq!(fs::read_link(data).unwrap(), outside);
+        }
+    }
+
+    #[test]
+    fn the_unpacked_files_are_only_read() {
+        let run = Run::new();
+        let data = Path::new(&run.ws.src).join("data");
+        chmod(&data, 0o555).unwrap();
+        let state = || {
+            let meta = data.metadata().unwrap();
+            (meta.mode(), meta.ctime(), meta.ctime_nsec())
+        };
+        let before = state();
+        for index in [0, 1] {
+            let ws = run.attempt(index, "a", &[]);
+            let copy = Path::new(&ws.src).join("data").metadata().unwrap();
+            assert_eq!(copy.mode() & 0o777, 0o555);
+            // A chmod and back would show in the change time.
+            assert_eq!(state(), before);
         }
     }
 
@@ -591,7 +633,9 @@ mod tests {
         // A finished step whose workspace cannot be listed.
         run.attempt(0, "a", &[]);
         assert_eq!(run.left(), ["s0"]);
-        chmod(&Path::new(&run.ws.tmp).join("s0.run"), 0).unwrap();
+        let root = Path::new(&run.ws.tmp).join("s0.run");
+        fs::rename(&root, run.dir.path().join("moved")).unwrap();
+        fs::write(&root, "").unwrap();
         run.states.settle("a", true);
         assert!(run.left().is_empty());
         run.try_attempt(1, "b", &["a"], &Cancel::default())
