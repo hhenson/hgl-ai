@@ -75,6 +75,17 @@ fn has_tool(name: &str) -> bool {
         .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(name).is_file()))
 }
 
+// What `cargo run` tells this program about its own package. A step that kept it would give
+// build scripts that watch it (ring's) another environment than the test tiers have, and
+// each would rebuild what the other built (#3322).
+fn set_by_cargo_run(key: &str) -> bool {
+    key.starts_with("CARGO_PKG_")
+        || matches!(
+            key,
+            "CARGO" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" | "CARGO_MANIFEST_LINKS"
+        )
+}
+
 fn execute(
     unit: &Path,
     recipe: &Recipe,
@@ -98,11 +109,14 @@ fn execute(
     }
     let cwd = fs::canonicalize(unit.join(&step.cwd)).context("step cwd")?;
     ensure!(cwd.starts_with(unit), "cwd outside unit");
-    let status = Command::new("/bin/sh")
-        .args(["-c", script])
-        .current_dir(cwd)
-        .envs(environment(recipe, step)?)
-        .status()?;
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script]).current_dir(cwd);
+    for (key, _) in env::vars_os() {
+        if key.to_str().is_some_and(set_by_cargo_run) {
+            command.env_remove(key);
+        }
+    }
+    let status = command.envs(environment(recipe, step)?).status()?;
     ensure!(status.success(), "{status}");
     Ok(())
 }

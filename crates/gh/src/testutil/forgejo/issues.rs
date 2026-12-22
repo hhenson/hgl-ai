@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct Issue {
     pub title: String,
+    pub body: String,
     pub closed: bool,
     pub labels: Vec<u64>,
     pub comments: Vec<Value>,
@@ -66,7 +67,7 @@ impl Repo {
             "title":i.title, "created_at":created,
             "updated_at":self.updated(n),
             "closed_at":i.closed_at, "assignees":[],
-            "body":"", "labels": self.issue_labels(n), "user":{"login":"octo"},
+            "body":i.body, "labels": self.issue_labels(n), "user":{"login":"octo"},
             "pull_request":pull.then(|| json!({})), "repository":{"full_name":self.full},
             "html_url":format!("https://forge.example.test/{}/issues/{n}",self.full)})
     }
@@ -111,6 +112,15 @@ impl Repo {
                     .map(|n| self.issue_json(n))
                     .collect();
                 self.page(req, items)
+            }
+            (Method::Post, ["issues"]) => {
+                let n = self.issues.keys().chain(self.pulls.keys()).max();
+                let n = n.map_or(1, |n| n + 1);
+                let field = |name: &str| req.body.unwrap()[name].as_str().unwrap().to_owned();
+                let (title, body) = (field("title"), field("body"));
+                let issue = self.issue(n);
+                (issue.title, issue.body) = (title, body);
+                Reply::new(201, self.issue_json(n).to_string())
             }
             (_, ["issues", id, rest @ ..]) => {
                 let n = id.parse::<u64>().unwrap();

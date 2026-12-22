@@ -16,7 +16,7 @@ const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const STUBS: &[&str] = &["cargo", "nats-server", "forgejo", "node", "npm"];
 /// What the script and git need; the tests take one away to show its failure is seen.
 const TOOLS: &[&str] = &[
-    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "rm", "cat",
+    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "mkdir", "rm", "cat", "tee",
 ];
 const SKIPPED: &str = "skipped: no v3 gate script in this checkout, its recipe or its base";
 
@@ -74,12 +74,7 @@ impl Gate {
         let tools = gate.bin.path().join("tools");
         fs::create_dir_all(&tools).unwrap();
         for tool in TOOLS {
-            let found = Command::new("sh")
-                .args(["-c", &format!("command -v {tool}")])
-                .output()
-                .unwrap();
-            let path = String::from_utf8(found.stdout).unwrap();
-            symlink(path.trim(), tools.join(tool)).unwrap();
+            gate.link_tool(tool);
         }
         let stubs = gate.bin.path().join("stubs");
         fs::create_dir_all(&stubs).unwrap();
@@ -87,6 +82,16 @@ impl Gate {
             gate.stub(stub, "");
         }
         gate
+    }
+
+    /// Puts the host's `tool` on the path of the script.
+    fn link_tool(&self, tool: &str) {
+        let found = Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .unwrap();
+        let path = String::from_utf8(found.stdout).unwrap();
+        symlink(path.trim(), self.bin.path().join("tools").join(tool)).unwrap();
     }
 
     /// A stub that logs its directory and arguments, then runs `then`.
@@ -229,6 +234,8 @@ impl Gate {
             .env("ROOT", &self.root)
             .env("LOG", self.bin.path().join("log"))
             .env("HGL_AI_CI", env!("CARGO_BIN_EXE_hgl-ai-ci"))
+            // One by one, so that the log has the targets' order.
+            .env("HGL_AI_V3_AT_ONCE", "1")
             .envs(env.iter().copied())
             .output()
             .unwrap()
@@ -239,8 +246,8 @@ fn gated(dir: &str) -> String {
     [
         "cargo fmt --check",
         "cargo clippy --all-targets --locked -- -D warnings",
+        "cargo clippy --all-targets --all-features --locked -- -D warnings",
         "cargo test --locked",
-        "cargo test --locked --features integration",
     ]
     .map(|command| format!("{dir}: {command}\n"))
     .concat()
@@ -465,6 +472,133 @@ fn a_named_target_runs_alone_and_on_its_own_step() {
     ] {
         assert_output(gate.run(args), 2, &[said]);
     }
+}
+
+fn integrated(dir: &str) -> String {
+    format!("{dir}: cargo test --locked --no-fail-fast --features integration\n")
+}
+
+/// hgl-ai#3362: the integration tier of every target, with no base and no change to judge.
+#[test]
+fn the_integration_run_takes_every_target_and_needs_no_base() {
+    let gate = Gate::new();
+    gate.change(&[
+        ("units/tree/src/lib.rs", "// change\n"),
+        ("kit/src/lib.rs", "// change\n"),
+    ]);
+    gate.repo
+        .git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_output(
+        gate.run(&["--integration"]),
+        0,
+        &[
+            "units/rules: gated by the v3-hub-integration step",
+            "v3-gate: pass: kit units/cap units/tree",
+        ],
+    );
+    let all = ["kit", "units/cap", "units/tree"].map(integrated).concat();
+    assert_eq!(gate.log(), all);
+    assert_output(gate.run(&["--integration", "--hub"]), 0, &[]);
+    assert_eq!(gate.log(), integrated("units/rules"));
+    assert_output(gate.run(&["--integration", "tree"]), 0, &[]);
+    assert_eq!(gate.log(), integrated("units/tree"));
+    for (args, said) in [
+        (
+            &["--integration", "contracts"][..],
+            "contracts has no integration tier",
+        ),
+        (
+            &["--integration", "rules"],
+            "units/rules is gated by the v3-hub-integration step",
+        ),
+    ] {
+        assert_output(gate.run(args), 2, &[said]);
+    }
+}
+
+/// Each failed test is named with its unit, and the other units still run.
+#[test]
+fn a_failed_integration_test_is_named_with_its_unit() {
+    let gate = Gate::new();
+    gate.stub(
+        "cargo",
+        "case $d in units/cap) printf 'test b::two ... FAILED\\ntest a::one ... FAILED\\ntest c ... ok\\n'; exit 101;; esac",
+    );
+    let (stdout, _) = assert_output(gate.run(&["--integration"]), 1, &["v3-gate: failed:"]);
+    let failed: Vec<_> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("v3-gate: FAIL "))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            "units/cap: cargo test --locked --no-fail-fast --features integration",
+            "units/cap: test a::one",
+            "units/cap: test b::two",
+        ]
+    );
+    assert!(gate.log().ends_with(&integrated("units/tree")));
+}
+
+/// One build may run both tiers of one tree: a pass of one is none of the other.
+#[test]
+fn a_pass_of_the_unit_tier_is_no_pass_of_the_integration_tier() {
+    let gate = Gate::new();
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    let build = tempfile::tempdir().unwrap();
+    let env = [
+        ("HGL_AI_BUILD_ID", "b1"),
+        ("HGL_AI_BUILD_DIR", build.path().to_str().unwrap()),
+    ];
+    assert_output(gate.run_env(&[], &env), 0, &[]);
+    assert_eq!(gate.log(), gated("units/tree"));
+    let again = "passed in an earlier attempt of build b1";
+    for wanted in [&integrated("units/tree")[..], ""] {
+        let (stdout, _) = assert_output(gate.run_env(&["--integration"], &env), 0, &[]);
+        assert!(gate.log().ends_with(wanted));
+        assert_eq!(stdout.contains(again), wanted.is_empty(), "{stdout}");
+    }
+    assert_eq!(gate.log(), "");
+}
+
+/// hgl-ai#3358: no unit holds the test of the lander with the receiver. The gate lints it with
+/// what it builds against, and only its own integration step runs it.
+#[test]
+fn the_landing_test_is_linted_by_the_hub_run_and_has_its_own_integration_run() {
+    let gate = Gate::new();
+    let lint = "integration/landing: cargo fmt --check\nintegration/landing: cargo clippy --all-targets --locked -- -D warnings\n";
+    assert_output(
+        gate.run(&["--hub", "landing"]),
+        2,
+        &["no integration/landing"],
+    );
+    let run = "printf 'failures:\\n\\n    lands_a_change\\n\\ntest result: FAILED.\\n'; exit 1\n";
+    gate.change(&[
+        ("integration/landing/Cargo.toml", "[package]\n[workspace]\n"),
+        ("integration/landing/run.sh", run),
+    ]);
+    assert_output(gate.run(&["--hub"]), 0, &["v3-gate: pass: landing"]);
+    assert_eq!(gate.log(), lint);
+    assert_output(gate.run(&[]), 0, &["landing: gated by the v3-hub step"]);
+    assert_eq!(gate.log(), "");
+    assert_output(gate.run(&["landing"]), 2, &["landing needs --hub"]);
+    // The units' integration run leaves it to its own step.
+    assert_output(gate.run(&["--integration", "--hub"]), 0, &[]);
+    assert_eq!(gate.log(), integrated("units/rules"));
+    let own = ["--integration", "--hub", "landing"];
+    assert_output(gate.run(&own), 1, &["FAIL missing tool sqlite3"]);
+    gate.stub("sqlite3", "");
+    let (stdout, _) = assert_output(gate.run(&own), 1, &[]);
+    assert!(
+        stdout.contains("v3-gate: FAIL integration/landing: test lands_a_change\n"),
+        "{stdout}"
+    );
+    assert_eq!(gate.log(), "");
+    // A kit change can break it.
+    gate.set_origin_main();
+    gate.change(&[("kit/src/lib.rs", "// change\n")]);
+    assert_output(gate.run(&["--hub"]), 0, &[]);
+    assert_eq!(gate.log(), [&gated("units/rules"), lint].concat());
 }
 
 #[test]
