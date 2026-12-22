@@ -1,0 +1,577 @@
+//! Failed work goes back to the seat that wrote it, once for each visit.
+use super::*;
+
+const OPUS: &str = "claude-opus-5-5";
+
+pub(super) fn refused(seq: u64, kind: &str, failure: &str) -> Message {
+    let mut m = event("lander/evt.lander.refused.v1.examples/ok/unresolved", seq);
+    let a = m.env.about.as_mut().unwrap();
+    a.repo = Some("demo".into());
+    a.pr = Some(40);
+    a.head = Some(HEAD.into());
+    m.body["kind"] = json!(kind);
+    m.body["failure"] = json!(failure);
+    m.body["line"] = json!(format!("demo#40: linux-x86_64 step test failed {kind}"));
+    m.body["main"] = json!(MAIN);
+    m
+}
+
+fn author() -> Seat {
+    serde_json::from_value(writer(3).body["seat"].clone()).unwrap()
+}
+
+/// The one send-back, with its decision and note tied to each other.
+fn sent_back(p: &Player, order: [&str; 2]) -> (Message, Message) {
+    let (mut said, mut notes) = (decisions(p, "sendback"), all(p, "note.sendback"));
+    assert_eq!((said.len(), notes.len()), (1, 1));
+    let (decision, note) = (said.remove(0), notes.remove(0));
+    let about = note.env.about.as_ref().unwrap();
+    assert_eq!(about.step.as_ref(), Some(&decision.env.id));
+    for about in [about, decision.env.about.as_ref().unwrap()] {
+        assert_eq!((about.issue, about.pr), (Some(12), Some(40)));
+        assert_eq!(about.head.as_deref(), Some(HEAD));
+    }
+    let calls = p.hub.sent_calls();
+    let at = order.map(|kind| {
+        let id = if kind == "note" {
+            &note.env.id
+        } else {
+            &decision.env.id
+        };
+        let at: Vec<_> = (0..calls.len()).filter(|&i| calls[i].1 == *id).collect();
+        assert_eq!(at.len(), 1, "{kind} sent more than once");
+        at[0]
+    });
+    assert!(at[0] < at[1], "{order:?}");
+    (decision, note)
+}
+
+fn text(note: &Message) -> &str {
+    note.body["text"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn findings_go_to_the_bound_implementor_and_stop_further_reviews() {
+    let (mut p, unit, ctx, m) = setup_route(19, true, true).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let mut finding = receipt(&asks(&p)[0], 10, NEON, "findings");
+    finding.body["evidence"] = json!("P1 `src/a.rs:3` wrong\ntoken=sekrit-0123456789abcdef");
+    inject(&p, &mut finding);
+    play(&ctx, &finding).await;
+    play(&ctx, &finding).await;
+    play(&ctx, &arch(finding.place.seq + 1, HEAD)).await;
+    play(&ctx, &changed(finding.place.seq + 2)).await;
+    let (decision, note) = sent_back(&p, ["note", "decision"]);
+    assert_eq!(note.env.recipient(), Some(author()));
+    assert_eq!(decision.body["rule"], "receipt-findings");
+    assert_eq!(decision.body["worker"], json!(author()));
+    assert_eq!(decision.body["note"]["seq"], note.place.seq);
+    assert_eq!(decision.body["note"]["id"], json!(note.env.id));
+    assert!(decision.body.get("binding").is_none());
+    assert!(text(&note).contains("\n> P1 `src/a.rs:3` wrong\n> "));
+    assert!(!text(&note).contains("sekrit"));
+    // The bound author keeps its slot and no final review is asked for.
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(decisions(&p, "review").len(), 1);
+    assert!(decisions(&p, "escalate").is_empty());
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_failed_gate_or_a_conflict_goes_back_after_a_clean_review() {
+    for (kind, failure, rule) in [
+        ("BLOCKED", "checks_failed", "gate-failed"),
+        ("BLOCKED", "build_failed", "gate-failed"),
+        ("CONFLICT", "blocked", "merge-conflict"),
+    ] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
+        let failed = refused(11, kind, failure);
+        play(&ctx, &failed).await;
+        play(&ctx, &failed).await;
+        // Later evidence for the same head adds no second note.
+        play(&ctx, &refused(12, "CONFLICT", "blocked")).await;
+        play(&ctx, &receipt(&asks(&p)[1], 13, CARBON, "findings")).await;
+        let (decision, note) = sent_back(&p, ["note", "decision"]);
+        assert_eq!(decision.body["rule"], rule, "{kind} {failure}");
+        assert_eq!(note.env.recipient(), Some(author()));
+        assert!(text(&note).contains("> demo#40: linux-x86_64 step test failed"));
+        assert!(text(&note).contains(MAIN));
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_wait_a_hold_a_moved_main_or_another_visit_is_no_send_back() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let mut seq = 20;
+    let mut next = |kind: &str, failure: &str| {
+        seq += 1;
+        refused(seq, kind, failure)
+    };
+    let mut cases = vec![
+        next("WAIT", "checks_failed"),
+        next("HOLD", "blocked"),
+        next("BEHIND", "blocked"),
+        next("BLOCKED", "build_not_run"),
+        next("BLOCKED", "stacked"),
+        next("BLOCKED", "blocked"),
+        next("BLOCKED", "review"),
+        next("BLOCKED", "findings"),
+        next("BLOCKED", "unresolved"),
+    ];
+    let mut retried = next("BLOCKED", "checks_failed");
+    retried.body["retry"] = json!(true);
+    let mut other = next("CONFLICT", "blocked");
+    other.env.about.as_mut().unwrap().head = Some(NEXT.into());
+    let mut unknown = next("CONFLICT", "blocked");
+    unknown.env.about.as_mut().unwrap().pr = Some(41);
+    cases.extend([retried, other, unknown, status(40, NEXT)]);
+    for m in &cases {
+        play(&ctx, m).await;
+    }
+    let mut forged = refused(50, "CONFLICT", "blocked");
+    forged.env.sender = "bridge.host-a".into();
+    let mut elsewhere = refused(51, "CONFLICT", "blocked");
+    elsewhere.env.about.as_mut().unwrap().issue = Some(13);
+    for m in [forged, elsewhere] {
+        assert!(matches!(
+            service().handle(&ctx, &m).await,
+            Handled::Refused(_)
+        ));
+    }
+    assert!(decisions(&p, "sendback").is_empty());
+    assert!(all(&p, "note.sendback").is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn unrequested_stale_or_contradictory_findings_are_no_send_back() {
+    for case in ["unrequested", "head", "contradictory"] {
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let note = asks(&p)[0].clone();
+        let mut answers = vec![receipt(&note, 10, NEON, "findings")];
+        match case {
+            "unrequested" => answers[0].body["receipt_checkout"]["request"] = json!(9999),
+            "head" => {
+                answers[0].body["head"] = json!(NEXT);
+                answers[0].env.about.as_mut().unwrap().head = Some(NEXT.into());
+            }
+            // Slice 3 raises two answers to one request to the controller.
+            _ => answers.insert(0, receipt(&note, 9, NEON, "clean")),
+        }
+        for m in &answers {
+            service().handle(&ctx, m).await;
+        }
+        play(&ctx, &changed(11)).await;
+        assert!(decisions(&p, "sendback").is_empty(), "{case}");
+        assert!(all(&p, "note.sendback").is_empty(), "{case}");
+        // A failed gate needs no review to stand on.
+        play(&ctx, &refused(12, "BLOCKED", "build_failed")).await;
+        let (decision, note) = sent_back(&p, ["note", "decision"]);
+        assert_eq!(decision.body["rule"], "gate-failed", "{case}");
+        assert!(!text(&note).contains("Findings from"), "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_control_seat_gets_the_findings_on_its_own_topic() {
+    for configured in [true, false] {
+        let topic = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+        let (mut p, unit, ctx, _) = setup_candidate(19, true, false, Some(MAIN), None).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut w = writer(7);
+        w.body["family"] = json!("gpt");
+        w.body["seat"] = topic.clone();
+        w.body["role"] = json!("designer");
+        play(&ctx, &w).await;
+        if configured {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["seat"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"designer",
+                    "role":"designer","account":"codex-b","model":"gpt-6.2-sol"}));
+            })
+            .await;
+        }
+        play(&ctx, &ready(8, HEAD, Some(40))).await;
+        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "findings")).await;
+        play(&ctx, &changed(11)).await;
+        // One bind, for the reviewer. Nobody starts on a control seat's topic.
+        assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+        if configured {
+            let (decision, note) = sent_back(&p, ["note", "decision"]);
+            assert_eq!(json!(note.env.recipient()), topic);
+            assert_eq!(decision.body["to"], "designer");
+            assert!(decision.body.get("worker").is_none());
+        } else {
+            assert!(all(&p, "note.sendback").is_empty());
+            let said = decisions(&p, "escalate");
+            assert_eq!(said.len(), 1);
+            assert!(said[0].body["reason"].to_string().contains("designer"));
+        }
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// Lose the send-back note's write, or only its acknowledgement.
+struct Lost {
+    written: bool,
+}
+#[async_trait::async_trait]
+impl Notes for Lost {
+    async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+        let lost = note.kind == "note.sendback";
+        if lost && !self.written {
+            anyhow::bail!("inbox unavailable");
+        }
+        let seq = Inbox.send(hub, seat, note).await?;
+        anyhow::ensure!(!lost, "lost acknowledgement");
+        Ok(seq)
+    }
+}
+
+/// Play the event over a hub or inbox that goes away at one write.
+async fn stopped(p: &Player, ctx: &Ctx, m: &Message, point: &str, after: usize) {
+    let mut d = service();
+    match point {
+        "inbox" => d.notes = Arc::new(Lost { written: false }),
+        "inbox-ack" => d.notes = Arc::new(Lost { written: true }),
+        _ => p.hub.cut(point, after),
+    }
+    let outcome = d.handle(ctx, m).await;
+    assert!(
+        matches!(outcome, Handled::Stuck(_)),
+        "{point} {after}: {outcome:?}"
+    );
+}
+
+async fn push(ctx: &Ctx, seq: u64, head: &str) {
+    let mut push = pr(seq, "synchronized-with-files", head, Some(12));
+    push.body["whole"] = json!(true);
+    push.body["push"] = json!(seq);
+    play(ctx, &push).await;
+    play(ctx, &pr(seq + 1, "read", head, Some(12))).await;
+    play(ctx, &pr(seq + 2, "unlabelled", head, None)).await;
+}
+
+#[tokio::test]
+async fn restart_after_each_write_sends_the_findings_back_once() {
+    for (point, after) in [
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("doc.coordinator.pool", 2),
+        ("inbox", 0),
+        ("inbox-ack", 0),
+        ("evt.coordinator.decision", 0),
+    ] {
+        for moved in [false, true] {
+            let (p, unit, ctx, m) = setup_route(19, true, false).await;
+            let answering = p.answer_requests(&unit).await;
+            play(&ctx, &m).await;
+            let finding = receipt(&asks(&p)[0], 10, NEON, "findings");
+            stopped(&p, &ctx, &finding, point, after).await;
+            let told = all(&p, "note.sendback").len();
+            if moved {
+                // The author pushed before the finding came back again.
+                push(&ctx, 12, NEXT).await;
+            }
+            play(&ctx, &finding).await;
+            play(&ctx, &changed(15)).await;
+            if moved && told == 0 {
+                // Nobody has to correct a head that has gone.
+                assert!(all(&p, "note.sendback").is_empty(), "{point} {after}");
+                assert!(decisions(&p, "sendback").is_empty(), "{point} {after}");
+            } else {
+                sent_back(&p, ["note", "decision"]);
+            }
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failure_counts_before_its_ready_but_not_when_its_head_returns() {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let failed = refused(7, "BLOCKED", "checks_failed");
+    play(&ctx, &failed).await;
+    assert!(decisions(&p, "sendback").is_empty());
+    play(&ctx, &ready(8, HEAD, Some(40))).await;
+    sent_back(&p, ["note", "decision"]);
+    assert!(asks(&p).is_empty());
+    push(&ctx, 10, NEXT).await;
+    push(&ctx, 13, HEAD).await;
+    play(&ctx, &failed).await;
+    play(&ctx, &ready(16, HEAD, Some(40))).await;
+    // The same head is a new candidate now. It gets its own review.
+    sent_back(&p, ["note", "decision"]);
+    assert_eq!(asks(&p).len(), 1);
+    let mut again = refused(17, "BLOCKED", "checks_failed");
+    again.body["request"] = json!("req-second-visit");
+    play(&ctx, &again).await;
+    assert_eq!(all(&p, "note.sendback").len(), 2);
+    assert_eq!(decisions(&p, "sendback").len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_later_ready_at_a_sent_back_head_records_its_wait_once() {
+    for point in ["", "evt.coordinator.decision", "doc.coordinator.pool"] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "findings")).await;
+        let waits = |p: &Player| {
+            let mut said = decisions(p, "park");
+            said.retain(|m| m.body["reason"].to_string().contains("sent back by"));
+            said
+        };
+        // A replay of the Ready it was reviewed for says nothing.
+        play(&ctx, &m).await;
+        assert!(waits(&p).is_empty());
+        let again = ready(12, HEAD, Some(40));
+        if !point.is_empty() {
+            // The candidate's own decision and save go first.
+            stopped(&p, &ctx, &again, point, 1).await;
+        }
+        play(&ctx, &again).await;
+        play(&ctx, &again).await;
+        play(&ctx, &changed(13)).await;
+        let said = waits(&p);
+        assert_eq!(said.len(), 1, "{point}");
+        assert_eq!(said[0].body["trigger"], 12);
+        assert_eq!(said[0].body["state"], "not-acted");
+        let (decision, _) = sent_back(&p, ["note", "decision"]);
+        assert!(
+            said[0].body["reason"]
+                .to_string()
+                .contains(&decision.env.id)
+        );
+        assert_eq!(asks(&p).len(), 1);
+        play(&ctx, &ready(14, HEAD, Some(40))).await;
+        assert_eq!(waits(&p).len(), 2, "{point}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// The turn in which the pin worker pushed HEAD.
+fn pinned(seq: u64) -> Message {
+    let mut w = writer(seq);
+    for field in ["model", "account", "runtime"] {
+        w.body.as_object_mut().unwrap().remove(field);
+    }
+    w.body["family"] = Value::Null;
+    w.body["seat"]["role"] = json!("pin");
+    w.body["role"] = json!("pin-updater");
+    w
+}
+
+/// A pin update at HEAD that failed its gate, and its Ready.
+async fn pin_update(n: u64) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = pin_ready(n).await;
+    play(&ctx, &refused(8, "BLOCKED", "checks_failed")).await;
+    (p, unit, ctx, m)
+}
+
+/// A pin update at HEAD, ready, with room for `n` tasks in hand.
+async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, _) = setup_candidate(19, true, false, Some(MAIN), None).await;
+    let pin = json!({"kind":"worker","role":"pin","repo":"demo","issue":12});
+    p.connect("bridge.host-a")
+        .doc_create(
+            PIN,
+            json!({"seat":pin,"bindings":[{"number":1,"host":"host-a"}]}),
+        )
+        .await
+        .unwrap();
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(n);
+        r["accounts"]["claude-a"]["models"][OPUS]["workers"] = json!(4);
+        // The pin update's own PR fills the repository.
+        r["fleet"]["open_prs"]["demo"] = json!(1);
+        r["mix"].as_array_mut().unwrap().push(json!(
+            {"role":"impl","class":"complex","models":[{"model":OPUS,"accounts":["claude-a"]}]}));
+    })
+    .await;
+    let open = json!({"repo":"demo","number":40,"head":HEAD,"task":{"repo":"demo","issue":12}});
+    p.connect("state")
+        .doc_create("doc.state.pr.demo.40", open)
+        .await
+        .unwrap();
+    play(&ctx, &pinned(7)).await;
+    (p, unit, ctx, ready(9, HEAD, Some(40)))
+}
+
+const PIN: &str = "doc.bridge.seat.worker.pin.demo.12";
+
+async fn started(p: &Player) {
+    let (decision, note) = sent_back(p, ["decision", "note"]);
+    assert_eq!(note.env.recipient(), Some(author()));
+    assert_eq!(decision.body["rule"], "gate-failed");
+    assert!(text(&note).contains("linux-x86_64 step test failed"));
+    assert!(decision.body.get("note").is_none());
+    let binds = all(p, "req.bridge.bind");
+    assert_eq!(binds.len(), 1);
+    assert_eq!(binds[0].body["step"], json!(decision.env.id));
+    assert_eq!(binds[0].body["worker"], json!(author()));
+    for k in ["worker", "host", "account", "model", "number"] {
+        assert_eq!(binds[0].body[k], decision.body["binding"][k]);
+    }
+    // The failure is the implementor's first note. The pin worker gets
+    // none, and its binding stays for closure.
+    assert!(all(p, "note.assign").is_empty());
+    let pin = p.connect("bridge.host-a").doc_get(PIN).await.unwrap();
+    assert_eq!(pin.unwrap().value["bindings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_pin_starts_one_implementor_across_a_restart_at_each_write() {
+    for (point, after) in [
+        ("", 0),
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("doc.coordinator.pool", 2),
+        ("evt.coordinator.decision", 0),
+        ("evt.coordinator.decision", 1),
+        ("inbox", 0),
+        ("inbox-ack", 0),
+    ] {
+        let (mut p, unit, ctx, m) = pin_update(1).await;
+        let answering = p.answer_requests(&unit).await;
+        if !point.is_empty() {
+            stopped(&p, &ctx, &m, point, after).await;
+            // The bridge kept what it was asked, though nobody read the answer.
+            if let Some(bind) = all(&p, "req.bridge.bind").first() {
+                bridge_wrote(&p, bind).await;
+            }
+        }
+        play(&ctx, &m).await;
+        play(&ctx, &m).await;
+        play(&ctx, &changed(10)).await;
+        started(&p).await;
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_failed_pin_waits_for_room_then_starts_once() {
+    for (limit, why) in [
+        ("tasks", "tasks in hand: 0 of 0"),
+        ("account", "claude-a"),
+        ("reviews", "independent"),
+    ] {
+        let (mut p, unit, ctx, m) = pin_update(u64::from(limit != "tasks")).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut whole = Value::Null;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            whole = r.clone();
+            match limit {
+                "account" => r["accounts"]["claude-a"]["workers"] = json!(0),
+                // Nobody could review what this implementor writes.
+                "reviews" => {
+                    let family = r["models"][OPUS]["family"].clone();
+                    for model in [NEON, SOL, CARBON, ASTRA] {
+                        r["models"][model]["family"] = family.clone();
+                    }
+                }
+                _ => (),
+            }
+        })
+        .await;
+        play(&ctx, &m).await;
+        play(&ctx, &m).await;
+        play(&ctx, &changed(11)).await;
+        // One record says why, however often it is tried again.
+        let mut parked = decisions(&p, "park");
+        parked.retain(|m| m.body["rule"] == "gate-failed");
+        assert_eq!(parked.len(), 1, "{limit}");
+        assert_eq!(parked[0].body["state"], "not-acted");
+        let reason = parked[0].body["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{reason}");
+        assert!(all(&p, "req.bridge.bind").is_empty(), "{limit}");
+        assert!(all(&p, "note.sendback").is_empty());
+        whole["tasks_in_hand"] = json!(1);
+        revise(&p, "rules", "doc.rules.rules", |r| *r = whole).await;
+        play(&ctx, &changed(12)).await;
+        play(&ctx, &changed(13)).await;
+        started(&p).await;
+        assert_eq!(
+            decisions(&p, "sendback")[0].body["supersedes"],
+            json!(parked[0].env.id)
+        );
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_pin_takeover_for_a_head_that_has_gone_sends_nothing() {
+    let (p, unit, ctx, m) = pin_update(1).await;
+    // The hub goes away after the bind is saved and before it is asked.
+    stopped(&p, &ctx, &m, "doc.coordinator.pool", 1).await;
+    let answering = p.answer_requests(&unit).await;
+    push(&ctx, 10, NEXT).await;
+    play(&ctx, &m).await;
+    play(&ctx, &changed(13)).await;
+    assert!(decisions(&p, "sendback").is_empty());
+    assert!(all(&p, "note.sendback").is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_pin_takeover_that_won_before_a_push_is_recorded_and_keeps_its_place() {
+    let (mut p, unit, ctx, m) = pin_update(1).await;
+    let answering = p.answer_requests(&unit).await;
+    // After the candidate's own decision, the bind is done and not recorded.
+    stopped(&p, &ctx, &m, "evt.coordinator.decision", 1).await;
+    let bind = all(&p, "req.bridge.bind")[0].clone();
+    bridge_wrote(&p, &bind).await;
+    push(&ctx, 10, NEXT).await;
+    let first = decisions(&p, "sendback");
+    assert_eq!(first.len(), 1);
+    assert_eq!(json!(first[0].env.id), bind.body["step"]);
+    assert!(all(&p, "note.sendback").is_empty());
+    // The next failure finds that implementor bound. Nobody else starts.
+    let mut again = pinned(13);
+    again.body["id"] = json!("20261220T090000Z-pin");
+    again.body["start_head"] = json!(HEAD);
+    again.body["end_head"] = json!(NEXT);
+    play(&ctx, &again).await;
+    play(&ctx, &ready(14, NEXT, Some(40))).await;
+    let mut failed = refused(15, "CONFLICT", "blocked");
+    failed.body["request"] = json!("req-next");
+    failed.env.about.as_mut().unwrap().head = Some(NEXT.into());
+    play(&ctx, &failed).await;
+    let notes = all(&p, "note.sendback");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].env.recipient(), Some(author()));
+    let said = decisions(&p, "sendback");
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[1].body["note"]["id"], json!(notes[0].env.id));
+    let impls: Vec<_> = all(&p, "req.bridge.bind")
+        .into_iter()
+        .filter(|b| b.body["worker"]["role"] == "impl")
+        .collect();
+    assert_eq!(impls.len(), 1);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[path = "sendback_order.rs"]
+mod order;

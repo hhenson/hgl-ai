@@ -448,6 +448,41 @@ impl Writers {
         self.ends.values().map(Link::contributor).collect()
     }
 
+    /// The control seat or pin worker that wrote this change, for a task
+    /// with no implementor bound. A control seat's own work stays its own,
+    /// even where another turn pushed later.
+    pub fn unassigned_author(&self, head: &str) -> Result<Seat, &'static str> {
+        let mut topics = BTreeSet::new();
+        let mut tip = None;
+        let mut pin = None;
+        for (id, turn) in &self.ends {
+            let seat: Seat = serde_json::from_value(turn.seat.clone())
+                .map_err(|_| "invalid contributor seat")?;
+            let end = self
+                .done
+                .get(id)
+                .and_then(|d| d.end_head.as_deref())
+                .or(turn.end_head.as_deref());
+            match &seat {
+                Seat::Topic { .. } => {
+                    if end == Some(head) && turn.start_head.as_deref() != end {
+                        tip = Some(seat.clone());
+                    }
+                    topics.insert(seat);
+                }
+                Seat::Worker { role, .. } if role == "pin" => pin = Some(seat),
+                _ => return Err("the implementor that wrote the change is not bound"),
+            }
+        }
+        if let Some(seat) = tip {
+            return Ok(seat);
+        }
+        if topics.len() > 1 {
+            return Err("several control seats wrote the change");
+        }
+        topics.pop_first().or(pin).ok_or("unknown author")
+    }
+
     pub fn author(&self, name: &str, role: &str, rules: &Rules) -> bool {
         rules
             .seat

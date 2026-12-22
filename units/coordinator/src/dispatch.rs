@@ -93,6 +93,8 @@ struct Row {
     proofs: crate::proof::Proofs,
     #[serde(default)]
     routing: routing::Routing,
+    #[serde(default)]
+    refusals: crate::refusal::Refusals,
     // A redelivered ask must stay ended when this task returns from the archive.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended_asks: BTreeMap<String, BTreeSet<String>>,
@@ -139,6 +141,7 @@ impl Row {
                 review: Default::default(),
                 proofs: Default::default(),
                 routing: Default::default(),
+                refusals: Default::default(),
                 ended_asks: BTreeMap::new(),
                 label_id: None,
                 pending: None,
@@ -406,6 +409,7 @@ impl Dispatch {
                 "evt.rules.changed",
                 "evt.bridge.seat",
                 "evt.lander.status",
+                "evt.lander.refused",
                 "evt.forge.pr",
                 "evt.bridge.turn",
                 "evt.roles.done",
@@ -669,6 +673,23 @@ impl Dispatch {
         }
         Ok(())
     }
+
+    /// Read the slots and PR links that `state` holds into the snapshot.
+    async fn slots(hub: &dyn Hub, s: &mut Snapshot) -> Result<Vec<(Task, Value)>> {
+        let mut tasks = Vec::new();
+        for doc in documents(hub, "doc.state.task.").await? {
+            let task: Task = serde_json::from_value(doc.clone())?;
+            if doc["slot"].is_object() {
+                s.slots.insert(task.clone());
+            }
+            if let Some(n) = doc["pr"]["number"].as_u64() {
+                s.task_prs.insert(task.clone(), n);
+            }
+            tasks.push((task, doc));
+        }
+        Ok(tasks)
+    }
+
     async fn usage(hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
         Ok(documents(hub, "doc.usage.account.")
             .await?
@@ -685,14 +706,7 @@ impl Dispatch {
         s: &mut Snapshot,
     ) -> Result<Option<Step>> {
         let mut queued = None;
-        for doc in documents(hub, "doc.state.task.").await? {
-            let task: Task = serde_json::from_value(doc.clone())?;
-            if doc["slot"].is_object() {
-                s.slots.insert(task.clone());
-            }
-            if let Some(n) = doc["pr"]["number"].as_u64() {
-                s.task_prs.insert(task.clone(), n);
-            }
+        for (task, doc) in Self::slots(hub, s).await? {
             if task == row.task {
                 let folded = &doc["folded"];
                 let place = folded["place"].as_u64().context("missing state place")?;
@@ -779,22 +793,66 @@ impl Dispatch {
     }
 
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
-        if matches!(fact, Fact::Rules | Fact::Main) || m.env.kind == "evt.lander.landed" {
-            let repo = if matches!(fact, Fact::Rules) {
-                None
-            } else {
+        // Keep no copy of a refusal's text that is not masked and cut.
+        let fact = match fact {
+            Fact::Refusal(r) => Fact::Refusal(r.bound(self.tuning.get().lander_text_bytes)),
+            fact => fact,
+        };
+        let landed = m.env.kind == "evt.lander.landed";
+        // The lander answers for a PR. Its task was proved first, or the
+        // answer is kept until it is.
+        let answered = match &fact {
+            Fact::Main(a) => {
+                let keep = |r: &mut crate::refusal::Refusals| r.asked(&a.request, a.seq);
+                Some((
+                    crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
+                    None,
+                ))
+            }
+            Fact::Refusal(r) => {
+                let keep = |kept: &mut crate::refusal::Refusals| {
+                    kept.record(&m.env.id, r.clone(), None);
+                    true
+                };
+                Some((
+                    crate::pull::Observation::answered(hub, (&r.repo, r.pr), keep).await?,
+                    r.issue,
+                ))
+            }
+            _ => None,
+        };
+        let task = match answered {
+            Some((Some(task), Some(n))) if task.issue != n => {
+                return Ok(Handled::Refused("conflicting PR owner".into()));
+            }
+            Some((owner, _)) => owner,
+            None => fact.task().cloned(),
+        };
+        let rules = matches!(fact, Fact::Rules);
+        let names_main = landed
+            || match &fact {
+                Fact::Main(_) => true,
+                Fact::Refusal(r) => r.main.is_some(),
+                _ => false,
+            };
+        if rules || names_main {
+            let repo = if names_main {
                 self.save_main(hub, m).await?
+            } else {
+                None
             };
             // Release the landed task's reservations first so waiting
             // candidates see the newly available account on this event.
-            let closing = fact.task().cloned();
-            if let Some(task) = &closing {
+            if let Some(task) = &task {
                 let result = self.fold(hub, m, fact, task.clone(), None).await?;
                 if !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
-                self.route(hub, task, m.place.seq).await?;
+                if landed {
+                    self.route(hub, task, m.place.seq).await?;
+                }
             }
+            let closing = task.filter(|_| landed);
             for input in self.review_inputs(hub).await? {
                 if (closing.is_some() || repo.as_ref().is_none_or(|r| r == &input.task.repo))
                     && closing.as_ref() != Some(&input.task)
@@ -806,12 +864,12 @@ impl Dispatch {
         }
         let (task, initial) = if let Fact::Pull(o) = &fact {
             match o.stage(hub).await? {
-                Ok(Some((task, pull))) => (task, Some(pull)),
+                Ok(Some((task, staged))) => (task, Some(staged)),
                 Ok(None) => return Ok(Handled::Done),
                 Err(why) => return Ok(Handled::Refused(why.into())),
             }
-        } else if let Some(task) = fact.task() {
-            (task.clone(), None)
+        } else if let Some(task) = task {
+            (task, None)
         } else {
             return Ok(Handled::Done);
         };
@@ -828,7 +886,7 @@ impl Dispatch {
         m: &Message,
         fact: Fact,
         task: Task,
-        initial: Option<crate::pull::Pull>,
+        initial: Option<crate::pull::Staged>,
     ) -> Result<Handled> {
         let tuning = self.tuning.get();
         let (mut journal, revision) =
@@ -869,6 +927,15 @@ impl Dispatch {
                 row.proofs.seat(m, &w, observed.workers.get(&w));
                 false
             }
+            Fact::Main(a) => {
+                row.refusals.asked(&a.request, a.seq);
+                false
+            }
+            Fact::Refusal(refusal) => {
+                let now = row.review.visit();
+                row.refusals.record(&m.env.id, refusal, now.as_ref());
+                false
+            }
             Fact::Receipt(_, proof) => {
                 row.proofs
                     .record(&m.env.id, *proof, tuning.round_evidence_bytes);
@@ -880,10 +947,17 @@ impl Dispatch {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
+                if let Some(order) = self.told_before(hub, row, m).await? {
+                    row.routing.repeated.push((trigger, order));
+                }
                 false
             }
             Fact::Pull(o) => {
-                match row.review.observe(hub, &o, initial.unwrap()).await? {
+                let staged = initial.context("missing staged PR")?;
+                if !row.review.has_pull() {
+                    row.refusals.absorb(staged.refusals, task.issue);
+                }
+                match row.review.observe(hub, &o, staged.pull).await? {
                     Err(why) => return Ok(Handled::Refused(why.into())),
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
@@ -920,6 +994,7 @@ impl Dispatch {
                 journal.reservations.retain(|(w, _)| w.task != task);
                 journal.reserved_asks.retain(|r| r.worker.task != task);
                 row.ended_asks.clear();
+                row.refusals = Default::default();
                 row.pending = None;
                 row.deferred = None;
                 row.work = Work {
@@ -972,7 +1047,7 @@ impl Dispatch {
                 changed = true;
                 false
             }
-            Fact::Main | Fact::Rules | Fact::Other => return Ok(Handled::Done),
+            Fact::Rules | Fact::Other => return Ok(Handled::Done),
         };
         if attempt {
             self.admit(hub, &mut journal, trigger, previous_class)

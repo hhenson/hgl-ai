@@ -3,7 +3,7 @@
 use crate::{
     Binding, Candidate, LandingSettings, Task, Worker,
     events::commit,
-    redact::{bound, line},
+    redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
     worker::valid_family as family,
 };
@@ -76,6 +76,8 @@ struct SeatEffort {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Request {
     head: String,
+    /// The Ready that it rests on. #2946 kept the place its visit started
+    /// after, which `Visit::holds` reads the same way.
     visit: u64,
     worker: Worker,
     binding: Binding,
@@ -158,7 +160,28 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
     })
 }
 
+/// What a send-back tells its author about one review.
+pub(crate) struct Objection {
+    pub seq: u64,
+    pub reviewer: String,
+    pub model: String,
+    pub summary: String,
+}
+
 impl Seen {
+    pub fn objection(&self, model_bytes: usize) -> Objection {
+        Objection {
+            seq: self.seq,
+            reviewer: self
+                .reviewer
+                .as_ref()
+                .map(Seat::written)
+                .unwrap_or_default(),
+            model: single_line(&self.model, model_bytes),
+            summary: self.evidence.clone(),
+        }
+    }
+
     pub(crate) fn target(&self) -> (u64, String) {
         (self.pr, self.head.clone())
     }
@@ -296,7 +319,8 @@ pub(crate) struct Checked<'a> {
     pub change: Change,
     pub receipts: Vec<Receipt>,
     pub signed: bool,
-    pub findings: bool,
+    /// This visit's findings from the reviewers that were asked, oldest first.
+    pub objections: Vec<&'a Seen>,
     pub conflict: bool,
     past: Vec<&'a Seen>,
     requests: &'a BTreeMap<u64, Request>,
@@ -381,6 +405,18 @@ impl Proofs {
     /// Whether this proof has not been reported before.
     pub fn report(&mut self, id: &str) -> bool {
         self.reported.insert(id.to_owned())
+    }
+
+    /// Whether a requested review may have found something in this visit.
+    /// `check` decides whether it counts.
+    pub fn may_object(&self, pr: u64, head: &str, after: u64) -> bool {
+        self.seen.values().any(|s| {
+            s.verdict == "findings"
+                && s.request.is_some()
+                && s.pr == pr
+                && s.head == head
+                && s.seq > after
+        })
     }
 
     pub fn mark_conflict(&mut self, signoff: bool, targets: &[(u64, String)]) {
@@ -539,8 +575,10 @@ impl Proofs {
         let rules = pool.rules;
         let contributors = history.writers.contributors()?;
         let after = history.ready_after();
+        let visit = history.visit();
         let mut past = Vec::new();
         let mut receipts = Vec::new();
+        let mut objections = Vec::new();
         let mut signers = BTreeSet::new();
         let mut answered = BTreeMap::new();
         let mut revoked = BTreeSet::new();
@@ -623,8 +661,11 @@ impl Proofs {
                 continue;
             }
             past.push(s);
-            if !here || request.visit < after {
+            if !here || !visit.as_ref().is_some_and(|v| v.holds(request.visit)) {
                 continue;
+            }
+            if s.verdict == "findings" {
+                objections.push(s);
             }
             receipts.push(Receipt {
                 seq: s.seq,
@@ -655,7 +696,6 @@ impl Proofs {
                 carry: Carry::Exact,
             });
         }
-        let findings = receipts.last().is_some_and(|r| r.verdict == "findings");
         let signed = !signers.is_empty();
         let change = Change {
             repo: Fact::Known(task.repo.clone()),
@@ -670,7 +710,7 @@ impl Proofs {
             change,
             receipts,
             signed,
-            findings,
+            objections,
             conflict: conflict || self.review_conflicts.contains(&(c.pr, c.head.clone())),
             past,
             requests: &self.requests,
