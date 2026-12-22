@@ -4,11 +4,11 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use hgl_ai_cap::{CapSpec, Method};
+use hgl_ai_cap::CapSpec;
 #[cfg(target_os = "linux")]
 use hgl_ai_cap::{
-    PREFIX,
-    admission::{Host, SHARE_ENV, Share},
+    PREFIX, SHARE_ENV, SLICE_ENV,
+    admission::{Host, Share},
 };
 
 use super::Ctx;
@@ -59,18 +59,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let _ = ctx;
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "linux")]
-        let share = match admit(spec.mem_bytes, reserve) {
-            Ok(share) => share,
+        match admit(spec.mem_bytes, reserve) {
+            Ok(None) => {}
+            Ok(Some(share)) => return hgl_ai_cap::run_admitted(&spec, &argv, &share.admitted()),
             Err(e) => {
                 eprintln!("{PREFIX}: {e}; the command did not run");
                 return Ok(NOT_ADMITTED);
             }
-        };
-        #[cfg(target_os = "linux")]
-        let env: Vec<_> = share.iter().map(|s| (SHARE_ENV, s.env())).collect();
-        #[cfg(not(target_os = "linux"))]
-        let env = [];
-        hgl_ai_cap::run_env(&spec, Method::detect(), &argv, &env)
+        }
+        hgl_ai_cap::run(&spec, &argv)
     })
     .await
     .context("the cap supervisor stopped")?
@@ -93,17 +90,18 @@ fn reserve(ctx: &Ctx) -> Option<u64> {
     }
 }
 
-/// Wait for the host to have room (hgl-ai#3051). A build step's caps are in the memory the
-/// builder admitted the step with, which the reserve covers: they take no share.
+/// Wait for the host to have room (hgl-ai#3051). No share for a cap inside an admitted
+/// one, or inside a step the builder's pool admitted: each is held to that one's limit.
 #[cfg(target_os = "linux")]
 fn admit(bytes: u64, reserve: Option<u64>) -> std::io::Result<Option<Share>> {
-    if std::env::var_os("HGL_AI_BUILD_ID").is_some() {
+    let var = |name| std::env::var(name).ok();
+    if var(hgl_ai_build::driver::POOLED_ENV).is_some() {
         return Ok(None);
     }
-    let inside = std::env::var(SHARE_ENV).ok();
-    Host::native(reserve)?
-        .admit(bytes, inside.as_deref(), |line| {
-            eprintln!("{PREFIX}: {line}")
-        })
+    let host = Host::native(reserve)?;
+    if host.encloses(var(SHARE_ENV).as_deref(), var(SLICE_ENV).as_deref())? {
+        return Ok(None);
+    }
+    host.admit(bytes, |line| eprintln!("{PREFIX}: {line}"))
         .map(Some)
 }

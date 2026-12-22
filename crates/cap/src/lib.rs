@@ -73,9 +73,17 @@ const SAMPLE: Duration = Duration::from_millis(250);
 const SAMPLE: Duration = Duration::from_millis(500);
 /// How long the scope's inner shell may outlive the KILL of its command, to write its report.
 const SHELL_GRACE: Duration = Duration::from_secs(2);
+/// How long the last processes of an ended cap may take to exit before its slice is left
+/// to them.
+const LINGER: Duration = Duration::from_millis(500);
 const REPORT_ENV: &str = "HGL_AI_CAP_REPORT";
 /// Names the turn slice a nested cap puts its scope in ([`CapCommand::slice`]).
 pub const SLICE_ENV: &str = "HGL_AI_SLICE";
+/// Names the share of the host an admitted cap runs under, for the caps inside it
+/// ([`run_admitted`]).
+pub const SHARE_ENV: &str = "HGL_AI_CAP_SHARE";
+/// Ends [`SHARE_ENV`] where the cap has a slice that holds its whole tree.
+const SLICED: &str = "/slice";
 /// Longest wait for one `systemctl` call about a slice.
 const SYSTEMCTL_WAIT: Duration = Duration::from_secs(10);
 /// Bound on any small file read here (`/proc` entries, the scope report).
@@ -430,6 +438,67 @@ fn remove_slice(name: &str) {
     systemctl(&["revert", name]);
 }
 
+/// The last level of the slice an admitted cap's tree runs in; `id` is the share's.
+fn cap_level(id: &str) -> String {
+    format!("hgl_ai_cap_{id}")
+}
+
+/// Make the slice of an admitted cap, inside the slice this process's caps join. Unlike
+/// [`make_slice`] it is a transient unit: no drop-in is left if this process is killed.
+fn make_cap_slice(id: &str, spec: &CapSpec) -> Option<String> {
+    let parent = container::parent_slice();
+    let name = format!("{}-{}.slice", parent.strip_suffix(".slice")?, cap_level(id));
+    let made = valid_slice(&name)
+        && run_quiet(
+            Command::new("busctl")
+                .args(["--user", "call", "org.freedesktop.systemd1"])
+                .args([
+                    "/org/freedesktop/systemd1",
+                    "org.freedesktop.systemd1.Manager",
+                ])
+                .args(["StartTransientUnit", "ssa(sv)a(sa(sv))", &name, "fail"])
+                .args(["2", "MemoryMax", "t", &spec.mem_bytes.to_string()])
+                .args(["MemorySwapMax", "t", "0", "0"])
+                .env("XDG_RUNTIME_DIR", runtime_dir()),
+            SYSTEMCTL_WAIT,
+        );
+    made.then_some(name)
+}
+
+/// The cgroup of the slice of the admitted cap `id` of process `pid`, any user's: below a
+/// slice the process is in, else below its user's `app.slice`.
+fn cap_slice_dir(pid: u32, id: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let level = cap_level(id);
+    let own = PathBuf::from(format!("/sys/fs/cgroup{}", cgroup_of(&pid.to_string())?));
+    let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+    let app = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+    ));
+    own.ancestors()
+        .chain([app.as_path()])
+        .filter_map(|dir| {
+            let stem = dir.file_name()?.to_str()?.strip_suffix(".slice")?;
+            Some(dir.join(format!("{stem}-{level}.slice")))
+        })
+        .find(|dir| dir.is_dir())
+}
+
+/// Stop the slice of a cap that ended. Processes the command left behind keep running, as
+/// after any cap, and the slice with its limit stays with them.
+fn release_cap_slice(name: &str, id: &str) {
+    let end = Instant::now() + LINGER;
+    while let Some(dir) = cap_slice_dir(std::process::id(), id)
+        && !cgroup_procs(&dir).is_empty()
+    {
+        if Instant::now() >= end {
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+    systemctl(&["stop", name]);
+}
+
 /// TERM every process left in the cgroup, KILL them after `grace`, and wait a moment for
 /// them to go.
 fn drain(cg: &Path, grace: Duration) {
@@ -517,6 +586,8 @@ pub struct CapCommand {
     stderr: Option<Stdio>,
     slice: Option<String>,
     slice_cpus: Option<u32>,
+    /// The slice of an admitted cap and its share's id ([`run_admitted`]).
+    cap_slice: Option<(String, String)>,
     /// The slice is the command's recorded container ([`container`]): `systemd-run`
     /// makes it, and the recorder empties and stops it.
     container_slice: bool,
@@ -546,6 +617,7 @@ impl CapCommand {
             stderr: None,
             slice: None,
             slice_cpus: None,
+            cap_slice: None,
             container_slice: false,
             unit: None,
             group: false,
@@ -655,6 +727,9 @@ impl CapCommand {
                     .prefix("hgl-ai-cap-")
                     .tempfile_in(report_dir(&self.envs))?;
                 let join_slice = match &self.slice {
+                    _ if self.cap_slice.is_some() => {
+                        self.cap_slice.as_ref().map(|(name, _)| name.clone())
+                    }
                     // A recorded command's container: it runs there or not at all.
                     Some(s) if self.container_slice => {
                         if !valid_slice(s) {
@@ -721,7 +796,9 @@ impl CapCommand {
                 None => cmd.env_remove(k),
             };
         }
-        if let Some(s) = &own_slice {
+        if let Some((s, _)) = &self.cap_slice {
+            cmd.env(SLICE_ENV, s);
+        } else if let Some(s) = &own_slice {
             // The tree's own caps join the turn's slice.
             cmd.env(SLICE_ENV, s);
         } else if self.method == Method::Scope
@@ -775,6 +852,7 @@ impl CapCommand {
             started: Instant::now(),
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,
+            cap_slice: self.cap_slice,
             pgid,
             session: self.drain_session,
             #[cfg(target_os = "macos")]
@@ -830,6 +908,8 @@ pub struct CapChild {
     stop: Arc<AtomicBool>,
     /// The turn slice this run made, stopped when it ends.
     slice: Option<String>,
+    /// The slice of an admitted cap and its share's id.
+    cap_slice: Option<(String, String)>,
     pgid: Option<u32>,
     /// It leads a session that is a recorded command's container: what is left in it is
     /// signalled when it exits, before it is reaped.
@@ -1298,7 +1378,8 @@ impl CapChild {
             }
             let now = Instant::now();
             if self.method == Method::Scope && scope_cg.is_none() {
-                scope_cg = scope_cgroup(me).map(|cg| match &self.slice {
+                let slice = self.cap_slice.as_ref().map(|(s, _)| s);
+                scope_cg = scope_cgroup(me).map(|cg| match self.slice.as_ref().or(slice) {
                     Some(s) => slice_of(&cg, s).unwrap_or(cg),
                     None => cg,
                 });
@@ -1391,6 +1472,9 @@ impl CapChild {
         }
         if let Some(s) = &self.slice {
             remove_slice(s);
+        }
+        if let Some((name, id)) = &self.cap_slice {
+            release_cap_slice(name, id);
         }
         outcome.status = final_status(&outcome);
         Ok(outcome)
@@ -1756,15 +1840,28 @@ pub fn run(spec: &CapSpec, argv: &[OsString]) -> io::Result<i32> {
 
 /// [`run`] with an explicit method.
 pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result<i32> {
-    run_env(spec, method, argv, &[])
+    run_in(spec, method, argv, None)
 }
 
-/// [`run`] with these variables added to the command's environment.
-pub fn run_env(
+/// The share of the host an admitted cap has: its name, and an id no other live cap has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admitted {
+    pub share: String,
+    pub id: String,
+}
+
+/// [`run`] for a cap the host has admitted. The caps inside it take no share of their own,
+/// so their sum must stay within its size: they join a slice of this cap that has its
+/// limit. Without a slice the [`Method::Rlimit`] watchdog counts the whole tree.
+pub fn run_admitted(spec: &CapSpec, argv: &[OsString], share: &Admitted) -> io::Result<i32> {
+    run_in(spec, Method::detect(), argv, Some(share))
+}
+
+fn run_in(
     spec: &CapSpec,
     method: Method,
     argv: &[OsString],
-    env: &[(&str, String)],
+    share: Option<&Admitted>,
 ) -> io::Result<i32> {
     // Steps inherit this limit: parallel test and build steps exhaust a low soft
     // RLIMIT_NOFILE even when the host allows far more (hgl-ai#1157, hgl-ai#1146).
@@ -1779,16 +1876,33 @@ pub fn run_env(
             "no command to run",
         ));
     };
+    let mut cap_slice = None;
+    if let (Method::Scope, Some(s)) = (method, share) {
+        let Some(name) = make_cap_slice(&s.id, spec) else {
+            eprintln!("{PREFIX}: could not make a slice for this cap; retrying without it");
+            return run_in(spec, Method::Rlimit, argv, share);
+        };
+        cap_slice = Some((name, s.id.clone()));
+    }
     if let Some(w) = method.warning(spec) {
         eprintln!("{w}");
     }
     let mut base = Command::new(program);
-    base.args(args).envs(env.iter().map(|(k, v)| (k, v)));
+    base.args(args);
+    if let Some(s) = share {
+        let sliced = if cap_slice.is_some() { SLICED } else { "" };
+        base.env(SHARE_ENV, format!("{}{sliced}", s.share));
+    }
     RECEIVED.store(0, Ordering::SeqCst);
     let forwarding = Forwarding::install();
-    let child = match CapCommand::new(*spec, &base).method(method).spawn() {
+    let mut command = CapCommand::new(*spec, &base).method(method);
+    command.cap_slice.clone_from(&cap_slice);
+    let child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
+            if let Some((name, id)) = &cap_slice {
+                release_cap_slice(name, id);
+            }
             let (msg, code) = match e.kind() {
                 io::ErrorKind::NotFound => ("command not found".to_string(), 127),
                 io::ErrorKind::PermissionDenied => ("permission denied".to_string(), 126),
@@ -1812,7 +1926,7 @@ pub fn run_env(
         && !outcome.limit_reached()
     {
         eprintln!("{PREFIX}: systemd-run did not start a scope; retrying without it");
-        return run_env(spec, Method::Rlimit, argv, env);
+        return run_in(spec, Method::Rlimit, argv, share);
     }
     for line in outcome.report(spec) {
         eprintln!("{line}");

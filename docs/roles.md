@@ -733,8 +733,9 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   less what the caps already running, of every user, may still grow to. Else it waits
   and says for what and how long; `--time` starts with the command. A cap that has
   waited five minutes goes before later ones. A cap whose process is gone frees its
-  share at once. A cap inside another of at least its size does not wait, and neither
-  does one in a build step, which the builder admitted. Set the reserve above the builder's
+  share at once. A cap inside an admitted one, of any size, does not wait: the outer
+  cap's slice holds them all to its size, so ask for the sum outside. Nor does a cap in
+  a build step the builder's pool admitted. Set the reserve above the builder's
   `step_reserve_gib` (default 24) by at least its largest step. If the host cannot be
   read, or could never hold the cap, nothing runs and the status is 125.
   `packaging/memcap` is `hgl-ai cap` under its old name.

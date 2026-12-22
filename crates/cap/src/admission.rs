@@ -8,20 +8,20 @@
 //! the host sees it in `/proc/net/unix`, it needs no directory or permission, and the
 //! kernel drops it with its process. Checks are made one at a time, under a socket too.
 //!
+//! A cap inside an admitted one takes no share and never waits, which could be for the
+//! outer one: the outer cap's slice holds them all to its size ([`crate::run_admitted`]).
+//!
 //! It fails closed: a figure that cannot be read is an error, never a free host.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use crate::{format_duration, format_size, procs};
+use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 
-/// Names the share a command runs under, for the caps it starts itself.
-pub const SHARE_ENV: &str = "HGL_AI_CAP_SHARE";
 /// Time between two checks of a waiting cap.
 const RECHECK: Duration = Duration::from_secs(2);
 /// How often a waiting cap says what it waits for.
@@ -74,6 +74,19 @@ impl Entry {
         })
     }
 
+    fn id(&self) -> String {
+        format!("{}_{}", self.pid, self.n)
+    }
+
+    /// Anonymous bytes in the cap's slice. The kernel counts a page once, however many
+    /// processes share it, and leaves out file pages, most of which `MemAvailable`
+    /// includes. 0 where there is no slice: such a cap is charged in full.
+    fn held(&self) -> u64 {
+        crate::cap_slice_dir(self.pid, &self.id())
+            .and_then(|dir| crate::container::anon(&dir))
+            .unwrap_or(0)
+    }
+
     fn age(&self, now: u64) -> Duration {
         Duration::from_millis(now.saturating_sub(self.since))
     }
@@ -91,9 +104,12 @@ pub struct Share {
 }
 
 impl Share {
-    /// The value of [`SHARE_ENV`] for the command.
-    pub fn env(&self) -> String {
-        self.entry.name()
+    /// What [`crate::run_admitted`] needs of it.
+    pub fn admitted(&self) -> Admitted {
+        Admitted {
+            share: self.entry.name(),
+            id: self.entry.id(),
+        }
     }
 }
 
@@ -114,8 +130,6 @@ type Name = Box<dyn Any>;
 type Bind = dyn Fn(&str) -> io::Result<Name>;
 /// Every name taken now.
 type Names = dyn Fn() -> io::Result<Vec<String>>;
-/// The unshared resident bytes of each of these processes' trees.
-type Held = dyn Fn(&HashSet<u32>) -> HashMap<u32, u64>;
 
 /// The host's memory, and the caps that share it.
 pub struct Host {
@@ -123,7 +137,8 @@ pub struct Host {
     reserve: u64,
     /// `MemAvailable`, in bytes.
     available: Box<dyn Fn() -> io::Result<u64>>,
-    held: Box<Held>,
+    /// What a running cap's tree holds ([`Entry::held`]).
+    held: Box<dyn Fn(&Entry) -> u64>,
     bind: Box<Bind>,
     names: Box<Names>,
     /// Milliseconds since boot, the same for every process.
@@ -143,13 +158,14 @@ impl Host {
             total,
             reserve: reserve.unwrap_or(total / 4),
             available: Box::new(|| meminfo("MemAvailable:")),
-            held: Box::new(held),
+            held: Box::new(Entry::held),
             now: Box::new(since_boot),
             pause: Box::new(std::thread::sleep),
         })
     }
 
-    /// A host with scripted memory and caps of its own, for a process test.
+    /// A host with scripted memory and caps of its own, for a process test. It checks
+    /// again without a pause.
     #[cfg(any(test, feature = "integration-tests"))]
     #[doc(hidden)]
     pub fn scripted(space: &str, available: u64, reserve: u64) -> Host {
@@ -160,37 +176,46 @@ impl Host {
             total: available,
             reserve,
             available: Box::new(move || Ok(available)),
-            held: Box::new(|_| HashMap::new()),
+            held: Box::new(|_| 0),
             now: Box::new(since_boot),
-            pause: Box::new(std::thread::sleep),
+            pause: Box::new(|_| ()),
         }
     }
 
-    /// Wait until the host can hold `bytes` more, and hold them. `inside` is the
-    /// [`SHARE_ENV`] this process has: a cap within a running one of at least its size
-    /// never waits, since the outer one would wait for it; later caps still count both.
-    /// `say` gets a line when a wait starts, each minute of it and when it ends.
-    pub fn admit(
-        &self,
-        bytes: u64,
-        inside: Option<&str>,
-        mut say: impl FnMut(String),
-    ) -> io::Result<Share> {
+    /// Whether this process's caps are held to the size of a running one: `share` and
+    /// `slice` are its [`crate::SHARE_ENV`] and [`crate::SLICE_ENV`]. A turn or a step
+    /// started inside a cap has a slice elsewhere, and its caps ask like any other.
+    pub fn encloses(&self, share: Option<&str>, slice: Option<&str>) -> io::Result<bool> {
+        let Some(share) = share else {
+            return Ok(false);
+        };
+        let (name, sliced) = match share.strip_suffix(SLICED) {
+            Some(name) => (name, true),
+            None => (share, false),
+        };
+        let Some(outer) = Entry::parse(name).filter(|e| e.running) else {
+            return Ok(false);
+        };
+        let level = cap_level(&outer.id());
+        let within = !sliced
+            || slice
+                .and_then(|s| s.strip_suffix(".slice"))
+                .is_some_and(|s| s.split('-').any(|l| l == level));
+        Ok(within && self.entries()?.contains(&outer))
+    }
+
+    /// Wait until the host can hold `bytes` more, and hold them. `say` gets a line when a
+    /// wait starts, each minute of it and when it ends.
+    pub fn admit(&self, bytes: u64, mut say: impl FnMut(String)) -> io::Result<Share> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let start = (self.now)();
-        let mut entry = Entry {
-            running: true,
+        let entry = Entry {
+            running: false,
             bytes,
             pid: std::process::id(),
             n: NEXT.fetch_add(1, Ordering::Relaxed),
             since: start,
         };
-        if let Some(outer) = inside.and_then(Entry::parse)
-            && outer.bytes >= bytes
-            && self.entries()?.contains(&outer)
-        {
-            return self.hold(entry);
-        }
         let most = self.total.saturating_sub(self.reserve);
         if bytes > most {
             return Err(io::Error::other(format!(
@@ -198,10 +223,9 @@ impl Host {
                 format_size(bytes),
                 format_size(self.total),
                 format_size(self.reserve),
-                format_size(most),
+                largest(most),
             )));
         }
-        entry.running = false;
         let mut queued = None;
         let mut said: Option<u64> = None;
         loop {
@@ -240,8 +264,8 @@ impl Host {
 
     /// One check, and the share if the cap may run.
     fn check(&self, me: Entry) -> io::Result<Result<Share, Wait>> {
-        // The process table is the slow read: skip it, and the gate, when the memory
-        // available cannot hold the cap whatever the running ones may still take.
+        // No need of the gate when the memory available cannot hold the cap whatever the
+        // running ones may still take.
         let free = |available: u64| available.saturating_sub(self.reserve);
         let available = (self.available)()?;
         if me.bytes > free(available) {
@@ -256,18 +280,19 @@ impl Host {
             self.entries()?.into_iter().partition(|e| e.running);
         // Read what the caps hold on both sides of MemAvailable and credit the smaller:
         // it excludes only memory that was held throughout.
-        let mut held = (self.held)(&pids(&running));
+        let before: Vec<u64> = running.iter().map(|e| (self.held)(e)).collect();
         let available = (self.available)()?;
-        let after = (self.held)(&pids(&running));
-        for (pid, bytes) in &mut held {
-            *bytes = (*bytes).min(after.get(pid).copied().unwrap_or(0));
-        }
+        let held: Vec<u64> = running
+            .iter()
+            .zip(before)
+            .map(|(e, before)| before.min((self.held)(e)))
+            .collect();
         if me.bytes > free(available).saturating_sub(growth(&running, &held)) {
             return Ok(Err(Wait::Memory { available }));
         }
         // Small caps would keep a large one out for ever. One that would not fit even
         // with every running cap gone is held up by something else: it blocks nobody.
-        let idle = free(available.saturating_add(held.values().sum()));
+        let idle = free(available.saturating_add(held.iter().sum()));
         let now = (self.now)();
         if let Some(first) = waiting
             .iter()
@@ -301,7 +326,8 @@ impl Host {
             Wait::Memory { available } => {
                 let mut largest = self.entries()?;
                 largest.retain(|e| e.running);
-                let growth = growth(&largest, &(self.held)(&pids(&largest)));
+                let held: Vec<u64> = largest.iter().map(|e| (self.held)(e)).collect();
+                let growth = growth(&largest, &held);
                 let room = available
                     .saturating_sub(self.reserve)
                     .saturating_sub(growth);
@@ -353,6 +379,14 @@ impl Host {
     }
 }
 
+/// What the cap of this [`crate::SHARE_ENV`] is credited with, for a process test.
+#[cfg(feature = "integration-tests")]
+#[doc(hidden)]
+pub fn credit(share: &str) -> u64 {
+    let name = share.strip_suffix(SLICED).expect("it has a slice");
+    Entry::parse(name).expect("a share").held()
+}
+
 /// The names of `space`, as abstract sockets.
 fn sockets(space: &str) -> (Box<Bind>, Box<Names>) {
     let prefix = format!("{space}/");
@@ -363,36 +397,42 @@ fn sockets(space: &str) -> (Box<Bind>, Box<Names>) {
             Ok(Box::new(UnixDatagram::bind_addr(&address)?))
         }),
         Box::new(move || {
-            let table = std::fs::read_to_string("/proc/net/unix")?;
+            let table = std::fs::read("/proc/net/unix")?;
             Ok(parse_sockets(&table, &ours))
         }),
     )
 }
 
-/// What follows `prefix` in the abstract names of `/proc/net/unix`.
-fn parse_sockets(table: &str, prefix: &str) -> Vec<String> {
+/// What follows `prefix` in the abstract names of `/proc/net/unix`. Other programs' names
+/// may hold any bytes.
+fn parse_sockets(table: &[u8], prefix: &str) -> Vec<String> {
     table
-        .lines()
-        .filter_map(|l| l.split_whitespace().nth(7)?.strip_prefix('@'))
-        .filter_map(|name| Some(name.strip_prefix(prefix)?.to_owned()))
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let name = line
+                .split(|b| *b == b' ')
+                .filter(|field| !field.is_empty())
+                .nth(7)?;
+            let ours = name.strip_prefix(b"@")?.strip_prefix(prefix.as_bytes())?;
+            Some(String::from_utf8_lossy(ours).into_owned())
+        })
         .collect()
 }
 
-fn pids(entries: &[Entry]) -> HashSet<u32> {
-    entries.iter().map(|e| e.pid).collect()
-}
-
-/// What these caps may still take: the size of each less what its tree holds.
-fn growth(running: &[Entry], held: &HashMap<u32, u64>) -> u64 {
-    let mut held = held.clone();
+/// What these caps may still take: the size of each less what it holds.
+fn growth(running: &[Entry], held: &[u64]) -> u64 {
     running
         .iter()
-        // Memory is credited once, also when one process has two caps.
-        .map(|e| {
-            e.bytes
-                .saturating_sub(held.remove(&e.pid).unwrap_or_default())
-        })
+        .zip(held)
+        .map(|(e, held)| e.bytes.saturating_sub(*held))
         .fold(0, u64::saturating_add)
+}
+
+/// A size no larger than `bytes` that can be asked for as printed ([`format_size`] rounds
+/// up).
+fn largest(bytes: u64) -> String {
+    let unit = if bytes >> 30 > 0 { 1 << 30 } else { 1 << 20 };
+    format_size(bytes - bytes % unit)
 }
 
 fn meminfo(key: &str) -> io::Result<u64> {
@@ -404,49 +444,6 @@ fn parse_meminfo(text: &str, key: &str) -> io::Result<u64> {
         .find_map(|l| l.strip_prefix(key)?.trim().strip_suffix(" kB"))
         .and_then(|kb| kb.trim().parse::<u64>().ok()?.checked_mul(1024))
         .ok_or_else(|| io::Error::other(format!("/proc/meminfo has no usable {key}")))
-}
-
-/// What each root's tree holds. A process counts for the nearest root above it, so a cap
-/// inside another is not credited twice. Only unshared pages count: `MemAvailable` still
-/// includes most file pages. A process that cannot be read counts for nothing.
-fn held(roots: &HashSet<u32>) -> HashMap<u32, u64> {
-    if roots.is_empty() {
-        return HashMap::new();
-    }
-    let parents: HashMap<u32, u32> = procs::list().into_iter().map(|p| (p.pid, p.ppid)).collect();
-    // SAFETY: sysconf has no preconditions.
-    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-    let mut out = HashMap::new();
-    for &pid in parents.keys() {
-        let Some(root) = nearest(pid, roots, &parents) else {
-            continue;
-        };
-        let pages = crate::read_limited(format!("/proc/{pid}/statm"), crate::SMALL_READ)
-            .ok()
-            .and_then(|t| unshared(&t))
-            .unwrap_or(0);
-        *out.entry(root).or_default() += pages * page;
-    }
-    out
-}
-
-fn nearest(pid: u32, roots: &HashSet<u32>, parents: &HashMap<u32, u32>) -> Option<u32> {
-    let mut at = pid;
-    // Bounded: pids reused while the table was read could form a loop.
-    for _ in 0..parents.len() {
-        if roots.contains(&at) {
-            return Some(at);
-        }
-        at = *parents.get(&at)?;
-    }
-    None
-}
-
-/// Resident less shared pages of a `/proc/<pid>/statm` line.
-fn unshared(statm: &str) -> Option<u64> {
-    let mut f = statm.split_whitespace().skip(1);
-    let resident: u64 = f.next()?.parse().ok()?;
-    Some(resident.saturating_sub(f.next()?.parse().ok()?))
 }
 
 fn since_boot() -> u64 {
@@ -463,6 +460,7 @@ fn since_boot() -> u64 {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
     use std::rc::Rc;
 
     const G: u64 = 1 << 30;
@@ -471,7 +469,8 @@ mod tests {
     struct Lab {
         names: Rc<RefCell<HashSet<String>>>,
         available: Rc<Cell<u64>>,
-        held: Rc<RefCell<HashMap<u32, u64>>>,
+        /// What each running cap holds.
+        held: Rc<Cell<u64>>,
         now: Rc<Cell<u64>>,
     }
 
@@ -503,7 +502,7 @@ mod tests {
                 total: 100 * G,
                 reserve: 20 * G,
                 available: Box::new(move || Ok(available.get())),
-                held: Box::new(move |_| held.borrow().clone()),
+                held: Box::new(move |_| held.get()),
                 now: Box::new(move || now.get()),
                 pause: Box::new(move |d| {
                     clock.set(clock.get() + d.as_millis() as u64);
@@ -547,7 +546,7 @@ mod tests {
     fn a_cap_that_does_not_fit_beside_another_waits_until_it_ends() {
         let lab = Lab::new(90);
         // 70 for caps: 40 and 40 do not fit together.
-        let first = lab.never().admit(40 * G, None, silent).unwrap();
+        let first = lab.never().admit(40 * G, silent).unwrap();
         let first = RefCell::new(Some(first));
         let host = lab.host(move |n| {
             if n == 40 {
@@ -556,7 +555,7 @@ mod tests {
             assert!(n <= 40, "waits though the first cap ended");
         });
         let mut said = Vec::new();
-        let second = host.admit(40 * G, None, |l| said.push(l)).unwrap();
+        let second = host.admit(40 * G, |l| said.push(l)).unwrap();
         assert_eq!(second.entry.bytes, 40 * G);
         let me = std::process::id();
         assert_eq!(
@@ -576,18 +575,18 @@ mod tests {
     #[test]
     fn caps_that_fit_together_run_together() {
         let lab = Lab::new(90);
-        let _first = lab.never().admit(40 * G, None, silent).unwrap();
-        let _second = lab.never().admit(30 * G, None, silent).unwrap();
+        let _first = lab.never().admit(40 * G, silent).unwrap();
+        let _second = lab.never().admit(30 * G, silent).unwrap();
         assert_eq!(lab.never().entries().unwrap().len(), 2);
     }
 
     #[test]
     fn a_running_cap_is_charged_what_it_does_not_hold_yet() {
         let lab = Lab::new(90);
-        let _first = lab.never().admit(40 * G, None, silent).unwrap();
+        let _first = lab.never().admit(40 * G, silent).unwrap();
         // It took 30 of its 40: MemAvailable shows those, and 10 are still to come.
         lab.available.set(60 * G);
-        lab.held.borrow_mut().insert(std::process::id(), 30 * G);
+        lab.held.set(30 * G);
         let me = Entry {
             running: false,
             bytes: 30 * G,
@@ -607,36 +606,43 @@ mod tests {
     }
 
     #[test]
-    fn a_cap_inside_a_running_one_never_waits_for_it() {
+    fn caps_inside_a_running_one_are_held_to_it_and_need_no_share() {
         let lab = Lab::new(90);
-        let outer = lab.never().admit(60 * G, None, silent).unwrap();
-        let env = outer.env();
-        let inner = lab.never().admit(60 * G, Some(&env), silent).unwrap();
-        // Both count for others.
-        assert_eq!(lab.never().entries().unwrap().len(), 2);
-        drop(inner);
-        // A larger one, or one whose outer cap has ended, asks like any other.
-        let entry = |bytes| Entry {
-            running: false,
-            bytes,
-            pid: 2,
-            n: 0,
-            since: 0,
-        };
-        assert!(lab.never().check(entry(61 * G)).unwrap().is_err());
+        let host = lab.never();
+        let outer = host.admit(60 * G, silent).unwrap();
+        let Admitted { share, id } = outer.admitted();
+        let sliced = format!("{share}{SLICED}");
+        let slice = |level: &str| format!("app-hgl_ai_turn_x-{level}.slice");
+        let own = slice(&cap_level(&id));
+        let inside = |share: &str, slice: Option<&str>| host.encloses(Some(share), slice).unwrap();
+        assert!(inside(&sliced, Some(&own)));
+        // A recorded command's slice inside it, too.
+        assert!(inside(
+            &sliced,
+            Some(&slice(&format!("{}-hgl_ai_rec_0", cap_level(&id))))
+        ));
+        // A turn started in the cap has a slice of its own, beside it.
+        assert!(!inside(&sliced, Some("app-hgl_ai_turn_y.slice")));
+        assert!(!inside(
+            &sliced,
+            Some(&slice(&format!("{}1", cap_level(&id))))
+        ));
+        assert!(!inside(&sliced, None));
+        // The watchdog of a cap without a slice counts its whole tree.
+        assert!(inside(&share, None));
+        assert!(!inside("nonsense", None));
+        assert!(!host.encloses(None, Some(&own)).unwrap());
         drop(outer);
-        let _other = lab.never().admit(60 * G, None, silent).unwrap();
-        let host = lab.host(|_| panic!("waits"));
-        let waits = std::panic::AssertUnwindSafe(|| host.admit(60 * G, Some(&env), |_| ()));
-        assert!(std::panic::catch_unwind(waits).is_err());
+        assert!(!inside(&sliced, Some(&own)));
+        assert!(!inside(&share, None));
     }
 
     #[test]
     fn a_cap_that_waited_long_goes_before_later_ones() {
         let lab = Lab::new(90);
-        let _running = lab.never().admit(40 * G, None, silent).unwrap();
+        let _running = lab.never().admit(40 * G, silent).unwrap();
         lab.available.set(60 * G);
-        lab.held.borrow_mut().insert(std::process::id(), 30 * G);
+        lab.held.set(30 * G);
         let small = Entry {
             running: false,
             bytes: 4 * G,
@@ -659,7 +665,7 @@ mod tests {
         assert!(!refused(71, PATIENCE));
         // The running cap took all of its 40: 5 are free now, 45 with it gone.
         lab.available.set(25 * G);
-        lab.held.borrow_mut().insert(std::process::id(), 40 * G);
+        lab.held.set(40 * G);
         assert!(refused(45, PATIENCE));
         assert!(!refused(46, PATIENCE));
     }
@@ -675,13 +681,13 @@ mod tests {
             }
         });
         // A short wait for another check is not worth a line.
-        host.admit(G, None, silent).unwrap();
+        host.admit(G, silent).unwrap();
     }
 
     #[test]
     fn a_cap_no_host_state_can_hold_is_refused() {
         let lab = Lab::new(90);
-        let e = lab.never().admit(81 * G, None, silent).unwrap_err();
+        let e = lab.never().admit(81 * G, silent).unwrap_err();
         assert_eq!(
             e.to_string(),
             "a cap of 81G never fits this host: it has 100G and keeps 20G back (limits.cap_reserve_gib), so the largest is 80G"
@@ -689,16 +695,21 @@ mod tests {
     }
 
     #[test]
+    fn the_largest_cap_named_is_one_that_fits() {
+        assert_eq!(largest(63 * G + G / 2), "63G");
+        assert_eq!(largest(80 * G), "80G");
+        assert_eq!(largest(G - 1), "1023M");
+        assert_eq!(largest(0), "0");
+    }
+
+    #[test]
     fn an_unreadable_host_admits_nothing() {
         let lab = Lab::new(90);
         let mut host = lab.never();
         host.available = Box::new(|| Err(io::Error::other("no figure")));
-        assert_eq!(
-            host.admit(G, None, silent).unwrap_err().to_string(),
-            "no figure"
-        );
+        assert_eq!(host.admit(G, silent).unwrap_err().to_string(), "no figure");
         let _stray = (lab.never().bind)("run/many").unwrap();
-        let e = lab.never().admit(G, None, silent).unwrap_err();
+        let e = lab.never().admit(G, silent).unwrap_err();
         assert_eq!(e.to_string(), "cannot read the running cap \"run/many\"");
     }
 
@@ -708,41 +719,17 @@ mod tests {
         assert_eq!(parse_meminfo(text, "MemAvailable:").unwrap(), 40 << 10);
         assert!(parse_meminfo(text, "HugePages_Total:").is_err());
         assert!(parse_meminfo(text, "MemFree:").is_err());
-        assert_eq!(unshared("900 50 20 1 0 30 0"), Some(30));
-        assert_eq!(unshared("900"), None);
-        let table = "Num RefCount Protocol Flags Type St Inode Path\n\
+        let table = b"Num RefCount Protocol Flags Type St Inode Path\n\
             0: 00000002 00000000 00000000 0002 01 42 @x/run/5/7/0/9\n\
             0: 00000002 00000000 00000000 0002 01 43 @x/gate\n\
             0: 00000002 00000000 00000000 0002 01 44 @xy/run/5/7/0/9\n\
             0: 00000002 00000000 00000000 0002 01 45 /x/run/5/7/0/9\n\
-            0: 00000002 00000000 00000000 0002 01 46\n";
+            0: 00000002 00000000 00000000 0002 01 46\n\
+            0: 00000002 00000000 00000000 0002 01 47 @other/\xff\xfe\n";
         assert_eq!(parse_sockets(table, "x/"), ["run/5/7/0/9", "gate"]);
         let entry = Entry::parse("run/5/7/0/9").unwrap();
         assert_eq!((entry.running, entry.bytes, entry.pid), (true, 5, 7));
         assert_eq!(entry.name(), "run/5/7/0/9");
         assert_eq!(Entry::parse("run/5/7/0"), None);
-    }
-
-    #[test]
-    fn a_process_counts_for_the_nearest_cap_above_it() {
-        // 1 - 10 (cap) - 11 - 20 (cap inside) - 21; 30 is apart; 40 and 41 form a loop.
-        let parents = [
-            (10, 1),
-            (11, 10),
-            (20, 11),
-            (21, 20),
-            (30, 1),
-            (40, 41),
-            (41, 40),
-        ]
-        .into();
-        let roots = [10, 20].into();
-        let of = |pid| nearest(pid, &roots, &parents);
-        assert_eq!(
-            [10, 11, 20, 21, 30, 40].map(of),
-            [Some(10), Some(10), Some(20), Some(20), None, None]
-        );
-        let me = std::process::id();
-        assert!(held(&[me].into())[&me] > 0);
     }
 }

@@ -20,6 +20,15 @@ fi
 
 [ -n "$session" ] || exec hgl-ai cap "$size" -- "$@"
 size=$(printf %s "$size" | tr kmgt KMGT)
+set -- -p MemoryMax="$size" -p MemorySwapMax=0 -p OOMPolicy=continue -- "$@"
+# Within a turn or a cap, stay within its limits.
+case "${HGL_AI_SLICE:-}" in
+  "" | -* | *[!A-Za-z0-9_.:-]*) ;;
+  *?.slice) set -- --slice="$HGL_AI_SLICE" "$@" ;;
+esac
+# systemd 254 and later expand $VAR in the arguments unless told not to.
+if systemd-run --help 2>/dev/null | grep -q -- --expand-environment; then
+  set -- --expand-environment=no "$@"
+fi
 XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} exec systemd-run --user --scope \
-  --quiet --collect --expand-environment=no -p MemoryMax="$size" -p MemorySwapMax=0 \
-  -p OOMPolicy=continue -- "$@"
+  --quiet --collect "$@"

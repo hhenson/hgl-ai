@@ -35,7 +35,7 @@ pub fn valid_nonce(nonce: &str) -> bool {
 
 /// The slice this process's caps join: [`SLICE_ENV`](crate::SLICE_ENV) (a turn's), else
 /// `app.slice`, where `systemd-run --user` puts them by default.
-fn parent_slice() -> String {
+pub(crate) fn parent_slice() -> String {
     std::env::var(crate::SLICE_ENV)
         .ok()
         .filter(|s| crate::valid_slice(s))
@@ -142,7 +142,11 @@ pub fn step_slices_supported() -> bool {
 /// Anonymous resident bytes of this step and its nested scopes. The kernel
 /// accounts shared pages once and excludes reclaimable file cache.
 pub fn step_rss(name: &str) -> Option<u64> {
-    let dir = container_cgroup(name, None)?;
+    anon(&container_cgroup(name, None)?)
+}
+
+/// Anonymous bytes charged to a cgroup and everything under it.
+pub(crate) fn anon(dir: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(dir.join("memory.stat"))
         .ok()?
         .lines()
