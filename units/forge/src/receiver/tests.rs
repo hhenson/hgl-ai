@@ -113,7 +113,7 @@ fn a_visit_survives_expiry_and_not_a_return_within_a_second() {
     let (a, b, z) = ("a".repeat(40), "b".repeat(40), "0".repeat(40));
     let line =
         |old: &str, new: &str, at: u32| format!("{old} {new} Forge <f@x> {at} +0400\tpush\n");
-    let visit = |log: &str| facts::newest(log, &a);
+    let visit = |log: &str| facts::newest(log, &a).map(|(text, _)| text);
     let first = line(&z, &b, 1) + &line(&b, &a, 5);
     let expired = line(&b, &a, 5);
     assert_eq!(visit(&first).unwrap(), visit(&expired).unwrap());
@@ -123,4 +123,18 @@ fn a_visit_survives_expiry_and_not_a_return_within_a_second() {
     assert_ne!(visit(&first).unwrap(), visit(&later).unwrap());
     assert!(visit("").is_err());
     assert!(visit(&(first + &line(&a, &b, 8))).is_err());
+}
+
+#[test]
+fn a_visit_is_told_once_its_second_is_over() {
+    let (a, z) = ("a".repeat(40), "0".repeat(40));
+    let log = format!("{z} {a} Forge <f@x> 7 +0400\tpush\n");
+    let (_, moved) = facts::newest(&log, &a).unwrap();
+    let ms = Duration::from_millis;
+    let left = |now: i64, part| facts::left(moved, (now, ms(part)));
+    assert_eq!(left(8, 0).unwrap(), None);
+    assert_eq!(left(7, 0).unwrap(), Some(ms(1000)));
+    assert_eq!(left(7, 999).unwrap(), Some(ms(1)));
+    // The clock went back: the same second can come again.
+    assert!(left(6, 999).is_err());
 }

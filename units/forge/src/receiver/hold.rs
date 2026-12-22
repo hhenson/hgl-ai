@@ -304,8 +304,8 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let mut db = facts::Database::open(cfg, "BEGIN IMMEDIATE")?;
     let at = facts::bind(&mut db, cfg, &ask.dir, ask.repo, land.pr)?;
     let source = SourceLock::take(cfg, &at, &land.head)?;
-    at.source(&mut db, ask.repo, land.pr, land.issues())?
-        .require(land)?;
+    let (now, _) = at.source(&mut db, ask.repo, land.pr, land.issues())?;
+    now.require(land)?;
     let record = || Record::open(place, ask.repo);
     // Any wait for the record's lock comes before the hub is read.
     let mut own = record()?;

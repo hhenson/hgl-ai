@@ -217,8 +217,8 @@ comes first and refuses both refs, or follows both.
 
 - **Visit:** a digest of the newest move in the source branch's reflog, which Git
   writes with the ref. A return to the same commit is another visit, and so is a
-  branch that was deleted and made again. If Git has expired that entry, the
-  attempt is refused.
+  branch that was deleted and made again. `git gc` keeps the entry and so the
+  visit, until the entry expires: then the attempt is refused.
 - **Facts:** a digest of the state and labels of the PR and the named issues, the
   PR's title and text, each review with its author, verdict, text, commit and
   dismissal, and each code thread comment with its author, text, place, commits
@@ -266,7 +266,10 @@ comes first and refuses both refs, or follows both.
 - **Mark:** only the lander can move it, always forward from the last one.
 - **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
   the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its
-  `hgl-receiver` line gives the identity, head, visit and facts.
+  `hgl-receiver` line gives the identity, head, visit and facts. Git's history
+  counts in seconds, so the answer waits until the second of the branch's newest
+  move is over. If the branch still moves after `check_limit`, or its newest move
+  is later than the clock, there is no answer and the reason says so.
 
 Set-up for repository ID `N`, as the forge's user. `STATE` is a private (0700)
 directory outside the repositories.
@@ -281,7 +284,8 @@ schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
 hub_wait = "2s"
-check_limit = "10s"                 # for the whole `prepared` hook, from its start
+check_limit = "10s"                 # for the whole `prepared` hook, from its start,
+                                    # and for a question about a branch that moves
 answer_wait = "2s"                  # for each lock to say that it was kept; the
                                     # hook waits three times that for both
 landing_settings = "/etc/example/landing.toml" # no default
@@ -348,7 +352,9 @@ Limits:
   the record shows nothing. Run `renew N` after every such restore.
 - A question or a fence is also refused while another push to `main` or the mark
   has passed its check and not ended. The lander asks again.
-- The source's file system must say when a file was made.
+- If the clock goes back between a question and its landing, a branch that is
+  deleted and made again in the same second as before, by the same pusher and at
+  the same commit, looks unmoved.
 - It reads Forgejo's own tables. After an upgrade that changes their version it
   refuses landings until `schema` allows the new one.
 - A repository without the hook stores a question's ref and gives no answer. The

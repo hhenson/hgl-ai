@@ -51,6 +51,7 @@ pub struct Config {
     hub_wait: String,
     /// How long the whole check may take, with the locks that it takes. Once it
     /// has passed only Git's own commit is left, and nothing interrupts that.
+    /// A question waits no longer than this for a branch that moves.
     #[serde(default = "ten_seconds")]
     check_limit: String,
     /// After Git's commit: how long each lock may take to say that it was kept.
@@ -605,7 +606,7 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
                     .filter(|i| !i.is_empty())
                     .map(str::parse)
                     .collect::<Result<Vec<u64>, _>>()?;
-                Some(facts::read(&cfg, &dir, repo, pr.parse()?, &issues)?)
+                Some(facts::answer(&cfg, &dir, repo, pr.parse()?, &issues)?)
             }
             None => None,
         };
@@ -624,7 +625,8 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
         record::Record::open(place, here()?.1)?.check(&cfg.main())?;
         if let Some(ask) = ask {
             let land = &ask.land;
-            facts::read(&cfg, &ask.dir, ask.repo, land.pr, land.issues())?.require(land)?;
+            let (now, _) = facts::read(&cfg, &ask.dir, ask.repo, land.pr, land.issues())?;
+            now.require(land)?;
             if let Some(rules) = &land.rules {
                 rules.settings_unchanged(&cfg)?;
                 let runtime = hub::runtime()?;
