@@ -11,15 +11,19 @@ const H1: &str = "1111111111111111111111111111111111111111";
 const H2: &str = "2222222222222222222222222222222222222222";
 const H3: &str = "3333333333333333333333333333333333333333";
 
-/// Keeps each request, and answers run N from `answer.N`, else from `answer`.
+/// Keeps each request in its run's slot, and answers run N from `answer.N`,
+/// else from `answer`.
 /// With `hold.N` it first waits for a decision on its stdin. As roles does,
 /// a record names the head its tree stood at (`HEAD`, shared by the hosts'
 /// scripts, as the task's branch is) and moves it to the head it committed.
+/// An owed end moves it only with a commit: a refusal before the commit
+/// names the prior link, and that is no checkpoint (review 12329 item 10).
 const SCRIPT: &str = r#"#!/bin/sh
 cd "DIR" || exit 1
 file=$3
-{ echo; cat "$file"; echo; } >> runs
-n=$(grep -c '}$' runs)
+# Each run takes its own slot: mkdir reserves it atomically.
+for n in $(seq 1 999); do mkdir "slot.$n" 2>/dev/null && break; done
+cp "$file" "slot.$n/request"
 turn=$(sed 's/.*"turn_id":"\([^"]*\)".*/\1/' "$file")
 owed=$(sed 's/.*"owed":{[^}]*"turn":"\([^"]*\)".*/\1/' "$file")
 if [ -f "hold.$n" ]; then read -r line || exit 1; fi
@@ -30,7 +34,10 @@ out="out.$$"
 sed "s/TURN_ID/$turn/g; s/OWED_ID/$owed/g; s/START_HEAD/$start/g" "$from" > "$out"
 cat "$out"
 new=$(sed -n 's/.*"record":{[^}]*"end_head":"\([0-9a-f]*\)".*/\1/p' "$out")
-if [ -z "$new" ]; then new=$(sed -n 's/.*"owed_end":{[^}]*"head":"\([0-9a-f]*\)".*/\1/p' "$out"); fi
+owed_end=$(sed -n 's/.*"owed_end":{\([^}]*\)}.*/\1/p' "$out")
+case "$owed_end" in *'"commits":["'*)
+  if [ -z "$new" ]; then new=$(echo "$owed_end" | sed -n 's/.*"head":"\([0-9a-f]*\)".*/\1/p'); fi
+esac
 if [ -n "$new" ]; then echo "$new" > "HEAD"; fi
 "#;
 
@@ -66,12 +73,28 @@ impl Script {
     fn hold(&self, run: usize) {
         std::fs::write(self.0.join(format!("hold.{run}")), "").unwrap();
     }
+    /// The requests in run order. Overlapping runs take separate slots
+    /// (review 12329 item 13); a stopped bridge can leave one unwritten.
     fn runs(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.0.join("runs"))
-            .unwrap_or_default()
-            .lines()
-            // A stopped bridge can cut the line of a run short.
-            .filter_map(|l| serde_json::from_str(l).ok())
+        let mut slots: Vec<(u64, PathBuf)> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .filter_map(|e| {
+                let path = e.ok()?.path();
+                let n = path
+                    .file_name()?
+                    .to_str()?
+                    .strip_prefix("slot.")?
+                    .parse()
+                    .ok()?;
+                Some((n, path.join("request")))
+            })
+            .collect();
+        slots.sort();
+        slots
+            .into_iter()
+            .filter_map(|(_, request)| {
+                serde_json::from_str(&std::fs::read_to_string(request).ok()?).ok()
+            })
             .collect()
     }
 }
@@ -312,7 +335,11 @@ impl W {
         for turn in &turns {
             assert!(state_reads(&turn.body), "{}", turn.body);
         }
-        match writer_pairs(&turns) {
+        let pairs: Vec<_> = turns
+            .iter()
+            .map(|t| (t.env.id.clone(), t.body.clone()))
+            .collect();
+        match writer_pairs(&pairs) {
             Err(why) if self.unknown_first_head && why.starts_with("missing turn start head") => {
                 let cut = turns.iter().any(|t| {
                     t.body["phase"] == "failed"
@@ -332,12 +359,11 @@ impl W {
 /// and its end agree, each writing end has a start head and a resolved end
 /// head, and a writing start has a writing end. A round end still owed at
 /// the end of a test is no conflict.
-fn writer_pairs(events: &[Message]) -> Result<(), String> {
+fn writer_pairs(events: &[(String, Value)]) -> Result<(), String> {
     let mut starts = BTreeMap::new();
     let mut ends = BTreeMap::new();
     let mut done = BTreeMap::new();
-    for e in events {
-        let b = &e.body;
+    for (event, b) in events {
         let (table, key) = if b["phase"] == "round-end-done" {
             (&mut done, b["from_turn"].as_str().unwrap().to_owned())
         } else if b["can_write"] != true {
@@ -345,7 +371,7 @@ fn writer_pairs(events: &[Message]) -> Result<(), String> {
         } else if b["phase"] == "started" {
             (&mut starts, b["id"].as_str().unwrap().to_owned())
         } else {
-            (&mut ends, e.env.id.clone())
+            (&mut ends, event.clone())
         };
         if let Some(previous) = table.insert(key, b.clone())
             && &previous != b
@@ -395,10 +421,14 @@ fn writer_pairs(events: &[Message]) -> Result<(), String> {
         let end = match (turn["forge_has"].as_bool(), done.get(id)) {
             (Some(true), None) => turn["end_head"].clone(),
             (Some(false), Some(d))
+                if turn["end_head"].is_string() && turn["end_head"] != d["end_head"] =>
+            {
+                return Err(format!("changed committed tip: {turn} and {d}"));
+            }
+            (Some(false), Some(d))
                 if ["id", "host", "seat", "binding", "family", "task"]
                     .iter()
-                    .all(|k| field(turn, k) == field(d, k))
-                    && (turn["end_head"].is_null() || turn["end_head"] == d["end_head"]) =>
+                    .all(|k| field(turn, k) == field(d, k)) =>
             {
                 d["end_head"].clone()
             }
@@ -424,7 +454,7 @@ fn writer_pairs(events: &[Message]) -> Result<(), String> {
     let running = |id: &String| {
         events
             .iter()
-            .all(|e| e.body["id"] != id.as_str() || e.body["phase"] == "started")
+            .all(|(_, b)| b["id"] != id.as_str() || b["phase"] == "started")
     };
     if let Some(id) = open.iter().find(|id| !running(id)) {
         return Err(format!("missing writer end of {id}"));
@@ -441,11 +471,57 @@ fn writer_pairs(events: &[Message]) -> Result<(), String> {
         };
         match tips.get(from) {
             Some(tip) if *tip == turn["start_head"] => {}
-            None if ends.contains_key(from) && !done.contains_key(from) => {}
+            Some(tip) => return Err(format!("stale successor of {from} at {tip}: {turn}")),
+            // Still owed: a successor starts at its committed head, where
+            // there is one.
+            None if ends.get(from).is_some_and(|p| {
+                !done.contains_key(from)
+                    && (!p["end_head"].is_string() || p["end_head"] == turn["start_head"])
+            }) => {}
             _ => return Err(format!("missing prior writer turn {from}: {turn}")),
         }
     }
     Ok(())
+}
+
+/// The mirror refuses what the reader refuses: a done that moves an owing
+/// end's committed head, and a successor that starts elsewhere than its
+/// predecessor's tip (review 12329 item 10).
+#[test]
+fn the_writer_mirror_refuses_a_moved_tip_and_a_stale_successor() {
+    let turn = |id: &str, start: &str, end: Option<&str>, forge: bool, from: Option<&str>| {
+        let mut b = json!({"phase":"ended","id":id,"host":"h","seat":worker("impl"),
+            "task":{"repo":"demo","issue":12},"binding":1,"family":"gpt","model":"m",
+            "can_write":true,"start_head":start,"forge_has":forge});
+        if let Some(end) = end {
+            b["end_head"] = json!(end);
+        }
+        if let Some(from) = from {
+            b["from_turn"] = json!(from);
+        }
+        b
+    };
+    let done = |from: &str, head: &str| {
+        json!({"phase":"round-end-done","id":"a","host":"h","seat":worker("impl"),
+            "task":{"repo":"demo","issue":12},"binding":1,"family":"gpt",
+            "end_head":head,"forge_has":true,"from_turn":from})
+    };
+    let owing = ("ea".to_owned(), turn("a", H0, Some(H1), false, None));
+    let at = |head: &str| ("eb".to_owned(), turn("b", head, Some(H3), true, Some("ea")));
+    let paid = |head: &str| ("da".to_owned(), done("ea", head));
+    assert_eq!(writer_pairs(&[owing.clone(), paid(H1), at(H1)]), Ok(()));
+    let moved = writer_pairs(&[owing.clone(), paid(H2), at(H2)]).unwrap_err();
+    assert!(moved.starts_with("changed committed tip"), "{moved}");
+    let stale = writer_pairs(&[owing.clone(), paid(H1), at(H0)]).unwrap_err();
+    assert!(stale.starts_with("stale successor"), "{stale}");
+    // Still owed: a successor at another head than the committed one.
+    let early = writer_pairs(&[owing.clone(), at(H2)]).unwrap_err();
+    assert!(early.starts_with("missing prior writer turn"), "{early}");
+    // An uncommitted debt has no head until its done states one.
+    let open = ("ea".to_owned(), turn("a", H0, None, false, None));
+    assert_eq!(writer_pairs(&[open.clone(), paid(H2), at(H2)]), Ok(()));
+    let stale = writer_pairs(&[open, paid(H2), at(H0)]).unwrap_err();
+    assert!(stale.starts_with("stale successor"), "{stale}");
 }
 
 /// The reader's rule for a turn event (units/state/src/lib.rs `valid_turn`):
@@ -861,6 +937,53 @@ async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
     assert_eq!(reply["state"], "done", "{reply}");
     running.stop().await.unwrap();
     second.stop().await.unwrap();
+    w.check();
+}
+
+/// A debt refused before its commit has no checkpoint; the first real one,
+/// though its push is refused, is pinned, and done and the successor are at
+/// it (review 12329 item 10).
+#[tokio::test(start_paused = true)]
+async fn an_uncommitted_debt_is_paid_at_its_first_real_checkpoint() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    // Refused before the commit: the round end names the prior link.
+    w.roles.answer(
+        1,
+        failed(json!({"round_end":{"head":"START_HEAD","pushed":false,
+            "refusal":"hook declined","commits":[]},
+            "run":{"session":"model-a-[impl-demo#12]","result_ok":true}})),
+    );
+    // The run alone commits H2, and its push is refused too.
+    w.roles
+        .answer(2, failed(json!({"owed_end":paid(H2, false)})));
+    w.roles.hold(2);
+    w.assign("owing").await;
+    let doc = w.until(DOC, |d| d["turn"].get("owed").is_some()).await;
+    let end = doc["turns"][0].clone();
+    assert_eq!(end["body"]["forge_has"], false);
+    assert!(end["body"].get("end_head").is_none(), "{end:#}");
+    assert!(end["owed"].get("committed").is_none(), "{end:#}");
+    w.end_turn(&doc["turn"]["id"]).await;
+    let doc = w.until(DOC, |d| d["turns"][1]["published"] == true).await;
+    assert_eq!(doc["turns"][0]["owed"]["committed"], H2);
+    assert!(doc["turns"][0]["owed"].get("done").is_none());
+    // The next turn pays it at H2 and starts there.
+    let mut both = wrote(H3);
+    both["owed_end"] = paid(H2, true);
+    w.roles.answer(3, both);
+    let next = w.assign("next").await;
+    w.h.ack(&next).await;
+    let done = w.turns("round-end-done");
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].body["from_turn"], end["id"]);
+    assert_eq!(done[0].body["end_head"], H2);
+    let ended = w.turns("ended");
+    let last = ended.last().unwrap();
+    assert_eq!(last.body["start_head"], H2, "{:#}", last.body);
+    assert_eq!(last.body["end_head"], H3);
+    running.stop().await.unwrap();
     w.check();
 }
 
@@ -2410,10 +2533,18 @@ async fn a_topics_build_wait_keeps_the_tasks_tree_from_a_writer() {
     let place = builder.send_note_to(&topic, built).await.unwrap().place;
     w.h.ack(&place).await;
     w.h.ack(&work).await;
-    // Both ran, the topic's turn and then the writer's; the two can overlap,
-    // so the script's own count is not read here.
+    // Both ran, the topic's turn and then the writer's. The two can overlap:
+    // each run has its own slot, so each request is kept once (review 12329
+    // item 13).
     assert_eq!(w.h.doc(TOPIC).await["turns"].as_array().unwrap().len(), 2);
     assert_eq!(w.h.doc(DOC).await["turns"].as_array().unwrap().len(), 1);
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 3, "{runs:#?}");
+    let ids: std::collections::BTreeSet<_> =
+        runs.iter().map(|r| r["turn_id"].to_string()).collect();
+    assert_eq!(ids.len(), 3);
+    let writer = runs.iter().filter(|r| r["seat"] == json!(worker("impl")));
+    assert_eq!(writer.count(), 1);
     running.stop().await.unwrap();
     w.check();
 }

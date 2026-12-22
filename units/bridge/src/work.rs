@@ -1125,11 +1125,15 @@ fn end_body(turn: &Value, out: &TurnOut, now: Time) -> Result<Value> {
         return Ok(body);
     }
     // Roles names a committed head only in its record. The round end's own
-    // head is the prior link where the commit itself was refused.
+    // head is the prior link where the commit itself was refused: that is
+    // no head of this end, which then states none (review 12329 item 10).
+    let committed = end["pushed"] == true || !list(end, "commits").is_empty();
     let head = if record.is_object() {
         &record["end_head"]
-    } else {
+    } else if committed {
         &end["head"]
+    } else {
+        &Value::Null
     };
     if head.is_string() {
         body["end_head"] = head.clone();
@@ -1164,11 +1168,13 @@ fn done(owing: &Value, head: &Value) -> Result<Value> {
 }
 
 /// What the owed round end of `paid` did to the debts of `host`. A push pays
-/// every debt there: each keeps its own committed head, and the one taken up
-/// has the head pushed. `record`: the run's record where the run was the
-/// debt's alone. It names the head committed for it, though the list of
-/// commits may be lost, and none where the refusal came before the commit
-/// (roles, record).
+/// every debt there: each keeps its own committed head through done, and one
+/// that committed nothing has the head pushed. The first committed head is
+/// the debt's checkpoint: a later refusal never moves it, and work past it
+/// is its successor's (review 12329 item 9). `record`: the run's record
+/// where the run was the debt's alone. It names the head committed for it,
+/// though the list of commits may be lost, and none where the refusal came
+/// before the commit (roles, record).
 fn pay(turns: &mut [Value], host: &Value, paid: &Value, record: Option<&Value>) -> Result<()> {
     let Some(named) = turns
         .iter()
@@ -1186,7 +1192,9 @@ fn pay(turns: &mut [Value], host: &Value, paid: &Value, record: Option<&Value>) 
             .filter(|h| h.is_string())
             .cloned()
             .or_else(|| (!list(paid, "commits").is_empty()).then(|| paid["head"].clone()));
-        if let Some(head) = committed {
+        if let Some(head) = committed
+            && !owed["committed"].is_string()
+        {
             owed["committed"] = head;
         }
         if let Some(why) = paid.get("refusal") {
@@ -1194,15 +1202,12 @@ fn pay(turns: &mut [Value], host: &Value, paid: &Value, record: Option<&Value>) 
         }
         return Ok(());
     }
-    let newest = turns
-        .iter()
-        .rposition(|t| t["owed"]["host"] == *host && t["owed"].get("done").is_none());
-    for (i, turn) in turns.iter_mut().enumerate() {
+    for turn in turns.iter_mut() {
         if turn["owed"]["host"] != *host || turn["owed"].get("done").is_some() {
             continue;
         }
         let head = match &turn["owed"]["committed"] {
-            own if own.is_string() && Some(i) != newest => own.clone(),
+            own if own.is_string() => own.clone(),
             _ => paid["head"].clone(),
         };
         turn["owed"]["done"] = done(turn, &head)?;
@@ -1389,6 +1394,7 @@ mod tests {
     const H1: &str = "1111111111111111111111111111111111111111";
     const H2: &str = "2222222222222222222222222222222222222222";
     const H3: &str = "3333333333333333333333333333333333333333";
+    const H4: &str = "4444444444444444444444444444444444444444";
 
     fn now() -> Time {
         kit::clock::parse_stamp("20261218T000000Z").unwrap()
@@ -1555,15 +1561,33 @@ mod tests {
         assert_eq!(turns[1]["owed"]["committed"], H3);
         assert_eq!(turns[1]["owed"]["refusal"], "protected");
         assert!(turns.iter().all(|t| t["owed"].get("done").is_none()));
+        // A later refusal never moves the checkpoint.
+        let again = json!({"turn":"b","pushed":false,"commits":["y"],"head":H1,
+            "refusal":"again"});
+        pay(
+            &mut turns,
+            &json!("one"),
+            &again,
+            Some(&json!({"end_head":H1})),
+        )
+        .unwrap();
+        assert_eq!(turns[1]["owed"]["committed"], H3);
+        assert_eq!(turns[1]["owed"]["refusal"], "again");
 
-        let pushed = json!({"turn":"b","pushed":true,"head":H3});
+        let pushed = json!({"turn":"b","pushed":true,"head":H4});
         pay(&mut turns, &json!("one"), &pushed, None).unwrap();
         let heads: Vec<_> = turns
             .iter()
             .map(|t| t["owed"]["done"]["body"]["end_head"].clone())
             .collect();
-        // Each keeps its own commit; the newest has the head pushed.
-        assert_eq!(heads, [json!(H1), json!(H3), json!(H3)]);
+        // Each keeps its own commit through done, the newest too: work past
+        // it is its successor's.
+        assert_eq!(heads, [json!(H1), json!(H3), json!(H2)]);
+        // One that committed nothing has the head pushed.
+        let mut turns = vec![debt("a", None)];
+        let pushed = json!({"turn":"a","pushed":true,"head":H4});
+        pay(&mut turns, &json!("one"), &pushed, None).unwrap();
+        assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H4);
         assert_eq!(turns[0]["owed"]["done"]["body"]["from_turn"], "a");
     }
 
