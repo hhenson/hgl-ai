@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.forge.risk.<repo>.<pr>: the forge's evidence for the risk of one pull request (hgl-ai#2930), written only by the forge adaptor. It states facts. The coordinator and the lander decide the tier by them. `<repo>` is key-token.v1. From v2's IssueRef, TierIssue and LabelHistoryEntry (crates/forge/src/forge.rs) as closing_issues, tier_issue, issue_labels and label_history read them. v2 read the forge at each use; the retained record is new, since only the adaptor may read the forge. Level: the task's.\n\nWriting. Every write is the kit's put-if-revision, and one that conflicts is discarded. Before an attempt reads the forge, the adaptor writes `state` refreshing with a new refresh. It then commits the result as `read`. It begins an attempt when a task is bound, or another one in its place; after each evt.forge.pr of this pull request except a pull-request-read at the same head; after each evt.forge.issue of a subject; on an explicit read; at each reconciliation; and at its start for every open pull request, before it answers any request. Before it publishes an event that begins an attempt, it writes `refreshing` in each document that the event concerns. It publishes only once the hub has taken those writes, and then begins the attempt with a refresh of its own. So whoever can see the event finds the document no longer current. An attempt cut off by a stop leaves `refreshing`, and the start makes a new one. So the document never needs an event that has expired, and it is rebuilt from the forge alone on a hub that has none. A result with an unknown part takes along the last complete one as `kept`, from the `read` or the `kept` of the document that it replaces, through any number of failures and restarts. The schema cannot require it, so the writer's tests do.\n\nMemory. `seen` holds each label that was seen on a subject and that the history has not accounted for since. So no failed read, expired event or restart loses it: the next result replaces `read`, and `kept` is only the last complete one.\n- A result accounts for a label of a subject only where the subject's transitions are known and one of these holds: the label is on it; or its row in `seen` has a `from`, and `latest` has a row for the label with at least that id. Where the row has no `from`, nothing shows that a removal on record came after the sighting, and only a result that finds the label on the subject accounts for it.\n- The write that replaces `read` works `seen` out. It takes the rows of the old `seen`, each label that the old `read` has on a subject or has in `latest` as anything but a removal by the owner, and each label that the new result has on a subject whose transitions are unknown. It leaves out those that the new result accounts for. A row leaves in no other way.\n- A row stays while its subject is not in the set. Where the subject was moved, it takes the identity that the forge now answers with.\n- An attempt that ends without a result, since something moved, a write conflicted or the result does not fit, still writes a row for each label that it saw on a subject: with its next `refreshing`, or into the one that stays.\n- The `refreshing` that is written before an event that shows a label on a subject has the row for it, with no `from`.\n- A later sighting of a label that has a row replaces its `from`, or takes it away.\n- A row that no result accounts for stays. The way out is the forge's own record: the label is added again, a result finds it there, and the owner removes it.\nA stop loses only what an attempt saw and had not written, which no document and no event ever stated. The memory is this document's and says nothing for another pull request. The schema cannot check it, so the writer's tests do, through partial reads and a restart.\n\nSize. A result is committed only where the whole document, with its `kept` and `seen`, is at most the kit's limit for a document (MAX_DOC_BYTES, 1114112 bytes) less 16 KiB. The 16 KiB is kept free for the next `refreshing`, which adds one refresh.v1 to what is there and is smaller than that by the bounds stated in it. No row of `seen` uses that room: one that does not fit is left out, and `whole` is false instead. So an attempt can always make the document not current, also after a restart. A result that does not fit is evidence that is not available, also where it is a small failure beside a large `kept`. It is never cut short, and no `kept` is dropped to make room. The attempt ends with no commit: the document stays `refreshing` with the `read` and the `kept` that it had, and what Memory adds to `seen`, so the last complete result is still there, and each request that the attempt names is refused. The adaptor does not repeat it for its size. The next reason above begins a new attempt, whose result is committed if it fits. The writer's tests show this at the limit. There is one document for a pull request, replaced and not appended to. It is deleted once the pull request is closed and its task is over.\n\nReading. Before the coordinator or the lander relies on this document to lower what a change needs, it asks afresh with req.forge.refresh and holds to the proof and the limit stated there. To have read evt.forge.> to its tail is needed and is not enough: a linked issue in a repository that sends the adaptor no webhook changes silently. An event named above, for this pull request or a subject, with a place after `read.refresh.through` is a known change, such as an edit at the same head, and the document is not current though it still stands. Nor is it where the reader cannot show that it has every event after that place up to the tail. A reader without that proof, or without a document, treats the risk as unknown.\n\nWhat this schema cannot check, so each reader does: the key names `repo` and `pr`; `read.full_repo` equals the full name configured for `repo` (v2's Settings::full) once that is put in lower case, as v2's IssueRef does: Acme/Demo in the settings is acme/demo here. The whole name is compared, not only its last part; the pull request, the task (in its own repository) and each closing reference that is an issue have exactly one subject each; a reader that knows the task finds it in `read.task`, as an issue; no label has two rows in `latest`; a label that is present has no latest transition `removed`, and one that is absent has none `added`; where `state` is read, a subject whose labels and transitions are both known has no row with a `from` in `seen`. A document that fails one is treated as unknown.\n\nThe rule for a label such as risk-high (v2's risk_high_with_forge): it counts as cleared for a subject only where labels and transitions are known, the label is absent, it has no row in `seen`, `seen.whole` is not false, and either its row in `latest` is a removal whose actor is the owner of the pull request's repository, or it has no row there and the reader has never seen the label on that subject. So a removal by the owner clears nothing that was seen after it, or that may have been. An empty history clears no risk-high that was seen, and an absent label alone proves no removal. Unknown never lowers a tier. A current pull-request-read and the verified comparison are needed beside this document.",
+  "description": "doc.forge.risk.<repo>.<pr>: the forge's evidence for the risk of one pull request (hgl-ai#2930), written only by the forge adaptor. It states facts. The coordinator and the lander decide the tier by them. `<repo>` is key-token.v1. From v2's IssueRef, TierIssue and LabelHistoryEntry (crates/forge/src/forge.rs) as closing_issues, tier_issue, issue_labels and label_history read them. v2 read the forge at each use; the retained record is new, since only the adaptor may read the forge. Level: the task's.\n\nWriting. Every write is the kit's put-if-revision, and one that conflicts is discarded. Before an attempt reads the forge, the adaptor writes `state` refreshing with a new refresh. It then commits the result as `read`. It begins an attempt when a task is bound, or another one in its place; after each evt.forge.pr of this pull request except a pull-request-read at the same head; after each evt.forge.issue of a subject; after each evt.forge.comment and evt.forge.review of this pull request, and each webhook of a comment there that publishes nothing, since their texts can name a closing issue; on an explicit read; at each reconciliation; and at its start for every open pull request, before it answers any request. Before it publishes an event that begins an attempt, it writes a new `refreshing` in each document that the event concerns, and makes the document of an open pull request that has none. It publishes only once the hub has taken those writes, and commits no result in those documents until the hub has the event, also after a stop. Then it begins the attempt with a refresh of its own. So whoever can see the event finds the document no longer current. A binding is held in the same way: `refreshing` is written before the binding is saved, and no result is committed between the two. An attempt cut off by a stop leaves `refreshing`, and the start makes a new one. So the document never needs an event that has expired, and it is rebuilt from the forge alone on a hub that has none. A result with an unknown part takes along the last complete one as `kept`, from the `read` or the `kept` of the document that it replaces, through any number of failures and restarts. The schema cannot require it, so the writer's tests do.\n\nMemory. `seen` holds each label that was seen on a subject and that the history has not accounted for since. So no failed read, expired event or restart loses it: the next result replaces `read`, and `kept` is only the last complete one.\n- Order. The forge numbers the records of all its timelines in one sequence that only rises. A sighting is whatever shows the label on the subject: its labels, the issue or the pull request itself, or a webhook when it came. The `from` of a sighting is one more than `last` of a timeline of the subject whose read began after it. So a record with that id or a later one was made after the sighting. An earlier one proves nothing: it may be older. A timeline read before the sighting gives no `from`, since a removal and a new addition can lie between the two reads. So a result states labels that were read before its timeline, and labels read again after it are a sighting of their own.\n- No `from`: no timeline was read after the sighting, the order is not known, and no record accounts for the label. The next whole timeline of the subject gives the row its `from`, also where the result then states the transitions as unknown.\n- A transition that was read is held as a row too, with its own id as `from`, unless it is a removal by the owner.\n- Two rows of one label on one subject are one row: with no `from` where either has none, else with the greater. A `from` never becomes smaller.\n- A result accounts for a row only where the subject's transitions are known and one of these holds. The label is on the subject and its latest transition is `added`. The label is on it with no record, and neither `read` nor `kept` of the document that is replaced has a transition of it there. The label is not on it, and its latest transition is a removal with at least the id `from`.\n- Where a row of a subject in the set is not accounted for, a record is lost or its order is not known, and the result states the subject's transitions as unknown. So do later ones, also after a restart, until a result accounts for it. The way out is the forge's own record: the label is added again and removed again, by the owner where only the owner may clear it. Both records are later than `from`, whether or not the adaptor sees the label between them.\n- The write that replaces `read` works `seen` out. It takes the rows of the old `seen`; each label that the old `read` has on a subject whose transitions are known, with one more than `last` as `from`; the latest transitions of the old `read`; and what the attempt saw. It leaves out the rows that the new result accounts for. A row leaves in no other way, and it stays while its subject is not in the set.\n- An attempt that ends without a result, since something moved, a write conflicted or the result does not fit, still writes a row for each label and each transition that it saw: with its next `refreshing`, or into the one that stays.\n- The `refreshing` that is written before an event that shows a label on a subject has the row for it.\n- Moves. `names` of a row are the references that led to its subject. Where one of them now leads to another identity, the row is written for that one too, also after the reference was out of the set or after a restart. The row of the old identity goes only where the forge answers the old identity itself with the new one.\nA stop loses only what an attempt saw and had not written, which no document and no event ever stated. The memory is this document's and says nothing for another pull request. The schema cannot check it, so the writer's tests do, through partial reads and a restart.\n\nSize. A result is committed only where the whole document, with its `kept` and `seen`, is at most the kit's limit for a document (MAX_DOC_BYTES, 1114112 bytes) less 16 KiB. The 16 KiB is kept free for the next `refreshing`, which adds one refresh.v1 to what is there and is smaller than that by the bounds stated in it. No row of `seen` uses that room: one that does not fit is left out, and `whole` is false instead, with the greatest `from` of those left out as `seen.from`. Then a removal by the owner with a smaller id is no proof for any subject, and the result states the transitions of a subject that has one as unknown. So an attempt can always make the document not current, also after a restart. A result that does not fit is evidence that is not available, also where it is a small failure beside a large `kept`. It is never cut short, and no `kept` is dropped to make room. The attempt ends with no commit: the document stays `refreshing` with the `read` and the `kept` that it had, and what Memory adds to `seen`, so the last complete result is still there, and each request that the attempt names is refused. The adaptor does not repeat it for its size. The next reason above begins a new attempt, whose result is committed if it fits. The writer's tests show this at the limit. There is one document for a pull request, replaced and not appended to. It is deleted once the pull request is closed and its task is over.\n\nReading. Before the coordinator or the lander relies on this document to lower what a change needs, it asks afresh with req.forge.refresh-risk and holds to the proof and the limit stated there. To have read evt.forge.> to its tail is needed and is not enough: a linked issue in a repository that sends the adaptor no webhook changes silently. An event named above, for this pull request or a subject, with a place after `read.refresh.through` is a known change, such as an edit at the same head, and the document is not current though it still stands. Nor is it where the reader cannot show that it has every event after that place up to the tail. A reader without that proof, or without a document, treats the risk as unknown.\n\nWhat this schema cannot check, so each reader does: the key names `repo` and `pr`; `read.full_repo` equals the full name configured for `repo` (v2's Settings::full) once that is put in lower case, as v2's IssueRef does: Acme/Demo in the settings is acme/demo here. The whole name is compared, not only its last part; the pull request, the task (in its own repository) and each closing reference that is an issue have exactly one subject each; a reader that knows the task finds it in `read.task`, as an issue; no label has two rows in `latest`; a label that is present has no latest transition `removed`, and one that is absent has none `added`; where `state` is read, a subject whose labels and transitions are both known has no row with a `from` in `seen`; no id in `latest` is greater than `last`. A document that fails one is treated as unknown.\n\nThe rule for a label such as risk-high (v2's risk_high_with_forge): it counts as cleared for a subject only where labels and transitions are known, the label is absent, it has no row in `seen`, and either its row in `latest` is a removal whose actor is the owner of the pull request's repository, or it has no row there, `seen.whole` is not false and the reader has never seen the label on that subject. Where `seen.whole` is false, the removal counts only with at least the id `seen.from`, and none counts where that is absent. So a removal by the owner clears nothing that was seen after it, or that may have been. An empty history clears no risk-high that was seen, and an absent label alone proves no removal. Unknown never lowers a tier. A current pull-request-read and the verified comparison are needed beside this document.",
   "type": "object",
   "properties": {
     "repo": {
@@ -372,7 +372,7 @@
                       "minLength": 1,
                       "maxLength": 255
                     },
-                    "description": "Every label, spelled as the forge has it. Empty: it has none. Compare ignoring case, as v2 does."
+                    "description": "Every label, spelled as the forge has it. Empty: it has none. Compare ignoring ASCII case, as v2 does: no other letters are folded."
                   },
                   "reason": {
                     "type": "string",
@@ -415,7 +415,7 @@
               },
               "transitions": {
                 "type": "object",
-                "description": "The label history (v2's label_history), read to its last page. `unknown`: a read failed, a page or a row was missing or malformed, the labels changed while it was read, or the history is shown to lack a record: a label with a row in `seen` is gone, and the history has no record of it or only ones before the `from` of that row. That last one stays unknown in every later attempt, also after a restart, until the history accounts for the label. A row in `seen` with no `from`, where the history has a record of the label, does not make this unknown: the row alone keeps that one label from being cleared. Unknown is never written as an empty history.",
+                "description": "The label history (v2's label_history), read to its last page. `unknown`: a read failed, a page or a row was missing or malformed, the labels changed while it was read, or it does not account for what was seen: a label that is on the subject has a removal as its latest transition, one that is not has an addition, a row in `seen` is not accounted for, or a removal by the owner is before `seen.from` (Memory, above). Unknown is never written as an empty history.",
                 "properties": {
                   "state": {
                     "enum": [
@@ -425,7 +425,7 @@
                   },
                   "latest": {
                     "type": "array",
-                    "description": "For each label that the whole history names, its latest transition: the greatest `at`, and for equal times the greatest `id`, whatever the order of the pages (v2's risk_high_with_forge). One row for a label, ignoring case. A label with no row was never added or removed.",
+                    "description": "For each label that the whole history names, its latest transition: the greatest `at`, and for equal times the greatest `id`, whatever the order of the pages (v2's risk_high_with_forge). One row for a label, ignoring ASCII case. A label with no row was never added or removed.",
                     "items": {
                       "type": "object",
                       "description": "v2's LabelHistoryEntry.",
@@ -489,6 +489,11 @@
                       ]
                     }
                   },
+                  "last": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "The greatest id of any record in the timeline that was read, not only of labels; 0 where it had none. Never less than the document that is replaced shows for the subject: `last` and the ids of its `read` and `kept`, and `from` less one of its rows. So a comment that was deleted does not make it smaller. One more than this is the `from` of a label that was seen before the read. Absent: the result gives no sighting a `from`."
+                  },
                   "reason": {
                     "type": "string",
                     "minLength": 1,
@@ -519,6 +524,9 @@
                         "const": "unknown"
                       },
                       "latest": {
+                        "enum": []
+                      },
+                      "last": {
                         "enum": []
                       }
                     },
@@ -640,7 +648,7 @@
       "properties": {
         "labels": {
           "type": "array",
-          "description": "One row for a subject and label, ignoring case.",
+          "description": "One row for a subject and label, ignoring ASCII case.",
           "items": {
             "type": "object",
             "properties": {
@@ -661,7 +669,30 @@
               "from": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "The smallest id of a record that is newer than the sighting. Stated only where the attempt that saw the label also read the whole timeline, and the labels did not change meanwhile: the id of the latest record of the label there, or the next number where that is a removal and the label was on the subject, or 1 where there was no record. Absent: the timeline was not read with it, or a webhook showed the label. A webhook can be late, and it does not say which records came before it."
+                "description": "The smallest id of a record that is known to be later than the sighting: Order, above. Of a transition that was read, its own id. Absent: the order is not known, and no record accounts for the row."
+              },
+              "names": {
+                "type": "array",
+                "description": "The references that led to this subject: Moves, above. Absent or empty: only its own identity did.",
+                "items": {
+                  "type": "object",
+                  "description": "A reference as the pull request or the binding names it.",
+                  "properties": {
+                    "full_repo": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}/[a-z0-9_-][a-z0-9._-]{0,99}$",
+                      "description": "`owner/repo`, lower case (v2's IssueRef.full_repo)."
+                    },
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "full_repo",
+                    "number"
+                  ]
+                }
               }
             },
             "required": [
@@ -673,12 +704,36 @@
         },
         "whole": {
           "type": "boolean",
-          "description": "false: a row did not fit, so any label may have been seen on any subject after the last record of it. Then no label that is absent counts as cleared, also not by a removal by the owner. It stays false as long as the document exists."
+          "description": "false: a row did not fit, so any label may have been seen on any subject. Then no empty history clears a label, and a removal by the owner does only with at least the id `from` below. It stays false as long as the document exists."
+        },
+        "from": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Only where `whole` is false: the greatest `from` of all the rows left out so far. Absent there: one of them had none, so no removal clears a label, and it stays absent."
         }
       },
       "required": [
         "labels",
         "whole"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "whole": {
+              "const": true
+            },
+            "from": {
+              "enum": []
+            }
+          }
+        },
+        {
+          "properties": {
+            "whole": {
+              "const": false
+            }
+          }
+        }
       ]
     }
   },

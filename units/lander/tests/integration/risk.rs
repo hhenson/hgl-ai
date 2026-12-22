@@ -49,7 +49,7 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
             "the risk evidence is not of this refresh",
             |reply| {
                 let value = reply.as_mut().unwrap().value.as_mut().unwrap();
-                value["risk"]["refresh"] = json!("rf-9");
+                value["refresh"] = json!("rf-9");
             },
             keep,
         ),
@@ -593,7 +593,7 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
     let (lander, running) = fleet.start(fleet.site()).await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
     assert_eq!(reply.state, Said::Accepted);
-    let ask = "req.forge.refresh";
+    let ask = "req.forge.refresh-risk";
     let act = async {
         hub.until(|hub| stated(hub, ask).len() == 1).await;
         fleet.clock.advance(service_seconds(7));
@@ -663,7 +663,7 @@ async fn the_wait_for_the_forge_ends_with_the_lease() -> Result<()> {
     let position = async || Ok(9);
     let sent = journal.attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
     let expire = async {
-        hub.until(|hub| !stated(hub, "req.forge.refresh").is_empty())
+        hub.until(|hub| !stated(hub, "req.forge.refresh-risk").is_empty())
             .await;
         clock.advance(TTL);
         std::future::pending::<()>().await

@@ -86,6 +86,7 @@ fn each_contract_example_is_read_or_gives_no_credit() {
             "foreign-issue-cleared-by-the-owner",
             "removed-before-this-hub-existed",
             "removed-by-the-owner",
+            "seen-label-removed-by-the-owner-since",
             "task-12-pr-40",
             "tied-times-greatest-id-wins",
         ]
@@ -100,8 +101,12 @@ fn each_contract_example_is_read_or_gives_no_credit() {
             "linked-issue-changed-refreshing",
             "linked-issue-high-by-a-webhook",
             "no-task-bound",
+            "removal-read-by-a-discarded-attempt",
             "risk-seen-then-no-trace-restarted",
+            "seen-by-a-webhook-with-its-order",
             "seen-label-did-not-fit",
+            "seen-label-did-not-fit-with-its-order",
+            "task-high-before-the-first-read",
             "visit-not-known",
         ]
     );
@@ -217,6 +222,22 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
         let labels = plain(&doc).unwrap();
         assert_eq!(labels.closing[0].high, high, "{}", doc["seen"]);
     }
+    // What did not fit has an order: a removal from there on is later. No
+    // empty history clears anything then.
+    let since = example("seen-label-did-not-fit-removed-by-the-owner-since");
+    let from = |edit: &dyn Fn(&mut Value)| {
+        let mut doc = since.clone();
+        edit(&mut doc);
+        let labels = plain(&doc).unwrap();
+        assert!(labels.pr.high && labels.issue.high);
+        labels.closing[0].high
+    };
+    assert!(!from(&|_| {}));
+    assert!(!from(&|d| d["seen"]["from"] = json!(344)));
+    assert!(from(&|d| d["seen"]["from"] = json!(345)));
+    assert!(from(
+        &|d| _ = d["seen"].as_object_mut().unwrap().remove("from")
+    ));
     for name in [
         "linked-issue-high-by-a-webhook-after-a-restart",
         "seen-label-did-not-fit-after-a-restart",
@@ -230,7 +251,7 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
     let base = example("asked-for-a-landing");
     assert!(plain(&base).is_ok());
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 14] = [
+    let cases: [(&str, Edit); 15] = [
         ("invalid risk evidence", |d| d["repo"] = json!("other")),
         ("invalid risk evidence", |d| d["pr"] = json!(41)),
         ("invalid risk evidence", |d| {
@@ -276,6 +297,13 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
             let row = latest[0].clone();
             latest.as_array_mut().unwrap().push(row);
         }),
+        (
+            "the history of acme/demo#12 has a record after its last",
+            |d| {
+                let history = &mut d["read"]["subjects"][1]["transitions"];
+                history["last"] = json!(history["latest"][0]["id"].as_u64().unwrap() - 1);
+            },
+        ),
     ];
     for (why, edit) in cases {
         let mut doc = base.clone();
@@ -442,23 +470,46 @@ fn a_change_after_the_read_makes_it_old_but_a_read_at_the_head_does_not() {
     issue.body["number"] = json!(41);
     issue.env.sender = "tester".into();
     assert_eq!(old(&issue), None);
+    // A comment or a review, at any head: its text can name a closing issue.
+    for bytes in [
+        &include_bytes!(
+            "../../../../contracts/forge/evt.forge.comment.v1.examples/ok/created.json"
+        )[..],
+        include_bytes!("../../../../contracts/forge/evt.forge.review.v1.examples/ok/changes.json"),
+    ] {
+        let mut m = event(bytes, through + 1);
+        for (pr, number, changed) in [
+            (Some(40), 40, true),
+            (None, 40, true),
+            (Some(41), 41, false),
+            (None, 41, false),
+        ] {
+            m.env.about.as_mut().unwrap().pr = pr;
+            m.body["number"] = json!(number);
+            assert_eq!(old(&m), why.clone().filter(|_| changed), "{pr:?} {number}");
+        }
+        m.body["number"] = json!(40);
+        m.env.about.as_mut().unwrap().repo = Some("other".into());
+        assert_eq!(old(&m), None);
+        m.env.about.as_mut().unwrap().repo = Some("demo".into());
+        m.place.seq = through;
+        assert_eq!(old(&m), None);
+    }
 }
 
 fn reply(id: &str, sender: &str, reply: Reply) -> Message {
-    let bytes = json!({"env":{"id":"answer","kind":"reply.forge.refresh","v":1,
+    let bytes = json!({"env":{"id":"answer","kind":"reply.forge.refresh-risk","v":1,
         "time":"20261222T081600Z","sender":sender},"body":reply.body(id)});
     Message::decode(&serde_json::to_vec(&bytes).unwrap(), Place::new("INBOX", 0)).unwrap()
 }
 
 #[test]
 fn only_the_answer_to_this_request_is_a_proof() {
-    let value = json!({"risk":{"revision":90,"refresh":"rf-0020"}});
+    let value = json!({"revision":90,"refresh":"rf-0020"});
     let good = Reply::value(value.clone());
     let found = proof(&reply("ask-1", "forge", good.clone()), "ask-1".into()).unwrap();
     assert_eq!(found.revision, Revision(90));
     assert_eq!(found.refresh, "rf-0020");
-    let mut more = value.clone();
-    more["owner-review"] = value["risk"].clone();
     for (id, sender, answer) in [
         ("ask-2", "forge", good.clone()),
         ("ask-1", "builder", good.clone()),
@@ -466,12 +517,13 @@ fn only_the_answer_to_this_request_is_a_proof() {
         ("ask-1", "forge", Reply::accepted()),
         ("ask-1", "forge", Reply::done()),
         ("ask-1", "forge", Reply::refused("too large")),
-        ("ask-1", "forge", Reply::value(more)),
         (
             "ask-1",
             "forge",
-            Reply::value(json!({"risk":{"revision":90}})),
+            Reply::value(json!({"risk":value.clone()})),
         ),
+        ("ask-1", "forge", Reply::value(json!({"revision":90}))),
+        ("ask-1", "forge", Reply::value(json!({"refresh":"rf-0020"}))),
     ] {
         assert!(proof(&reply(id, sender, answer), "ask-1".into()).is_err());
     }
@@ -507,7 +559,7 @@ async fn a_reply_at_the_end_of_the_wait_is_too_late() -> Result<()> {
             let delivery = requests.next().await.unwrap()?;
             let m = delivery.message.clone().unwrap();
             clock.advance(wait - chrono::Duration::seconds(left));
-            let value = json!({"risk":{"revision":90,"refresh":"rf-0020"}});
+            let value = json!({"revision":90,"refresh":"rf-0020"});
             forge
                 .answer(&m, Reply::value(value).body(&m.env.id))
                 .await?;

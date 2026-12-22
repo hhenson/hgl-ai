@@ -58,13 +58,13 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
     }
     for h in [&h, &load(&hub).await] {
         assert_eq!((h.through(), h.missing()), (4, &[][..]));
-        assert_eq!(seen(h, 1), (vec![1, 4], vec![(2, 3)]));
+        assert_eq!(seen(h, 1), (vec![1, 2, 4], vec![(3, 3)]));
         assert_eq!(seen(h, 2), (vec![3], vec![(1, 2), (4, 4)]));
         assert_eq!(h.task_of("demo", 2), Some(102));
         assert_eq!(h.task_of("other", 2), None);
     }
     let pages = hub.connect("lander").doc_keys(PAGES).await.unwrap();
-    assert_eq!(pages.len(), 3);
+    assert_eq!(pages.len(), 4);
 }
 
 /// A closing issue names neither the task nor the pull request.

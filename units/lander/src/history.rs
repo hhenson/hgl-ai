@@ -19,11 +19,12 @@ const PAGES: &str = "doc.lander.evidence.page.";
 
 /// The events a landing can rest on (`consumes` of unit.toml). Every other
 /// kind is only counted.
-const FACTS: [&str; 10] = [
+const FACTS: [&str; 11] = [
     "evt.roles.ready",
     "evt.roles.receipt",
     "evt.roles.signoff",
     "evt.bridge.turn",
+    "evt.forge.comment",
     "evt.forge.issue",
     "evt.forge.pr",
     "evt.forge.review",
