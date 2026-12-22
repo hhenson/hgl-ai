@@ -51,6 +51,9 @@ fn build_doc(p: &Player, event: &Value) -> Value {
         }
         let env = doc["asked"]["request"]["env"].as_object_mut().unwrap();
         env.insert("id".into(), ask.clone());
+        for k in ["repo", "issue"] {
+            env["about"][k] = event["env"]["about"][k].clone();
+        }
         env.remove("seat_parts");
         for (seat, at) in [("notify", "seat"), ("notify_parts", "seat_parts")] {
             if let Some(v) = event["body"].get(seat) {
