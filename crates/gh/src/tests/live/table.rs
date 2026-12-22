@@ -1,12 +1,8 @@
 use super::*;
 
+/// One round over three repositories, the first capped and read in full.
 #[cfg(feature = "integration-tests")]
-#[tokio::test]
-async fn coordinator_runs_train_hook_once_and_never_under_hold() {
-    use hgl_ai_proto::capacity::{KEY, Snapshot};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
+fn capped_round() -> (crate::Settings, impl crate::exec::Gh, CoordOpts) {
     let mut s = settings();
     s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
     s.open_pr_caps.insert("alpha".into(), 5);
@@ -22,6 +18,17 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
         dry_run: false,
         interval: coord::MIN_INTERVAL,
     };
+    (s, gh, opts)
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn coordinator_runs_train_hook_once_and_never_under_hold() {
+    use hgl_ai_proto::capacity::{KEY, Snapshot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let (s, gh, opts) = capped_round();
     let calls = AtomicUsize::new(0);
     Box::pin(coord::run_with_hook(
         &gh,
@@ -32,6 +39,8 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
         &(),
         || async {
             calls.fetch_add(1, Ordering::SeqCst);
+            let row = b.state_get(KEY).await.unwrap();
+            assert!(row.is_some(), "the capacity row waits for no train");
         },
     ))
     .await
@@ -62,10 +71,10 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     .await
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        b.state_get(KEY).await.unwrap().unwrap().revision,
-        caps.revision
-    );
+    // This round's row precedes the hold its train set. None follows under it.
+    let before = caps.revision;
+    let caps = b.state_get(KEY).await.unwrap().unwrap();
+    assert!(caps.revision > before);
 
     Box::pin(coord::run_with_hook(
         &gh,
@@ -108,6 +117,7 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     b.state_del(state::KEY_HOLD).await.unwrap();
     let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
     let kv = js.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
+    let before_train = std::cell::Cell::new(0);
     let result = Box::pin(coord::run_with_hook(
         &gh,
         &s,
@@ -116,6 +126,8 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
         &mut Vec::new(),
         &(),
         || async {
+            let row = b.state_get(KEY).await.unwrap().unwrap();
+            before_train.set(row.revision);
             kv.put(state::KEY_HOLD, vec![0xff].into()).await.unwrap();
         },
     ))
@@ -123,7 +135,7 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     assert!(matches!(result, Err(Error::Bus(_))));
     assert_eq!(
         b.state_get(KEY).await.unwrap().unwrap().revision,
-        caps.revision
+        before_train.get()
     );
 }
 
@@ -593,4 +605,59 @@ async fn tasks_without_a_task_write_nothing() {
         .await
         .unwrap();
     assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
+}
+
+/// hgl-ai#3047: routing took 16 minutes, and a cap change waited for it.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn the_capacity_row_is_published_before_routing_even_when_routing_fails() {
+    use hgl_ai_proto::capacity::{KEY, Snapshot};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let (s, gh, opts) = capped_round();
+    // The routing pass cannot get past this pull request's authors.
+    let ledger = crate::authors::key("alpha", 11);
+    b.state_put(&ledger, "unreadable").await.unwrap();
+    let error = Box::pin(coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(&ledger), "{error}");
+    let row = b.state_get(KEY).await.unwrap().expect("a capacity row");
+    let row: Snapshot = serde_json::from_str(&row.value).unwrap();
+    assert_eq!(row.repos["alpha"].cap, Some(5));
+}
+
+/// Only a capped repository's idle intake reads the count made after the train.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn an_uncapped_round_counts_no_work_after_the_train() {
+    use hgl_ai_proto::capacity::KEY;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    let kv = js.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
+    for capped in [false, true] {
+        let (mut s, gh, opts) = capped_round();
+        if !capped {
+            s.open_pr_caps.clear();
+        }
+        b.state_del(state::KEY_HOLD).await.unwrap();
+        let before = b.state_get(KEY).await.unwrap().map(|row| row.revision);
+        let round = Box::pin(coord::run_with_hook(
+            &gh,
+            &s,
+            Some(&b),
+            &opts,
+            &mut Vec::new(),
+            &(),
+            // A count would fail the one-shot round on this.
+            || async {
+                kv.put(state::KEY_HOLD, vec![0xff].into()).await.unwrap();
+            },
+        ))
+        .await;
+        assert_eq!(round.is_err(), capped, "{round:?}");
+        let row = b.state_get(KEY).await.unwrap().map(|row| row.revision);
+        assert!(row > before, "the row is published either way");
+    }
 }

@@ -303,7 +303,8 @@ async fn carry_signoff(
         return Ok(Signoff::Missing);
     }
     if repo != super::RECEIPT_CARRY_REPO {
-        let (mine, theirs) = super::update_files(forge, repo, signed, main).await?;
+        let (mine, theirs) =
+            super::update_files((forge, &Default::default()), repo, signed, main).await?;
         if moved_in(&mine, &theirs, &rules.global_paths).is_some() {
             return Ok(Signoff::Missing);
         }

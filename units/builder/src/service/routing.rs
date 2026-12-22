@@ -10,6 +10,8 @@ enum Target<'a> {
     Request(Option<&'a str>),
     // An election is provisional until the owner commits the submission.
     Claim(&'a str),
+    // Any builder that is not retired, also one that takes no work now.
+    Later,
 }
 
 // A request may have a perfectly good destination even when the
@@ -18,8 +20,9 @@ pub(super) enum Placement {
     Run(String),
     MissingInputs(String),
     AwaitingPackages(String),
-    InvalidSteps(String, String),
-    // Only builders without a sign of life can serve it: the first one, and why.
+    // Where to refuse it, if a builder that could is up, and why.
+    InvalidSteps(Option<String>, String),
+    // Only builders that are away can serve it: the first one, and why.
     Away(Box<BuilderRecord>, String),
     Unsupported,
 }
@@ -27,17 +30,18 @@ pub(super) enum Placement {
 impl Placement {
     pub(super) fn host(self) -> Option<String> {
         match self {
-            Self::Run(host)
-            | Self::MissingInputs(host)
-            | Self::AwaitingPackages(host)
-            | Self::InvalidSteps(host, _) => Some(host),
+            Self::Run(host) | Self::MissingInputs(host) | Self::AwaitingPackages(host) => {
+                Some(host)
+            }
+            Self::InvalidSteps(host, _) => host,
             Self::Away(..) | Self::Unsupported => None,
         }
     }
 
-    fn away(rows: &[BuilderRecord]) -> Self {
+    fn away(rows: &[BuilderRecord], why: &HashMap<String, String>) -> Self {
+        let why: Vec<_> = rows.iter().map(|r| why[&r.label].as_str()).collect();
         rows.first().map_or(Self::Unsupported, |r| {
-            Self::Away(Box::new(r.clone()), alive::reason(rows))
+            Self::Away(Box::new(r.clone()), why.join("; "))
         })
     }
 }
@@ -71,7 +75,13 @@ impl Worker {
         Ok(())
     }
 
-    async fn inventory(&self, h: &dyn Hub) -> Result<Vec<BuilderRecord>> {
+    /// The builders that `target` may mean, and why each unreachable one is so.
+    async fn inventory(
+        &self,
+        h: &dyn Hub,
+        target: &Target<'_>,
+    ) -> Result<(Vec<BuilderRecord>, HashMap<String, String>)> {
+        let later = matches!(target, Target::Later);
         let lane = &self.lane;
         let local = Peer {
             platform: lane.exec.platform(),
@@ -79,28 +89,42 @@ impl Worker {
             sdks: lane.exec.sdk_names().into_iter().collect(),
             slots: lane.cfg.resources.concurrency,
         };
+        let now = match lane.cfg.peers.is_empty() {
+            true => h.clock().now(),
+            false => alive::hub_now(h, &lane.cfg.host).await?,
+        };
         let mut builders = Vec::new();
+        let mut why = HashMap::new();
         for (host, peer) in lane.cfg.peers.iter().chain([(&lane.cfg.host, &local)]) {
-            if *host == lane.cfg.host && (!lane.available() || self.shutdown.is_cancelled()) {
+            let here = *host == lane.cfg.host;
+            if here && !later && (!lane.available() || self.shutdown.is_cancelled()) {
                 continue;
             }
             let state = control(h, host).await?;
-            if !matches!(state.as_str(), "active" | "draining") {
+            if state == "retired" || !later && !matches!(state.as_str(), "active" | "draining") {
                 continue;
             }
-            let (seen, alive) = if *host == lane.cfg.host {
-                (None, true)
-            } else {
-                alive::seen(h, host).await?
-            };
+            let mut alive = here;
+            if !here {
+                let seen = alive::seen(h, host, now).await?;
+                alive = seen.runs;
+                why.insert(host.clone(), seen.reason(host));
+            }
             builders.push(serde_json::from_value(json!({
                 "label":host, "platform":peer.platform, "arch":peer.arch, "sdks":peer.sdks,
                 "executor":"local", "state":state, "reachable":alive, "measurement_jobs":true,
-                "updated_at":seen.map(utc_stamp).unwrap_or_default(),
                 "busy":0, "slots":peer.slots.max(1)
             }))?);
         }
-        Ok(builders)
+        Ok((builders, why))
+    }
+
+    /// Whether some builder may still run the ended build `r` when it is asked again: one
+    /// that is away or comes back later too, but no retired one.
+    pub(super) async fn can_retry(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        let (body, without) = (asked_body(&r["asked"]), r["without"].as_str());
+        let plan = self.select_plan(h, body, None, Target::Later, without, None);
+        Ok(!matches!(plan.await?, Placement::Unsupported))
     }
 
     pub(super) async fn select(
@@ -177,7 +201,7 @@ impl Worker {
         {
             pin = Some(own.into());
         }
-        let mut rows = self.inventory(h).await?;
+        let (mut rows, why) = self.inventory(h, &target).await?;
         rows.retain(|r| {
             pin.as_ref().is_none_or(|p| *p == r.label)
                 && b["platform"]
@@ -192,13 +216,12 @@ impl Worker {
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
-        let Some(destination) = rows.iter().position(|r| live(r) && addressed(r)) else {
-            return Ok(if rows.iter().any(live) {
-                Placement::Unsupported
-            } else {
-                Placement::away(&rows)
-            });
-        };
+        let destination = rows.iter().position(|r| live(r) && addressed(r));
+        // With none up, what the rows could do still decides: one that is away and could
+        // not run it either is no builder for it.
+        if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
+            return Ok(Placement::Unsupported);
+        }
         let inventory::PlacementData {
             mut recipe,
             packages,
@@ -252,16 +275,19 @@ impl Worker {
                     .collect::<Option<Vec<_>>>();
                 if let Some(errors) = errors {
                     return Ok(Placement::InvalidSteps(
-                        rows[destination].label.clone(),
-                        errors[destination].clone(),
+                        destination.map(|d| rows[d].label.clone()),
+                        errors[destination.unwrap_or(0)].clone(),
                     ));
                 }
             }
             rows.retain(|r| sdk::can_serve(recipe, &plan, r));
         }
+        if let (Target::Later, Some(row)) = (&target, rows.first()) {
+            return Ok(Placement::Run(row.label.clone()));
+        }
         let (mut rows, gone): (Vec<_>, Vec<_>) = rows.into_iter().partition(live);
         if rows.is_empty() {
-            return Ok(Placement::away(&gone));
+            return Ok(Placement::away(&gone, &why));
         }
         // Prefer a conflict-free plan only among eligible hosts. If none
         // is clean, checkout reports the reserved name. A delivery address
@@ -301,7 +327,7 @@ impl Worker {
             if b["unit"] == "release" && !gone.is_empty() {
                 let mut all: Vec<_> = rows.iter().chain(&gone).cloned().collect();
                 if self.prefer_packages(b, &mut all, &saved, &packages)? && !all.iter().any(live) {
-                    return Ok(Placement::away(&all));
+                    return Ok(Placement::away(&all, &why));
                 }
             }
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {

@@ -990,9 +990,126 @@ async fn an_unbased_fallback_shares_no_admission_across_a_moving_main() {
     assert_ne!(moved, first.checked_base);
 }
 
+/// hgl-ai#3007: tree changes no checkout that a former builder's command may still write,
+/// also where only tree knows the place.
+#[tokio::test]
+async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
+    use crate::exec::record::{Container, Record, Records};
+    let fixture = LinkedFixture::new().await;
+    let (root, head) = (fixture.root.clone(), fixture.head.clone());
+    let store = root.join("tree root: shared");
+    let records = Records::new(root.join("service/records"));
+    let leave = |nonce: char, roots: Vec<String>| {
+        let record = Record {
+            nonce: nonce.to_string().repeat(32),
+            what: "step".into(),
+            owner: 1,
+            container: Container::Session {
+                sid: Some(std::process::id()),
+                leader: Some(1),
+            },
+            roots,
+            boot: crate::procs::boot_id(),
+            slice: None,
+        };
+        drop(records.create(record).unwrap());
+        records
+            .dir()
+            .join(format!("{}.json", nonce.to_string().repeat(32)))
+    };
+    let build = |src: &Path| src.parent().unwrap().join("build").display().to_string();
+    let row = |key: &str, src: &Path| json!({"host":"host-a","key":key,"path":src.parent().unwrap(),"kind":"task","user":null});
+    let list = |rows: Value| fs::write(root.join("list.json"), rows.to_string()).unwrap();
+    let asked = |command: &str| root.join(format!("{command}.json")).exists();
+    let record = json!({"id":"20261218-163500-4c2a50","repo":"hgl-ai","issue":12,"head":head,
+        "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"issue":12,
+        "repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
+    let mut merge = record.clone();
+    merge["base"] = head.clone().into();
+    let mut copy = record.clone();
+    copy["asked"]["request"]["body"]["tree"] = "host-a=hgl-ai=12=test".into();
+    let task = fixture.linked("task", ".tasks/hgl-ai#12", &head);
+    let other = fixture.linked("other", ".tasks/hgl-ai#13", &head);
+    fixture.play("make", "host-a=hgl-ai=12", &task);
+
+    // The command wrote in the task's checkout and in no other.
+    leave('a', vec![build(&task)]);
+    let cancel = crate::exec::Cancel::default();
+    fixture.lane.exec.take_over(&cancel).unwrap();
+    assert!(fixture.lane.exec.unsettled());
+    let lane = &fixture.lane;
+    let refused = |outcome: anyhow::Result<()>| {
+        let why = outcome.unwrap_err().to_string();
+        assert!(why.starts_with("the checkout is not free"), "{why}");
+        assert!(!asked("make") && !asked("copy") && !root.join("removed").exists());
+    };
+    let take = |record: &Value| {
+        lane.take(record, &crate::exec::Cancel::default())
+            .map(|_| ())
+    };
+    let (key, at) = ("host-a=hgl-ai=12", row("host-a=hgl-ai=12", &task));
+    for rows in [
+        // It has no row, or another host's: the command may be in the new place.
+        json!([]),
+        json!([row("host-a=hgl-ai=13", &other)]),
+        json!([{"host":"host-b","key":key,"path":task.parent().unwrap()}]),
+    ] {
+        list(rows);
+        refused(take(&record));
+        refused(take(&merge));
+    }
+    list(json!([at]));
+    refused(take(&record));
+    // The directory of its row is not known.
+    list(json!([{"host":"host-a","key":key,"path":store.join("lost")}]));
+    assert!(take(&record).is_err() && !asked("make"));
+    list(json!([]));
+    refused(take(&copy));
+    refused(lane.refresh_recipe("demo"));
+    list(json!([at]));
+    refused(lane.remove_ended_place(key));
+    refused(crate::service::Admin::remove_place(lane, key).map(|_| ()));
+
+    // It writes in a listed checkout alone, so any other can change.
+    lane.remove_ended_place("host-a=hgl-ai=13").unwrap();
+    fs::remove_file(root.join("removed")).unwrap();
+    fixture.play("make", "host-a=hgl-ai=13", &other);
+    let mut thirteen = record.clone();
+    thirteen["id"] = "20261218-163500-4c2a51".into();
+    thirteen["issue"] = 13.into();
+    lane.take(&thirteen, &crate::exec::Cancel::default())
+        .unwrap();
+    assert!(asked("make"));
+    fs::remove_file(root.join("make.json")).unwrap();
+    // tree gives a directory of the command under another key.
+    fixture.play("make", "host-a=hgl-ai=13", &task);
+    let why = lane
+        .take(&thirteen, &crate::exec::Cancel::default())
+        .unwrap_err()
+        .to_string();
+    assert!(why.starts_with("the checkout is not free"), "{why}");
+    fs::remove_file(root.join("make.json")).unwrap();
+
+    // One that cannot be read may write anywhere.
+    let torn = leave('b', vec![build(&task)]);
+    fs::write(torn, "torn").unwrap();
+    fixture.lane.exec.take_over(&cancel).unwrap();
+    let lane = &fixture.lane;
+    refused(
+        lane.take(&thirteen, &crate::exec::Cancel::default())
+            .map(|_| ()),
+    );
+    list(json!([at, row("host-a=hgl-ai=13", &other)]));
+    refused(
+        lane.take(&thirteen, &crate::exec::Cancel::default())
+            .map(|_| ()),
+    );
+    refused(lane.remove_ended_place("host-a=hgl-ai=13"));
+}
+
 /// The cap of this tree, for the grants that the stub cannot apply.
 #[cfg(target_os = "linux")]
-fn real_cap() -> String {
+pub(crate) fn real_cap() -> String {
     let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args([
             "build",

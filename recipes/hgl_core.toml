@@ -1,9 +1,9 @@
-# Core: rule-head check, core body audit, conformance rejections,
-# and C++ conformance/core_conformance runs on Linux; the compiler also builds on macOS.
-# Import: hgl-ai build recipe import recipes/hgl_core.toml
+# Core gate, based on active revision 581336.
+# Linux runs the audits, conformance and native tests. Both platforms
+# run the script and body-checker regressions selected below.
 #
-# Compiler pin: hgl-compiler main at 34a5debc69586ae642300130fd155abd20faef88
-# (2026.12.20, HGRAPH_TAG 0.9.36), so Core pull requests are gated against the
+# Compiler pin: hgl-compiler main at 211357bce665d80d7b0b0fb4560a7f826412990f
+# (2026.12.22, HGRAPH_TAG 0.9.36), so Core pull requests are gated against the
 # current compiler. Its Core spec gitlink is the core pin below.
 #
 # The compiler step builds hgl with --release (hgl-ai#1723): the rejection
@@ -13,16 +13,16 @@
 # The compiler step caches the built hgl binary, HGRAPH_TAG, and
 # unsupported_cases.toml by pinned SHA under $XDG_CACHE_HOME/hgl-ai/hgl_core
 # (with flock) and verifies the matching SDK under $HGL_SDK_HGRAPH_SDKS.
-# Doc-only changes to spec/ run only rule-heads; changes to READMEs or
+# Cold builds and macOS builds keep it in the build directory instead (#715).
+# Doc-only changes to spec/ run rule-heads and conformance-map. Root README or
 # explanations/ skip all steps.
 repo = "hgl_core"
-env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "8fed2dbd499679ccb5f0fb8e595f84351fb3a0a1", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "ff5803561f0a1b7b485855e93be8fc3de83b41a2", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 
 # Linux steps may overlap once their dependencies pass.
 # Caps round up twice the measured peak, with a 2 GiB floor for small checks.
 # Each step has its own cargo_group, so that none waits on the
-# default group; only `compiler` uses Cargo, in a target of its own. The
-# steps after it read its env file and need it.
+# default group. Only `compiler` uses Cargo, in a target of its own.
 
 # Only fetched when provisioning a missing SDK.
 [[source]]
@@ -33,14 +33,14 @@ sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "34a5debc69586ae642300130fd155abd20faef88"
+rev = "211357bce665d80d7b0b0fb4560a7f826412990f"
 cargo = true
 
 [[git]]
 name = "core"
 repo = "hgl_core"
 # The spec/hgl_core gitlink at the compiler pin above.
-rev = "21892146446e8f4afb234cf0a8dbb897c945d3fa"
+rev = "9ca7aee956c5f01b2f82aac419956220b2faf2a6"
 
 # hgl-ai#1750: the generated rule-to-case map and the step whose --check fails when it is
 # stale. A clean review carries over a change in these files alone when that step passed
@@ -94,6 +94,45 @@ parser = "lines"
 needs = ["tool:python3", "tool:git"]
 
 [[step]]
+name = "script-tests"
+# Pick up new suites by default. The three exceptions have their own steps
+# (rule-heads, conformance-map and core-body-tests). The run-output unit
+# tests use a fake compiler, so editing them need not build native code.
+run = '''
+set -eu
+cd scripts
+for suite in test_*.py; do
+  case "$suite" in
+    test_check_rule_heads.py|test_check_conformance.py|test_check_core_bodies.py) continue ;;
+    test_check_case_names.py)
+      # The recorded-heads test reads the checkout's history, but merge-tree
+      # writes new objects. The builder protects the checkout's Git directory.
+      history=$(git rev-parse --path-format=absolute --git-path objects)
+      objects=$(mktemp -d "$HGL_AI_BUILD_DIR/case-objects.XXXXXX")
+      GIT_ALTERNATE_OBJECT_DIRECTORIES="$history" GIT_OBJECT_DIRECTORY="$objects" \
+        python3 -B -m unittest -v "$suite"
+      continue ;;
+  esac
+  python3 -B -m unittest -v "$suite"
+done
+'''
+platforms = ["linux", "macos"]
+paths = [
+  "scripts/test_*.py",
+  "scripts/check_case_names.py",
+  "scripts/check_spec_accepted.py",
+  "scripts/check_test_selection.py",
+  "recipes/**",
+]
+cargo_group = "script-tests"
+parallel_safe = true
+memory_per_job_mib = 256
+memcap_gb = 2
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
 name = "compiler"
 run = '''
 set -eu
@@ -101,7 +140,9 @@ git_local() {
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always "$@"
 }
 PIN=$(git_local --git-dir="$HGL_AI_GIT_COMPILER" rev-parse HEAD)
-if [ "${HGL_AI_BUILD_COLD:-0}" = 1 ]; then
+# macOS Seatbelt gives each step its own HOME and removes it when the step
+# ends, so there the later steps can only read hgl from the build directory.
+if [ "${HGL_AI_BUILD_COLD:-0}" = 1 ] || [ "$(uname -s)" = Darwin ]; then
   cache="$HGL_AI_BUILD_DIR/compiler-cache"
 else
   cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core"
@@ -140,7 +181,7 @@ sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
 } > "$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
 '''
 platforms = ["linux", "macos"]
-paths = ["hgl/**", "native/**", "tests/**/*.hgl", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
+paths = ["hgl/**", "native/**", "tests/**/*.hgl", "scripts/check_core_bodies.py", "scripts/test_check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
 cargo_group = "compiler"
 parallel_safe = true
 memory_per_job_mib = 512
@@ -151,6 +192,27 @@ patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^cargo: error: .+$'], w
 needs = ["tool:cargo", "tool:git", "tool:flock", "sdk:hgraph-sdks", "sdk:hgraph-deps", "git:compiler", "git:core"]
 
 [[step]]
+name = "core-body-tests"
+# Without HGL_BIN unittest can skip the entire class. Keep the regression
+# suite separate from the audit that runs on every HGL source change.
+run = '''
+set -eu
+env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file")
+[ -f "$hgl" ] && [ -x "$hgl" ] || { echo "core-body-tests: missing hgl at $hgl" >&2; exit 1; }
+HGL_BIN="$hgl" python3 -B scripts/test_check_core_bodies.py
+'''
+platforms = ["linux", "macos"]
+paths = ["scripts/check_core_bodies.py", "scripts/test_check_core_bodies.py", "recipes/**"]
+cargo_group = "core-body-tests"
+parallel_safe = true
+memory_per_job_mib = 256
+memcap_gb = 2
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "step:compiler"]
+
+[[step]]
 name = "core-bodies"
 run = '''
 set -eu
@@ -158,8 +220,7 @@ env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
 [ -f "$env_file" ] || { echo "core-bodies: $env_file missing" >&2; exit 1; }
 hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
 [ -x "$hgl" ] || { echo "core-bodies: missing hgl at $hgl" >&2; exit 1; }
-# hgl_core#291: enable the checker's regression suite when its probes accept the pin.
-python3 -B scripts/check_core_bodies.py --hgl "$hgl"
+python3 -B scripts/check_core_bodies.py --hgl "$hgl" --check-switch-eq
 '''
 platforms = ["linux"]
 paths = ["hgl/**", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
@@ -348,7 +409,6 @@ paths = [
   "tests/core_conformance/**/*.hgl",
   "tests/core_conformance/run_output.json",
   "scripts/check_run_output.py",
-  "scripts/test_check_run_output.py",
   "recipes/**",
 ]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
