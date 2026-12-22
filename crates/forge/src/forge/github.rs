@@ -2571,6 +2571,14 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         reads::gitlink(self, repo, path, rev).await
     }
 
+    async fn paths_at(&self, repo: &str, rev: &str) -> Result<Vec<String>> {
+        hgl_ai_proto::check_head(rev)?;
+        let api = self.endpoint(&format!("repos/{}", self.full(repo)));
+        let tree = super::version_only::tree(&self.scoped_gh(), &api, rev).await?;
+        let files = tree.into_iter().filter(|(_, node)| node.kind != "tree");
+        Ok(files.map(|(path, _)| path).collect())
+    }
+
     async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<super::RepoFile>> {
         reads::file_at(self, repo, path, rev).await
     }

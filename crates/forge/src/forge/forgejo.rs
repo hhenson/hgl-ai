@@ -3424,6 +3424,12 @@ impl Forge for ForgejoForge<'_> {
         self.read_gitlink(repo, path, rev).await
     }
 
+    async fn paths_at(&self, repo: &str, rev: &str) -> Result<Vec<String>> {
+        check_sha("tree", rev)?;
+        let files = self.files_at(&self.repo_api(repo)?, rev).await?;
+        Ok(files.into_keys().collect())
+    }
+
     async fn file_at(
         &self,
         repo: &str,
