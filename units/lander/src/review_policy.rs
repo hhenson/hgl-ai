@@ -203,22 +203,12 @@ pub struct Stage {
 
 impl Stage {
     /// The role of the worker that reviews at this place of a path.
-    fn role(&self, index: usize) -> String {
+    pub(crate) fn role(&self, index: usize) -> String {
         if index == 0 {
             "review".into()
         } else {
             format!("review-{}", self.id)
         }
-    }
-
-    /// Whether a family that wrote the change can take the stage: `family_not_in`
-    /// still excludes what it names.
-    fn takes_writers(&self) -> bool {
-        self.writer_family_counts
-            && !self
-                .family_not_in
-                .iter()
-                .any(|e| matches!(e, Exclusion::Authors | Exclusion::Contributors))
     }
 }
 
@@ -418,29 +408,6 @@ impl Policy {
         rule.into_iter()
             .flat_map(|r| &r.path)
             .flat_map(|p| p.stage.iter().map(move |s| (p, s)))
-    }
-
-    /// Whether `rule` lets a family that wrote the change review in this role, by the
-    /// coordinator's test (`writers_in_role` in its `review_policy.rs`).
-    pub(crate) fn writer_reviews(&self, rule: &str, role: &str, family: &str, model: &str) -> bool {
-        let rule = self.rule.iter().find(|r| r.id == rule);
-        rule.into_iter()
-            .flat_map(|r| &r.path)
-            .flat_map(|p| p.stage.iter().enumerate())
-            .filter(|(i, s)| s.role(*i) == role && s.takes_writers())
-            .any(|(_, s)| {
-                self.reviewer(s).is_none_or(|who| {
-                    who.keys().all(|(key, globs)| {
-                        let given = match key {
-                            "family" => family,
-                            "model" => model,
-                            // The judge alone reads the others, as in the coordinator.
-                            _ => return true,
-                        };
-                        globs.iter().any(|g| glob(g, given))
-                    })
-                })
-            })
     }
 
     /// The reviewer a stage names, resolved.

@@ -1566,13 +1566,18 @@ async fn a_writers_own_clean_receipt_answers_no_finding() -> Result<()> {
 }
 
 /// The earlier clean receipt still fills the only stage (#3388), and only a later one
-/// that the rule lets count answers the finding (#3508).
+/// that the rule takes answers the finding (#3508, #3526).
 #[tokio::test]
 async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> Result<()> {
     let counts = json!({"writer_family_counts":true});
     let excluded = json!({"writer_family_counts":true,"family_not_in":["authors"]});
-    let (none, independent) = (None, Some(("gemini", "review-alt")));
-    let (own, own_elsewhere) = (Some(("gpt", "review")), Some(("gpt", "review-alt")));
+    let models = json!({"reviewer":{"model":["gemini-4-neon"]}});
+    let mut efforts = counts.clone();
+    efforts["reviewer"] = json!({"effort":["high"]});
+    let (neon, carbon, writer) = ("gemini-4-neon", "gemini-4-carbon", "gpt-writer");
+    let (none, independent) = (None, Some((neon, "review-alt", "high")));
+    let own = Some((writer, "review", "high"));
+    let own_elsewhere = Some((writer, "review-alt", "high"));
     for (stage, clean_by, answered) in [
         (json!({}), none, false),
         (json!({}), independent, true),
@@ -1581,6 +1586,12 @@ async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> 
         (counts.clone(), own, true),
         // The rule has no stage of this role.
         (counts, own_elsewhere, false),
+        // The only stage refuses the model or the effort of the later clean.
+        (models.clone(), Some((carbon, "review-alt", "high")), false),
+        (models, independent, true),
+        (efforts.clone(), Some((writer, "review", "low")), false),
+        (efforts.clone(), Some((neon, "review-alt", "low")), false),
+        (efforts, own, true),
     ] {
         let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
         let rules = fleet.hub("rules");
@@ -1590,7 +1601,9 @@ async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> 
             doc["review"]["rule"][0]["path"][0]["stage"][0][key] = value.clone();
         }
         rules.doc_update("doc.rules.rules", doc, old).await?;
-        let facts = fleet.facts().await?;
+        let mut facts = fleet.facts().await?;
+        let clean = facts.iter_mut().find(|m| m.env.kind == "evt.roles.receipt");
+        clean.unwrap().body["receipt_effort"] = json!("high");
         fleet.publish(&facts).await?;
         let (lander, running) = fleet.start(fleet.site()).await?;
         fleet.ask("coordinator", fleet.landing()).await?;
@@ -1605,13 +1618,12 @@ async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> 
         let clean = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
         let clean = clean.unwrap();
         let mut later = vec![second_review(clean, "finding", 21, "findings")?];
-        if let Some((family, role)) = clean_by {
+        if let Some((model, role, effort)) = clean_by {
             let mut fresh = second_review(clean, "fresh-clean", 22, "clean")?;
-            if family == "gpt" {
-                fresh.env.model = Some("gpt-writer".into());
-                fresh.body["model"] = json!("gpt-writer");
-                fresh.body["family"] = json!(family);
-            }
+            fresh.env.model = Some(model.into());
+            fresh.body["model"] = json!(model);
+            fresh.body["family"] = json!(model.split('-').next());
+            fresh.body["receipt_effort"] = json!(effort);
             fresh.body["reviewer"]["role"] = json!(role);
             fresh.env.seat_parts = Some(serde_json::from_value(fresh.body["reviewer"].clone())?);
             later.push(fresh);
@@ -1635,6 +1647,50 @@ async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> 
         }
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// #3526: a later clean that saw another `main` answers no finding where the stage needs
+/// the current one, and the ask waits for the next review.
+#[tokio::test]
+async fn a_finding_answered_on_another_main_waits_for_a_review_of_this_one() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let rules = fleet.hub("rules");
+    let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+    rules
+        .doc_update("doc.rules.rules", earlier_credit_rules()?, old)
+        .await?;
+    let mut facts = fleet.facts().await?;
+    let clean = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
+    let clean = clean.unwrap().clone();
+    let mut other = second_review(&clean, "other-main", 22, "clean")?;
+    other.body["main"] = json!(fleet.rig.staged.head);
+    other.body["receipt_checkout"]["main"] = other.body["main"].clone();
+    facts.push(second_review(&clean, "finding", 21, "findings")?);
+    facts.push(other);
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| row(&m, 2).0 == "holds" && row(&m, 4).0 != "holds")
+    })
+    .await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    let (status, why) = row(&last, 4);
+    assert_eq!(status, "missing");
+    assert!(why.starts_with("review findings at EVT "), "{why}");
+    assert!(stated(&hub, REFUSED).is_empty());
+
+    let fresh = second_review(&clean, "fresh-clean", 23, "clean")?;
+    fleet.publish(&[fresh]).await?;
+    until(&lander, &hub, |hub| {
+        ended(hub) || !stated(hub, LANDED).is_empty()
+    })
+    .await;
+    assert!(stated(&hub, REFUSED).is_empty());
+    assert_eq!(stated(&hub, LANDED).len(), 1);
+    running.stop().await?;
     Ok(())
 }
 

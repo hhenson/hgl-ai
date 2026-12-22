@@ -102,21 +102,42 @@ impl Judgement {
         })
     }
 
-    /// Whether the rule judged lets the reviewer of `r` review a change that its own
-    /// family wrote. A stage that counts one such review says nothing of the others.
-    pub(crate) fn counts_writer(&self, policy: Result<&PolicyDoc, &str>, r: &Receipt) -> bool {
-        let (Outcome::Holds { rule, .. }
-        | Outcome::Stage { rule, .. }
-        | Outcome::SearchLimit { rule, .. }) = &self.outcome
-        else {
+    /// The rule whose stages were judged, if one matched.
+    pub(crate) fn rule(&self) -> Option<&str> {
+        match &self.outcome {
+            Outcome::Holds { rule, .. }
+            | Outcome::Stage { rule, .. }
+            | Outcome::SearchLimit { rule, .. } => Some(rule),
+            _ => None,
+        }
+    }
+
+    /// Whether a stage of the rule judged takes `r` for `change`, by every condition
+    /// that names no other stage. A receipt of a family that wrote the change must also
+    /// have the stage's role, as in `units/coordinator/src/proof.rs`.
+    pub(crate) fn takes(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        change: &Change,
+        r: &Receipt,
+    ) -> bool {
+        let (Some(rule), Ok(policy)) = (self.rule(), policy.and_then(PolicyDoc::rows)) else {
             return false;
         };
-        let Ok(Seat::Worker { role, .. }) = Seat::from_key(&r.seat) else {
-            return false;
+        let wrote = change.authors.known().is_ok_and(|a| a.contains(&r.family));
+        let role = match Seat::from_key(&r.seat) {
+            Ok(Seat::Worker { role, .. }) => Some(role),
+            _ => None,
         };
-        policy
-            .and_then(PolicyDoc::rows)
-            .is_ok_and(|p| p.writer_reviews(rule, &role, &r.family, &r.model))
+        let change = Normal::of(change, &[]);
+        let paths = policy.rule.iter().filter(|x| x.id == rule);
+        paths.flat_map(|x| &x.path).any(|path| {
+            let search = Search::new(policy, path, &change, &[], 0);
+            path.stage.iter().enumerate().any(|(i, stage)| {
+                (!wrote || role.as_ref() == Some(&stage.role(i)))
+                    && search.refuses(stage, r, None).is_none()
+            })
+        })
     }
 }
 
