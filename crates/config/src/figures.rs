@@ -37,6 +37,8 @@ figures! {
     step_peak_margin_percent = 10, 0..=1000;
     step_peak_runs = 10, 0..=50;
     step_backfill_seconds = 120, 0..=86400;
+    step_small_mib = 1024, 0..=1048576;
+    step_small_total_mib = 4096, 0..=1048576;
     // Within five minutes the steps of a full Linux builder together grew by 8% of
     // their summed expected growth at the median and 21% at p90 (hgl-ai#3066).
     step_growth_percent = 25, 0..=100;

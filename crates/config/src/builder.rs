@@ -53,6 +53,15 @@ pub struct Builder {
     #[serde(default, deserialize_with = "figure")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_peak_runs: Option<u32>,
+    /// A step asking at most this may pass a blocked request that does not fit (default
+    /// 1024). 0: none may.
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_small_mib: Option<u32>,
+    /// What the steps that passed one hold together at most (default 4096).
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_small_total_mib: Option<u32>,
     /// Hold back at least this share of the largest growth of one step (default 100).
     #[serde(default, deserialize_with = "figure")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,6 +171,8 @@ impl Default for Builder {
             step_backfill_seconds: None,
             step_growth_percent: None,
             step_peak_runs: None,
+            step_small_mib: None,
+            step_small_total_mib: None,
             step_growth_largest_percent: None,
             step_min_jobs: None,
             step_sdk_jobs: None,
@@ -825,11 +836,11 @@ duration = "30m"
     #[test]
     fn a_figure_is_a_number_in_its_range_or_off() {
         let read = |s: &str| toml::from_str::<Builder>(&format!("step_memory_gib = 48\n{s}"));
-        let off = read("step_backfill_seconds = \"off\"").unwrap();
-        assert_eq!(off.step_backfill_seconds, Some(0));
+        let off = read("step_small_mib = \"off\"").unwrap();
+        assert_eq!(off.step_small_mib, Some(0));
         assert!(validate(&off, "host").is_ok());
-        assert!(read("step_backfill_seconds = \"none\"").is_err());
-        assert!(read("step_backfill_seconds = -1").is_err());
+        assert!(read("step_small_mib = \"none\"").is_err());
+        assert!(read("step_small_mib = -1").is_err());
         // A sampling time has no off.
         let poll = validate(&read("step_poll_ms = \"off\"").unwrap(), "host");
         assert_eq!(

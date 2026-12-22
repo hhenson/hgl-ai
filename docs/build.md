@@ -787,7 +787,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     that succeeded, which also counts toward that most. Admission
     reads local and peer RSS before and after `MemAvailable`.
     Smaller requests may pass a blocked step until it has waited
-    `step_backfill_seconds` (default 120). If a sibling takes its Cargo
+    `step_backfill_seconds` (default 120). After that only a step asking
+    `step_small_mib` (default 1024) or less may, while the request does not fit
+    and the steps that passed one this way hold at most `step_small_total_mib`
+    (default 4096) together, both builders' counted (hgl-ai#3150). A builder
+    does not know the size of the other's protected request, so there it only
+    applies the two limits. If a sibling takes its Cargo
     group or the build's last worker slot, the step leaves the pool queue.
     It rejoins at the tail when eligible again, retaining time already
     spent waiting toward the backfill bound. Other ready steps keep
@@ -1488,6 +1493,8 @@ number or `"off"`, which is 0 (hgl-ai#3066). All need `step_memory_gib`.
 | `step_peak_margin_percent` | 10 | 0-1000 | Headroom over a step's highest recent peak | none |
 | `step_peak_runs` | 10 | 0-50 | Newest passing runs whose peaks count | peaks unused: a step asks its cap |
 | `step_backfill_seconds` | 120 | 0-86400 | Wait before a request blocks later steps | it never blocks one that fits |
+| `step_small_mib` | 1024 | 0-1048576 | Largest request that may still pass it | none may |
+| `step_small_total_mib` | 4096 | 0-1048576 | What the steps that passed hold together | none may |
 | `step_growth_percent` | 25 | 0-100 | Share of the summed expected growth held back | only the next row counts |
 | `step_growth_largest_percent` | 100 | 0-100 | Least held back, as a share of the largest growth of one step | only the row above counts |
 | `step_min_jobs` | 2 | 0-1024 | Fewest jobs of a step whose recipe has no `min_jobs` | one job |
