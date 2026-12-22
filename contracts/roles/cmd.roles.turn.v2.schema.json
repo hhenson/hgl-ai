@@ -987,6 +987,11 @@
                     "description": "The message's kind: a role event, a note, or a request that the role may send."
                   },
                   "body": {
+                    "properties": {
+                      "branch": {
+                        "$ref": "./evt.roles.ready.v1.schema.json#/properties/branch"
+                      }
+                    },
                     "description": "The body, by that kind's contract."
                   },
                   "about": {
