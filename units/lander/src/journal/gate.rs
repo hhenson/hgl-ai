@@ -1,13 +1,16 @@
 //! One unit, explicit platform verdicts and exact-head evidence. The test
-//! peers supply scope, recipes, revocations and the current EVT position.
+//! peers supply scope, recipes and the current EVT position.
 use super::{GateUnit, LandAsk, Remotes, Staged};
 use crate::{
     builds::{DispatchPass, Want},
-    evidence::{Checked, Review, Target, Writers, complete_originals, main_carries, reviews},
+    evidence::{
+        Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
+    },
     git::full_head,
     review_facts::MainFact,
     review_judge::{Judgement, judge},
     review_policy::PolicyDoc,
+    standing::{Broken, Standing, Status, ends},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message};
@@ -27,6 +30,8 @@ pub struct Work {
 
 pub struct Gate<'a> {
     pub events: &'a [Message],
+    /// Every other EVT place through the last one read.
+    pub passed: &'a Passed,
     pub settings: &'a Path,
     pub scope: &'a [&'a str],
     pub unit: &'a str,
@@ -43,13 +48,17 @@ pub(super) struct Decision {
     questions: Questions,
 }
 
-async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<(Judgement, PolicyDoc)> {
-    let policy = PolicyDoc::read(hub).await;
-    let review = facts.require_review(judge(
+fn judged(policy: &Result<PolicyDoc, String>, facts: &Checked<'_>) -> Result<Judgement> {
+    facts.require_review(judge(
         policy.as_ref().map_err(String::as_str),
         &facts.change,
         &facts.receipts,
-    ))?;
+    ))
+}
+
+async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<(Judgement, PolicyDoc)> {
+    let policy = PolicyDoc::read(hub).await;
+    let review = judged(&policy, facts)?;
     let rules = policy.map_err(anyhow::Error::msg)?;
     require_unfrozen(&rules, facts.target.repo, hub.clock().now())?;
     Ok((review, rules))
@@ -141,6 +150,21 @@ impl Decision {
     }
 }
 
+/// The identities the owner revoked (`landing.revoked`), read with the rest
+/// of the protected settings. A value that is not a place refuses the file.
+fn revocations(file: &Value) -> Result<impl Fn(&str, u64) -> bool> {
+    let mut rows = Vec::new();
+    for row in file["landing"]["revoked"].as_array().into_iter().flatten() {
+        let through = match row.get("through_seq") {
+            None => u64::MAX,
+            Some(n) => n.as_u64().context("invalid revocation place")?,
+        };
+        let identity = row["identity"].as_str().context("invalid revocation")?;
+        rows.push((identity.to_owned(), through));
+    }
+    Ok(move |sender: &str, seq| rows.iter().any(|(id, to)| id == sender && seq <= *to))
+}
+
 impl Gate<'_> {
     pub(super) async fn check<'a>(
         &self,
@@ -151,10 +175,51 @@ impl Gate<'_> {
         mark: &str,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<(Decision, Checked<'a>)> {
-        ensure!(
-            ask.pr == staged.pr && ask.head == staged.head,
-            "queue target changed"
-        );
+        let (standing, decision) = self
+            .weigh(hub, remote, ask, staged, Some(mark), current_evt)
+            .await;
+        match (standing.first, decision) {
+            (None, Some(decision)) => Ok(decision),
+            (Some(e), _) => Err(e),
+            (None, None) => anyhow::bail!("landing not judged"),
+        }
+    }
+
+    /// The land check: the judge of [Self::check], which dispatches nothing.
+    /// Without a mark, the forge does not accept a landing yet.
+    pub(crate) async fn standing(
+        &self,
+        hub: &dyn Hub,
+        remote: &Remotes,
+        ask: &LandAsk,
+        staged: &Staged,
+        mark: Option<&str>,
+    ) -> Standing {
+        let through = self.events.iter().map(|m| m.place.seq);
+        let through = through.chain(self.passed.iter().map(|r| *r.end())).max();
+        self.weigh(hub, remote, ask, staged, mark, async || {
+            through.context("no EVT history")
+        })
+        .await
+        .0
+    }
+
+    /// Judge every prerequisite, each by itself where it can be, and give a
+    /// decision only where all of them hold.
+    async fn weigh<'a>(
+        &self,
+        hub: &dyn Hub,
+        remote: &Remotes,
+        ask: &'a LandAsk,
+        staged: &'a Staged,
+        mark: Option<&str>,
+        current_evt: impl AsyncFnOnce() -> Result<u64>,
+    ) -> (Standing, Option<(Decision, Checked<'a>)>) {
+        let mut st = Standing::default();
+        if ask.pr != staged.pr || ask.head != staged.head {
+            st.take::<()>(6, Err(anyhow::anyhow!("queue target changed")));
+            return (st, None);
+        }
         let target = Target {
             repo: &ask.repo,
             pr: ask.pr,
@@ -162,11 +227,120 @@ impl Gate<'_> {
             head: &ask.head,
             main: &staged.main,
         };
-        let originals = complete_originals(self.events).map_err(anyhow::Error::msg)?;
-        require_clear_threads(target, &originals)?;
-        let labels = crate::tier::from_originals(target, &originals)?;
+        let originals = complete_originals(self.events, self.passed).map_err(anyhow::Error::msg);
+        let Some(originals) = st.take(1, originals) else {
+            return (st, None);
+        };
+        st.take(4, require_clear_threads(target, &originals));
+        let labels = st.take(1, crate::tier::from_originals(target, &originals));
+        let settings = st.take(5, self.read_settings());
+        let (Some(labels), Some((settings, file))) = (labels, settings) else {
+            return (st, None);
+        };
         let after = labels.after;
-        let chain = Writers::trace(&target, &originals).map_err(anyhow::Error::msg)?;
+        let facts = self.facts(remote, target, &originals, after, &file).await;
+        let facts = st.take(2, facts);
+        let policy = PolicyDoc::read(hub).await;
+        let mut review = None;
+        if let Some(facts) = &facts {
+            review = st.take(2, judged(&policy, facts));
+            if review.is_none()
+                && let Some(at) = facts.unanswered_finding()
+            {
+                let why = format!("review findings at EVT {at}");
+                let e = ends(Status::Fails, "findings", "BLOCKED", why);
+                st.take::<()>(4, Err(e));
+            }
+        }
+        // Whatever the review lacks, a freeze is shown beside it.
+        let now = hub.clock().now();
+        let unfrozen = match &policy {
+            Ok(rules) => require_unfrozen(rules, target.repo, now),
+            Err(why) => Err(anyhow::anyhow!("holds unread: {why}")),
+        };
+        st.take(7, unfrozen);
+        let gate = self
+            .passes(hub, target, staged, &originals, after, &file)
+            .await;
+        let gate = st.take(5, gate);
+        let tier = remote
+            .landing_tier_snapshot(target, mark, &labels, self.settings, self.scope)
+            .await;
+        let tier = st.take(1, tier);
+        let current =
+            async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
+        st.take(1, current.await);
+        if let Some((tier, tier_settings)) = &tier {
+            if *tier_settings != settings {
+                st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
+            }
+            let bar = match tier.bar {
+                // The judgement above already requires the separate clean review.
+                Some(crate::tier::Bar::Architect) => facts
+                    .as_ref()
+                    .context("the evidence for the architect bar is unread")
+                    .and_then(Checked::require_signoff),
+                // evt.forge.review.v1 cannot establish that an approval still stands (#2960).
+                Some(crate::tier::Bar::Owner) => {
+                    Err(anyhow::anyhow!("current owner approval required"))
+                }
+                None => Ok(()),
+            };
+            st.take(3, bar);
+        }
+        let questions = st.take(7, require_clear_questions(hub, target).await);
+        let merge = async {
+            ensure!(
+                remote.verify_target(target, mark).await? == staged.merge,
+                "staged merge changed"
+            );
+            Ok(())
+        };
+        st.take(6, merge.await);
+        let same = std::fs::read_to_string(self.settings).is_ok_and(|s| s == settings);
+        if !same {
+            st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
+        }
+        st.take(6, remote.receiver(ask.pr).map(drop));
+        let (Some(facts), Some(review), Some((platforms, passes)), Some(questions), None) =
+            (facts, review, gate, questions, &st.first)
+        else {
+            return (st, None);
+        };
+        let decision = Decision {
+            review,
+            unit: GateUnit {
+                unit: self.unit.into(),
+                platforms,
+            },
+            passes,
+            settings,
+            questions,
+        };
+        st.take(5, decision.verify_work(hub).await);
+        st.take(2, decision.verify_rules(hub, &facts).await);
+        if st.first.is_some() {
+            return (st, None);
+        }
+        (st, Some((decision, facts)))
+    }
+
+    fn read_settings(&self) -> Result<(String, Value)> {
+        let text = std::fs::read_to_string(self.settings)?;
+        let file = toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
+        Ok((text, file))
+    }
+
+    async fn facts<'a>(
+        &self,
+        remote: &Remotes,
+        target: Target<'a>,
+        originals: &[&Message],
+        after: u64,
+        file: &Value,
+    ) -> Result<Checked<'a>> {
+        let broken = |at: String| anyhow::Error::new(Broken(at));
+        let chain = Writers::trace(&target, originals).map_err(broken)?;
         ensure!(
             full_head(target.main) && remote.ws.commit_exists(target.main).await?,
             "missing staged main"
@@ -181,10 +355,14 @@ impl Gate<'_> {
         .await?;
         let writers = chain
             .prove(&target, |s| on_main.contains(s))
-            .map_err(anyhow::Error::msg)?;
+            .map_err(broken)?;
+        let global = crate::tier::global_paths(file, target.repo)?;
+        let listed = revocations(file)?;
         // A writer's own signoff must never cause a Git read.
-        let reviews = reviews(target, &originals, &writers, after, self.revoked)
-            .map_err(anyhow::Error::msg)?;
+        let reviews = reviews(target, originals, &writers, after, |sender, seq| {
+            (self.revoked)(sender, seq) || listed(sender, seq)
+        })
+        .map_err(anyhow::Error::msg)?;
         prove_ancestors(
             remote,
             target.main,
@@ -192,10 +370,6 @@ impl Gate<'_> {
             &mut on_main,
         )
         .await?;
-        let settings = std::fs::read_to_string(self.settings)?;
-        let file: Value =
-            toml::from_str(&settings).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
-        let global = crate::tier::global_paths(&file, target.repo)?;
         // One proof per distinct reviewed main, scoped to this gate pass.
         // The judge still decides independently for each original and stage.
         let mut mains = BTreeMap::new();
@@ -210,9 +384,9 @@ impl Gate<'_> {
                 mains.insert(reviewed, fact);
             }
         }
-        let facts = Checked::from_originals(
+        Ok(Checked::from_originals(
             target,
-            &originals,
+            originals,
             writers,
             reviews,
             |s| on_main.contains(s),
@@ -222,21 +396,21 @@ impl Gate<'_> {
                     .cloned()
                     .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
             },
-        );
-        let (review, _) = assess(hub, &facts).await?;
+        ))
+    }
 
-        let row = &file["github"]["gate"][&ask.repo]["units"][self.unit];
-        let platforms: Vec<String> = serde_json::from_value(row["verdicts"].clone())?;
-        // The row alone cannot prove a recipe omission. Even a no-builder
-        // report needs current owner approval for a new record (#2960).
-        if let Some(omissions) = row.get("left_out") {
-            let omitted: Vec<String> = serde_json::from_value(omissions.clone())?;
-            if let Some(platform) = omitted.first() {
-                anyhow::bail!("unproved platform omission for {platform}");
-            }
-        }
+    async fn passes(
+        &self,
+        hub: &dyn Hub,
+        target: Target<'_>,
+        staged: &Staged,
+        originals: &[&Message],
+        after: u64,
+        file: &Value,
+    ) -> Result<(Vec<String>, Vec<DispatchPass>)> {
+        let platforms = platforms(file, target.repo, self.unit)?;
         ensure!(
-            !platforms.is_empty() && platforms.len() == self.work.len(),
+            platforms.len() == self.work.len(),
             "incomplete platform plan"
         );
         let at = |seq| {
@@ -245,16 +419,8 @@ impl Gate<'_> {
                 .copied()
                 .find(|e| e.place.seq == seq)
                 .context("missing gate event")?;
-            // Restatements have their own build/run IDs. Re-enveloping a
-            // previous statement cannot renew it for the returning head.
             ensure!(
-                seq > after
-                    && !originals
-                        .iter()
-                        .take_while(|m| m.place.seq <= after)
-                        .any(|m| m.env.sender == event.env.sender
-                            && m.env.kind == event.env.kind
-                            && m.body["id"] == event.body["id"]),
+                current_visit(event, originals, after),
                 "gate work predates current PR visit"
             );
             Ok::<_, anyhow::Error>(event)
@@ -263,7 +429,7 @@ impl Gate<'_> {
         for platform in &platforms {
             let work = self.work.get(platform).context("missing gate platform")?;
             let want = Want {
-                target: facts.target,
+                target,
                 unit: self.unit,
                 platform,
                 tree: &staged.tree,
@@ -276,41 +442,39 @@ impl Gate<'_> {
                     .await?,
             );
         }
-        let (tier, tier_settings) = remote
-            .landing_tier_snapshot(target, mark, &labels, self.settings, self.scope)
-            .await?;
-        crate::tier::require_current(self.events, current_evt().await?)?;
-        ensure!(tier_settings == settings, "landing settings changed");
-        match tier.bar {
-            // The judgement above already requires the separate clean review.
-            Some(crate::tier::Bar::Architect) => facts.require_signoff()?,
-            // evt.forge.review.v1 cannot establish that an approval still stands (#2960).
-            Some(crate::tier::Bar::Owner) => anyhow::bail!("current owner approval required"),
-            None => {}
-        }
-        let questions = require_clear_questions(hub, target).await?;
-        ensure!(
-            remote.verify_target(target, mark).await? == staged.merge,
-            "staged merge changed"
-        );
-        ensure!(
-            settings == std::fs::read_to_string(self.settings)?,
-            "landing settings changed"
-        );
-        let decision = Decision {
-            review,
-            unit: GateUnit {
-                unit: self.unit.into(),
-                platforms,
-            },
-            passes,
-            settings,
-            questions,
-        };
-        decision.verify_work(hub).await?;
-        decision.verify_rules(hub, &facts).await?;
-        Ok((decision, facts))
+        Ok((platforms, passes))
     }
+}
+
+/// The gate's platforms by the protected settings.
+pub(crate) fn platforms(file: &Value, repo: &str, unit: &str) -> Result<Vec<String>> {
+    let row = &file["github"]["gate"][repo]["units"][unit];
+    let platforms: Vec<String> = serde_json::from_value(row["verdicts"].clone())
+        .with_context(|| format!("no gate platforms set for unit {unit}"))?;
+    // The row alone cannot prove a recipe omission. Even a no-builder
+    // report needs current owner approval for a new record (#2960).
+    if let Some(omissions) = row.get("left_out") {
+        let omitted: Vec<String> = serde_json::from_value(omissions.clone())?;
+        if let Some(platform) = omitted.first() {
+            anyhow::bail!("unproved platform omission for {platform}");
+        }
+    }
+    ensure!(!platforms.is_empty(), "incomplete platform plan");
+    Ok(platforms)
+}
+
+/// Restatements have their own build/run IDs. Re-enveloping a previous
+/// statement cannot renew it for the returning head.
+pub(crate) fn current_visit(event: &Message, originals: &[&Message], after: u64) -> bool {
+    event.place.seq > after
+        && !originals
+            .iter()
+            .take_while(|m| m.place.seq <= after)
+            .any(|m| {
+                m.env.sender == event.env.sender
+                    && m.env.kind == event.env.kind
+                    && m.body["id"] == event.body["id"]
+            })
 }
 
 // crates/gh/src/gate/owner_questions.rs and Thread::open_question_issue.
@@ -415,7 +579,10 @@ fn require_clear_threads(target: Target<'_>, originals: &[&Message]) -> Result<(
         let count = m.body["blocking"]
             .as_u64()
             .context("unknown blocking thread count")?;
-        ensure!(count == 0, "{count} blocking review threads");
+        if count > 0 {
+            let why = format!("{count} blocking review threads");
+            return Err(ends(Status::Fails, "unresolved", "BLOCKED", why));
+        }
         return Ok(());
     }
     anyhow::bail!("missing blocking thread count")

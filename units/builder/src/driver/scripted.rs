@@ -737,6 +737,41 @@ fn gate_retries_before_fail_fast_and_keeps_both_logs() {
     }
 }
 
+/// hgl-ai#3009
+#[test]
+fn a_retry_that_cannot_start_leaves_the_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut build = Build::new(&[("unit", &[])]);
+    build.opts.gate = true;
+    let first = AtomicBool::new(true);
+    let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+        if first.swap(false, Ordering::SeqCst) {
+            std::fs::write(log, "error: first").unwrap();
+            return StepRun {
+                exit: Some(1),
+                ..Default::default()
+            };
+        }
+        StepRun {
+            error: Some("cap could not start command".into()),
+            ..Default::default()
+        }
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert!(!first.load(Ordering::SeqCst));
+    assert_eq!(s.status, BuildStatus::Fail);
+    let unit = &s.steps[0];
+    assert_eq!((unit.status, unit.exit), (StepStatus::Fail, Some(1)));
+    assert_eq!(
+        unit.reason.as_deref(),
+        Some("the retry could not start: cap could not start command")
+    );
+    assert!(unit.first_attempt.is_none() && !unit.flaky);
+    assert_eq!(s.errors_total, 1);
+    let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+    assert_eq!(log, b"error: first");
+}
+
 #[test]
 fn replay_matching_tree_platform_and_step_outcomes() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1281,6 +1316,218 @@ fn only_dispatchable_waiters_can_hold_up_other_builds() {
             vec![StepStatus::Pass; steps.len()]
         );
     }
+}
+
+/// hgl-ai#3165: the peak has the time at which the executor saw its command end. Here the
+/// step that the build takes up first ended last.
+#[test]
+fn a_peak_has_the_time_at_which_its_command_ended() {
+    let host = super::admission::Host::new(12 << 30, 32, true);
+    let build = pooled_build(&host, &[("first", 1, None), ("second", 1, None)]);
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| StepRun {
+        peak: Some(1 << 20),
+        ended: chrono::DateTime::from_timestamp_micros(if step.name == "first" { 2 } else { 1 }),
+        ..pass()
+    });
+    let run = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    let ended: Vec<_> = run.summary.steps.iter().map(|s| s.peak_at_us).collect();
+    assert_eq!(ended, [Some(2), Some(1)]);
+}
+
+/// hgl-ai#2904: a build waiting at the step pool shows what holds its step and
+/// the pool's charged and resident bytes, and drops the wait once it starts.
+#[test]
+fn a_waiting_step_shows_what_holds_it_until_it_starts() {
+    let host = super::admission::Host::new(12 << 30, 32, true);
+    let peer = host.build().client(|| {});
+    let held = peer.take(8 << 30, false);
+    let build = pooled_build(&host, &[("large", 8, None)]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let mut seen = Vec::new();
+    let result = std::thread::scope(|scope| {
+        // The queue ends the wait, not its report: a lost report cannot hang this.
+        scope.spawn(|| {
+            host.wait_for_queued();
+            drop(held);
+        });
+        build.run::<1>(&exec, &Cancel::default(), |s| {
+            seen.push(s.admission.clone());
+        })
+    });
+    let wait = seen
+        .iter()
+        .flatten()
+        .next()
+        .expect("progress showed the wait");
+    assert_eq!(wait.step, "large");
+    assert_eq!(wait.reason, crate::build::AdmissionBlock::MemoryPool);
+    assert_eq!(
+        (
+            wait.request_bytes,
+            wait.pool_bytes,
+            wait.charged_bytes,
+            wait.available_bytes
+        ),
+        (8 << 30, 12 << 30, Some(8 << 30), Some(4 << 30))
+    );
+    assert_eq!(seen.iter().flatten().count(), 1, "one record per change");
+    assert_eq!(seen.last(), Some(&None));
+    assert_eq!(result.summary.admission, None);
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
+}
+
+/// `step_max_parallel` over a 12 GiB pool.
+fn set_width(host: &super::admission::Host, width: u32) {
+    let cfg = crate::config::Builder {
+        step_pool_gib: Some(12),
+        step_reserve_gib: Some(0),
+        step_max_parallel: Some(width),
+        // No step is small enough to pass a protected request.
+        step_small_mib: Some(0),
+        ..Default::default()
+    };
+    host.adjust(&cfg).unwrap();
+}
+
+/// As in v2's #3152: the steps already running can fill a lowered width. The step still
+/// queued cannot start then, so it holds back no other build.
+#[test]
+fn a_build_full_at_a_lowered_width_withdraws_its_request() {
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let time = host.script_clock();
+    let peer = host.build().client(|| {});
+    let build = pooled_build(
+        &host,
+        &[
+            ("a", 1, Some("a")),
+            ("b", 1, Some("b")),
+            ("c", 1, Some("c")),
+            ("large", 12, Some("d")),
+        ],
+    );
+    let release = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        if step.name != "large" {
+            release.wait();
+        }
+        pass()
+    });
+    // Whether the peer waited before the change and after it, and whether the wait was
+    // still shown then. The steps end one after another whatever the build does.
+    let (mut held, mut after, mut shown) = (None, None, None);
+    let mut ended = 0;
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        let waits = s.admission.as_ref().is_some_and(|w| w.step == "large");
+        let passed = s.steps.iter().filter(|s| s.status == StepStatus::Pass);
+        let passed = passed.count();
+        if held.is_none() && waits {
+            time(120);
+            held = Some(peer.take(1 << 30, false).is_none());
+            set_width(&host, 2);
+            release.open();
+        } else if passed > ended && passed < 3 {
+            // The build has looked again since the first of them ended: two still ran.
+            if passed == 2 {
+                after = Some(peer.take(1 << 30, false).is_none());
+                shown = Some(waits);
+            }
+            release.open();
+        }
+        ended = passed;
+    });
+    assert_eq!((held, after), (Some(true), Some(false)), "withdrawn");
+    assert_eq!(shown, Some(false), "and not reported");
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 4]);
+}
+
+/// After its report a waiting build looks again only when something wakes it, also
+/// where each look finds another reason.
+#[test]
+fn a_reported_wait_is_looked_at_again_only_after_a_wake() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // One grant of 4 GiB leaves 8 in the pool. MemAvailable leaves 7 and 9 in turn.
+    // The grant itself is the first look.
+    let (looks, wakes) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(1)));
+    let idle_looks = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (looked, woken, idle) = (tx.clone(), wakes.clone(), idle_looks.clone());
+    let host = super::admission::Host::with_sample(12 << 30, move || {
+        let look = looks.fetch_add(1, Ordering::SeqCst);
+        if look > woken.load(Ordering::SeqCst) {
+            idle.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = looked.send(());
+        Ok(super::capacity::Capacity {
+            idle_measured: true,
+            since: None,
+            bytes: if look % 2 == 1 { 11 << 30 } else { 13 << 30 },
+            cores: 32,
+        })
+    });
+    let peer = host.build().client(|| {});
+    let _held = peer.take(4 << 30, false).unwrap();
+    let build = pooled_build(&host, &[("large", 12, None)]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let stop = Cancel::default();
+    let mut reports = 0;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // One wake for each look of the build, then its stop.
+            for () in rx.into_iter().skip(1).take(50) {
+                wakes.fetch_add(1, Ordering::SeqCst);
+                host.wake_waiters();
+            }
+            stop.cancel();
+        });
+        build.run::<1>(&exec, &stop, |s| {
+            reports += usize::from(s.admission.is_some());
+        });
+        // A build that ended early leaves the thread above nothing to wait for.
+        (0..51).for_each(|_| tx.send(()).unwrap_or_default());
+    });
+    assert_eq!(idle_looks.load(Ordering::SeqCst), 0, "looks without a wake");
+    assert!(reports > 1, "each look finds another reason");
+}
+
+/// The shown wait stays while a step of another group starts beside it.
+#[test]
+fn a_backfill_leaves_the_shown_wait_in_place() {
+    let host = super::admission::Host::new(12 << 30, 32, true);
+    let peer = host.build().client(|| {});
+    let held = std::sync::Mutex::new(peer.take(8 << 30, false));
+    let steps = [
+        ("first", 1, Some("a")),
+        ("large", 8, None),
+        ("small", 1, Some("a")),
+    ];
+    let build = pooled_build(&host, &steps);
+    let queued = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        match step.name.as_str() {
+            "first" => queued.wait(),
+            "small" => drop(held.lock().unwrap().take()),
+            _ => {}
+        }
+        pass()
+    });
+    let mut seen = Vec::new();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            host.wait_for_queued();
+            queued.open();
+        });
+        build.run::<3>(&exec, &Cancel::default(), |s| {
+            let small = s.steps.iter().any(|st| st.name == "small");
+            seen.push((small, s.admission.as_ref().map(|w| w.step.clone())));
+        })
+    });
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    let start = seen.iter().find(|(small, _)| *small).unwrap();
+    assert_eq!(start.1.as_deref(), Some("large"), "{seen:?}");
+    seen.dedup_by(|a, b| a.1 == b.1);
+    assert_eq!(seen.iter().filter(|s| s.1.is_some()).count(), 1, "{seen:?}");
+    assert_eq!(seen.last().unwrap().1, None);
 }
 
 #[test]

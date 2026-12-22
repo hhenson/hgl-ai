@@ -543,3 +543,27 @@ async fn live_builder_checks_the_synthetic_base_and_builds_the_projected_tree() 
     assert!(matches!(t.gate(&main, 8).await, VerdictState::Pass(raw) if raw.contains(&run.id)));
     t.r.stop().await;
 }
+
+/// The stream sequence that delivered `job` to the parked builder.
+async fn gate_request(bus: &Bus, job: &BuildJob) -> u64 {
+    let (notes, _) = bus
+        .read_page(&[builder_inbox("parked").unwrap()], 1, 100)
+        .await
+        .unwrap();
+    notes
+        .into_iter()
+        .find(|n| serde_json::from_str::<BuildJob>(&n.note.body).ok().as_ref() == Some(job))
+        .unwrap()
+        .seq
+}
+
+/// The builder's own publication: the verdict, then the completion that proves it.
+pub(super) async fn publish(bus: &Bus, job: &BuildJob, run: &hgl_ai_proto::build::Summary) {
+    let seq = gate_request(bus, job).await;
+    assert!(
+        runs::verdict_put_claimed(bus, job, run, None, seq)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, run, job, seq).await.unwrap());
+}

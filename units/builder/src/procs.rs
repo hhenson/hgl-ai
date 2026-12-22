@@ -33,10 +33,31 @@ pub fn list() -> Vec<Proc> {
     imp::pids().into_iter().filter_map(imp::get).collect()
 }
 
+/// As [`list`], but an error where a process could be missing. Linux only.
+pub fn table() -> io::Result<Vec<Proc>> {
+    imp::table()
+}
+
+/// Whether a read failed because its process has exited.
+pub fn is_gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// The cgroup of a process, from the root of the unified hierarchy, with a `/` at its end.
+/// Linux only.
+pub fn cgroup(pid: u32) -> io::Result<String> {
+    imp::cgroup(pid)
+}
+
 /// One process, if it exists and is visible here (a zombie included). Every field comes
 /// from one read of one process.
 pub fn get(pid: u32) -> Option<Proc> {
     imp::get(pid)
+}
+
+/// This start of the host: another value after each boot. `None` where it cannot be read.
+pub fn boot_id() -> Option<String> {
+    imp::boot_id().filter(|id| !id.is_empty())
 }
 
 /// What a process runs, read through a [`Process`].
@@ -142,11 +163,43 @@ mod imp {
             .collect()
     }
 
+    pub fn boot_id() -> Option<String> {
+        let id = crate::read_limited("/proc/sys/kernel/random/boot_id", crate::SMALL_READ);
+        Some(id.ok()?.trim().to_owned())
+    }
+
     pub fn get(pid: u32) -> Option<Proc> {
+        read(pid).ok()
+    }
+
+    fn read(pid: u32) -> io::Result<Proc> {
         // SAFETY: sysconf has no preconditions.
         let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-        let stat = crate::read_limited(format!("/proc/{pid}/stat"), crate::SMALL_READ).ok()?;
-        parse_stat(pid, &stat, page)
+        let stat = crate::read_limited(format!("/proc/{pid}/stat"), crate::SMALL_READ)?;
+        parse_stat(pid, &stat, page).ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    pub fn cgroup(pid: u32) -> io::Result<String> {
+        let text = crate::read_limited(format!("/proc/{pid}/cgroup"), crate::SMALL_READ)?;
+        let path = text.lines().find_map(|line| line.strip_prefix("0::"));
+        let path = path.ok_or(io::ErrorKind::InvalidData)?;
+        Ok(format!("{}/", path.trim_end_matches('/')))
+    }
+
+    pub fn table() -> io::Result<Vec<Proc>> {
+        let mut table = Vec::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let name = entry?.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse().ok()) else {
+                continue;
+            };
+            match read(pid) {
+                Ok(p) => table.push(p),
+                Err(e) if super::is_gone(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(table)
     }
 
     /// One `/proc/<pid>/stat` line; `page` is the page size that converts its RSS pages.
@@ -222,9 +275,13 @@ mod imp {
             Ok(Handle(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) }))
         }
 
-        /// The process is still there (a zombie counts), so its pid was not reused.
+        /// The process is still there (a zombie counts), so its pid was not reused. One
+        /// that this user may not signal is there too.
         pub fn still(&self, _pid: u32) -> io::Result<()> {
-            self.signal(0)
+            match self.signal(0) {
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(()),
+                sent => sent,
+            }
         }
 
         pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
@@ -260,6 +317,14 @@ mod imp {
     /// Bound on a process's argument area (`kern.argmax` is 1 MiB).
     const MAX_ARGS: usize = 4 << 20;
 
+    pub fn table() -> io::Result<Vec<Proc>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn cgroup(_pid: u32) -> io::Result<String> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub fn pids() -> Vec<u32> {
         // SAFETY: a null buffer asks for the count only.
         let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -286,6 +351,24 @@ mod imp {
             }
             cap = (cap * 2).min(MAX_PIDS);
         }
+    }
+
+    pub fn boot_id() -> Option<String> {
+        let mut buf = [0u8; 64];
+        let mut size = buf.len();
+        // SAFETY: the name is NUL-terminated and buf holds `size` bytes; the call writes
+        // at most that many and sets `size`.
+        let r = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let id = std::ffi::CStr::from_bytes_until_nul(buf.get(..size)?).ok()?;
+        (r == 0).then(|| id.to_string_lossy().into_owned())
     }
 
     pub fn get(pid: u32) -> Option<Proc> {
@@ -511,6 +594,12 @@ mod imp {
 
     fn none() -> io::Error {
         io::Error::from(io::ErrorKind::Unsupported)
+    }
+    pub fn table() -> io::Result<Vec<Proc>> {
+        Err(none())
+    }
+    pub fn cgroup(_pid: u32) -> io::Result<String> {
+        Err(none())
     }
     pub fn pids() -> Vec<u32> {
         Vec::new()

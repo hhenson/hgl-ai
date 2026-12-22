@@ -95,7 +95,7 @@ impl Worker {
 
     async fn plan_request(&self, h: &dyn Hub, m: &Message) -> Result<Value> {
         let run = match m.env.kind.as_str() {
-            "req.tester.run" => plan::request(h, &self.lane.cfg.host, m).await?,
+            "req.tester.run" => plan::request(h, &self.lane, m).await?,
             "req.tester.again" => {
                 let old = get(h, field(&m.body, "id")?).await?.value;
                 let leader = get(h, work(&old)).await?;

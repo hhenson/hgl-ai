@@ -233,7 +233,13 @@ async fn other_bus(t: &Rig) -> Bus {
 }
 
 /// Activate `text` as the recipe at the `n`th read of `path`.
-async fn switch_recipe_on_read(t: &Rig, fx: &Fixture, path: &str, n: usize, text: String) {
+pub(super) async fn switch_recipe_on_read(
+    t: &Rig,
+    fx: &Fixture,
+    path: &str,
+    n: usize,
+    text: String,
+) {
     let other = other_bus(t).await;
     fx.api.on(
         Method::Get,

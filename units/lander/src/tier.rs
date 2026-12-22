@@ -1,10 +1,10 @@
 //! Landing side of crates/gh/src/tier.rs. The comparison is local and
 //! complete. Path reductions await shared settings and count evidence.
 use crate::{
-    evidence::{Target, carry},
+    evidence::{Passed, Target, carry},
     git::{full_head, parse_ls_remote_head},
     landing::{MAIN, MARK, Remotes, landing_ref, pull_ref},
-    schema,
+    schema, standing,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Message, hub};
@@ -101,7 +101,9 @@ impl Gate {
             None => question("needs-owner"),
             Some(names) => names.iter().any(|name| question(name)),
         };
-        ensure!(!open, "owner-question label on PR or task");
+        if open {
+            return Err(standing::on(7, "owner-question label on PR or task"));
+        }
         let touches = |prefixes: &[String]| {
             files
                 .iter()
@@ -180,7 +182,7 @@ fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
 }
 
 impl Remotes {
-    pub(crate) async fn verify_target(&self, t: Target<'_>, mark: &str) -> Result<String> {
+    pub(crate) async fn verify_target(&self, t: Target<'_>, mark: Option<&str>) -> Result<String> {
         let pull = pull_ref(t.pr);
         let refs = self
             .ws
@@ -190,9 +192,10 @@ impl Remotes {
                 None,
             )
             .await?;
-        for (name, expected) in [(MAIN, t.main), (&pull, t.head), (MARK, mark)] {
+        let targets = [(MAIN, Some(t.main)), (&pull, Some(t.head)), (MARK, mark)];
+        for (name, expected) in targets {
             ensure!(
-                parse_ls_remote_head(&refs, name)?.as_deref() == Some(expected),
+                expected.is_none() || parse_ls_remote_head(&refs, name)?.as_deref() == expected,
                 "landing ref moved or missing: {name}"
             );
         }
@@ -202,7 +205,11 @@ impl Remotes {
             .context("missing staged merge")
     }
 
-    async fn landing_paths(&self, t: Target<'_>, merge: &str) -> Result<BTreeSet<String>> {
+    pub(crate) async fn landing_paths(
+        &self,
+        t: Target<'_>,
+        merge: &str,
+    ) -> Result<BTreeSet<String>> {
         let (_, mut paths) = carry::comparison(&self.ws, t.main, t.head).await?;
         let tree = self
             .ws
@@ -236,9 +243,9 @@ impl Remotes {
     ) -> Result<Assessment> {
         let labels = facts::labels(t, events)?;
         let (assessment, _) = self
-            .landing_tier_snapshot(t, mark, &labels, settings, scope)
+            .landing_tier_snapshot(t, Some(mark), &labels, settings, scope)
             .await?;
-        require_current(events, current_evt().await?)?;
+        require_current(events, &[], current_evt().await?)?;
         Ok(assessment)
     }
 
@@ -247,7 +254,7 @@ impl Remotes {
     pub(crate) async fn landing_tier_snapshot(
         &self,
         t: Target<'_>,
-        mark: &str,
+        mark: Option<&str>,
         labels: &facts::Labels,
         settings: &Path,
         scope: &[&str],
@@ -257,7 +264,7 @@ impl Remotes {
                 && t.issue > 0
                 && t.pr > 0
                 && t.head != t.main
-                && [t.head, t.main, mark].into_iter().all(full_head),
+                && [t.head, t.main].into_iter().chain(mark).all(full_head),
             "invalid tier target"
         );
         let merge = self.verify_target(t, mark).await?;
@@ -277,11 +284,12 @@ impl Remotes {
 }
 
 // Include redeliveries in coverage even though only originals count.
-pub(crate) fn require_current(events: &[Message], position: u64) -> Result<()> {
+pub(crate) fn require_current(events: &[Message], passed: &Passed, position: u64) -> Result<()> {
     let through = events
         .iter()
         .filter(|m| m.place.stream == hub::EVENTS)
         .map(|m| m.place.seq)
+        .chain(passed.iter().map(|r| *r.end()))
         .max();
     ensure!(through == Some(position), "landing evidence is not current");
     Ok(())

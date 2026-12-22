@@ -31,6 +31,8 @@ pub trait Fixture: Send + Sync {
     async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place;
     /// Drop the record at `place`, as its age or a purge does.
     async fn remove(&self, place: &Place);
+    /// Delete `stream` with all that it holds, and make it again as it was made.
+    async fn remake(&self, stream: &str);
     /// Check the first delivery against the hub before advancing the clock.
     async fn check_request_time(&self, message: &Message);
     /// The clock that the hub's connections wait on.
@@ -55,6 +57,7 @@ impl Default for Memory {
         hub.only("req.aside.override", &["asker"]);
         hub.grant("per-host", "evt.roles.>");
         hub.unit("per-host", "per-host", true);
+        hub.unit("streams", "streams", false);
         for name in ["work.item", "health", "override"] {
             hub.only(&format!("req.per-host.{name}"), &["asker"]);
         }
@@ -80,6 +83,10 @@ impl Fixture for Memory {
         self.hub.remove(place);
     }
 
+    async fn remake(&self, stream: &str) {
+        self.hub.remake_stream(stream);
+    }
+
     async fn check_request_time(&self, message: &Message) {
         assert_eq!(message.accepted_at(), Some(self.clock.now()));
     }
@@ -93,6 +100,8 @@ impl Fixture for Memory {
 pub async fn run(f: &dyn Fixture) {
     // First, while the stream has no event.
     Box::pin(reads_events_to_a_fixed_place(f)).await;
+    // Next, while the stream has few: it makes the stream again and fills it past them.
+    Box::pin(states_a_stream(f)).await;
     stamps_the_envelope(f).await;
     publishes_once_for_an_id(f).await;
     gives_each_message_its_place(f).await;
@@ -1260,6 +1269,65 @@ async fn steps(hub: &dyn Hub, filter: &str, after: &Place, through: &Place) -> V
         assert!(at < *place && place <= through, "{at} {step:?}");
         at = place.clone();
         out.push(step);
+    }
+}
+
+/// Each call says what the hub has then: the last sequence moves with each write, and
+/// the time only with a stream made again.
+pub async fn states_a_stream(f: &dyn Fixture) {
+    let hub = f.connect("streams").await;
+    // An identity with no rows of its own reads as well, of a unit that is not its own.
+    let other = f.connect("stranger").await;
+
+    let name = "doc.streams.thread.a";
+    let empty = other.stream_state(name).await.unwrap();
+    assert_eq!(empty.stream, "KV_doc_streams");
+    assert_eq!(empty.subject, "$KV.doc_streams.thread.a");
+    assert_eq!(empty.last, 0);
+    // The bucket's handle is open and kept from here on.
+    let first = hub.doc_create(name, json!(1)).await.unwrap();
+    let one = hub.stream_state(name).await.unwrap();
+    assert_eq!((one.last, one.created), (first.0, empty.created));
+    let second = hub.doc_update(name, json!(2), first).await.unwrap();
+    let set = "doc.streams.thread.>";
+    let two = hub.stream_state(set).await.unwrap();
+    assert_eq!((two.last, two.created), (second.0, empty.created));
+    assert_eq!(two.subject, "$KV.doc_streams.thread.>");
+    assert_eq!(other.stream_state(set).await.unwrap(), two);
+
+    f.remake("KV_doc_streams").await;
+    let new = hub.stream_state(set).await.unwrap();
+    assert_eq!(new.last, 0);
+    assert_ne!(new.created, two.created);
+    let mut at = hub.doc_create(name, json!(1)).await.unwrap();
+    while at <= second {
+        at = hub.doc_update(name, json!(at.0), at).await.unwrap();
+    }
+    let past = hub.stream_state(set).await.unwrap();
+    assert_eq!((past.last, past.created), (at.0, new.created));
+
+    let filter = "evt.streams.x";
+    let before = other.stream_state(filter).await.unwrap();
+    assert_eq!((&*before.stream, &*before.subject), ("EVT", filter));
+    assert_eq!(before.last, other.events_tail().await.unwrap().seq);
+    let sent = hub.publish(event(filter, 1)).await.unwrap().place;
+    let after = hub.stream_state(filter).await.unwrap();
+    assert_eq!((after.last, after.created), (sent.seq, before.created));
+
+    f.remake("EVT").await;
+    let new = hub.stream_state(filter).await.unwrap();
+    assert_eq!(new.last, 0);
+    assert_ne!(new.created, after.created);
+    let mut last = 0;
+    while last <= after.last {
+        last = hub.publish(event(filter, last)).await.unwrap().place.seq;
+    }
+    let past = hub.stream_state(filter).await.unwrap();
+    assert_eq!((past.last, past.created), (last, new.created));
+
+    for of in ["note.w1", "doc.streams", "doc.*.x"] {
+        let refused = hub.stream_state(of).await;
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
     }
 }
 

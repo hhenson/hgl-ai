@@ -133,8 +133,10 @@ pub fn parse(log: &[u8]) -> Parsed {
         i += 1;
     }
     for mut r in results {
+        // Libtest marks a `#[should_panic]` test on its result line only.
+        let name = r.name.strip_suffix(" - should panic").unwrap_or(&r.name);
         if r.outcome == Outcome::Fail
-            && let Some((msg, start, end)) = panics.remove(&(r.group.clone(), r.name.clone()))
+            && let Some((msg, start, end)) = panics.remove(&(r.group.clone(), name.to_owned()))
         {
             r.message = msg;
             r.start = start;

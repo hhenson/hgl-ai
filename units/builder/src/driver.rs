@@ -16,6 +16,7 @@ use crate::selection;
 pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
+pub(crate) mod figures;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
 mod peaks;
@@ -198,6 +199,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         tests: Tests::default(),
         warnings_total: 0,
         warnings: BTreeMap::new(),
+        admission: None,
     }
 }
 

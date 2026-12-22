@@ -61,6 +61,36 @@ pub enum RecipeError {
     #[error("recipe: no step {0:?} in the recipe")]
     MissingStep(String),
 }
+/// The text of `e` for a log. The TOML parser quotes the line it refuses,
+/// with any environment values in it, so of its text only the place is told.
+pub fn logged(e: &(dyn std::error::Error + 'static)) -> String {
+    let Some(RecipeError::Parse(text)) = e.downcast_ref() else {
+        return e.to_string();
+    };
+    let place = text.lines().next().unwrap_or_default();
+    match place.starts_with("TOML parse error at line ") {
+        true => place.to_owned(),
+        false => "TOML parse error".into(),
+    }
+}
+
+/// The longest `tests.toml` read: the kit's limit for a file given to a command.
+pub const MAX_BYTES: u64 = hgl_ai_kit::command::MAX_REQUEST_BYTES as u64;
+
+/// The text of a `tests.toml` of at most [`MAX_BYTES`].
+pub fn read(path: &std::path::Path) -> anyhow::Result<String> {
+    use anyhow::Context;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "recipe: longer than {MAX_BYTES} bytes"
+    );
+    String::from_utf8(bytes).ok().context("recipe: not UTF-8")
+}
 
 pub const DEFAULT_MEMCAP_GB: u64 = 32;
 pub const DEFAULT_TIME: &str = "60m";
@@ -1334,5 +1364,35 @@ on = ["main", "release"]
                 .unwrap_err()
                 .to_string();
         assert!(bogus.contains("unknown variant"), "{bogus}");
+    }
+
+    #[test]
+    fn a_read_takes_the_longest_recipe_and_no_longer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tests.toml");
+        let mut text = b"repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n".to_vec();
+        text.resize(MAX_BYTES as usize, b' ');
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(
+            Recipe::parse(&read(&path).unwrap()).unwrap().steps[0].name,
+            "unit"
+        );
+        text.push(b' ');
+        std::fs::write(&path, &text).unwrap();
+        let args = ["recipe".to_owned(), path.display().to_string()];
+        let error = read(&path).unwrap_err().to_string();
+        assert_eq!(error, "recipe: longer than 1048576 bytes");
+        // The command reads by the same rule, even from a source without an end.
+        for endless in [args[1].as_str(), "/dev/zero"] {
+            let ctx = hgl_ai_kit::command::Ctx {
+                args: vec![args[0].clone(), endless.into()],
+                ..Default::default()
+            };
+            let told = hgl_ai_kit::command::Command::run(&crate::cli::Test, &ctx);
+            assert_eq!(told.unwrap_err().to_string(), error);
+        }
+        std::fs::write(&path, b"repo='\xff'").unwrap();
+        let error = read(&path).unwrap_err().to_string();
+        assert_eq!(error, "recipe: not UTF-8");
     }
 }
