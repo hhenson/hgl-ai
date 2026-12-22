@@ -62,6 +62,8 @@ pub enum RecipeError {
     MissingStep(String),
 }
 
+/// The longest `tests.toml` read: the kit's limit for a file given to a command.
+pub const MAX_BYTES: u64 = hgl_ai_kit::command::MAX_REQUEST_BYTES as u64;
 pub const DEFAULT_MEMCAP_GB: u64 = 32;
 pub const DEFAULT_TIME: &str = "60m";
 

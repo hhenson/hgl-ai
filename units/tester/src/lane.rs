@@ -47,6 +47,9 @@ pub struct Lane {
 }
 
 pub const BUILDS: &str = "doc.builder.build.";
+const TESTS: &str = "artifacts/pack/tests.toml";
+/// The most one artifact reply carries.
+const CHUNK: u64 = 65536;
 const BUILD_CONTRACT: &str = "doc.builder.build.v2";
 
 pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -80,6 +83,53 @@ pub struct Prepared {
     pub recipe: Recipe,
     pub opts: driver::Options,
     pub meta: driver::Meta,
+}
+
+/// The size and mode of an artifact, and its bytes from `offset`, one chunk.
+async fn range(
+    h: &dyn Hub,
+    b: &Value,
+    path: &str,
+    offset: u64,
+    until: hgl_ai_kit::Time,
+) -> Result<(u64, u64, Vec<u8>)> {
+    let bytes = format!("{offset}-{}", offset + CHUNK);
+    let body = json!({"id":b["id"],"step":path,"bytes":bytes});
+    let reply = match h
+        .request(Draft::new("req.builder.artifact", body), until)
+        .await?
+    {
+        Answer::Reply(m) => Reply::of(&m.body).context("invalid artifact reply")?.1,
+        Answer::NoAnswer { .. } => bail!("builder did not answer"),
+    };
+    ensure!(reply.state == State::Done, "artifact unavailable");
+    let v = reply.value.context("missing artifact bytes")?;
+    let size = v["size"].as_u64().context("invalid size")?;
+    let mode = v["mode"].as_u64().context("invalid mode")?;
+    let data = STANDARD.decode(field(&v, "data")?)?;
+    ensure!(
+        size.checked_sub(offset)
+            .is_some_and(|left| data.len() as u64 == left.min(CHUNK)),
+        "incomplete artifact"
+    );
+    Ok((size, mode, data))
+}
+
+/// A build's test recipe alone, without the pack around it.
+pub async fn recipe(h: &dyn Hub, b: &Value, until: hgl_ai_kit::Time) -> Result<Recipe> {
+    let mut text = Vec::new();
+    let mut expected = None;
+    loop {
+        let (size, _, data) = range(h, b, TESTS, text.len() as u64, until).await?;
+        ensure!(
+            size <= crate::recipe::MAX_BYTES && *expected.get_or_insert(size) == size,
+            "inconsistent or oversized tests.toml"
+        );
+        text.extend(data);
+        if text.len() as u64 == size {
+            return Ok(Recipe::parse(std::str::from_utf8(&text)?)?);
+        }
+    }
 }
 
 // req.builder.artifact is a range request, including the mode on every reply.
@@ -119,30 +169,16 @@ async fn fetch(
             let mut hash = Sha256::new();
             loop {
                 ensure!(!cancel.is_cancelled(), "ended");
-                let body =
-                    json!({"id":b["id"],"step":path,"bytes":format!("{offset}-{}",offset+65536)});
-                let draft = Draft::new("req.builder.artifact", body);
-                let reply = tokio::select! {
-                    answer=h.request(draft,h.clock().now()+chrono::Duration::minutes(5))=>match answer?{
-                        Answer::Reply(m)=>Reply::of(&m.body).context("invalid artifact reply")?.1,
-                        Answer::NoAnswer{..}=>bail!("builder did not answer"),
-                    },
-                    _=stop.notified()=>bail!("ended")
+                let until = h.clock().now() + chrono::Duration::minutes(5);
+                let (size, mode, data) = tokio::select! {
+                    part = range(h, b, path, offset, until) => part?,
+                    _ = stop.notified() => bail!("ended")
                 };
-                ensure!(reply.state == State::Done, "artifact unavailable");
-                let v = reply.value.context("missing artifact bytes")?;
-                let size = v["size"].as_u64().context("invalid size")?;
-                let mode = v["mode"].as_u64().context("invalid mode")?;
                 ensure!(
                     size <= bytes_left
                         && mode <= 0o777
                         && *expected.get_or_insert((size, mode)) == (size, mode),
                     "inconsistent or oversized artifact"
-                );
-                let data = STANDARD.decode(field(&v, "data")?)?;
-                ensure!(
-                    data.len() as u64 == (size - offset).min(65536),
-                    "incomplete artifact"
                 );
                 file.write_all(&data)?;
                 hash.update(&data);

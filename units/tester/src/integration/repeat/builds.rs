@@ -1,6 +1,8 @@
 //! A builder's document selects no run until it fits the builder's contract.
 use super::*;
 
+const RECIPE: &str = "artifacts/pack/tests.toml";
+
 const DOC: &str = "doc.builder.build.";
 
 /// A second unit's artifact beside the packed one, changed by `edit`.
@@ -86,5 +88,95 @@ async fn a_malformed_document_gives_no_verdict_to_a_request_or_an_event() {
     let reason = refused[0].body["reason"].as_str().unwrap();
     assert!(reason.starts_with("invalid build document"), "{reason}");
     assert!(events(&p, "evt.tester.verdict").is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_night_runs_the_newest_whole_artifact_that_has_night_tests() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let day_only = "20261219-130000-00000a";
+    let was_nightly = "20261219-090000-00000b";
+    let mixed = "20261219-140000-00000c";
+    let day = |unit: &str| {
+        format!("repo='demo'\nunit='{unit}'\n[[step]]\nname='unit'\nrun='tests/check'\n")
+    };
+    let night = |unit: &str| {
+        let day = day(unit);
+        format!("{day}[[step]]\nname='both'\nrun='tests/check'\non=['main','nightly']\n")
+    };
+    let own = BTreeMap::from([
+        (format!("{day_only}:{RECIPE}"), day("day").into_bytes()),
+        (format!("{was_nightly}:{RECIPE}"), night("day").into_bytes()),
+        (format!("{mixed}:{RECIPE}"), night("mixed").into_bytes()),
+    ]);
+    let (built, server) = pack_with(&p, own).await;
+    let whole = "20261219-110000-abcdef";
+    artifact(&p, &built, whole, |_| {}).await;
+    artifact(&p, &built, "20261219-120000-000001", |d| {
+        d["started_at"] = "20261219T120000Z".into();
+        d["without"] = "integration".into();
+    })
+    .await;
+    // The newest artifact has dropped its night tests, so an older one that
+    // still has them is not tested in its place.
+    for (id, unit) in [(was_nightly, "day"), (day_only, "day"), (mixed, "mixed")] {
+        artifact(&p, &built, id, |d| {
+            d["unit"] = unit.into();
+            d["started_at"] = format!("20261219T{}Z", &id[9..15]).into();
+        })
+        .await;
+    }
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    // A release verdict on the same artifacts is not the night's evidence.
+    deliver_build(&mut p, &mut service, &built).await;
+    w.drained().await;
+    let tick = tick(&p);
+    deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
+    w.drained().await;
+    let verdicts = events(&p, "evt.tester.verdict");
+    let release = &verdicts[0].body;
+    assert_eq!(release["purpose"], "gate");
+    assert!(release["replaced"].is_null());
+    let nights: Vec<_> = verdicts[1..].iter().map(|m| &m.body).collect();
+    let told: std::collections::BTreeMap<_, _> = nights
+        .iter()
+        .map(|v| {
+            assert_eq!(v["purpose"], "nightly");
+            assert!(v["reused"].is_null());
+            assert_eq!(v["steps"].as_array().unwrap().len(), 1);
+            (v["build"].as_str().unwrap(), v["steps"][0]["name"].clone())
+        })
+        .collect();
+    let want = [(whole, json!("night")), (mixed, json!("both"))];
+    assert_eq!(told, want.into_iter().collect());
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+    let reads: Vec<_> = events(&p, "req.builder.artifact")
+        .into_iter()
+        .filter(|m| m.body["id"] == day_only || m.body["id"] == was_nightly)
+        .map(|m| m.body["step"].clone())
+        .collect();
+    assert_eq!(reads, [json!(RECIPE)], "only the newest recipe is read");
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_unreadable_recipe_still_ends_its_night_in_a_reason() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let id = "20261219-110000-abcdef";
+    let long = vec![b' '; crate::recipe::MAX_BYTES as usize + 1];
+    let own = BTreeMap::from([(format!("{id}:{RECIPE}"), long)]);
+    let (built, server) = pack_with(&p, own).await;
+    artifact(&p, &built, id, |_| {}).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let tick = tick(&p);
+    deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
+    w.drained().await;
+    let ended = events(&p, "evt.tester.not_run");
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].body["build"], id);
     server.abort();
 }

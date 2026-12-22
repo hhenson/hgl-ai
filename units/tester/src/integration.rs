@@ -63,7 +63,9 @@ async fn builder(p: &Player, files: BTreeMap<String, Vec<u8>>) -> tokio::task::J
             assert_eq!(m.env.kind, "req.builder.artifact");
             let (from, to) = m.body["bytes"].as_str().unwrap().split_once('-').unwrap();
             let path = m.body["step"].as_str().unwrap();
-            let reply = if let Some(bytes) = files.get(path) {
+            // A file of one build, or the same file of every build.
+            let own = format!("{}:{path}", m.body["id"].as_str().unwrap());
+            let reply = if let Some(bytes) = files.get(&own).or_else(|| files.get(path)) {
                 let part =
                     &bytes[from.parse::<usize>().unwrap()..bytes.len().min(to.parse().unwrap())];
                 Reply::value(

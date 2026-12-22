@@ -2,7 +2,9 @@
 
 Runs the packed programs of a passing unit build. A release run reads
 the whole platform recipe in `artifacts/pack/tests.toml`. Nightly ticks
-select the night-only suites on the newest artifact of each unit.
+select the suites whose `on` names `nightly` on the newest artifact of
+each unit. An artifact built with an omission is passed over, and a unit
+whose packed `tests.toml` has no such suite gets no run.
 Before queuing any run, the tester saves the tick's selections and run
 IDs in a private hub document. Redelivery uses that plan even if newer
 artifacts have arrived.

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::build::{BUILD_VERSION, BuildStatus, Platform, Summary, Tests};
 use crate::exec::{Cancel, Executor, HostError, Workspace};
-use crate::recipe::{Recipe, Step};
+use crate::recipe::{Recipe, Step, StepTrigger};
 use crate::selection;
 use crate::utc_now_stamp;
 pub mod admission;
@@ -125,13 +125,30 @@ fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'
     if !step.on_arch(Some(std::env::consts::ARCH)) {
         return Some("does not run on this processor");
     }
-    let selected = if opts.release {
-        let night = step.on.as_deref() == Some(&[crate::StepTrigger::Nightly]);
-        night == (opts.trigger == Trigger::Nightly)
-    } else {
-        opts.trigger == Trigger::Manual || step.trigger_skip(&opts.trigger).is_none()
+    let selected = match (opts.release, &opts.trigger) {
+        // The night adds to a release: a step without `on` is no night's test.
+        (true, Trigger::Nightly) => {
+            step.on.is_some() && step.trigger_skip(&Trigger::Nightly).is_none()
+        }
+        // A release runs the recipe whole, but for what runs only at night.
+        (true, _) => step
+            .on
+            .as_deref()
+            .is_none_or(|on| on.iter().any(|t| *t != StepTrigger::Nightly)),
+        (false, Trigger::Manual) => true,
+        (false, trigger) => step.trigger_skip(trigger).is_none(),
     };
     (!selected).then_some("this run's trigger does not select")
+}
+/// Whether the night's run of `recipe` has any test on this host.
+pub fn has_night_tests(recipe: &Recipe, platform: Platform) -> bool {
+    let night = Options {
+        release: true,
+        trigger: Trigger::Nightly,
+        ..Default::default()
+    };
+    let mut steps = recipe.steps.iter();
+    steps.any(|step| scope_exclusion(step, platform, &night).is_none())
 }
 fn read_log(p: &Path) -> Vec<u8> {
     use std::io::Read;

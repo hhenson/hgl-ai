@@ -89,3 +89,25 @@ fn an_omitted_step_passes_on_a_prerequisite_outside_the_scope() {
         Some("needs step base, which this run's trigger does not select")
     );
 }
+
+#[test]
+fn a_release_and_its_night_share_only_the_steps_of_both() {
+    let mut build = Build::from_recipe(
+        Recipe::parse(
+            "repo = 'fixture'\n[[step]]\nname = 'day'\nrun = 'day'\n\
+             [[step]]\nname = 'both'\nrun = 'both'\non = ['main', 'nightly']\n\
+             [[step]]\nname = 'tag'\nrun = 'tag'\non = ['release']\n\
+             [[step]]\nname = 'night'\nrun = 'night'\non = ['nightly']\n",
+        )
+        .unwrap(),
+    );
+    build.opts.release = true;
+    let mut names = |trigger| {
+        build.opts.trigger = trigger;
+        let (status, rows) = rows(&build);
+        assert_eq!(status, BuildStatus::Pass);
+        rows.into_iter().map(|r| r.0).collect::<Vec<_>>()
+    };
+    assert_eq!(names(Trigger::Full), ["day", "both", "tag"]);
+    assert_eq!(names(Trigger::Nightly), ["both", "night"]);
+}

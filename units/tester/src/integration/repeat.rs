@@ -13,6 +13,14 @@ mod requests;
 mod unskip;
 
 async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {
+    pack_with(p, BTreeMap::new()).await
+}
+
+/// `own` holds files that one build has in place of the shared ones, by `BUILD:PATH`.
+async fn pack_with(
+    p: &Player,
+    own: BTreeMap<String, Vec<u8>>,
+) -> (Value, tokio::task::JoinHandle<()>) {
     let recipe = b"repo='demo'
 unit='builder'
 [[step]]
@@ -45,6 +53,7 @@ parser='cargo'
         )
         .await
         .unwrap();
+    let files = files.into_iter().chain(own).collect();
     (built, builder(p, files).await)
 }
 

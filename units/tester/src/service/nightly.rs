@@ -42,6 +42,8 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
             || build["status"] != "pass"
             || !lane::compatible(&build)
             || !build["replaced"].is_null()
+            // An omission leaves the artifact incomplete, and no proof.
+            || !build["without"].is_null()
         {
             continue;
         }
@@ -62,11 +64,25 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
             newest.insert(k, (stamp, build));
         }
     }
-    newest
-        .into_values()
-        .map(|((_, build), b)| {
-            let id = next_id(m, &build);
-            plan::event(h, &lane.cfg.host, &id, m, &b)
-        })
-        .collect()
+    // Ask for the recipes together: a builder that is away costs the tick
+    // one wait, not one for each unit.
+    let until = h.clock().now() + chrono::Duration::minutes(1);
+    let platform = crate::build::Platform::current().context("unsupported platform")?;
+    let mut runs = Vec::new();
+    let read = newest.into_values().map(|((_, id), b)| async move {
+        let recipe = lane::recipe(h, &b, until).await;
+        (id, b, recipe)
+    });
+    for (build, b, recipe) in futures::future::join_all(read).await {
+        match recipe {
+            Ok(r) if !crate::driver::has_night_tests(&r, platform) => continue,
+            Ok(_) => {}
+            // The run states what is wrong with its artifact. Leaving it
+            // out here would hide a night that was due.
+            Err(e) => tracing::warn!(%build, %e, "night planned without its recipe"),
+        }
+        let id = next_id(m, &build);
+        runs.push(plan::event(h, &lane.cfg.host, &id, m, &b)?);
+    }
+    Ok(runs)
 }
