@@ -253,6 +253,83 @@ fn leader_exit_sends_term_through_a_detached_session() {
     assert_eq!(out.stdout, b"received\n");
 }
 
+/// The method a run gets here without a fault: `scope`, or `rlimit` without user systemd.
+#[cfg(target_os = "linux")]
+fn method() -> Value {
+    let args = ["512M", "--", "true"];
+    check(&args, &cap(&args).output().unwrap())["result"]["method"].clone()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_command_that_loses_the_scope_report_runs_once() {
+    let method = method();
+    for (lose, status) in [
+        (r#"find "$TMPDIR" -type f -delete"#, 0),
+        (r#"find "$TMPDIR" -type f -delete"#, 3),
+        (
+            r#"for f in "$TMPDIR"/*; do if [ -f "$f" ]; then : >"$f"; fi; done"#,
+            3,
+        ),
+        (r#"rm -rf "$TMPDIR""#, 3),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("echo ran; {lose}; exit {status}");
+        let args = ["512M", "--", "sh", "-c", script.as_str()];
+        let out = cap(&args).env("TMPDIR", dir.path()).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(out.stdout, b"ran\n", "{lose}: {record}");
+        assert_eq!(record["exit"], status, "{lose}: {record}");
+        assert_eq!(record["result"]["method"], method, "{lose}: {record}");
+        assert_eq!(record["result"]["started"], true, "{lose}: {record}");
+    }
+}
+
+/// A file size limit of 0 fails every write to the report, as a full filesystem does.
+/// The command writes to a pipe, which has no such limit.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_unwritable_scope_report_falls_back_before_the_command_runs() {
+    let args = ["512M", "--", "sh", "-c", "echo ran; exit 5"];
+    let out = Command::new("sh")
+        .args(["-c", r#"trap '' XFSZ; ulimit -f 0; exec "$@""#, "sh"])
+        .arg(binary())
+        .arg("cap")
+        .args(args)
+        .output()
+        .unwrap();
+    let record = check(&args, &out);
+    assert_eq!(out.stdout, b"ran\n", "{record}");
+    assert_eq!(record["exit"], 5, "{record}");
+    assert_eq!(record["result"]["method"], "rlimit", "{record}");
+}
+
+/// A scope that never starts still leaves the run to the fallback, once.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_scope_that_fails_to_start_falls_back_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("systemd-run");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\ncase \" $* \" in *--property=MemoryMax=*) exit 1;; esac\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let args = ["512M", "--", "sh", "-c", "echo ran; exit 5"];
+    let out = cap(&args).env("PATH", path).output().unwrap();
+    let record = check(&args, &out);
+    assert_eq!(out.stdout, b"ran\n", "{record}");
+    assert_eq!(record["exit"], 5, "{record}");
+    assert_eq!(record["result"]["method"], "rlimit", "{record}");
+}
+
 #[test]
 fn resident_helper() {
     if std::env::var_os("CAP_RESIDENT_HELPER").is_some() {

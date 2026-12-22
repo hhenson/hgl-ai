@@ -52,6 +52,7 @@ mod settings;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
@@ -497,14 +498,19 @@ fn report_dir(envs: &[(OsString, Option<OsString>)]) -> PathBuf {
 /// Runs in the scope: keeps the command in the foreground (so a terminal and
 /// Ctrl-C work as without the cap), then records the scope's counters before
 /// the cgroup goes away.
+///
+/// The report is opened once, to append: the command can delete or empty the file (it is
+/// in the `TMPDIR` the command inherits), but what is written still reaches the supervisor.
+/// Without `started` in the report the command does not run ([`command_started`]).
+/// `command` keeps a failed `exec` redirection from ending the shell with its own status.
 const INNER: &str = r#"r=$HGL_AI_CAP_REPORT
 unset HGL_AI_CAP_REPORT
-echo started > "$r"
+{ command exec 9>>"$r" && echo started >&9; } 2>/dev/null || exit 125
 trap : INT TERM HUP
 # Keep the shell's signal diagnostics off the result stream. Restore the
 # original stderr in the child before exec, including for exec failures.
 exec 3>&2 2>/dev/null
-(exec 2>&3 3>&-; exec "$@")
+(exec 2>&3 3>&- 9>&-; exec "$@")
 rc=$?
 exec 2>&3 3>&-
 cg=
@@ -517,7 +523,7 @@ done < /proc/self/cgroup
   { while IFS= read -r line; do echo "local $line"; done < "$cg/memory.events.local"; } 2>/dev/null
   printf 'peak '
   cat "$cg/memory.peak" 2>/dev/null || echo
-} >> "$r"
+} >&9
 exit $rc
 "#;
 
@@ -884,7 +890,8 @@ pub struct CapOutcome {
     /// watchdog's highest sample.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_bytes: Option<u64>,
-    /// `false` when `systemd-run` failed before the command started.
+    /// `false` when `systemd-run` failed before the command started, or the scope could
+    /// not record its start and so did not run it.
     pub started: bool,
     /// A TERM, INT or HUP received by [`run`] was forwarded to the command.
     pub forwarded: bool,
@@ -1412,8 +1419,9 @@ impl CapChild {
                 }
             }
             // A failed scope attempt has no command and must not emit a
-            // warning that the fallback would repeat.
-            if !running && (self.soft.time.is_some() || self.soft.memory.is_some()) {
+            // warning that the fallback would repeat. Once seen, the start holds
+            // even if the command empties the report.
+            if !running {
                 running = self
                     .report
                     .as_ref()
@@ -1488,9 +1496,15 @@ impl CapChild {
             forwarded,
         };
         if let Some(file) = &self.report {
-            let text = read_limited(file.path(), SMALL_READ).unwrap_or_default();
-            let r = scope_report(&text);
-            outcome.started = r.started;
+            let text = read_report(file.as_file(), SMALL_READ);
+            let r = scope_report(text.as_deref().unwrap_or_default());
+            let ended_by_cap = time_limit || stopped || forwarded;
+            outcome.started = running
+                || command_started(
+                    text.as_deref().ok(),
+                    file.as_file().metadata().is_ok_and(|m| m.nlink() > 0),
+                    status.signal().is_some() && !ended_by_cap,
+                );
             outcome.peak_bytes = r.peak.or(peak);
             outcome.local_oom = r.local_oom;
             outcome.scope_kills_reported = r.local_kills_reported;
@@ -1612,6 +1626,24 @@ fn scope_report(text: &str) -> Report {
         }
     }
     report
+}
+
+/// The report through the supervisor's own handle, whatever became of its name.
+fn read_report(file: &std::fs::File, limit: u64) -> io::Result<String> {
+    use std::io::{Read, Seek};
+    let mut file = file;
+    let mut buf = Vec::new();
+    file.rewind()?;
+    file.take(limit).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Whether the command may have run, so that it must never run again (hgl-ai#3000).
+/// [`INNER`] runs it only after `started` is in the report. Only an empty report that is
+/// still in place (`linked`), of an attempt that exited by itself, proves that it did not:
+/// an unreadable or deleted report, or an attempt killed by a signal, proves nothing.
+fn command_started(text: Option<&str>, linked: bool, killed: bool) -> bool {
+    text != Some("") || !linked || killed
 }
 
 /// How far below the limit a peak may be and still count as reaching it: the kernel
@@ -2108,6 +2140,17 @@ mod tests {
     }
 
     #[test]
+    fn only_an_intact_empty_report_proves_that_the_command_did_not_run() {
+        assert!(!command_started(Some(""), true, false));
+        assert!(command_started(Some("started\n"), true, false));
+        // Emptied by the command: what the shell appended after it still counts.
+        assert!(command_started(Some("rc 3\npeak 5\n"), true, false));
+        assert!(command_started(Some(""), false, false), "deleted");
+        assert!(command_started(Some(""), true, true), "killed");
+        assert!(command_started(None, true, false), "unreadable");
+    }
+
+    #[test]
     fn nested_oom_cannot_mask_a_later_host_kill_of_the_reporter() {
         let slice = parse_report("oom 1\noom_kill 2\nlocal oom 0\nlocal oom_kill 0");
         for text in ["", "started\n", "started\nrc 137\nlocal oom_kill "] {
@@ -2414,6 +2457,21 @@ mod tests {
                 assert_eq!(out.stderr, b"child\n");
                 let text = std::fs::read_to_string(report.path()).unwrap();
                 assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn the_scope_does_not_run_a_command_whose_start_it_cannot_record() {
+            let dir = tempfile::tempdir().unwrap();
+            for report in [Path::new("/dev/full"), &dir.path().join("none/report")] {
+                let out = Command::new("/bin/sh")
+                    .args(["-c", INNER, PREFIX, "/bin/echo", "ran"])
+                    .env(REPORT_ENV, report)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(125), "{report:?}");
+                assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
             }
         }
 
