@@ -63,7 +63,11 @@ document shows its removal by the owner of the pull request's repository.
 - A label in the document's own memory (`seen`), or a memory that is not
   whole, is not cleared by an empty history either.
 - Every closing issue counts for `risk-high` and for owner questions, in any
-  repository. The task alone gives the `risk:` label and a named tier.
+  repository. The task alone gives the `risk:` label and a named tier, and
+  the class and risk for the review rules.
+- Without a usable document the review is not judged: labels that were not
+  read are not `unknown`, which a rule can accept. A finding is then shown and
+  ends nothing.
 - Between attempts the status shows the document as it stands. The lander
   asks for no refresh then: a document left old waits for the adaptor's next
   read.
@@ -267,8 +271,11 @@ both refs before the next holder reconciles the missed push.
   repository name and number blocks even if the owner differs.
 - The refresh proves what the forge showed when the adaptor read it. A change
   after that read is missed where its webhook is late or never comes (#2962).
-- The review judge still takes `complexity:` and `risk:` from label events. A
-  task labelled before the hub existed has neither there.
+- The coordinator reads label events until #2409. For a task labelled before
+  the hub existed, its view of the class and the lander's can differ.
+- An issue's events carry no owner. A `risk-high` event of another owner's
+  repository with the same name and number counts too, which can only raise
+  the tier. The document's subjects stay apart by full name.
 - EVT retains 14 days and the judge needs it from place 1. There is no
   starting place to set: nothing can show what an unread place held.
   1. Start the lander within 14 days of the hub's first event.

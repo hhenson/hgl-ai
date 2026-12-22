@@ -135,11 +135,11 @@ pub(crate) struct Read<'a> {
     pub seen: &'a Seen,
 }
 
-/// The document as it was found.
+/// The document as it was found. The attempt is to bind both (#3273).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct At {
-    key: String,
-    revision: Revision,
+    pub key: String,
+    pub revision: Revision,
 }
 
 impl At {

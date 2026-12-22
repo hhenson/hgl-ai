@@ -776,6 +776,7 @@ async fn returning_to_the_same_head_requires_new_originals_but_allows_restatemen
     };
     let facts = Checked::check(
         target,
+        &[],
         &peers.events,
         |s| s == r.staged.main,
         |_| unreachable!(),

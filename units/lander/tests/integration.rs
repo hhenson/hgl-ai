@@ -371,6 +371,7 @@ async fn gate_inputs<'a>(
     events.extend([built, tested, threads]);
     let facts = Checked::check(
         t,
+        &["complexity:complex".into(), "risk:ordinary".into()],
         &events,
         |s| s == r.staged.main,
         |_| unreachable!(),

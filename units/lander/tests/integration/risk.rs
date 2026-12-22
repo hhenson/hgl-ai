@@ -248,6 +248,82 @@ async fn a_closing_issue_raised_after_the_save_holds_the_landing_until_the_owner
     Ok(())
 }
 
+const NOT_JUDGED: (&str, &str) = ("missing", "not judged: an earlier prerequisite is unmet");
+
+/// No event ever showed the task's labels, as for a task labelled before the
+/// hub existed. This one review is enough for a standard task only.
+#[tokio::test]
+async fn a_task_without_a_label_event_is_reviewed_by_the_documents_labels() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let names = Arc::new(std::sync::Mutex::new(vec!["risk:ordinary"]));
+    let now = names.clone();
+    fleet.adaptor.on_result(move |doc| {
+        doc["read"]["subjects"][1]["labels"]["names"] = json!(*now.lock().unwrap());
+        // A closing issue's class is not the task's.
+        closes(doc, subject("acme/tools", 7, &["complexity:standard"]));
+    });
+    let mut facts = fleet.facts().await?;
+    facts.retain(|m| m.env.kind != "evt.forge.issue");
+    for m in facts
+        .iter_mut()
+        .filter(|m| m.env.kind == "evt.roles.receipt")
+    {
+        m.env.model = Some("gpt-6-sol".into());
+        m.body["model"] = json!("gpt-6-sol");
+        m.body["family"] = json!("another");
+    }
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let second = |hub: &MemoryHub| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| row(&m, 2).1.contains("final"))
+    };
+    let either = |hub: &MemoryHub| second(hub) || !stated(hub, LANDED).is_empty();
+    until(&lander, &hub, either).await;
+    assert!(second(&hub) && stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.adaptor.asked(), 0);
+    *names.lock().unwrap() = vec!["risk:ordinary", "complexity:standard"];
+    let head = &fleet.rig.staged.head;
+    fleet.adaptor.refresh(34, head, None).await?;
+    wake(&fleet, "read-again").await?;
+    until(&lander, &hub, |hub| !stated(hub, LANDED).is_empty()).await;
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finding_without_a_document_is_shown_and_ends_the_ask_once_there_is_one() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let mut facts = fleet.facts().await?;
+    for m in &mut facts {
+        if m.env.kind == "evt.roles.receipt" {
+            m.body["verdict"] = json!("findings");
+        }
+        fleet
+            .hub(&m.env.sender)
+            .publish(jetstream::draft(m))
+            .await?;
+    }
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| line_one(hub, "no risk evidence")).await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(row(&last, 2), NOT_JUDGED);
+    let (status, why) = row(&last, 4);
+    assert_eq!(status, "missing");
+    assert!(why.starts_with("review findings at EVT "), "{why}");
+    assert!(stated(&hub, REFUSED).is_empty());
+    let head = &fleet.rig.staged.head;
+    fleet.adaptor.refresh(34, head, None).await?;
+    wake(&fleet, "read-again").await?;
+    until(&lander, &hub, |hub| !stated(hub, REFUSED).is_empty()).await;
+    assert_eq!(stated(&hub, REFUSED)[0].body["failure"], "findings");
+    running.stop().await?;
+    Ok(())
+}
+
 fn service_seconds(n: u32) -> chrono::Duration {
     hgl_ai_lander::settings::seconds(n)
 }
@@ -263,6 +339,9 @@ async fn without_a_document_the_ask_waits_and_says_so() -> Result<()> {
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     until(&lander, &hub, |hub| line_one(hub, "no risk evidence")).await;
+    // The rules here accept this review for a class that is `unknown`.
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(row(&last, 2), NOT_JUDGED);
     assert_eq!(fleet.adaptor.asked(), 0);
     let head = &fleet.rig.staged.head;
     fleet.adaptor.refresh(34, head, None).await?;

@@ -291,17 +291,30 @@ impl Gate<'_> {
         };
         let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
         let risk = st.take(1, risk);
-        let facts = self.facts(remote, target, &originals, after, &file).await;
-        let facts = st.take(2, facts);
+        let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
+        let facts = self
+            .facts(remote, target, names, &originals, after, &file)
+            .await;
+        let facts = match facts {
+            Ok(facts) => Some(facts),
+            Err(e) => st.take(2, Err(e)),
+        };
         let policy = PolicyDoc::read(hub).await;
         let mut review = None;
         if let Some(facts) = &facts {
-            review = st.take(2, judged(&policy, facts));
+            // Unread labels are not `unknown`, which a rule can accept: without
+            // the document the review is not judged and a finding ends nothing.
+            if names.is_some() {
+                review = st.take(2, judged(&policy, facts));
+            }
             if review.is_none()
                 && let Some(at) = facts.unanswered_finding()
             {
                 let why = format!("review findings at EVT {at}");
-                let e = ends(Status::Fails, "findings", "BLOCKED", why);
+                let e = match names {
+                    Some(_) => ends(Status::Fails, "findings", "BLOCKED", why),
+                    None => anyhow::Error::msg(why),
+                };
                 st.take::<()>(4, Err(e));
             }
         }
@@ -406,6 +419,7 @@ impl Gate<'_> {
         &self,
         remote: &Remotes,
         target: Target<'a>,
+        names: Option<&[String]>,
         originals: &[&Message],
         after: u64,
         file: &Value,
@@ -457,7 +471,7 @@ impl Gate<'_> {
         }
         Ok(Checked::from_originals(
             target,
-            originals,
+            names.unwrap_or_default(),
             writers,
             reviews,
             |s| on_main.contains(s),
