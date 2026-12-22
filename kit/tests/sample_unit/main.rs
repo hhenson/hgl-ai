@@ -1,5 +1,7 @@
 //! The sample unit's unit tests and contract tests, on the hub in memory.
 
+#[path = "../../src/testing/data.rs"]
+mod data;
 mod sample;
 
 use std::path::{Path, PathBuf};
@@ -14,15 +16,8 @@ use serde_json::{Value, json};
 
 use sample::Sample;
 
-fn manifest() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn contracts() -> Vec<PathBuf> {
-    vec![
-        contract::common(),
-        manifest().join("tests/fixtures/contracts"),
-    ]
+    data::sample_contracts()
 }
 
 /// A host file in a directory of its own, which goes when the test is done with it.
@@ -525,7 +520,7 @@ async fn a_bad_override_or_envelope_is_refused_and_kept_nowhere() {
 #[tokio::test]
 async fn contract_tests() {
     let host = host_file(HOST);
-    let unit_toml = manifest().join("tests/sample_unit/unit.toml");
+    let unit_toml = data::kit().join("tests/sample_unit/unit.toml");
     let report = contract::service(&contracts(), &unit_toml, |hub| {
         sample::start(hub, &host, Sample::default())
     })

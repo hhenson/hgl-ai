@@ -1,5 +1,5 @@
 //! `[deploy.limits]` of the host file: the figures that keep both documents
-//! small. The file is read again at each use, so a change needs no restart.
+//! small, and those of the health check after a hand-over. The file is read again at each use, so a change needs no restart.
 //! The document that the figures act on holds those in force. They are shown
 //! there, and outlive a restart with a file that is refused.
 use super::*;
@@ -37,6 +37,12 @@ pub struct Limits {
     pub signed: usize,
     /// Finished restarts kept for each host.
     pub restarts: usize,
+    /// Between two questions to a process that has started, until the one to
+    /// verify answers.
+    pub health_every_seconds: u64,
+    /// The least time to ask a version already put back, for an agent that
+    /// was away. A roll never gets more than its deadline.
+    pub health_restored_seconds: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -51,6 +57,8 @@ impl Default for Limits {
             requests: 512,
             signed: 1024,
             restarts: 16,
+            health_every_seconds: 2,
+            health_restored_seconds: 30,
         }
     }
 }
@@ -91,6 +99,12 @@ impl Limits {
         ] {
             ensure!(n > 0, "{key} must be at least 1");
         }
+        let (every, restored) = (self.health_every_seconds, self.health_restored_seconds);
+        let most = round::VERIFY.as_secs();
+        ensure!(
+            0 < every && every <= restored && restored <= most,
+            "expected 0 < health_every_seconds {every} <= health_restored_seconds {restored} <= {most}"
+        );
         // No prune shortens these, so they must fit when they are full.
         let full = self.requests as f64 * REQUEST_BYTES
             + self.signed as f64 * SIGNED_BYTES
@@ -225,6 +239,15 @@ mod tests {
             ("signed = 100000", "more than warn 0.5"),
             ("asks = 9000000000000000000", "more than warn 0.5"),
             ("ask = 3", "unknown limit ask"),
+            ("health_every_seconds = 0", "0 < health_every_seconds 0"),
+            (
+                "health_every_seconds = 31",
+                "health_every_seconds 31 <= health_restored_seconds 30",
+            ),
+            (
+                "health_restored_seconds = 301",
+                "health_restored_seconds 301 <= 300",
+            ),
         ] {
             let error = read(&format!("[deploy.limits]\n{limits}\n")).unwrap_err();
             assert!(error.to_string().contains(why), "{limits}: {error}");

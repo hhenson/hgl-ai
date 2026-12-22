@@ -11,8 +11,10 @@ chmod 0711 usr usr/local usr/local/bin var var/lib var/lib/hgl-ai-deploy
 chmod 0700 stage var/lib/hgl-ai-deploy/private
 trap 'chown -R 0 stage' EXIT
 # The fixture contains only synthetic data. Preserve probe diagnostics here.
-sed 's|^root=/$|root=.|; s|/usr/bin/sudo |./sudo |; s| 2>/dev/null$||' "$src/common.sh" > ./common.sh
-sed 's|^\. /usr/local/libexec/hgl-ai-deploy-common.sh$|. ./common.sh|' "$src/hgl-ai-deploy" > ./deploy
+# uutils sync with a file operand but no flag syncs every filesystem, so it
+# waits for other builds. -d keeps each call on its operand (hgl-ai#3127).
+sed 's|^root=/$|root=.|; s|/usr/bin/sudo |./sudo |; s| 2>/dev/null$||; s|/usr/bin/sync |&-d |' "$src/common.sh" > ./common.sh
+sed 's|^\. /usr/local/libexec/hgl-ai-deploy-common.sh$|. ./common.sh|; s|/usr/bin/sync |&-d |' "$src/hgl-ai-deploy" > ./deploy
 sed '/^        \/usr\/bin\/mv -fT "\$tmp"/a\
         exit 42
 ' ./deploy > ./interrupt
@@ -29,7 +31,8 @@ sed '/ln .*new\/hgl-ai.*probe\/hgl-ai/a\
     kill -KILL "$$"
 ' ./deploy > ./after-link
 chmod 0755 ./deploy ./interrupt ./before-journal ./after-journal ./before-grants ./after-link
-sed -n '/^bootstrap() {/,/^}/p; /^sudoers() {/,/^}/p; /^service_unit() {/,/^}/p; /^verify_supervision() (/,/^)/p' "$src/install.sh" > ./setup
+sed -n '/^bootstrap() {/,/^}/p; /^sudoers() {/,/^}/p; /^service_unit() {/,/^}/p; /^verify_supervision() (/,/^)/p' "$src/install.sh" |
+    sed 's|/usr/bin/sync |&-d |' > ./setup
 . ./common.sh
 . ./setup
 

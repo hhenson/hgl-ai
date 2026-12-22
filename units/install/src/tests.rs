@@ -86,7 +86,13 @@ async fn isolated_jetstream() -> Result<()> {
     let (name, js) = plan.keys.admin(hub.url()).await?;
     assert_eq!(name, hub::checked_name(&conf)?);
     hub::provision(&js, &layout, true).await?;
-    assert_eq!(js.query_account().await?.streams, 21);
+    // The streams of the common file, requests and replies, and a bucket for each
+    // unit with an identity. A new contract changes the count, not this test.
+    let buckets = layout.units.iter().filter(|u| u.identity.is_some()).count();
+    assert_eq!(
+        js.query_account().await?.streams,
+        layout.streams.len() + 2 + buckets
+    );
     plan.keys.access(hub.url(), &layout).await?;
     let key = Credential::load(
         "bridge.one",

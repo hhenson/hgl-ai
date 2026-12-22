@@ -85,7 +85,7 @@ sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
 } > "$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
 '''
 platforms = ["linux"]
-paths = ["hgl/**", "tests/**/*.hgl", "recipes/**"]
+paths = ["hgl/**", "native/**", "tests/**/*.hgl", "recipes/**"]
 cargo_group = "compiler"
 memcap_gb = 8
 time = "30m"
@@ -108,7 +108,7 @@ export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 "$hgl" test hgl tests --target hgraph
 '''
 platforms = ["linux"]
-paths = ["hgl/**", "tests/**/*.hgl", "recipes/**"]
+paths = ["hgl/**", "native/**", "tests/**/*.hgl", "recipes/**"]
 # hgl-ai#1722: one CMake job at a time.
 env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "1", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "tests-cpp"
@@ -116,3 +116,38 @@ memcap_gb = 16
 time = "40m"
 parser = "hgl-test"
 needs = ["step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
+
+# Hand-written C++ with tests of its own, built with the C++ compiler alone.
+# tests/native/<root>/<path>_test.cpp tests native/<root>/<path>.cpp, with
+# native/<root> on the include path. A tree with neither a native source nor
+# such a test has nothing to run; native sources without any test fail.
+[[step]]
+name = "native-cpp"
+run = '''
+set -eu
+list="$HGL_AI_BUILD_DIR/native-tests"
+: > "$list"
+if [ -d tests/native ]; then
+  find tests/native -name '*_test.cpp' | sort > "$list"
+fi
+if [ ! -s "$list" ]; then
+  if [ -d native ] && [ -n "$(find native -name '*.[ch]pp')" ]; then
+    echo "native-cpp: error: native sources but no tests/native/**/*_test.cpp" >&2
+    exit 1
+  fi
+  echo "native-cpp: no native sources or tests in this tree"
+  exit 0
+fi
+while IFS= read -r test; do
+  path=${test#tests/native/}
+  g++-15 -std=c++20 -Wall -Wextra -Werror -I "native/${path%%/*}" "native/${path%_test.cpp}.cpp" "$test" -o "$HGL_AI_BUILD_DIR/native_test"
+  "$HGL_AI_BUILD_DIR/native_test" < /dev/null
+done < "$list"
+'''
+platforms = ["linux"]
+paths = ["native/**", "tests/native/**", "recipes/**"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+patterns = { error = ['^.+:\d+:\d+: (fatal )?error: .+$', '^.+:\d+: \w+: failed: .+$', '^native-cpp: error: .+$'] }
+needs = ["tool:g++-15"]

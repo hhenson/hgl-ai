@@ -1002,7 +1002,8 @@ impl Dispatch {
                 {
                     row.refusals.asked(request, a.seq);
                 }
-                row.routing.answered(a);
+                let now = row.review.visit();
+                row.routing.answered(a, now.as_ref());
                 false
             }
             Fact::Closed(task) => {
