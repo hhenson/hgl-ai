@@ -1693,7 +1693,7 @@ impl ShellExecutor {
         self
     }
 
-    pub(crate) fn with_waits(mut self, waits: crate::waits::Live) -> Self {
+    pub fn with_waits(mut self, waits: crate::waits::Live) -> Self {
         self.waits = waits;
         self
     }
@@ -2806,14 +2806,21 @@ impl Executor for Ssh {
             self.kick.notify_one();
         }
         // The readers end with the session; a session that dropped may leave the remote
-        // writing, so they get a few seconds.
-        let wait_until = Instant::now() + Duration::from_secs(5);
-        for _ in 0..2 {
+        // writing, so they get `waits.step_output`.
+        let output_wait = self.waits.get().step_output;
+        let wait_until = Instant::now() + output_wait;
+        let output_open = (0..2).any(|_| {
             let left = wait_until.saturating_duration_since(Instant::now());
-            if done_rx.recv_timeout(left).is_err() {
-                break;
-            }
-        }
+            done_rx.recv_timeout(left).is_err()
+        });
+        let cut_off = if output_open {
+            format!(
+                "; its output was still open after {}s (waits.step_output)",
+                output_wait.as_secs()
+            )
+        } else {
+            String::new()
+        };
         let tail = String::from_utf8_lossy(&stderr_tail.lock().unwrap_or_else(|e| e.into_inner()))
             .into_owned();
         // The deadline includes setup, but step timing begins at the payload's
@@ -2861,7 +2868,7 @@ impl Executor for Ssh {
         } else if let Some(code) = status {
             r.cap = Some(step.mem_bytes);
             if let Err(e) = super::launch::remote_reply(&mut r, code, tail.as_bytes()) {
-                r.error = Some(format!("remote cap: {e}"));
+                r.error = Some(format!("remote cap: {e}{cut_off}"));
                 r.unreachable = true;
             }
         }
