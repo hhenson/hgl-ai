@@ -1244,7 +1244,11 @@ async fn a_drop_is_answered_by_what_the_journal_kept() -> Result<()> {
 
 /// Drop the one entry that this request made.
 async fn dropped(fleet: &Fleet, request: &str, id: &str) -> Result<()> {
-    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":1,"id":request});
+    dropped_at(fleet, &fleet.rig.staged.head, request, id).await
+}
+
+async fn dropped_at(fleet: &Fleet, head: &str, request: &str, id: &str) -> Result<()> {
+    let item = json!({"repo":"demo","pr":34,"head":head,"at":1,"id":request});
     let body = json!({"way":"drop","item":item,"reason":"stuck"});
     let drop = Draft::new("req.lander.override", body).id(id);
     let reply = fleet.ask("operator", drop).await?;
@@ -1297,6 +1301,46 @@ async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()
     let reply = ask("coordinator", "land-again").await?;
     assert_eq!(reply.state, Said::Accepted, "{reply:?}");
     assert_eq!(fleet.asks().await?[0]["request"], "land-again");
+    running.stop().await?;
+    Ok(())
+}
+
+/// #3468: the second drop is of a head that the branch has left before.
+#[tokio::test]
+async fn a_drop_of_a_stale_head_keeps_the_drop_of_the_live_one() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let (live, stale) = (&fleet.rig.staged.head, &fleet.rig.staged.main);
+    let ask = async |who: &str, head: &str, id: &str| {
+        let about = About {
+            head: Some(head.into()),
+            ..fleet.landing().about.unwrap()
+        };
+        fleet.ask(who, fleet.landing().id(id).about(about)).await
+    };
+    let refused = |reply: Reply| {
+        assert_eq!(reply.state, Said::Refused, "{reply:?}");
+        let why = reply.reason.unwrap();
+        assert!(why.contains("an operator dropped this head"), "{why}");
+    };
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let reply = ask("coordinator", live, "live-1").await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    dropped_at(&fleet, live, "live-1", "drop-1").await?;
+    let reply = ask("coordinator", stale, "stale-1").await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    dropped_at(&fleet, stale, "stale-1", "drop-2").await?;
+    refused(ask("coordinator", live, "live-2").await?);
+    refused(ask("coordinator", stale, "stale-2").await?);
+    running.stop().await?;
+    drop(lander);
+    // Both drops are saved.
+    fleet.clock.advance(seconds(3600));
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    refused(ask("coordinator", live, "live-3").await?);
+    refused(ask("coordinator", stale, "stale-3").await?);
+    let reply = ask("console", live, "live-4").await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
     running.stop().await?;
     Ok(())
 }

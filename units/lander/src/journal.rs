@@ -428,14 +428,17 @@ impl Journal {
             by: by.into(),
             ask: ask.clone(),
         });
-        let (pr, task) = (ask.pr, ask.task());
-        kept.fences.retain(|f| (f.pr, f.task) != (pr, task));
-        kept.fences.push(Fence {
-            pr,
-            task,
+        // Only an earlier drop of the same head is replaced: this one can be
+        // a stale head, and the branch still at another dropped one (#3468).
+        let fence = Fence {
+            pr: ask.pr,
+            task: ask.task(),
             head: ask.head.clone(),
             after: tail,
-        });
+        };
+        let same = |f: &Fence| (f.pr, f.task, &f.head) == (fence.pr, fence.task, &fence.head);
+        kept.fences.retain(|f| !same(f));
+        kept.fences.push(fence);
         self.save(kept).await?;
         Ok(Some((ask, action)))
     }
