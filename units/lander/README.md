@@ -1,7 +1,62 @@
 # Lander
 
-Port in progress for #2410. The executable supports read-only `pending [REPO]`
-and the operator client for `override`. There is no runnable landing service yet.
+The landing service of #2410. `hgl-ai-lander` runs it, `pending [REPO]` lists
+the open asks and `override` sends an operator's request. No live forge is
+enabled: see the limits below.
+
+## Service
+
+One loop for each repository of the landing settings, beside the kit's service:
+
+1. **Ask.** `req.lander.land` names repository, PR, head and task. It is saved
+   under the repository's lease before the reply. A repeat changes nothing.
+2. **Stage.** Read `main` and the PR head from the forge and commit the merge
+   on the second host. A moved head, a conflict or a closed PR ends the ask.
+3. **Judge.** One judge gives the nine lines of `evt.lander.status`, published
+   when they change, and the decision to land. An ask that waits for
+   evidence holds up no other.
+4. **Gate.** The first ask that lacks only its gate gets a `req.builder.run`
+   for each platform of its unit. The request ID follows from the ask, head,
+   `main`, unit, platform and any replaced build, so a restart repeats the
+   request instead of adding one. A standing pass at the same head and `main`
+   is used again. A failed or refused gate ends the ask.
+5. **Land.** Check the evidence, save the attempt, check again, push `main`
+   and the mark together, mirror, publish `evt.lander.landed`, clear the entry.
+6. **Restart.** Settle the saved attempt from Git before anything else. A push
+   is never repeated and its outcome is stated under one event ID.
+
+`evt.lander.refused` ends an ask, once for each request. What can still change
+(a missing review, a freeze, an open question) is a status and the ask waits.
+
+`doc.lander.evidence` and its pages keep every fact the judge can use, saved
+at its EVT place before the event is acknowledged. A place that was never
+delivered stops every landing and fails the health check until `unskip`
+delivers it. The place of the lander's own status event stands for the EVT tail
+until the kit reads it (#2649).
+
+`override drop` needs a sender that `landing.overriders` names. `override merge` is
+refused until #2962.
+
+### Settings
+
+`[lander]` in the host's settings file:
+
+| Key | Default | |
+| --- | --- | --- |
+| `hub` | | URL and credential |
+| `landing` | | path of the landing file, read again at each use |
+| `forge`, `mirror` | | URL with `{repo}`; `credential`: a 0600 file with the Authorization value |
+| `figures.lease_seconds` | 120 | repository lease |
+| `figures.recheck_seconds` | 60 | longest wait before another look, at most a third of the lease |
+| `figures.retry_seconds` | 30 | wait after an error |
+| `figures.ask_seconds` | 30 | wait for the builder's reply |
+| `figures.git_seconds` | 60 | limit of one Git command |
+| `figures.page_bytes` | 131072 | size of an evidence page |
+
+A change acts on the running service. A bad value keeps the last good one. The
+health check `settings` shows the figures in force. `hub` needs a restart.
+
+## Operator commands
 
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
@@ -9,8 +64,9 @@ from `pending`. The kit also supports `skip ID` and `unskip ID`. Each request
 takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
 whole body with `override --request FILE`. If the outcome is unknown, repeat
 the same request with `--id ID` using the override ID in the diagnostic.
-The service checks authority and applies the request. The JetStream test
-plays that peer for a drop.
+The service checks authority and applies the request.
+
+## Sources
 
 Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 
@@ -103,7 +159,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   check. The label default is `needs-owner`. An empty replacement leaves
   the thread check in force.
 
-## JetStream integration
+## Integration tests
+
+`tests/integration/service.rs` runs the service against a played coordinator,
+builder, tester, bridge and a bare Git forge: one landing on JetStream, the
+rest on the memory hub, with a stop after each of the lander's own hub writes.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
@@ -149,10 +209,15 @@ both refs before the next holder reconciles the missed push.
 - Dispatch tests use one unit, explicit verdicts and a required review.
   All platform omissions are refused pending checks of protected settings,
   recipes on main and the staged merge, the release list and builder capability.
-  Simulated peers supply recipe revisions, work selection and revocations
-  pending the protected file change (#2645). Service intake, land check,
-  status publication, the remaining prerequisites, server overrides and
-  end-to-end landing and recovery on Forgejo and JetStream are outstanding.
+  The builder's own statement supplies the build recipe revision. The
+  test recipe revision is the digest of the staged merge's `tests.toml`.
+- A change must lie in one `units/<unit>/`. One that also touches `contracts/`,
+  `kit/` or another path waits: its gate is not chosen yet.
+- Revocations come from `landing.revoked`. A revoked signoff's effect on a
+  landing already judged is #2972.
+- Not done: `land check`, `evt.lander.landed` for a merge made by hand,
+  repositories that follow another (#3111), and a run against the
+  coordinator's own code (#2660).
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.
@@ -161,9 +226,6 @@ both refs before the next holder reconciles the missed push.
   with the same repository name and number blocks even if the namespace
   differs. Full identities, closing issues and owner removal need forge
   evidence (#2392, #2930).
-- Tests supply task scope and the current EVT position. The lander has
-  stream info rights. Until the kit exposes bounded reads (#2649), the
-  test administrator supplies the tail. Dispatch requires every place
-  from 1 through that position after the Git recheck. EVT retains 14 days.
-  Live use needs authoritative scope, bounded durable evidence and proof
-  of catch-up under the lease. The ten-event checkpoint is test-only.
+- EVT retains 14 days. The first start must read it from place 1, so the
+  lander has to be installed before the first event ages out. Evidence pages
+  accumulate.

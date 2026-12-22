@@ -7,7 +7,7 @@ use crate::{
     review_policy::{MAX_STAGES, check_id},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, Lease, Message, Time, fenced_write, hub, lock_acquire, lock_get};
+use hgl_ai_kit::{Draft, Hub, Lease, Message, Time, fenced_write, hub, lock_acquire, lock_get};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -100,8 +100,16 @@ impl Record {
 mod gate;
 mod landed;
 pub use gate::{Gate, Work};
+pub(crate) use gate::{current_visit, platforms};
 
-/// The active front, a pending withdrawal and the attempt share the same
+/// The last entry an override dropped. The kit can run the way again.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+struct Dropped {
+    by: String,
+    ask: LandAsk,
+}
+
+/// The active entry, a pending withdrawal and the attempt share the same
 /// lease revision. A takeover fences even a delayed write from an old holder.
 pub struct Journal {
     hub: Arc<dyn Hub>,
@@ -109,6 +117,7 @@ pub struct Journal {
     repo: String,
     queue: Queue,
     attempt: Option<Record>,
+    dropped: Option<Dropped>,
     published: bool,
 }
 
@@ -121,7 +130,11 @@ impl Journal {
     ) -> Result<Self> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
         let lease = lock_acquire(hub.clone(), &name, holder, ttl).await?;
-        let (queue, attempt) = match Self::restore(repo, lease.value()) {
+        let restored = Self::restore(repo, lease.value()).and_then(|(queue, attempt)| {
+            let dropped = lease.value().get("dropped").cloned().unwrap_or_default();
+            Ok((queue, attempt, serde_json::from_value(dropped)?))
+        });
+        let (queue, attempt, dropped) = match restored {
             Ok(state) => state,
             Err(err) => {
                 lease.release().await?;
@@ -134,6 +147,7 @@ impl Journal {
             repo: repo.into(),
             queue,
             attempt,
+            dropped,
             published: false,
         };
         if let Err(err) = journal.publish_queue().await {
@@ -141,6 +155,12 @@ impl Journal {
             return Err(err);
         }
         Ok(journal)
+    }
+
+    /// When the lease that another holder has now ends.
+    pub async fn held_until(hub: &dyn Hub, repo: &str) -> Result<Option<Time>> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        Ok(lock_get(hub, &name).await?.map(|r| r.until))
     }
 
     fn restore(repo: &str, value: &Value) -> Result<(Queue, Option<Record>)> {
@@ -162,11 +182,11 @@ impl Journal {
     }
 
     fn check_front(queue: &Queue, attempt: Option<&Record>) -> Result<()> {
-        let active = queue.asks().first().filter(|a| a.under_way);
+        let active = queue.active();
         let expected = attempt
             .filter(|r| matches!(r.state, State::Dispatched | State::Landed))
             .map(|r| &r.ask);
-        ensure!(active == expected, "attempt does not match active front");
+        ensure!(active == expected, "attempt does not match active entry");
         Ok(())
     }
 
@@ -226,6 +246,9 @@ impl Journal {
         Self::check_front(&queue, attempt.as_ref())?;
         let mut value = serde_json::to_value(&queue)?;
         value["attempt"] = json!(attempt);
+        if let Some(dropped) = &self.dropped {
+            value["dropped"] = json!(dropped);
+        }
         let token = self.lease.revision();
         fenced_write(&mut self.lease, token, value).await?;
         self.queue = queue;
@@ -256,6 +279,44 @@ impl Journal {
         Ok(action)
     }
 
+    /// [Self::withdraw] for the override `by`. The kit can run a way again
+    /// after a crash, when the entry it dropped is gone: the answer stands.
+    pub async fn drop_ask(&mut self, by: &str, item: &Value) -> Result<(LandAsk, Withdrawal)> {
+        if let Some(done) = self.dropped.clone().filter(|d| d.by == by) {
+            let action = match self.queue.asks().contains(&done.ask) {
+                true => Withdrawal::Reconcile,
+                false => Withdrawal::Removed,
+            };
+            return Ok((done.ask, action));
+        }
+        let ask = self.queue.asks().iter().find(|a| a.matches_item(item));
+        let ask = ask.context("entry changed")?.clone();
+        let before = self.dropped.replace(Dropped {
+            by: by.into(),
+            ask: ask.clone(),
+        });
+        match self.withdraw(item).await {
+            Ok(action) => Ok((ask, action)),
+            Err(e) => {
+                self.dropped = before;
+                Err(e)
+            }
+        }
+    }
+
+    /// State the refusal once, then let the entry go. After an interruption
+    /// between the two the event stands, whatever would be judged now.
+    pub async fn refuse(&mut self, ask: &LandAsk, event: Draft) -> Result<()> {
+        let mut queue = self.queue.clone();
+        queue.refuse(ask)?;
+        self.refresh().await?;
+        let id = event.id.clone().context("missing refusal id")?;
+        if self.hub.fetch(&id).await?.is_none() {
+            self.hub.publish(event).await?;
+        }
+        self.save(queue, self.attempt.clone()).await
+    }
+
     /// Re-read the retained policy under the lease. Save the exact review,
     /// task, gate and one-use Git mark before the only push of this attempt.
     /// On any ambiguous result the next action is recovery, never a resend.
@@ -275,8 +336,13 @@ impl Journal {
         }
         self.refresh().await?;
         let mut queue = self.queue.clone();
-        let ask = queue.asks().first().context("empty queue")?.clone();
-        queue.begin(&ask)?;
+        let ask = queue
+            .asks()
+            .iter()
+            .find(|a| a.pr == staged.pr && a.head == staged.head)
+            .context("not queued")?
+            .clone();
+        let active = queue.begin(&ask)?;
         let (decision, _) = gate
             .check(
                 self.hub.as_ref(),
@@ -295,7 +361,7 @@ impl Journal {
             );
         }
         let record = Record {
-            ask: queue.asks()[0].clone(),
+            ask: active,
             staged,
             primary,
             mark,
@@ -326,7 +392,7 @@ impl Journal {
                     .before_acceptance(hub.as_ref(), &facts, gate.settings)
                     .await?;
                 self.refresh().await?;
-                crate::tier::require_current(gate.events, current_evt().await?)?;
+                crate::tier::require_current(gate.events, gate.passed, current_evt().await?)?;
                 // The documents are read last, so a write during the tail
                 // read or any earlier read changes a revision here.
                 current.unchanged(hub.as_ref()).await?;
@@ -351,7 +417,7 @@ impl Journal {
     }
 
     /// Fence a possibly delayed push before settling the saved attempt.
-    /// A landed front remains active until its original decision is published.
+    /// A landed entry remains active until its original decision is published.
     pub async fn recover(&mut self, remote: &Remotes) -> Result<Option<&Record>> {
         // Another primary, even a copy holding the saved mark and old
         // main, cannot establish a miss. Leave the journal untouched.

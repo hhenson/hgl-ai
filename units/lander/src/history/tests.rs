@@ -1,0 +1,136 @@
+use super::*;
+use hgl_ai_kit::{About, Draft, hub::memory::MemoryHub};
+
+const BIG: usize = 1 << 20;
+
+/// An event of `kind` for this pull request, at its place.
+async fn event(hub: &MemoryHub, kind: &str, pr: u64) -> Message {
+    let from = hub.connect("forge");
+    let about = About {
+        repo: Some("demo".into()),
+        pr: Some(pr),
+        issue: Some(pr + 100),
+        ..Default::default()
+    };
+    let draft = Draft::new(kind, json!({"pr":pr})).about(about);
+    let place = from.publish(draft).await.unwrap().place;
+    from.read_at(&place).await.unwrap().unwrap()
+}
+
+async fn load(hub: &MemoryHub) -> History {
+    History::load(Arc::new(hub.connect("lander")))
+        .await
+        .unwrap()
+}
+
+fn target(pr: u64) -> Target<'static> {
+    Target {
+        repo: "demo",
+        issue: pr + 100,
+        pr,
+        head: "",
+        main: "",
+    }
+}
+
+fn seen(h: &History, pr: u64) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let v = h.view(target(pr));
+    (
+        v.events.iter().map(|m| m.place.seq).collect(),
+        v.passed.iter().map(|r| (*r.start(), *r.end())).collect(),
+    )
+}
+
+#[tokio::test]
+async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    for (kind, pr) in [
+        ("evt.forge.pr", 1),
+        ("evt.forge.comment", 1),
+        ("evt.forge.pr", 2),
+        ("evt.forge.review", 1),
+    ] {
+        let m = event(&hub, kind, pr).await;
+        // Every fact opens a page of its own.
+        assert_eq!(h.take(&m, 1).await.unwrap(), is_fact(&m));
+        assert!(!h.take(&m, 1).await.unwrap());
+    }
+    for h in [&h, &load(&hub).await] {
+        assert_eq!((h.through(), h.missing()), (4, &[][..]));
+        assert_eq!(seen(h, 1), (vec![1, 4], vec![(2, 3)]));
+        assert_eq!(seen(h, 2), (vec![3], vec![(1, 2), (4, 4)]));
+        assert_eq!(h.task_of("demo", 2), Some(102));
+        assert_eq!(h.task_of("other", 2), None);
+    }
+    let pages = hub.connect("lander").doc_keys(PAGES).await.unwrap();
+    assert_eq!(pages.len(), 3);
+}
+
+#[tokio::test]
+async fn a_skipped_place_stays_missing_until_it_is_delivered() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut all = Vec::new();
+    for _ in 0..5 {
+        all.push(event(&hub, "evt.forge.pr", 1).await);
+    }
+    let mut h = load(&hub).await;
+    h.take(&all[0], BIG).await.unwrap();
+    h.take(&all[4], BIG).await.unwrap();
+    assert_eq!(h.missing(), [(2, 4)]);
+    h.take(&all[2], BIG).await.unwrap();
+    let mut h = load(&hub).await;
+    assert_eq!(h.missing(), [(2, 2), (4, 4)]);
+    // In neither list, so the judge finds the history incomplete.
+    let v = h.view(target(1));
+    assert!(crate::evidence::complete_originals(&v.events, &v.passed).is_err());
+    h.take(&all[1], BIG).await.unwrap();
+    h.take(&all[3], BIG).await.unwrap();
+    assert_eq!((h.through(), h.missing()), (5, &[][..]));
+    let v = h.view(target(1));
+    assert!(crate::evidence::complete_originals(&v.events, &v.passed).is_ok());
+}
+
+#[tokio::test]
+async fn a_page_written_without_its_head_is_taken_again() {
+    for page_bytes in [1, BIG] {
+        let (hub, _) = MemoryHub::scripted();
+        let first = event(&hub, "evt.forge.pr", 1).await;
+        let second = event(&hub, "evt.forge.pr", 1).await;
+        let mut h = load(&hub).await;
+        h.take(&first, page_bytes).await.unwrap();
+        hub.cut(HEAD, 0);
+        h.take(&second, page_bytes).await.unwrap_err();
+        let mut h = load(&hub).await;
+        assert_eq!(seen(&h, 1), (vec![1], vec![]));
+        assert!(h.take(&second, page_bytes).await.unwrap());
+        assert_eq!(seen(&load(&hub).await, 1), (vec![1, 2], vec![]));
+    }
+}
+
+#[tokio::test]
+async fn another_writer_is_a_conflict_and_a_reload_sees_its_facts() {
+    let (hub, _) = MemoryHub::scripted();
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    let second = event(&hub, "evt.forge.pr", 1).await;
+    let (mut a, mut b) = (load(&hub).await, load(&hub).await);
+    a.take(&first, BIG).await.unwrap();
+    assert!(b.take(&first, BIG).await.unwrap_err().is::<HubError>());
+    let mut b = load(&hub).await;
+    assert!(!b.take(&first, BIG).await.unwrap());
+    b.take(&second, BIG).await.unwrap();
+    assert_eq!(seen(&b, 1), (vec![1, 2], vec![]));
+}
+
+#[tokio::test]
+async fn an_event_that_names_no_work_concerns_every_change() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut m = event(&hub, "evt.forge.pr", 1).await;
+    assert!(concerns(&m, "demo", 101, 1) && concerns(&m, "demo", 1, 9));
+    assert!(!concerns(&m, "demo", 102, 2) && !concerns(&m, "other", 101, 1));
+    m.env.about = None;
+    m.body = json!({});
+    assert!(concerns(&m, "demo", 102, 2) && concerns(&m, "other", 1, 1));
+    m.body = json!({"task":{"repo":"demo","issue":7}});
+    assert!(concerns(&m, "demo", 7, 2) && !concerns(&m, "demo", 8, 2));
+}

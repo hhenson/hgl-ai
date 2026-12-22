@@ -1,0 +1,318 @@
+//! The gate of one change: its unit, its requests and the statements that
+//! answer them. A request's ids follow from the ask, both commits and the
+//! work it replaces, so a restart asks the same request again.
+use crate::{
+    builds::{Want, platform as stated},
+    evidence::Target,
+    journal::{Work, current_visit},
+    landing::Staged,
+    queue::LandAsk,
+    standing::{Status, blocked, ends},
+};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{Draft, Hub, Message};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One change, one unit (V6): `units/<unit>/` holds every path it touches.
+pub fn unit_of(paths: &BTreeSet<String>) -> Result<String> {
+    let mut units = BTreeSet::new();
+    for path in paths {
+        let unit = path
+            .strip_prefix("units/")
+            .and_then(|p| p.split_once('/'))
+            .map(|(unit, _)| unit)
+            .with_context(|| "no gate yet for a path outside units/")?;
+        units.insert(unit);
+    }
+    let mut units = units.into_iter();
+    let unit = units.next().context("the change touches no path")?;
+    if units.next().is_some() {
+        return Err(blocked("the change crosses units"));
+    }
+    // The first two passes build a unit alone (#2410, release packing).
+    ensure!(unit != "release", "no packed inputs for the release unit");
+    Ok(unit.into())
+}
+
+/// As the tester names the recipe it ran (units/tester/src/lane.rs `digest`).
+pub fn recipe_rev(text: &[u8]) -> u64 {
+    let digest = Sha256::digest(text);
+    u64::from_be_bytes(digest[..8].try_into().expect("eight bytes")) >> 1
+}
+
+pub struct Gate<'a> {
+    pub ask: &'a LandAsk,
+    pub staged: &'a Staged,
+    pub unit: &'a str,
+    /// The revision of the staged merge's `tests.toml`.
+    pub test_recipe: u64,
+    pub originals: &'a [&'a Message],
+    pub after: u64,
+}
+
+pub enum State {
+    Pass(Work),
+    /// No statement yet. Send this request unless it is accepted already.
+    Open(Box<Draft>),
+    /// Built, and the tests have not answered.
+    Testing(String),
+}
+
+impl Gate<'_> {
+    fn target(&self) -> Target<'_> {
+        Target {
+            repo: &self.ask.repo,
+            pr: self.ask.pr,
+            issue: self.ask.task(),
+            head: &self.ask.head,
+            main: &self.staged.main,
+        }
+    }
+
+    fn request(&self, platform: &str, after: &str) -> Result<Draft> {
+        let key = [
+            self.ask.request.as_str(),
+            &self.ask.head,
+            &self.staged.main,
+            self.unit,
+            platform,
+            after,
+        ]
+        .join("\0");
+        let digest = format!("{:x}", Sha256::digest(key));
+        let id = format!(
+            "{}-{}",
+            self.ask.asked_at.format("%Y%m%d-%H%M%S"),
+            &digest[..6]
+        );
+        let (os, arch) = platform.split_once('-').context("invalid platform")?;
+        let arch = if arch == "arm64" { "aarch64" } else { arch };
+        let body = json!({
+            "id":id,
+            "repo":self.ask.repo,
+            "head":self.ask.head,
+            "base":self.staged.main,
+            "issue":self.ask.pr,
+            "full":true,
+            "requester":"lander",
+            "purpose":"gate",
+            "unit":self.unit,
+            "platform":os,
+            "arch":arch
+        });
+        Ok(Draft::new("req.builder.run", body)
+            .v(2)
+            .id(format!("gate-{}", &digest[..24]))
+            .about(self.ask.about()))
+    }
+
+    fn statements<'a>(&'a self, sender: &'a str, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+        self.events(sender, kind).map(|m| &m.body)
+    }
+
+    fn events<'a>(
+        &'a self,
+        sender: &'a str,
+        kind: &'a str,
+    ) -> impl DoubleEndedIterator<Item = &'a Message> {
+        self.originals
+            .iter()
+            .copied()
+            .filter(move |m| m.env.sender == sender && m.env.kind == kind)
+            .filter(|m| current_visit(m, self.originals, self.after))
+    }
+
+    /// A pass of this head on this main, whoever asked for it. The newest
+    /// that still stands: the records behind both statements are read.
+    async fn pass(&self, hub: &dyn Hub, platform: &str) -> Option<Work> {
+        for verdict in self.events("tester", "evt.tester.verdict").rev() {
+            let Some(built) = self
+                .events("builder", "evt.builder.built")
+                .find(|b| b.body["id"] == verdict.body["build"])
+            else {
+                continue;
+            };
+            // The builder alone can name the recipe it holds from main. Its
+            // statement and its record have to agree on it.
+            let Some(build_recipe) = built.body["recipe_rev"].as_u64() else {
+                continue;
+            };
+            let packed = BTreeMap::new();
+            let want = Want {
+                target: self.target(),
+                unit: self.unit,
+                platform,
+                tree: &self.staged.tree,
+                build_recipe,
+                test_recipe: self.test_recipe,
+                packed: &packed,
+            };
+            if want.verdict_state(hub, built, verdict).await.is_ok() {
+                return Some(Work {
+                    build: built.place.seq,
+                    verdict: verdict.place.seq,
+                    build_recipe,
+                    test_recipe: self.test_recipe,
+                    packed,
+                });
+            }
+        }
+        None
+    }
+
+    /// `Err` ends the ask: the gate failed, or was not run.
+    pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
+        if let Some(work) = self.pass(hub, platform).await {
+            return Ok(State::Pass(work));
+        }
+        let mut after = String::new();
+        let mut seen = BTreeSet::new();
+        loop {
+            let request = self.request(platform, &after)?;
+            let id = request.body["id"].as_str().expect("build id").to_owned();
+            ensure!(seen.insert(id.clone()), "gate work replaced in a circle");
+            if let Some(b) = self
+                .statements("builder", "evt.builder.not_run")
+                .find(|b| b["id"] == id)
+            {
+                return Err(not_run("build", platform, b));
+            }
+            let Some(b) = self
+                .statements("builder", "evt.builder.built")
+                .find(|b| b["id"] == id)
+            else {
+                return Ok(State::Open(Box::new(request)));
+            };
+            ensure!(stated(b) == platform, "a gate built on another platform");
+            if replaced(hub, "doc.builder.build", &id).await? {
+                after = id;
+                continue;
+            }
+            if b["status"] != "pass" {
+                return Err(failed("build", platform, &id));
+            }
+            if let Some(v) = self
+                .statements("tester", "evt.tester.verdict")
+                .filter(|v| v["build"] == id)
+                .last()
+            {
+                let run = v["id"].as_str().context("a verdict names no run")?;
+                if replaced(hub, "doc.tester.run", run).await? {
+                    after = id;
+                    continue;
+                }
+                if v["word"] != "pass" {
+                    return Err(failed("tests", platform, run));
+                }
+                anyhow::bail!("{platform}: the pass {id} does not prove this gate");
+            }
+            if let Some(b) = self
+                .statements("tester", "evt.tester.not_run")
+                .find(|b| b["build"] == id)
+            {
+                return Err(not_run("tests", platform, b));
+            }
+            return Ok(State::Testing(id));
+        }
+    }
+}
+
+async fn replaced(hub: &dyn Hub, kind: &str, id: &str) -> Result<bool> {
+    let doc = hub.doc_get(&format!("{kind}.{id}")).await?;
+    let doc = doc.with_context(|| format!("missing work record {id}"))?;
+    Ok(!doc.value["replaced"].is_null())
+}
+
+fn failed(what: &str, platform: &str, id: &str) -> anyhow::Error {
+    let why = format!("{platform}: {what} failed: {id}");
+    ends(Status::Fails, "build_failed", "BLOCKED", why)
+}
+
+fn not_run(what: &str, platform: &str, b: &Value) -> anyhow::Error {
+    unasked(
+        platform,
+        what,
+        b["reason"].as_str().unwrap_or("no reason given"),
+    )
+}
+
+/// The status shows it as missing. The ask ends: a new one asks again.
+pub fn unasked(platform: &str, what: &str, reason: &str) -> anyhow::Error {
+    let why = format!("{platform}: {what} not run: {reason}");
+    ends(Status::Missing, "build_not_run", "BLOCKED", why)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::Time;
+
+    fn paths(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn one_change_is_one_unit() {
+        let unit = |names: &[&str]| unit_of(&paths(names)).map_err(|e| e.to_string());
+        assert_eq!(unit(&["units/tree/a", "units/tree/src/b"]).unwrap(), "tree");
+        for (names, why) in [
+            (&["units/tree/a", "units/cap/b"][..], "crosses units"),
+            (&["units/tree/a", "contracts/b"], "outside units/"),
+            (&["units/README.md"], "outside units/"),
+            (&["units/release/a"], "release unit"),
+            (&[], "touches no path"),
+        ] {
+            assert!(unit(names).unwrap_err().contains(why), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_is_the_same_after_a_restart_and_new_for_other_work() -> Result<()> {
+        let ask = LandAsk {
+            repo: "demo".into(),
+            pr: 34,
+            issue: Some(12),
+            head: "a".repeat(40),
+            asked_at: Time::UNIX_EPOCH,
+            request: "land-1".into(),
+            revision: 1,
+            under_way: false,
+        };
+        let staged = |main: &str| Staged {
+            pr: 34,
+            main: main.repeat(40),
+            head: ask.head.clone(),
+            tree: "c".repeat(40),
+            merge: "d".repeat(40),
+        };
+        let gate = |main: &str, platform: &str, after: &str| {
+            Gate {
+                ask: &ask,
+                staged: &staged(main),
+                unit: "tree",
+                test_recipe: 1,
+                originals: &[],
+                after: 0,
+            }
+            .request(platform, after)
+            .unwrap()
+        };
+        let first = gate("b", "macos-arm64", "");
+        assert!(crate::schema::accepts("req.builder.run.v2", &first.body));
+        assert_eq!(first.body["arch"], "aarch64");
+        assert_eq!(first.about.as_ref().unwrap().issue, Some(12));
+        let again = gate("b", "macos-arm64", "");
+        assert_eq!((&again.id, &again.body), (&first.id, &first.body));
+        for other in [
+            gate("e", "macos-arm64", ""),
+            gate("b", "linux-x86_64", ""),
+            gate("b", "macos-arm64", "19700101-000000-aaaaaa"),
+        ] {
+            assert_ne!(other.id, first.id);
+            assert_ne!(other.body["id"], first.body["id"]);
+        }
+        Ok(())
+    }
+}

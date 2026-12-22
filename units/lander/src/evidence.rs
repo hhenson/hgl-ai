@@ -26,23 +26,50 @@ pub struct Target<'a> {
 /// The hub can retain a redelivery beyond its deduplication window. A
 /// replay cannot move evidence past a finding or a revocation cutoff.
 pub(crate) fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
-    ordered_originals(events, false)
+    ordered_originals(events, None)
 }
 
-/// A tier check rebuilds label history from the unfiltered EVT prefix.
+/// Places read from EVT that hold nothing about the change judged.
+pub type Passed = [std::ops::RangeInclusive<u64>];
+
+/// A tier check rebuilds label history from the whole EVT prefix: each place
+/// is one of `events` or in `passed`.
 /// Check places before deduplication: a second delivery can occupy a new place.
-pub(crate) fn complete_originals(events: &[Message]) -> Result<Vec<&Message>, String> {
-    ordered_originals(events, true)
+pub(crate) fn complete_originals<'a>(
+    events: &'a [Message],
+    passed: &Passed,
+) -> Result<Vec<&'a Message>, String> {
+    ordered_originals(events, Some(passed))
 }
 
-fn ordered_originals(events: &[Message], complete: bool) -> Result<Vec<&Message>, String> {
+/// Whether the places and ranges are 1 to the last, each once.
+fn unbroken(places: impl Iterator<Item = u64>, passed: &Passed) -> bool {
+    let mut spans: Vec<_> = places
+        .map(|n| (n, n))
+        .chain(passed.iter().map(|r| (*r.start(), *r.end())))
+        .collect();
+    spans.sort_unstable();
+    let mut next = 1;
+    for (a, b) in &spans {
+        if *a != next || b < a {
+            return false;
+        }
+        next = b + 1;
+    }
+    !spans.is_empty()
+}
+
+fn ordered_originals<'a>(
+    events: &'a [Message],
+    complete: Option<&Passed>,
+) -> Result<Vec<&'a Message>, String> {
     let mut places = BTreeMap::new();
     for m in events.iter().filter(|m| m.place.stream == hub::EVENTS) {
         if m.place.seq == 0 || places.insert(m.place.seq, m).is_some_and(|old| old != m) {
             return Err("invalid or conflicting EVT place".into());
         }
     }
-    if complete && places.keys().next_back().copied() != Some(places.len() as u64) {
+    if complete.is_some_and(|passed| !unbroken(places.keys().copied(), passed)) {
         return Err("incomplete EVT history for landing risk".into());
     }
     let mut ids = BTreeMap::new();
@@ -378,6 +405,13 @@ impl<'a> Checked<'a> {
             self.missing_signoff_reason()
                 .unwrap_or_else(|| "missing architect signoff".into())
         )
+    }
+
+    /// The last finding at this head that no later clean review answers.
+    pub(crate) fn unanswered_finding(&self) -> Option<u64> {
+        let last = (*self.change.last_finding.known().ok()?)?;
+        let answered = |r: &Receipt| r.verdict == "clean" && r.seq > last;
+        (!self.receipts.iter().any(answered)).then_some(last)
     }
 
     pub(crate) fn missing_signoff_reason(&self) -> Option<String> {

@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
 
-use crate::git::{CommitIdentity, GitEndpoint, GitWorkspace, full_head};
+use crate::{
+    git::{CommitIdentity, GitEndpoint, GitWorkspace, full_head},
+    standing::{Status, blocked, ends},
+};
 
 pub const MARK: &str = "refs/lander/mark";
 pub const MAIN: &str = "refs/heads/main";
@@ -161,12 +164,13 @@ impl Remotes {
             at_main.as_deref() == Some(main) && at_head.as_deref() == Some(head),
             "head or main moved"
         );
-        ensure!(!self.ws.is_ancestor(head, main).await?, "already on main");
-        let tree = self
-            .ws
-            .merge_tree(main, head)
-            .await?
-            .context("the head conflicts with main")?;
+        if self.ws.is_ancestor(head, main).await? {
+            return Err(blocked("already on main"));
+        }
+        let Some(tree) = self.ws.merge_tree(main, head).await? else {
+            let why = "the head conflicts with main";
+            return Err(ends(Status::Fails, "blocked", "CONFLICT", why));
+        };
         let staged_ref = landing_ref(pr);
         let staged = self
             .ws
@@ -227,6 +231,11 @@ impl Remotes {
             return Ok((&sim.primary, &sim.visit));
         }
         anyhow::bail!("forge lacks atomic PR head verification")
+    }
+
+    /// Whether the forge can accept a landing at all (#2962).
+    pub fn accepts(&self) -> bool {
+        self.primary_id().is_ok()
     }
 
     /// The authoritative primary's own identity, which a copy of its refs
