@@ -390,6 +390,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - `v3` and `v3-hub` gate v3 (`contracts/`, `kit/`, `units/`), for pull requests
     only, by `ci/v3-gate.sh` in each package's own directory; no other step names
     those paths (hgl-ai#2382, `units/README.md`).
+    The gate keeps each target's pass under `HGL_AI_BUILD_DIR`. A retry in the same
+    build, at the same tree and base, runs only the targets without one, and the file
+    checks. The step passes only when every target has passed (hgl-ai#3322).
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.
