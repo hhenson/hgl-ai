@@ -21,6 +21,7 @@ mod facts;
 mod hold;
 pub mod hub;
 mod record;
+mod report;
 
 pub const MARK: &str = "refs/lander/mark";
 const PROBE: &str = "refs/lander/probe/";
@@ -235,7 +236,8 @@ impl Place {
                 Ok(cfg)
             });
         let cfg = read.or_else(|err| {
-            eprintln!("receiver settings refused, the last good ones stay: {err:#}");
+            let text = format!("receiver settings refused, the last good ones stay: {err:#}");
+            report::note_once(self, &text);
             Config::parse(&kept.context("no last good settings")?, &good)
         })?;
         if self.known().as_ref() != Some(&cfg.main()) {
@@ -526,7 +528,8 @@ fn prepared(place: &Place, all: Vec<Update>, from: Instant) -> Result<()> {
             Ok((_, repo)) => Some(record::Record::open(&at, repo)?),
             // Someone at the host's own shell. The next landing refuses it.
             Err(err) => {
-                eprintln!("a guarded ref moves outside the forge: {err:#}");
+                let text = format!("a guarded ref moves outside the forge: {err:#}");
+                report::note(&at, &text);
                 None
             }
         };
@@ -543,6 +546,7 @@ fn prepared(place: &Place, all: Vec<Update>, from: Instant) -> Result<()> {
     ask.map_or(Ok(()), |ask| hold::start(place, &ask, end))
 }
 
+/// Git has decided, so nothing here can fail the push. What went wrong is told.
 fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
     let mark = all.iter().find(|u| u.name == MARK).cloned();
     // Only a landing has a holder, and another transaction must not end it.
@@ -558,19 +562,30 @@ fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
         }
         _ => Ok(()),
     };
-    if committed
+    if let Some(mark) = mark
+        && committed
         && !kept
-        && let Some(mark) = mark
-        && let Some(land) = attempt(&mark.new)?.land
     {
-        bail!(
-            "pull request {} landed at {}, but its locks were lost or gave no answer. \
-             Check that its source branch and its reviews did not change first",
-            land.pr,
-            land.head
-        );
+        match attempt(&mark.new) {
+            Ok(Attempt { land: None, .. }) => {}
+            Ok(Attempt { land: Some(l), .. }) => {
+                let text = format!(
+                    "pull request {} landed at {}, but its locks were lost or gave no answer. \
+                     Check that its source branch and its reviews did not change first",
+                    l.pr, l.head
+                );
+                report::tell(place, Some((l.pr, &l.head)), &text);
+            }
+            Err(err) => {
+                let text = format!("locks may be lost, mark {} is not read: {err:#}", mark.new);
+                report::tell(place, None, &text);
+            }
+        }
     }
-    settled
+    if let Err(err) = settled {
+        report::tell(place, None, &format!("{err:#}"));
+    }
+    Ok(())
 }
 
 fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
@@ -693,7 +708,14 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
         (Some("renew"), [repo]) => renew(&place, repo.to_str().context("repository ID")?.parse()?),
         (Some("show"), []) => {
             println!("{}", serde_json::to_string_pretty(&place.config()?)?);
-            Ok(())
+            // Apart from the settings, which a program may read.
+            match std::fs::read_to_string(report::file(&place)) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+                log => {
+                    eprint!("{}", log.unwrap_or_default());
+                    Ok(())
+                }
+            }
         }
         (Some("hold"), []) => hold::serve(&place, &stdin()?),
         (Some("pre-receive"), []) => pre_receive(&place, &updates(&stdin()?)),

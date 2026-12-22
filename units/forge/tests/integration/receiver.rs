@@ -46,11 +46,18 @@ fn ok(cmd: &mut Command) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+fn ok_both(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{cmd:?}: {}", text(&out));
+    text(&out)
+}
+
 fn write(path: &Path, text: &str, mode: u32) {
     std::fs::write(path, text).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+const README: &str = include_str!("../../README.md");
 const RULES: &str = "doc.rules.rules";
 const BUILD: &str = "doc.builder.build.20261222-120000-ab0001";
 /// The receiver's own identity, for a tree without its contract file.
@@ -181,12 +188,17 @@ impl Forge {
         let mut cmd = Command::new("forgejo");
         cmd.arg("--config").arg(dir.join("app.ini")).args(args);
         cmd.env("HOME", dir).env("GIT_CONFIG_NOSYSTEM", "1");
+        let path = std::env::var("PATH").unwrap();
+        cmd.env("PATH", format!("{}/bin:{path}", dir.display()));
         cmd
     }
 
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        std::fs::create_dir(root.join("bin")).unwrap();
+        let program = env!("CARGO_BIN_EXE_hgl-ai-forge");
+        std::os::unix::fs::symlink(program, root.join("bin/hgl-ai-forge")).unwrap();
         let at = address();
         let user = ok(Command::new("id").arg("-un"));
         let secret = |kind: &str| ok(Command::new("forgejo").args(["generate", "secret", kind]));
@@ -443,6 +455,16 @@ impl<'a> Repo<'a> {
         cmd
     }
 
+    /// `show`, which takes no repository.
+    fn show(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-forge"));
+        cmd.args(["receive", "--config"]);
+        cmd.arg(self.state().join("receiver.toml"));
+        cmd.arg("--state").arg(self.state());
+        cmd.args(["--push", "1", "show"]);
+        cmd
+    }
+
     fn install(&self) {
         let state = self.state();
         std::fs::create_dir(&state).unwrap();
@@ -490,6 +512,20 @@ impl<'a> Repo<'a> {
             ),
             0o700,
         );
+    }
+
+    /// The two hooks as the README gives them, with its two names filled in.
+    fn install_as_documented(&self) {
+        let state = self.state().display().to_string();
+        for name in ["reference-transaction", "pre-receive.d/receiver"] {
+            let (_, after) = README
+                .split_once(&format!("`hooks/{name}`:\n\n```sh\n"))
+                .unwrap();
+            let (hook, _) = after.split_once("```").unwrap();
+            let hook = hook.replace("FILE", &format!("{state}/receiver.toml"));
+            let hook = hook.replace("STATE", &state);
+            write(&self.bare("owner").join("hooks").join(name), &hook, 0o755);
+        }
     }
 
     /// Change one setting. The hook reads the file on its next run.
@@ -699,6 +735,11 @@ impl<'a> Repo<'a> {
             .process_group(0)
             .spawn()
             .unwrap()
+    }
+
+    /// The receiver's own log.
+    fn reports(&self) -> String {
+        std::fs::read_to_string(self.state().join("receiver.log")).unwrap_or_default()
     }
 
     fn refusals(&self) -> String {
@@ -1184,6 +1225,12 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     assert!(!push.wait_with_output().unwrap().status.success());
     r.assert_unmoved("killed");
     ended(&holder);
+    let said = r.reports();
+    let line = format!(
+        "the push that lands pull request 1 at {} was killed",
+        r.head
+    );
+    assert!(said.contains(&line) && said.contains("`renew "), "{said}");
     // Both refs are where they were. A backup put back looks the same.
     r.assert_unrecorded(&mark);
     let next = r.commit("writer", &[&r.head]);
@@ -1352,8 +1399,7 @@ async fn a_restart_of_the_forge_keeps_both_locks_until_git_commits() {
     assert_eq!(r.at(TASK), next);
     let out = dismisser.wait_with_output().unwrap();
     assert_eq!(text(&out).trim(), "1");
-    let said = r.refusals();
-    assert!(!said.contains("landed at"), "{said}");
+    assert_eq!(r.reports(), "");
 }
 
 /// Git commits without asking again, so the loss can only be reported.
@@ -1372,7 +1418,7 @@ async fn a_landing_that_lost_a_lock_is_reported() {
         let out = push.wait_with_output().unwrap();
         assert!(out.status.success(), "{name}: {}", text(&out));
         r.assert_landed(&mark);
-        let said = r.refusals();
+        let said = r.reports();
         let line = format!(
             "pull request 1 landed at {}, but its locks were lost",
             r.head
@@ -1381,6 +1427,59 @@ async fn a_landing_that_lost_a_lock_is_reported() {
         if name == "source" {
             // As the README says: a killed Git leaves its lock behind.
             assert!(r.bare("owner").join(format!("{TASK}.lock")).exists());
+        }
+    }
+}
+
+/// With the README's hooks and nothing else, on a push that succeeds: Git and
+/// the forge drop what such a hook prints. The holder is killed when it has been
+/// asked and has not answered, by the `sqlite3` that it started.
+#[tokio::test]
+async fn a_report_arrives_with_the_documented_hooks() {
+    let forge = Forge::start().await;
+    let real = ok(Command::new("sh").args(["-c", "command -v sqlite3"]));
+    let kill = format!(
+        "#!/bin/sh\nwhile IFS= read -r line; do\n\
+         case $line in ROLLBACK*) kill -9 $PPID;; esac\n\
+         printf '%s\\n' \"$line\"\ndone | {real} \"$@\"\n"
+    );
+    write(&forge.path("bin/sqlite3"), &kill, 0o755);
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    for hub in [true, false] {
+        let r = Repo::new(&forge, if hub { "heard" } else { "alone" }, false).await;
+        r.install_as_documented();
+        // An override needs no hub, so it also lands without one.
+        let mut land = r.land().await;
+        land.rules = None;
+        if !hub {
+            let file = r.state().join("receiver.toml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let gone = format!("nats://127.0.0.1:{port}");
+            write(&file, &text.replace(forge.hub.url(), &gone), 0o600);
+        }
+        let mark = r.mark_after(&r.mark, Some(land));
+        ok(&mut r.landing(&mark));
+        r.assert_landed(&mark);
+        let said = r.reports();
+        let line = format!("pull request 1 landed at {}, but its locks", r.head);
+        assert_eq!(said.matches(&line).count(), 1, "{said}");
+        assert_eq!(said.contains("the hub did not take"), !hub, "{said}");
+        let shown = ok_both(&mut r.show());
+        assert!(shown.contains(&line), "{shown}");
+        let events = forge.hub.admin().get_stream("EVT").await.unwrap();
+        let sent = events
+            .get_last_raw_message_by_subject("evt.receiver.report")
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&sent.payload).unwrap();
+        // The second landing could not send its own.
+        assert_eq!(sent["env"]["about"]["repo"], "heard");
+        assert_eq!(sent["env"]["about"]["pr"], 1);
+        if hub {
+            assert_eq!(sent["env"]["about"]["head"], r.head);
+            assert!(sent["body"]["text"].as_str().unwrap().contains(&line));
         }
     }
 }
@@ -1402,7 +1501,7 @@ async fn a_lock_that_gives_no_answer_is_reported_and_released() {
     let out = push.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
-    assert!(r.refusals().contains("gave no answer"), "{}", r.refusals());
+    assert!(r.reports().contains("gave no answer"), "{}", r.reports());
     ended(&holder);
     let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
@@ -1436,7 +1535,7 @@ async fn the_hook_and_the_holder_wait_by_the_same_figure() {
         signal(server, libc::SIGCONT);
         r.reached("done", &mut push);
         r.assert_landed(&mark);
-        let said = r.refusals();
+        let said = r.reports();
         assert!(said.contains("gave no answer"), "{said}");
         assert!(!said.contains("settings refused"), "{said}");
         let socket = r.state().join(format!("{server}.sock"));

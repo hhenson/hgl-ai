@@ -6,7 +6,9 @@
 //! push is gone: Git can then commit nothing more. Nothing else makes it let go,
 //! not even a restart of the forge. It never ends a push itself, because Git
 //! moves main and the mark one after the other.
-use super::{Config, Land, Place, Update, facts, hub, identity, record::Record, wait, within};
+use super::{
+    Config, Land, Place, Update, facts, hub, identity, record::Record, report, wait, within,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -338,8 +340,20 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let _ = std::fs::remove_file(&path);
     if hook.is_none() {
         let _ = std::fs::remove_file(answer_wait(place));
-        // Killed, so no hook can record how it ended.
-        record()?.resolve()?;
+        // Killed, so no hook can record how it ended, and none reads this error.
+        let why = match record().and_then(|mut r| r.resolve()) {
+            Ok(true) => None,
+            Ok(false) => Some("its refs do not show that it landed".to_owned()),
+            Err(err) => Some(format!("its end is not recorded: {err:#}")),
+        };
+        if let Some(why) = why {
+            let text = format!(
+                "the push that lands pull request {} at {} was killed, and {why}. Nothing lands \
+                 until the operator has checked the repository and run `renew {}`",
+                land.pr, land.head, ask.repo
+            );
+            report::tell(place, Some((land.pr, &land.head)), &text);
+        }
     }
     // The hook reads until the connection closes.
     if let Some(mut hook) = hook

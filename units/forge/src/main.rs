@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    // Git runs this program as a hook of the forge's repositories. It has no
-    // hub and no API token there.
+    // Git runs this program as a hook of the forge's repositories. It has a
+    // hub identity of its own and no API token there.
     if let Some((first, rest)) = args.split_first()
         && first == "receive"
     {
