@@ -624,7 +624,9 @@ impl Replacement<'_> {
                 if !new_failure
                     && excluded
                     && (prior.is_some_and(|f| f.pending.is_empty())
-                        || c.author(self.bus, repo).await?.is_none())
+                        || c.author(self.bus, repo, &round.s.branch_prefix)
+                            .await?
+                            .is_none())
                 {
                     evict = Some(pr);
                     break;
@@ -657,7 +659,7 @@ impl Replacement<'_> {
                     old.failed.insert(pr, f.clone());
                     self.save(old, &mut round.revision).await?;
                 }
-                if let Some(author) = c.author(self.bus, repo).await? {
+                if let Some(author) = c.author(self.bus, repo, &round.s.branch_prefix).await? {
                     for n in f.pending.values() {
                         let failure = at_ready::Failure {
                             author: &author,

@@ -265,7 +265,7 @@ pub async fn verdict<G: Gh>(
     };
     let issue = o
         .issue
-        .unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, number));
+        .unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, number, &s.branch_prefix));
     let body = with_first_line(&o.body, &s.controller_runtime, o.kind, repo, number, head);
     let bus = match bus {
         Some(b) if !o.dry_run => b,

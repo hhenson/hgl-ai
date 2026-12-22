@@ -226,7 +226,11 @@ impl Replacement<'_> {
                 // A new head, or a fresh pass on main alone, readmits the
                 // car (hgl-ai#2617). A new receipt is not needed for either.
                 if f.head == c.head && !self.passed_alone(round.candidates, c, &next.main).await? {
-                    if f.pending.is_empty() || c.author(self.bus, self.repo).await?.is_none() {
+                    if f.pending.is_empty()
+                        || c.author(self.bus, self.repo, &round.s.branch_prefix)
+                            .await?
+                            .is_none()
+                    {
                         continue;
                     }
                     // Only to validate and deliver the retained outbox.
