@@ -347,6 +347,87 @@ async fn an_event_must_restate_the_request_of_its_build() {
     server.abort();
 }
 
+/// The builder's events for named tests, and a last one that is good.
+#[tokio::test]
+async fn an_event_with_other_or_unusable_tests_starts_no_run() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (packed, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut good = fixture(&p, BUILT, "iterate-topic.json");
+    assert_eq!(good["body"]["test"], json!({"steps":["unit"],"times":2}));
+    for k in ["platform", "arch", "steps", "unit"] {
+        good["body"][k] = packed["body"][k].clone();
+    }
+    // What the build was asked, and what its event says.
+    let two = json!({"steps":["unit"],"times":2});
+    let cases = [
+        (two.clone(), json!({"steps":["unit"],"times":1})),
+        (two.clone(), json!({"steps":["unit"]})),
+        (two.clone(), json!({"steps":["night"],"times":2})),
+        (json!({"steps":["unit","unit"]}), Value::Null),
+        (json!({"steps":[]}), Value::Null),
+        (two, Value::Null),
+    ];
+    let mut places = Vec::new();
+    for (i, (asked, said)) in cases.iter().enumerate() {
+        let mut built = good.clone();
+        built["env"]["id"] = format!("built-tests-{i}").into();
+        built["body"]["id"] = format!("20261220-060100-ab001{i}").into();
+        built["body"]["test"] = asked.clone();
+        let id = built["body"]["id"].as_str().unwrap();
+        p.connect("builder")
+            .doc_create(&format!("doc.builder.build.{id}"), build_doc(&p, &built))
+            .await
+            .unwrap();
+        if !said.is_null() {
+            built["body"]["test"] = said.clone();
+        }
+        places.push(p.give_raw(BUILT, &built).unwrap());
+    }
+    let last = places.last().unwrap();
+    let status = service
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
+        .await;
+    assert_eq!(status.stuck, None);
+    let handled: Vec<_> = places
+        .iter()
+        .map(|place| {
+            let mut all = status.handled.iter();
+            all.find(|(at, _, _)| at == place).unwrap().2.clone()
+        })
+        .collect();
+    let refused = |why: &str| Handled::Refused(why.into());
+    let other = refused("build was asked for other tests");
+    let unusable = refused("invalid named tests");
+    assert_eq!(
+        handled,
+        [
+            other.clone(),
+            other.clone(),
+            other,
+            unusable.clone(),
+            unusable,
+            Handled::Done
+        ]
+    );
+    w.drained().await;
+    let h = p.connect("tester");
+    assert_eq!(h.doc_keys("doc.tester.run.").await.unwrap().len(), 1);
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].body["status"], "pass");
+    assert_eq!(notes[0].body["tests"]["passed"], 2);
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
 /// The first event is valid by its contract, and no try would ever take it.
 #[tokio::test]
 async fn an_event_with_a_seat_that_cannot_ask_holds_up_no_later_one() {
