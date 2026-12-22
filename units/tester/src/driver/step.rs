@@ -1730,24 +1730,25 @@ fi
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn a_failed_setup_reports_nothing_from_the_shared_pack() {
-    use std::os::unix::fs::PermissionsExt;
     let recipe = Recipe::parse("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='junit'\nartifacts=['report.xml']").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir(root.join("pack")).unwrap();
     let report = "<testsuite><testcase name='packed'><failure/></testcase></testsuite>";
     std::fs::write(root.join("pack/report.xml"), report).unwrap();
-    // It cannot be copied, so no attempt gets a workspace.
-    let closed = root.join("pack/closed");
-    std::fs::write(&closed, "").unwrap();
-    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A path this long has no copy: the workspace is a few names deeper.
+    let mut deep = root.join("pack");
+    let longest = libc::PATH_MAX as usize - 2;
+    while longest - deep.as_os_str().len() > 1 {
+        let left = longest - deep.as_os_str().len() - 1;
+        deep.push("d".repeat(left.min(200)));
+        std::fs::create_dir(&deep).unwrap();
+    }
     let done = packed_completion(root.clone(), &recipe, "#!/bin/sh\n", 1, 1 << 20);
     assert_eq!(done.summary.status, StepStatus::NotRun);
     let reason = done.summary.reason.unwrap();
     assert!(reason.contains("workspace"), "{reason}");
     assert!(done.summary.artifacts.is_empty() && done.parsed.tests.is_empty());
-    // The unpacked files are only read, and nothing half made is left.
-    assert_eq!(closed.metadata().unwrap().permissions().mode() & 0o777, 0);
     assert!(!root.join("scratch/s0.run").exists());
 }
 

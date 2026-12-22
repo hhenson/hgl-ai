@@ -364,24 +364,52 @@ fn xml_globs_allow_wildcards_in_the_suffix() {
     }
 }
 
+/// Hashes the bytes that its destination took.
+struct Hashed<W> {
+    to: W,
+    hash: sha2::Sha256,
+}
+impl<W: std::io::Write> std::io::Write for Hashed<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.to.write(bytes)?;
+        sha2::Digest::update(&mut self.hash, &bytes[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
+}
+
 fn copy_hashed(
     from: &mut impl std::io::Read,
-    to: &mut impl std::io::Write,
+    to: impl std::io::Write,
 ) -> std::io::Result<(u64, [u8; 32])> {
-    use sha2::{Digest, Sha256};
-    let (mut size, mut hash, mut part) = (0, Sha256::new(), vec![0; 64 << 10]);
-    loop {
-        match from.read(&mut part) {
-            Ok(0) => return Ok((size, hash.finalize().into())),
-            Ok(n) => {
-                hash.update(&part[..n]);
-                to.write_all(&part[..n])?;
-                size += n as u64;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+    use sha2::Digest;
+    let hash = sha2::Sha256::new();
+    let mut to = Hashed { to, hash };
+    let size = std::io::copy(from, &mut to)?;
+    Ok((size, to.hash.finalize().into()))
+}
+
+#[test]
+fn a_copy_is_hashed_as_its_destination_took_it() {
+    use sha2::Digest;
+    struct Short(Vec<u8>);
+    impl std::io::Write for Short {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let n = bytes.len().min(7);
+            self.0.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
+    let from: Vec<u8> = (0..100_000u32).map(|n| n as u8).collect();
+    let mut to = Short(Vec::new());
+    let (size, hash) = copy_hashed(&mut &from[..], &mut to).unwrap();
+    assert_eq!((size, &to.0), (from.len() as u64, &from));
+    assert_eq!(hash, <[u8; 32]>::from(sha2::Sha256::digest(&from)));
 }
 
 /// Ok(None) is a previously seen version, not a missing report.
@@ -426,7 +454,7 @@ fn copy_artifact(
                 return Err(std::io::Error::other("earlier artifact was not read"));
             };
             let limit = meta.len() + 1;
-            if copy_hashed(&mut file.by_ref().take(limit), &mut std::io::sink())?.1 == before {
+            if copy_hashed(&mut file.by_ref().take(limit), std::io::sink())?.1 == before {
                 return Ok(None);
             }
             // Not read again until the copy below is whole.

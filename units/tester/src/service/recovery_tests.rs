@@ -809,6 +809,9 @@ async fn closing_an_issue_keeps_the_output_an_older_tester_put_with_it() {
     }
     let stray = own_dir.with_file_name("stray");
     std::fs::create_dir(&stray).unwrap();
+    // Cleanup makes a read-only directory writable to its owner first.
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o555);
+    std::fs::set_permissions(own_dir.parent().unwrap(), mode).unwrap();
     // The closure is given again after a restart.
     p.hub.cut(&key(id), 0);
     assert!(w.handle(h.as_ref(), &closure(&p)).await.is_err());
@@ -819,6 +822,70 @@ async fn closing_an_issue_keeps_the_output_an_older_tester_put_with_it() {
     assert!(w.lane.has_output(kept).unwrap());
     assert!(kept_dir.join(crate::store::SUMMARY_FILE).is_file());
     assert_ne!(get(h.as_ref(), kept).await.unwrap().value["gone"], true);
+}
+
+/// An older tester removed the output of a gate that named only its pull
+/// request, and stopped before the record said so.
+#[tokio::test]
+async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
+    let examples = Examples::new();
+    // How far it got, and whether the run is one of that tester's.
+    for (left, older) in [("nothing", true), ("no-status", true), ("nothing", false)] {
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let root = tempfile::tempdir().unwrap();
+        let w = worker(root.path());
+        let (run, summary) = running(&p, h.as_ref(), false).await;
+        let id = field(&run, "id").unwrap();
+        // For the issue the older one used the task's directory; now a run
+        // without a task has its own.
+        let mut gate = run.clone();
+        planned_for(&mut gate, "gate");
+        gate["about"] = json!({"repo":"demo","pr":12});
+        let dir = w.lane.take(if older { &run } else { &gate }).unwrap();
+        crate::store::write_final(&dir, &summary).unwrap();
+        amend(h.as_ref(), id, |r| {
+            planned_for(r, "gate");
+            r["about"] = gate["about"].clone();
+            if older {
+                r["freed"] = true.into();
+            }
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
+        let saved = get(h.as_ref(), id).await.unwrap().value;
+        assert_eq!(saved["freed"] == true, older, "{saved}");
+        let mut log = example(&p, "req.tester.log.v1", "step.json");
+        log["body"]["id"] = id.into();
+        let log = message(&log);
+        if left == "nothing" {
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_file(root.path().join("index").join(id)).unwrap();
+        } else {
+            std::fs::remove_file(dir.join(crate::store::STATUS_FILE)).unwrap();
+        }
+        // Without the closure the log is missing, and no more than that.
+        assert!(w.request(h.as_ref(), &log).await.is_err());
+        let t = json!({"repo":"demo","issue":12});
+        h.doc_create(&closed(&t), t.clone()).await.unwrap();
+        let gone = json!({"gone":"with-task","task":t});
+        for replayed in [false, true] {
+            if replayed {
+                w.handle(h.as_ref(), &closure(&p)).await.unwrap();
+            }
+            let reply = w.request(h.as_ref(), &log).await;
+            if older {
+                assert_eq!(reply.unwrap().value.as_ref(), Some(&gone));
+            } else {
+                assert!(reply.is_err(), "{reply:?}");
+            }
+        }
+        let saved = get(h.as_ref(), id).await.unwrap().value;
+        assert_eq!(saved["gone"] == true, older, "{saved}");
+        assert!(!dir.exists());
+    }
 }
 
 #[tokio::test]
