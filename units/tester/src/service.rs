@@ -1056,19 +1056,11 @@ impl Worker {
                     if r["host"] != self.lane.cfg.host || r["gone"] == true {
                         continue;
                     }
-                    let id = field(&r, "id")?.to_owned();
                     if task(&r).as_ref() == Some(&t) {
-                        ids.push(id);
+                        ids.push(field(&r, "id")?.to_owned());
                     } else if former_task(&r).as_ref() == Some(&t) {
-                        // An older tester put its output with the task's. If
-                        // its log is gone, that tester's closure of the task
-                        // was cut short, and is finished here. An index that
-                        // cannot be read proves nothing, so the output stays.
-                        if r["freed"] == true && !self.lane.has_log(&id).unwrap_or(true) {
-                            ids.push(id);
-                        } else {
-                            keep.push(id);
-                        }
+                        // An older tester put its output with the task's.
+                        keep.push(field(&r, "id")?.to_owned());
                     }
                 }
                 // Fence every launch before publishing closure. Do not wait

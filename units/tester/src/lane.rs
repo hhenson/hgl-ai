@@ -67,8 +67,6 @@ pub fn task(r: &Value) -> Option<Value> {
 }
 /// The task that a tester from before hgl-ai#2886 took a run to be for. Such a
 /// run can still have its place, its output or its end recorded under it.
-/// That tester marked each run it completed for such a task as `freed`; none
-/// that starts now is, unless `task` names its task.
 pub fn former_task(r: &Value) -> Option<Value> {
     let about = &r["about"];
     let issue = about["issue"].as_u64().or_else(|| about["pr"].as_u64())?;
@@ -288,12 +286,6 @@ impl Lane {
             None => false,
         })
     }
-    /// Whether a completed run still has the record that its log is read by.
-    pub fn has_log(&self, id: &str) -> Result<bool> {
-        let dir = self.indexed(id)?;
-        let status = dir.map(|dir| dir.join(crate::store::STATUS_FILE));
-        Ok(status.is_some_and(|path| path.is_file()))
-    }
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;
         crate::log::saved_redacted(
@@ -419,7 +411,21 @@ impl Lane {
         if !legacy.is_empty() {
             self.remove_legacy(t, legacy)?;
         }
-        cleanup::task_except(&self.task_root(t)?, keep)?;
+        let root = self.task_root(t)?;
+        let mut kept = false;
+        if !keep.is_empty() && root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(&root)? {
+                let entry = entry?;
+                if keep.iter().any(|id| entry.file_name() == id.as_str()) {
+                    kept = true;
+                } else {
+                    cleanup::task(&entry.path())?;
+                }
+            }
+        }
+        if !kept {
+            cleanup::task(&root)?;
+        }
         let index = self.cfg.root.join("index");
         if !index.try_exists()? {
             return Ok(());
