@@ -234,9 +234,9 @@ check() {
     [ "$refused" = 0 ] || die 'new doctor failure'
     printf '%s\n' "$candidate" > "$next/commit"
     sync_set "$next/new"
-    /usr/bin/sync "$next/commit" "$next" "$state"
+    /usr/bin/sync -d "$next/commit" "$next" "$state"
     /usr/bin/ln -s "${next##*/}" "$state/checked"
-    /usr/bin/sync "$state"
+    /usr/bin/sync -d "$state"
     printf 'checked %s over %s\n' "$candidate" "$installed"
 }
 
@@ -244,16 +244,16 @@ replace() {
     for dest in $files; do
         tmp=$(/usr/bin/mktemp "$dest.XXXXXXXX")
         /usr/bin/install -m 0755 "$1/${dest##*/}" "$tmp"
-        /usr/bin/sync "$tmp"
+        /usr/bin/sync -d "$tmp"
         /usr/bin/mv -fT "$tmp" "$dest"
-        /usr/bin/sync "${dest%/*}"
+        /usr/bin/sync -d "${dest%/*}"
     done
     match_set '' "$1"
 }
 
 verify_installed() {
     match_set '' "$2"
-    /usr/bin/sync "$1/journal" "$1"
+    /usr/bin/sync -d "$1/journal" "$1"
     publish_phase "$1" grants-owed
     if ! as_service "$server" "$binary" --config "${server#*:}" server user apply --dry-run >/dev/null; then
         publish_phase "$1" grants-failed
@@ -275,7 +275,7 @@ verify_installed() {
 deploy() {
     [ "$(/usr/bin/readlink "$state/checked")" = "${next##*/}" ] || die 'check required'
     /usr/bin/rm "$state/checked"
-    /usr/bin/sync "$state"
+    /usr/bin/sync -d "$state"
     [ "$phase" = complete ] || die "incomplete $phase"
     match_set '' "$active"
     match_set "$next/new" "$next/new"
@@ -286,12 +286,12 @@ deploy() {
     printf 'install %s over %s\n' "$candidate" "$installed" >> "$next/journal"
     sync_set "$next/old"
     sync_set "$next/new"
-    /usr/bin/sync "$next/journal"
+    /usr/bin/sync -d "$next/journal"
     publish_phase "$next" install
-    /usr/bin/sync "$state"
+    /usr/bin/sync -d "$state"
     /usr/bin/ln -sfn "${next##*/}" "$state/switch"
     /usr/bin/mv -Tf "$state/switch" "$state/live"
-    /usr/bin/sync "$state"
+    /usr/bin/sync -d "$state"
     replace "$next/new"
     verify_installed "$next" "$next/new"
 }
@@ -308,16 +308,16 @@ rollback() {
     replace "$live/old"
     /usr/bin/cp "$live/journal" "$live/restored"
     printf 'rollback %s over %s\n' "$previous" "$installed" >> "$live/restored"
-    /usr/bin/sync "$live/restored"
+    /usr/bin/sync -d "$live/restored"
     /usr/bin/mv -Tf "$live/restored" "$live/journal"
-    /usr/bin/sync "$live"
+    /usr/bin/sync -d "$live"
     verify_installed "$live" "$live/old"
 }
 
 lock_state
 probe=$base/probe
 case $1 in
-    check|rollback) /usr/bin/rm -f "$state/checked"; /usr/bin/sync "$state" ;;
+    check|rollback) /usr/bin/rm -f "$state/checked"; /usr/bin/sync -d "$state" ;;
 esac
 if [ "$1" != status ]; then clean_probe; fi
 read_profile

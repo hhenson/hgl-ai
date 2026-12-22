@@ -200,17 +200,19 @@ match_set() {
     [ "$actual" = "$expected" ] || die 'digest mismatch or incomplete deployment'
 }
 
-# GNU sync with file operands issues fsync on each file or directory.
+# Always pass -d: GNU and uutils sync then call fdatasync on each file or
+# directory. Without a flag uutils calls sync() for every filesystem and waits
+# for unrelated writes. Sync the directory last to commit its files' metadata.
 sync_set() {
-    for dest in $files; do /usr/bin/sync "$1/${dest##*/}"; done
-    /usr/bin/sync "$1/digests" "$1"
+    for dest in $files; do /usr/bin/sync -d "$1/${dest##*/}"; done
+    /usr/bin/sync -d "$1/digests" "$1"
 }
 
 publish_phase() {
     printf '%s\n' "$2" > "$1/phase.tmp"
-    /usr/bin/sync "$1/phase.tmp"
+    /usr/bin/sync -d "$1/phase.tmp"
     /usr/bin/mv -Tf "$1/phase.tmp" "$1/phase"
-    /usr/bin/sync "$1"
+    /usr/bin/sync -d "$1"
 }
 
 current() {
