@@ -1,13 +1,14 @@
 //! One land ask per change, from candidates.rs and routing.rs. The lander's
 //! queue holds the asks and only its typed answers end one. Save the step
-//! before asking. Each attempt is a new request under the same step.
+//! and its request before asking. A retry asks again under the same id.
 use super::routing::published;
 use super::*;
 use crate::{
     Candidate,
-    lander::{Answer as Said, What},
+    lander::{Answer as Said, Review, What},
     proof::Checked,
     refusal::Refusal,
+    review::Visit,
     review_judge::judge,
     review_policy::PolicyDoc,
     tuning::Tuning,
@@ -15,24 +16,34 @@ use crate::{
 use hgl_ai_kit::{About, Draft, hub::new_id};
 use serde_json::json;
 
-/// The coordinator's own marker. Every event before it has been folded once
-/// it is delivered, so an ask absent from the queue has no answer to come.
-pub(crate) const RECHECK: &str = "land-recheck";
-
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Land {
     id: String,
     trigger: u64,
+    // The Ready that the step rests on.
     visit: u64,
     pr: u64,
     head: String,
     revision: Revision,
     reason: String,
     supersedes: Option<String>,
-    // The latest request written, or the one the lander's queue names.
-    request: Option<String>,
+    // The step's one request. The hub delivers an id once and keeps its
+    // reply, so a lost reply is asked for again under the same id.
+    request: String,
+    // When the first wait for that reply ends, in seconds. The lander takes
+    // nothing in from a request that it reads later than this.
+    until: i64,
+    // The request that made the lander's entry. An ask for a listed head
+    // changes the entry and keeps its first request.
+    entry: Option<String>,
+    // The entry before a renewal: a drop can still name it.
+    prior: Option<String>,
     // Evidence through this place did not give the lander its review.
     denied_at: u64,
+    // Families that wrote the change, by the lander's chain of turns.
+    wrote: BTreeSet<String>,
+    // The newest status, and the head at which it finds that chain broken.
+    status: (u64, Option<String>),
     // The watcher reported the gate as not run. The next step then asks
     // again, although the lander's queue still lists the change.
     again: bool,
@@ -42,13 +53,10 @@ pub(super) struct Land {
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Standing {
-    /// An ask is due, or was written without a known answer.
+    /// An ask is due, or was sent without a known answer.
     Asking,
+    /// The lander took the ask. Only its own events end it.
     Queued,
-    Checking {
-        marker: String,
-        passed: bool,
-    },
     /// The lander did not take the request itself.
     Denied {
         seq: u64,
@@ -63,38 +71,54 @@ enum Standing {
 
 impl Land {
     fn open(&self) -> bool {
-        matches!(
-            self.state,
-            Standing::Asking | Standing::Queued | Standing::Checking { .. }
-        )
+        matches!(self.state, Standing::Asking | Standing::Queued)
     }
 
-    fn covers(&self, pr: u64, head: &str, visit: u64) -> bool {
-        self.pr == pr && self.head == head && self.visit == visit
+    fn covers(&self, now: &Visit) -> bool {
+        self.pr == now.pr && self.head == now.head && now.holds(self.visit)
     }
 
-    /// An answer to an earlier step at this head precedes this trigger.
-    fn answers(&self, pr: u64, head: Option<&str>, seq: u64) -> bool {
-        self.pr == pr && head == Some(self.head.as_str()) && seq > self.trigger
+    /// Whether this request made the step's ask or the entry it stands in.
+    fn names(&self, request: Option<&str>) -> bool {
+        request.is_some_and(|r| r == self.request || Some(r) == self.entry.as_deref())
     }
 
-    pub(super) fn answered(&mut self, a: &Said) {
-        if !self.answers(a.pr, a.head.as_deref(), a.seq) {
+    fn answered(&mut self, a: &Said) {
+        if a.pr != self.pr || a.head.as_ref() != Some(&self.head) {
             return;
         }
-        let open = self.open();
-        match a.what {
-            What::Status { review_missing } if open => {
+        let own = self.names(a.request.as_deref());
+        match &a.what {
+            What::Status(review) if own && self.open() => {
                 self.state = Standing::Queued;
-                if review_missing {
+                if let Review::Wrote(wrote) = review {
+                    self.wrote.extend(wrote.iter().cloned());
+                }
+                // Another review mends no broken chain.
+                if matches!(review, Review::Missing | Review::Wrote(_)) {
                     self.denied_at = self.denied_at.max(a.seq);
                 }
+                if a.seq > self.status.0 {
+                    let breaks = match review {
+                        Review::Breaks(at) => Some(at.clone()),
+                        _ => None,
+                    };
+                    self.status = (a.seq, breaks);
+                }
             }
-            What::Dropped if open => self.state = Standing::Dropped,
-            What::NotRun => {
+            What::Dropped
+                if (own || a.request.is_some() && a.request == self.prior)
+                    && !matches!(self.state, Standing::Landed(_) | Standing::Closed(_)) =>
+            {
+                self.state = Standing::Dropped;
+                self.again = false;
+            }
+            // The watcher names the change alone, so an older step's report
+            // is told by its place.
+            What::NotRun if a.seq > self.trigger => {
                 self.again |= match &self.state {
                     Standing::Refused(r) => r.failure == "build_not_run",
-                    _ => open,
+                    _ => self.open(),
                 }
             }
             _ => (),
@@ -102,7 +126,7 @@ impl Land {
     }
 
     pub(super) fn refused(&mut self, r: &Refusal) {
-        if !self.open() || !self.answers(r.pr, Some(&r.head), r.seq) {
+        if !self.open() || r.pr != self.pr || r.head != self.head || !self.names(Some(&r.request)) {
             return;
         }
         if r.failure == "review" {
@@ -114,14 +138,6 @@ impl Land {
         } else {
             Standing::Refused(r.clone())
         };
-    }
-
-    pub(super) fn rechecked(&mut self, id: &str) {
-        if let Standing::Checking { marker, passed } = &mut self.state
-            && marker == id
-        {
-            *passed = true;
-        }
     }
 
     /// Keep how the change ended, for the closure that follows a landing.
@@ -141,26 +157,33 @@ impl Land {
     /// Whether something that this answer lacked has since arrived.
     fn renewed(&self, evidence: u64, main: Option<&str>) -> bool {
         let moved = |old: &Option<String>| main.is_some() && main != old.as_deref();
-        self.again
-            || match &self.state {
-                Standing::Denied { seq, main, .. } => evidence > *seq || moved(main),
-                // Only the watcher's report renews a gate that was not run,
-                // and only a new head an author's fault.
-                Standing::Refused(r) if r.failure == "build_not_run" || r.fault().is_some() => {
-                    false
-                }
-                Standing::Refused(r) => evidence > r.seq || (waits(r) && moved(&r.main)),
-                _ => false,
+        match &self.state {
+            // Only the watcher's report renews a gate that was not run.
+            Standing::Queued => self.again,
+            Standing::Refused(r) if r.failure == "build_not_run" => self.again,
+            // Only a new head mends an author's fault.
+            Standing::Refused(r) if r.fault().is_some() => false,
+            Standing::Refused(r) if waits(r) => {
+                moved(&r.main) || (r.failure == "review" && evidence > r.seq)
             }
+            Standing::Refused(r) => evidence > r.seq,
+            Standing::Denied { seq, main, .. } => evidence > *seq || moved(main),
+            // The operator's word holds for this head.
+            Standing::Dropped => false,
+            Standing::Asking | Standing::Landed(_) | Standing::Closed(_) => false,
+        }
     }
 
-    fn stands(&self, ask: &Ask<'_>, visit: u64) -> bool {
-        self.covers(ask.change.pr, &ask.change.head, visit) && !self.renewed(ask.evidence, ask.main)
+    fn stands(&self, ask: &Ask<'_>, now: &Visit) -> bool {
+        self.covers(now) && !self.renewed(ask.evidence, ask.main)
     }
 
-    /// An ended ask that no evidence, watcher or author will renew.
+    /// An ask that no evidence, watcher or author will move on.
     fn attention(&self) -> Option<String> {
         match &self.state {
+            Standing::Queued => self.status.1.as_ref().map(|at| {
+                format!("the lander cannot tell who wrote the change: its turns break at {at}")
+            }),
             Standing::Denied { reason, .. } => Some(format!("land ask not taken: {reason}")),
             Standing::Refused(r)
                 if r.failure != "build_not_run" && r.fault().is_none() && !waits(r) =>
@@ -188,9 +211,7 @@ impl Land {
         let [action, state, reason] = body;
         let mut body = json!({"trigger":self.trigger,"action":action,"rule":rule,"state":state,
             "to":null,"candidates":[],"reason":reason});
-        if rule != RECHECK
-            && let Some(old) = &self.supersedes
-        {
+        if let Some(old) = &self.supersedes {
             body["supersedes"] = json!(old);
         }
         Draft::new("evt.coordinator.decision", body)
@@ -204,11 +225,6 @@ impl Land {
         self.event(t, &self.id, "ready-review", ["land", "applied", &reason])
     }
 
-    fn recheck(&self, t: &Task, marker: &str) -> Draft {
-        let reason = "the lander's queue does not list the ask";
-        self.event(t, marker, RECHECK, ["again", "not-acted", reason])
-    }
-
     /// The operator's drop, as the decision in force at this head.
     fn withdrawn(&self, t: &Task) -> Draft {
         let reason = "the operator dropped the land ask: it waits for a new head";
@@ -218,9 +234,9 @@ impl Land {
         event
     }
 
-    fn ask(&self, t: &Task, id: &str) -> Draft {
+    fn ask(&self, t: &Task) -> Draft {
         Draft::new("req.lander.land", json!({}))
-            .id(id)
+            .id(&self.request)
             .about(About {
                 step: Some(self.id.clone()),
                 ..self.about(t)
@@ -239,9 +255,10 @@ fn waits(r: &Refusal) -> bool {
 /// establish it, so ask first and review again where it names the review.
 pub(super) fn reviewed(doc: Option<&PolicyDoc>, facts: &Checked<'_>, tuning: &Tuning) -> bool {
     match doc {
-        _ if facts.conflict => false,
+        // Whatever the policy asks after findings, an open one stops the ask.
+        _ if facts.conflict || facts.open_finding => false,
         Some(doc) => judge(Ok(doc), &facts.change, &facts.receipts, tuning).holds(),
-        None => !facts.open_finding,
+        None => true,
     }
 }
 
@@ -254,20 +271,40 @@ pub(super) struct Ask<'a> {
 }
 
 impl routing::Routing {
+    /// Take the lander's or the watcher's word on an ask.
+    pub(super) fn answered(&mut self, a: Said) {
+        if let Some(land) = &mut self.land {
+            land.answered(&a);
+        }
+        let newest = self.heard.as_ref().is_none_or(|h| a.seq > h.seq);
+        if matches!(a.what, What::Status(_)) && newest {
+            self.heard = Some(a);
+        }
+    }
+
+    /// The families that wrote this head by the lander's account.
+    pub(super) fn wrote(&self, now: Option<&Visit>) -> BTreeSet<String> {
+        self.step(now)
+            .map_or_else(BTreeSet::new, |l| l.wrote.clone())
+    }
+
     /// Receipts through this place cannot stand on a possible carry.
-    pub(super) fn denied(&self, c: &Candidate, visit: u64) -> u64 {
-        self.land
-            .as_ref()
-            .filter(|l| l.covers(c.pr, &c.head, visit))
-            .map_or(0, |l| l.denied_at)
+    pub(super) fn denied(&self, now: Option<&Visit>) -> u64 {
+        self.step(now).map_or(0, |l| l.denied_at)
     }
 
     /// Why the change waits for the controller, when no step can renew it.
-    pub(super) fn attention(&self, ask: &Ask<'_>, visit: u64) -> Option<String> {
+    pub(super) fn attention(&self, ask: &Ask<'_>, now: Option<&Visit>) -> Option<String> {
+        self.step(now)
+            .filter(|l| !l.renewed(ask.evidence, ask.main))?
+            .attention()
+    }
+
+    /// The land step of this visit.
+    fn step(&self, now: Option<&Visit>) -> Option<&Land> {
         self.land
             .as_ref()
-            .filter(|l| l.stands(ask, visit))?
-            .attention()
+            .filter(|l| now.is_some_and(|v| l.covers(v)))
     }
 }
 
@@ -285,7 +322,8 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Take the change's one ask as far as the lander's record allows.
+    /// Take the change's one ask as far as the lander's record allows. True
+    /// if the lander refused the request itself, which nothing else reports.
     pub(super) async fn land(
         &self,
         hub: &dyn Hub,
@@ -293,30 +331,42 @@ impl Dispatch {
         mut rev: Revision,
         trigger: u64,
         ask: &Ask<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (task, c) = (j.row.task.clone(), ask.change);
-        let visit = j.row.review.ready_after();
-        let place = |rev: Revision| format!("{trigger}-{}-{}", rev.0, crate::review::scope(&task));
+        let now = j.row.review.visit().context("missing visit")?;
+        // The lander's record comes before our memory of what we asked.
+        let entry = listed(hub, &task, c).await?;
         let mut land = match &j.row.routing.land {
-            Some(l) if l.stands(ask, visit) => l.clone(),
+            Some(l) if l.stands(ask, &now) => l.clone(),
+            // Its ask has left the queue. An operator's drop leaves the queue
+            // before its event is out, so wait for the event that says why.
+            Some(l) if l.covers(&now) && matches!(l.state, Standing::Queued) && entry.is_none() => {
+                return Ok(false);
+            }
             old => {
                 let supersedes = match old {
                     Some(l) if hub.fetch(&l.id).await?.is_some() => Some(l.id.clone()),
                     Some(l) => l.supersedes.clone(),
                     None => None,
                 };
+                let same = old.as_ref().filter(|l| l.covers(&now));
                 let next = Land {
-                    id: format!("land-{}", place(rev)),
+                    id: format!("land-{trigger}-{}-{}", rev.0, crate::review::scope(&task)),
                     trigger,
-                    visit,
+                    visit: c.ready_at,
                     pr: c.pr,
                     head: c.head.clone(),
                     revision: ask.rules,
                     reason: format!("Ready at {}, tier {}", c.ready_at, c.assessment.tier),
                     supersedes,
-                    request: None,
-                    denied_at: j.row.routing.denied(c, visit),
-                    renews: old.as_ref().is_some_and(|l| l.again),
+                    request: new_id(),
+                    until: 0,
+                    entry: None,
+                    prior: same.map(|l| l.entry.clone().unwrap_or_else(|| l.request.clone())),
+                    denied_at: same.map_or(0, |l| l.denied_at),
+                    wrote: same.map_or_else(BTreeSet::new, |l| l.wrote.clone()),
+                    status: (0, None),
+                    renews: same.is_some_and(|l| l.again),
                     again: false,
                     state: Standing::Asking,
                 };
@@ -325,7 +375,16 @@ impl Dispatch {
             }
         };
         if !land.open() {
-            return Ok(());
+            return Ok(false);
+        }
+        let asking = matches!(land.state, Standing::Asking);
+        if let Some(Entry { task: Some(n), .. }) = &entry
+            && asking
+        {
+            let reason = format!("the lander's queue holds this head for {}#{n}", task.repo);
+            land.denied(ask, trigger, reason);
+            put(hub, j, &land, rev).await?;
+            return Ok(true);
         }
         if published(hub, &land.decision(&task), None).await?.is_none() {
             // An unpublished step can stand under the new rules.
@@ -333,104 +392,142 @@ impl Dispatch {
                 land.revision = ask.rules;
                 rev = put(hub, j, &land, rev).await?;
             }
-            ensure!(
-                hub.doc_get(RULES)
-                    .await?
-                    .is_some_and(|d| d.revision == ask.rules)
-                    && hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
-                "landing inputs changed"
-            );
+            unchanged(hub, ask.rules, rev).await?;
             hub.publish(land.decision(&task)).await?;
         }
-        // The lander's record comes before our memory of what we asked.
-        let entry = listed(hub, &task.repo, c.pr, &c.head).await?;
-        let asking = matches!(land.state, Standing::Asking);
-        match (entry, &land.state) {
-            // A not-run gate needs a new ask, although the entry stands.
-            (Some(_), _) if land.renews && asking => (),
-            (Some(request), state) => {
-                if !matches!(state, Standing::Queued) || land.request.as_ref() != Some(&request) {
-                    land.request = Some(request);
-                    land.state = Standing::Queued;
-                    put(hub, j, &land, rev).await?;
-                }
-                return Ok(());
-            }
-            (None, Standing::Checking { passed: true, .. }) => (),
-            (None, Standing::Checking { marker, .. }) => {
-                let event = land.recheck(&task, marker);
-                if published(hub, &event, None).await?.is_none() {
-                    hub.publish(event).await?;
-                }
-                return Ok(());
-            }
-            // An answer to the earlier request may still wait in EVT.
-            (None, _) if land.request.is_some() => {
-                let marker = format!("land-check-{}", place(rev));
-                let event = land.recheck(&task, &marker);
-                land.state = Standing::Checking {
-                    marker,
-                    passed: false,
-                };
+        if !asking {
+            if let Some(Entry {
+                request,
+                task: None,
+            }) = entry
+                && land.entry.as_ref() != Some(&request)
+            {
+                land.adopt(request, j.row.routing.heard.as_ref());
                 put(hub, j, &land, rev).await?;
-                hub.publish(event).await?;
-                return Ok(());
             }
-            (None, _) => (),
+            return Ok(false);
         }
-        let id = new_id();
-        land.request = Some(id.clone());
-        land.state = Standing::Asking;
-        rev = put(hub, j, &land, rev).await?;
+        // A gate that was not run needs our own ask, although an entry stands.
+        if let Some(Entry { request, .. }) = entry
+            && (!land.renews || request == land.request)
+        {
+            land.adopt(request, j.row.routing.heard.as_ref());
+            put(hub, j, &land, rev).await?;
+            return Ok(false);
+        }
         let tuning = self.tuning.get();
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
         let until = hub.clock().now() + wait;
-        let Answer::Reply(answer) = hub.request(land.ask(&task, &id), until).await? else {
+        if land.until == 0 {
+            // The envelope carries a whole second, never an earlier one.
+            land.until = until.timestamp() + i64::from(until.timestamp_subsec_nanos() > 0);
+            rev = put(hub, j, &land, rev).await?;
+        }
+        unchanged(hub, ask.rules, rev).await?;
+        let Answer::Reply(answer) = hub.request(land.ask(&task), until).await? else {
             bail!("land ask unanswered")
         };
         let (reply_id, reply) = Reply::of(&answer.body).context("invalid lander reply")?;
-        ensure!(id == reply_id, "land reply id mismatch");
-        land.state = match reply.state {
-            State::Done | State::Accepted => Standing::Queued,
-            // A request refused as late says nothing of an earlier copy.
-            State::Refused if hub.clock().now() >= until => bail!("land ask answered late"),
-            State::Refused => Standing::Denied {
-                seq: trigger,
-                main: ask.main.map(str::to_owned),
-                reason: crate::redact::single_line(
-                    &reply.reason.unwrap_or_default(),
-                    tuning.lander_text_bytes,
-                ),
-            },
-        };
-        put(hub, j, &land, rev).await?;
-        Ok(())
+        ensure!(land.request == reply_id, "land reply id mismatch");
+        match reply.state {
+            State::Done | State::Accepted => {
+                land.state = Standing::Queued;
+                // The entry can be the one that this ask renewed.
+                if let Some(Entry {
+                    request,
+                    task: None,
+                }) = listed(hub, &task, c).await?
+                {
+                    land.adopt(request, j.row.routing.heard.as_ref());
+                }
+                put(hub, j, &land, rev).await?;
+                Ok(false)
+            }
+            // The one delivery came too late to be read, so nothing was
+            // asked under this id. Its reply stays, so take a new one.
+            State::Refused if answer.env.time.timestamp() >= land.until => {
+                land.request = new_id();
+                land.until = 0;
+                put(hub, j, &land, rev).await?;
+                bail!("land ask answered late")
+            }
+            State::Refused => {
+                let reason = reply.reason.unwrap_or_default();
+                let reason = crate::redact::single_line(&reason, tuning.lander_text_bytes);
+                land.denied(ask, trigger, reason);
+                put(hub, j, &land, rev).await?;
+                Ok(true)
+            }
+        }
     }
 }
 
+impl Land {
+    /// The step stands in this entry of the lander's queue.
+    fn adopt(&mut self, request: String, heard: Option<&Said>) {
+        self.state = Standing::Queued;
+        self.entry = Some(request);
+        if let Some(a) = heard.filter(|a| a.seq > self.status.0) {
+            self.answered(a);
+        }
+    }
+
+    fn denied(&mut self, ask: &Ask<'_>, trigger: u64, reason: String) {
+        self.state = Standing::Denied {
+            seq: trigger.max(ask.evidence),
+            main: ask.main.map(str::to_owned),
+            reason,
+        };
+    }
+}
+
+/// Every request rests on the rules and the row that were judged.
+async fn unchanged(hub: &dyn Hub, rules: Revision, rev: Revision) -> Result<()> {
+    let at = async |key| Ok::<_, anyhow::Error>(hub.doc_get(key).await?.map(|d| d.revision));
+    ensure!(
+        at(RULES).await? == Some(rules) && at(KEY).await? == Some(rev),
+        "landing inputs changed"
+    );
+    Ok(())
+}
+
 async fn put(hub: &dyn Hub, j: &mut Journal, land: &Land, rev: Revision) -> Result<Revision> {
+    // Our own request belongs to this visit, however old its trigger is.
+    let at = land.trigger.max(land.visit);
+    j.row.refusals.asked(&land.request, at);
     j.row.routing.land = Some(land.clone());
     j.save(hub, Some(rev)).await
 }
 
-/// The request that the lander's queue names for this exact change.
-async fn listed(hub: &dyn Hub, repo: &str, pr: u64, head: &str) -> Result<Option<String>> {
+/// What the lander's queue holds for this exact change.
+struct Entry {
+    request: String,
+    /// The task it was asked for, if that is not ours.
+    task: Option<u64>,
+}
+
+async fn listed(hub: &dyn Hub, task: &Task, c: &Candidate) -> Result<Option<Entry>> {
     let key = format!(
         "doc.lander.queue.{}",
-        hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)?
+        hgl_ai_kit::key_token(&task.repo).map_err(anyhow::Error::msg)?
     );
     let Some(doc) = hub.doc_get(&key).await? else {
         return Ok(None);
     };
     ensure!(
-        crate::schema::accepts("doc.lander.queue.v1", &doc.value) && doc.value["repo"] == repo,
+        crate::schema::accepts("doc.lander.queue.v1", &doc.value) && doc.value["repo"] == task.repo,
         "unreadable lander queue"
     );
-    Ok(doc.value["asks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|a| a["pr"] == pr && a["head"] == head)
-        .and_then(|a| a["request"].as_str())
-        .map(str::to_owned))
+    let asks = doc.value["asks"].as_array().into_iter().flatten();
+    let mut asks = asks.filter(|a| a["pr"] == c.pr && a["head"] == c.head);
+    let Some(ask) = asks.next() else {
+        return Ok(None);
+    };
+    ensure!(ask["repo"] == task.repo, "unreadable lander queue");
+    // The lander leaves the task out where the PR is its own.
+    let issue = ask["issue"].as_u64().unwrap_or(c.pr);
+    Ok(ask["request"].as_str().map(|request| Entry {
+        request: request.into(),
+        task: (issue != task.issue).then_some(issue),
+    }))
 }

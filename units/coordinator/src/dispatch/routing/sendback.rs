@@ -12,7 +12,6 @@ use crate::{
     refusal::{Fault, Refusal},
 };
 use hgl_ai_kit::{Place, hub};
-use std::fmt::Write;
 
 enum Author {
     /// The task's bound implementor, or the topic of the control seat that
@@ -52,8 +51,23 @@ fn author(row: &Row, c: &Candidate, pool: &Pool<'_>) -> Result<Author, String> {
 
 /// Bind an implementor for the pin update, by the rules that start any task.
 /// Its open PR is the work being admitted, so it takes no second place there.
-fn take_over(task: &Task, c: &Candidate, pool: &Pool<'_>) -> Result<crate::Recommendation, String> {
+async fn take_over(
+    hub: &dyn Hub,
+    row: &Row,
+    c: &Candidate,
+    pool: &Pool<'_>,
+) -> Result<Result<crate::Recommendation, String>> {
+    let task = &row.task;
+    let worker = task.worker("impl");
     let mut snapshot = pool.snapshot.clone();
+    // A retry competes for its own reservation, never against it.
+    if let Some((w, b)) = bound(row.routing.sendback.as_ref())
+        && snapshot.pending.get(w) == Some(b)
+    {
+        snapshot.pending.remove(w);
+    }
+    Dispatch::slots(hub, &mut snapshot).await?;
+    Dispatch::restore(hub, task, &mut snapshot).await?;
     if let Some(open) = snapshot.pulls.get_mut(&task.repo) {
         open.remove(&c.pr);
     }
@@ -62,12 +76,88 @@ fn take_over(task: &Task, c: &Candidate, pool: &Pool<'_>) -> Result<crate::Recom
         snapshot: &snapshot,
         ..*pool
     };
-    pool.recommend(
-        &task.worker("impl"),
-        c.class.complexity,
-        Request::Bind,
-        None,
-    )
+    Ok(pool.recommend(&worker, c.class.complexity, Request::Bind, None))
+}
+
+fn bound(order: Option<&Order>) -> Option<&(Worker, Binding)> {
+    order?.intent.reviewer.as_ref()
+}
+
+const CUT: &str = "> … (cut here; the EVT place has the rest)\n";
+
+/// Bytes of a character in the note's JSON.
+fn cost(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\t' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn encoded(s: &str) -> usize {
+    s.chars().map(cost).sum()
+}
+
+/// One review or refusal: what names it, then what it says.
+struct Item {
+    seq: u64,
+    head: String,
+    parts: Vec<String>,
+}
+
+/// Join the items within `max_bytes` as JSON. Every item stays named by its
+/// place while there is room at all. What they say is cut first, from the end.
+fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
+    let more = |n: usize, seq: u64| format!("\nand {n} more, the last at EVT {seq}\n");
+    let mut room = max_bytes.saturating_sub(encoded(&title));
+    let mut named = 0;
+    for (i, item) in items.iter().enumerate() {
+        let left = items.len() - i - 1;
+        let tail = if left > 0 {
+            encoded(&more(left, u64::MAX))
+        } else {
+            0
+        };
+        let need = encoded(&item.head) + encoded(CUT);
+        if need + tail > room {
+            break;
+        }
+        room -= need;
+        named += 1;
+    }
+    let rest = &items[named..];
+    let last = rest.iter().map(|i| i.seq).max();
+    let tail = last.map(|seq| more(rest.len(), seq)).unwrap_or_default();
+    room = room.saturating_sub(encoded(&tail));
+    let mut out = title;
+    for item in &items[..named] {
+        out.push_str(&item.head);
+        for part in &item.parts {
+            let need = encoded(part);
+            if need <= room {
+                room -= need;
+                out.push_str(part);
+                continue;
+            }
+            // The newline that ends the last line shown.
+            let mut left = room.saturating_sub(2);
+            let kept = part.chars().take_while(|&c| {
+                let fits = cost(c) <= left;
+                left = left.saturating_sub(cost(c));
+                fits
+            });
+            let kept: String = kept.collect();
+            if !kept.trim().is_empty() {
+                out.push_str(kept.trim_end());
+                out.push('\n');
+            }
+            // Its room was kept with the item's head.
+            out.push_str(CUT);
+            room = 0;
+            break;
+        }
+    }
+    out + &tail
 }
 
 async fn text(
@@ -80,10 +170,11 @@ async fn text(
     tuning: &Tuning,
 ) -> Result<String> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
-    let mut out = format!(
+    let title = format!(
         "[coord] Sendback {}#{} at {}: {what}.\n",
         task.repo, c.pr, c.head
     );
+    let mut items = Vec::new();
     for o in objections {
         // The saved receipt keeps one bounded line. Give the author the whole
         // text while EVT still holds the original.
@@ -94,35 +185,50 @@ async fn text(
                 .and_then(|m| m.body[k].as_str())
                 .filter(|s| !s.trim().is_empty())
         };
-        write!(
-            out,
-            "\nFindings from {} ({}), receipt at EVT {}:\n\n{}",
-            o.reviewer,
-            o.model,
-            o.seq,
-            shown(field("evidence").unwrap_or(&o.summary))
-        )?;
+        let evidence = shown(field("evidence").unwrap_or(&o.summary));
+        let mut parts = vec![format!("\n{evidence}")];
         if let Some(limits) = field("limitations") {
-            write!(out, "\nLimitations:\n\n{}", shown(limits))?;
+            parts.push(format!("\nLimitations:\n\n{}", shown(limits)));
         }
+        items.push(Item {
+            seq: o.seq,
+            head: format!(
+                "\nFindings from {} ({}), receipt at EVT {}:\n",
+                o.reviewer, o.model, o.seq
+            ),
+            parts,
+        });
     }
-    for (r, fault) in faults {
+    // The newest answer describes the head best.
+    for (r, fault) in faults.iter().rev() {
         let onto = r.main.as_deref().unwrap_or("main");
         let what = match fault {
             Fault::Gate => "The gate failed on this head merged onto",
             Fault::Conflict => "This head has a merge conflict with",
         };
-        write!(
-            out,
-            "\n{what} {onto} (land ask {}, {} at EVT {}):\n\n{}",
-            r.request,
-            r.failure,
-            r.seq,
+        items.push(Item {
+            seq: r.seq,
+            head: format!(
+                "\n{what} {onto} (land ask {}, {} at EVT {}):\n",
+                r.request, r.failure, r.seq
+            ),
             // Bounded when it was kept.
-            quoted(&r.line, usize::MAX)
-        )?;
+            parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
+        });
     }
-    Ok(out)
+    Ok(fit(title, &items, tuning.sendback_note_bytes))
+}
+
+/// Whether this visit's faults start an implementor for a pin update.
+pub(super) fn starts(
+    row: &Row,
+    c: &Candidate,
+    pool: &Pool<'_>,
+    objections: &[Objection],
+    main: Option<(u64, &str)>,
+) -> bool {
+    (!objections.is_empty() || !row.faults(main).is_empty())
+        && matches!(author(row, c, pool), Ok(Author::Pin))
 }
 
 /// What to do about this visit's findings and failed gates, if it has any.
@@ -131,10 +237,11 @@ pub(super) async fn correct(
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
-    objections: Vec<Objection>,
+    objections: &[Objection],
+    main: Option<(u64, &str)>,
     tuning: &Tuning,
 ) -> Result<Option<Intent>> {
-    let faults = row.refusals.faults(c.pr, &c.head, row.review.ready_after());
+    let faults = row.faults(main);
     let mut why = Vec::new();
     if !objections.is_empty() {
         why.push(("receipt-findings", "review findings"));
@@ -160,7 +267,7 @@ pub(super) async fn correct(
             let reason = format!("{what}; {} stays bound", seat.written());
             Intent::new(c, "sendback", Some(seat), reason)
         }
-        Ok(Author::Pin) => match take_over(&row.task, c, pool) {
+        Ok(Author::Pin) => match take_over(hub, row, c, pool).await? {
             Ok(pick) => {
                 let worker = row.task.worker("impl");
                 let reason = format!("{what} on a pin update: {}", pick.reason);
@@ -181,17 +288,22 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        intent.text = Some(text(hub, &row.task, c, &what, &objections, &faults, tuning).await?);
+        intent.text = Some(text(hub, &row.task, c, &what, objections, &faults, tuning).await?);
     }
     Ok(Some(intent))
 }
 
 impl Row {
+    fn faults(&self, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
+        let visit = self.review.visit();
+        visit.map_or_else(Vec::new, |now| self.refusals.faults(&now, main))
+    }
+
     /// A decision applies to one visit of one head.
     fn visits(&self, order: &Order) -> bool {
         !self.work.ended
-            && self.review.visit().is_some_and(|(pr, head, after)| {
-                order.visit == after && order.intent.pr == pr && order.intent.head == head
+            && self.review.visit().is_some_and(|now| {
+                now.holds(order.visit) && order.intent.pr == now.pr && order.intent.head == now.head
             })
     }
 }
@@ -214,15 +326,10 @@ impl Order {
 }
 
 impl Dispatch {
-    /// The send-back in force for the current visit. It stays as decided when
-    /// more evidence comes or the candidate has to wait, so its author gets
-    /// one note. Only a bind that nobody has carried out yet follows new rules.
-    pub(super) async fn standing(
-        &self,
-        hub: &dyn Hub,
-        row: &Row,
-        rules: Revision,
-    ) -> Result<Option<Intent>> {
+    /// The send-back in force for the current visit. Once its note or its
+    /// bind is out it stays as decided, whatever comes later, so its author
+    /// gets one note. Before that nobody was told, so it is decided again.
+    pub(super) async fn standing(&self, hub: &dyn Hub, row: &Row) -> Result<Option<Intent>> {
         let Some(order) = row
             .routing
             .sendback
@@ -231,15 +338,50 @@ impl Dispatch {
         else {
             return Ok(None);
         };
-        if !order.sent
-            && order.revision != rules
-            && let Some(step) = order.step()
-            && hub.fetch(&order.id).await?.is_none()
-            && reconcile(hub, &step, "", &mut None).await? != Evidence::Written
-        {
+        // `settle` has just finished one whose note went first.
+        let out = order.sent
+            || match order.step() {
+                Some(step) => {
+                    hub.fetch(&order.id).await?.is_some()
+                        || reconcile(hub, &step, "", &mut None).await? == Evidence::Written
+                }
+                None => false,
+            };
+        Ok(out.then(|| order.intent.clone()))
+    }
+
+    /// The send-back that a Ready at the same visit comes too late for, if
+    /// its author's note is out. Judge it when the Ready is folded: neither
+    /// event's EVT place tells which one reached the coordinator first.
+    pub(in crate::dispatch) async fn told_before(
+        &self,
+        hub: &dyn Hub,
+        row: &Row,
+        m: &Message,
+    ) -> Result<Option<String>> {
+        let head = m.env.about.as_ref().and_then(|a| a.head.as_ref());
+        let Some(order) = row.routing.sendback.as_ref().filter(|o| {
+            o.intent.action == "sendback"
+                && row.visits(o)
+                && head == Some(&o.intent.head)
+                && m.place.seq > row.review.ready_after()
+        }) else {
             return Ok(None);
+        };
+        if let Some(Seat::Topic { name, .. }) = m.env.seat_parts.as_ref().map(|p| &p.seat) {
+            let role = m.env.role.as_deref().unwrap_or_default();
+            if !row.review.writers.author(name, role, &rules(hub).await?) {
+                return Ok(None);
+            }
         }
-        Ok(Some(order.intent.clone()))
+        let out = order.sent
+            || match order.note(&row.task, self.notes.as_ref()) {
+                Some(note) => published(hub, &note, order.intent.recipient.as_ref())
+                    .await?
+                    .is_some(),
+                None => false,
+            };
+        Ok(out.then(|| order.id.clone()))
     }
 
     /// Finish a send-back that was cut short, before anything else moves on.

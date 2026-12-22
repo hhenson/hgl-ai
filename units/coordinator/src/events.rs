@@ -27,8 +27,6 @@ pub(crate) enum Fact {
     ReceiptConflict(Task, bool, Vec<(u64, String)>),
     // The task timeline caught up with a parked row (wake.rs).
     Wake(Task),
-    // Every event before this marker for a land ask is folded (landing.rs).
-    Recheck(Task),
     Done(Worker, String),
     Other,
 }
@@ -42,8 +40,7 @@ impl Fact {
             | Self::Turn(t)
             | Self::WriterConflict(t)
             | Self::ReceiptConflict(t, _, _)
-            | Self::Wake(t)
-            | Self::Recheck(t) => Some(t),
+            | Self::Wake(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules | Self::Other | Self::Pull(_) | Self::Refusal(_) | Self::Lander(_) => None,
@@ -374,8 +371,6 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             if b["rule"] == crate::wake::RULE && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
-            } else if b["rule"] == crate::RECHECK {
-                Ok(Fact::Recheck(task(about()?.issue)?))
             } else {
                 Ok(Fact::Other)
             }
