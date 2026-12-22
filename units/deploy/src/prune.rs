@@ -517,7 +517,20 @@ impl Plan {
         for r in self.asks.values_mut().filter(|r| same(r) && own(r)) {
             r.adopted = true;
             r.since = at.into();
+            r.interrupted = 0;
         }
+    }
+
+    /// An order of this request ended before the install, and nothing refused
+    /// it. True if the request can give another one: a signed one names a
+    /// single order, and one that never gets through holds up the others.
+    pub(crate) fn order_again(&mut self, id: &str) -> bool {
+        let most = self.limits.interruptions;
+        let Some(roll) = self.asks.get_mut(id).filter(|r| r.signed.is_none()) else {
+            return false;
+        };
+        roll.interrupted += 1;
+        roll.interrupted < most
     }
 
     fn met(&self, r: &Roll, hosts: &Map<String, Host>) -> bool {

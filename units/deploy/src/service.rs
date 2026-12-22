@@ -312,10 +312,13 @@ impl Deploy {
             let request = f.request.clone();
             let op = op.clone();
             let moved = r.build == op.build;
+            let interrupted = r.interrupted.as_deref() == Some(f.id());
             p.flight = None;
             p.unprovided.clear();
             if !moved {
-                if let Some(id) = request {
+                if let Some(id) = request
+                    && !(interrupted && p.order_again(&id))
+                {
                     let why = r.reason.as_deref().unwrap_or("the roll failed");
                     p.close(&id, why, &stamp(h));
                 }

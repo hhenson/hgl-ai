@@ -30,6 +30,8 @@ mod hand_over;
 mod inputs;
 #[path = "roll/limits.rs"]
 mod limits;
+#[path = "roll/overrides.rs"]
+mod overrides;
 #[path = "roll/platforms.rs"]
 mod platforms;
 #[path = "roll/providers.rs"]
@@ -494,6 +496,7 @@ struct Fake {
     fail: bool,
     replace: Option<(Arc<dyn Hub>, String)>,
     remove_manifest: Option<PathBuf>,
+    refuse: bool,
     broken: bool,
     stage: Option<tokio::sync::Barrier>,
     stop: Option<tokio::sync::Notify>,
@@ -514,6 +517,7 @@ impl Fake {
             fail,
             replace: None,
             remove_manifest: None,
+            refuse: false,
             broken: false,
             stage: None,
             stop: None,
@@ -541,6 +545,7 @@ impl Helper for Fake {
     }
     async fn check(&self, _: &dyn Hub, _: &Value, main: &Image, base: &Image) -> Result<()> {
         self.log("check");
+        anyhow::ensure!(!self.refuse, "refused");
         if let Some(stage) = &self.stage {
             stage.wait().await;
             stage.wait().await;

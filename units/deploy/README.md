@@ -95,12 +95,14 @@ way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
 marked artifact, give `--build BUILD` for each platform on which a host runs
 the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
-and the version's installation manifest. An override ends when a host joins
-on a platform that it has no build for.
+and the version's installation manifest. An override stays queued until each
+host has the build. A restart or a failed read before the install does not
+end it, unless `interruptions` orders in a row end so. A refusal or a roll-back
+does, and so does a host that joins on a platform that it has no build for.
 
 ## Limits
 
-The hub refuses a document above 1 MiB + 64 KiB. All but the last two of these
+The hub refuses a document above 1 MiB + 64 KiB. All but the last three of these
 figures keep both documents below that. Each is a setting in `[deploy.limits]`
 of the host file:
 
@@ -114,6 +116,7 @@ of the host file:
 | `requests` | 512 | Unsigned request IDs remembered. An older request is refused. |
 | `signed` | 1024 | Signed orders from elsewhere, for good. |
 | `restarts` | 16 | Finished restarts kept per host. |
+| `interruptions` | 10 | Orders in a row that end before the install, with nothing refused, and then end their request. |
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
 

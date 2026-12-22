@@ -63,13 +63,27 @@ fn conflict(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref(), Some(HubError::Conflict { .. }))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("no answer from {0}")]
+struct NoAnswer(String);
+
+/// A read or a call that failed and can work the next time. It says nothing
+/// about what was asked, so it is no refusal.
+fn passing(e: &anyhow::Error) -> bool {
+    e.chain().any(|e| {
+        e.is::<std::io::Error>()
+            || e.is::<NoAnswer>()
+            || matches!(e.downcast_ref(), Some(HubError::Unreachable { .. }))
+    })
+}
+
 async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
     let kind = draft.kind.clone();
     let Answer::Reply(msg) = h
         .request(draft, h.clock().now() + chrono::Duration::seconds(30))
         .await?
     else {
-        bail!("no answer from {kind}")
+        return Err(NoAnswer(kind).into());
     };
     let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
     Ok(reply)
@@ -171,6 +185,10 @@ pub struct Record {
     #[serde(default)]
     pub failed_builds: Set<String>,
     pub completed: Option<String>,
+    /// The completed order, where it ended before the install and nothing
+    /// refused it: a restart or a failed read. It can be given again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
     pub rollback: Option<Value>,

@@ -212,6 +212,12 @@ pub struct Roll {
     // fence refused, when the order was taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaits: Option<String>,
+    // Orders in a row for it that were interrupted on their host.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub interrupted: usize,
+}
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Closed {

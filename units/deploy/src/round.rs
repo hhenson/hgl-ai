@@ -464,15 +464,10 @@ impl Deployer<'_, '_> {
         }
         let (build, staged) = match self.verify().await {
             Ok(v) => v,
-            Err(e) => return self.cancel(&e.to_string()).await,
+            Err(e) => return self.cancel(&e.to_string(), passing(&e)).await,
         };
-        if self
-            .local
-            .check(self.proof.hub, &build, &main, &base)
-            .await
-            .is_err()
-        {
-            return self.cancel("check refused").await;
+        if let Err(e) = self.local.check(self.proof.hub, &build, &main, &base).await {
+            return self.cancel("check refused", passing(&e)).await;
         }
         self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
         self.enter(State::Installing).await?;
@@ -481,19 +476,21 @@ impl Deployer<'_, '_> {
             // Orders saved before proof fingerprints still need a stable
             // selection over both sides of the helper call.
             Ok((_, live)) if live != staged => {
-                return self.cancel("changed deployment proof").await;
+                return self.cancel("changed deployment proof", false).await;
             }
-            Err(e) => return self.cancel(&e.to_string()).await,
+            Err(e) => return self.cancel(&e.to_string(), passing(&e)).await,
             Ok(_) => {}
         }
         let _ = self.local.install().await;
         self.reconcile(true).await
     }
 
-    async fn cancel(&mut self, why: &str) -> Result<()> {
+    // Nothing is installed. An interrupted order can be given again.
+    async fn cancel(&mut self, why: &str, interrupted: bool) -> Result<()> {
         self.record.reason = Some(why.chars().take(200).collect());
         self.record.journal.finish("not installed");
         self.record.completed = Some(self.flight.id().into());
+        self.record.interrupted = interrupted.then(|| self.flight.id().into());
         self.record.work = None;
         self.enter(State::Idle).await
     }
@@ -573,11 +570,14 @@ impl Deployer<'_, '_> {
                     && installed == base =>
             {
                 return self
-                    .cancel(if just_invoked {
-                        "install did not commit"
-                    } else {
-                        "interrupted ticket"
-                    })
+                    .cancel(
+                        if just_invoked {
+                            "install did not commit"
+                        } else {
+                            "interrupted ticket"
+                        },
+                        !just_invoked,
+                    )
                     .await;
             }
             _ => {
