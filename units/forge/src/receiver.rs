@@ -50,6 +50,9 @@ pub struct Config {
     /// has passed only Git's own commit is left, and nothing interrupts that.
     #[serde(default = "ten_seconds")]
     check_limit: String,
+    /// After Git's commit: how long each lock may take to say that it was kept.
+    #[serde(default = "two_seconds")]
+    answer_wait: String,
     /// The root-owned landing settings, where they are on this host.
     #[serde(default)]
     landing_settings: Option<PathBuf>,
@@ -94,6 +97,7 @@ impl Config {
             &cfg.source_wait,
             &cfg.hub_wait,
             &cfg.check_limit,
+            &cfg.answer_wait,
         ] {
             wait(figure)?;
         }
@@ -457,8 +461,12 @@ fn prepared(place: &Place, all: &[Update]) -> Result<()> {
 }
 
 fn ended(place: &Place, all: &[Update], committed: bool) -> Result<()> {
-    let kept = hold::release(place);
     let mark = all.iter().find(|u| u.name == MARK);
+    // Only a landing has a holder, and another transaction must not end it.
+    let kept = mark.is_some() && {
+        let limit = place.config().and_then(|cfg| wait(&cfg.answer_wait));
+        hold::release(place, limit.or_else(|_| wait(&two_seconds()))?)
+    };
     let settled = match here() {
         Ok((_, repo)) if mark.is_some() || branches(all) => {
             record::Record::open(place, repo).and_then(|mut r| r.settle(all, committed))
@@ -471,7 +479,7 @@ fn ended(place: &Place, all: &[Update], committed: bool) -> Result<()> {
         && let Some(land) = attempt(&mark.new)?.land
     {
         bail!(
-            "pull request {} landed at {}, but its locks were lost before Git committed. \
+            "pull request {} landed at {}, but its locks were lost or gave no answer. \
              Check that its source branch and its reviews did not change first",
             land.pr,
             land.head

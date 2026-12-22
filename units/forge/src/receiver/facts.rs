@@ -1,24 +1,21 @@
 //! The forge's own state for one pull request, read from its database and from
 //! the source repository. The caller decides what is locked while it is read.
-use super::{Config, Land, Source, none, output, wait};
+use super::{Config, Land, Source, hold::Locker, none, output, wait};
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, Read, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::Command,
+    time::Duration,
 };
 
 /// One transaction on the forge's database, in a `sqlite3` process of its own.
 /// The transaction ends with this value.
-pub(super) struct Database {
-    child: Child,
-    ask: Option<ChildStdin>,
-    say: BufReader<ChildStdout>,
-}
+pub(super) struct Database(Locker);
 
 const END: &str = "-- end";
 
@@ -27,19 +24,12 @@ impl Database {
     pub fn open(cfg: &Config, begin: &str) -> Result<Self> {
         // The program would make an empty file in place of a missing one.
         ensure!(cfg.database.is_file(), "the forge's database is missing");
-        let mut child = Command::new("sqlite3")
-            .args(["-batch", "-bail", "-init", "/dev/null"])
-            .arg(&cfg.database)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("cannot run sqlite3")?;
-        let mut db = Self {
-            ask: child.stdin.take(),
-            say: BufReader::new(child.stdout.take().context("no pipe")?),
-            child,
-        };
+        let program = Locker::start(
+            Command::new("sqlite3")
+                .args(["-batch", "-bail", "-init", "/dev/null"])
+                .arg(&cfg.database),
+        );
+        let mut db = Self(program.context("cannot run sqlite3")?);
         let ms = wait(&cfg.database_wait)?.as_millis();
         db.text(&format!(".mode json\n.timeout {ms}\n{begin};"))
             .context("the forge's database is in use")?;
@@ -48,7 +38,7 @@ impl Database {
 
     /// The rows as the program's own JSON; empty without a row.
     fn text(&mut self, sql: &str) -> Result<String> {
-        let ask = self.ask.as_mut().context("no pipe")?;
+        let ask = self.0.ask.as_mut().context("no pipe")?;
         writeln!(ask, "{sql}\n.print \"{END}\"")?;
         ask.flush()?;
         let mut text = String::new();
@@ -56,7 +46,7 @@ impl Database {
             let from = text.len();
             // It ends at its first error.
             ensure!(
-                self.say.read_line(&mut text)? > 0,
+                self.0.say.read_line(&mut text)? > 0,
                 "the forge's database gave no answer"
             );
             if text[from..].trim_end() == END {
@@ -75,19 +65,12 @@ impl Database {
         ensure!(rows.len() == 1, "more than one row");
         Ok(rows.pop())
     }
-}
 
-impl Database {
-    pub fn alive(&mut self) -> bool {
-        super::hold::alive(&mut self.child)
-    }
-}
-
-impl Drop for Database {
-    // The program rolls back when its input ends.
-    fn drop(&mut self) {
-        drop(self.ask.take());
-        let _ = self.child.wait();
+    /// End the transaction. True if it was open, and so locked, until now.
+    pub fn release(mut self, limit: Duration) -> bool {
+        // The program ends at its first error, as without a transaction.
+        let text = format!("ROLLBACK;\n.print \"{END}\"\n");
+        self.0.release(&text, END, limit)
     }
 }
 

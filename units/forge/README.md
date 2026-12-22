@@ -257,6 +257,7 @@ database_wait = "2s"
 source_wait = "2s"
 hub_wait = "2s"
 check_limit = "10s"                 # for the whole check under the locks
+answer_wait = "2s"                  # for each lock to say that it was kept
 landing_settings = "/etc/example/landing.toml" # no default
 
 [receiver.hub]                      # the receiver's own identity
@@ -282,8 +283,12 @@ Limits:
   own, and live landing stays closed until then.
 - Event subjects name no repository. An event of any other task on a bound
   subject refuses the attempt, and the lander tries again.
-- If a process that holds the locks is killed between the check and Git's commit,
-  the push can commit without them. The forge's log then names the PR and head.
+- If a process that holds the locks is killed (SIGKILL) between the check and
+  Git's commit, the push can commit without them. The forge's log then names the
+  PR and head, as it does if a lock gives no answer in `answer_wait`. If it was
+  the source's `git`, its `<branch>.lock` file stays until someone removes it.
+  SIGTERM, as from a restart of the forge, does not end these processes: they go
+  on until the push has ended.
 - While the locks are held, every write to the forge waits. After the check they
   have no time limit: Git moves `main` and the mark one after the other, and
   ending the push then could move only one.

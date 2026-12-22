@@ -453,11 +453,21 @@ impl<'a> Repo<'a> {
             ),
             0o700,
         );
+        std::fs::create_dir(state.join("bin")).unwrap();
+        write(
+            &state.join("bin/sqlite3"),
+            &format!(
+                "#!/bin/sh\n[ -p {s}/database ] && {{ echo $PPID $$ > {s}/database.at; read x < {s}/database; }}\n\
+                 PATH=${{PATH#*:}}\nexec sqlite3 \"$@\"\n",
+                s = state.display()
+            ),
+            0o700,
+        );
         write(
             &hooks.join("reference-transaction"),
             &format!(
-                "#!/bin/sh\nin=$(cat)\n\
-                 stop() {{ [ -p {s}/$1 ] || return 0; echo $PPID > {s}/$1.at; read x < {s}/$1; }}\n\
+                "#!/bin/sh\nPATH={s}/bin:$PATH\nin=$(cat)\n\
+                 stop() {{ [ -p {s}/$1 ] || return 0; echo $PPID $$ > {s}/$1.at; read x < {s}/$1; }}\n\
                  case \"$1 $in\" in prepared*{MAIN}*) stop before;; esac\n\
                  printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals || exit 1\n\
                  case \"$1 $in\" in prepared*{MAIN}*) stop held;; esac\n\
@@ -567,6 +577,23 @@ impl<'a> Repo<'a> {
     /// The process that receives the push now stands at the barrier. A push
     /// that ends first never gets there.
     fn reached(&self, barrier: &str, push: &mut Child) -> u32 {
+        self.stands(barrier, push)[0]
+    }
+
+    /// Git's process, stopped after its `prepared` hook has ended and before it
+    /// writes a ref. SIGCONT lets it go on.
+    fn past_the_hook(&self, push: &mut Child) -> u32 {
+        let [server, hook] = self.stands("held", push);
+        // It waits for the hook, and stops before it can see it end.
+        signal(server, libc::SIGSTOP);
+        let hook = pidfd(hook).unwrap();
+        self.open("held");
+        ended(&hook);
+        server
+    }
+
+    /// The process that started the script at the barrier, and the script's own.
+    fn stands(&self, barrier: &str, push: &mut Child) -> [u32; 2] {
         let mut at = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -581,7 +608,8 @@ impl<'a> Repo<'a> {
         let mut text = [0; 32];
         let n = at.read(&mut text).unwrap();
         let text = std::str::from_utf8(&text[..n]).unwrap();
-        text.trim().parse().unwrap_or_default()
+        let mut ids = text.split_whitespace().map(|id| id.parse().unwrap());
+        [(); 2].map(|()| ids.next().unwrap_or_default())
     }
 
     fn open(&self, barrier: &str) {
@@ -973,16 +1001,19 @@ async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
 /// End a process that is not a child of the test, and wait until it is gone.
 fn end(pid: u32, signal: i32) {
     let Some(process) = pidfd(pid) else { return };
+    // SAFETY: the call takes two integers.
+    assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
+    ended(&process);
+}
+
+fn ended(process: &OwnedFd) {
     let mut entry = libc::pollfd {
         fd: process.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: the calls take integers and one valid entry.
-    unsafe {
-        assert_eq!(libc::kill(pid as i32, signal), 0);
-        assert_eq!(libc::poll(&mut entry, 1, -1), 1);
-    }
+    // SAFETY: the call takes one valid entry.
+    assert_eq!(unsafe { libc::poll(&mut entry, 1, -1) }, 1);
 }
 
 /// The holder ends with the push it serves. An unfinished push leaves no lock.
@@ -1043,15 +1074,16 @@ async fn a_check_that_takes_too_long_moves_nothing() {
     r.assert_landed(&mark);
 }
 
-/// Git commits without asking again, so the loss can only be reported.
-#[tokio::test]
-async fn a_landing_that_lost_its_locks_is_reported() {
-    let forge = Forge::start().await;
-    let r = Repo::new(&forge, "lost", false).await;
-    let mark = r.mark_after(&r.mark, Some(r.land().await));
-    r.arm("held");
-    let mut push = Repo::spawn(&mut r.landing(&mark));
-    let server = r.reached("held", &mut push);
+/// The processes that `pid` started and that still run.
+fn children(pid: u32) -> Vec<u32> {
+    let list = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+    list.split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect()
+}
+
+/// The holder of the push that `server` receives, its `sqlite3` and its `git`.
+fn lockers(server: u32) -> [u32; 3] {
     let run = format!("\0--push\0{server}\0hold\0");
     let holder = std::fs::read_dir("/proc")
         .unwrap()
@@ -1059,18 +1091,157 @@ async fn a_landing_that_lost_its_locks_is_reported() {
         .find(|pid| {
             std::fs::read(format!("/proc/{pid}/cmdline"))
                 .is_ok_and(|line| line.ends_with(run.as_bytes()))
-        });
-    end(holder.unwrap(), libc::SIGKILL);
-    assert!(!r.refusals().contains("locks were lost"));
-    r.open("held");
-    assert!(push.wait_with_output().unwrap().status.success());
+        })
+        .unwrap();
+    let started = |name: &str| {
+        let is = |p: &u32| {
+            std::fs::read_to_string(format!("/proc/{p}/comm"))
+                .unwrap()
+                .trim()
+                == name
+        };
+        children(holder).into_iter().find(is).unwrap()
+    };
+    [holder, started("sqlite3"), started("git")]
+}
+
+fn signal(pid: u32, signal: i32) {
+    // SAFETY: the call takes two integers.
+    assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
+}
+
+/// `systemctl restart` sends SIGTERM to every process of the forge at once. It
+/// comes here when the hook has ended and Git has not written a ref yet.
+#[tokio::test]
+async fn a_restart_of_the_forge_keeps_both_locks_until_git_commits() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "restart", false).await;
+    let review = json!({"event": "APPROVED", "commit_id": r.head, "body": "good"});
+    let path = "repos/owner/restart/pulls/1/reviews";
+    forge.api("owner", "POST", path, review).await;
+    // The forge has the commit before the locks, which stop its own writes.
+    let next = r.commit("writer", &[&r.head]);
+    ok(r.push("writer", "owner", &format!("{next}:refs/heads/spare")));
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
+    r.arm("held");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let server = r.past_the_hook(&mut push);
+    let holders = lockers(server);
+    for pid in holders {
+        signal(pid, libc::SIGTERM);
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let waiting = status.lines().find_map(|l| l.strip_prefix("ShdPnd:"));
+        let waiting = u64::from_str_radix(waiting.unwrap().trim(), 16).unwrap();
+        assert_ne!(waiting & 1 << (libc::SIGTERM - 1), 0, "{status}");
+    }
+    let source = |wait: &str| {
+        let mut git = Command::new("git");
+        git.arg("--git-dir").arg(r.bare("owner"));
+        git.args(["-c", &format!("core.filesRefLockTimeout={wait}")]);
+        git.args(["update-ref", TASK, &next, &r.head]);
+        git
+    };
+    let dismiss = |wait: &str| {
+        let mut db = Command::new("sqlite3");
+        db.args(["-batch", "-init", "/dev/null", "-cmd"]);
+        db.arg(format!(".timeout {wait}"));
+        db.arg(forge.path("forge.db"));
+        db.arg("UPDATE review SET dismissed = 1; SELECT changes();");
+        db
+    };
+    assert!(!source("0").output().unwrap().status.success());
+    assert!(text(&dismiss("0").output().unwrap()).contains("locked"));
+    let mover = Repo::spawn(&mut source("-1"));
+    let dismisser = Repo::spawn(&mut dismiss("2000000000"));
+    r.assert_unmoved("not committed yet");
+    signal(server, libc::SIGCONT);
+    let out = push.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
+    let out = mover.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(r.at(TASK), next);
+    let out = dismisser.wait_with_output().unwrap();
+    assert_eq!(text(&out).trim(), "1");
     let said = r.refusals();
-    let line = format!(
-        "pull request 1 landed at {}, but its locks were lost",
-        r.head
+    assert!(!said.contains("landed at"), "{said}");
+}
+
+/// Git commits without asking again, so the loss can only be reported.
+#[tokio::test]
+async fn a_landing_that_lost_a_lock_is_reported() {
+    let forge = Forge::start().await;
+    for (n, name) in ["holder", "database", "source"].into_iter().enumerate() {
+        let r = Repo::new(&forge, name, false).await;
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
+        r.arm("held");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let server = r.past_the_hook(&mut push);
+        end(lockers(server)[n], libc::SIGKILL);
+        r.assert_unmoved(name);
+        signal(server, libc::SIGCONT);
+        let out = push.wait_with_output().unwrap();
+        assert!(out.status.success(), "{name}: {}", text(&out));
+        r.assert_landed(&mark);
+        let said = r.refusals();
+        let line = format!(
+            "pull request 1 landed at {}, but its locks were lost",
+            r.head
+        );
+        assert!(said.contains(&line), "{name}: {said}");
+        if name == "source" {
+            // As the README says: a killed Git leaves its lock behind.
+            assert!(r.bare("owner").join(format!("{TASK}.lock")).exists());
+        }
+    }
+}
+
+/// A lock that cannot answer counts as lost, and the forge goes on without it.
+#[tokio::test]
+async fn a_lock_that_gives_no_answer_is_reported_and_released() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "silent", false).await;
+    r.settings("answer_wait = \"100ms\"\n");
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
+    r.arm("held");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let server = r.past_the_hook(&mut push);
+    let [holder, database, _] = lockers(server);
+    let holder = pidfd(holder).unwrap();
+    signal(database, libc::SIGSTOP);
+    signal(server, libc::SIGCONT);
+    let out = push.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    r.assert_landed(&mark);
+    assert!(r.refusals().contains("gave no answer"), "{}", r.refusals());
+    ended(&holder);
+    let next = r.commit("writer", &[&r.head]);
+    ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+}
+
+/// The hook has no answer yet, so Git can still abort both refs.
+#[tokio::test]
+async fn a_holder_killed_before_its_answer_moves_nothing() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "early", false).await;
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
+    r.arm("before");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    r.reached("before", &mut push);
+    // The next `sqlite3` is the holder's.
+    r.arm("database");
+    r.open("before");
+    end(r.reached("database", &mut push), libc::SIGKILL);
+    assert!(!push.wait_with_output().unwrap().status.success());
+    r.open("database");
+    r.assert_unmoved("early");
+    assert!(
+        r.refusals().contains("ended with no answer"),
+        "{}",
+        r.refusals()
     );
-    assert!(said.contains(&line), "{said}");
+    ok(&mut r.landing(&mark));
+    r.assert_landed(&mark);
 }
 
 /// The forge moves a repository's directory before its own database write,
