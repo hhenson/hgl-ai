@@ -1046,6 +1046,12 @@ pub trait Hub: Send + Sync {
     /// The event or note with the id `id`.
     async fn fetch(&self, id: &str) -> Result<Option<Message>>;
 
+    /// The event or note stored at `place`, if its stream still holds it. A
+    /// copy published again under an earlier id has its own place.
+    async fn read_at(&self, _place: &Place) -> Result<Option<Message>> {
+        Err(HubError::Invalid("reading by place is unsupported".into()))
+    }
+
     /// The delivery of the message at `place` to `identity`'s durable name `durable`
     /// is settled: acknowledged or terminated, so it is not given again. It confirms a
     /// settlement whose settler stopped before it could write it down. Both hubs

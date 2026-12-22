@@ -1407,6 +1407,25 @@ impl Hub for NatsHub {
         Ok(None)
     }
 
+    async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+        let (stream, seq) = (place.stream.as_str(), place.seq);
+        if ![EVENTS, NOTES].contains(&stream) {
+            return Err(HubError::Invalid(format!(
+                "{stream:?} is not a message stream"
+            )));
+        }
+        let raw = match self.conn.stream(stream).await?.get_raw_message(seq).await {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
+                return Ok(None);
+            }
+            Err(e) => return Err(self.conn.failed(&format!("reading {stream}/{seq}"), e)),
+        };
+        // The caller's place names the record. Its time is the stored one.
+        let place = stored_place(stream, seq, raw.time)?;
+        Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
+    }
+
     /// Settled only at or below the consumer's acknowledgement floor: JetStream says no
     /// more of one message, so one settled above it reads as not settled yet.
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
