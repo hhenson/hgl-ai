@@ -70,6 +70,7 @@ in the last slice.
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
+| `land_ask_seconds` | 30 | 1 to 3600 | Seconds that one land request waits for the lander's reply. After them the lander's queue settles it |
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -200,7 +201,6 @@ Lander status and landing events supply the observed main. The first
 request can precede this evidence. Current and disjoint proofs wait for
 a baseline. Only the lander proves Git carry. A configured architect
 outside the contributors can sign the current visit independently.
-Landing requests follow in the next slice.
 
 ## Send-backs
 
@@ -249,3 +249,49 @@ These v2 tests are not ported:
   slice 3's visits.
 - The pre-check send-backs and the tests of `routing/checks.rs` belong to
   the screen's rules.
+
+## Landing requests
+
+Slice 5 moves candidate order from `crates/gh/src/candidates.rs` and the
+merge review and decision from `crates/gh/src/routing.rs` and
+`routing/{cap,events}.rs` at `564092aba6cbcb1e934fbae7079941e4eb86914e`.
+
+A change has one land step per head. It starts once the review and the
+signoff hold and no finding is open. Changes that one event makes eligible
+ask in owner priority, then Ready order. The lander's queue holds the asks:
+the coordinator keeps none of its own. It asks for every repository of the
+landing settings. `lander_serves`, `train` and `coordinator_lands` choose
+among v2's ways to land and do not count here. The task keeps its place
+until the landing or the closure. An accepted ask, a status and a passing
+gate do not release it.
+
+Save the step, publish its decision, then ask. Each attempt is a new
+`req.lander.land` under the same step. `doc.lander.queue.<repo>` settles an
+attempt without a known answer. If it lists the change, adopt that request.
+If not, publish a `land-recheck` decision and ask again only once that
+marker returns: every earlier lander event is folded by then.
+
+Ask the lander before reviewing again when only `main` moved, or when a
+merge may carry the earlier head's receipt and the policy stage allows it
+(#2409). If the lander then names the review as missing, evidence through
+that place carries no more and slice 3 requests the review.
+
+| Answer | Next |
+| --- | --- |
+| status, or a refusal with `retry` | hold: the lander keeps the ask |
+| `review` refused | review, then a new step on newer evidence |
+| `build_not_run` | a new step on the watcher's `not_run_wait` gate report only |
+| failed gate or conflict | slice 4 sends it back; a new head asks again |
+| `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves |
+| any other refusal | one `escalate`, then a new step on newer evidence or Ready |
+| operator drop | one `land-dropped` decision, then nothing more at this head |
+
+Read typed fields only. The refusal line is shown, never judged.
+Closure marks the step landed or closed for slice 6.
+
+A policy whose stages need current `main` cannot use an unknown one. A
+second stage therefore escalates until a lander event names `main`.
+
+Not moved from v2: the tests of the forge poll, Git merge proof, train and
+Land note text. The lander owns the proof and the queue (#2410), and the
+request replaces the note.

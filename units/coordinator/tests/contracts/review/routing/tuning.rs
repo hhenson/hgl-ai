@@ -3,16 +3,16 @@ use super::*;
 use hgl_ai_coordinator::{Live, Tuning};
 use hgl_ai_kit::way::Level;
 
-struct HostFile(std::path::PathBuf);
+pub(super) struct HostFile(std::path::PathBuf);
 
 impl HostFile {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let name = format!("coordinator-{}-{name}.toml", std::process::id());
         let file = Self(std::env::temp_dir().join(name));
         file.set("");
         file
     }
-    fn set(&self, tuning: &str) {
+    pub(super) fn set(&self, tuning: &str) {
         self.write(&format!(
             "[coordinator]\nlanding = \"landing.toml\"\nbind_seconds = 30\n\
              hub = {{ url = \"nats://hub:4222\", credential = \"hub.nk\" }}\n\
@@ -22,7 +22,7 @@ impl HostFile {
     fn write(&self, text: &str) {
         std::fs::write(&self.0, text).unwrap();
     }
-    fn start(&self, d: Dispatch) -> Dispatch {
+    pub(super) fn start(&self, d: Dispatch) -> Dispatch {
         Dispatch {
             tuning: Live::at(self.0.clone()),
             ..d
@@ -55,7 +55,8 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     review_value_bytes 128 (default 128), review_reason_bytes 256 (default 256), \
                     policy_id_bytes 80 (default 80), policy_error_bytes 512 (default 512), \
                     sendback_evidence_bytes 16384 (default 16384), \
-                    lander_text_bytes 1024 (default 1024)";
+                    lander_text_bytes 1024 (default 1024), \
+                    land_ask_seconds 30 (default 30)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 

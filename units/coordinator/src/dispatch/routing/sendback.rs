@@ -187,13 +187,6 @@ pub(super) async fn correct(
 }
 
 impl Row {
-    /// Whether this candidate may have to go back. `correct` decides.
-    pub(super) fn faulted(&self, c: &Candidate) -> bool {
-        let after = self.review.ready_after();
-        self.proofs.may_object(c.pr, &c.head, after)
-            || !self.refusals.faults(c.pr, &c.head, after).is_empty()
-    }
-
     /// A decision applies to one visit of one head.
     fn visits(&self, order: &Order) -> bool {
         !self.work.ended

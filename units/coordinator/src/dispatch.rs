@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod landing;
 mod routing;
+pub(crate) use landing::RECHECK;
 
 const KEY: &str = "doc.coordinator.pool";
 const RULES: &str = "doc.rules.rules";
@@ -410,6 +412,8 @@ impl Dispatch {
                 "evt.bridge.seat",
                 "evt.lander.status",
                 "evt.lander.refused",
+                "evt.lander.override",
+                "evt.watcher.stall",
                 "evt.forge.pr",
                 "evt.bridge.turn",
                 "evt.roles.done",
@@ -783,22 +787,50 @@ impl Dispatch {
     }
 
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
-        if matches!(fact, Fact::Rules | Fact::Main) || m.env.kind == "evt.lander.landed" {
-            let repo = if matches!(fact, Fact::Rules) {
-                None
-            } else {
+        let landed = m.env.kind == "evt.lander.landed";
+        let answered = match &fact {
+            Fact::Lander(a) => Some((&a.repo, a.pr, a.issue)),
+            Fact::Refusal(r) => Some((&r.repo, r.pr, r.issue)),
+            _ => None,
+        };
+        let task = match answered {
+            // The lander answers an ask for a PR whose task was proved first.
+            Some((repo, pr, issue)) => {
+                let owner = crate::pull::Observation::owner(hub, repo, pr).await?;
+                if let (Some(task), Some(n)) = (&owner, issue)
+                    && task.issue != n
+                {
+                    return Ok(Handled::Refused("conflicting PR owner".into()));
+                }
+                owner
+            }
+            None => fact.task().cloned(),
+        };
+        let rules = matches!(fact, Fact::Rules);
+        let names_main = landed
+            || match &fact {
+                Fact::Lander(a) => matches!(a.what, crate::lander::What::Status { .. }),
+                Fact::Refusal(r) => r.main.is_some(),
+                _ => false,
+            };
+        if rules || names_main {
+            let repo = if names_main {
                 self.save_main(hub, m).await?
+            } else {
+                None
             };
             // Release the landed task's reservations first so waiting
             // candidates see the newly available account on this event.
-            let closing = fact.task().cloned();
-            if let Some(task) = &closing {
+            if let Some(task) = &task {
                 let result = self.fold(hub, m, fact, task.clone(), None).await?;
                 if !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
-                self.route(hub, task, m.place.seq).await?;
+                if landed {
+                    self.route(hub, task, m.place.seq).await?;
+                }
             }
+            let closing = task.filter(|_| landed);
             for input in self.review_inputs(hub).await? {
                 if (closing.is_some() || repo.as_ref().is_none_or(|r| r == &input.task.repo))
                     && closing.as_ref() != Some(&input.task)
@@ -814,17 +846,8 @@ impl Dispatch {
                 Ok(None) => return Ok(Handled::Done),
                 Err(why) => return Ok(Handled::Refused(why.into())),
             }
-        } else if let Fact::Refusal(r) = &fact {
-            // A refusal answers an ask for a PR whose task was proved first.
-            match crate::pull::Observation::owner(hub, &r.repo, r.pr).await? {
-                None => return Ok(Handled::Done),
-                Some(task) if r.issue.is_some_and(|n| n != task.issue) => {
-                    return Ok(Handled::Refused("conflicting PR owner".into()));
-                }
-                Some(task) => (task, None),
-            }
-        } else if let Some(task) = fact.task() {
-            (task.clone(), None)
+        } else if let Some(task) = task {
+            (task, None)
         } else {
             return Ok(Handled::Done);
         };
@@ -883,8 +906,11 @@ impl Dispatch {
                 false
             }
             Fact::Refusal(refusal) => {
-                let after = row.review.visit().map_or(0, |(_, _, after)| after);
                 let refusal = refusal.bound(tuning.lander_text_bytes);
+                if let Some(land) = &mut row.routing.land {
+                    land.refused(&refusal);
+                }
+                let after = row.review.visit().map_or(0, |(_, _, after)| after);
                 row.refusals.record(&m.env.id, refusal, after);
                 false
             }
@@ -934,7 +960,22 @@ impl Dispatch {
                     completed
                 }
             }
+            Fact::Lander(a) => {
+                if let Some(land) = &mut row.routing.land {
+                    land.answered(&a);
+                }
+                false
+            }
+            Fact::Recheck(_) => {
+                if let Some(land) = &mut row.routing.land {
+                    land.rechecked(&m.env.id);
+                }
+                false
+            }
             Fact::Closed(task) => {
+                if let Some(land) = &mut row.routing.land {
+                    land.ended(m);
+                }
                 row.review.close(trigger);
                 journal.reservations.retain(|(w, _)| w.task != task);
                 journal.reserved_asks.retain(|r| r.worker.task != task);
@@ -992,7 +1033,7 @@ impl Dispatch {
                 changed = true;
                 false
             }
-            Fact::Main | Fact::Rules | Fact::Other => return Ok(Handled::Done),
+            Fact::Rules | Fact::Other => return Ok(Handled::Done),
         };
         if attempt {
             self.admit(hub, &mut journal, trigger, previous_class)

@@ -37,6 +37,8 @@ pub struct Tuning {
     pub sendback_evidence_bytes: usize,
     /// Bytes kept of the text that comes with a lander's answer.
     pub lander_text_bytes: usize,
+    /// Seconds that one land request waits for the lander's reply.
+    pub land_ask_seconds: usize,
 }
 
 impl Default for Tuning {
@@ -52,6 +54,7 @@ impl Default for Tuning {
             policy_error_bytes: 512,
             sendback_evidence_bytes: 16_384,
             lander_text_bytes: 1024,
+            land_ask_seconds: 30,
         }
     }
 }
@@ -62,7 +65,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 10] = [
+const KEYS: [Key; 11] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -113,6 +116,11 @@ const KEYS: [Key; 10] = [
         name: "lander_text_bytes",
         range: 64..=16_384,
         slot: |t| &mut t.lander_text_bytes,
+    },
+    Key {
+        name: "land_ask_seconds",
+        range: 1..=3600,
+        slot: |t| &mut t.land_ask_seconds,
     },
 ];
 
@@ -252,7 +260,8 @@ mod tests {
                     round_evidence_bytes = 400\nescalation_bytes = 2048\n\
                     review_value_bytes = 300\nreview_reason_bytes = 700\n\
                     policy_id_bytes = 90\npolicy_error_bytes = 600\n\
-                    sendback_evidence_bytes = 4096\nlander_text_bytes = 200";
+                    sendback_evidence_bytes = 4096\nlander_text_bytes = 200\n\
+                    land_ask_seconds = 45";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
@@ -265,6 +274,7 @@ mod tests {
             policy_error_bytes: 600,
             sendback_evidence_bytes: 4096,
             lander_text_bytes: 200,
+            land_ask_seconds: 45,
         };
         assert_eq!(t, first);
 
@@ -273,7 +283,8 @@ mod tests {
                      round_evidence_bytes = 1201\nescalation_bytes = 512\n\
                      review_value_bytes = 15\nreview_reason_bytes = 16385\n\
                      policy_id_bytes = 0\npolicy_error_bytes = 1.5\n\
-                     sendback_evidence_bytes = 65537\nlander_text_bytes = 63\nother = 1";
+                     sendback_evidence_bytes = 65537\nlander_text_bytes = 63\n\
+                     land_ask_seconds = 0\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
@@ -294,6 +305,7 @@ mod tests {
                 "policy_error_bytes is a float, not an integer from 16 to 16384",
                 "sendback_evidence_bytes is 65537, not an integer from 64 to 65536",
                 "lander_text_bytes is 63, not an integer from 64 to 16384",
+                "land_ask_seconds is 0, not an integer from 1 to 3600",
                 "unknown key other",
             ]
         );

@@ -12,13 +12,13 @@ use serde_json::{Value, json};
 
 pub(crate) enum Fact {
     Rules,
-    Main,
     Receipt(Task, Box<crate::proof::Seen>),
     Seat(Worker),
     Ready(Task),
     Pull(crate::pull::Observation),
     // The lander names the PR. Its task comes from the verified binding.
     Refusal(crate::refusal::Refusal),
+    Lander(crate::lander::Answer),
     Labelled(Task, Option<Complexity>),
     Closed(Task),
     Turn(Task),
@@ -27,6 +27,8 @@ pub(crate) enum Fact {
     ReceiptConflict(Task, bool, Vec<(u64, String)>),
     // The task timeline caught up with a parked row (wake.rs).
     Wake(Task),
+    // Every event before this marker for a land ask is folded (landing.rs).
+    Recheck(Task),
     Done(Worker, String),
     Other,
 }
@@ -40,10 +42,11 @@ impl Fact {
             | Self::Turn(t)
             | Self::WriterConflict(t)
             | Self::ReceiptConflict(t, _, _)
-            | Self::Wake(t) => Some(t),
+            | Self::Wake(t)
+            | Self::Recheck(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
-            Self::Rules | Self::Main | Self::Other | Self::Pull(_) | Self::Refusal(_) => None,
+            Self::Rules | Self::Other | Self::Pull(_) | Self::Refusal(_) | Self::Lander(_) => None,
         }
     }
 }
@@ -214,23 +217,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             Ok(Fact::Rules)
         }
-        ("evt.lander.status", 1) => {
-            let a = about()?;
-            ensure!(
-                crate::schema::accepts("evt.lander.status.v1", b)
-                    && m.env.sender == "lander"
-                    && a.repo.as_deref() == b["repo"].as_str()
-                    && a.repo.is_some()
-                    && a.pr == b["pr"].as_u64()
-                    && a.pr.is_some()
-                    && a.head.as_deref() == b["head"].as_str(),
-                "invalid lander status"
-            );
-            ensure!(
-                b["main"].is_null() || b["main"].as_str().is_some_and(commit),
-                "invalid main"
-            );
-            Ok(Fact::Main)
+        ("evt.lander.status" | "evt.lander.override" | "evt.watcher.stall", 1) => {
+            Ok(crate::lander::read(m)?.map_or(Fact::Other, Fact::Lander))
         }
         ("evt.lander.refused", 1) => Ok(Fact::Refusal(crate::refusal::Refusal::read(m)?)),
         ("evt.roles.receipt" | "evt.roles.signoff", 2) => {
@@ -422,6 +410,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             if b["rule"] == crate::wake::RULE && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
+            } else if b["rule"] == crate::RECHECK {
+                Ok(Fact::Recheck(task(about()?.issue)?))
             } else {
                 Ok(Fact::Other)
             }
