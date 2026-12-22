@@ -747,3 +747,48 @@ async fn figures_change_while_the_row_that_shows_them_cannot_be_written() {
     assert_eq!((pool(&row), &row["refused"]), (json!(32), &Value::Null));
     follow.abort();
 }
+
+/// hgl-ai#3311: the bucket of the rules is made again, so its revisions start again below
+/// the one in force. The figures there count after one retry, and each later change.
+#[tokio::test(start_paused = true)]
+async fn figures_are_followed_into_a_rules_bucket_made_again() {
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_pool_gib = Some(32);
+        r.step_reserve_gib = Some(0);
+    })
+    .await;
+    let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+    let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let memory = MemoryHub::new(Arc::new(Waits {
+        clock: clock.clone(),
+        armed,
+    }));
+    let h: Bus = Arc::new(memory.connect("builder"));
+    let rules = memory.connect("rules");
+    let name = "doc.rules.rules";
+    let kept = |n: u32| json!({"builder":{"step_peaks_kept":{"host-a":n}}});
+    let mut old = rules.doc_create(name, kept(60)).await.unwrap();
+    for n in 61..80 {
+        old = rules.doc_update(name, kept(n), old).await.unwrap();
+    }
+    let follow = site.worker.follow_resources(h.clone()).await;
+    let mut rows = h.doc_watch("doc.builder.resources.host-a").await.unwrap();
+    let mut next = async || {
+        let row = soon("the row", rows.next()).await.unwrap().unwrap().value;
+        let now = &row["in_force"];
+        let kept = now["figures"]["step_peaks_kept"].as_u64();
+        (kept.unwrap(), now["rules_revision"].as_u64())
+    };
+    assert_eq!(next().await, (79, Some(old.0)));
+
+    memory.remake_stream("KV_doc_rules");
+    let new = rules.doc_create(name, kept(200)).await.unwrap();
+    assert!(new < old);
+    let retry = soon("the retry", waits.recv()).await.unwrap();
+    assert_eq!(retry, chrono::Duration::seconds(30));
+    clock.advance(retry);
+    assert_eq!(next().await, (200, Some(new.0)));
+    let later = rules.doc_update(name, kept(300), new).await.unwrap();
+    assert_eq!(next().await, (300, Some(later.0)));
+    follow.abort();
+}
