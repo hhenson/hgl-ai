@@ -227,11 +227,6 @@ impl History {
         self.head.through
     }
 
-    /// When the EVT that this is a copy of was made.
-    pub fn made(&self) -> Time {
-        self.head.made
-    }
-
     pub fn missing(&self) -> &[(u64, u64)] {
         &self.head.missing
     }
@@ -286,6 +281,11 @@ impl History {
         }
         self.save_head(head).await?;
         Ok(false)
+    }
+
+    /// When the EVT that this is a copy of was made.
+    pub fn made(&self) -> Time {
+        self.head.made
     }
 
     async fn save_head(&mut self, head: Head) -> Result<()> {

@@ -470,8 +470,11 @@ async fn an_ask_lands_through_its_gate_on_jetstream() -> Result<()> {
     }
     let connect: Connect = Box::new(move |who| hubs[who].clone());
     let fleet = Fleet::new(connect, clock, Work::Pass).await?;
-    fleet.publish(&fleet.facts().await?).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    // The first status is judged by what was read before the ask.
+    running.wait(|s| s.handled.len() >= facts.len()).await;
     let mut events = fleet
         .hub("coordinator")
         .consume("landings", &["evt.lander.>".into()])
@@ -1359,7 +1362,8 @@ async fn nothing_lands_on_an_evt_made_again() -> Result<()> {
                 let filler = Draft::new("evt.forge.comment", json!({}));
                 fleet.hub("forge").publish(filler).await?;
             }
-            fleet.publish(std::slice::from_ref(&last)).await
+            let forge = fleet.hub(&last.env.sender);
+            forge.publish(jetstream::draft(&last)).await
         };
         if restarted {
             running.stop().await?;
