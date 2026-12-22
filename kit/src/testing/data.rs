@@ -35,8 +35,8 @@ pub fn sample_contracts() -> Vec<PathBuf> {
 fn root() -> PathBuf {
     static CHECKED: OnceLock<Vec<String>> = OnceLock::new();
     let root = hgl_ai_kit::testing::contract::root();
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
-    if checkout != Some(&root) {
+    // By where the program is, not by the path: a pack may be where the checkout was.
+    if hgl_ai_kit::testing::contract::pack().is_some() {
         let wrong = CHECKED.get_or_init(|| differences(&root));
         assert!(
             wrong.is_empty(),
