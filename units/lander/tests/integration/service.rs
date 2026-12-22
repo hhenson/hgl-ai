@@ -1565,16 +1565,31 @@ async fn a_writers_own_clean_receipt_answers_no_finding() -> Result<()> {
     Ok(())
 }
 
-/// The earlier clean receipt still fills the only stage (#3388).
+/// The earlier clean receipt still fills the only stage (#3388), and only a later one
+/// that the rule lets count answers the finding (#3508).
 #[tokio::test]
 async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> Result<()> {
-    for answered in [false, true] {
+    let counts = json!({"writer_family_counts":true});
+    let excluded = json!({"writer_family_counts":true,"family_not_in":["authors"]});
+    let (none, independent) = (None, Some(("gemini", "review-alt")));
+    let (own, own_elsewhere) = (Some(("gpt", "review")), Some(("gpt", "review-alt")));
+    for (stage, clean_by, answered) in [
+        (json!({}), none, false),
+        (json!({}), independent, true),
+        (excluded.clone(), own, false),
+        (excluded, independent, true),
+        (counts.clone(), own, true),
+        // The rule has no stage of this role.
+        (counts, own_elsewhere, false),
+    ] {
         let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
         let rules = fleet.hub("rules");
         let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
-        rules
-            .doc_update("doc.rules.rules", earlier_credit_rules()?, old)
-            .await?;
+        let mut doc = earlier_credit_rules()?;
+        for (key, value) in stage.as_object().unwrap() {
+            doc["review"]["rule"][0]["path"][0]["stage"][0][key] = value.clone();
+        }
+        rules.doc_update("doc.rules.rules", doc, old).await?;
         let facts = fleet.facts().await?;
         fleet.publish(&facts).await?;
         let (lander, running) = fleet.start(fleet.site()).await?;
@@ -1590,8 +1605,16 @@ async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> 
         let clean = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
         let clean = clean.unwrap();
         let mut later = vec![second_review(clean, "finding", 21, "findings")?];
-        if answered {
-            later.push(second_review(clean, "fresh-clean", 22, "clean")?);
+        if let Some((family, role)) = clean_by {
+            let mut fresh = second_review(clean, "fresh-clean", 22, "clean")?;
+            if family == "gpt" {
+                fresh.env.model = Some("gpt-writer".into());
+                fresh.body["model"] = json!("gpt-writer");
+                fresh.body["family"] = json!(family);
+            }
+            fresh.body["reviewer"]["role"] = json!(role);
+            fresh.env.seat_parts = Some(serde_json::from_value(fresh.body["reviewer"].clone())?);
+            later.push(fresh);
         }
         fleet.publish(&later).await?;
         let gate = fleet.gates.lock().unwrap()[0].clone();
@@ -1601,7 +1624,8 @@ async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> 
         answer_gate(&*builder, &*tester, Work::Pass, &gate, id, tree).await?;
         let over = |hub: &MemoryHub| ended(hub) || !stated(hub, LANDED).is_empty();
         until(&lander, &hub, over).await;
-        assert_eq!(stated(&hub, LANDED).len(), usize::from(answered));
+        let landed = stated(&hub, LANDED).len();
+        assert_eq!(landed, usize::from(answered), "{stage} {clean_by:?}");
         let refused = stated(&hub, REFUSED);
         if answered {
             assert!(refused.is_empty());

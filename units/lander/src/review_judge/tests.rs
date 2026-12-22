@@ -833,30 +833,27 @@ fn a_stage_counts_the_writers_family_only_where_it_says_so() {
     let judged = |a: &str, b: &str, change: &Change| {
         let doc = PolicyDoc::fixture(&text(a, b), 1);
         let j = judge(Ok(&doc), change, &receipts);
-        let said = (
-            j.lacks_another_family(Ok(&doc)),
-            j.counts_writer_family(Ok(&doc)),
-        );
-        (j, said)
+        let lacks = j.lacks_another_family(Ok(&doc));
+        (j, lacks)
     };
-    for (a, b, missing, said) in [
-        ("", "", "a missing", (true, false)),
-        (no, no, "a missing", (true, false)),
-        (yes, "", "b missing", (true, true)),
-        ("", yes, "a missing", (true, true)),
+    for (a, b, missing) in [
+        ("", "", "a missing"),
+        (no, no, "a missing"),
+        (yes, "", "b missing"),
+        ("", yes, "a missing"),
     ] {
-        let (j, was) = judged(a, b, &gpt_change());
+        let (j, lacks) = judged(a, b, &gpt_change());
         let l = j.to_string();
         assert!(l.contains(missing), "{l}");
         assert!(
             l.contains("reviewer family gpt is among writer families [gpt]"),
             "{l}"
         );
-        assert_eq!(was, said, "{l}");
+        assert!(lacks, "{l}");
         assert!(judged(a, b, &claude_change()).0.holds());
     }
-    let (j, said) = judged(yes, yes, &gpt_change());
-    assert_eq!(said, (false, true));
+    let (j, lacks) = judged(yes, yes, &gpt_change());
+    assert!(!lacks);
     let Outcome::Holds { stages, .. } = &j.outcome else {
         panic!("{j}");
     };
@@ -866,9 +863,9 @@ fn a_stage_counts_the_writers_family_only_where_it_says_so() {
     // What the document excludes besides stays excluded, and the miss is not for
     // the writer's family alone.
     let named = format!("{yes}\nfamily_not_in = [\"authors\"]");
-    let (j, said) = judged(&named, yes, &gpt_change());
+    let (j, lacks) = judged(&named, yes, &gpt_change());
     assert!(j.to_string().contains("family gpt is among authors"), "{j}");
-    assert_eq!(said, (false, true));
+    assert!(!lacks);
 
     // Without known authors no receipt is proved to be of another family.
     let unread = Change {
@@ -881,4 +878,54 @@ fn a_stage_counts_the_writers_family_only_where_it_says_so() {
         "{j}"
     );
     assert!(judged(yes, yes, &unread).0.holds());
+}
+
+/// #3508: one stage that counts a writer's family says nothing of another reviewer.
+#[test]
+fn a_writer_counts_only_in_a_role_that_the_rule_judged_opens_to_it() {
+    let yes = "writer_family_counts = true\n";
+    let with = |more: &str| format!("{yes}{more}\n");
+    let (first, last) = ("worker.review.demo.12", "worker.review-b.demo.12");
+    let authors = with("family_not_in = [\"authors\"]");
+    let contributors = with("family_not_in = [\"contributors\"]");
+    let signers = with("family_not_in = [\"signers\"]");
+    let model = with("reviewer = { model = [\"gpt-6.2-*\"] }");
+    let astra = with("reviewer = { model = [\"*-astra\"] }");
+    let family = with("reviewer = { family = [\"gemini\"] }");
+    let effort = with("reviewer = { effort = [\"high\"] }");
+    for (a, b, seat, counts) in [
+        ("", "", first, false),
+        (yes, "", first, true),
+        (yes, "", last, false),
+        ("", yes, first, false),
+        ("", yes, last, true),
+        (&authors, yes, first, false),
+        (&authors, yes, last, true),
+        (&contributors, yes, first, false),
+        (&signers, "", first, true),
+        (&model, "", first, true),
+        (&astra, yes, first, false),
+        (&family, yes, first, false),
+        (&effort, "", first, true),
+        // No stage has these roles, and a stage's own id is not the first one's role.
+        (yes, yes, "worker.review-a.demo.12", false),
+        (yes, yes, "worker.review-alt.demo.12", false),
+        (yes, yes, "r3", false),
+        (yes, yes, "", false),
+    ] {
+        // The rule that does not match opens every stage.
+        let text = format!(
+            "[[rule]]\nid = \"other\"\nwhen = {{ repo = [\"other\"] }}\n[[rule.path]]\nid = \"p\"\n\
+             [[rule.path.stage]]\nid = \"a\"\nproof = [\"bridge\"]\nmain = \"any\"\n{yes}\
+             [[rule.path.stage]]\nid = \"b\"\nproof = [\"bridge\"]\nmain = \"any\"\n{yes}\
+             [[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n\
+             [[rule.path.stage]]\nid = \"a\"\nproof = [\"bridge\"]\nmain = \"any\"\n{a}\
+             [[rule.path.stage]]\nid = \"b\"\nproof = [\"bridge\"]\nmain = \"any\"\n{b}"
+        );
+        let doc = PolicyDoc::fixture(&text, 1);
+        let r = sol(3, seat);
+        let j = judge(Ok(&doc), &gpt_change(), &[]);
+        assert_eq!(j.counts_writer(Ok(&doc), &r), counts, "{seat}: {a} / {b}");
+        assert!(!j.counts_writer(Err("unread"), &r));
+    }
 }

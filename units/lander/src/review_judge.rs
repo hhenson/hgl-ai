@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+use hgl_ai_kit::Seat;
 use serde::{Deserialize, Serialize};
 
 use crate::redact::single_line;
@@ -101,17 +102,21 @@ impl Judgement {
         })
     }
 
-    /// Whether some stage of the rule judged counts the families that wrote the change.
-    pub(crate) fn counts_writer_family(&self, policy: Result<&PolicyDoc, &str>) -> bool {
+    /// Whether the rule judged lets the reviewer of `r` review a change that its own
+    /// family wrote. A stage that counts one such review says nothing of the others.
+    pub(crate) fn counts_writer(&self, policy: Result<&PolicyDoc, &str>, r: &Receipt) -> bool {
         let (Outcome::Holds { rule, .. }
         | Outcome::Stage { rule, .. }
         | Outcome::SearchLimit { rule, .. }) = &self.outcome
         else {
             return false;
         };
+        let Ok(Seat::Worker { role, .. }) = Seat::from_key(&r.seat) else {
+            return false;
+        };
         policy
             .and_then(PolicyDoc::rows)
-            .is_ok_and(|p| p.stages(rule).any(|(_, s)| s.writer_family_counts))
+            .is_ok_and(|p| p.writer_reviews(rule, &role, &r.family, &r.model))
     }
 }
 
