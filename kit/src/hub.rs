@@ -1434,13 +1434,10 @@ mod tests {
     /// `envelope.v1`'s examples: each `ok` one is read, and no `bad` one.
     #[test]
     fn an_envelope_that_envelope_v1_refuses_is_not_read() {
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/common/envelope.v1.examples"
-        );
+        let dir = crate::testing::data::contracts().join("common/envelope.v1.examples");
         let mut seen = 0;
         for (kind, good) in [("ok", true), ("bad", false)] {
-            for entry in std::fs::read_dir(format!("{dir}/{kind}")).unwrap() {
+            for entry in std::fs::read_dir(dir.join(kind)).unwrap() {
                 let path = entry.unwrap().path();
                 let env: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                 let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));

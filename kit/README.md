@@ -85,6 +85,23 @@ the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step. The player runs a named or passed example
 under the destination identity and checks its reply.
 
+## Tests from a pack
+
+The kit's test programs run from a pack with no checkout, which may be read-only:
+
+| In the pack | |
+| --- | --- |
+| `tests/<program>` | `hgl_ai_kit`, `contracts`, `harness`, `sample_unit`; with the feature `integration` also `nats` and `proc`, and more tests in `hgl_ai_kit`. The contracts alone need `contracts`. |
+| `contracts/` | The tree's, whole. |
+| `kit/tests/fixtures/`, `kit/tests/sample_unit/unit.toml` | At those paths, for each program but `proc`, which reads none of the data. |
+
+A program in a directory `tests` reads the pack around it, and never the checkout that
+built it. It refuses a pack in which a JSON or TOML file of these is missing, changed since
+the build or not of it, by name. `build.rs` lists them for the test programs; no unit has
+the list. Of the host the tests need `nats-server` on `PATH` for the feature
+`integration`, `sh` and the common tools (`setsid` on Linux), and a temporary directory
+(`TMPDIR`) to write to.
+
 ## Leases
 
 `lock_acquire(hub, name, holder, ttl)` takes one document. It starts as an

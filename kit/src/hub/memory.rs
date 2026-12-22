@@ -1855,11 +1855,8 @@ mod tests {
     }
 
     fn example(name: &str) -> Value {
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/common/file.hub.v1.examples/ok"
-        );
-        let text = std::fs::read_to_string(format!("{dir}/{name}.json")).unwrap();
+        let dir = crate::testing::data::contracts().join("common/file.hub.v1.examples/ok");
+        let text = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
         serde_json::from_str(&text).unwrap()
     }
 

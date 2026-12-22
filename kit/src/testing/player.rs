@@ -1127,8 +1127,7 @@ mod tests {
     fn a_units_ways_out_are_its_override_request() {
         let kind = KindOf::Exact("req.marker.override".into());
         assert_eq!(message_of("override.marker.v1"), Some((kind, 1)));
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
-        let roots = [crate::testing::contract::common(), PathBuf::from(fixtures)];
+        let roots = crate::testing::data::sample_contracts();
         let mut player = Player::new(&roots).unwrap();
         assert_eq!(
             player.subject_of("override.marker.v1").unwrap(),
@@ -1159,8 +1158,7 @@ mod tests {
     /// two requests, and neither is late.
     #[test]
     fn a_bad_request_is_given_fresh_where_its_id_and_until_are_not_what_it_breaks() {
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
-        let roots = [crate::testing::contract::common(), PathBuf::from(fixtures)];
+        let roots = crate::testing::data::sample_contracts();
         let mut player = Player::new(&roots).unwrap();
         let (_, bad) = player.contracts.examples("override.marker.v1").unwrap();
         let shared: Vec<&Example> = bad

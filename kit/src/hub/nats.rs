@@ -1651,8 +1651,7 @@ mod tests {
     #[tokio::test]
     async fn a_watch_skips_a_raw_kv_delete_but_reports_a_document_purge() {
         use crate::testing::layout::{LaidOut, Layout};
-        let layout =
-            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["state"]).await;
         let hub = server
             .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
@@ -1674,8 +1673,7 @@ mod tests {
     #[tokio::test]
     async fn inbox_handles_disappearance_and_replacement_after_inspection() {
         use crate::testing::layout::{LaidOut, Layout};
-        let layout =
-            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["bridge.host-a"]).await;
         let hub = server
             .connect("bridge.host-a", Arc::new(crate::ScriptedClock::at_epoch()))
@@ -1730,8 +1728,7 @@ mod tests {
     #[tokio::test]
     async fn inbox_reopen_rechecks_the_current_durable() {
         use crate::testing::layout::{LaidOut, Layout};
-        let layout =
-            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["bridge.host-a"]).await;
         let hub = server
             .connect("bridge.host-a", Arc::new(crate::ScriptedClock::at_epoch()))

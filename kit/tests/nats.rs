@@ -6,10 +6,11 @@
 
 #![cfg(feature = "integration")]
 
+#[path = "../src/testing/data.rs"]
+mod data;
 #[path = "sample_unit/sample.rs"]
 mod sample;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -495,8 +496,7 @@ async fn deliveries_and_replies_as_the_hub_in_memory_has_them() {
 /// and the hub refuses what the layout does not grant.
 #[tokio::test]
 async fn a_publish_that_the_layout_does_not_grant_is_refused() {
-    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts");
-    let layout = Layout::read(&contracts).expect("the tree's layout");
+    let layout = Layout::read(&data::contracts()).expect("the tree's layout");
     let mut ids: Vec<String> = layout
         .units
         .iter()

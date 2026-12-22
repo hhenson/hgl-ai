@@ -18,10 +18,24 @@ use crate::testing::hub_process::OwnedDir;
 use crate::testing::player::{Answering, Contracts, Player, UnitToml, split_version};
 use crate::way::{Reply, SKIP, State, UNSKIP};
 
-/// `contracts/common/` of the checkout: the shapes every unit reads (`envelope.v1`,
+/// The directory that holds `contracts/` and `kit/`: that of the pack, for a test program
+/// that runs from the pack's `tests/`; else the checkout that built it. A pack never falls
+/// back to the checkout.
+pub fn root() -> PathBuf {
+    root_of(&std::env::current_exe().expect("the path of this program"))
+}
+
+fn root_of(program: &Path) -> PathBuf {
+    let dir = program.parent().filter(|d| d.ends_with("tests"));
+    let kit = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = dir.unwrap_or(kit).parent();
+    root.expect("a directory above it").to_owned()
+}
+
+/// `contracts/common/` of [`root`]: the shapes every unit reads (`envelope.v1`,
 /// `reply.v1`, `health.v1`, ...). A test that has contracts of its own lists them beside it.
 pub fn common() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts/common")
+    root().join("contracts/common")
 }
 
 /// What a contract test played and found. Empty findings: it passed.
@@ -742,8 +756,16 @@ mod tests {
     use crate::service::{Service, Unit};
 
     fn roots() -> Vec<PathBuf> {
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
-        vec![common(), PathBuf::from(fixtures)]
+        crate::testing::data::sample_contracts()
+    }
+
+    #[test]
+    fn a_program_of_a_pack_reads_the_pack() {
+        assert_eq!(root_of(Path::new("/p/tests/kit")), Path::new("/p"));
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for built in ["/t/debug/deps/kit-1", "/t/debug/kit"] {
+            assert_eq!(root_of(Path::new(built)), checkout);
+        }
     }
 
     #[test]

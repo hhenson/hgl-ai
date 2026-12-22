@@ -12,17 +12,13 @@ use hgl_ai_kit::{
 };
 use serde_json::json;
 
+#[path = "../src/testing/data.rs"]
+mod data;
+
 hgl_ai_kit::command_player_test!();
 
-fn manifest() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn contracts() -> Vec<PathBuf> {
-    vec![
-        contract::common(),
-        manifest().join("tests/fixtures/contracts"),
-    ]
+    data::sample_contracts()
 }
 
 /// A `unit.toml` in a directory of its own, which goes when the test is done with it.
@@ -818,7 +814,7 @@ impl Command for Seat {
 #[test]
 fn seat_plays_every_complete_example_and_finds_only_bad_inputs_on_success() {
     use hgl_ai_kit::testing::player::Contracts;
-    let roots = [manifest().join("../contracts")];
+    let roots = [data::contracts()];
     let contracts = Contracts::open(&roots).unwrap();
     let ids: Vec<_> = contracts
         .ids()
