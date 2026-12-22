@@ -331,9 +331,11 @@ impl Queue {
         json!({"repo":self.repo,"asks":self.display_order()})
     }
 
-    /// Whether this request was taken, even if its entry has left since.
-    pub fn accepted(&self, request: &str) -> bool {
-        self.accepted.contains_key(request)
+    /// Whether this very request was taken, even if its entry has left since.
+    pub fn accepted(&self, m: &Message) -> bool {
+        self.accepted
+            .get(&m.env.id)
+            .is_some_and(|a| a.fixed == m.env.fixed() && a.body == m.body)
     }
 
     /// The entry whose push is not settled yet.
@@ -426,11 +428,16 @@ impl Queue {
             .context("queue entry changed")
     }
 
-    /// A refused entry leaves the queue. A push must be settled first.
-    pub fn refuse(&mut self, expected: &LandAsk) -> Result<()> {
+    /// Whether this entry can be refused. A push must be settled first.
+    pub fn refusable(&self, expected: &LandAsk) -> Result<()> {
         ensure!(!expected.under_way, "settle the pending push first");
-        let i = self.position(expected)?;
-        self.asks.remove(i);
+        self.position(expected).map(drop)
+    }
+
+    /// A refused entry leaves the queue.
+    pub fn refuse(&mut self, expected: &LandAsk) -> Result<()> {
+        self.refusable(expected)?;
+        self.asks.retain(|a| a != expected);
         Ok(())
     }
 

@@ -49,6 +49,7 @@ pub struct Gate<'a> {
     /// The revision of the staged merge's `tests.toml`.
     pub test_recipe: u64,
     pub originals: &'a [&'a Message],
+    /// The EVT place that began the head's current visit.
     pub after: u64,
 }
 
@@ -79,6 +80,8 @@ impl Gate<'_> {
             self.unit,
             platform,
             after,
+            // A head that returns needs work of its own.
+            &self.after.to_string(),
         ]
         .join("\0");
         let digest = format!("{:x}", Sha256::digest(key));
@@ -186,7 +189,7 @@ impl Gate<'_> {
                 return Ok(State::Open(Box::new(request)));
             };
             ensure!(stated(b) == platform, "a gate built on another platform");
-            if replaced(hub, "doc.builder.build", &id).await? {
+            if any_replaced(&records(hub, BUILD, &id).await?) {
                 after = id;
                 continue;
             }
@@ -199,7 +202,7 @@ impl Gate<'_> {
                 .last()
             {
                 let run = v["id"].as_str().context("a verdict names no run")?;
-                if replaced(hub, "doc.tester.run", run).await? {
+                if run_replaced(hub, run).await? {
                     after = id;
                     continue;
                 }
@@ -219,10 +222,46 @@ impl Gate<'_> {
     }
 }
 
-async fn replaced(hub: &dyn Hub, kind: &str, id: &str) -> Result<bool> {
+const BUILD: &str = "doc.builder.build";
+const RUN: &str = "doc.tester.run";
+
+async fn record(hub: &dyn Hub, kind: &str, id: &str) -> Result<Value> {
     let doc = hub.doc_get(&format!("{kind}.{id}")).await?;
-    let doc = doc.with_context(|| format!("missing work record {id}"))?;
-    Ok(!doc.value["replaced"].is_null())
+    Ok(doc
+        .with_context(|| format!("missing work record {id}"))?
+        .value)
+}
+
+/// The records behind one statement: its own, and that of the work it names
+/// as reused.
+async fn records(hub: &dyn Hub, kind: &str, id: &str) -> Result<Vec<Value>> {
+    let own = record(hub, kind, id).await?;
+    let from = own["reused"]["from"].as_str().map(str::to_owned);
+    let mut all = vec![own];
+    if let Some(from) = from {
+        all.push(record(hub, kind, &from).await?);
+    }
+    Ok(all)
+}
+
+fn any_replaced(records: &[Value]) -> bool {
+    records.iter().any(|r| !r["replaced"].is_null())
+}
+
+/// As the judge follows it (builds.rs `verdict_state`): reused tests also
+/// rest on the build that they ran on.
+async fn run_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
+    let runs = records(hub, RUN, id).await?;
+    if any_replaced(&runs) {
+        return Ok(true);
+    }
+    for run in &runs {
+        let build = run["build"].as_str().context("a run names no build")?;
+        if any_replaced(&records(hub, BUILD, build).await?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn failed(what: &str, platform: &str, id: &str) -> anyhow::Error {
@@ -287,18 +326,19 @@ mod tests {
             tree: "c".repeat(40),
             merge: "d".repeat(40),
         };
-        let gate = |main: &str, platform: &str, after: &str| {
+        let gate_in = |visit: u64, main: &str, platform: &str, after: &str| {
             Gate {
                 ask: &ask,
                 staged: &staged(main),
                 unit: "tree",
                 test_recipe: 1,
                 originals: &[],
-                after: 0,
+                after: visit,
             }
             .request(platform, after)
             .unwrap()
         };
+        let gate = |main: &str, platform: &str, after: &str| gate_in(3, main, platform, after);
         let first = gate("b", "macos-arm64", "");
         assert!(crate::schema::accepts("req.builder.run.v2", &first.body));
         assert_eq!(first.body["arch"], "aarch64");
@@ -309,6 +349,7 @@ mod tests {
             gate("e", "macos-arm64", ""),
             gate("b", "linux-x86_64", ""),
             gate("b", "macos-arm64", "19700101-000000-aaaaaa"),
+            gate_in(9, "b", "macos-arm64", ""),
         ] {
             assert_ne!(other.id, first.id);
             assert_ne!(other.body["id"], first.body["id"]);

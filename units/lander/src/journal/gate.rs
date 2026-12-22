@@ -48,18 +48,18 @@ pub(super) struct Decision {
     questions: Questions,
 }
 
-async fn judged(hub: &dyn Hub, facts: &Checked<'_>) -> Result<(Judgement, PolicyDoc)> {
-    let policy = PolicyDoc::read(hub).await;
-    let review = facts.require_review(judge(
+fn judged(policy: &Result<PolicyDoc, String>, facts: &Checked<'_>) -> Result<Judgement> {
+    facts.require_review(judge(
         policy.as_ref().map_err(String::as_str),
         &facts.change,
         &facts.receipts,
-    ))?;
-    Ok((review, policy.map_err(anyhow::Error::msg)?))
+    ))
 }
 
 async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<(Judgement, PolicyDoc)> {
-    let (review, rules) = judged(hub, facts).await?;
+    let policy = PolicyDoc::read(hub).await;
+    let review = judged(&policy, facts)?;
+    let rules = policy.map_err(anyhow::Error::msg)?;
     require_unfrozen(&rules, facts.target.repo, hub.clock().now())?;
     Ok((review, rules))
 }
@@ -240,23 +240,25 @@ impl Gate<'_> {
         let after = labels.after;
         let facts = self.facts(remote, target, &originals, after, &file).await;
         let facts = st.take(2, facts);
+        let policy = PolicyDoc::read(hub).await;
         let mut review = None;
         if let Some(facts) = &facts {
-            review = st.take(2, judged(hub, facts).await);
-            match &review {
-                Some((_, rules)) => {
-                    let now = hub.clock().now();
-                    st.take(7, require_unfrozen(rules, target.repo, now));
-                }
-                None => {
-                    if let Some(at) = facts.unanswered_finding() {
-                        let why = format!("review findings at EVT {at}");
-                        let e = ends(Status::Fails, "findings", "BLOCKED", why);
-                        st.take::<()>(4, Err(e));
-                    }
-                }
+            review = st.take(2, judged(&policy, facts));
+            if review.is_none()
+                && let Some(at) = facts.unanswered_finding()
+            {
+                let why = format!("review findings at EVT {at}");
+                let e = ends(Status::Fails, "findings", "BLOCKED", why);
+                st.take::<()>(4, Err(e));
             }
         }
+        // Whatever the review lacks, a freeze is shown beside it.
+        let now = hub.clock().now();
+        let unfrozen = match &policy {
+            Ok(rules) => require_unfrozen(rules, target.repo, now),
+            Err(why) => Err(anyhow::anyhow!("holds unread: {why}")),
+        };
+        st.take(7, unfrozen);
         let gate = self
             .passes(hub, target, staged, &originals, after, &file)
             .await;
@@ -300,7 +302,7 @@ impl Gate<'_> {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
         st.take(6, remote.receiver(ask.pr).map(drop));
-        let (Some(facts), Some((review, _)), Some((platforms, passes)), Some(questions), None) =
+        let (Some(facts), Some(review), Some((platforms, passes)), Some(questions), None) =
             (facts, review, gate, questions, &st.first)
         else {
             return (st, None);

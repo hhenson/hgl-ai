@@ -407,10 +407,13 @@ impl<'a> Checked<'a> {
         )
     }
 
-    /// The last finding at this head that no later clean review answers.
+    /// The last finding at this head that no later clean review answers. A
+    /// receipt that can earn no credit answers nothing.
     pub(crate) fn unanswered_finding(&self) -> Option<u64> {
         let last = (*self.change.last_finding.known().ok()?)?;
-        let answered = |r: &Receipt| r.verdict == "clean" && r.seq > last;
+        let answered = |r: &Receipt| {
+            r.verdict == "clean" && r.seq > last && matches!(r.proof, ProofFact::Proven { .. })
+        };
         (!self.receipts.iter().any(answered)).then_some(last)
     }
 

@@ -3,7 +3,7 @@
 use crate::{
     evidence::WriterConflict, git::full_head, journal::GateUnit, queue::LandAsk, redact::redact,
 };
-use hgl_ai_kit::{Draft, clock::utc_stamp};
+use hgl_ai_kit::clock::utc_stamp;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,6 +44,12 @@ pub struct Unmet {
     status: Status,
     end: Option<End>,
     why: String,
+}
+
+impl Unmet {
+    pub(crate) fn is_end(&self) -> bool {
+        self.end.is_some()
+    }
 }
 
 impl std::fmt::Display for Unmet {
@@ -261,7 +267,8 @@ pub fn refused_id(request: &str) -> String {
     format!("refused-{}", &digest[..24])
 }
 
-pub fn refused(ask: &LandAsk, end: End, why: &str, main: Option<&str>) -> Draft {
+/// `evt.lander.refused.v1`, its body.
+pub fn refused(ask: &LandAsk, end: End, why: &str, main: Option<&str>) -> Value {
     let mut body = json!({
         "failure":end.failure,
         "kind":end.kind,
@@ -272,7 +279,5 @@ pub fn refused(ask: &LandAsk, end: End, why: &str, main: Option<&str>) -> Draft 
     if let Some(main) = main {
         body["main"] = json!(main);
     }
-    Draft::new("evt.lander.refused", body)
-        .id(refused_id(&ask.request))
-        .about(ask.about())
+    body
 }

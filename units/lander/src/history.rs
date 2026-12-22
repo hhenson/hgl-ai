@@ -78,8 +78,11 @@ struct Head {
     through: u64,
     /// Places passed without a delivery, as inclusive ranges.
     missing: Vec<(u64, u64)>,
-    /// The page that takes the next fact.
-    page: u64,
+    /// Every page, by its own id. The last one takes the next fact. A page
+    /// that no head names was written by a reader that lost.
+    pages: Vec<String>,
+    /// How many facts the pages hold together. Fewer read back is a loss.
+    facts: u64,
 }
 
 impl Head {
@@ -117,7 +120,8 @@ fn row(m: &Message) -> Value {
 
 impl History {
     /// A page is written before the head that counts it. A row the head does
-    /// not count yet is delivered again.
+    /// not count yet is delivered again. A counted one that is gone is an
+    /// error: its place would read as passed.
     pub async fn load(hub: Arc<dyn Hub>) -> Result<Self> {
         let (head, head_revision) = match hub.doc_get(HEAD).await? {
             Some(doc) => (
@@ -134,11 +138,9 @@ impl History {
             page: Vec::new(),
             facts: BTreeMap::new(),
         };
-        for n in 0..=history.head.page {
-            let Some(doc) = hub.doc_get(&format!("{PAGES}{n}")).await? else {
-                ensure!(n == history.head.page, "missing evidence page {n}");
-                continue;
-            };
+        for id in &history.head.pages {
+            let doc = hub.doc_get(&format!("{PAGES}{id}")).await?;
+            let doc = doc.with_context(|| format!("lost evidence page {id}"))?;
             let rows = doc.value["facts"]
                 .as_array()
                 .context("invalid evidence page")?
@@ -156,11 +158,15 @@ impl History {
                     "conflicting evidence at EVT {seq}"
                 );
             }
-            if n == history.head.page {
-                history.page_revision = Some(doc.revision);
-                history.page = rows;
-            }
+            history.page_revision = Some(doc.revision);
+            history.page = rows;
         }
+        ensure!(
+            history.facts.len() as u64 == history.head.facts,
+            "lost evidence: {} of {} facts",
+            history.facts.len(),
+            history.head.facts
+        );
         Ok(history)
     }
 
@@ -200,38 +206,28 @@ impl History {
             rows.retain(|r| r["seq"] != seq);
             rows.push(row(m));
             let mut value = json!({"facts": rows});
-            if rows.len() > 1 && serde_json::to_vec(&value)?.len() > page_bytes {
-                head.page += 1;
+            let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= page_bytes;
+            let mut revision = self.page_revision;
+            if head.pages.is_empty() || !fits {
+                // Under a new id, so that two readers never write one page
+                // from different heads. The head decides whose counts.
+                head.pages.push(hub::new_id());
                 rows = vec![row(m)];
                 value = json!({"facts": rows});
+                revision = None;
             }
-            let name = format!("{PAGES}{}", head.page);
-            let revision = if head.page == self.head.page {
-                self.page_revision
-            } else {
-                // Left by an interruption before the head named it.
-                self.hub.doc_get(&name).await?.map(|d| d.revision)
-            };
+            head.facts += 1;
+            let id = head.pages.last().expect("page");
+            let name = format!("{PAGES}{id}");
             let written = write(self.hub.as_ref(), &name, value, revision).await?;
-            // Only now: the head can still fail and the row be taken again.
-            if head.page == self.head.page {
-                self.page_revision = Some(written);
-                self.page = rows;
-            } else {
-                let saved = self.save_head(head).await;
-                if saved.is_ok() {
-                    self.page_revision = Some(written);
-                    self.page = rows;
-                    self.facts.insert(seq, m.clone());
-                }
-                return saved.map(|()| true);
-            }
+            self.save_head(head).await?;
+            self.page_revision = Some(written);
+            self.page = rows;
+            self.facts.insert(seq, m.clone());
+            return Ok(true);
         }
         self.save_head(head).await?;
-        if fact {
-            self.facts.insert(seq, m.clone());
-        }
-        Ok(fact)
+        Ok(false)
     }
 
     async fn save_head(&mut self, head: Head) -> Result<()> {

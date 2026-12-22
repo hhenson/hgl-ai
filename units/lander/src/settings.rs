@@ -51,6 +51,10 @@ fn secret(path: &Path) -> Result<String> {
 pub struct Figures {
     /// How long the dispatch lease outlives a lander that stops.
     pub lease_seconds: u32,
+    /// How often an idle lander refreshes the lease within that time.
+    pub lease_refreshes: u32,
+    /// How often an ask is tried again under a new lease.
+    pub lease_retries: u32,
     /// The wait after a failed read or push.
     pub retry_seconds: u32,
     /// The longest wait between two looks at an open ask.
@@ -67,6 +71,8 @@ impl Default for Figures {
     fn default() -> Self {
         Self {
             lease_seconds: 120,
+            lease_refreshes: 3,
+            lease_retries: 1,
             retry_seconds: 30,
             recheck_seconds: 60,
             ask_seconds: 30,
@@ -88,17 +94,24 @@ impl Figures {
             ensure!(value > 0, "{name} is zero");
         }
         ensure!(
-            (1..=hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 2).contains(&self.page_bytes),
-            "page_bytes is zero or above half a document"
+            (2..=self.lease_seconds.max(2)).contains(&self.lease_refreshes),
+            "lease_refreshes is below 2 or above lease_seconds"
+        );
+        // The hub's own limit, not a choice of this unit.
+        ensure!(
+            (1..=hgl_ai_kit::hub::nats::MAX_DOC_BYTES).contains(&self.page_bytes),
+            "page_bytes is zero or above a hub document"
         );
         Ok(())
     }
 
     fn line(&self) -> String {
         format!(
-            "lease_seconds {}, retry_seconds {}, recheck_seconds {}, ask_seconds {}, \
-             git_seconds {}, page_bytes {}",
+            "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
+             recheck_seconds {}, ask_seconds {}, git_seconds {}, page_bytes {}",
             self.lease_seconds,
+            self.lease_refreshes,
+            self.lease_retries,
             self.retry_seconds,
             self.recheck_seconds,
             self.ask_seconds,
@@ -192,6 +205,8 @@ mod tests {
             "retry_seconds='x'",
             "retry=5",
             "page_bytes=0",
+            "page_bytes=100000000",
+            "lease_refreshes=1",
         ] {
             write(&format!("[lander.figures]\n{bad}\n"))?;
             assert_eq!(live.current().figures.retry_seconds, 7, "{bad}");

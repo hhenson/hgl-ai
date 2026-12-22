@@ -149,9 +149,12 @@ impl Remotes {
 
     pub async fn stage(&self, pr: u64, main: &str, head: &str, now: Time) -> Result<Staged> {
         ensure!(
-            pr > 0 && full_head(main) && full_head(head) && head != main,
+            pr > 0 && full_head(main) && full_head(head),
             "invalid target"
         );
+        if head == main {
+            return Err(blocked("already on main"));
+        }
         let at_main = self
             .ws
             .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
