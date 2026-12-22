@@ -686,7 +686,6 @@ mod tests {
         assert_eq!(Changed::default().check(), Ok(()));
     }
 
-    /// v2's `doctor::tests::lines`.
     #[test]
     fn health_names_the_process_that_answers() {
         let commit = "0123456789abcdef0123456789abcdef01234567";
@@ -710,6 +709,7 @@ mod tests {
         assert!(up.health("sample", &[]).get("running_commit").is_none());
     }
 
+    /// v2's `doctor::tests::lines`.
     #[test]
     fn lines() {
         assert_eq!(
