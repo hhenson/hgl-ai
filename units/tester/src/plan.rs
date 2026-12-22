@@ -129,14 +129,6 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         r["about"] = json!(a)
     }
     if crate::asker::from_bridge(&m.env.sender) {
-        ensure!(
-            m.env.role.is_some()
-                && m.env
-                    .about
-                    .as_ref()
-                    .is_some_and(|a| a.issue.is_some() && a.repo.is_some()),
-            "incomplete asker"
-        );
         match m.env.from_seat().context("missing seat")? {
             Seat::Control { name } => r["notify"] = name.into(),
             parts => r["notify_parts"] = json!(parts),

@@ -12,8 +12,19 @@ fn worker_seat(role: &str, repo: &str) -> Value {
 
 fn finished(p: &Player) -> Vec<Value> {
     let (examples, _) = p.contracts.examples(RECORD).unwrap();
-    examples
-        .into_iter()
+    // The first version has control seats only: a direct ask and two builds.
+    let (first, _) = p.contracts.examples("doc.tester.run.v1").unwrap();
+    let first = first.into_iter().filter(|e| {
+        [
+            "custom-failed-kept",
+            "custom-from-built",
+            "ready-from-built",
+        ]
+        .iter()
+        .any(|name| e.file.file_stem().unwrap() == *name)
+    });
+    first
+        .chain(examples)
         .map(|e| {
             let mut r = e.value;
             r["host"] = "test-a".into();
@@ -36,7 +47,10 @@ fn asked(r: &Value) -> (Value, Value) {
     let seat = match event["notify"].as_str() {
         Some(name) => json!({"kind":"control","name":name}),
         None if event.is_object() => event["notify_parts"].clone(),
-        None => env["seat_parts"].clone(),
+        None => match env["seat"].as_str() {
+            Some(name) => json!({"kind":"control","name":name}),
+            None => env["seat_parts"].clone(),
+        },
     };
     (seat, ask.clone())
 }
@@ -85,6 +99,8 @@ async fn restart_answers_every_kind_of_seat_once_in_both_versions() {
     let mut p = Player::new(&e.roots()).unwrap();
     let h = p.connect("tester");
     let mut runs = finished(&p);
+    let direct_control = |r: &Value| r["asked"]["request"]["env"]["seat"].is_string();
+    assert_eq!(runs.iter().filter(|r| direct_control(r)).count(), 1);
     // The first restart has yet to announce these runs. The others lack only a result.
     for (i, r) in runs.iter_mut().enumerate() {
         r["starting"] = true.into();
@@ -393,6 +409,7 @@ async fn a_retry_answers_the_first_ask_of_a_worker() {
     old["build"] = built["body"]["id"].clone();
     old["asked"]["event"]["build"] = built["body"]["id"].clone();
     old["asked"]["event"]["ask"] = "ask-one".into();
+    old["asked"]["event"]["unit"] = packed["body"]["unit"].clone();
     old["status"] = "not-run".into();
     old["reason"] = "ended".into();
     old["published"] = true.into();
@@ -450,4 +467,46 @@ async fn a_result_with_a_wrong_target_is_not_reused() {
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();
+}
+
+/// A renewal is answered from the saved row, so the row must still name its asker.
+#[tokio::test]
+async fn a_row_that_lost_its_asker_answers_no_renewal() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut req = requests::custom(&p, &built);
+    req["env"].as_object_mut().unwrap().remove("seat");
+    req["body"].as_object_mut().unwrap().remove("notify");
+    req["env"]["seat_parts"] = worker_seat("impl", "demo");
+    let reply = ask(&mut p, &mut service, RUN, &req).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    w.drained().await;
+    let mut renew = |id: &str| {
+        req["env"]["id"] = id.into();
+        req.clone()
+    };
+    let good = ask(&mut p, &mut service, RUN, &renew("again-1")).await;
+    assert!(good.repeated, "{good:?}");
+    let name = format!("doc.tester.run.{}", req_id(&renew("again-1")));
+    let mut doc = h.doc_get(&name).await.unwrap().unwrap();
+    doc.value["notify_parts"] = worker_seat("review", "demo");
+    h.doc_update(&name, doc.value, doc.revision).await.unwrap();
+    let wrong = ask(&mut p, &mut service, RUN, &renew("again-2")).await;
+    assert_eq!(wrong.state, State::Refused);
+    assert_eq!(
+        wrong.reason.as_deref(),
+        Some("destination is not the asking seat")
+    );
+    assert_eq!(events(&p, "note.test").len(), 1);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+fn req_id(req: &Value) -> &str {
+    req["body"]["id"].as_str().unwrap()
 }

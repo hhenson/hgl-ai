@@ -72,6 +72,11 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
             tracing::warn!(%name, %e, "build left out of the night");
             continue;
         }
+        // No seat asks for an artifact, and a run for one could not be planned.
+        if !matches!(crate::asker::target(&build), Ok(None)) {
+            tracing::warn!(%name, "build with an asking seat left out of the night");
+            continue;
+        }
         let k = (
             field(&build, "repo")?.to_owned(),
             field(&build, "unit")?.to_owned(),

@@ -19,17 +19,36 @@ fn numbered(ids: &[String]) -> bool {
 #[tokio::test]
 async fn an_unpublished_progress_event_does_not_end_a_passing_run() {
     let e = Examples::new();
+    // The program ends only when the test lets it, after the failure is seen.
+    let gates = tempfile::tempdir().unwrap();
+    let gate = gates.path().join("gate");
+    let path = std::ffi::CString::new(gate.to_str().unwrap()).unwrap();
+    // SAFETY: a valid path that ends in NUL.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let program = format!(
+        "#!/bin/sh\nread line <'{}'\necho 'test unit ... ok'\n",
+        gate.display()
+    );
     let mut undisturbed = 0;
     // None, one that its retry replaces, and every one.
     for failures in [0, 1, 50] {
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let (built, server) = pack(&p).await;
+        let own = BTreeMap::from([(CHECK.to_owned(), program.clone().into_bytes())]);
+        let (built, server) = pack_with(&p, own).await;
         for _ in 0..failures {
             p.hub.cut(PROGRESS, 0);
         }
-        let (w, mut service) = start(&p, &e, dir.path()).await;
+        let hub = cut::Cut::new(p.connect("tester"));
+        let (w, mut service) = start_on(hub.clone(), &e, dir.path()).await;
         deliver_build(&mut p, &mut service, &built).await;
+        if failures > 0 {
+            hub.publish_failed.notified().await;
+        }
+        let gate = gate.clone();
+        tokio::task::spawn_blocking(move || std::fs::write(gate, "go\n").unwrap())
+            .await
+            .unwrap();
         w.drained().await;
         let verdicts = events(&p, "evt.tester.verdict");
         assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));

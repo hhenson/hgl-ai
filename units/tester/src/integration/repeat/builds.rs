@@ -48,6 +48,12 @@ async fn a_night_leaves_out_documents_that_do_not_fit_the_contract() {
         d["unit"] = json!(["another"]);
     })
     .await;
+    // This one fits the contract, but no seat asks for an artifact.
+    artifact(&p, &built, "20261219-120000-000004", |d| {
+        d["notify"] = "seat-a".into();
+        d["started_at"] = "20261219T120002Z".into();
+    })
+    .await;
     let (w, mut service) = start(&p, &e, dir.path()).await;
     let tick = tick(&p);
     deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;

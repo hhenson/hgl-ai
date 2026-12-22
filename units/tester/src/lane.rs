@@ -35,6 +35,9 @@ pub struct Settings {
     /// How long the builder may take to answer one read of an artifact.
     #[serde(default = "artifact_wait_seconds")]
     pub artifact_wait_seconds: u32,
+    /// How long a run that has ended waits for its last progress events.
+    #[serde(default = "progress_wait_seconds")]
+    pub progress_wait_seconds: u32,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
@@ -42,6 +45,9 @@ pub struct Settings {
 }
 fn artifact_wait_seconds() -> u32 {
     300
+}
+fn progress_wait_seconds() -> u32 {
+    5
 }
 pub struct Lane {
     pub cfg: Settings,
@@ -206,7 +212,13 @@ impl Lane {
             (1..=3600).contains(&wait),
             "artifact_wait_seconds is not 1 to 3600"
         );
-        tracing::info!(artifact_wait_seconds = wait, "settings in force");
+        let progress = cfg.progress_wait_seconds;
+        ensure!(progress <= 600, "progress_wait_seconds is not 0 to 600");
+        tracing::info!(
+            artifact_wait_seconds = wait,
+            progress_wait_seconds = progress,
+            "settings in force"
+        );
         fs::create_dir_all(&cfg.root)?;
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
