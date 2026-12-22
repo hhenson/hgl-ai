@@ -23,6 +23,25 @@ fn valid_escapes(value: &str) -> bool {
 }
 
 /// `new` names the units whose bucket this installation has yet to make.
+/// The repositories and the SQLite database that the forge's settings name.
+/// Say nothing else of that file: it holds secrets.
+pub(crate) fn places(text: &str) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let ini = ini::Ini::parse(text)?;
+    ensure!(
+        ini.get("database", "DB_TYPE") == Some("sqlite3"),
+        "the forge does not use SQLite, which the receiver needs"
+    );
+    let path = |section: &str, key: &str| -> Result<std::path::PathBuf> {
+        ini.get(section, key)
+            .filter(|p| p.starts_with('/'))
+            .map(Into::into)
+            .ok_or_else(|| {
+                anyhow::anyhow!("the forge's settings give no full path in [{section}] {key}")
+            })
+    };
+    Ok((path("repository", "ROOT")?, path("database", "PATH")?))
+}
+
 pub(crate) fn check_established(
     store: &Path,
     layout: &hgl_ai_kit::testing::layout::Layout,

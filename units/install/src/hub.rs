@@ -271,6 +271,30 @@ async fn add_bucket(js: &jetstream::Context, unit: &str) -> Result<()> {
     Ok(())
 }
 
+async fn check_bucket(js: &jetstream::Context, unit: &str) -> Result<()> {
+    let kv = js.get_key_value(nats::bucket(unit)).await?;
+    let cfg = &kv.stream.cached_info().config;
+    ensure!(
+        cfg.storage == StorageType::File
+            && cfg.subjects == [format!("$KV.{}.>", nats::bucket(unit))]
+            && cfg.retention == RetentionPolicy::Limits
+            && cfg.max_age.is_zero()
+            && cfg.max_bytes == -1
+            && cfg.max_messages == -1
+            && cfg.allow_direct
+            && cfg.allow_rollup
+            && cfg.deny_delete
+            && !cfg.deny_purge
+            && cfg.discard == DiscardPolicy::New
+            && !cfg.sealed
+            && !cfg.no_ack
+            && cfg.max_messages_per_subject == nats::HISTORY
+            && cfg.max_message_size == nats::MAX_DOC_BYTES as i32,
+        "bucket drift"
+    );
+    Ok(())
+}
+
 pub async fn provision(
     js: &jetstream::Context,
     layout: &Layout,
@@ -317,40 +341,26 @@ pub async fn provision(
             && cfg.subjects == [format!("{}.>", nats::REPLY_PREFIX)],
         "reply stream drift"
     );
+    let mut to_make = vec![];
     for u in layout.units.iter().filter(|u| u.identity.is_some()) {
-        let bucket = nats::bucket(&u.unit);
         if let Missing::Allow(new) | Missing::Add(new) = &missing
             && new.contains(&u.unit)
-            && let Err(e) = js.get_stream(format!("KV_{bucket}")).await
+            && let Err(e) = js.get_stream(format!("KV_{}", nats::bucket(&u.unit))).await
         {
             if !absent(&e) {
                 return Err(e.into());
             }
-            if matches!(missing, Missing::Allow(_)) {
-                continue;
-            }
-            add_bucket(js, &u.unit).await?;
+            to_make.push(&u.unit);
+            continue;
         }
-        let kv = js.get_key_value(bucket).await?;
-        let cfg = &kv.stream.cached_info().config;
-        ensure!(
-            cfg.storage == StorageType::File
-                && cfg.subjects == [format!("$KV.{}.>", nats::bucket(&u.unit))]
-                && cfg.retention == RetentionPolicy::Limits
-                && cfg.max_age.is_zero()
-                && cfg.max_bytes == -1
-                && cfg.max_messages == -1
-                && cfg.allow_direct
-                && cfg.allow_rollup
-                && cfg.deny_delete
-                && !cfg.deny_purge
-                && cfg.discard == DiscardPolicy::New
-                && !cfg.sealed
-                && !cfg.no_ack
-                && cfg.max_messages_per_subject == nats::HISTORY
-                && cfg.max_message_size == nats::MAX_DOC_BYTES as i32,
-            "bucket drift"
-        );
+        check_bucket(js, &u.unit).await?;
+    }
+    // Only once everything older is there and as it should be.
+    if matches!(missing, Missing::Add(_)) {
+        for unit in to_make {
+            add_bucket(js, unit).await?;
+            check_bucket(js, unit).await?;
+        }
     }
     report!("stream and bucket layout verified");
     Ok(())

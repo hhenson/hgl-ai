@@ -23,10 +23,13 @@ mod isolation;
 mod linux;
 mod login;
 mod managed;
+mod owner;
 mod places;
 mod plan;
 mod reader;
+mod receiver;
 mod requests;
+mod start;
 pub mod sys;
 mod tty;
 
@@ -38,7 +41,7 @@ use std::{
     path::PathBuf,
 };
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     machine: String,
@@ -64,6 +67,9 @@ impl Profile {
         std::iter::once(self.host.clone())
             .chain(self.other_hosts.iter().cloned())
             .collect()
+    }
+    fn url(&self) -> String {
+        hub::local_url(&self.listen.to_string(), self.client)
     }
     fn monitor_addr(&self) -> std::net::SocketAddrV4 {
         std::net::SocketAddrV4::new(self.loopback, self.monitor)
@@ -271,6 +277,45 @@ async fn install(args: &[&str]) -> Result<()> {
             "--quiesced",
             "--effects-settled",
         ] => Mode::RecoverRemoval,
+        ["install", "landing", file] => {
+            let owner = owner::Owner {
+                sys: &sys::RealSystem,
+                uid: 0,
+                base: "/".into(),
+                installer: std::env::current_exe()?,
+            };
+            return owner.landing(file.as_ref());
+        }
+        // The parts of `landing`, each run as the user whose files it handles.
+        ["install", "profile"] => {
+            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            print!("{}", toml::to_string(&plan::profile(&home)?)?);
+            return Ok(());
+        }
+        ["install", "first-event"] => {
+            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            let service = ["is-enabled", "hgl-v3-lander.service"];
+            if linux::control(&home, &service).is_ok_and(|s| s == "enabled") {
+                return Ok(());
+            }
+            let js = plan::admin(&plan::profile(&home)?).await?;
+            return start::first_event_is_there(&js).await;
+        }
+        ["install", "receiver-key"] => {
+            let host = client::Host::open()?;
+            print!(
+                "{}",
+                host.credential(receiver::NAME, receiver::NAME)?.render()
+            );
+            return Ok(());
+        }
+        ["install", "receiver"] => return receiver::run(&request()?).await,
+        ["install", "start", wait, names @ ..] => {
+            let wait = hgl_ai_kit::settings::parse_duration(wait).context("invalid wait")?;
+            let host = client::Host::open()?;
+            let control = |args: &[&str]| linux::control(&host.home, args);
+            return start::run(&host, names, wait, control).await;
+        }
         ["install", "stage"] => return client::Host::open()?.stage(input()?),
         ["install", "root", bridge, user] => return login::root_script(bridge, user),
         [
@@ -299,7 +344,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }
@@ -309,6 +354,13 @@ async fn install(args: &[&str]) -> Result<()> {
     profile.validate()?;
     let host = linux::Host::open(&profile)?;
     plan::run(&profile, &host, mode).await
+}
+
+fn request() -> Result<receiver::Request> {
+    let mut text = String::new();
+    stdin().take(65537).read_to_string(&mut text)?;
+    ensure!(text.len() <= 65536, "oversized request");
+    serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("invalid receiver request"))
 }
 
 fn input<T: serde::de::DeserializeOwned>() -> Result<T> {

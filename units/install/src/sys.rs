@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 /// What a command reads on its standard input.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Input {
@@ -30,6 +31,7 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     output_limit: u64,
+    limit: Duration,
     pub input: Input,
 }
 
@@ -41,6 +43,7 @@ impl Cmd {
             env: Vec::new(),
             cwd: None,
             output_limit: u64::MAX,
+            limit: Duration::from_secs(60),
             input: Input::Null,
         }
     }
@@ -67,6 +70,11 @@ impl Cmd {
     /// Maximum stdout and stderr retained per pipe.
     pub fn bounded_output(mut self, limit: u64) -> Self {
         self.output_limit = limit;
+        self
+    }
+    /// How long the command may run, 60 seconds unless set.
+    pub fn limit(mut self, limit: Duration) -> Self {
+        self.limit = limit;
         self
     }
     /// Read this process's terminal (see [`Input::Terminal`]).
@@ -153,7 +161,6 @@ impl Output {
 }
 use std::io;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 impl Cmd {
@@ -233,7 +240,7 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
         let (status, ()) = tokio::try_join!(collect, write)?;
         Ok::<_, io::Error>(status)
     };
-    let result = tokio::time::timeout(Duration::from_secs(60), run).await;
+    let result = tokio::time::timeout(cmd.limit, run).await;
     match result {
         Ok(Ok(status)) => Ok(Output {
             code: status.code(),

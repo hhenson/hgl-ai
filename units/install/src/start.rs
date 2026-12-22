@@ -1,0 +1,161 @@
+//! Start staged services and wait for each one's own health report.
+use crate::{client::Host, hub};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{Hub, UtcClock, hub::nats::NatsHub, testing::layout::Layout, way::Level};
+use std::{sync::Arc, time::Duration};
+
+/// The lander judges by every event from the first one (#2410). It must start
+/// while the hub still holds that one.
+pub async fn first_event_is_there(js: &async_nats::jetstream::Context) -> Result<()> {
+    let info = js.get_stream("EVT").await?.cached_info().state.clone();
+    ensure!(
+        info.last_sequence == 0 || info.first_sequence == 1,
+        "the hub no longer holds its first event (the oldest is number {}). The lander cannot \
+         prove what it missed, so it must not start. Ask the architect (hgl-ai#2426)",
+        info.first_sequence
+    );
+    Ok(())
+}
+
+pub async fn run(
+    host: &Host,
+    names: &[&str],
+    wait: Duration,
+    control: impl Fn(&[&str]) -> Result<String>,
+) -> Result<()> {
+    let settings = host.settings()?;
+    for name in names {
+        ensure!(
+            hub::APPLICATIONS.contains(name) && settings.program.contains_key(*name),
+            "{name} is not staged"
+        );
+    }
+    let layout = hub::contracts()?;
+    let (keys, _, _) = host.audit(&settings)?;
+    let (_, js) = keys.admin(&settings.endpoint).await?;
+    let operator = keys
+        .users
+        .iter()
+        .find(|k| k.identity == layout.operator)
+        .context("missing operator")?;
+    let client = NatsHub::connect_with(&settings.endpoint, operator, Arc::new(UtcClock)).await?;
+    each(&js, &client, &layout, &settings.host, names, wait, control).await
+}
+
+async fn each(
+    js: &async_nats::jetstream::Context,
+    client: &dyn Hub,
+    layout: &Layout,
+    host: &str,
+    names: &[&str],
+    wait: Duration,
+    control: impl Fn(&[&str]) -> Result<String>,
+) -> Result<()> {
+    for name in names {
+        let service = format!("hgl-v3-{name}.service");
+        let enabled = control(&["is-enabled", &service]).is_ok_and(|s| s == "enabled");
+        let runs = enabled && control(&["is-active", &service]).is_ok_and(|s| s == "active");
+        if *name == "lander" && !enabled {
+            first_event_is_there(js).await?;
+        }
+        if !runs {
+            control(&["enable", "--now", &service])
+                .with_context(|| format!("cannot start {name}"))?;
+        }
+        let unit = layout.units.iter().find(|u| u.unit == *name);
+        let at = unit.is_some_and(|u| u.per_host).then_some(host);
+        let checks = crate::doctor::service_within(client, name, at, wait)
+            .await
+            .with_context(|| {
+                format!(
+                    "{name} was started but gave no health report within {}s. Its log is \
+                     .local/state/hgl-v3/logs/{name}.log",
+                    wait.as_secs()
+                )
+            })?;
+        report!(
+            "{name} {}",
+            if runs { "already runs" } else { "is started" }
+        );
+        for check in checks.iter().filter(|c| c.level != Level::Ok) {
+            report!("  not ready yet: {}", check.line());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "integration"))]
+mod fixtures {
+    use super::*;
+    use hgl_ai_kit::{Service, service::Unit, testing::layout::LaidOut};
+    use std::{cell::RefCell, collections::BTreeSet};
+
+    struct Played;
+    impl Unit for Played {}
+
+    #[tokio::test]
+    async fn the_lander_starts_only_while_the_first_event_is_there() {
+        let layout = hub::contracts().unwrap();
+        let laid = LaidOut::start(&layout, &["lander", "rules", "operator"]).await;
+        let clock = || Arc::new(UtcClock);
+        let client = laid.connect("operator", clock()).await.unwrap();
+        let js = laid.admin();
+        first_event_is_there(js).await.unwrap();
+
+        let on = RefCell::new(BTreeSet::new());
+        let calls = RefCell::new(vec![]);
+        let control = |args: &[&str]| -> Result<String> {
+            calls.borrow_mut().push(args.join(" "));
+            let known = on.borrow().contains(*args.last().unwrap());
+            Ok(match args {
+                ["is-enabled", _] if known => "enabled".into(),
+                ["is-active", _] if known => "active".into(),
+                ["enable", "--now", service] => {
+                    on.borrow_mut().insert((*service).to_owned());
+                    String::new()
+                }
+                _ => String::new(),
+            })
+        };
+        let names = ["lander", "rules"];
+        let mut running = vec![];
+        for name in names {
+            let hub = Arc::new(laid.connect(name, clock()).await.unwrap());
+            running.push(Service::new(name, "1", hub).start(Played).await.unwrap());
+        }
+        let wait = Duration::from_secs(60);
+        let go = |names: &'static [&'static str], wait| {
+            each(js, &client, &layout, "one", names, wait, control)
+        };
+        let starts = || {
+            let calls = calls.take();
+            calls.into_iter().filter(|c| c.starts_with("enable"))
+        };
+        go(&["lander", "rules"], wait).await.unwrap();
+        assert_eq!(
+            starts().collect::<Vec<_>>(),
+            [
+                "enable --now hgl-v3-lander.service",
+                "enable --now hgl-v3-rules.service"
+            ]
+        );
+
+        // The hub drops its first event later: the lander that runs stays.
+        let mut events = js.get_stream("EVT").await.unwrap();
+        assert!(events.info().await.unwrap().state.last_sequence >= 2);
+        events.purge().sequence(2).await.unwrap();
+        go(&["lander", "rules"], wait).await.unwrap();
+        assert_eq!(starts().count(), 0);
+        on.borrow_mut().clear();
+        let why = go(&["lander"], wait).await.unwrap_err().to_string();
+        assert!(why.contains("no longer holds its first event"), "{why}");
+        assert_eq!(starts().count(), 0);
+
+        // One that says nothing is named, with its log.
+        for service in running {
+            service.stop().await.unwrap();
+        }
+        let why = go(&["rules"], Duration::ZERO).await.unwrap_err();
+        assert!(why.to_string().contains("logs/rules.log"), "{why}");
+    }
+}

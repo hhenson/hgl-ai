@@ -27,8 +27,18 @@ the command line.
    Use this sequence with application units stopped and disabled. The
    operator key stays in the private hub credential directory. Shared reads
    remain broad pending #2479. Only a new installation with its private
-   initialization record can create streams or buckets. Missing established
+   initialization record can create streams. Missing established
    state requires recovery from a verified backup.
+
+   `buckets` beside `generation` records the units whose bucket this hub was
+   given. A hub without it takes the names from its installed `nats.conf`.
+   An identity that the contracts add later (#3266) is not in it: apply
+   checks every older stream and bucket, makes the new empty bucket, and
+   then records it. An interrupted apply goes on at the next run. A
+   recorded bucket that is missing still refuses, and nothing is made.
+   `receiver` has a key and a bucket but is no service. While v3 services run
+   or are enabled, prepare, apply and verify pass only if the hub need not
+   change.
 2. On macOS use the verified seat home and dormant launch jobs from #2663.
    Supply only that host's private 0600 bridge credential. The Mac has no
    operator key. Remote deploy agents are deferred until each agent has a
@@ -178,6 +188,64 @@ The separate bridge usage probe runs as the login user outside the turn
 sandbox. It requires available buckets and observations no older than five
 minutes. Other confined login profiles and further-user bindings report
 unsupported. The bridge owns admission for each real binding (#2684).
+
+## First landing
+
+`install landing FILE`, run as root, is the owner's one step for v3's first
+landing (#2426, #3266). It works on a hub that already runs. It checks
+everything first and changes nothing until every check passes. Then it:
+
+1. installs the landing rules and the receiver program, both owned by root;
+2. applies the hub's plan, which gives `receiver` its key and empty bucket;
+3. stages the named services, starts the lander first and waits for each
+   one's health report;
+4. gives the forge's user the receiver's key and settings and installs the
+   two Git hooks (#3248, #3255), `reference-transaction` last.
+
+It says what it did, or why it refused. It can run again: what is there stays,
+and a differing file of root's or another program's hook is refused. It reads
+and writes no file of v2. Root itself writes only step 1. The rest runs as the
+v3 service user or as the forge's user, and the key passes between them on a
+pipe.
+
+```toml
+account = "v3"                      # the v3 service login
+policy = "/etc/hgl-v3/landing.toml" # the default
+health_wait = "60s"                 # the default, for each service
+step_wait = "10m"                   # the default, for each step
+
+[landing]                           # the reviewed landing rules
+path = "/reviewed/landing.toml"
+sha256 = "..."
+
+[program.lander]                    # as for `install stage`; also rules, forge, ...
+path = "/reviewed/hgl-ai-lander"
+sha256 = "..."
+manifest = "/reviewed/lander/unit.toml"
+[program.lander.settings]
+
+[receiver]
+path = "/reviewed/hgl-ai-forge"
+sha256 = "..."
+lander = "v3-lander"                # the v3 lander's own user on the forge
+repositories = ["owner/name"]
+service = "forgejo.service"         # the default
+# root, database and state come from the forge's settings unless given
+[receiver.settings]                 # further [receiver] settings, such as waits
+```
+
+Needed first: the lander's own forge user, and every token and credential file
+that the settings name. The command makes none and lists what is missing. The
+lander's user must not be the one that v2 lands with: the receiver refuses
+its pushes to `main` that carry no mark.
+
+If the hub no longer holds its first event, the lander is not started
+(14 days, #2426). The lander itself records when `EVT` was made; this command
+cannot check that yet (#3270).
+
+To switch the receiver off, remove `hooks/reference-transaction` in the
+repository's directory, then `hooks/pre-receive.d/receiver`. Forgejo on SQLite
+only.
 
 ## Host changes
 

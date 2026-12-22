@@ -572,6 +572,7 @@ impl Host {
                 settings.landing.as_ref().is_none_or(|old| old == &policy),
                 "landing policy already pinned"
             );
+            crate::doctor::policy_schema(self)?;
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
         }

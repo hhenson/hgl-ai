@@ -56,6 +56,21 @@ pub fn landing(p: &Policy, home: &Path) -> Result<()> {
 
 const POLICY_SCHEMA: &str = "lander/file.lander.landing.v1.schema.json";
 
+/// The one contract that the landing policy is checked against. A tree of
+/// contracts that was staged before keeps its own copy.
+pub fn policy_schema(host: &Host) -> Result<()> {
+    let path = host.base.join("contracts").join(POLICY_SCHEMA);
+    let dir = path.parent().unwrap();
+    if !dir.try_exists()? {
+        host.managed.mkdir(dir)?;
+    }
+    if !path.try_exists()? {
+        let text = include_str!("../../../contracts/lander/file.lander.landing.v1.schema.json");
+        host.managed.write(&path, text, None)?;
+    }
+    Ok(())
+}
+
 /// The policy text against the pinned schema under `root`, after the checks
 /// JSON cannot make.
 fn policy(text: &str, root: &Path) -> Result<()> {
@@ -69,6 +84,19 @@ fn policy(text: &str, root: &Path) -> Result<()> {
         "invalid landing policy"
     );
     Ok(())
+}
+
+/// The same check with the contract that this installer carries, for a file
+/// that is not installed yet.
+pub fn reviewed_policy(text: &str) -> Result<toml::Table> {
+    let table: toml::Table =
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("the landing file is not valid TOML"))?;
+    revoked_cutoffs(&table)?;
+    ensure!(
+        crate::reader::accepts("file.lander.landing.v1", &serde_json::to_value(&table)?),
+        "the landing file does not match its contract"
+    );
+    Ok(table)
 }
 
 /// Each present `landing.revoked[].through_seq` is a TOML integer from 1 to
@@ -145,14 +173,21 @@ fn summary(unit: &str, value: &Value) -> Result<Vec<Check>> {
 }
 
 pub(crate) async fn service(hub: &dyn Hub, unit: &str, host: Option<&str>) -> Result<Vec<Check>> {
+    service_within(hub, unit, host, Duration::from_secs(20)).await
+}
+
+/// The request waits on the hub until the service takes it.
+pub(crate) async fn service_within(
+    hub: &dyn Hub,
+    unit: &str,
+    host: Option<&str>,
+    wait: Duration,
+) -> Result<Vec<Check>> {
     let mut draft = Draft::new(format!("req.{unit}.health"), serde_json::json!({}));
     if let Some(h) = host {
         draft = draft.host(h);
     }
-    let Answer::Reply(m) = hub
-        .request(draft, hub.clock().now() + Duration::from_secs(20))
-        .await?
-    else {
+    let Answer::Reply(m) = hub.request(draft, hub.clock().now() + wait).await? else {
         anyhow::bail!("missing health")
     };
     check_sender(&m.env.sender, unit, host)?;

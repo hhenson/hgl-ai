@@ -167,6 +167,7 @@ impl Fixture {
                 "bridge.one",
                 "deploy",
                 "deploy-agent",
+                "receiver",
             ] {
                 let id = if role == "deploy-agent" {
                     "deploy"
