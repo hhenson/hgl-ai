@@ -2086,11 +2086,34 @@ mod tests {
     }
 
     #[cfg(all(feature = "integration", target_os = "linux"))]
-    fn says_up(child: &mut std::process::Child) {
+    fn says_up(child: &mut std::process::Child, stderr: &Path) {
         let mut text = [0; 3];
         let stdout = child.stdout.as_mut().unwrap();
-        io::Read::read_exact(stdout, &mut text).unwrap();
+        if let Err(e) = io::Read::read_exact(stdout, &mut text) {
+            // A child that is ending keeps its own status; one that only closed its
+            // output ends here.
+            let _ = child.kill();
+            let status = child.wait().unwrap();
+            let said = std::fs::read(stderr).unwrap_or_default();
+            let said = String::from_utf8_lossy(&said);
+            panic!("no `up` ({e}): {status}, stderr: {}", said.trim());
+        }
         assert_eq!(&text, b"up\n");
+    }
+
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    #[should_panic(expected = "exit status: 3, stderr: no scope")]
+    fn a_child_that_ends_before_it_is_up_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let errors = dir.path().join("stderr");
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "echo no scope >&2; exit 3"])
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&errors).unwrap())
+            .spawn()
+            .unwrap();
+        says_up(&mut child, &errors);
     }
 
     /// hgl-ai#3007: another process can have both the pid and the start token of a cap
@@ -2100,13 +2123,15 @@ mod tests {
     fn a_takeover_signals_no_process_that_may_not_be_the_recorded_one() {
         for boot in [Some("before".to_owned()), None] {
             let dir = tempfile::tempdir().unwrap();
+            let errors = dir.path().join("stderr");
             let mut other = in_own_session(Command::new("cat").stdin(Stdio::piped()))
                 .stdout(Stdio::piped())
+                .stderr(std::fs::File::create(&errors).unwrap())
                 .spawn()
                 .unwrap();
             // Its answer shows that it is in its own session.
             io::Write::write_all(other.stdin.as_mut().unwrap(), b"up\n").unwrap();
-            says_up(&mut other);
+            says_up(&mut other, &errors);
             let token = leader_token(other.id()).unwrap();
             let nonce = new_nonce().unwrap();
             let known = boot.is_some();
@@ -2172,6 +2197,7 @@ mod tests {
             let nonce = new_nonce().unwrap();
             let (never, _hold) = fifo(dir.path(), "never");
             let step = format!("trap '' TERM; echo up; read -r _ < {never}");
+            let errors = dir.path().join("stderr");
             let mut cap = Command::new("/bin/sh");
             // It exits on TERM and leaves the step.
             cap.args([
@@ -2180,10 +2206,11 @@ mod tests {
             ])
             .args(["cap", &step])
             .env(NONCE_ENV, &nonce)
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&errors).unwrap());
             let mut cap = in_own_session(&mut cap).spawn().unwrap();
             let leader = leader_token(cap.id()).unwrap();
-            says_up(&mut cap);
+            says_up(&mut cap, &errors);
             if !cap_lives {
                 cap.kill().unwrap();
                 cap.wait().unwrap();
@@ -2258,17 +2285,19 @@ mod tests {
             let record = records.join(format!("{}.json", held.record().nonce));
             // The builder is gone.
             drop((held, launch));
-            says_up(&mut cap);
+            says_up(&mut cap, &record.with_extension("out"));
             let survivor = (case == Case::Survivor).then(|| {
+                let errors = dir.path().join("stderr");
                 let mut other = Command::new("systemd-run")
                     .args(["--user", "--scope", "--quiet", "--collect"])
                     .arg(format!("--slice={slice}"))
                     .args(["--", "/bin/sh", "-c", &wait])
                     .env("XDG_RUNTIME_DIR", runtime_dir())
                     .stdout(Stdio::piped())
+                    .stderr(std::fs::File::create(&errors).unwrap())
                     .spawn()
                     .unwrap();
-                says_up(&mut other);
+                says_up(&mut other, &errors);
                 other
             });
             if case == Case::CapKilled {

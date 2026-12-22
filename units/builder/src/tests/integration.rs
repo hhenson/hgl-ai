@@ -1107,9 +1107,13 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     refused(lane.remove_ended_place("host-a=hgl-ai=13"));
 }
 
-/// The cap of this tree, for the grants that the stub cannot apply.
+/// The cap of this tree, for the grants that the stub cannot apply. It has a directory of
+/// its own: `units/cli` also builds a program named `hgl-ai`, and the gate's units share
+/// one target directory, so there a later build puts that one in its place (hgl-ai#3445).
 #[cfg(target_os = "linux")]
 pub(crate) fn real_cap() -> String {
+    let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+    let shared = std::env::var_os("CARGO_BUILD_BUILD_DIR").unwrap_or_else(|| target.clone());
     let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args([
             "build",
@@ -1118,7 +1122,10 @@ pub(crate) fn real_cap() -> String {
             "hgl-ai",
             "--message-format=json",
         ])
-        .args(["--manifest-path", "../cap/Cargo.toml"])
+        .args(["--manifest-path", "../cap/Cargo.toml", "--target-dir"])
+        .arg(Path::new(&target).join("real-cap"))
+        // What is compiled already is not compiled again.
+        .env("CARGO_BUILD_BUILD_DIR", shared)
         .output()
         .unwrap();
     assert!(
