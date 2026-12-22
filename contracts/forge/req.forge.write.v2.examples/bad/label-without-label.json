@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "fw-20261218-203",
+    "kind": "req.forge.write",
+    "v": 2,
+    "time": "20261218T170000Z",
+    "sender": "bridge.build-1",
+    "seat": "tri-1",
+    "role": "triage",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.bridge.build-1.fw-20261218-203"
+  },
+  "body": {
+    "op": "add_label",
+    "key": "tri-1:2385:risk",
+    "repo": "hgl-ai",
+    "number": 2385
+  }
+}

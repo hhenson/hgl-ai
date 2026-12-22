@@ -1,0 +1,32 @@
+{
+  "repo": "demo",
+  "pr": 18,
+  "thread": "502",
+  "head": "4d6f8a0c2e3a5b7d9f1c2e4a6b8d0f2c3e5a7b9d",
+  "comments": [
+    {
+      "id": 502,
+      "changed_at": "2026-12-19T10:01:00Z"
+    },
+    {
+      "id": 505,
+      "changed_at": "2026-12-19T10:20:00Z"
+    },
+    {
+      "id": 506,
+      "changed_at": "2026-12-19T10:31:00Z"
+    }
+  ],
+  "version": "8f14e45fceea167a5a36dedd4bea2543",
+  "resolved": {
+    "request": "slack-20261219-0003",
+    "face": "slack",
+    "head": "4d6f8a0c2e3a5b7d9f1c2e4a6b8d0f2c3e5a7b9d",
+    "last_comment": 505,
+    "version": "8f14e45fceea167a5a36dedd4bea2543",
+    "disposition": {
+      "comment": 506,
+      "digest": "c9f0f895fb98ab9159f51fd0297e236d"
+    }
+  }
+}
