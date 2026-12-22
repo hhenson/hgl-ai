@@ -14,6 +14,7 @@ use hgl_ai_kit::{
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
+    way,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -62,8 +63,8 @@ impl Command for Build {
         }
         if cmd == "health" {
             let checks = self.checks(ctx);
-            let value = hgl_ai_kit::way::health(self.unit(), self.version(), &checks);
-            if hgl_ai_kit::way::any_fail(&checks) {
+            let value = way::health(self.unit(), self.version(), &checks);
+            if way::any_fail(&checks) {
                 return Err(hgl_ai_kit::command::WithValue::new(
                     anyhow::anyhow!("a check failed"),
                     value,
@@ -151,8 +152,10 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     }
     let worker = Worker::new(lane);
     let mut ownership = worker.start(h.clone()).await?;
+    // Deploy takes a new version only from an `up` with the boot that its agent read.
+    let boot = way::boot().context("cannot read boot")?;
     let mut running = Builder::service(h.clone())
-        .boot(h.clock().now(), Some(&host))
+        .boot(boot, Some(&host))
         .start(Builder::new(contracts, worker.clone()))
         .await?;
     let served: Result<()> = async {
@@ -458,24 +461,77 @@ fn summarize(runs: &[&Summary]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "integration")]
+    fn hub() -> (
+        hgl_ai_kit::hub::memory::MemoryHub,
+        hgl_ai_kit::clock::ScriptedClock,
+    ) {
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let mut layout: Value =
+            toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
+        layout["per_host"] = true.into();
+        hub.rights(&layout);
+        (hub, clock)
+    }
+    #[cfg(feature = "integration")]
+    fn host_a(
+        root: &std::path::Path,
+        contracts: &crate::integration::examples::Examples,
+    ) -> Settings {
+        assert!(contracts.manifest().is_file());
+        serde_json::from_value(json!({"host":"host-a","root":root,
+            "contracts":contracts.roots()[0],"tree":"unused","checks":"unused",
+            "toolchain":"example"}))
+        .unwrap()
+    }
+    /// hgl-ai#3132
+    #[cfg(feature = "integration")]
+    #[tokio::test(start_paused = true)]
+    async fn each_start_gives_the_boot_of_the_host() {
+        let (hub, clock) = hub();
+        let root = tempfile::tempdir().unwrap();
+        let contracts = crate::integration::examples::Examples::new();
+        let builder = Arc::new(hub.connect("builder.host-a"));
+        let ups = |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
+            let mut stored = hub.stored();
+            stored.retain(|s| s.subject == "evt.builder.up");
+            stored
+        };
+        // The system can correct the time of its boot between two reads.
+        let mut boots = vec![way::boot().unwrap()];
+        for start in 1..=2 {
+            let service = administer(
+                builder.clone(),
+                host_a(root.path(), &contracts),
+                "serve",
+                &[],
+            );
+            let stop = async {
+                hub.until(|h| ups(h).len() == start).await;
+                control(builder.as_ref(), "host-a", "handover")
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(service, stop).0.unwrap();
+            boots.push(way::boot().unwrap());
+            clock.advance(chrono::Duration::hours(1));
+        }
+        for up in ups(&hub) {
+            let body = up.decode().unwrap().body;
+            let boot = hgl_ai_kit::clock::parse_stamp(body["boot"].as_str().unwrap()).unwrap();
+            assert!(boots.contains(&boot), "{boot} is not of {boots:?}");
+        }
+    }
     /// hgl-ai#3027
     #[cfg(feature = "integration")]
     #[tokio::test(start_paused = true)]
     async fn serve_ends_with_the_hub_error_that_ended_its_requests() {
         for control in [None, Some("handover"), Some("retired")] {
-            let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-            let mut layout: Value =
-                toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
-            layout["per_host"] = true.into();
-            hub.rights(&layout);
+            let (hub, _) = hub();
             hub.unit("bridge", "bridge", true);
             let root = tempfile::tempdir().unwrap();
             let contracts = crate::integration::examples::Examples::new();
-            assert!(contracts.manifest().is_file());
-            let cfg: Settings = serde_json::from_value(json!({"host":"host-a","root":root.path(),
-                "contracts":contracts.roots()[0],"tree":"unused","checks":"unused",
-                "toolchain":"example"}))
-            .unwrap();
+            let cfg = host_a(root.path(), &contracts);
             let builder = Arc::new(hub.connect("builder.host-a"));
             let service = administer(builder.clone(), cfg, "serve", &[]);
             let ask = async {
