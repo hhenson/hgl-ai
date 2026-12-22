@@ -3,7 +3,7 @@
 //! work it replaces, so a restart asks the same request again.
 use crate::{
     builds::{Want, platform as stated},
-    evidence::Target,
+    evidence::{Target, earlier},
     journal::{Work, current_visit},
     landing::Staged,
     queue::LandAsk,
@@ -163,6 +163,26 @@ impl Gate<'_> {
             }
         }
         None
+    }
+
+    /// The newest build of this gate from before the branch's present visit, and
+    /// why it does not count.
+    pub fn earlier(&self, platform: &str) -> Option<String> {
+        let of = |m: &&&Message| {
+            let b = &m.body;
+            m.env.sender == "builder"
+                && m.env.kind == "evt.builder.built"
+                && b["repo"] == self.ask.repo
+                && b["head"] == self.ask.head
+                && b["base_sha"] == self.staged.main
+                && b["unit"] == self.unit
+                && stated(b) == platform
+                && m.place.seq <= self.after
+        };
+        let built = self.originals.iter().rev().find(of)?;
+        let id = built.body["id"].as_str()?;
+        let at = built.place.seq;
+        Some(format!("build {id} at EVT {at} is {}", earlier(self.after)))
     }
 
     /// `Err` ends the ask: the gate failed, or was not run.
@@ -354,6 +374,50 @@ mod tests {
             assert_ne!(other.id, first.id);
             assert_ne!(other.body["id"], first.body["id"]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_build_from_before_the_visit_is_named() -> Result<()> {
+        let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
+            "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
+            "revision":1}))?;
+        let staged = Staged {
+            pr: 34,
+            main: "b".repeat(40),
+            head: ask.head.clone(),
+            tree: "c".repeat(40),
+            merge: "d".repeat(40),
+        };
+        let mut built = Message::decode(
+            include_bytes!("../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"),
+            hgl_ai_kit::Place::new("EVT", 7),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let platform = stated(&built.body);
+        built.env.sender = "builder".into();
+        built.body["repo"] = json!("demo");
+        built.body["head"] = json!(ask.head);
+        built.body["base_sha"] = json!(staged.main);
+        built.body["unit"] = json!("tree");
+        let named = |built: &Message, after: u64| {
+            let originals = [built];
+            let gate = Gate {
+                ask: &ask,
+                staged: &staged,
+                unit: "tree",
+                test_recipe: 1,
+                originals: &originals,
+                after,
+            };
+            gate.earlier(&platform)
+        };
+        let id = built.body["id"].as_str().unwrap();
+        let why = named(&built, 7).unwrap();
+        assert!(why.contains(id) && why.contains("after EVT 7"), "{why}");
+        assert_eq!(named(&built, 6), None);
+        built.body["base_sha"] = json!("e".repeat(40));
+        assert_eq!(named(&built, 7), None);
         Ok(())
     }
 

@@ -105,7 +105,8 @@ refused until #2962.
 - **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
   tail read after the receiver first named it, with the time that EVT was made: in
   an EVT made again the place is taken anew. Evidence counts only after that place. So a branch that left a head and came back needs its evidence again, also
-  if no event told of it.
+  if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
+  or build that is from before the branch's present visit, and the visit's place.
 - **Issues.** The question names the task and each closing issue in the PR's own
   repository, by the risk document. If the refreshed document names one more,
   there is no attempt and the next look asks again.
