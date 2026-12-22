@@ -330,7 +330,7 @@ impl Source {
             "the branch moved since the attempt's visit"
         );
         ensure!(
-            land.rules.as_ref().is_none_or(|r| r.facts == self.facts),
+            land.evidence.as_ref().is_none_or(|e| e.facts == self.facts),
             "reviews, threads or labels changed on the forge"
         );
         Ok(())

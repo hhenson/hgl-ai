@@ -31,6 +31,7 @@ fn a_bad_file_keeps_the_last_good_settings() {
         file: dir.path().join("receiver.toml"),
         state: dir.path().into(),
         push: 1,
+        nonce: Arc::default(),
     };
     let write = |limit: &str| {
         let text = format!(

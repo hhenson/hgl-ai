@@ -280,9 +280,11 @@ writes nothing there but its own reports.
 The lander's push stays an ordinary `git push --atomic` of `main` and
 `refs/lander/mark`, so branch protection and writer rights are unchanged.
 
-The new mark commit states the attempt: the receiver's identity and, for a
-landing, the PR, base, head and visit. A landing by the rules adds the evidence:
-forge facts, hub places and the settings digest. An override omits the evidence.
+The new mark commit states the attempt (`landing-attempt.v1`): the receiver's
+identity and, for a landing, the PR, base, head and visit. A landing by the rules
+adds the evidence: forge facts, hub places and the settings digest. An override has
+none. Rules without evidence, an override with it and a version that the receiver
+does not know are refused. A field that it does not know is ignored.
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves the PR's
 real source repository and branch from it, and prepares a second Git transaction
@@ -340,9 +342,14 @@ comes first and refuses both refs, or follows both.
   it waits for. After `renew` no older attempt moves a ref. Run it where the
   forge's own process numbers are visible, not from outside its container.
 - **Mark:** only the lander can move it, always forward from the last one.
-- **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
-  the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its
-  `hgl-receiver` line gives the identity, head, visit and facts.
+- **Question** (`receiver-question.v1`): the lander pushes any object to
+  `refs/lander/probe/<new id>` with the options `hgl-pr=N` and `hgl-issues=N,N`.
+  The push is always refused. Its `hgl-receiver` line (`receiver-answer.v1`) gives
+  the identity, head, visit and facts.
+- **Refusal:** a refused push that moves the mark gets an `hgl-refused` line
+  (`receiver-refusal.v1`) with the attempt's nonce and the reason and, if the hub
+  has gone past a bound place, that place. Without readable settings, or if someone
+  other than the lander pushes, the attempt is not read and the line has no nonce.
 
 Set-up for repository ID `N`, as the forge's user. `STATE` is a private (0700)
 directory outside the repositories.
@@ -403,8 +410,9 @@ the operator has to look at the log or the stream.
 The file is read once for each hook that Git runs. A bad one keeps the last good
 settings, and `show` prints those in force. With neither, only pushes to the mark
 and to the branch in `STATE/receiver.main` are refused. `init` and each new good
-file write that name. If it is gone too, every push to a branch is refused. The reason for a refusal reaches the lander from `pre-receive`. If a
-change comes after that check, only the forge's log has the reason.
+file write that name. If it is gone too, every push to a branch is refused.
+The reason for a refusal reaches the lander from `pre-receive`. If a change comes
+after that check, it is certain only in the forge's log.
 
 Limits:
 - The hub has no `receiver` identity yet. Its contract file is a change of its

@@ -197,6 +197,7 @@ mod tests {
             file: dir.path().join("receiver.toml"),
             state: dir.path().into(),
             push,
+            nonce: Default::default(),
         };
         let [a, b, c] = ["a", "b", "c"].map(|x| x.repeat(40));
         let mut r = Record::open(&place(1), 7).unwrap();
@@ -245,6 +246,7 @@ mod tests {
             file: dir.path().join("receiver.toml"),
             state: dir.path().into(),
             push,
+            nonce: Default::default(),
         };
         let own = hold::started(push).unwrap();
         for (next, started, runs) in [

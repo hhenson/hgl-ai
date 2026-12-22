@@ -15,7 +15,6 @@ use std::time::Duration;
 
 /// Nothing on `subject` is stored in `stream` later than sequence `after`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Bound {
     pub stream: String,
     /// One subject, or a filter with wildcards for a set.
@@ -24,6 +23,27 @@ pub struct Bound {
     /// When the hub made the stream, from its stream info. A stream that was
     /// deleted and made again has another time, whatever its sequence is.
     pub created: chrono::DateTime<chrono::Utc>,
+}
+
+impl Bound {
+    /// The stream's name goes into a subject of the hub.
+    pub(super) fn valid(&self) -> bool {
+        let name = |b: u8| b.is_ascii_alphanumeric() || b"_-".contains(&b);
+        !self.stream.is_empty()
+            && self.stream.bytes().all(name)
+            && !self.subject.is_empty()
+            && !self.subject.contains(char::is_whitespace)
+    }
+}
+
+/// The hub has gone past a bound place: `found` is the first message after it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("the hub changed: {subject} at {found}, after {after}")]
+pub struct Passed {
+    pub stream: String,
+    pub subject: String,
+    pub after: u64,
+    pub found: u64,
 }
 
 pub struct Reader {
@@ -66,10 +86,7 @@ impl Reader {
     pub async fn unchanged(&self, bound: &[Bound]) -> Result<()> {
         for b in bound {
             let name = &b.stream;
-            ensure!(
-                !name.is_empty() && !name.contains(['.', '*', '>', ' ']),
-                "invalid stream name"
-            );
+            ensure!(b.valid(), "invalid stream or subject");
             let next = b.after.checked_add(1).context("invalid sequence")?;
             let found = self
                 .ask(
@@ -78,7 +95,12 @@ impl Reader {
                 )
                 .await?;
             if let Some(seq) = found.pointer("/message/seq") {
-                bail!("the hub changed: {} at {seq}, after {}", b.subject, b.after);
+                bail!(Passed {
+                    stream: name.clone(),
+                    subject: b.subject.clone(),
+                    after: b.after,
+                    found: seq.as_u64().context("the hub gave no sequence")?,
+                });
             }
             // "No message found" is the only answer that lets a landing pass.
             ensure!(

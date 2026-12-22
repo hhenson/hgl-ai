@@ -1,7 +1,10 @@
 //! The receiver hook in a real Forgejo with a protected main (#2962). The test
 //! plays the lander with plain Git pushes. Named pipes in the hook script are
 //! the barriers: one before the receiver's check, one while it holds its locks.
-use hgl_ai_forge::receiver::{Answer, Attempt, Evidence, Land, MARK, hub::Bound};
+use hgl_ai_forge::receiver::{
+    Answer, Attempt, By, Evidence, Land, MARK, Refusal,
+    hub::{Bound, Passed},
+};
 use hgl_ai_kit::{
     Draft, Hub, UtcClock,
     testing::layout::{LaidOut, Layout},
@@ -569,7 +572,8 @@ impl<'a> Repo<'a> {
             base: self.base.clone(),
             head: self.head.clone(),
             visit: source.visit,
-            rules: Some(Evidence {
+            by: By::Rules,
+            evidence: Some(Evidence {
                 issues: issues.split(',').filter_map(|i| i.parse().ok()).collect(),
                 facts: source.facts,
                 hub: bound(&self.forge.hub).await,
@@ -580,6 +584,7 @@ impl<'a> Repo<'a> {
 
     fn mark_after(&self, previous: &str, land: Option<Land>) -> String {
         let attempt = Attempt {
+            v: 1,
             receiver: self.receiver.clone(),
             nonce: hgl_ai_kit::hub::new_id(),
             land,
@@ -971,7 +976,7 @@ async fn a_wrong_or_missing_guard_moves_nothing() {
         ),
         (
             Land {
-                rules: good.rules.clone().map(|e| Evidence {
+                evidence: good.evidence.clone().map(|e| Evidence {
                     facts: "0".repeat(64),
                     ..e
                 }),
@@ -983,6 +988,7 @@ async fn a_wrong_or_missing_guard_moves_nothing() {
         refuse(r.landing(&r.mark_after(&r.mark, Some(land))), why);
     }
     let elsewhere = Attempt {
+        v: 1,
         receiver: "0".repeat(32),
         nonce: hgl_ai_kit::hub::new_id(),
         land: Some(good.clone()),
@@ -1069,7 +1075,8 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
         let mark = r.mark_after(
             &r.mark,
             Some(Land {
-                rules: None,
+                by: By::Override,
+                evidence: None,
                 ..land
             }),
         );
@@ -1452,7 +1459,7 @@ async fn a_report_arrives_with_the_documented_hooks() {
         r.install_as_documented();
         // An override needs no hub, so it also lands without one.
         let mut land = r.land().await;
-        land.rules = None;
+        (land.by, land.evidence) = (By::Override, None);
         if !hub {
             let file = r.state().join("receiver.toml");
             let text = std::fs::read_to_string(&file).unwrap();
