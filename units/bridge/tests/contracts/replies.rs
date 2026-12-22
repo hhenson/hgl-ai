@@ -725,6 +725,49 @@ async fn a_reply_reaches_a_control_seat_past_the_notes_that_wait() {
     }
 }
 
+/// The closure of a topic's task passes the notes that wait behind the topic's
+/// build. The topic ends with no turn of theirs: each is one drop.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_closure_passes_a_topics_notes_that_wait_and_they_drop() {
+    let to = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    let mut h = H::new(json!([])).await;
+    h.opts.tuning.held_notes = 1;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let own = json!({"seat":desk(),"asks":[],"topics":[to]});
+    bridge.doc_create(SEAT, own).await.unwrap();
+    let topic = json!({"seat":to,"repo":"demo","issue":12,"bindings":[],"turns":[],
+        "asks":[build_row("ask-a", BUILDS[0], "build")]});
+    bridge.doc_create(TOPIC, topic).await.unwrap();
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let ids = ["held-1", "held-2", "held-3"];
+    let mut held = Vec::new();
+    for id in ids {
+        held.push(about_the_task(&h, &to, id).await);
+    }
+    let about = serde_json::from_value(task()).unwrap();
+    let note = Draft::new("note.closed", json!({})).id("over").about(about);
+    let coordinator = h.p.connect("coordinator");
+    let over = coordinator.send_note("desk", note).await.unwrap().place;
+    h.ack(&over).await;
+    for place in &held {
+        h.ack(place).await;
+    }
+    assert!(h.roles.runs().is_empty());
+    let notes = h.events("evt.bridge.note");
+    for id in ids {
+        let ends: Vec<_> = notes
+            .iter()
+            .filter(|m| m.body["note"] == id && m.body["state"] == "ended")
+            .map(|m| m.body["end"].clone())
+            .collect();
+        assert_eq!(ends, ["drop"], "{id}");
+    }
+    running.stop().await.unwrap();
+    h.check();
+}
+
 /// After a bridge that left notes of a control seat unsettled, the hub gives
 /// them again only later. Until then a reply passes and no other note does, so
 /// that they keep their order.

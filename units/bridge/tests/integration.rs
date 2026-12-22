@@ -22,6 +22,8 @@ use std::{
 };
 
 const HOST: &str = "host-a";
+/// Where a worker is bound over a turn that runs on [`HOST`].
+const OTHER: &str = "host-b";
 const DOC: &str = "doc.bridge.seat.worker.impl.demo.12";
 /// The build that the note `asks` makes the worker ask for, and its head.
 const BUILD: &str = "20261217-000000-aaaaaa";
@@ -44,6 +46,8 @@ exec 3>&-
 [[ $reply == '{"accepted":'* ]] || exit 1
 echo "$session" >> "DIR/sessions"
 echo "$request" >> "DIR/requests"
+# The test says when this one ends.
+if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]]; then read -r _ < "DIR/go"; fi
 if [ "$session" = '"none"' ]; then
   echo '{"outcome":"clean","messages":[]}'
 elif [[ $request =~ '"notes":[{'.*'"id":"asks"' ]]; then
@@ -125,6 +129,7 @@ impl Rig {
     async fn new() -> Self {
         let layout = Layout::read("../../contracts".as_ref()).unwrap();
         let bridge = format!("bridge.{HOST}");
+        let other = format!("bridge.{OTHER}");
         let units = [
             "builder",
             "coordinator",
@@ -133,6 +138,7 @@ impl Rig {
             "state",
             "tester",
             &bridge,
+            &other,
         ];
         let live = LaidOut::start(&layout, &units).await;
         let connect = async |unit: &str| live.connect(unit, Arc::new(UtcClock)).await.unwrap();
@@ -182,12 +188,16 @@ impl Rig {
     }
 
     fn command(&self) -> Command {
-        let mut path = self.dir.path().join("bin").into_os_string();
+        self.command_at("bin", "host.toml")
+    }
+
+    fn command_at(&self, bin: &str, file: &str) -> Command {
+        let mut path = self.dir.path().join(bin).into_os_string();
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap());
         let mut command = Command::new(program());
         command
-            .env("HGL_AI_HOST_FILE", self.dir.path().join("host.toml"))
+            .env("HGL_AI_HOST_FILE", self.dir.path().join(file))
             .env("PATH", path)
             .stdin(Stdio::null());
         command
@@ -257,9 +267,93 @@ impl Rig {
             .unwrap();
     }
 
+    /// A second bridge on this machine, for [`OTHER`] with a login of its own,
+    /// which the mix allows.
+    async fn second_host(&self) -> Program {
+        let rules = self.connect("rules").await;
+        let doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+        let mut value = doc.value;
+        value["accounts"]["other"] = json!({"host":OTHER,"user":user(),"runtime":"codex"});
+        value["mix"][0]["models"][0]["accounts"] = json!(["login", "other"]);
+        rules
+            .doc_update("doc.rules.rules", value, doc.revision)
+            .await
+            .unwrap();
+
+        let at = self.dir.path().to_str().unwrap();
+        fs::create_dir(self.dir.path().join("bin-b")).unwrap();
+        fs::copy(
+            self.dir.path().join("bin/roles"),
+            self.dir.path().join("bin-b/roles"),
+        )
+        .unwrap();
+        let adaptor = self.dir.path().join("bin-b/seat-codex");
+        let text = ADAPTOR.replace("DIR", at).replace("HOST", OTHER);
+        fs::write(&adaptor, text).unwrap();
+        fs::set_permissions(&adaptor, fs::Permissions::from_mode(0o755)).unwrap();
+        let key = self.live.credential(&format!("bridge.{OTHER}")).render();
+        fs::write(self.dir.path().join("key-b"), key).unwrap();
+        let file = fs::read_to_string(self.dir.path().join("host.toml")).unwrap();
+        let file = file
+            .replace(HOST, OTHER)
+            .replace("/bin/roles", "/bin-b/roles")
+            .replace("/bridge'", "/bridge-b'")
+            .replace("/key'", "/key-b'")
+            .replace("[bridge.logins.login]", "[bridge.logins.other]");
+        fs::write(self.dir.path().join("host-b.toml"), file).unwrap();
+        let mut command = self.command_at("bin-b", "host-b.toml");
+        Program(command.spawn().unwrap())
+    }
+
+    /// The pipe that the turn of the note `gated` reads before it ends.
+    fn gate(&self) -> PathBuf {
+        let path = self.dir.path().join("go");
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `name` is a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        path
+    }
+
+    /// The turns that ran for the note `id`.
+    fn runs(&self, id: &str) -> usize {
+        let note = format!("\"id\":\"{id}\"");
+        let lines = self.lines("requests");
+        // Not its place in a later turn's history.
+        let taken = |line: &&String| {
+            line.split_once("\"notes\":[")
+                .is_some_and(|(_, notes)| notes.contains(&note))
+        };
+        lines.iter().filter(taken).count()
+    }
+
+    /// The ends published of the turns of the note `id`.
+    async fn ends(&self, id: &str) -> Vec<Message> {
+        let started = self.published("evt.bridge.turn").await;
+        let turn = started
+            .iter()
+            .find(|m| m.body["phase"] == "started" && m.body["notes"][0]["id"] == id)
+            .map(|m| m.body["id"].clone());
+        let ended = started
+            .into_iter()
+            .filter(|m| m.body["phase"] != "started" && Some(&m.body["id"]) == turn.as_ref());
+        ended.collect()
+    }
+
     fn lines(&self, name: &str) -> Vec<String> {
         let text = fs::read_to_string(self.dir.path().join(name)).unwrap_or_default();
         text.lines().map(str::to_owned).collect()
+    }
+}
+
+impl Drop for Rig {
+    /// A test that failed can leave a turn at the gate, and no program to end it.
+    fn drop(&mut self) {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut open = fs::OpenOptions::new();
+        let open = open.write(true).custom_flags(libc::O_NONBLOCK);
+        if let Ok(mut gate) = open.open(self.dir.path().join("go")) {
+            let _ = gate.write_all(b"go\n");
+        }
     }
 }
 
@@ -796,6 +890,120 @@ async fn a_reply_reaches_a_control_seats_topic_past_the_notes_that_wait() {
     for (note, id) in given[2..].iter().zip(held) {
         assert_eq!(note["note"]["body"], json!({"text":id}), "{note}");
     }
+}
+
+/// Whether `body` states `phase` of the turn of the note `id`, where its start
+/// named the note.
+fn of(body: &Value, phase: &str, id: &str) -> bool {
+    body["phase"] == phase && body["notes"][0]["id"] == id
+}
+
+/// A worker bound over while its turn runs, on two built programs: the bridge
+/// that takes the bind states the one end of that turn, and the note, which the
+/// second host is given again, runs no other. The next note runs there.
+#[tokio::test]
+async fn a_displaced_workers_note_gets_no_second_turn() {
+    let rig = Rig::new().await;
+    rig.gate();
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let first = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    let second = rig.second_host().await;
+    next(&mut ups, |b| b["host"] == OTHER).await;
+    rig.bind().await;
+    rig.note("gated", "note.assign").await;
+    let started = next(&mut turns, |b| of(b, "started", "gated")).await;
+
+    let over = json!({"worker":worker(),"number":2,"account":"other","model":"model-a",
+        "host":OTHER,"step":"dec-2","over":true});
+    let bound = rig.ask(&rig.coordinator, "req.bridge.bind", over).await;
+    assert_eq!(bound["state"], "done", "{bound}");
+    let turn = started.body["id"].clone();
+    let displaced = next(&mut turns, |b| b["phase"] == "ended" && b["id"] == turn).await;
+    assert_eq!(displaced.body["outcome"], "displaced", "{}", displaced.body);
+    assert_eq!(displaced.env.sender, format!("bridge.{OTHER}"));
+
+    rig.note("next", "note.assign").await;
+    let started = next(&mut turns, |b| of(b, "started", "next")).await;
+    assert_eq!(started.body["host"], OTHER, "{}", started.body);
+    let turn = started.body["id"].clone();
+    next(&mut turns, |b| b["phase"] == "ended" && b["id"] == turn).await;
+    assert_eq!((rig.runs("gated"), rig.runs("next")), (1, 1));
+    assert_eq!(rig.ends("gated").await.len(), 1);
+    assert!(first.stop().success());
+    assert!(second.stop().success());
+}
+
+/// The built program stops after it decided a turn's end and before the hub took
+/// it: the events' stream takes no message then. The note stays unsettled. The
+/// next start states that end once, and the note, given again, runs no turn.
+#[tokio::test]
+async fn an_end_decided_before_a_restart_is_published_once_and_runs_nothing() {
+    let rig = Rig::new().await;
+    let gate = rig.gate();
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let bridge = rig.connect(&format!("bridge.{HOST}")).await;
+    let running = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    rig.bind().await;
+    rig.note("gated", "note.assign").await;
+    next(&mut turns, |b| of(b, "started", "gated")).await;
+
+    let admin = rig.live.admin();
+    let events = admin.get_stream("EVT").await.unwrap();
+    let kept = events.cached_info().config.clone();
+    let mut full = kept.clone();
+    full.max_message_size = 1;
+    admin.update_stream(&full).await.unwrap();
+    let mut doc = bridge.doc_watch(DOC).await.unwrap();
+    fs::write(&gate, "go\n").unwrap();
+    let decided = loop {
+        let value = doc.next().await.unwrap().unwrap().value;
+        let last = value["turns"].as_array().and_then(|t| t.last());
+        if let Some(end) = last
+            && value.get("turn").is_none()
+        {
+            break end.clone();
+        }
+    };
+    assert_ne!(decided["published"], true, "{decided}");
+    running.stop();
+    assert!(rig.ends("gated").await.is_empty());
+    assert_eq!(unsettled(&rig).await, 1);
+    admin.update_stream(&kept).await.unwrap();
+
+    let running = Program::start(&rig);
+    let ended = next(&mut turns, |b| {
+        b["phase"] == "ended" && b["id"] == decided["body"]["id"]
+    })
+    .await;
+    assert_eq!(ended.body, decided["body"]);
+    rig.note("next", "note.assign").await;
+    let started = next(&mut turns, |b| of(b, "started", "next")).await;
+    let turn = started.body["id"].clone();
+    next(&mut turns, |b| b["phase"] == "ended" && b["id"] == turn).await;
+    rig.bind().await;
+    assert_eq!((rig.runs("gated"), rig.runs("next")), (1, 1));
+    assert_eq!(rig.ends("gated").await.len(), 1);
+    assert_eq!(unsettled(&rig).await, 0);
+    assert!(running.stop().success());
+}
+
+/// How many notes the bridge's readers on the hub hold unsettled or have still
+/// to be given.
+async fn unsettled(rig: &Rig) -> u64 {
+    let notes = rig.live.admin().get_stream("NOTE").await.unwrap();
+    let mut readers = notes.consumers();
+    let mut found = 0;
+    while let Some(reader) = readers.next().await {
+        let reader = reader.unwrap();
+        if reader.name.starts_with("bridge+") {
+            found += reader.num_ack_pending as u64 + reader.num_pending;
+        }
+    }
+    found
 }
 
 #[tokio::test]

@@ -437,3 +437,29 @@ identity with a dot (per host) is named by its unit (`seat-ref.v1`).
 - `cleanup.rs:288` `owed_removals_survive_a_restart`: tree removal is the
   tree unit's. A clearing that a stop cut short is finished after restart
   (`a_cleared_topic_that_no_mark_names_is_finished_after_a_restart`).
+- roles `hold.rs`: the held seat's notes, the fleet hold, the unreadable hold
+  and the ending note keep their names in `tests/contracts.rs`; the
+  controller's exemption is `a_hold_that_names_no_seat_leaves_the_controller`.
+  Holds are part of `doc.rules` here, so rules that cannot be read hold every
+  seat, the controller too. A turn killed on a held seat is not run again: an
+  admitted turn has one end
+  (`restart_fails_an_admitted_turn_once_without_another_command`).
+- roles `priority.rs`, what holds here: a closure passes queued work and it
+  drops (`a_closure_passes_a_topics_notes_that_wait_and_they_drop`, and
+  `a_hold_stops_the_reply_and_a_closure_passes_the_notes_that_wait` live);
+  stream order after a late delivery
+  (`a_queue_is_in_stream_order_with_a_bounded_number_of_bodies`,
+  `a_control_seats_notes_given_before_a_restart_keep_their_order`); notes that
+  wait are kept by each beat and returned by a stop
+  (`a_held_seat_keeps_its_notes_until_the_clear`,
+  `a_stop_returns_every_held_note`).
+- roles `priority.rs`, dropped: a note's `priority` changes no order here, and
+  no later closure is looked for before a turn starts. The fake bus, the
+  fetcher task and its wake-up are replaced by the kit's inbox. A note is its
+  id, not its place in a stream (a stream made again is #3540), and its end is
+  its document, not a tree registry's mark.
+- roles `build_receipts.rs`: builder receipts and recovery references are v2's
+  wire. A reply is a `note.build` or `note.test` matched to its wait, once
+  (`only_the_proven_reply_of_a_wait_ends_it_once`,
+  `a_reply_ends_its_wait_once_wherever_the_bridge_stops`). There are no defer
+  rules here.

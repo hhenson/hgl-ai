@@ -563,6 +563,9 @@ async fn a_held_seat_keeps_its_notes_until_the_clear() {
     let place = h.send(&id).await;
     h.state("held", Some(1)).await;
     assert!(h.roles.runs().is_empty() && h.p.hub.events(&place).is_empty());
+    // Each beat keeps a note that waits from being given again.
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| hub.progress_count(&place) > 0).await;
     let notes = h.events("evt.bridge.note");
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].body["state"], "taken");
