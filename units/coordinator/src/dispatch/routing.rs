@@ -328,7 +328,7 @@ impl Dispatch {
     }
 
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
-        let (mut j, rev) = Journal::load(hub, task).await?;
+        let (mut j, rev) = Journal::load(hub, task, None).await?;
         let mut rev = rev.context("missing task pool")?;
         if j.row.review.step.is_none() {
             return Ok(());
@@ -500,7 +500,8 @@ impl Dispatch {
                         snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
                     });
                     Order {
-                        id: format!("review-{trigger}-{}", rev.0),
+                        // A rules or main event routes every task at its trigger.
+                        id: format!("review-{trigger}-{}-{}", rev.0, crate::review::scope(task)),
                         trigger,
                         visit: j.row.review.ready_after(),
                         intent,

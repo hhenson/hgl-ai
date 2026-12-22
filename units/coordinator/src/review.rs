@@ -46,6 +46,20 @@ pub struct ReviewDecision {
     pub pr: Option<u64>,
     pub choice: Result<Candidate, String>,
     supersedes: Option<String>,
+    // One trigger can fold several tasks, for a same-ID writer conflict.
+    // Each task then needs its own decision ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+}
+
+/// A stable ID fragment for one task, for IDs shared by a trigger.
+pub(crate) fn scope(task: &Task) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(format!("{}#{}", task.repo, task.issue))
+    );
+    digest[..16].to_owned()
 }
 
 impl History {
@@ -207,6 +221,7 @@ impl History {
         &mut self,
         task: &Task,
         trigger: u64,
+        shared: bool,
         rules: &Rules,
         settings: &LandingSettings,
     ) {
@@ -239,6 +254,7 @@ impl History {
             pr,
             choice,
             supersedes: self.step.as_ref().map(ReviewDecision::id),
+            scope: shared.then(|| scope(task)),
         });
     }
 
@@ -246,6 +262,7 @@ impl History {
         if let Some(step) = &mut self.step {
             step.supersedes = Some(step.id());
             step.trigger = trigger;
+            step.scope = None;
             step.choice = Err("task closed".into());
         }
         self.ready.clear();
@@ -256,7 +273,10 @@ impl History {
 
 impl ReviewDecision {
     pub(crate) fn id(&self) -> String {
-        format!("inputs-{}", self.trigger)
+        match &self.scope {
+            Some(scope) => format!("inputs-{}-{scope}", self.trigger),
+            None => format!("inputs-{}", self.trigger),
+        }
     }
 
     pub(crate) fn decision_event(&self) -> Draft {

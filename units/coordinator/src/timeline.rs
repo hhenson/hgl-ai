@@ -62,10 +62,13 @@ struct Event {
     kind: String,
 }
 
-pub(crate) async fn turns(hub: &dyn Hub, task: &Task) -> Result<Vec<(String, u64)>> {
+/// The task's retained turn events in EVT order, and the place through
+/// which the state unit has folded the timeline (none when it is absent).
+pub(crate) async fn turns(hub: &dyn Hub, task: &Task) -> Result<(Vec<(String, u64)>, Option<u64>)> {
     let Some(parts) = read_parts(hub, task).await? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
+    let folded = parts.iter().map(|p| p.folded.place).max();
     let mut turns: Vec<_> = parts
         .into_iter()
         .flat_map(|p| p.rows)
@@ -73,7 +76,7 @@ pub(crate) async fn turns(hub: &dyn Hub, task: &Task) -> Result<Vec<(String, u64
         .map(|e| (e.id, e.place))
         .collect();
     turns.sort_by_key(|(_, at)| *at);
-    Ok(turns)
+    Ok((turns, folded))
 }
 
 pub(crate) struct Label {

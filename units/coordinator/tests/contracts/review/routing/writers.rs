@@ -192,6 +192,17 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
             }
         })
         .await;
+        if !archive {
+            let rows = [&first, &next]
+                .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}));
+            let doc = json!({
+                "repo":"demo","issue":12,"rows":rows,"folded":{"id":"event-21","place":21}
+            });
+            p.connect("state")
+                .doc_create("doc.state.timeline.demo.12", doc)
+                .await
+                .unwrap();
+        }
         play(&ctx, &ready(21, HEAD, Some(40))).await;
         if archive {
             // Only the later start can be fetched by its turn ID. A partial
@@ -202,7 +213,7 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
             let rows = [&first, &next]
                 .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}));
             let doc = json!({
-                "repo":"demo","issue":12,"rows":rows,"folded":{"id":next.env.id,"place":next.place.seq}
+                "repo":"demo","issue":12,"rows":rows,"folded":{"id":"event-22","place":22}
             });
             p.connect("state")
                 .doc_create("doc.state.timeline.demo.12", doc)
@@ -326,7 +337,7 @@ async fn writer_envelopes_match_the_owing_turn_after_reload() {
                     for m in &mut turns {
                         inject(&p, m);
                     }
-                    turn_timeline(&p, &turns.iter().collect::<Vec<_>>()).await;
+                    turn_timeline(&p, &turns.iter().collect::<Vec<_>>(), 30).await;
                 } else {
                     if reverse {
                         turns.reverse();
@@ -548,7 +559,7 @@ async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
             let done = &turns[2];
             let doc = json!({"repo":"demo","issue":12,
                 "rows":[{"place":done.place.seq,"id":done.env.id,"kind":done.env.kind}],
-                "folded":{"id":done.env.id,"place":done.place.seq}});
+                "folded":{"id":"event-20","place":20}});
             p.connect("state")
                 .doc_create("doc.state.timeline.demo.12", doc)
                 .await
@@ -586,14 +597,15 @@ async fn slice_two(p: &Player, ctx: &Ctx, archive: bool) {
     .await;
 }
 
-async fn turn_timeline(p: &Player, turns: &[&Message]) {
+// The state unit folds the task's later events too, such as its labels and
+// Ready, so `through` is the place its timeline has been folded through.
+async fn turn_timeline(p: &Player, turns: &[&Message], through: u64) {
     let rows: Vec<_> = turns
         .iter()
         .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}))
         .collect();
-    let last = turns.last().unwrap();
     let doc = json!({"repo":"demo","issue":12,"rows":rows,
-        "folded":{"id":last.env.id,"place":last.place.seq}});
+        "folded":{"id":format!("event-{through}"),"place":through}});
     p.connect("state")
         .doc_create("doc.state.timeline.demo.12", doc)
         .await
@@ -622,22 +634,27 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
             slice_two(&p, &ctx, archive).await;
             let all: Vec<_> = turns.iter().collect();
             if grow {
-                // Save a recovery from a timeline behind the old row, then
-                // let the timeline catch up without any redelivery.
-                turn_timeline(&p, &all[..all.len() - 1]).await;
+                // Save a recovery from a timeline behind the old row. Ready
+                // arrives before the timeline catches up, so nothing routes
+                // until it covers the first fold after the upgrade.
+                let prefix = &all[..all.len() - 1];
+                turn_timeline(&p, prefix, prefix.last().unwrap().place.seq).await;
                 labels(&p, &ctx, 25, "demo", 12, "sensitive").await;
+                play(&ctx, &ready(30, HEAD, Some(40))).await;
+                assert!(asks(&p).is_empty(), "{case} {archive}");
                 let last = all.last().unwrap();
                 revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
                     doc["rows"].as_array_mut().unwrap().push(
                         json!({"place":last.place.seq,"id":last.env.id,"kind":last.env.kind}),
                     );
-                    doc["folded"] = json!({"id":last.env.id,"place":last.place.seq});
+                    doc["folded"] = json!({"id":"event-30","place":30});
                 })
                 .await;
+                play(&ctx, &changed(31)).await;
             } else {
-                turn_timeline(&p, &all).await;
+                turn_timeline(&p, &all, 30).await;
+                play(&ctx, &ready(30, HEAD, Some(40))).await;
             }
-            play(&ctx, &ready(30, HEAD, Some(40))).await;
             let choice = one(&ctx).await.choice;
             assert_eq!(choice.is_ok(), valid, "{case} {archive} {grow}: {choice:?}");
             assert_eq!(
@@ -681,7 +698,7 @@ async fn slice_two_rows_judge_early_deliveries_only_with_the_timeline() {
             play(&ctx, &early).await;
             play(&ctx, &ready(30, HEAD, Some(40))).await;
             assert!(asks(&p).is_empty(), "{case} {archive}");
-            turn_timeline(&p, &retained).await;
+            turn_timeline(&p, &retained, 30).await;
             play(&ctx, &changed(31)).await;
             let choice = one(&ctx).await.choice;
             assert_eq!(choice.is_ok(), valid, "{case} {archive}: {choice:?}");
@@ -793,4 +810,80 @@ async fn a_reused_reading_turn_id_marks_the_task_its_writer_copy_names() {
         assert_eq!(asks(&p).len(), usize::from(valid), "{case}");
         assert!(answering.findings().is_empty());
     }
+}
+
+fn second_task(m: &mut Message) {
+    let a = m.env.about.as_mut().unwrap();
+    a.issue = Some(13);
+    if a.pr.is_some() {
+        a.pr = Some(41);
+    }
+    for field in ["task", "seat"] {
+        if m.body[field].is_object() {
+            m.body[field]["issue"] = json!(13);
+        }
+    }
+    if m.body["ready_authors"].is_object() {
+        m.body["ready_authors"]["task"]["issue"] = json!(13);
+    }
+}
+
+#[tokio::test]
+async fn a_writer_conflict_naming_two_tasks_keeps_one_decision_per_task() {
+    let (p, unit, ctx, m) = setup_route(14, false, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    assert_eq!(asks(&p).len(), 1);
+    // An eligible second task, demo#13 on PR 41.
+    labels(&p, &ctx, 8, "demo", 13, "sensitive").await;
+    let mut writer13 = writer(10);
+    writer13.body["family"] = json!("gpt");
+    writer13.body["id"] = json!("20261219T090000Z-thirteen");
+    let mut events = vec![
+        pr(9, "unlabelled", HEAD, None),
+        writer13,
+        pr(11, "opened-with-files", HEAD, Some(13)),
+        pr(12, "read", HEAD, Some(13)),
+        ready(13, HEAD, Some(41)),
+    ];
+    for e in &mut events {
+        second_task(e);
+        play(&ctx, e).await;
+    }
+    assert_eq!(asks(&p).len(), 2);
+    // One authenticated EVT ID: a writer end for each task.
+    let mut first = writer(20);
+    first.env.id = "shared-end".into();
+    first.body["family"] = json!("gpt");
+    first.body["id"] = json!("20261219T091000Z-shared");
+    inject(&p, &mut first);
+    let mut copy = first.clone();
+    copy.place.seq = 30;
+    second_task(&mut copy);
+    // Replay the shared trigger, then deliver the original.
+    play(&ctx, &copy).await;
+    play(&ctx, &copy).await;
+    play(&ctx, &first).await;
+    let shared: Vec<_> = all(&p, "evt.coordinator.decision")
+        .into_iter()
+        .filter(|d| d.env.id.starts_with("inputs-30"))
+        .collect();
+    let mut issues: Vec<_> = shared
+        .iter()
+        .map(|d| d.env.about.as_ref().unwrap().issue.unwrap())
+        .collect();
+    issues.sort_unstable();
+    assert_eq!(issues, [12, 13], "{shared:?}");
+    assert_ne!(shared[0].env.id, shared[1].env.id);
+    let rows = inputs(&ctx).await;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(
+            row.choice.unwrap_err().contains("conflict"),
+            "{:?}",
+            row.task
+        );
+    }
+    assert_eq!(asks(&p).len(), 2);
+    assert!(answering.findings().is_empty());
 }

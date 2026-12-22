@@ -457,3 +457,27 @@ async fn an_indexed_answer_id_keeps_one_answer_in_either_delivery_order() {
         assert!(answering.findings().is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_same_id_answer_contradiction_keeps_an_accepted_signoff() {
+    for indexed in [true, false] {
+        let (p, unit, ctx, m) = setup_route(19, true, true).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        play(&ctx, &arch(8, HEAD)).await;
+        assert_eq!(all(&p, "note.signoff").len(), 1);
+        let mut first = receipt(&asks(&p)[0], 41, NEON, "clean");
+        if indexed {
+            inject(&p, &mut first);
+        }
+        play(&ctx, &first).await;
+        let mut copy = first.clone();
+        copy.place.seq = first.place.seq + 1;
+        copy.body["limitations"] = json!("new limitations");
+        play(&ctx, &copy).await;
+        play(&ctx, &changed(50)).await;
+        assert_eq!(decisions(&p, "escalate").len(), 1, "{indexed}");
+        assert_eq!(all(&p, "note.signoff").len(), 1, "{indexed}");
+        assert!(answering.findings().is_empty());
+    }
+}

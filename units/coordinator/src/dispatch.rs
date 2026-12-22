@@ -166,7 +166,12 @@ impl Row {
 }
 
 impl Journal {
-    async fn load(hub: &dyn Hub, task: &Task) -> Result<(Self, Option<Revision>)> {
+    // Only a fold passes its trigger, since only a fold always saves.
+    async fn load(
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: Option<u64>,
+    ) -> Result<(Self, Option<Revision>)> {
         let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
             Some((mut journal, revision)) => {
                 if journal.row.task != *task {
@@ -184,7 +189,12 @@ impl Journal {
                 None,
             ),
         };
-        journal.row.review.writers.recover(hub, task).await?;
+        journal
+            .row
+            .review
+            .writers
+            .recover(hub, task, trigger)
+            .await?;
         Ok((journal, revision))
     }
 
@@ -338,7 +348,7 @@ impl Dispatch {
             }
         }
         for row in &mut rows {
-            row.review.writers.recover(hub, &row.task).await?;
+            row.review.writers.recover(hub, &row.task, None).await?;
         }
         ensure!(
             hub.doc_get(KEY)
@@ -529,7 +539,7 @@ impl Dispatch {
             worker.helper() && hgl_ai_kit::hub::is_id(ask),
             "invalid helper ask"
         );
-        let (mut journal, revision) = Journal::load(hub, &worker.task).await?;
+        let (mut journal, revision) = Journal::load(hub, &worker.task, None).await?;
         ensure!(
             !journal
                 .row
@@ -568,7 +578,7 @@ impl Dispatch {
 
     /// Transfer the reservation to the task's open asks in one pool revision.
     pub async fn open_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
-        let (mut journal, revision) = Journal::load(hub, &worker.task).await?;
+        let (mut journal, revision) = Journal::load(hub, &worker.task, None).await?;
         let reserved = journal.release_ask(worker, ask);
         let open = journal
             .row
@@ -587,7 +597,7 @@ impl Dispatch {
 
     /// A coordinator cancellation has the same scope as the helper's done.
     pub async fn cancel_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
-        let (mut journal, revision) = Journal::load(hub, &worker.task).await?;
+        let (mut journal, revision) = Journal::load(hub, &worker.task, None).await?;
         journal.end_ask(worker, ask);
         journal.save(hub, revision).await?;
         Ok(())
@@ -808,7 +818,7 @@ impl Dispatch {
         task: Task,
         initial: Option<crate::pull::Pull>,
     ) -> Result<Handled> {
-        let (mut journal, revision) = Journal::load(hub, &task).await?;
+        let (mut journal, revision) = Journal::load(hub, &task, Some(m.place.seq)).await?;
         let trigger = m.place.seq;
         // A skipped delivery may still owe its publication. A later step
         // must never supersede an ID that the hub hasn't recorded.
@@ -831,6 +841,7 @@ impl Dispatch {
             return Ok(Handled::Done);
         }
         let previous_class = row.work.class;
+        let shared = matches!(fact, Fact::WriterConflict(_));
         // Replays finish publication above. Never mint a second outcome
         // under an old trigger if the rules have changed in the meantime.
         let mut changed = false;
@@ -868,8 +879,8 @@ impl Dispatch {
                 changed = row.review.writers.mark_conflict();
                 false
             }
-            Fact::ReceiptConflict(_) => {
-                row.proofs.mark_conflict();
+            Fact::ReceiptConflict(_, signoff) => {
+                row.proofs.mark_conflict(signoff);
                 false
             }
             Fact::Turn(task) => {
@@ -949,7 +960,7 @@ impl Dispatch {
         let row = &mut journal.row;
         if (changed || attempt) && row.review.active() {
             row.review
-                .refresh(&task, trigger, &rules(hub).await?, &self.landing);
+                .refresh(&task, trigger, shared, &rules(hub).await?, &self.landing);
         }
         let revision = journal.save(hub, revision).await?;
         if journal
@@ -1061,8 +1072,11 @@ impl Unit for Dispatch {
                 if first.env.fixed() == m.env.fixed() && first.body == m.body {
                     first
                 } else {
+                    let signoff = [first, m]
+                        .iter()
+                        .any(|copy| copy.env.kind == "evt.roles.signoff");
                     return match self
-                        .handle_fact(ctx.hub.as_ref(), m, Fact::ReceiptConflict(task))
+                        .handle_fact(ctx.hub.as_ref(), m, Fact::ReceiptConflict(task, signoff))
                         .await
                     {
                         Ok(outcome) => outcome,

@@ -21,12 +21,20 @@ pub(crate) struct Writers {
     #[serde(default)]
     legacy: Legacy,
     conflict: bool,
+    // Set by recovery: the timeline has not yet folded through `legacy.through`.
+    #[serde(skip)]
+    uncovered: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Legacy {
     starts: BTreeSet<String>,
     done: BTreeSet<String>,
+    // Every event the old row acknowledged precedes the first fold after
+    // the upgrade. Deliveries held for recovery raise this place. Only a
+    // timeline folded through it can show every candidate for a key.
+    #[serde(default)]
+    through: Option<u64>,
 }
 
 // The projected links omit notes, actions and envelope fields. Remember
@@ -227,7 +235,13 @@ impl Writers {
     // Each such legacy key stays pending until retained evidence resolves
     // it. Compare every retained candidate for the key, not just the first,
     // since the old row may already have acknowledged a contradictory one.
-    pub async fn recover(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
+    pub async fn recover(
+        &mut self,
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.uncovered = false;
         if self.conflict {
             return Ok(());
         }
@@ -265,6 +279,10 @@ impl Writers {
             );
         }
         let owed = self.legacy.done.clone();
+        let legacy = !self.legacy.starts.is_empty() || !owed.is_empty();
+        if legacy && self.legacy.through.is_none() {
+            self.legacy.through = trigger;
+        }
         if starts.is_empty() && owed.is_empty() {
             return Ok(());
         }
@@ -307,7 +325,10 @@ impl Writers {
                 consider(&m)?;
             }
         }
-        for (id, place) in crate::timeline::turns(hub, task).await? {
+        let (retained, folded) = crate::timeline::turns(hub, task).await?;
+        self.uncovered =
+            legacy && !matches!((self.legacy.through, folded), (Some(at), Some(f)) if f >= at);
+        for (id, place) in retained {
             if let Some(m) = hub.fetch(&id).await?
                 && m.place.seq == place
             {
@@ -365,6 +386,7 @@ impl Writers {
         // which retained event the saved row acknowledged, so leave the key
         // pending for recovery to compare every retained candidate.
         if self.pending(m) {
+            self.legacy.through = self.legacy.through.max(Some(m.place.seq));
             return Ok(false);
         }
         if (b["can_write"] == true || b["phase"] == "round-end-done")
@@ -415,6 +437,9 @@ impl Writers {
     ) -> Result<BTreeSet<String>, &'static str> {
         if self.conflict {
             return Err("conflicting turn evidence");
+        }
+        if self.uncovered {
+            return Err("waiting for retained writer history");
         }
         if self.done.keys().any(|id| !self.ends.contains_key(id)) {
             return Err("missing owing turn");

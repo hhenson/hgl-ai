@@ -20,6 +20,10 @@ pub(crate) struct Proofs {
     #[serde(default)]
     observed: BTreeMap<String, EffortHistory>,
     conflict: bool,
+    // Contradictory reviewer answers block the review stage, but leave an
+    // independent architect signoff to be judged on its own evidence.
+    #[serde(default)]
+    review_conflict: bool,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -123,6 +127,10 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
 }
 
 impl Seen {
+    fn signoff(&self) -> bool {
+        matches!(self.reviewer, Some(Seat::Control { .. }))
+    }
+
     // The bridge resolves a tier from its host configuration. Check the
     // authenticated resolution against the seat's placement and any pins.
     fn architect(&self, rules: &crate::Rules, name: &str) -> bool {
@@ -251,7 +259,13 @@ impl Proofs {
             let mut copy = seen;
             let first = old.seq.min(copy.seq);
             copy.seq = old.seq;
-            self.conflict |= old != &copy;
+            if old != &copy {
+                if old.signoff() || copy.signoff() {
+                    self.conflict = true;
+                } else {
+                    self.review_conflict = true;
+                }
+            }
             old.seq = first;
         } else {
             self.conflict |= self.seen.values().any(|s| s.seq == seen.seq);
@@ -259,8 +273,12 @@ impl Proofs {
         }
     }
 
-    pub fn mark_conflict(&mut self) {
-        self.conflict = true;
+    pub fn mark_conflict(&mut self, signoff: bool) {
+        if signoff {
+            self.conflict = true;
+        } else {
+            self.review_conflict = true;
+        }
     }
 
     pub fn sent(&mut self, seq: u64, head: &str, visit: u64, worker: &Worker, binding: &Binding) {
@@ -528,7 +546,7 @@ impl Proofs {
             receipts,
             signed,
             findings,
-            conflict,
+            conflict: conflict || self.review_conflict,
             past,
             requests: &self.requests,
         })
