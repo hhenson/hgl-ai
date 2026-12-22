@@ -1,6 +1,7 @@
 # roles
 
-`roles turn --request FILE --json` runs one implementor or reviewer turn. The bridge
+`roles turn --request FILE --json` runs one implementor or reviewer turn, or an
+architect's turn for one sign-off. The bridge
 supplies the binding, deliveries and task context. It publishes the returned
 messages and merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -50,6 +51,26 @@ over 16 MiB fails preparation.
 The role checks the receipt against the request, binding and clean checkout.
 It returns the event only after a successful run and a final checkout check.
 The bridge publishes it and the forge posts it. No task round end runs.
+
+## Sign-off
+
+An architect's turn takes one `note.signoff.v1` from the coordinator, in the
+architect's topic of the task (#3383). The request has the control seat, its
+topic and an inbox target. The topic holds the tree, the binding and the
+session. Any other note, or another control seat's turn, is refused.
+
+The checkout, its checks and the writable session are a review's, at the
+exact head of the note. The diff is always the whole change from the merge
+base with `main`: the note names no stack predecessor. Cap runs it in its
+`seat` profile, since it names no control role. A topic with a session
+resumes it, and the thread is needed only without one.
+
+The turn sends one answer. `note send --kind signoff --body-file -` takes the
+JSON of the prompt, clean and with evidence, and returns one
+`evt.roles.signoff.v2` in the name of the control seat. To withhold it the
+architect sends `note send --kind blocked` with its objections, and no
+sign-off leaves. No answer fails the turn. As for a receipt, the answer
+leaves only after a successful run and a final checkout check.
 
 ## End of a task
 
