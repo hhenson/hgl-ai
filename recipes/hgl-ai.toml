@@ -207,7 +207,9 @@ needs = ["tool:cargo", "tool:git"]
 name = "v3"
 # No HGL_AI_BASE_COMPARISON = "tree" here or in v3-hub: `units/checks change` finds a
 # batch's members by commit ancestry, so a pass holds for its base commit only (hgl-ai#2932).
-env = { HGL_AI_REQUIRES_BASE = "fallback" }
+# HGL_AI_V3_AT_ONCE: how many targets the gate runs side by side (hgl-ai#3322). A new
+# recipe revision changes it for the next build. The gate's log names the figure in force.
+env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_V3_AT_ONCE = "4" }
 # The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
 on = ["pull-request"]
 run = """
@@ -234,14 +236,15 @@ platforms = ["linux", "macos"]
 paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
 cargo_group = "v3"
 parallel_safe = true
-memcap_gb = 16
+# Runs of one target at a time reached 16 GiB, their cap. Overlapped tests need more.
+memcap_gb = 24
 time = "60m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server"]
 
 [[step]]
 name = "v3-hub"
-env = { HGL_AI_REQUIRES_BASE = "fallback" }
+env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_V3_AT_ONCE = "4" }
 # The units of ci/v3-hub-units.txt, which run on the hub host only.
 on = ["pull-request"]
 run = """
@@ -266,10 +269,11 @@ fi
 """
 platforms = ["linux"]
 paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
-cargo_group = "v3"
+# Its own Cargo outputs, so that it overlaps `v3`.
+cargo_group = "v3-hub"
 parallel_safe = true
-# Highest peak 10.31 GiB (Linux 10.31).
-memcap_gb = 14
+# Highest peak 12.81 GiB (Linux 12.81), one target at a time.
+memcap_gb = 20
 time = "60m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:node", "tool:npm"]

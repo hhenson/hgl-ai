@@ -393,6 +393,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     The gate keeps each target's pass under `HGL_AI_BUILD_DIR`. A retry in the same
     build, at the same tree and base, runs only the targets without one, and the file
     checks. The step passes only when every target has passed (hgl-ai#3322).
+    `HGL_AI_V3_AT_ONCE` (default 4, 1 to 99, set in each step's `env`) is how many
+    targets run side by side. A new recipe revision changes it for the next build. The
+    log names the figure in force, and a bad value gives the default. The targets of a
+    step share its Cargo outputs, so their builds take turns and their tests overlap.
+    The two steps have a group each, so they overlap too.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.
