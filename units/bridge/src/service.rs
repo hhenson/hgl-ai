@@ -112,8 +112,10 @@ pub(super) async fn serve(
     tokio::select! {
         biased;
         () = &mut stop => {
-            // The loop returns the notes it holds before the service goes.
-            // `given` ends with the loop too, so a loop that fails ends the wait.
+            // The loop returns the notes it holds before the service goes. A
+            // hub that does not answer is not waited for any more: the call
+            // that the loop waits in gives up, and `given` ends with the loop.
+            link.stop();
             let (done, given) = oneshot::channel();
             let _ = stops.send(done).await;
             let _ = given.await;

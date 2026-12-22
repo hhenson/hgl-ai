@@ -161,7 +161,8 @@ time: it reads its topics' subjects too, which `note_inbox` does not take.
 - A stop of `Bridge::serve` returns every held delivery, so that the next
   start is given each soon. It comes again after `return_after_s`: the hub
   may hear that the inbox closed after it hears of the return, and a note
-  that came at once could go to the stopping process.
+  that came at once could go to the stopping process. A stop does not wait
+  for a hub that does not answer.
 - After a bridge that did not return them, they come again when their
   acknowledgement wait ends (five minutes). Until all have, only replies and
   closures pass, so that the other notes keep their order.
