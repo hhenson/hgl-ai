@@ -222,6 +222,10 @@ pub struct Driven {
     pub unreachable: bool,
 }
 
+/// The commit that the kit compiles into a program (`BUILD_COMMIT`). The lane sets it
+/// for an artifact, and no recipe can.
+pub const STAMP_ENV: &str = "HGL_AI_BUILD_COMMIT";
+
 /// The variables every step sees: `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR`,
 /// plus `CARGO_TARGET_DIR` and `TMPDIR` inside its build workspace.
 pub fn build_env(id: &str, ws: &Workspace) -> Vec<(String, String)> {

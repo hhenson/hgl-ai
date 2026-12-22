@@ -15,6 +15,7 @@ when = { authors_within = ["gpt"] }
     [[rule.path.stage]]
     id = "first"
     reviewer = "first"
+    writer_family_counts = true
     proof = ["sender", "key", "bridge"]
     seat_not_in = ["contributors"]
     main = "disjoint"

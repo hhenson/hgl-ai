@@ -304,8 +304,8 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         [&id, &doc.value["id"], new, &third]
             .map(|id| json!({"key":"host-a=hgl-ai=12","user":{"kind":"build","build":id}}))
     );
-    // The gate and main build state the same work under their own
-    // commits. Neither may point to the intermediate statement.
+    // The gate states the same work under its own commit, and may not point to
+    // the intermediate statement. The build of main has a stamp, so it is new work.
     let examples = p.contracts.examples("req.builder.run.v2").unwrap().0;
     let mut artifact_id = Value::Null;
     for (purpose, key) in [
@@ -346,17 +346,18 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         assert_eq!(d.value["base_sha"], head);
         assert_eq!(d.value["head"], head);
         assert_eq!(d.value["purpose"], purpose);
-        assert_eq!(&d.value["reused"]["from"], new);
         if purpose == "gate" {
+            assert_eq!(&d.value["reused"]["from"], new);
             assert!(!root.join("copy.json").exists(), "Ready covered the merge");
         } else {
+            assert!(d.value["reused"].is_null(), "{}", d.value);
             assert_eq!(d.value["version"], head);
             artifact_id = asked;
         }
     }
     assert_eq!(
         fs::read_to_string(root.join("build/checked")).unwrap(),
-        "change\ncontracts\nunits\nliterals\n"
+        "change\ncontracts\nunits\nliterals\ncontracts\nunits\nliterals\n"
     );
     let example = p
         .contracts
@@ -1107,9 +1108,15 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     refused(lane.remove_ended_place("host-a=hgl-ai=13"));
 }
 
-/// The cap of this tree, for the grants that the stub cannot apply.
+/// The cap of this tree, for the grants that the stub cannot apply. It has a build
+/// directory of its own, kept beside this test program's. Cargo sets `CARGO_PKG_NAME`
+/// and more for a test, and ring's build script depends on them: in the shared
+/// directory this build would replace ring and all that uses it, async-nats included,
+/// while another unit's doc tests read those files (hgl-ai#3474).
 #[cfg(target_os = "linux")]
 pub(crate) fn real_cap() -> String {
+    let test = std::env::current_exe().unwrap();
+    let own = test.parent().unwrap().join("real-cap");
     let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args([
             "build",
@@ -1119,6 +1126,8 @@ pub(crate) fn real_cap() -> String {
             "--message-format=json",
         ])
         .args(["--manifest-path", "../cap/Cargo.toml"])
+        .env("CARGO_TARGET_DIR", &own)
+        .env("CARGO_BUILD_BUILD_DIR", &own)
         .output()
         .unwrap();
     assert!(
@@ -1126,12 +1135,14 @@ pub(crate) fn real_cap() -> String {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout)
+    let cap = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find_map(|v| Some(v["executable"].as_str()?.to_owned()))
-        .unwrap()
+        .unwrap();
+    assert!(Path::new(&cap).starts_with(&own), "{cap}");
+    cap
 }
 
 /// hgl-ai#2999: under the real cap a linked checkout fetches main and is

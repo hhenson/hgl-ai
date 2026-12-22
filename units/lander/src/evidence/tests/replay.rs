@@ -461,7 +461,8 @@ fn refused_finding_keeps_its_original_cutoff_for_a_replayed_sol() {
         let events = [replay, finding, sol, writer()];
         let facts = check(&events, false);
         assert_eq!(facts.change.last_finding, Fact::Known(Some(53)));
-        assert!(matches!(facts.receipts[1].proof, ProofFact::Refused(_)));
+        let refused = matches!(facts.receipts[1].proof, ProofFact::Refused(_));
+        assert_eq!(refused, bad_stamp);
         let doc = policy(1, DEC14);
         let result = judge(Ok(&doc), &facts.change, &facts.receipts);
         assert!(

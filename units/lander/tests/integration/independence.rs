@@ -136,6 +136,47 @@ async fn dispatch_names_writer_families_even_when_the_policy_omits_exclusions() 
     Ok(())
 }
 
+/// #3470: the retained rules say per stage whether the writer's family counts.
+#[tokio::test]
+async fn a_writer_family_review_lands_only_where_the_stage_counts_it() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    let mut doc = earlier_credit_rules()?;
+    let field = "/review/rule/0/path/0/stage/0";
+    let rules = hub.connect("rules");
+    let mut revision = rules.doc_create("doc.rules.rules", doc.clone()).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let sol = &mut peers.events[5];
+    sol.env.model = Some("gpt-6.2-sol".into());
+    sol.body["model"] = json!("gpt-6.2-sol");
+    sol.body["family"] = json!("gpt");
+    for counts in [None, Some(false), Some(true)] {
+        if let Some(counts) = counts {
+            doc.pointer_mut(field).unwrap()["writer_family_counts"] = json!(counts);
+            revision = rules
+                .doc_update("doc.rules.rules", doc.clone(), revision)
+                .await?;
+        }
+        let result = dispatch(&mut journal, &r, &peers, 9).await;
+        if counts == Some(true) {
+            result?;
+            continue;
+        }
+        let error = result.unwrap_err();
+        let conflict = error.downcast_ref::<WriterConflict>().unwrap();
+        assert_eq!(json!(conflict), json!({"wrote":["gpt"]}));
+        assert!(journal.record().is_none());
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    }
+    let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+    assert_eq!(review["stages"][0]["seq"], 6);
+    assert_eq!(review["stages"][0]["family"], "gpt");
+    Ok(())
+}
+
 #[tokio::test]
 async fn dec19_requires_an_independent_first_review_even_with_carbon_final() -> Result<()> {
     // Vary only the first family. Neither stage requires recorded effort.

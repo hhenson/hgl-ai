@@ -173,7 +173,7 @@ impl StepContext<'_> {
             if matches!(k.as_str(), "HGL_AI_BUILD_COLD" | "HGL_AI_RECORD") {
                 continue;
             }
-            if reserved(k) {
+            if reserved(k) || k.eq_ignore_ascii_case(super::STAMP_ENV) {
                 continue;
             }
             let v = expand_vars(v, &env);
