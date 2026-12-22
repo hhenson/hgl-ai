@@ -356,4 +356,96 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn reused_work_falls_with_the_work_it_came_from() -> Result<()> {
+        const ORIGIN: &str = "20261218-000000-aaaaaa";
+        const PRIOR: &str = "20261218-000000-bbbbbb";
+        for (gone, falls) in [("", false), ("build", true), ("run", true), ("prior", true)] {
+            let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+            let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
+                "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
+                "revision":1}))?;
+            let staged = Staged {
+                pr: 34,
+                main: "b".repeat(40),
+                head: ask.head.clone(),
+                tree: "c".repeat(40),
+                merge: "d".repeat(40),
+            };
+            let mut gate = Gate {
+                ask: &ask,
+                staged: &staged,
+                unit: "tree",
+                test_recipe: 1,
+                originals: &[],
+                after: 0,
+            };
+            let State::Open(first) = gate.state(&hub.connect("lander"), "linux-x86_64").await?
+            else {
+                panic!("no request");
+            };
+            let id = first.body["id"].as_str().unwrap();
+            let run = "20261218-000000-cccccc";
+            let maker = "20261218-000000-dddddd";
+            let replaced = |name: &str| {
+                if gone == name {
+                    json!("x")
+                } else {
+                    Value::Null
+                }
+            };
+            for (who, kind, id, value) in [
+                ("builder", "build", id, json!({"reused":{"from":ORIGIN}})),
+                (
+                    "builder",
+                    "build",
+                    ORIGIN,
+                    json!({"replaced":replaced("build")}),
+                ),
+                (
+                    "builder",
+                    "build",
+                    PRIOR,
+                    json!({"replaced":replaced("prior")}),
+                ),
+                (
+                    "tester",
+                    "run",
+                    run,
+                    json!({"build":id,"reused":{"from":maker}}),
+                ),
+                (
+                    "tester",
+                    "run",
+                    maker,
+                    json!({"build":PRIOR,"replaced":replaced("run")}),
+                ),
+            ] {
+                let name = format!("doc.{who}.{kind}.{id}");
+                hub.connect(who).doc_create(&name, value).await?;
+            }
+            let event = async |who: &str, kind: &str, body| {
+                let from = hub.connect(who);
+                let place = from.publish(Draft::new(kind, body)).await?.place;
+                Ok::<_, anyhow::Error>(from.read_at(&place).await?.unwrap())
+            };
+            let built = json!({"id":id,"platform":"linux","arch":"x86_64","status":"pass"});
+            let built = event("builder", "evt.builder.built", built).await?;
+            let verdict = json!({"id":run,"build":id,"word":"pass"});
+            let verdict = event("tester", "evt.tester.verdict", verdict).await?;
+            let originals = [&built, &verdict];
+            gate.originals = &originals;
+            match gate.state(&hub.connect("lander"), "linux-x86_64").await {
+                Ok(State::Open(next)) => {
+                    assert!(falls, "{gone}");
+                    assert_ne!(next.body["id"], first.body["id"]);
+                    assert_ne!(next.id, first.id);
+                }
+                Err(e) => assert!(!falls && e.to_string().contains("does not prove"), "{e}"),
+                Ok(_) => panic!("{gone}: no new request"),
+            }
+        }
+        Ok(())
+    }
 }

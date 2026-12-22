@@ -26,7 +26,7 @@ pub struct Remotes {
 #[cfg(feature = "integration")]
 struct Simulation {
     primary: std::sync::Arc<GitWorkspace>,
-    pr: u64,
+    prs: Vec<u64>,
     visit: String,
 }
 
@@ -84,8 +84,19 @@ impl Remotes {
         ensure!(pr > 0 && full_head(&visit), "invalid simulated binding");
         let forge = GitEndpoint::unauthenticated(primary.path().to_str().context("primary path")?);
         let mut remotes = Self::new(forge, mirror).await?;
-        remotes.receiver = Some(Simulation { primary, pr, visit });
+        remotes.receiver = Some(Simulation {
+            primary,
+            prs: vec![pr],
+            visit,
+        });
         Ok(remotes)
+    }
+
+    /// The played forge can take this pull request too. The one visit it
+    /// guards belongs to the first.
+    #[cfg(feature = "integration")]
+    pub fn also_simulates(&mut self, pr: u64) {
+        self.receiver.as_mut().expect("simulation").prs.push(pr);
     }
 
     /// The empty tree is independent of any repository contents. Each mark
@@ -228,7 +239,7 @@ impl Remotes {
         if let Some(sim) = &self.receiver {
             ensure!(
                 self.forge.url == sim.primary.path().to_str().context("primary path")?
-                    && pr == sim.pr,
+                    && sim.prs.contains(&pr),
                 "wrong receiver"
             );
             return Ok((&sim.primary, &sim.visit));

@@ -134,3 +134,45 @@ async fn an_event_that_names_no_work_concerns_every_change() {
     m.body = json!({"task":{"repo":"demo","issue":7}});
     assert!(concerns(&m, "demo", 7, 2) && !concerns(&m, "demo", 8, 2));
 }
+
+#[tokio::test]
+async fn two_readers_of_a_full_page_cannot_overwrite_each_other() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        all.push(event(&hub, "evt.forge.pr", 1).await);
+    }
+    let mut a = load(&hub).await;
+    a.take(&all[0], 1).await.unwrap();
+    let mut stale = load(&hub).await;
+    a.take(&all[1], 1).await.unwrap();
+    let e = stale.take(&all[2], 1).await.unwrap_err();
+    assert!(e.is::<HubError>(), "{e}");
+    let mut stale = load(&hub).await;
+    assert_eq!(seen(&stale, 1), (vec![1, 2], vec![]));
+    stale.take(&all[2], 1).await.unwrap();
+    assert_eq!(seen(&load(&hub).await, 1), (vec![1, 2, 3], vec![]));
+}
+
+#[tokio::test]
+async fn a_lost_page_or_fact_is_an_error_and_never_a_passed_place() {
+    for gone in [true, false] {
+        let (hub, _) = MemoryHub::scripted();
+        let mut h = load(&hub).await;
+        for _ in 0..2 {
+            let m = event(&hub, "evt.forge.review", 1).await;
+            h.take(&m, 1).await.unwrap();
+        }
+        let own = hub.connect("lander");
+        let last = format!("{PAGES}{}", h.head.pages.last().unwrap());
+        let revision = own.doc_get(&last).await.unwrap().unwrap().revision;
+        if gone {
+            own.doc_delete(&last, revision).await.unwrap();
+        } else {
+            let empty = json!({"facts":[]});
+            own.doc_update(&last, empty, revision).await.unwrap();
+        }
+        let e = History::load(Arc::new(own)).await.err().unwrap();
+        assert!(e.to_string().starts_with("lost evidence"), "{e}");
+    }
+}

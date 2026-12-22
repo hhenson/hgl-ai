@@ -894,3 +894,15 @@ fn saved_targets_allow_only_positive_numbers_even_for_spent_ids() {
         }
     }
 }
+
+#[test]
+fn an_id_reused_for_another_head_is_not_the_accepted_ask() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    let first = request();
+    q.apply(&first, intake()).unwrap();
+    let mut other = first.clone();
+    other.place.seq += 1;
+    other.env.about.as_mut().unwrap().head = Some("e".repeat(40));
+    assert!(q.apply(&other, intake()).is_err());
+    assert!(q.accepted(&first) && !q.accepted(&other));
+}

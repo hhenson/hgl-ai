@@ -1021,3 +1021,6 @@ impl Unit for Front {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
