@@ -196,6 +196,9 @@ pub struct Stage {
     /// The receipt must be later than every finding at the head.
     #[serde(default)]
     pub after_findings: bool,
+    /// Whether a receipt of a family that wrote the change counts (#3470).
+    #[serde(default)]
+    pub writer_family_counts: bool,
 }
 
 /// Alternative ways to satisfy a rule, in order of preference.
@@ -388,6 +391,14 @@ impl Policy {
         Ok(())
     }
 
+    /// The stages of `rule`, each with its path.
+    pub(crate) fn stages<'a>(&'a self, rule: &str) -> impl Iterator<Item = (&'a Path, &'a Stage)> {
+        let rule = self.rule.iter().find(|r| r.id == rule);
+        rule.into_iter()
+            .flat_map(|r| &r.path)
+            .flat_map(|p| p.stage.iter().map(move |s| (p, s)))
+    }
+
     /// The reviewer a stage names, resolved.
     pub fn reviewer<'a>(&'a self, stage: &'a Stage) -> Option<&'a Reviewer> {
         match stage.reviewer.as_ref()? {
@@ -552,6 +563,7 @@ mod tests {
         );
         assert_eq!(p.rule[0].path.len(), 2);
         assert!(p.rule[0].path[1].stage[1].family_not_in.is_empty());
+        assert!(!p.rule[0].path[1].stage[1].writer_family_counts);
     }
 
     /// Section 4: `set` refuses what does not parse, an unknown key, a later or unknown
@@ -574,6 +586,7 @@ mod tests {
             ("".into(), "text must be"),
             ("rule = [".into(), "review policy:"),
             (stage("colour = \"red\""), "unknown field"),
+            (stage("writer_family_counts = \"yes\""), "expected a boolean"),
             (format!("bogus = 1\n{}", stage("")), "unknown field"),
             (
                 stage("reviewer = { model = [\"x\"], tier = [\"y\"] }"),
@@ -802,6 +815,14 @@ impl PolicyDoc {
     }
     pub fn rows(&self) -> Result<&Policy, &str> {
         self.rows.as_ref().map_err(String::as_str)
+    }
+
+    /// Whether any stage of any rule counts the families that wrote a change.
+    pub(crate) fn may_count_writer_family(&self) -> bool {
+        self.rows().is_ok_and(|p| {
+            let mut stages = p.rule.iter().flat_map(|r| &r.path).flat_map(|p| &p.stage);
+            stages.any(|s| s.writer_family_counts)
+        })
     }
 
     #[cfg(test)]
