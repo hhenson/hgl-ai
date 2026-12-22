@@ -7,6 +7,11 @@
       "minLength": 1,
       "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The remote branch from TaskFile.branch (cmd.tree.make.v1) that roles verified at exactly env.about.head. Use the checked branch, never a local alias or worker input. A first Ready names about.repo, issue and head and omits pr until a pull request exists. Older events may omit branch. In first-issue-branch, changing only body.branch to the empty string is invalid. See ready-draft.v1 bad/empty-branch for that Ready draft."
+    },
     "ready_authors": {
       "type": "object",
       "properties": {
@@ -53,5 +58,5 @@
   "required": [
     "text"
   ],
-  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`. `ready_authors` is v2 only: a v3 Ready carries `text` (and `override`), and the authors are read from the turn events (hgl-ai#2466)."
+  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`. A v3 Ready carries text, the checked branch and any override. Only v2 carries ready_authors. Read authors from the turn events (hgl-ai#2466)."
 }
