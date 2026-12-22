@@ -880,7 +880,8 @@ pub struct CapOutcome {
     /// KILL was needed after TERM and the grace.
     pub killed: bool,
     /// Processes killed for memory: by the kernel (scope) or the watchdog (rlimit). In a
-    /// scope it is 0 when the limit is known only from a SIGKILL at the peak.
+    /// scope it is 0 when the limit is known only from a SIGKILL at the peak. Kills without
+    /// `memory_limit` are for an enclosing slice or the host.
     pub oom_kills: u64,
     /// The scope hit its own memory constraint (memory.events.local oom).
     pub local_oom: bool,
@@ -969,6 +970,11 @@ impl CapOutcome {
                     self.status
                 ),
             });
+        } else if self.method == Method::Scope && self.oom_kills > 0 {
+            out.push(format!(
+                "{PREFIX}: the kernel killed {} process(es) of this command, which had not reached its {size} memory limit: an enclosing slice or the host ran out of memory (exit status {})",
+                self.oom_kills, self.status
+            ));
         }
         if self.time_limit {
             let t = spec.time.map(format_duration).unwrap_or_default();
@@ -1512,10 +1518,10 @@ impl CapChild {
             outcome.peak_bytes = r.peak.or(peak);
             outcome.local_oom = r.local_oom;
             outcome.scope_kills_reported = r.local_kills_reported;
-            if scope_memory_limit(&r, &outcome, self.spec.mem_bytes) {
-                outcome.memory_limit = true;
-                outcome.oom_kills = r.oom_kills.max(r.group_kills);
-            }
+            // Counted for a kill that was not this cap's too: a caller tells a host or
+            // slice that ran out from the kills without the limit.
+            outcome.oom_kills = r.oom_kills.max(r.group_kills);
+            outcome.memory_limit = scope_memory_limit(&r, &outcome, self.spec.mem_bytes);
         }
         if let (Some(_), Some(cg)) = (&self.slice, &scope_cg) {
             // The turn's peak counts the caps it ran too.
@@ -1658,12 +1664,14 @@ fn peak_slack(limit: u64) -> u64 {
 }
 
 /// Whether a scope run reached its memory limit: the kernel counted an OOM kill (of a
-/// process or a group), or the command died of SIGKILL, not sent by the cap, with its
+/// process or a group) and the scope's own limit was hit, or the command died of SIGKILL, not sent by the cap, with its
 /// peak at the limit (the kill is counted in `memory.events` after the victim is
 /// signalled, so the inner shell can read the counters before the count lands).
 fn scope_memory_limit(r: &Report, o: &CapOutcome, limit: u64) -> bool {
     if r.oom_kills > 0 || r.group_kills > 0 {
-        return true;
+        // A kill for an enclosing slice or the host is counted here too (hgl-ai#3004).
+        // Only the local counters tell; without them the kill counts as the cap's.
+        return !r.local_kills_reported || r.local_oom;
     }
     let killed_by_us = o.time_limit || o.stopped;
     o.command_status == STATUS_KILL
@@ -2311,6 +2319,26 @@ mod tests {
         };
         assert!(scope_memory_limit(&group, &outcome(0), limit));
         assert_eq!(peak_slack(100 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn a_kill_for_the_slice_or_the_host_is_not_the_memory_limit() {
+        let limit = 1 << 30;
+        let reached = |text: &str| scope_memory_limit(&scope_report(text), &outcome(137), limit);
+        let kill = "started\nrc 137\noom 0\noom_kill 1\n";
+        assert!(!reached(&format!(
+            "{kill}local oom 0\nlocal oom_kill 1\npeak 135266304\n"
+        )));
+        assert!(!reached(&format!(
+            "{kill}local oom 0\nlocal oom_kill 1\nlocal oom_group_kill 1\n"
+        )));
+        assert!(reached(&format!("{kill}local oom 1\nlocal oom_kill 1\n")));
+        assert!(reached(kill), "no local counters");
+    }
+
+    #[test]
+    fn peak_slack_is_bounded() {
+        assert_eq!(peak_slack(100 << 20), 2 << 20);
         assert_eq!(peak_slack(64 << 30), 64 << 20);
     }
 
@@ -2372,6 +2400,16 @@ mod tests {
             mem.report(&spec),
             [
                 "hgl-ai cap: the 100M memory limit was reached; the kernel killed 2 process(es) of this command (exit status 137)"
+            ]
+        );
+        let outside = CapOutcome {
+            memory_limit: false,
+            ..mem.clone()
+        };
+        assert_eq!(
+            outside.report(&spec),
+            [
+                "hgl-ai cap: the kernel killed 2 process(es) of this command, which had not reached its 100M memory limit: an enclosing slice or the host ran out of memory (exit status 137)"
             ]
         );
         let at_peak = CapOutcome {
