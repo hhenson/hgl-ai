@@ -272,8 +272,8 @@ forge again with the row and `replace = true`, then restart it. If its token was
 made without rows, it cannot write: see "Rights" below.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
-their own, with doctor, the operator's commands, the first rules below and a later
-row. It joins units, so no suite runs it. Run it before a first start from a new
+their own, with doctor, the operator's commands, a first review by the rules below
+and a later row. It joins units, so no suite runs it. Run it before a first start from a new
 release set.
 
 ## First rules
@@ -341,7 +341,7 @@ on another. Host, user, names, models and figures here are examples:
   },
   "mix": [
     { "role": "impl", "class": "standard", "models": [{ "model": "model-a", "accounts": ["claude-a"] }] },
-    { "role": "review-final", "class": "standard", "models": [{ "model": "model-b", "accounts": ["claude-b"] }] }
+    { "role": "review", "class": "standard", "models": [{ "model": "model-b", "accounts": ["claude-b"] }] }
   ],
   "tasks_in_hand": 1
 }
@@ -352,7 +352,8 @@ on another. Host, user, names, models and figures here are examples:
 when the rules unit, the coordinator and the lander that all run are builds that
 know it. An older rules unit refuses the field. An older coordinator or lander
 cannot read the review rules that have it, and the coordinator's `pool` row stays
-ok all the same.
+ok all the same. One that knows it has a `writer-family` row in doctor, which
+says `on` and names the stage.
 
 Set the keys in the order of the file, since each is checked against those
 before it:
@@ -365,7 +366,10 @@ for key in $(jq -r 'keys_unsorted[]' $file); do
 done
 ```
 
-The mix needs a row for each class and role that the first task takes.
+The mix needs a row for each class and role that the first task takes. The
+first stage of every path of `review` asks for the role `review`, whatever its
+`id`. A later stage asks for `review-<id>`. Without that row the task stops at
+its Ready.
 
 **Every login has a guard.** Only a guard names the vendor account behind a
 login. Without one, a login that was signed in as another account is not
@@ -389,7 +393,8 @@ noticed.
 
 Once their logins are signed in, add them the same way, from a second file.
 Its keys add to the maps and replace `review` and `mix`. From then on the
-reviewer is of another family:
+reviewer is of another family. Wait until no review is open: one that is moves
+to a reviewer of the new rules:
 
 ```json
 {
@@ -451,7 +456,7 @@ reviewer is of another family:
       ]
     },
     {
-      "role": "review-final",
+      "role": "review",
       "class": "standard",
       "models": [
         { "model": "model-d", "accounts": ["agy-a"] },
