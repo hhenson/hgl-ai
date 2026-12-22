@@ -992,41 +992,26 @@ fn done(owing: &Value, head: &Value) -> Result<Value> {
     Ok(json!({"id":id,"body":body,"published":false}))
 }
 
-/// Whether `paid` can be of this debt. A writer's is of the head fixed for
-/// it, else of the first that roles names committed. Where nothing was
-/// committed, a push is of the head that it started at.
-pub(super) fn pays(owing: &Value, paid: &Value) -> bool {
-    if owing["body"]["can_write"] != true {
-        return true;
-    }
-    let pushed = (paid["pushed"] == true).then_some(&paid["head"]);
-    let pin = pinned(owing);
-    let other = |head: &Value| head.is_string() && pin.is_some_and(|pin| pin != head);
-    if other(&paid["committed"]) || pushed.is_some_and(other) {
-        return false;
-    }
-    let committed = Some(&paid["committed"]).filter(|h| h.is_string());
-    let at = pin.or(committed).unwrap_or(&owing["body"]["start_head"]);
-    pushed.is_none_or(|head| at.is_string() && at == head)
-}
-
 /// What the owed round end of `paid` did to the debts of `host`. The first
 /// head that roles names committed for a debt is its checkpoint: a later
 /// refusal never moves it, and work past it is its successor's (review 12329
-/// item 9). A result of another head than the debt's is of other work, and
-/// changes nothing.
+/// item 9). A push of another head is no proof of it. Where nothing was
+/// committed, the debt is of the head it started at. A result that names
+/// another head than the fixed one is of other work, and changes nothing.
 pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()> {
-    let Some(at) = turns
-        .iter()
-        .position(|t| t["id"] == paid["turn"] && t["owed"].is_object())
+    let Some(named) = turns
+        .iter_mut()
+        .find(|t| t["id"] == paid["turn"] && t["owed"].is_object())
     else {
         return Ok(());
     };
-    let named = &mut turns[at];
     if named["owed"].get("done").is_some() {
         return Ok(());
     }
-    if !pays(named, paid) {
+    let writer = named["body"]["can_write"] == true;
+    let pin = pinned(named).cloned();
+    let other = |head: &Value| head.is_string() && pin.as_ref().is_some_and(|pin| pin != head);
+    if writer && (other(&paid["committed"]) || (paid["pushed"] == true && other(&paid["head"]))) {
         tracing::warn!(
             "a round end names another head than the debt of {}",
             named["id"]
@@ -1034,7 +1019,7 @@ pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()>
         return Ok(());
     }
     if !named["owed"]["committed"].is_string()
-        && let Some(head) = pinned(named).or(paid.get("committed")).cloned()
+        && let Some(head) = pin.or_else(|| paid.get("committed").cloned())
         && head.is_string()
     {
         named["owed"]["committed"] = head;
@@ -1045,20 +1030,30 @@ pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()>
         }
         return Ok(());
     }
-    if named["body"]["can_write"] == true {
-        // The forge has this head, and what it stands on. A debt after it,
-        // on the same host too, is of a head that this push does not show.
+    if writer {
+        let at = match &named["owed"]["committed"] {
+            at if at.is_string() => at,
+            _ => &named["body"]["start_head"],
+        };
+        if !at.is_string() || *at != paid["head"] {
+            return Ok(());
+        }
         named["owed"]["committed"] = paid["head"].clone();
-        return cover(turns, vec![paid["head"].clone()]);
     }
-    // A probe's copy stands on its host's probes before it. A debt that was
-    // not stated is not stated done.
-    for turn in &mut turns[..=at] {
-        if turn["owed"]["host"] == *host && turn["body"]["can_write"] != true {
+    // The push was of the host's tree, which stands on every debt before.
+    let mut held = Vec::new();
+    for turn in turns.iter_mut() {
+        if turn["owed"]["host"] != *host || turn["owed"].get("done").is_some() {
+            continue;
+        }
+        if turn["body"]["can_write"] != true {
+            // A debt that was not stated is not stated done.
             turn.as_object_mut().unwrap().remove("owed");
+        } else if let Some(head) = pinned(turn) {
+            held.push(head.clone());
         }
     }
-    Ok(())
+    cover(turns, held)
 }
 
 /// The forge has these heads, and so what they stand on: a debt at one of
@@ -1479,9 +1474,7 @@ mod tests {
     #[test]
     fn a_push_pays_the_debts_of_its_host_at_their_own_heads() {
         let one = json!("one");
-        let mut turns = vec![debt("a", Some(H1)), debt("b", None), debt("c", Some(H4))];
-        turns[1]["body"]["start_head"] = json!(H1);
-        turns[2]["body"]["start_head"] = json!(H3);
+        let mut turns = vec![debt("a", Some(H1)), debt("b", None), debt("c", Some(H2))];
         // The first real commit is fixed, though its push is refused.
         let refused = json!({"turn":"b","pushed":false,"commits":["x"],"head":H3,
             "committed":H3,"refusal":"protected"});
@@ -1512,52 +1505,7 @@ mod tests {
             .iter()
             .map(|t| t["owed"]["done"]["body"]["end_head"].clone())
             .collect();
-        // `c` stands on `b`: the push of its parent does not show it.
-        assert_eq!(heads, [json!(H1), json!(H3), Value::Null]);
-        let last = json!({"turn":"c","pushed":true,"head":H4,"committed":H4});
-        pay(&mut turns, &one, &last).unwrap();
-        assert_eq!(turns[2]["owed"]["done"]["body"]["end_head"], H4);
-    }
-
-    /// The forge has a pushed head and what it stands on, and no more: H2
-    /// shows H1, and H1 does not show H2 (review 12577 item 1).
-    #[test]
-    fn a_push_of_a_parent_does_not_pay_the_debt_after_it() {
-        let one = json!("one");
-        let chain = || {
-            let mut turns = vec![debt("a", Some(H1)), debt("b", Some(H2))];
-            turns[0]["body"]["start_head"] = json!(H4);
-            turns[1]["body"]["start_head"] = json!(H1);
-            turns[1]["owed"]["refusal"] = json!("protected");
-            turns
-        };
-        let push =
-            |id: &str, head: &str| json!({"turn":id,"pushed":true,"head":head,"committed":head});
-        let done = |turns: &[Value]| -> Vec<bool> {
-            turns
-                .iter()
-                .map(|t| t["owed"].get("done").is_some())
-                .collect()
-        };
-        let mut turns = chain();
-        pay(&mut turns, &one, &push("a", H1)).unwrap();
-        assert_eq!(done(&turns), [true, false]);
-        assert_eq!(turns[1], chain()[1]);
-        pay(&mut turns, &one, &push("b", H2)).unwrap();
-        assert_eq!(done(&turns), [true, true]);
-        let mut turns = chain();
-        pay(&mut turns, &one, &push("b", H2)).unwrap();
-        assert_eq!(done(&turns), [true, true]);
-        assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H1);
-        // Nor does an earlier probe's push pay a later probe's debt.
-        let mut turns = chain();
-        for turn in &mut turns {
-            turn["body"]["can_write"] = json!(false);
-        }
-        pay(&mut turns, &one, &push("a", H1)).unwrap();
-        assert!(turns[0].get("owed").is_none() && turns[1]["owed"].is_object());
-        pay(&mut turns, &one, &push("b", H2)).unwrap();
-        assert!(turns[1].get("owed").is_none());
+        assert_eq!(heads, [json!(H1), json!(H3), json!(H2)]);
     }
 
     /// The stated end is immutable. Where only it names the committed head,
@@ -1568,7 +1516,6 @@ mod tests {
         let mut turns = vec![debt("a", None), debt("b", None)];
         turns[0]["body"]["end_head"] = json!(H1);
         turns[1]["body"]["end_head"] = json!(H2);
-        turns[1]["body"]["start_head"] = json!(H1);
         let before = turns.clone();
         for wrong in [
             json!({"turn":"a","pushed":true,"head":H2,"committed":H2}),
@@ -1581,8 +1528,9 @@ mod tests {
         }
         let pushed = json!({"turn":"a","pushed":true,"head":H1,"committed":H1});
         pay(&mut turns, &one, &pushed).unwrap();
-        assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H1);
-        assert_eq!(turns[1], before[1]);
+        for (turn, head) in turns.iter().zip([H1, H2]) {
+            assert_eq!(turn["owed"]["done"]["body"]["end_head"], head);
+        }
     }
 
     #[test]

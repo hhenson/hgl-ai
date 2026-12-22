@@ -1,7 +1,6 @@
 //! v2 RoleService::turn at the roles command boundary.
 use super::*;
 use crate::note_send::{ENDPOINT_ENV, Endpoint, Handler, TOKEN_ENV};
-use crate::prepared::Taken;
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 use tokio::{
@@ -53,28 +52,25 @@ pub(super) async fn turn(
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let result = result?;
     let mut out = job.outcome(&handler.bus, &result)?;
-    let crash = |why: &str, ran: bool, result: Value| {
+    if let Some(beyond) = handler.beyond(&result).await {
         // Nothing that it says of its own work is taken, nor sent.
         let mut failed = TurnOut::failed("crashed");
-        failed.model_ran = ran;
-        failed.result = result;
-        failed.diagnostics.insert("error".into(), json!(why));
-        failed
-    };
-    match handler.taken(&result).await {
-        Taken::Whole => {}
-        Taken::Alone(recovery) => {
-            let kept = out.result.as_object_mut().context("invalid result")?;
-            for key in ["owed_end", "handoff", "record", "place_removed"] {
-                kept.remove(key);
+        let why = match beyond {
+            prepared::Beyond::Unprepared => {
+                failed.result = json!({});
+                if let Some(paid) = result.get("owed_end") {
+                    failed.result["owed_end"] = paid.clone();
+                }
+                "the turn acted without preparing"
             }
-            kept.extend(recovery.as_object().cloned().unwrap_or_default());
-        }
-        Taken::Crash(recovery) => {
-            return Ok(crash("the turn acted without preparing", false, recovery));
-        }
-        // It gives no result: what it left in the tree is unknown.
-        Taken::Unknown(why) => return Ok(crash(why, out.model_ran, Value::Null)),
+            // It gives no result: what the model left in the tree is unknown.
+            prepared::Beyond::Model => {
+                failed.model_ran = true;
+                "the turn ran a model that it had not prepared"
+            }
+        };
+        failed.diagnostics.insert("error".into(), json!(why));
+        return Ok(failed);
     }
     // A close may run again: its notes keep their ids, one per place in
     // its list, so each goes once (roles, close: the layers in order).

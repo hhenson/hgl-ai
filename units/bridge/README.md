@@ -12,8 +12,7 @@ names the seat program of a runtime where it is not `seat-<runtime>`.
 `late_note_s` (30). The file is read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
-and why the file's are not taken: by line or by a known key, with no text of
-the file, which is every unit's. The log says it once.
+and why the file's are not taken.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
@@ -95,18 +94,13 @@ The bridge guesses no head.
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
 write nothing, and it owes nothing. One that says it acted all the same, by
-messages, layers or a model's handoff alone too, is a crash, and none of its
-messages goes. Of its result only the round end of the debt it was given is
-taken, with roles' handoff of it: where the two do not agree with the debt and
-each other, neither is. Its relay sends nothing before the preparation is
-accepted: one that is only saved is for the recovery. A turn that acted after
-such a save, or ran a model that it prepared not to run, is a crash that
-proves no binding, and what it left is unknown. A turn whose private fields
-are lost is recovered from its published start. A writer's end claims that the
-forge has an unmoved head only where a round end, a done or the carried head
-shows it; else it owes that head, also when a bind displaced it. An owing end
-states the head committed for it, and none where the commit itself was
-refused. The debt of a turn that states no
+its messages alone too, is a crash, and none of its messages goes. Its relay
+sends nothing before the preparation is saved. A result of a model that the
+turn prepared not to run is a crash that proves no binding. A turn whose
+private fields are lost is recovered from its published start. A writer's end claims that the forge has an unmoved head only where a
+round end, a done or the carried head shows it; else it owes that head, also
+when a bind displaced it. An owing end states the head committed for it, and
+none where the commit itself was refused. The debt of a turn that states no
 writing, a probe's, is private: its end names none, and its payment removes
 it with no done. A close run again admits no note, so its start names none:
 State sets that start aside and takes the end.
@@ -121,10 +115,10 @@ owed there until a push covers it. The first head that roles names
 `committed` is the debt's checkpoint, though its list of commits is empty: a
 later refusal never moves it, and only a push of that head pays it. A result
 that names another head changes nothing. A push
-also pays the committed debts that its head stands on, each at its own head
-and whatever host owes them, and none after it. The first writer of a carried
-task states its `carried` and `wrote`, also where a later bind repeats neither
-or one of them. An ended or closing task's debt is
+also pays the committed debts before it, each at its own head: those of its
+host, and those that a pushed writer's start stands on, whatever host owes
+them. The first writer of a carried task states its `carried` and `wrote`,
+also where a later bind did not repeat them. An ended or closing task's debt is
 tried again each hour, and the
 clearing waits for it. A closing note waits while its host owes work. A
 closing turn that ended busy, or that a restart cut short, runs again after

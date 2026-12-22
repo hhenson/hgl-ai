@@ -71,7 +71,7 @@ impl Options {
     }
 
     pub fn load_from(file: &std::path::Path) -> kit::settings::Result<Self> {
-        let mut opts: Self = kit::settings::load_from(file, tuning::UNIT)?;
+        let mut opts: Self = kit::settings::load_from(file, "bridge")?;
         opts.tuning = opts.tuning.valid()?;
         opts.file = Some(file.into());
         Ok(opts)

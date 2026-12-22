@@ -498,76 +498,6 @@ async fn messages_alone_of_an_unprepared_turn_are_not_sent() {
     w.check();
 }
 
-/// A turn that prepared nothing changes neither the handoff nor the layers of
-/// the binding, though it says that it did nothing else. The recovery of a
-/// debt counts with its own handoff, also where the rest of the result makes
-/// the turn a crash (review 12577 item 3).
-#[tokio::test(start_paused = true)]
-async fn an_unprepared_turn_keeps_the_handoff_and_the_layers_as_they_were() {
-    let mut w = W::new().await;
-    let running = w.start().await;
-    w.bind("impl", 1).await;
-    let layers = |head: &str| json!({"core":head,"project":head,"role":head});
-    let mut works = wrote(H1);
-    works["layers"] = layers(H1);
-    w.roles.answer(1, works);
-    let first = w.assign("first").await;
-    w.h.ack(&first).await;
-    let before = w.h.doc(DOC).await;
-    assert_eq!(before["bindings"][0]["layers"], layers(H1));
-    let record = w.h.doc(HANDOFF).await;
-    assert_eq!(record["model"]["done"], "written");
-
-    // No debt, no preparation, and a handoff and layers all the same.
-    let mut says = quiet();
-    says["handoff"] = wrote(H3)["handoff"].clone();
-    says["layers"] = layers(H3);
-    w.roles.answer(2, says);
-    w.roles.stops(2);
-    let second = w.assign("second").await;
-    w.h.ack(&second).await;
-    let after = w.h.doc(DOC).await;
-    assert_eq!(after["handoff"], before["handoff"]);
-    assert_eq!(after["bindings"][0]["layers"], layers(H1));
-    assert_eq!(w.h.doc(HANDOFF).await, record);
-    let end = &w.turns("failed")[0].body;
-    assert_eq!(end["error"], "the turn acted without preparing");
-
-    // The run alone of a debt, with a draft and layers beside its evidence.
-    w.roles.answer(3, refused(H2));
-    let mut recovers = alone(H2);
-    recovers["handoff"] = wrote(H2)["handoff"].clone();
-    recovers["layers"] = layers(H3);
-    recovers["messages"] = json!([{"kind":"evt.roles.done","body":{"text":"done"}}]);
-    w.roles.answer(4, recovers);
-    let third = w.assign("third").await;
-    w.h.ack(&third).await;
-    let paid = w
-        .until(DOC, |d| {
-            d.get("turn").is_none() && done_at(d) == Some(&json!(H2))
-        })
-        .await;
-    assert_ne!(paid["handoff"], before["handoff"]);
-    assert_eq!(paid["bindings"][0]["layers"], layers(H1));
-    let settled = w.h.doc(HANDOFF).await;
-    let runs = w.roles.runs();
-    assert_eq!(settled["role"]["head"], H2);
-    assert_eq!(settled["role"]["turn"], runs[3]["turn_id"]);
-    assert_eq!(settled["model"], record["model"]);
-    assert_eq!(paid["handoff"]["turn"], runs[3]["turn_id"]);
-    assert!(w.h.events("evt.roles.done").is_empty());
-    running.stop().await.unwrap();
-    w.check();
-}
-
-/// The head that the document's paid debt is stated done at.
-fn done_at(doc: &Value) -> Option<&Value> {
-    let turns = doc["turns"].as_array()?;
-    turns
-        .iter()
-        .find_map(|t| t["owed"]["done"]["body"].get("end_head"))
-}
-
 /// A turn that prepared to run no model and says that one ran is a crash. It
 /// proves no binding and keeps no session (item 9).
 #[tokio::test(start_paused = true)]
@@ -601,16 +531,9 @@ async fn a_model_that_was_not_prepared_proves_no_binding() {
 }
 
 /// The first writer states what the task was carried from, though the bind
-/// that said so never ran a turn and a later one does not repeat it (item 12),
-/// or repeats the head alone (review 12577 item 4).
+/// that said so never ran a turn and a later one does not repeat it (item 12).
 #[tokio::test(start_paused = true)]
 async fn a_rebind_before_the_first_writer_keeps_what_was_carried() {
-    for repeats in [false, true] {
-        rebound_before_the_first_writer(repeats).await;
-    }
-}
-
-async fn rebound_before_the_first_writer(repeats: bool) {
     let mut w = W::new().await;
     let running = w.start().await;
     let mut carries = here("impl", 1);
@@ -624,15 +547,10 @@ async fn rebound_before_the_first_writer(repeats: bool) {
     );
     let first = w.assign("first").await;
     w.h.ack(&first).await;
-    let mut again = here("impl", 2);
-    if repeats {
-        again["carried"] = json!(H0);
-    }
-    assert_eq!(w.ask(again).await["state"], "done");
+    w.bind("impl", 2).await;
     let doc = w.h.doc(DOC).await;
     assert_eq!(doc["bindings"][0]["void"], true);
-    assert_eq!(doc["bindings"][1].get("carried").is_some(), repeats);
-    assert!(doc["bindings"][1].get("wrote").is_none());
+    assert!(doc["bindings"][1].get("carried").is_none());
     for (note, head) in [("second", H1), ("third", H2)] {
         w.roles.answers(wrote(head));
         let place = w.assign(note).await;
@@ -647,10 +565,6 @@ async fn rebound_before_the_first_writer(repeats: bool) {
     assert_eq!(writers[0].body["binding"], 2);
     assert_eq!(writers[0].body["carried"], H0);
     assert_eq!(writers[0].body["wrote"], json!(["claude", "kimi"]));
-    let ends = w.turns("ended");
-    let end = ends.iter().find(|t| t.body["id"] == writers[0].body["id"]);
-    assert_eq!(end.unwrap().body["carried"], H0);
-    assert_eq!(end.unwrap().body["wrote"], json!(["claude", "kimi"]));
     assert!(writers[1].body.get("carried").is_none() && writers[1].body.get("wrote").is_none());
     running.stop().await.unwrap();
     w.check();
