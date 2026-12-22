@@ -16,6 +16,7 @@ Named runs can repeat a test. Only release runs produce verdicts.
 Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
 The shared run path uses the landed #2406 port of v2
 `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`. See #2405 for the split.
+A step's `min_jobs` is v2's too (#3076, PR #3099).
 
 | v2 source | Tester |
 | --- | --- |
@@ -161,7 +162,10 @@ how long an ended run waits for its last progress events. The running
 service reads both again before each use, so a change needs no restart. A
 value out of range, or a file that does not load, keeps the last good ones.
 The service's own `health` shows the values in force, and the log has each
-change. `HGL_AI_CAP` selects the cap program.
+change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
+of a step whose recipe sets no `min_jobs`, while memory allows. The tester
+logs the value at its start, and a restart applies a change. `HGL_AI_CAP`
+selects the cap program.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index

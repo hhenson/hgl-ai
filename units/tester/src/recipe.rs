@@ -400,6 +400,10 @@ pub struct Step {
     /// Optional working budget for inner jobs, leaving room for other processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_budget_mib: Option<u32>,
+    /// Fewest inner jobs to grant while memory allows, however busy the host
+    /// is at dispatch: a grant never grows, so a long step keeps it for life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_jobs: Option<u32>,
     /// Cargo output group for an audited concurrent recipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_group: Option<String>,
@@ -823,6 +827,19 @@ impl Recipe {
                 return Err(at(
                     "job_budget_mib requires memory_per_job_mib and must fit one job",
                 ));
+            }
+            if let Some(jobs) = s.min_jobs {
+                let budget = s
+                    .job_budget_mib
+                    .map_or(s.memcap_bytes(), |mib| u64::from(mib) << 20);
+                if jobs == 0
+                    || s.memory_per_job_mib.is_none()
+                    || u64::from(jobs) > budget / s.job_bytes()
+                {
+                    return Err(at(
+                        "min_jobs must be at least 1, requires memory_per_job_mib and must fit the job budget",
+                    ));
+                }
             }
             if let Some(t) = &s.time
                 && crate::config::parse_duration(t).is_none_or(|d| d.is_zero())
@@ -1275,7 +1292,25 @@ time = "40m"
         assert!(parse("job_budget_mib=1").is_err());
         assert!(parse("memory_per_job_mib=1\njob_budget_mib=1025\nmemcap_gb=1").is_err());
         assert!(parse("memory_per_job_mib=2\njob_budget_mib=1").is_err());
-        let opted = parse("parallel_safe=true\nmemory_per_job_mib=2\njob_budget_mib=2").unwrap();
+        for (fields, ok) in [
+            ("min_jobs=2", false),
+            ("min_jobs=0\nmemory_per_job_mib=512", false),
+            (
+                "min_jobs=4\nmemory_per_job_mib=512\njob_budget_mib=2048",
+                true,
+            ),
+            (
+                "min_jobs=5\nmemory_per_job_mib=512\njob_budget_mib=2048",
+                false,
+            ),
+            // Without a job budget the step limit bounds it.
+            ("min_jobs=2\nmemory_per_job_mib=512\nmemcap_gb=1", true),
+            ("min_jobs=3\nmemory_per_job_mib=512\nmemcap_gb=1", false),
+        ] {
+            assert_eq!(parse(fields).is_ok(), ok, "{fields}");
+        }
+        let opted = parse("parallel_safe=true\nmemory_per_job_mib=2\njob_budget_mib=2\nmin_jobs=1")
+            .unwrap();
         assert_eq!(
             Recipe::parse(&toml::to_string(&opted).unwrap()).unwrap(),
             opted
