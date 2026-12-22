@@ -6,6 +6,9 @@ use std::{
     os::unix::fs::{DirBuilderExt, symlink},
 };
 
+#[path = "tests/beside.rs"]
+mod beside;
+
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;

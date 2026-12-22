@@ -1060,6 +1060,41 @@ fn contract_failures_precede_publication_and_interaction() {
     );
 }
 
+// Each refusal comes before anything is published.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_first_start_condition_is_stated_before_the_program_is_staged() {
+    let f = Fixture::new();
+    let stage = |unit: &str, manifest: &str, includes: &str| {
+        let profile = f.stage(unit, "#!/bin/sh\nexit 0\n") + includes;
+        let path = f.home.join("manifest");
+        let text = fs::read_to_string(&path).unwrap() + manifest;
+        write(&path, &text);
+        let before = fs::read(&f.file).unwrap();
+        let out = run(&f.home, &["install", "stage"], &profile);
+        assert!(!out.status.success());
+        assert_eq!(fs::read(&f.file).unwrap(), before);
+        assert!(!f.base.join("bin").join(unit).exists());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let e = stage("tester", "", "");
+    assert!(e.contains("needs a build with hgl-ai#3193"), "{e}");
+    let e = stage("tester", "", "includes=['hgl-ai#3192']\n");
+    assert!(e.contains("needs a build with hgl-ai#3193"), "{e}");
+    // Stated, it gets as far as its next missing input.
+    let e = stage("tester", "", "includes=['hgl-ai#3193']\n");
+    assert!(!e.contains("hgl-ai#3193"), "{e}");
+
+    // The lander provides the settings that the coordinator consumes.
+    let id = "file.lander.landing.v1";
+    let e = stage("lander", &format!("provides=['{id}']\n"), "");
+    assert!(e.contains("missing reviewed landing policy"), "{e}");
+    for manifest in [String::new(), format!("consumes=['{id}']\n")] {
+        let e = stage("lander", &manifest, "");
+        assert!(e.contains("does not support"), "{e}");
+    }
+}
+
 #[test]
 fn staged_bridge_roles_and_command_front() {
     let f = Fixture::new();
@@ -1160,6 +1195,30 @@ seat-claude describe --json
         .unwrap();
     ok(&out);
     assert_eq!(out.stdout, b"tree\nseat\n");
+    // v2's own command and skill, first on the caller's path, stay out of a v3
+    // turn. The played one leaves a mark if it runs.
+    let v2 = f.home.join("v2");
+    fs::create_dir(&v2).unwrap();
+    let command = "#!/bin/sh\ntouch \"$0.ran\"\n";
+    for name in ["hgl-ai", "seat-claude", "SKILL.md"] {
+        write(&v2.join(name), command);
+        fs::set_permissions(v2.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let out = Command::new(f.base.join("bin/bridge"))
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", v2.display()),
+        )
+        .env("ROLE", f.base.join("bin/roles"))
+        .output()
+        .unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"tree\nseat\n");
+    assert_eq!(fs::read_dir(&v2).unwrap().count(), 3);
+    for name in ["hgl-ai", "seat-claude", "SKILL.md"] {
+        assert_eq!(fs::read_to_string(v2.join(name)).unwrap(), command);
+    }
     let tree: toml::Table = hgl_ai_kit::settings::load_from(&f.file, "tree").unwrap();
     assert_eq!(tree["host"].as_str(), Some("one"));
     assert_eq!(

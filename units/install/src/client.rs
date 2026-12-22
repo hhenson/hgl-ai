@@ -54,6 +54,9 @@ struct Tree {
 struct Program {
     #[serde(default)]
     settings: toml::Table,
+    /// Changes that the reviewed build holds, where a first start needs them.
+    #[serde(default)]
+    includes: Vec<String>,
     manifest: PathBuf,
     path: PathBuf,
     sha256: String,
@@ -74,6 +77,8 @@ pub struct Settings {
     pub landing: Option<Policy>,
     #[serde(default)]
     pub logins: BTreeMap<String, Login>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub includes: BTreeMap<String, Vec<String>>,
     files: BTreeMap<String, launch::Pin>,
 }
 
@@ -645,10 +650,14 @@ impl Host {
                 );
             }
             if matches!(name, "coordinator" | "lander") {
+                // The lander owns this contract and provides it.
+                let reads = if name == "lander" {
+                    &unit.provides
+                } else {
+                    &unit.consumes
+                };
                 ensure!(
-                    unit.consumes
-                        .iter()
-                        .any(|id| id == "file.lander.landing.v1"),
+                    reads.iter().any(|id| id == "file.lander.landing.v1"),
                     "{name} does not support the shared landing policy"
                 );
                 crate::doctor::landing(
@@ -659,6 +668,7 @@ impl Host {
                     &self.home,
                 )?;
             }
+            crate::starts::admit(&mut settings, name, &input.includes)?;
             if service {
                 ensure!(
                     crate::hub::APPLICATIONS.contains(&name),

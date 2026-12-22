@@ -219,18 +219,19 @@ impl crate::plan::Manager for Host<'_> {
         listeners(self.profile, &output("ss", &["-H", "-ltnp"])?, pid)?;
         if pid.is_none() {
             // Also catch a wrong client address or a socket bound without listen().
-            for (addr, port) in [
-                (self.profile.listen, self.profile.client),
-                (self.profile.loopback, self.profile.monitor),
-            ] {
-                std::net::TcpListener::bind((addr, port))
-                    .context("cannot bind requested endpoint")?;
-            }
+            vacant(self.profile)?;
         }
         std::net::TcpListener::bind((self.profile.loopback, self.profile.local))
             .context("reserved console port in use")?;
         Ok(pid)
     }
+}
+
+pub(crate) fn vacant(p: &Profile) -> Result<()> {
+    for (addr, port) in [(p.listen, p.client), (p.loopback, p.monitor)] {
+        std::net::TcpListener::bind((addr, port)).context("cannot bind requested endpoint")?;
+    }
+    Ok(())
 }
 
 pub fn health(p: &Profile, paths: &Paths) -> Result<()> {

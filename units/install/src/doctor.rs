@@ -2,7 +2,7 @@
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
     client::{Host, Policy, Settings, digest},
-    hub, plan, requests,
+    hub, plan, requests, starts,
     sys::{Cmd, RealSystem, System},
 };
 use anyhow::{Context, Result, ensure};
@@ -178,24 +178,19 @@ async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
         .context("missing operator")?;
     let client = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
     let req = js.get_stream("REQ").await?;
-    service_checks(&req, &client, &layout, &hosts, s, |worker| {
-        // A disconnected process can leave a pull behind until its expiry.
-        let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
-        let cmd = Cmd::new("/usr/bin/systemctl")
-            .env("HOME", host.home.display().to_string())
-            .env("XDG_RUNTIME_DIR", &runtime)
-            .env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                format!("unix:path={runtime}/bus"),
-            )
-            .args(["--user", "--no-pager", "--no-ask-password", "is-active"])
-            .arg(format!("hgl-v3-{worker}.service"))
+    // A disconnected process can leave a pull behind until its expiry.
+    let active = |unit: &str| {
+        let cmd = starts::manager(host)
+            .arg("is-active")
+            .arg(format!("hgl-v3-{unit}.service"))
             .bounded_output(4096);
         RealSystem
             .run(&cmd)
             .is_ok_and(|o| o.ok() && o.stdout.trim() == "active")
-    })
-    .await
+    };
+    let mut checks = starts::records(&js, s, active).await?;
+    checks.extend(service_checks(&req, &client, &layout, &hosts, s, active).await?);
+    Ok(checks)
 }
 
 pub(crate) async fn service_checks(
@@ -289,10 +284,17 @@ pub(crate) async fn service_checks(
                     ));
                     continue;
                 }
+            } else if target == &s.host && !local_active(&u.unit) {
+                // Its component row says that it is stopped. An ask would
+                // wait in REQ for its first start.
+                continue;
             }
             let mut result =
                 match service(client, &u.unit, u.per_host.then_some(target.as_str())).await {
-                    Ok(checks) => checks,
+                    Ok(mut checks) => {
+                        starts::evidence(&u.unit, &mut checks);
+                        checks
+                    }
                     Err(e) if crate::offline(&e) => return Err(e),
                     Err(_) => vec![unavailable(&u.unit)],
                 };
@@ -406,6 +408,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         ));
     }
     if !cfg!(target_os = "macos") {
+        checks.extend(starts::components(host, &s));
         match hub_checks(host, &s).await {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {

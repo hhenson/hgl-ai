@@ -157,11 +157,51 @@ the command line.
    `[landing]` with `path` and reviewed `sha256` for a fresh root-owned
    v3 policy outside the service home and the legacy policy directory.
    Staging pins one digest and path. Each reader must declare
-   `file.lander.landing.v1` and accept the landing setting. The current
-   coordinator lacks that declaration and cannot be staged. Doctor checks
+   `file.lander.landing.v1` and accept the landing setting. The lander
+   provides that contract, the coordinator consumes it. Doctor checks
    both installed settings. Check remote login, hook and Git rights through their health
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
+
+## First start beside v2
+
+v3's hub is a second server: its own login, ports, store, keys, unit names
+and commands. v2 stays as it is, and answers with v3 stopped. Work over SSH
+as the service login, with `XDG_RUNTIME_DIR=/run/user/UID` for `systemctl
+--user`. The bus needs no root step. The protected steps are the landing
+settings (step 7) and a further user (step 6).
+
+For each component, one at a time:
+
+1. Run `doctor`. On the hub host it has a `<component> service` row for each
+   application, staged or not. A component that is not staged must be stopped.
+2. Check the conditions below. Stage the program from its reviewed build.
+3. Start it with the command in its row,
+   `systemctl --user enable --now hgl-v3-<component>.service`.
+4. Run `doctor` again. Its service row says `running` and its health rows
+   are ok. Doctor sends no health ask to a stopped service.
+
+| Component | Before its first start on a live hub |
+| --- | --- |
+| tester | #3193 has landed and the build holds it. `tester first start` is ok: no tester has stored state on this hub. To start one earlier, ask the architect first. |
+| lander | The build saves when `EVT` was made (#2410, with #3270). `lander first start` gives the time at which `EVT` loses place 1, by the stream's own age limit. Start the lander before it. Once place 1 is gone nothing may land: ask the architect, and set no place by hand. |
+
+Before the first landing `lander evidence` must be ok, with no place missing.
+
+The installer cannot see what a build holds. Check it in a clone, with
+`git merge-base --is-ancestor <landing commit of the change> <commit of the
+build>`, then state it in the program's table. Without it `stage` refuses.
+
+```toml
+[program.tester]
+includes = ["hgl-ai#3193"]
+```
+
+A program staged by an earlier installer has no such statement. Doctor then
+says what it waits for. If its build has the change, stage the same table
+again with `includes`. A staged program is not replaced by another build.
+
+## Health
 
 `doctor [--json]` reports local checks and aggregates health for staged
 units. Run it on the hub for service health. Missing or malformed reports
@@ -333,7 +373,7 @@ repository mirrors, credential recovery and a full service rehearsal.
 
 Run `sh ci/v3-gate.sh install` from the checkout. Integration runs real
 programs, played peers and disposable local JetStream servers, including
-both 10100 conflicts, interrupted retirement, a late pull across restart and
+v3's hub beside a stand-in of v2's, both 10100 conflicts, interrupted retirement, a late pull across restart and
 connection loss during checks. When the recipe supplies `install-tests.tar`,
 the integration harness also runs the packed `tests.toml` steps in a fresh
 directory with four test threads. No live host setup.
