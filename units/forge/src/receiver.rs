@@ -18,6 +18,7 @@ use std::{
 mod facts;
 mod hold;
 pub mod hub;
+mod record;
 
 pub const MARK: &str = "refs/lander/mark";
 const PROBE: &str = "refs/lander/probe/";
@@ -45,12 +46,10 @@ pub struct Config {
     source_wait: String,
     #[serde(default = "two_seconds")]
     hub_wait: String,
-    /// How long the whole check may take.
+    /// How long the whole check may take, with the locks that it takes. Once it
+    /// has passed only Git's own commit is left, and nothing interrupts that.
     #[serde(default = "ten_seconds")]
     check_limit: String,
-    /// How long the locks may be held before the push itself is ended.
-    #[serde(default = "ten_seconds")]
-    hold_limit: String,
     /// The root-owned landing settings, where they are on this host.
     #[serde(default)]
     landing_settings: Option<PathBuf>,
@@ -82,8 +81,9 @@ fn ten_seconds() -> String {
 
 fn wait(text: &str) -> Result<Duration> {
     hgl_ai_kit::settings::parse_duration(text)
-        .filter(|d| !d.is_zero() && *d <= Duration::from_secs(600))
-        .with_context(|| format!("{text:?} is not a wait from 1s to 10m"))
+        // `poll`, SQLite and Git all count in milliseconds of this size.
+        .filter(|d| !d.is_zero() && i32::try_from(d.as_millis()).is_ok())
+        .with_context(|| format!("{text:?} is not a wait of up to 24 days"))
 }
 
 impl Config {
@@ -94,7 +94,6 @@ impl Config {
             &cfg.source_wait,
             &cfg.hub_wait,
             &cfg.check_limit,
-            &cfg.hold_limit,
         ] {
             wait(figure)?;
         }
@@ -108,6 +107,21 @@ impl Config {
         );
         Ok(cfg)
     }
+
+    fn main(&self) -> String {
+        format!("refs/heads/{}", self.main)
+    }
+}
+
+/// Put `text` at `path` in one step that survives a crash.
+fn replace(path: &Path, text: &str) -> Result<()> {
+    use std::{fs::File, io::Write};
+    let next = path.with_extension(format!("{}.new", std::process::id()));
+    let mut file = File::create(&next)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&next, path)?;
+    Ok(File::open(path.parent().context("no directory")?)?.sync_all()?)
 }
 
 pub struct Place {
@@ -122,25 +136,37 @@ impl Place {
         self.state.join("receiver.good.toml")
     }
 
+    /// Alone among this receiver's processes until the file is dropped.
+    fn lock(&self, name: &str) -> Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.state.join(name))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     fn config(&self) -> Result<Config> {
+        // One at a time, or an older text could become the last good one.
+        let _one = self.lock("receiver.lock")?;
+        let good = self.good();
+        let kept = std::fs::read_to_string(&good).ok();
         let read = std::fs::read_to_string(&self.file)
             .map_err(anyhow::Error::from)
-            .and_then(|text| Ok((Config::parse(&text, &self.file)?, text)));
-        let good = self.good();
-        match read {
-            Ok((cfg, text)) => {
-                if std::fs::read_to_string(&good).ok().as_ref() != Some(&text) {
-                    let next = self.state.join(format!("good.{}", std::process::id()));
-                    std::fs::write(&next, text)?;
-                    std::fs::rename(next, good)?;
+            .and_then(|text| {
+                let cfg = Config::parse(&text, &self.file)?;
+                if kept.as_ref() != Some(&text) {
+                    output(Command::new("git").args(["check-ref-format", &cfg.main()]))
+                        .with_context(|| format!("{:?} is not a branch", cfg.main))?;
+                    replace(&good, &text)?;
                 }
                 Ok(cfg)
-            }
-            Err(err) => {
-                eprintln!("receiver settings refused, the last good ones stay: {err:#}");
-                Config::parse(&std::fs::read_to_string(&good)?, &good)
-            }
-        }
+            });
+        read.or_else(|err| {
+            eprintln!("receiver settings refused, the last good ones stay: {err:#}");
+            Config::parse(&kept.context("no last good settings")?, &good)
+        })
     }
 }
 
@@ -322,9 +348,8 @@ fn env_id(key: &str) -> Result<u64> {
 /// Check what can be checked from the pushed commits alone. `Some` is a landing
 /// that still needs the forge's state.
 fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Request>> {
-    let main = format!("refs/heads/{}", cfg.main);
     let find = |name: &str| all.iter().find(|u| u.name == name);
-    let (to_main, to_mark) = (find(&main), find(MARK));
+    let (to_main, to_mark) = (find(&cfg.main()), find(MARK));
     let lander = env_id("GITEA_PUSHER_ID").is_ok_and(|id| id == cfg.lander);
     if !lander {
         // The owner's own merge. Branch protection decides on main.
@@ -370,20 +395,89 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         parents(&main.new)? == [land.base.as_str(), land.head.as_str()],
         "the merge does not join the attempt's base and head"
     );
-    Ok(Some(hold::Request { dir, repo, land }))
+    let cfg = cfg.clone();
+    Ok(Some(hold::Request {
+        cfg,
+        dir,
+        repo,
+        land,
+    }))
 }
 
-fn concerns(all: &[Update], main: impl FnOnce() -> Result<String>) -> Result<bool> {
-    if all.iter().any(|u| u.name == MARK) {
-        return Ok(true);
+fn branches(all: &[Update]) -> bool {
+    all.iter().any(|u| u.name.starts_with("refs/heads/"))
+}
+
+/// The settings, if a guarded ref is in `all`. Every other push goes on even if
+/// they cannot be read. `known` names the refs to guard then.
+fn concerns(
+    all: &[Update],
+    read: impl FnOnce() -> Result<Config>,
+    known: impl FnOnce() -> Vec<String>,
+) -> Result<Option<Config>> {
+    let has = |name: &str| all.iter().any(|u| u.name == name);
+    if !has(MARK) && !branches(all) {
+        return Ok(None);
     }
-    // Only main or the mark needs the settings. Every other push goes on even
-    // if they cannot be read.
-    if !all.iter().any(|u| u.name.starts_with("refs/heads/")) {
-        return Ok(false);
+    match read() {
+        Ok(cfg) => Ok((has(MARK) || has(&cfg.main())).then_some(cfg)),
+        Err(err) => {
+            let known = known();
+            // Without a name every branch could be main.
+            if has(MARK) || known.is_empty() || known.iter().any(|n| has(n)) {
+                return Err(err);
+            }
+            Ok(None)
+        }
     }
-    let main = format!("refs/heads/{}", main()?);
-    Ok(all.iter().any(|u| u.name == main))
+}
+
+/// Refs that were guarded before, and the repository's own main branch.
+fn known(place: &Place) -> Vec<String> {
+    let mut names = here()
+        .and_then(|(_, repo)| Ok(record::Record::open(place, repo)?.names()))
+        .unwrap_or_default();
+    if let Ok(head) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        names.push(head.trim().to_owned());
+    }
+    names
+}
+
+fn prepared(place: &Place, all: &[Update]) -> Result<()> {
+    let Some(cfg) = concerns(all, || place.config(), || known(place))? else {
+        return Ok(());
+    };
+    let ask = admit(place, &cfg, all)?;
+    match here() {
+        Ok((_, repo)) => record::Record::open(place, repo)?.prepare(&cfg.main(), all)?,
+        // Someone at the host's own shell. The next landing refuses the change.
+        Err(err) => eprintln!("a guarded ref moves outside the forge: {err:#}"),
+    }
+    ask.map_or(Ok(()), |ask| hold::start(place, &ask))
+}
+
+fn ended(place: &Place, all: &[Update], committed: bool) -> Result<()> {
+    let kept = hold::release(place);
+    let mark = all.iter().find(|u| u.name == MARK);
+    let settled = match here() {
+        Ok((_, repo)) if mark.is_some() || branches(all) => {
+            record::Record::open(place, repo).and_then(|mut r| r.settle(all, committed))
+        }
+        _ => Ok(()),
+    };
+    if committed
+        && !kept
+        && let Some(mark) = mark
+        && let Some(land) = attempt(&mark.new)?.land
+    {
+        bail!(
+            "pull request {} landed at {}, but its locks were lost before Git committed. \
+             Check that its source branch and its reviews did not change first",
+            land.pr,
+            land.head
+        );
+    }
+    settled
 }
 
 fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
@@ -394,6 +488,7 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
             "only the lander asks, one question a push"
         );
         let (dir, repo) = here()?;
+        record::Record::open(place, repo)?.check(&cfg.main())?;
         let source = match option("hgl-pr") {
             Some(pr) => {
                 let issues = option("hgl-issues").unwrap_or_default();
@@ -414,11 +509,12 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
         // The question is never stored.
         bail!("answered");
     }
-    if concerns(all, || Ok(place.config()?.main))? {
-        let cfg = place.config()?;
+    if let Some(cfg) = concerns(all, || place.config(), || known(place))? {
         // The same check as in the transaction, without its locks. Only here
         // can the reason reach the lander.
-        if let Some(ask) = admit(place, &cfg, all)? {
+        let ask = admit(place, &cfg, all)?;
+        record::Record::open(place, here()?.1)?.check(&cfg.main())?;
+        if let Some(ask) = ask {
             let land = &ask.land;
             facts::read(&cfg, &ask.dir, ask.repo, land.pr, land.issues())?.require(land)?;
             if let Some(rules) = &land.rules {
@@ -455,6 +551,16 @@ fn init(place: &Place, repo: u64) -> Result<()> {
     Ok(file.sync_all()?)
 }
 
+/// Give a restored repository another identity. Every attempt that names the old
+/// one is void, and the record of its refs starts again.
+fn renew(place: &Place, repo: u64) -> Result<()> {
+    let record = record::Record::open(place, repo)?;
+    let file = place.state.join(format!("{repo}.id"));
+    ensure!(file.is_file(), "repository {repo} has no identity to renew");
+    replace(&file, &format!("{}\n", hgl_ai_kit::hub::new_id()))?;
+    record.forget()
+}
+
 /// `receive --config FILE --state DIR --push PID PHASE`, where PID is the Git
 /// process that runs the hook, the hook's own parent.
 pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
@@ -478,24 +584,16 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
     };
     match (phase.to_str(), rest) {
         (Some("init"), [repo]) => init(&place, repo.to_str().context("repository ID")?.parse()?),
+        (Some("renew"), [repo]) => renew(&place, repo.to_str().context("repository ID")?.parse()?),
         (Some("show"), []) => {
             println!("{}", serde_json::to_string_pretty(&place.config()?)?);
             Ok(())
         }
         (Some("hold"), []) => hold::serve(&place, &stdin()?),
         (Some("pre-receive"), []) => pre_receive(&place, &updates(&stdin()?)),
-        (Some("prepared"), []) => {
-            let all = updates(&stdin()?);
-            if concerns(&all, || Ok(place.config()?.main))?
-                && let Some(ask) = admit(&place, &place.config()?, &all)?
-            {
-                hold::start(&place, &ask)?;
-            }
-            Ok(())
-        }
-        (Some("committed" | "aborted"), []) => {
-            stdin()?;
-            hold::release(&place)
+        (Some("prepared"), []) => prepared(&place, &updates(&stdin()?)),
+        (Some(end @ ("committed" | "aborted")), []) => {
+            ended(&place, &updates(&stdin()?), end == "committed")
         }
         // Later versions of Git add phases. None of them decides.
         _ => stdin().map(drop),

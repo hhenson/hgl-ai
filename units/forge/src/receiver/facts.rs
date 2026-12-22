@@ -1,11 +1,13 @@
 //! The forge's own state for one pull request, read from its database and from
 //! the source repository. The caller decides what is locked while it is read.
-use super::{Config, Land, Source, output, wait};
+use super::{Config, Land, Source, none, output, wait};
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
-    io::{BufRead, BufReader, Write},
+    fs::File,
+    io::{BufRead, BufReader, Read, Write},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
@@ -75,6 +77,12 @@ impl Database {
     }
 }
 
+impl Database {
+    pub fn alive(&mut self) -> bool {
+        super::hold::alive(&mut self.child)
+    }
+}
+
 impl Drop for Database {
     // The program rolls back when its input ends.
     fn drop(&mut self) {
@@ -107,10 +115,24 @@ struct Pull {
 
 /// The branch that a pull request's head really is.
 pub(super) struct Binding {
+    /// A path through `_open`, so it stays valid if the forge renames the
+    /// repository: Git then still removes the lock that it made.
     pub dir: PathBuf,
     pub branch: String,
     repo: u64,
     issue: i64,
+    _open: File,
+}
+
+/// A path to the open directory for this process and for those that it starts.
+fn through(dir: &File) -> Result<PathBuf> {
+    let fd = dir.as_raw_fd();
+    // SAFETY: the descriptor is open. Without its flag a new process keeps it.
+    ensure!(
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == 0,
+        "cannot share the source repository"
+    );
+    Ok(format!("/proc/self/fd/{fd}").into())
 }
 
 fn repository(db: &mut Database, cfg: &Config, id: u64) -> Result<PathBuf> {
@@ -156,8 +178,10 @@ pub(super) fn bind(
     );
     // A head pushed to `refs/for/` has no branch of its own to hold.
     ensure!(at.flow == 0, "pull request {pr} has no source branch");
+    let open = File::open(repository(db, cfg, at.source)?)?;
     Ok(Binding {
-        dir: repository(db, cfg, at.source)?,
+        dir: through(&open)?,
+        _open: open,
         branch: format!("refs/heads/{}", at.branch),
         repo: at.source,
         issue: at.issue,
@@ -209,17 +233,34 @@ impl Binding {
     }
 
     /// The branch's newest move. Git writes it with the ref itself, so it never
-    /// lags as webhooks and the timeline do.
+    /// lags as webhooks and the timeline do. A branch that was deleted and made
+    /// again within a second has the same history in another file.
     fn visit(&self, head: &str) -> Result<String> {
-        let log = std::fs::read_to_string(self.dir.join("logs").join(&self.branch))
+        use std::os::unix::fs::MetadataExt;
+        let mut file = File::open(self.dir.join("logs").join(&self.branch))
             .context("the source branch has no history")?;
-        let text = format!("{}\n{}\n{}", self.repo, self.branch, newest(&log, head)?);
+        let mut log = String::new();
+        file.read_to_string(&mut log)?;
+        let newest = newest(&log, head)?;
+        let mut text = format!("{}\n{}\n{newest}", self.repo, self.branch);
+        if newest
+            .lines()
+            .any(|l| l.split(' ').next().is_some_and(none))
+        {
+            let meta = file.metadata()?;
+            let born = meta
+                .created()
+                .context("the file system does not say when a file was made")?
+                .duration_since(std::time::UNIX_EPOCH)?;
+            text += &format!("\n{}\n{}", meta.ino(), born.as_nanos());
+        }
         Ok(hex::encode(Sha256::digest(text)))
     }
 
     /// Everything the forge holds that the evidence can rest on: state and
-    /// labels of the pull request and its issues, reviews and their dismissal,
-    /// and whether each code thread is resolved.
+    /// labels of the pull request and its issues, the pull request's own text,
+    /// reviews with their text and dismissal, and the text of each code thread
+    /// and whether it is resolved. An edit can turn a P2 into a P1.
     fn digest(&self, db: &mut Database, repo: u64, issues: &[u64]) -> Result<String> {
         let mut ids = vec![self.issue];
         for n in issues {
@@ -232,6 +273,10 @@ impl Binding {
             );
         }
         let mut hash = Sha256::new();
+        hash.update(db.text(&format!(
+            "SELECT hex(name) AS title, hex(content) AS text FROM issue WHERE id = {};",
+            self.issue
+        ))?);
         for id in ids {
             for query in [
                 format!("SELECT id, is_closed, is_pull FROM issue WHERE id = {id};"),
@@ -240,12 +285,13 @@ impl Binding {
                      WHERE i.issue_id = {id} ORDER BY l.id;"
                 ),
                 format!(
-                    "SELECT id, type, reviewer_id, official, commit_id, stale, dismissed \
-                     FROM review WHERE issue_id = {id} ORDER BY id;"
+                    "SELECT id, type, reviewer_id, official, commit_id, stale, dismissed, \
+                     hex(content) AS text FROM review WHERE issue_id = {id} ORDER BY id;"
                 ),
                 format!(
-                    "SELECT id, review_id, resolve_doer_id, invalidated FROM comment \
-                     WHERE issue_id = {id} AND type = 21 ORDER BY id;"
+                    "SELECT id, type, review_id, resolve_doer_id, invalidated, \
+                     hex(content) AS text FROM comment \
+                     WHERE issue_id = {id} AND type IN (21, 22) ORDER BY id;"
                 ),
             ] {
                 hash.update(db.text(&query)?);

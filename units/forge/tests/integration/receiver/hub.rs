@@ -21,8 +21,8 @@ async fn a_hub_change_before_the_receivers_read_refuses_both_refs() {
         let mut r = Repo::new(&forge, &format!("hub{n}"), false).await;
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("before");
-        let push = Repo::spawn(&mut r.landing(&mark));
-        r.reached("before");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        r.reached("before", &mut push);
         match what {
             "freeze" => change(&forge.hub, "rules", RULES).await,
             "replaced" => change(&forge.hub, "builder", BUILD).await,
@@ -62,8 +62,8 @@ async fn a_freeze_after_the_receivers_read_follows_the_landing() {
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     let late = next.mark_after(&next.mark, Some(next.land().await));
     r.arm("held");
-    let push = Repo::spawn(&mut r.landing(&mark));
-    r.reached("held");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    r.reached("held", &mut push);
     change(&forge.hub, "rules", RULES).await;
     r.assert_unmoved("stored before the commit");
     r.open("held");
@@ -100,8 +100,8 @@ async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
         let r = Repo::new(&forge, &format!("away{n}"), false).await;
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("before");
-        let push = Repo::spawn(&mut r.landing(&mark));
-        r.reached("before");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        r.reached("before", &mut push);
         let mut other = None;
         let file = r.state().join("receiver.toml");
         let settings = std::fs::read_to_string(&file).unwrap();
