@@ -1799,6 +1799,7 @@ mod relay_tests {
             hub: None,
             logins: Default::default(),
             file: None,
+            played: None,
         };
         let successor = Bus {
             hub: p.connect("bridge.second"),

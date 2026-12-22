@@ -30,6 +30,9 @@ pub struct Tuning {
     pub usage_min_s: u32,
     /// How long one command of a seat adaptor may take for a reading.
     pub usage_limit_s: u32,
+    /// No model starts under a login that was last read longer ago than this,
+    /// or than a guard of the rules takes.
+    pub usage_age_s: u32,
 }
 
 impl Default for Tuning {
@@ -43,12 +46,13 @@ impl Default for Tuning {
             usage_every_s: 900,
             usage_min_s: 60,
             usage_limit_s: 300,
+            usage_age_s: 3600,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 8] {
+    fn rows(&self) -> [(&'static str, u32); 9] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -58,6 +62,7 @@ impl Tuning {
             ("usage_every_s", self.usage_every_s),
             ("usage_min_s", self.usage_min_s),
             ("usage_limit_s", self.usage_limit_s),
+            ("usage_age_s", self.usage_age_s),
         ]
     }
 

@@ -55,7 +55,8 @@ usage)
     echo '{"error":"private words","code":"not-signed-in"}'
     exit 1
   fi
-  echo '{"runtime":"codex","account":"7a3c9e1b2d44","host":"HOST","login":"'"$3"'","observed_at":"20261218T160000Z","collected_at":"20261218T160004Z","source_age_s":4,"buckets":[{"scope":"all","window":"5h","used_pct":12.5}]}' ;;
+  now=$(date -u +%Y%m%dT%H%M%SZ)
+  echo '{"runtime":"codex","account":"7a3c9e1b2d44","host":"HOST","login":"'"$3"'","observed_at":"'"$now"'","collected_at":"'"$now"'","source_age_s":0,"buckets":[{"scope":"all","window":"5h","used_pct":12.5}]}' ;;
 *)
   echo "$1" >> "DIR/adaptor"
   echo '{"forgotten":true}' ;;
@@ -115,7 +116,7 @@ impl Rig {
         let units = ["coordinator", "operator", "rules", "state", &bridge];
         let live = LaidOut::start(&layout, &units).await;
         let connect = async |unit: &str| live.connect(unit, Arc::new(UtcClock)).await.unwrap();
-        let rules = json!({"accounts":{"login":{"host":HOST,"user":"user","runtime":"codex"}},
+        let rules = json!({"accounts":{"login":{"host":HOST,"user":user(),"runtime":"codex"}},
             "models":{"model-a":{"family":"gpt"}},"seat":[],"dispatch_hold":{"holds":[]},
             "mix":[{"role":"impl","class":"standard",
                 "models":[{"model":"model-a","accounts":["login"]}]}]});
@@ -247,8 +248,8 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     // The login is reported though no rule asked for it.
     let account = next(&mut accounts, |_| true).await;
     let expected = json!({"login":"login","user":user(),"host":HOST,"runtime":"codex",
-        "signed_in":true,"account":"7a3c9e1b2d44","observed_at":"20261218T160000Z",
-        "collected_at":"20261218T160004Z","source_age_s":4,
+        "signed_in":true,"account":"7a3c9e1b2d44","observed_at":account.body["observed_at"],
+        "collected_at":account.body["collected_at"],"source_age_s":0,
         "buckets":[{"scope":"all","window":"5h","used_pct":12.5}],
         "adaptor":{"runtime":"codex","version":"1.0","proven":[],
             "login_dir":{"available":true,"how":"env","name":"CODEX_HOME"}}});
@@ -289,7 +290,14 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     assert!(out.body.get("account").is_none(), "{}", out.body);
     let again = next(&mut ups, |_| true).await;
     assert_ne!(again.body["id"], up.body["id"]);
+    // Its notes wait for the login, and go on once it is signed in.
     rig.note("second", "note.assign").await;
+    let held = next(&mut seats, |b| b["held"]["queued"] == 1).await;
+    assert_eq!(held.body["held"]["reason"], "login login: not signed in");
+    assert_eq!(rig.lines("sessions"), [r#""new""#]);
+    assert!(running.stop().success());
+    fs::remove_file(rig.dir.path().join("signed-out")).unwrap();
+    let running = Program::start(&rig);
     let ended = next(&mut turns, |b| b["phase"] == "ended").await;
     assert_eq!(ended.body["notes"][0]["id"], "second", "{}", ended.body);
     assert_eq!(rig.lines("sessions"), [r#""new""#, r#""resume""#]);

@@ -42,8 +42,8 @@ program, and the tests with the files that they read.
 `src/accounts.rs` publishes `evt.bridge.account` for each login of
 `[bridge.logins]`, from its adaptor's `describe` and `usage --account NAME`. It
 does so at the start, before any row of the rules names the login, and then
-every `usage_every_s`, or half of the least `max_age_s` that a guard of the
-rules has for it where that is less. A turn that ended under the login asks for
+every `usage_every_s`, or half of `usage_age_s` or of the least `max_age_s` that
+a guard of the rules has for it where that is less. A turn that ended under the login asks for
 a reading too. None starts within `usage_min_s` of the one before. Each login
 has a task of its own, so a slow one holds up nothing else. A login that
 install adds or removes is taken at the next beat.
@@ -64,8 +64,44 @@ install adds or removes is taken at the next beat.
   `seat-<runtime>`. Another user's is read through install's helper:
   `sudo -n -H -u USER -- /usr/local/libexec/hgl-v3-seat RUNTIME`.
 
+### The check before a turn
+
+No turn that can run a model is admitted unless the last reading of its login
+allows it (`Shown::bar`). It is asked where a dispatch hold is, for a worker, a
+control seat and a topic, so the note waits and is not used up. A new reading
+wakes the loop. The turn needs:
+
+- a login of `[bridge.logins]` under the binding's account, with the user and
+  runtime that the rules give the account, and not one native login under two
+  names;
+- the bridge's own user. `roles` confines a turn under that user only, so a login
+  of another user is reported and takes no turn;
+- signed in, as the account (`account`) that each guard of
+  `usage_dispatch.guards` for the login names. Without a guard the rules name no
+  account, and a changed one is not seen;
+- figures collected at most `usage_age_s` ago. For a guard of the model, both its
+  times are at most `max_age_s` ago. A failed command leaves the last figures, an
+  answer that is malformed or of another login takes them away and is asked
+  again after `usage_min_s`;
+- no spent window of all models or of this one, no exhaustion or named limit that
+  still holds, and every window of the guard below its `stop_at_pct`. An owner's
+  waiver for the task sets aside that stop and nothing else. A window whose reset
+  has passed blocks nothing. After a turn that ended on a spent allowance only a
+  reading from after it counts.
+
+A seat that waits for its login is `limited` where the allowance is spent, else
+`held` with the reason and no hold id. While the first reading is out it is as it
+was. Round ends that run alone and a worker's close run no model and pass. A
+topic has a turn at its close only where its role distils, and that waits.
+
+The check does not prove that the turn reaches its login: `usage` runs outside
+cap. `roles` asks the adaptor's `where` for the binding's directory and runs under
+cap with that grant alone. Where that fails the turn ends `start-failed`, with no
+session kept and no other way tried.
+
 v2's source is `UsageCollector` of `crates/seats/src/usage.rs` and
-`crates/bridge/src/seat_usage.rs`, at `9266812bb`. Not carried: `FallbackAccounts`
+`crates/bridge/src/seat_usage.rs`, and for the check
+`crates/gh/src/sequence/dispatch/usage.rs`, at `9266812bb`. Not carried: `FallbackAccounts`
 and the refusal worker (#2407).
 
 ## The library
@@ -75,11 +111,13 @@ and the refusal worker (#2407).
 It names `host`, the `roles` program, `data_dir` for the local seat lock
 and activity, and the `contracts` directory for schema checks. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
+`played`, which no host file can set, answers a test's readings of a login in place
+of that program.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
 `late_note_s` (30), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
-`usage_min_s` (60) and `usage_limit_s` (300). The file is read again at each
-beat of 30 s, so a change
+`usage_min_s` (60), `usage_limit_s` (300) and `usage_age_s` (3600). The file is
+read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
 and why the file's are not taken.

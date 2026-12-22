@@ -26,6 +26,7 @@ mod topics;
 mod tuning;
 mod work;
 
+pub use accounts::own_user;
 use activity::Activity;
 use anyhow::{Context, Result, ensure};
 use dispatch_hold::{Hold, SeatConfig};
@@ -76,7 +77,15 @@ pub struct Options {
     /// The host file that these are of. `tuning` follows it.
     #[serde(skip)]
     pub file: Option<PathBuf>,
+    /// For tests: answers a reading of a login in place of its adaptor's
+    /// program. No host file can set it.
+    #[serde(skip)]
+    pub played: Option<Played>,
 }
+
+/// The exit code and the result of an adaptor's `describe` or `usage`, given
+/// the bridge's host, the login and the command's words.
+pub type Played = Arc<dyn Fn(&str, &Login, &[&str]) -> (i32, Value) + Send + Sync>;
 
 /// `[bridge.logins.<account>]`, as install writes it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -371,6 +380,8 @@ struct RunState {
     holds: Vec<Hold>,
     stopped: bool,
     tuning: Tuning,
+    /// What was read of the logins here, for the check before a turn.
+    logins: accounts::Shown,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
     retirements: tokio::task::JoinSet<(String, Result<()>)>,
@@ -492,13 +503,17 @@ impl Bridge {
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
-                        self.accounts.turn_ended(&self.account_of(&name));
+                        let spent = out.as_ref().is_ok_and(|out| out.outcome == "quota");
+                        self.accounts
+                            .turn_ended(&self.account_of(&name), spent.then(|| clock.now()));
                         if self.bound.contains_key(&name) {
                             self.finish_bound(&name, out).await;
                         } else {
                             self.seats.get_mut(&name).unwrap().finish(&bus, out).await?;
                         }
                     }
+                    // A login that was read may let a note that waits start.
+                    () = self.state.logins.changed() => {}
                     Some(done) = self.chores.join_next() => {
                         let (name, done) = done?;
                         self.finish_chore(&name, done).await;

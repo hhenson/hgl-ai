@@ -144,8 +144,7 @@ impl W {
 
     /// The other host's bridge, on a connection that loses reads.
     async fn second_on(&self, gone: Vec<&'static str>) -> (Running, Script) {
-        let mut opts = self.h.opts.clone();
-        opts.host = "second".into();
+        let mut opts = on(&self.h.opts, "second");
         opts.data_dir.push("second");
         let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));

@@ -396,9 +396,13 @@ impl SeatRt {
         };
         let journal = dispatch::journal(bus, &seat::document(name), &value).await?;
         let own = bus.record(&self.doc).await?.value.clone();
+        let task = seat::task(&topic);
+        // Also a close: it has a turn only where the role distils, with a model.
+        let barred = state.barred(&cfg, &task, bus.hub.clock().now()).is_some();
         // A reply to the seat's own older ask passes the topic's waits, which
         // stay.
-        if state.holding(&cfg, &seat::task(&topic)).is_some()
+        if state.holding(&cfg, &task).is_some()
+            || barred
             || (dispatch::waits(&bus.senders, &value, &msg)
                 && !dispatch::replies_to(&bus.senders, &own, &msg))
             || dispatch::publishing(&bus.senders, &value, &journal, &msg)
@@ -517,7 +521,10 @@ impl SeatRt {
             };
             // A hold of the control seat, or of its topic, holds the close.
             let task = seat::task(&topic);
-            if state.holding(&self.cfg, &task).is_some() || state.holding(&cfg, &task).is_some() {
+            if state.holding(&self.cfg, &task).is_some()
+                || state.holding(&cfg, &task).is_some()
+                || state.barred(&cfg, &task, now).is_some()
+            {
                 continue;
             }
             let Some(msg) = work::closing_note(bus, &name, closing).await? else {
