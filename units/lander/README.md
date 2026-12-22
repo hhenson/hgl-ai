@@ -1,8 +1,8 @@
 # Lander
 
 The landing service of #2410. `hgl-ai-lander` runs it, `pending [REPO]` lists
-the open asks and `override` sends an operator's request. No live forge is
-enabled: see the limits below.
+the open asks and `override` sends an operator's request. A forge without the
+receiver of #2962 gets no gate and no push. See the limits below before live use.
 
 ## Service
 
@@ -15,6 +15,9 @@ One loop for each repository of the landing settings, beside the kit's service:
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
    on the second host. A moved head, a conflict, a closed PR or a head already
    on `main` ends the ask.
+   Then ask the forge's receiver about the PR and its task, before any
+   evidence is read. The answer names the receiver, the source branch's visit
+   and a digest of the forge's own facts.
 3. **Judge.** One judge gives the nine lines of `evt.lander.status`, published
    when they change, and the decision to land. An ask that waits for
    evidence holds up no other.
@@ -27,8 +30,11 @@ One loop for each repository of the landing settings, beside the kit's service:
    is used again. A failed or refused gate ends the ask.
 5. **Land.** Check the evidence, save the attempt, check again, push `main`
    and the mark together, mirror, publish `evt.lander.landed`, clear the entry.
+   The mark commit states the attempt (`landing-attempt.v1`), and the receiver
+   refuses both refs if any of it has changed.
 6. **Restart.** Settle the saved attempt from Git before anything else. A push
-   is never repeated and its outcome is stated under one event ID.
+   is never repeated and its outcome is stated under one event ID. Only `main`
+   says whether an attempt landed, never the exit status or a refusal line.
 
 `evt.lander.refused` ends an ask, once for each request. The refusal is saved
 before it is stated. After an interruption that same refusal is stated, even
@@ -48,6 +54,24 @@ until the kit reads it (#2649).
 until the journal shows what was saved. `override merge` is
 refused until #2962.
 
+### Attempt
+
+- **Places.** The attempt binds every event kind that the judge reads, the rules,
+  each work document and the set of owner threads. The hub is asked when each
+  stream was made before the reads that count. `after` is a document's revision,
+  the set's last sequence from that answer, or how far EVT was read.
+- **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
+  tail read after the receiver first named it. Evidence counts only after that
+  place. So a branch that left a head and came back needs its evidence again, also
+  if no event told of it.
+- **Issues.** The bound task only, until #3274.
+- **Count.** The first attempts of each repository are kept by outcome: landed,
+  refused by the hub (with the place), refused for another reason, or unknown. An
+  unknown one counts as a hub refusal, since a refusal under the receiver's locks
+  may not reach the lander. The forge's log has its reason under the nonce. The
+  health check `attempts` shows the count and warns above the share. Then ask
+  the architect (#2410).
+
 ### Settings
 
 `[lander]` in the host's settings file:
@@ -64,6 +88,8 @@ refused until #2962.
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for the builder's reply |
 | `figures.git_seconds` | 60 | limit of one Git command |
+| `figures.attempts_counted` | 20 | how many first attempts of a repository are counted, at most 200 |
+| `figures.attempts_hub_percent` | 10 | more hub refusals than this share of them is a warning |
 | `figures.page_bytes` | 131072 | size of an evidence page, up to the hub's limit for a document |
 
 A change acts on the running service. A bad value keeps the last good one. The
@@ -152,9 +178,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   After object transfer, recheck owner thread revisions and keys, retained
   rules, every work revision and the landing file. Then refresh the lease,
   read the EVT tail, and read every one of those revisions once more.
-  The last EVT read is the fixture's evidence snapshot: a replacement
-  or freeze written before it, or while it runs, rejects acceptance even
-  without its event. The freeze time, the landing file and then the lease
+  A replacement or freeze written before the last EVT read, or while it
+  runs, stops the push even without its event. The receiver refuses what is
+  written later. The freeze time, the landing file and then the lease
   deadline are checked, with no further await, before submission.
   Recovery and retry first require the saved primary identity.
   Recovery publishes the original review and task (#2607) with v2's
@@ -177,7 +203,10 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 
 `tests/integration/service.rs` runs the service against a played coordinator,
 builder, tester, bridge and a bare Git forge: one landing on JetStream, the
-rest on the memory hub. The lander is stopped at each write of a landing in
+rest on the memory hub. `receiver.sh`, a hook of the bare forge, plays the
+receiver: it answers questions and checks the identity, base, head, visit and facts
+of each attempt. It does not read the hub, so the tests check the bound places
+against the hub themselves. The lander is stopped at each write of a landing in
 turn: the dispatch journal, the public queue, the status, the landed event
 and the gate request. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`.
@@ -197,25 +226,16 @@ both refs before the next holder reconciles the missed push.
 
 ## Limits before live use
 
-- Both rules-based and override landings stay closed in production pending
-  protected Forgejo proof under #2962. Dispatch refuses an unsupported
-  endpoint before saving an attempt. A normal Git push can omit an unchanged
-  PR ref. The forge must verify the author's current head in the same
-  transaction that moves main and the mark, or serialize all three.
-  The bare Git fixture supplies one PR's source binding and the visit
-  that earned its evidence. The receiver checks source, pull ref and
-  visit together with both updates using `git update-ref --stdin`. A stale
-  pull ref cannot conceal a source move or deletion. Returning to the
-  original SHA still changes the visit. The fixture supplies these changes
-  explicitly. Live tracking, cross-repository enforcement and any shared
-  binding or visit contract with #2392 remain open. Hub reads and the Git
-  transaction remain separate, so a write after the evidence snapshot can
-  still precede the commit. Live use requires the receiver to serialize
-  invalidations of work, original producers, rules and freezes, owner
-  thread membership and revisions, protected settings and EVT coverage
-  with the conditional main and mark commit (#2962). It must also supply a
-  primary identity that survives reconnect and restart and that a copy
-  cannot inherit. The fixture assigns one to each disposable repository.
+- The forge must run the receiver (#3248, #3255) with `landing-attempt.v1` and with
+  hub reads of every bound stream (`contracts/receiver/hub.toml`). `override merge`
+  stays closed.
+- Live landing waits for #3274 (risk document, closing issues) and #2960.
+- A change on the forge that is neither published to the hub nor among the
+  receiver's facts, and that came before the question, is not seen.
+- A PR that was open before the lander first ran needs its evidence again: nothing
+  shows how long its branch has been at this visit.
+- A push that failed before a restart is counted as unknown, though its reason may
+  have been shown.
 - Accepted IDs accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot

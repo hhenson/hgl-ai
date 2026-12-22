@@ -196,10 +196,9 @@ impl Decision {
     /// The second collect, after the lease refresh and the EVT tail read.
     /// Each revision is per document and only rises, so if this pass reads
     /// every revision [Self::before_acceptance] compared, all of them held
-    /// at the tail read, the fixture's evidence snapshot. A write during any
-    /// earlier read is seen here. A later write can still precede the Git
-    /// commit; only a receiver that serializes it with the commit can fence
-    /// it (#2962).
+    /// at the tail read. A write during any earlier read is seen here. The
+    /// receiver refuses the push for a later one, by the places that the
+    /// attempt binds (#2962).
     pub(super) async fn unchanged(&self, hub: &dyn Hub) -> Result<()> {
         self.questions.verify(hub).await?;
         ensure!(
