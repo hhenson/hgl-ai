@@ -343,6 +343,67 @@ fn returning_head_requires_a_fresh_pair_in_either_order() {
 }
 
 #[test]
+fn a_reopen_needs_a_new_push_read_and_labels_and_preserves_risk() {
+    let (t, mut events) = fixture();
+    let check = |events: &[Message]| facts::labels(t, events);
+    push(&mut events, t.head, 71);
+    next(&mut events, 3);
+    next(&mut events, 1).body["names"] = json!(["risk-high"]);
+    assert!(check(&events).unwrap().pr.high);
+    let close = next(&mut events, 3);
+    close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-18T17:00:00Z"});
+    let mut merged = events.clone();
+    merged.last_mut().unwrap().body = decode(
+        include_bytes!("../../../../contracts/forge/evt.forge.pr.v1.examples/ok/merged.json"),
+        8,
+    )
+    .body;
+    // Redelivery of the original open and a historical push do not reopen.
+    let mut old = events[2].clone();
+    old.place.seq = 9;
+    events.push(old);
+    push(&mut events, t.head, 72);
+    next(&mut events, 1);
+    next(&mut events, 3);
+    assert!(check(&events).is_err());
+
+    next(&mut events, 2);
+    for stale in [71, 72] {
+        let mut replay = events.clone();
+        push(&mut replay, t.head, stale);
+        next(&mut replay, 1);
+        next(&mut replay, 3);
+        assert!(check(&replay).is_err());
+    }
+    for read_first in [false, true] {
+        let mut fresh = events.clone();
+        if read_first {
+            next(&mut fresh, 3);
+        }
+        push(&mut fresh, t.head, 73);
+        let mut missing = fresh.clone();
+        next(&mut missing, 1);
+        assert_eq!(check(&missing).is_ok(), read_first);
+        if !read_first {
+            next(&mut fresh, 3);
+        }
+        assert!(check(&fresh).is_err());
+        next(&mut fresh, 1);
+        for _ in 0..2 {
+            let labels = check(&fresh).unwrap();
+            assert_eq!(labels.pr.current, ["tier-2"]);
+            assert!(labels.pr.high);
+            fresh.reverse();
+        }
+    }
+    next(&mut merged, 2);
+    push(&mut merged, t.head, 73);
+    next(&mut merged, 1);
+    next(&mut merged, 3);
+    assert!(check(&merged).is_err());
+}
+
+#[test]
 fn risk_high_survives_omission_push_redelivery_and_restart_per_subject() {
     let gate = Gate::read(
         &json!({"github":{"gate":{"demo":{
