@@ -20,15 +20,8 @@ async fn as_service(f: &Fleet) {
 }
 
 async fn up(f: &Fleet, id: &str, version: &str) {
-    start(f, id, Some(version)).await;
-}
-
-async fn start(f: &Fleet, id: &str, commit: Option<&str>) {
     let mut up = example("common/up.v1.examples/ok/started")["body"].clone();
-    up.as_object_mut().unwrap().remove("running_commit");
-    if let Some(commit) = commit {
-        up["running_commit"] = json!(commit);
-    }
+    up["running_commit"] = json!(version);
     up["boot"] = json!(BOOT);
     up["host"] = json!("demo");
     up["id"] = json!(id);
@@ -90,12 +83,8 @@ async fn installed(f: &Fleet) -> Value {
 
 // The restored process is another one again, with a start of its own.
 async fn restored(f: &Fleet, local: &Fake, answers: &[Answer]) -> usize {
-    restored_as(f, local, Some(OLD), answers).await
-}
-
-async fn restored_as(f: &Fleet, local: &Fake, commit: Option<&str>, answers: &[Answer]) -> usize {
     assert_eq!(state(f).await, "restoring");
-    start(f, "restored", commit).await;
+    up(f, "restored", OLD).await;
     let p = f.tick().await;
     let (asked, pin) = tokio::join!(
         async {
@@ -167,28 +156,6 @@ async fn an_answer_only_from_another_process_fails_the_roll_in_time() {
         restored(&f, &local, &answers).await;
         running.stop().await.unwrap();
     }
-}
-
-/// hgl-ai#3507
-#[tokio::test(start_paused = true)]
-async fn only_a_version_put_back_may_start_without_a_commit_stamp() {
-    let (f, running) = memory().await;
-    as_service(&f).await;
-    let local = Fake::new(false);
-    let p = f.tick().await;
-    f.apply(&p, &local).await.unwrap();
-    // The new version must name its commit.
-    start(&f, "new", None).await;
-    let p = f.tick().await;
-    assert_eq!(apply(&f, &p, &local, &[says("new", true)]).await, 0);
-    assert_eq!(state(&f).await, "verifying");
-    in_stage_for(&f, 300).await;
-    f.apply(&p, &local).await.unwrap();
-    // The previous one can be from before the stamp. Another process's
-    // answer still does not count for it.
-    let answers = [says("new", true), says("restored", true)];
-    assert_eq!(restored_as(&f, &local, None, &answers).await, 2);
-    running.stop().await.unwrap();
 }
 
 // The hub's clock stands still, so move the start of the stage instead.

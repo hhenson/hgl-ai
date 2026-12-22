@@ -668,10 +668,7 @@ impl Deployer<'_, '_> {
             u["boot"] == self.store.host.boot
                 && (u["running_commit"] == image.version
                     // A stamp names the commit that was built, or the version.
-                    || u["running_commit"] == p.head(&op.unit, &image.version)
-                    // The version put back can be from before the stamp. It runs
-                    // alone, and the one that failed was proved to have a stamp.
-                    || (self.record.state == State::Restoring && u["running_commit"].is_null()))
+                    || u["running_commit"] == p.head(&op.unit, &image.version))
                 && u["seq"]
                     .as_u64()
                     .is_some_and(|seq| seq > self.record.switch_seq)

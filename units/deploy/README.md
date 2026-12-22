@@ -237,9 +237,7 @@ answer with the `id` of that up event counts. The agent asks again every
 has failed, also when the agent was away meanwhile. A version put back whose
 start is recorded still gets `health_restored_seconds` then. A version whose
 kit does not give the `id` cannot be verified as a service: it is rolled back.
-It can still be the version put back, as it then runs alone. That version can
-also be from before the commit stamp, with no `running_commit` in its up
-event. A version that is rolled out must name its commit. Command checks
+It can still be the version put back, as it then runs alone. Command checks
 receive the agent's selected host file and only the lookup variables `HOME`,
 `XDG_CONFIG_HOME` and `PATH`.
 
