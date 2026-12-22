@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 /// What a command reads on its standard input.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Input {
@@ -163,7 +164,6 @@ impl Output {
 }
 use std::io;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 impl Cmd {

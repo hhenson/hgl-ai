@@ -13,7 +13,7 @@ use hgl_ai_kit::{
 
 use crate::{
     Mode, Profile,
-    hub::{self, Keys},
+    hub::{self, Keys, Missing},
     managed::Managed,
 };
 
@@ -286,8 +286,44 @@ impl Retirement {
     }
 }
 
+// The buckets that this hub was given, by unit, after the administrator's
+// public key. A unit of the contracts that is not in it is new, and gets its
+// bucket. A bucket that is in it and missing is lost state. The record grows
+// only after a new bucket is verified, so an interrupted run can go on.
+const BUCKETS: &str = "buckets";
+
+type Names = std::collections::BTreeSet<String>;
+
+fn with_buckets(layout: &Layout) -> impl Iterator<Item = &String> {
+    let units = layout.units.iter().filter(|u| u.identity.is_some());
+    units.map(|u| &u.unit)
+}
+
+fn bucket_record(admin: &str, names: &Names) -> String {
+    let names = names.iter().map(String::as_str);
+    let lines: Vec<_> = std::iter::once(admin).chain(names).collect();
+    lines.join("\n")
+}
+
+fn given(managed: &Managed, root: &Path, admin: &str, conf: &str) -> Result<(Names, bool)> {
+    if let Some(text) = managed.read(&root.join(BUCKETS))? {
+        let mut lines = text.lines();
+        ensure!(lines.next() == Some(admin), "foreign record of buckets");
+        return Ok((lines.map(str::to_owned).collect(), true));
+    }
+    // A hub from before the record: its accounts name every bucket.
+    let conf =
+        crate::conf::parse(conf).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+    let accounts = conf.get("accounts").context("missing accounts")?;
+    let names = accounts.entries().iter().map(|(name, _)| name.to_string());
+    Ok((names.collect(), false))
+}
+
 struct Plan {
     initializing: bool,
+    given: Names,
+    recorded: bool,
+    adding: Names,
     retiring: Vec<Retirement>,
     keys: Keys,
     conf: String,
@@ -296,6 +332,84 @@ struct Plan {
     config_changed: bool,
     old: Option<String>,
     journal: Option<String>,
+}
+
+/// The administrator's connection to the hub that is installed here.
+pub async fn admin(p: &Profile) -> Result<async_nats::jetstream::Context> {
+    let path = p.home.join(".local/share/hgl-v3/nats/admin.cred");
+    let text = Managed::new(&p.home, p.uid)
+        .read(&path)?
+        .context("this user has no v3 hub")?;
+    let admin = Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid admin key"))?;
+    let keys = Keys {
+        admin,
+        users: vec![],
+    };
+    Ok(keys.admin(&p.url()).await?.1)
+}
+
+/// The generation and the profile of the hub that is installed here, from its
+/// own files.
+pub fn profile(home: &Path) -> Result<(String, Profile)> {
+    let uid = unsafe { libc::geteuid() };
+    let managed = Managed::new(home, uid);
+    let root = home.join(".local/share/hgl-v3/nats");
+    let read = |name: &str| {
+        managed
+            .read(&root.join(name))
+            .and_then(|t| t.context("missing"))
+            .context("this user has no v3 hub")
+    };
+    let admin = read("admin.cred")?;
+    let words: Vec<&str> = admin
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("# hgl-v3 "))
+        .context("unknown v3 hub")?
+        .split(' ')
+        .collect();
+    let [id, machine, host, at, listen, client, local, monitor] = words[..] else {
+        anyhow::bail!("unknown v3 hub");
+    };
+    ensure!(
+        Path::new(at) == home && id == uid.to_string(),
+        "another user's hub"
+    );
+    let text = read("nats.conf")?;
+    let conf =
+        crate::conf::parse(&text).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+    let mib = |key: &str| -> Result<u32> {
+        let bytes: u64 = conf
+            .get("jetstream")
+            .and_then(|j| j.get(key)?.as_str())
+            .context("the v3 hub states no limits")?
+            .parse()?;
+        ensure!(bytes.is_multiple_of(1 << 20), "unknown v3 hub limits");
+        Ok(u32::try_from(bytes >> 20)?)
+    };
+    let monitor: std::net::SocketAddrV4 = monitor.parse()?;
+    let account = Command::new("id").arg("-un").output()?;
+    let profile = Profile {
+        machine: machine.into(),
+        account: String::from_utf8(account.stdout)?.trim().into(),
+        uid,
+        home: home.into(),
+        host: host.into(),
+        listen: listen.parse()?,
+        loopback: *monitor.ip(),
+        client: client.parse()?,
+        local: local.parse()?,
+        monitor: monitor.port(),
+        memory_mib: mib("max_memory_store")?,
+        file_mib: mib("max_file_store")?,
+        other_hosts: text
+            .lines()
+            .filter_map(|l| Some(l.split_once("  # bridge.")?.1.to_owned()))
+            .filter(|h| h != host)
+            .collect(),
+        remove_hosts: vec![],
+    };
+    Ok((hub::checked_name(&text)?, profile))
 }
 
 impl Plan {
@@ -377,6 +491,7 @@ impl Plan {
         } else {
             false
         };
+        let (mut held, mut recorded, mut new) = <(Names, bool, Names)>::default();
         if let Some(conf) = &old {
             let disk = hub::checked_name(conf)?;
             let names = journal
@@ -392,6 +507,13 @@ impl Plan {
                 },
                 "untracked disk generation"
             );
+            if !initializing {
+                (held, recorded) = given(managed, root, &admin.public_key(), conf)?;
+                new = with_buckets(layout)
+                    .filter(|u| !held.contains(*u))
+                    .cloned()
+                    .collect();
+            }
             ensure!(
                 conf.contains(&format!(
                     r#"nkey: "{}" }}  # administrator"#,
@@ -419,7 +541,7 @@ impl Plan {
             }
             managed.check_store(root)?;
             if !initializing {
-                crate::forge::check_established(&store)?;
+                crate::forge::check_established(&store, layout, &new)?;
             }
         }
         if regular(&root.join("nats.pid"), p.uid)? {
@@ -610,6 +732,9 @@ impl Plan {
         }
         Ok(Self {
             initializing,
+            given: held,
+            recorded,
+            adding: new,
             retiring,
             keys,
             conf,
@@ -687,6 +812,11 @@ impl Plan {
                 managed.write(path, data, None)?;
             }
         }
+        // Before the new configuration names more accounts.
+        if !self.initializing && !self.recorded {
+            let record = bucket_record(&self.keys.admin.public_key(), &self.given);
+            managed.write(&root.join(BUCKETS), &record, None)?;
+        }
         if self.config_changed {
             let intent = self.intent(running)?;
             managed.write(&root.join("generation"), &intent, self.journal.as_deref())?;
@@ -708,6 +838,8 @@ pub trait Manager {
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>>;
     fn control(&self, args: &[&str]) -> Result<String>;
     fn url(&self) -> String;
+    /// Applications that run or are enabled, from the last `inspect`.
+    fn busy(&self) -> Vec<String>;
     fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()>;
     fn health(&self, paths: &Paths) -> Result<()>;
 }
@@ -723,7 +855,10 @@ async fn check_removals(plan: &Plan, js: &async_nats::jetstream::Context) -> Res
 }
 
 pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
-    let layout = hub::contracts()?;
+    run_with(p, host, mode, hub::contracts()?).await
+}
+
+async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) -> Result<()> {
     let paths = Paths::open(p)?;
     let lock = paths.managed.dir(&paths.root)?;
     let lock =
@@ -737,7 +872,7 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
         let (running, js) = plan.keys.admin(&host.url()).await?;
         plan.accepts(&running)?;
         if !plan.initializing {
-            hub::provision(&js, &layout, false).await?;
+            hub::provision(&js, &layout, Missing::Allow(&plan.adding)).await?;
         }
         if running != name {
             check_removals(&plan, &js).await?;
@@ -762,7 +897,33 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
         plan.config_changed,
         !current
     );
-    report!("applications stopped (including bridge, builder and tester), pending configuration");
+    for unit in &plan.adding {
+        report!(
+            "new identity {unit}: gets its own key and an empty bucket, existing keys and data stay"
+        );
+    }
+    let busy = host.busy();
+    if busy.is_empty() {
+        report!(
+            "applications stopped (including bridge, builder and tester), pending configuration"
+        );
+    } else {
+        ensure!(
+            matches!(mode, Mode::Prepare | Mode::Apply | Mode::Verify),
+            "stop and disable these v3 services first: {}",
+            busy.join(", ")
+        );
+        ensure!(
+            plan.files.is_empty()
+                && plan.dirs.is_empty()
+                && !plan.config_changed
+                && current
+                && plan.adding.is_empty(),
+            "the hub's settings must change while these v3 services run or are enabled: {}. Stop and disable them first",
+            busy.join(", ")
+        );
+        report!("applications left as they are: {}", busy.join(", "));
+    }
     report!("#2479 pending: all units can read all events, notes and identified buckets");
     match mode {
         Mode::Prepare => return Ok(()),
@@ -803,7 +964,8 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
                     && plan.files.is_empty()
                     && !plan.config_changed
                     && current
-                    && !plan.initializing,
+                    && !plan.initializing
+                    && plan.adding.is_empty(),
                 "service drift"
             );
             if mode == Mode::RecoverRemoval {
@@ -844,9 +1006,24 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
         paths.managed.write(&journal, &name, Some(&recorded))?;
     }
     paths.managed.check_store(&paths.root)?;
-    hub::provision(&js, &layout, mode == Mode::Apply && plan.initializing).await?;
+    let missing = match mode {
+        Mode::Apply if plan.initializing => Missing::Create,
+        Mode::Apply => Missing::Add(&plan.adding),
+        _ => Missing::Refuse,
+    };
+    hub::provision(&js, &layout, missing).await?;
+    if mode == Mode::Apply {
+        crate::forge::check_established(&paths.root.join("store"), &layout, &Default::default())?;
+        let mut names = plan.given.clone();
+        names.extend(with_buckets(&layout).cloned());
+        let record = bucket_record(&plan.keys.admin.public_key(), &names);
+        let path = paths.root.join(BUCKETS);
+        let old = paths.managed.read(&path)?;
+        if old.as_ref() != Some(&record) {
+            paths.managed.write(&path, &record, old.as_deref())?;
+        }
+    }
     if plan.initializing {
-        crate::forge::check_established(&paths.root.join("store"))?;
         paths
             .managed
             .remove_temp(&paths.root.join("initializing"))?;

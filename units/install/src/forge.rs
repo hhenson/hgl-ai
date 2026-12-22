@@ -23,9 +23,43 @@ fn valid_escapes(value: &str) -> bool {
     })
 }
 
-pub(crate) fn check_established(store: &Path) -> Result<()> {
+/// The repositories and the SQLite database that the forge's settings name.
+/// Say nothing else of that file: it holds secrets.
+pub(crate) fn places(text: &str) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let ini = ini::Ini::parse(text)?;
+    ensure!(
+        ini.get("database", "DB_TYPE") == Some("sqlite3"),
+        "the forge does not use SQLite, which the receiver needs"
+    );
+    let path = |section: &str, key: &str| -> Result<std::path::PathBuf> {
+        ini.get(section, key)
+            .filter(|p| p.starts_with('/'))
+            .map(Into::into)
+            .ok_or_else(|| {
+                anyhow::anyhow!("the forge's settings give no full path in [{section}] {key}")
+            })
+    };
+    Ok((path("repository", "ROOT")?, path("database", "PATH")?))
+}
+
+/// Forgejo sends no webhook to its own host unless its settings allow that.
+pub(crate) fn webhook_hosts(text: &str) -> Result<Option<String>> {
+    let ini = ini::Ini::parse(text)?;
+    Ok(ini.get("webhook", "ALLOWED_HOST_LIST").map(str::to_owned))
+}
+
+/// `new` names the units whose bucket this installation has yet to make.
+pub(crate) fn check_established(
+    store: &Path,
+    layout: &hgl_ai_kit::testing::layout::Layout,
+    new: &std::collections::BTreeSet<String>,
+) -> Result<()> {
     let root = store.join("jetstream/HUB/streams");
-    for stream in store::required_streams()? {
+    let new: Vec<_> = new.iter().map(|u| store::stream_of(u)).collect();
+    for stream in store::streams(layout) {
+        if new.contains(&stream) {
+            continue;
+        }
         for file in ["meta.inf", "meta.sum"] {
             ensure!(
                 root.join(&stream)

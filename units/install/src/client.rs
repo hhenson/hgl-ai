@@ -24,6 +24,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Keep a secret that `install landing` made. An existing file always stays.
+pub fn keep_secret(path: &Path, secret: &str) -> Result<()> {
+    ensure!(!secret.trim().is_empty(), "no secret");
+    let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+    let managed = Managed::new(&home, unsafe { libc::geteuid() });
+    let dir = path.parent().context("no directory")?;
+    ensure!(dir.starts_with(&home), "a secret belongs under this home");
+    let missing: Vec<_> = dir.ancestors().take_while(|d| !d.exists()).collect();
+    for dir in missing.into_iter().rev() {
+        managed.mkdir(dir)?;
+    }
+    managed.write(path, secret, None)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stage {
@@ -606,6 +620,7 @@ impl Host {
                 settings.landing.as_ref().is_none_or(|old| old == &policy),
                 "landing policy already pinned"
             );
+            crate::doctor::policy_schema(self)?;
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
         }
