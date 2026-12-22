@@ -38,6 +38,28 @@ awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional
 `resources.step_pool_gib` caps the pool after the host reserve.
 
+## Grants
+
+Each command runs under cap with the directories it may write and those it
+may only read, named separately. On macOS a step also reads the downloads
+of the dependency fetch.
+
+- A step writes its build directory, its scratch and its Cargo home. It reads
+  its checkout, tree's shared clone, the pinned mirrors, the SDKs, a compiler
+  cache seed, the lane's toolchains and the directories of `checks` and
+  `sccache`. Unlike v2, a step cannot write its checkout.
+- The fetch of main runs in the shared clone and writes only that. It gets no
+  grant of the checkout. A standalone repository is fetched in its checkout.
+- A Git query reads a tree checkout and its clone, and writes neither.
+
+cap grants no home, and Git stops at an account configuration it cannot read.
+Git that the builder runs gets a private copy of the system's and the
+account's configuration, with its includes. Only a command that uses the
+network gets all of it. Any other gets `safe.*`. Keep the forge credential in
+that configuration (`http.<url>.extraHeader`): a credential helper or a key
+file that needs the home does not work. A step gets
+`GIT_CONFIG_GLOBAL=/dev/null` unless its recipe sets another.
+
 ## Placement
 
 With one hub identity leave `peers` empty. For the per-host layout
@@ -144,7 +166,8 @@ the same target kind go under `pack/variants/<index>/`.
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
-checks and tree programs are fixtures. No live JetStream is needed.
+checks and tree programs are fixtures. On Linux two tests build
+`units/cap` from this tree and run under it. No live JetStream is needed.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
 and cleanup. No per-host layout is enabled by these tests.

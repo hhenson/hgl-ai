@@ -74,6 +74,7 @@ struct Recorder {
 pub struct Launch {
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
+    readable: Vec<PathBuf>,
     profile: &'static str,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
@@ -121,7 +122,9 @@ impl Launcher {
     }
 
     /// Record a command that is about to start: `what` it is and everything it may write.
-    pub fn start(&self, what: &str, roots: &[&Path]) -> io::Result<Launch> {
+    /// `readable` is what else it may read: cap refuses one inside a writable root, and
+    /// for a fetch any overlap of the two.
+    pub fn start(&self, what: &str, roots: &[&Path], readable: &[&Path]) -> io::Result<Launch> {
         let recorded = if let Some(r) = &self.recorder {
             let held = r.records.create(Record {
                 nonce: new_nonce()?,
@@ -140,6 +143,7 @@ impl Launcher {
         Ok(Launch {
             recorded,
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
+            readable: readable.iter().map(|p| p.to_path_buf()).collect(),
             diagnostics: None,
             registration: None,
             profile: match what {
@@ -231,6 +235,93 @@ fn small_output(reader: impl io::Read, limit: u64) -> io::Result<String> {
         return Err(io::Error::other("Git output exceeded the byte limit"));
     }
     Ok(text)
+}
+
+/// Write the system's and the account's Git configuration, with its includes, to
+/// `path` for one command. Only a command that uses the network gets all of it: it can
+/// hold credentials (`http.<url>.extraHeader`, a rewritten URL). Any other gets
+/// `safe.*` alone. A credential helper or key file that needs the home stays out of
+/// reach.
+fn write_git_config(cmd: &Command, path: &Path, network: bool) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut query = Command::new(cmd.get_program());
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => query.env(k, v),
+            None => query.env_remove(k),
+        };
+    }
+    // From the root, so that no repository's own configuration is in the answer.
+    let out = query
+        .args(["config", "--includes", "--show-scope", "--null", "--list"])
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("cannot read the Git configuration"));
+    }
+    let text = git_config(&out.stdout, network)
+        .ok_or_else(|| io::Error::other("unexpected Git configuration list"))?;
+    std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(&text)
+}
+
+/// A configuration file with the entries of `git config --show-scope --null --list`.
+fn git_config(list: &[u8], network: bool) -> Option<Vec<u8>> {
+    let quote = |text: &[u8], out: &mut Vec<u8>| {
+        out.push(b'"');
+        for &b in text {
+            match b {
+                b'\n' => out.extend(b"\\n"),
+                b'"' | b'\\' => out.extend([b'\\', b]),
+                _ => out.push(b),
+            }
+        }
+        out.push(b'"');
+    };
+    let mut out = Vec::new();
+    let Some(list) = list.strip_suffix(b"\0") else {
+        return list.is_empty().then_some(out);
+    };
+    let mut fields = list.split(|b| *b == 0);
+    while let Some(scope) = fields.next() {
+        let entry = fields.next()?;
+        // The command scope is this process's environment, which the child has too.
+        if !matches!(scope, b"system" | b"global") {
+            continue;
+        }
+        let split = entry.iter().position(|b| *b == b'\n');
+        let (key, value) = match split {
+            Some(at) => (&entry[..at], Some(&entry[at + 1..])),
+            None => (entry, None),
+        };
+        let first = key.iter().position(|b| *b == b'.')?;
+        let last = key.iter().rposition(|b| *b == b'.')?;
+        let section = &key[..first];
+        // An include's entries are in the list already.
+        if matches!(section, b"include" | b"includeif") || (!network && section != b"safe") {
+            continue;
+        }
+        out.push(b'[');
+        out.extend(section);
+        if first < last {
+            out.push(b' ');
+            quote(&key[first + 1..last], &mut out);
+        }
+        out.extend(b"]\n\t");
+        out.extend(&key[last + 1..]);
+        if let Some(value) = value {
+            out.extend(b" = ");
+            quote(value, &mut out);
+        }
+        out.push(b'\n');
+    }
+    Some(out)
 }
 
 impl Launch {
@@ -413,6 +504,9 @@ impl Launch {
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
+        for root in &self.readable {
+            command.arg("--readable").arg(root);
+        }
         // Only cap writes its result stream. Redirect in a trusted shell
         // before exec, so even a detached child cannot inherit this pipe.
         command.args(["--", "/bin/sh", "-c"]);
@@ -532,11 +626,20 @@ impl Launch {
         cancel: &Cancel,
     ) -> StepRun {
         self.profile = "fetch";
+        let (_config, cmd) = match self.configure_git(cmd, true) {
+            Ok(configured) => configured,
+            Err(e) => {
+                return StepRun {
+                    error: Some(e.to_string()),
+                    ..StepRun::default()
+                };
+            }
+        };
         let spec = CapSpec::new(CAPTURE_MEM)
             .with_address_limit(false)
             .with_time(remaining.min(Duration::from_secs(30 * 60)));
         self.capped(
-            cmd,
+            &cmd,
             spec,
             Stdio::null(),
             Box::new(io::sink()),
@@ -566,25 +669,49 @@ impl Launch {
         }
         self.git_output(cmd, 64 << 20, &Cancel::default())
     }
+
+    /// `cmd` with its Git configuration in a private directory of this launch. The
+    /// account's own is in its home, which cap does not grant: Git stops where such a
+    /// file exists and cannot be read.
+    fn configure_git(
+        &mut self,
+        cmd: &Command,
+        network: bool,
+    ) -> io::Result<(tempfile::TempDir, Command)> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("gitconfig");
+        write_git_config(cmd, &config, network)?;
+        self.roots.push(tmp.path().to_owned());
+        let mut cmd = copy(cmd);
+        cmd.env("GIT_CONFIG_GLOBAL", config)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        Ok((tmp, cmd))
+    }
+
     fn git_output(mut self, cmd: &Command, limit: u64, cancel: &Cancel) -> io::Result<Output> {
         use std::io::{Read, Seek};
         use std::os::unix::process::ExitStatusExt;
-        if cmd
-            .get_args()
-            .any(|a| a == "fetch" || a == "clone" || a == "ls-remote")
-        {
+        let names = |verbs: &[&str]| cmd.get_args().any(|a| verbs.iter().any(|v| a == *v));
+        let fetch = names(&["fetch", "clone", "ls-remote"]);
+        if fetch {
             self.profile = "fetch";
         }
-        if let Some(dir) = cmd.get_current_dir() {
-            self.roots.push(dir.to_owned());
+        // A caller whose command writes its working directory names it.
+        if let Some(dir) = cmd.get_current_dir()
+            && !self
+                .roots
+                .iter()
+                .chain(&self.readable)
+                .any(|root| dir.starts_with(root))
+        {
+            self.readable.push(dir.to_owned());
         }
-        let tmp = tempfile::tempdir()?;
+        let (tmp, cmd) = self.configure_git(cmd, fetch || names(&["submodule"]))?;
         let err = tmp.path().join("stderr");
-        self.roots.push(tmp.path().to_owned());
         self.diagnostics = Some(err.clone());
         let mut file = tempfile::tempfile()?;
         let run = self.capped(
-            cmd,
+            &cmd,
             CapSpec::new(CAPTURE_MEM)
                 .with_address_limit(false)
                 .with_time(Duration::from_secs(1800)),
@@ -867,6 +994,67 @@ fn children_cpu() -> Duration {
 mod tests {
     use super::*;
 
+    /// hgl-ai#2999: credentials reach a command that uses the network and no other.
+    #[test]
+    fn only_a_network_command_gets_more_than_safe_directories() {
+        let list = b"system\0safe.directory\n/srv\0global\0include.path\ncredentials\0\
+            global\0http.https://forge.test/.extraheader\nBearer \"a\\b\"\nc\0\
+            global\0core.bare\0command\0user.name\nn\0local\0user.name\nl\0";
+        let text = |network| String::from_utf8(git_config(list, network).unwrap()).unwrap();
+        let safe = "[safe]\n\tdirectory = \"/srv\"\n";
+        assert_eq!(text(false), safe);
+        assert_eq!(
+            text(true),
+            format!(
+                "{safe}[http \"https://forge.test/\"]\n\textraheader = \
+                 \"Bearer \\\"a\\\\b\\\"\\nc\"\n[core]\n\tbare\n"
+            )
+        );
+        assert_eq!(git_config(b"", true), Some(Vec::new()));
+        assert_eq!(git_config(b"global\0", true), None);
+        assert_eq!(git_config(b"global\0a.b\nc", true), None);
+    }
+
+    /// Git reads back every entry as it was, those of an included file too.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn git_reads_the_written_configuration_as_the_accounts_own() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, copy) = (dir.path().join("home"), dir.path().join("copy"));
+        std::fs::write(
+            &home,
+            "[include]\n path = more\n[user]\n name = \" A \\\"b\\\" ; # \\\\ \\t\\n\"\n flag\n empty =\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("more"),
+            "[url \"https://forge.test/a \\\"b\\\\\"]\n insteadOf = x:\n insteadOf = y:\n",
+        )
+        .unwrap();
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_CONFIG_GLOBAL", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        write_git_config(&cmd, &copy, true).unwrap();
+        let mode = copy.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let list = |file: &Path| {
+            let out = Command::new("git")
+                .args(["config", "--includes", "--null", "--list", "--file"])
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let mut entries: Vec<_> = out.stdout.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
+            entries.retain(|e| !e.starts_with(b"include."));
+            entries
+        };
+        assert_eq!(list(&copy), list(&home));
+        assert_eq!(list(&copy).len(), 6);
+        std::fs::write(&home, "[broken").unwrap();
+        assert!(write_git_config(&cmd, &dir.path().join("none"), true).is_err());
+    }
+
     #[test]
     fn launch_failures_and_host_oom_are_not_build_failures() {
         let mut run = StepRun::default();
@@ -914,7 +1102,7 @@ mod tests {
 printf '%s\n' '{"cap":"result"}' >&2
 printf unfinished >&2"#,
         ]);
-        let run = launcher.start("step", &[dir.path()]).unwrap().run(
+        let run = launcher.start("step", &[dir.path()], &[]).unwrap().run(
             &cmd,
             CapSpec::new(1 << 30),
             &log,
@@ -1103,7 +1291,7 @@ mod tests {
         use std::os::unix::process::{CommandExt, ExitStatusExt};
         let dir = tempfile::tempdir().unwrap();
         let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
+        let mut launch = launcher.start("step", &[dir.path()], &[]).unwrap();
         let mut command = launch.tag(&Command::new("/bin/cat"));
         command.stdin(Stdio::piped());
         // SAFETY: setsid is async signal safe and has no arguments.
@@ -1133,7 +1321,7 @@ mod tests {
     fn a_tagged_command_carries_the_nonce_through_env_i() {
         let dir = tempfile::tempdir().unwrap();
         let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        let launch = launcher.start("step", &[dir.path()]).unwrap();
+        let launch = launcher.start("step", &[dir.path()], &[]).unwrap();
         let nonce = launch.nonce().unwrap().to_owned();
         assert!(container::valid_nonce(&nonce));
         let mut env_i = Command::new("/usr/bin/env");
@@ -1161,7 +1349,7 @@ mod tests {
         drop(launch);
         assert_eq!(records.live().unwrap(), 0);
         assert!(records.dead().unwrap().is_empty());
-        let unrecorded = Launcher::unrecorded().start("git", &[]).unwrap();
+        let unrecorded = Launcher::unrecorded().start("git", &[], &[]).unwrap();
         assert_eq!(unrecorded.nonce(), None);
         assert!(
             unrecorded

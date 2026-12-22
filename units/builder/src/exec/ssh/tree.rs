@@ -44,8 +44,36 @@ impl ShellExecutor {
     // preserving the remote owner's process marker.
     pub(super) fn capped_step(&self, ws: &Workspace, step: &StepSpec) -> String {
         let q = |s: &str| Dialect::Posix.quote(s);
+        // Read the source, the clone that tree keeps for it, the pinned mirrors, the SDKs
+        // and the checks program, as a local step does. Trust the checkout's pointer only where it names
+        // tree's own clone above the checkout.
+        let mut grants = format!(
+            "src=$(cd {} && pwd -P) || exit 1\nset -- --readable \"$src\"\n",
+            q(&ws.src)
+        );
+        grants.push_str(
+            r#"if common=$(git -C "$src" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+  root=${common%/clones/*}
+  if [ "$common" = "$root/clones/${common##*/}" ]; then
+    case "$src" in "$root"/clones/*) ;; "$root"/*) set -- "$@" --readable "$common" ;; esac
+  fi
+fi
+"#,
+        );
+        let mut dirs: Vec<_> = self.sdk.values().map(|dir| q(dir)).collect();
+        dirs.push(q(&ws.git_dependency_dir()));
+        if let Some(checks) = &self.checks {
+            let checks = q(checks);
+            dirs.push(format!("\"$(dirname -- {checks})\""));
+            dirs.push(format!("\"$(dirname -- \"$(readlink -f -- {checks})\")\""));
+        }
+        for dir in dirs {
+            grants.push_str(&format!(
+                "if [ -d {dir} ]; then set -- \"$@\" --readable \"$(cd {dir} && pwd -P)\"; fi\n"
+            ));
+        }
         let mut command = format!(
-            "exec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
+            "{grants}exec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
             q(&self.cap),
             step.mem_bytes,
             step.time.as_secs().max(1),
@@ -56,8 +84,9 @@ impl ShellExecutor {
             command.push_str(" --no-address-limit");
         }
         let mut child = format!(
-            "exec 2>&1\ncd {} || exit 1\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$HOME\"",
-            q(&format!("{}/{}", ws.src, step.cwd))
+            "exec 2>&1\ncd {} || exit 1\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$HOME\" {}",
+            q(&format!("{}/{}", ws.src, step.cwd)),
+            crate::exec::local::NO_GIT_CONFIG
         );
         for (key, value) in &step.env {
             child.push(' ');
@@ -65,7 +94,7 @@ impl ShellExecutor {
         }
         child.push_str(" HGL_AI_RECORD=\"$HGL_AI_RECORD\" /bin/sh -c ");
         child.push_str(&q(&step.script));
-        format!("{command} -- /bin/sh -c {}", q(&child))
+        format!("{command} \"$@\" -- /bin/sh -c {}", q(&child))
     }
 
     pub(crate) fn tree_command(
@@ -185,7 +214,22 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
     let request = json!({"user":{"kind":"build","build":id},"task":{"repo":"demo","issue":31},
         "purpose":"gate","merge":{"head":"1".repeat(40),"base":"2".repeat(40)}});
     let dir = remote.join("demo-gate");
-    fs::create_dir_all(dir.join("src")).unwrap();
+    // Tree's layout: a linked worktree of the shared clone.
+    let clone = remote.join("clones/demo");
+    fs::create_dir_all(&clone).unwrap();
+    let git = crate::integration::git;
+    git(&clone, &["init", "--quiet", "--bare"]);
+    let empty = git(&clone, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let commit = git(&clone, &["commit-tree", "-m", "empty", &empty]);
+    let src = dir.join("src");
+    let add = ["worktree", "add", "--quiet", "--detach"];
+    git(
+        &clone,
+        &[&add[..], &[src.to_str().unwrap(), &commit]].concat(),
+    );
+    let grants = remote.join("cap.grants");
+    let ssh = ssh.with_checks(&checks);
+    fs::write(&grants, "").unwrap();
     fs::write(
         remote.join("response.json"),
         json!({"key":key,"dir":dir}).to_string(),
@@ -242,6 +286,29 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
     assert_eq!(
         fs::read_to_string(dir.join("build/checked")).unwrap(),
         "units\n"
+    );
+    let programs = format!(
+        "{}\n{}\n",
+        remote.canonicalize().unwrap().display(),
+        support.display()
+    );
+    let clone = clone.canonicalize().unwrap();
+    let src = src.canonicalize().unwrap();
+    assert_eq!(
+        fs::read_to_string(&grants).unwrap(),
+        format!("{}\n{}\n{programs}", src.display(), clone.display())
+    );
+    // A pointer to a repository that is not tree's clone grants nothing more.
+    let other = remote.join("other");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "--quiet", "--bare"]);
+    fs::write(src.join(".git"), format!("gitdir: {}\n", other.display())).unwrap();
+    fs::write(&grants, "").unwrap();
+    let run = ssh.run_step(&ws, &step, &log, &Cancel::default());
+    assert_eq!(run.exit, Some(0), "{run:?}");
+    assert_eq!(
+        fs::read_to_string(&grants).unwrap(),
+        format!("{}\n{programs}", src.display())
     );
     let commands = fs::read_to_string(remote.join("log")).unwrap();
     assert!(commands.contains("--profile build") && commands.contains("--no-address-limit"));
