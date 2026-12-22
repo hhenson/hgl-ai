@@ -1,0 +1,6 @@
+{
+  "note": "test-20261220-020200-cd0000",
+  "seq": 120010,
+  "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+  "end": {"kind": "turn", "turn": "20261220T020400Z-host-a-impl-demo-7-1-3", "at": "20261220T020400Z"}
+}

@@ -1,0 +1,15 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "prepared": {
+      "turn_id": "20261219T083000Z-host-a-impl-demo-12-1-1",
+      "binding": 1,
+      "writes": true,
+      "start_head": null,
+      "session": "new"
+    }
+  },
+  "reply": {
+    "error": "x"
+  }
+}
