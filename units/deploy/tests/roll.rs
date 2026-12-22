@@ -42,6 +42,8 @@ mod replay;
 mod requests;
 #[path = "roll/restarts.rs"]
 mod restarts;
+#[path = "roll/restores.rs"]
+mod restores;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
@@ -71,7 +73,7 @@ fn example(file: &str) -> Value {
 }
 
 struct Fleet {
-    memory: Option<MemoryHub>,
+    memory: Option<(MemoryHub, hgl_ai_kit::clock::ScriptedClock)>,
     clients: std::collections::BTreeMap<String, Arc<dyn Hub>>,
     opts: Options,
     schemas: Schemas,
@@ -504,6 +506,8 @@ struct Fake {
     stop: Option<tokio::sync::Notify>,
     busy: bool,
     unavailable: Mutex<(usize, bool)>,
+    // How often the service cannot be put back.
+    unsettled: Mutex<usize>,
 }
 impl Fake {
     fn new(fail: bool) -> Self {
@@ -525,6 +529,7 @@ impl Fake {
             stop: None,
             busy: false,
             unavailable: Mutex::new((0, false)),
+            unsettled: Mutex::new(0),
         }
     }
     fn log(&self, what: &'static str) {
@@ -607,7 +612,12 @@ impl Helper for Fake {
     async fn hand_over(&self) -> Result<()> {
         Ok(())
     }
-    async fn settle(&self, _: bool) -> Result<()> {
+    async fn settle(&self, success: bool) -> Result<()> {
+        let mut left = self.unsettled.lock().unwrap();
+        if !success && *left > 0 {
+            *left -= 1;
+            anyhow::bail!("switch in progress");
+        }
         Ok(())
     }
     async fn command_health(&self) -> Result<Value> {
@@ -628,7 +638,7 @@ async fn memory() -> (Fleet, hgl_ai_kit::Running) {
     signed_memory(&Credential::generate("signer").unwrap()).await
 }
 async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
-    let (hub, _) = MemoryHub::scripted();
+    let (hub, clock) = MemoryHub::scripted();
     for subject in [
         "req.deploy.roll",
         "req.rules.set",
@@ -648,7 +658,7 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
             .collect(),
         key.public_key(),
     );
-    f.memory = Some(hub);
+    f.memory = Some((hub, clock));
     let opts = Options {
         contracts: f.opts.contracts.clone(),
         repo: f.opts.repo.clone(),

@@ -27,7 +27,8 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
-/// From the hand-over to a healthy answer.
+/// From the hand-over to a healthy answer, and from the start of a roll-back
+/// to a restored service.
 pub(crate) const VERIFY: Duration = Duration::from_secs(300);
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
@@ -628,7 +629,6 @@ impl Deployer<'_, '_> {
             return self.halt("rollback failed").await;
         }
         if self.record.state != State::Restoring {
-            self.local.settle(false).await?;
             if self.record.build != base.build {
                 self.record.without = std::mem::take(&mut self.record.prior_without);
             }
@@ -637,6 +637,17 @@ impl Deployer<'_, '_> {
             self.record.prior = Some(main.version);
             self.record.prior_build = Some(main.build);
             self.record.prior_without = self.flight.without.clone();
+            // The helper can repeat this, so ask again in the next rounds.
+            if let Err(e) = self.local.settle(false).await {
+                tracing::warn!(error = %e, "cannot restore the service");
+                let since = self.now().saturating_sub(self.record.since_us);
+                if since < VERIFY.as_micros() as i64 {
+                    return self.save().await;
+                }
+                return self
+                    .halt("cannot restore the service on the previous version")
+                    .await;
+            }
             self.enter(State::Restoring).await?;
         }
         let (_, base) = self.change();

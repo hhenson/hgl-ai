@@ -215,7 +215,10 @@ The exported root helper is Linux-specific. Each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
 `deploy_user`, `binary`, `stage` and optionally `manager`, one key and value
 per line. `systemd-pair` expects a protected `labels` file with the two
-notify service names. The service manager must drain on stop. A macOS
+notify service names. The service manager must drain on stop. A drain can be
+cut off after it chose the new slot. A later roll-back then finishes that
+switch and starts the new slot on the version put back. If the helper cannot
+do so within 300 seconds, the unit is broken, with the reason. A macOS
 installation needs a native helper implementing the same verbs and receipts.
 The agent checks a fresh up event for the host and boot, then requests health
 from that host. During a hand-over the old process can answer too, so only an

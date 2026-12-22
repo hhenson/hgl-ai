@@ -6,7 +6,7 @@ use super::*;
 async fn interleave(f: &Fleet, times: usize) {
     let h = f.hub("deploy");
     for _ in 0..times {
-        let gate = f.memory.as_ref().unwrap().gate("put:doc.deploy.set");
+        let gate = f.memory.as_ref().unwrap().0.gate("put:doc.deploy.set");
         gate.reached().await;
         let (mut p, rev) = Plan::load(h).await.unwrap();
         p.main_versions.insert("tester".into(), OLD.into());
