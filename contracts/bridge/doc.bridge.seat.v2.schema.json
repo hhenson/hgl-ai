@@ -99,7 +99,7 @@
           "additionalProperties": {
             "$ref": "#/properties/asks/items"
           },
-          "description": "Public ask snapshots keyed by admitted note envelope id. In one guarded seat revision record turn.notes and each checked match and remove exactly those waits from asks. Each key must occur once in turn.notes and an ask can be consumed only once. On restart use the saved snapshot for that same note in cmd.roles.turn, never a later wait or the reply as evidence. Replay must not retire another wait or deliver a second time. Absent on older turns and where no wait was consumed."
+          "description": "Public snapshots by note envelope id. First reserve turn.notes under the seat revision, keeping every complete wait and submission state. Durably stage the verified match, original recipient and ask by note id with the reservation so recovery needs no live message. Claim each note by writing doc.bridge.note.end for this turn. Resolve uncertainty on restart by reading that claim. With no matching claim discard only that reservation and staged match. With a matching claim, before delivery, displacement or restart failure, commit its checked snapshot here and remove only its wait in the same guarded seat write. Fence competing changes to the reserved wait. Each key occurs once in turn.notes and each ask is consumed once. Replay uses the committed snapshot for that note without consuming again. Older turns can lack this map."
         },
         "end_id": {
           "type": "string",
@@ -147,7 +147,7 @@
           "ref": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "The requested work. A build or direct test takes body.id (build or run respectively). A helper takes the build or run named by evt.roles.asked. Compare separately from the envelope id."
+            "description": "Active work id, initially body.id for a build or direct test. Helpers retain the build or run from evt.roles.asked. For again or fresh, verify the old work is not-run or replaced and the unique active successor in doc.builder.build or doc.tester.run holds the same immutable asked.request (original envelope id, sender, role, address, task and body). Follow replaced.by where present. For automatic tests verify asked.event against the active build, original ask, target and frozen plan. Check the active run even when the build id is unchanged. Keep the original work id and verified succession privately. Under the seat revision advance ref only from its current value to the verified build or direct run before admission. Keep id unchanged. Replay uses the stored binding. Missing or ambiguous proof, stale predecessors and a reply alone cannot advance or retire the wait."
           },
           "ref_kind": {
             "enum": ["build", "run"],
@@ -177,7 +177,7 @@
           "kind"
         ]
       },
-      "description": "Outstanding asks across turns and bindings. Before sending, journal the id, kind, turn, typed work ref and requested scope. A definitive refusal removes the wait. Uncertain submission, a not-run and a successful build pending tests retain it. Apply cmd.roles.turn match checks before admission under the current binding (turn.matched). A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof. For a legacy pending build recover missing scope only from the original saved request verified against the journal id, seat, task and build ref. Preserve omitted selectors. Normalize the handoff before admission as in handoff.v1. If scope cannot be proven, leave the wait pending, explicitly end it by id and reissue with a fresh envelope id. Never infer scope from the reply."
+      "description": "Outstanding asks across turns and bindings. Before sending, journal the id, kind, turn, typed work ref and requested scope. Retain the original recipient and expected terminal reply privately by ask id through acceptance, retry and restart, even after dropping the submission draft. Derive the plan from the original request as in note.test.v1. Definitive refusal removes the wait. Uncertain submission, not-run and a successful build pending tests retain it. Verify the match before the note claim under the current binding (turn.matched). A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof. Recover missing legacy evidence from the saved request or the owning service's immutable asked.request verified against the original journal id, seat, task and work ref. Preserve omitted selectors. Normalize the handoff before admission as in handoff.v1. If proof is unavailable, keep the wait pending until explicitly ended by id and reissue under a fresh envelope id. Never infer scope from a reply."
     },
     "bindings": {
       "type": "array",

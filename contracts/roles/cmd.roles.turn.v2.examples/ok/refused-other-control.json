@@ -1,0 +1,82 @@
+{
+  "args": ["--request", "turn.json", "--json"],
+  "exit": 1,
+  "request": {
+    "turn_id": "20261220T113100Z-host-a-designer-demo-7-1-2",
+    "notes_stream": 1734500000000000000,
+    "seat": {"kind": "control", "name": "designer"},
+    "role": "designer",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {"kind": "inbox"},
+    "notes": [
+      {
+        "seq": 120099,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "test-20261220-113000-cd0013",
+            "kind": "note.test",
+            "v": 1,
+            "time": "20261220T113030Z",
+            "sender": "tester",
+            "about": {
+              "repo": "demo",
+              "issue": 7,
+              "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+              "ask": "legacy-control-test"
+            },
+            "to": "architect"
+          },
+          "body": {
+            "v": 1,
+            "repo": "demo",
+            "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+            "platform": "linux",
+            "arch": "x86_64",
+            "executor": "local",
+            "log_dir": "",
+            "status": "pass",
+            "steps": [{"name": "unit", "status": "pass"}],
+            "id": "20261220-113000-cd0013",
+            "host": "test-a",
+            "started_at": "20261220T113000Z",
+            "build": "20261220-020100-ab0000",
+            "kind": "custom",
+            "purpose": "ready",
+            "tests": {"passed": 1, "failed": 0, "skipped": 0}
+          }
+        },
+        "matched": {
+          "id": "legacy-control-test",
+          "kind": "test",
+          "ref": "20261220-113000-cd0013",
+          "turn": "20261220T112000Z-host-a-designer-1-1"
+        }
+      }
+    ],
+    "topic": {
+      "seat": {"kind": "topic", "name": "designer", "repo": "demo", "issue": 7},
+      "session": "claude-opus-5-5-[designer-demo#7]"
+    },
+    "topics": [{"kind": "topic", "name": "designer", "repo": "demo", "issue": 7}],
+    "handoff": {
+      "revision": 1,
+      "record": {
+        "role": {
+          "turn": "20261220T112000Z-host-a-designer-1-1",
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "asked": ["legacy-control-test"]
+        }
+      }
+    }
+  },
+  "result": {"code": "request", "error": "The original control recipient was designer."}
+}

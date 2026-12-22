@@ -82,7 +82,20 @@
   },
   "result": {
     "outcome": "clean",
-    "messages": [],
+    "messages": [
+      {
+        "kind": "req.builder.run",
+        "body": {
+          "id": "20261220-061000-ab0011",
+          "repo": "demo",
+          "issue": 7,
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "purpose": "iterate",
+          "unit": "demo"
+        },
+        "about": {"repo": "demo", "issue": 7, "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"}
+      }
+    ],
     "handoff": {
       "role": {
         "turn": "20261220T060400Z-host-a-designer-demo-7-1-2",

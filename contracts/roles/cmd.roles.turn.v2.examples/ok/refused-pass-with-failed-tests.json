@@ -21,7 +21,7 @@
         "delivery": 1,
         "note": {
           "env": {
-            "id": "release-linux",
+            "id": "test-20261220-020200-cd0000",
             "kind": "note.test",
             "v": 1,
             "time": "20261220T020350Z",

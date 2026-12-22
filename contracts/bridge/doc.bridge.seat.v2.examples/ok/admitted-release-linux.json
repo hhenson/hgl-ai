@@ -24,9 +24,9 @@
   "turn": {
     "id": "20261220T020400Z-host-a-impl-demo-7-1-3",
     "started_at": "20261220T020400Z",
-    "notes": ["release-linux"],
+    "notes": ["test-20261220-020200-cd0000"],
     "matched": {
-      "release-linux": {
+      "test-20261220-020200-cd0000": {
         "id": "ask-ready-worker",
         "kind": "build",
         "ref": "20261220-020100-ab0000",
