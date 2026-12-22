@@ -1,7 +1,7 @@
 {
   "env": {
     "id": "ask-land-40-1",
-    "kind": "req.forge.refresh",
+    "kind": "req.forge.refresh-risk",
     "v": 1,
     "time": "20261222T081500Z",
     "sender": "lander",
@@ -15,11 +15,8 @@
     "reply": "_INBOX.lander.ask-land-40-1"
   },
   "body": {
-    "what": {
-      "owner-review": false
-    },
     "visit": {
-      "by": "opened"
+      "by": "unknown"
     }
   }
 }
