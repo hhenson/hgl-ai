@@ -807,9 +807,8 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
     assert_eq!(git(&task, &["rev-parse", "origin/main"]), expected);
     let fetches = fs::read_to_string(common.join("fetches")).unwrap();
     assert_eq!(fetches.lines().count(), 2);
-    for src in [&main, &task] {
-        assert!(fetches.lines().any(|line| Path::new(line) == src));
-    }
+    // Each runs in the clone, and needs no grant of its checkout.
+    assert!(fetches.lines().all(|line| Path::new(line) == common));
     // The cap stub can now protect the shared objects without racing fetch.
     let job = lane.prepare(&record, Value::Null).unwrap();
     let summary = lane
@@ -924,4 +923,241 @@ async fn an_unbased_fallback_shares_no_admission_across_a_moving_main() {
     git(&fixture.common, &["fetch", "origin"]);
     let moved = git(&fixture.common, &["rev-parse", "refs/remotes/origin/main"]);
     assert_ne!(moved, first.checked_base);
+}
+
+/// The cap of this tree, for the grants that the stub cannot apply.
+#[cfg(target_os = "linux")]
+fn real_cap() -> String {
+    let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args([
+            "build",
+            "--locked",
+            "--bin",
+            "hgl-ai",
+            "--message-format=json",
+        ])
+        .args(["--manifest-path", "../cap/Cargo.toml"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|v| Some(v["executable"].as_str()?.to_owned()))
+        .unwrap()
+}
+
+/// hgl-ai#2999: under the real cap a linked checkout fetches main and is
+/// proven, and a step reads its source and the clone's objects but writes
+/// only its build directory.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_cap_fetches_main_and_confines_a_step_to_its_build_directory() {
+    let fixture = LinkedFixture::with_recipe(
+        r#"repo='hgl-ai'
+unit='demo'
+[[step]]
+name='confined'
+run="""
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+grep -q demo units/demo/unit.toml
+git diff --quiet HEAD
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+git cat-file -e origin/main
+echo built > "$HGL_AI_BUILD_DIR/out"
+echo scratch > "$TMPDIR/out"
+denied() { if (eval "$1") 2>/dev/null; then echo "allowed: $1"; exit 11; fi; }
+denied 'echo no > units/demo/new'
+denied 'echo no > units/demo/unit.toml'
+denied 'echo no > "$common/new"'
+denied 'echo no > "$common/objects/new"'
+denied 'git update-ref refs/heads/planted HEAD'
+denied 'cat "$common/../../../secret"'
+"""
+"#,
+    )
+    .await;
+    let LinkedFixture {
+        root, common, head, ..
+    } = &fixture;
+    fs::write(root.join("secret"), "private").unwrap();
+    // The upstream is a directory here, so keep it inside the fetch's one grant.
+    let upstream = common.join("upstream");
+    let origin = root.join("origin");
+    git(&origin, &["commit", "--allow-empty", "-m", "advance main"]);
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            origin.to_str().unwrap(),
+            upstream.to_str().unwrap(),
+        ],
+    );
+    let url = upstream.to_str().unwrap();
+    git(common, &["remote", "set-url", "origin", url]);
+    fs::write(common.join("real-cap"), real_cap()).unwrap();
+    let task = fixture.linked("task", ".tasks/hgl-ai#12", head);
+    fixture.play("make", "host-a=hgl-ai=12", &task);
+    let record = json!({"id":"20261218-163500-4c2a40","repo":"hgl-ai","issue":12,"head":head,
+        "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"issue":12,
+        "repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
+    let job = fixture.lane.prepare(&record, Value::Null).unwrap();
+    assert_eq!(
+        git(&task, &["rev-parse", "origin/main"]),
+        git(&origin, &["rev-parse", "main"])
+    );
+    let summary = fixture
+        .lane
+        .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
+        .unwrap();
+    let logs = || -> String {
+        let steps = summary.steps.iter();
+        let log = |name: &str| Path::new(&summary.log_dir).join(format!("{name}.log"));
+        steps
+            .map(|step| fs::read_to_string(log(&step.name)).unwrap_or_default())
+            .collect()
+    };
+    assert_eq!(
+        summary.status,
+        crate::build::BuildStatus::Pass,
+        "{summary:?}\n{}",
+        logs()
+    );
+    let built = Path::new(&job.ws.build).join("out");
+    assert_eq!(fs::read_to_string(built).unwrap(), "built\n");
+    assert!(!task.join("units/demo/new").exists() && !common.join("new").exists());
+}
+
+/// The account's configuration is in a home that cap grants no command. A fetch still
+/// follows it, and a local query cannot see its credentials.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_cap_gives_a_fetch_the_accounts_git_configuration() {
+    use crate::{cap::Method, exec::launch::Launcher};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let clone = root.join("clone");
+    let upstream = clone.join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&clone, &["init", "--quiet", "--bare"]);
+    git(&upstream, &["init", "--quiet", "--bare", "-b", "main"]);
+    let empty = git(&upstream, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let commit = git(&upstream, &["commit-tree", "-m", "one", &empty]);
+    git(&upstream, &["update-ref", "refs/heads/main", &commit]);
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    // Only for this repository, as an account can keep one forge's credential.
+    fs::write(
+        home.join("config"),
+        format!(
+            "[includeIf \"gitdir:{}\"]\n path = credentials\n",
+            clone.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        home.join("credentials"),
+        format!(
+            "[http]\n extraHeader = secret\n[url \"{}\"]\n insteadOf = forge:demo\n",
+            upstream.display()
+        ),
+    )
+    .unwrap();
+    fs::write(clone.join("real-cap"), real_cap()).unwrap();
+    let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&clone)
+            .env("GIT_CONFIG_GLOBAL", home.join("config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        let launch = launcher.start("git", &[&clone], &[]).unwrap();
+        launch.capture(&cmd).unwrap()
+    };
+    let fetch = run(&["fetch", "forge:demo", "+main:refs/heads/input"]);
+    assert!(
+        fetch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetch.stderr)
+    );
+    let input = run(&["rev-parse", "refs/heads/input"]);
+    assert_eq!(String::from_utf8_lossy(&input.stdout).trim(), commit);
+    let header = run(&["config", "--get", "http.extraHeader"]);
+    assert_eq!(header.status.code(), Some(1));
+    assert!(header.stdout.is_empty());
+}
+
+/// The fetch of main runs in the shared clone. An account's settings for the checkout or
+/// its branch (a credential, a rewritten URL) still reach it.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_cap_fetches_main_with_the_settings_of_the_linked_checkout() {
+    use crate::{
+        cap::Method,
+        exec::{Executor, local::Local},
+        git::Git,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let clone = root.join("clones/demo");
+    let upstream = clone.join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&clone, &["init", "--quiet", "--bare", "-b", "main"]);
+    // Without the account's settings there is nothing at this address.
+    let url = root.join("nowhere");
+    let url = url.to_str().unwrap();
+    git(&clone, &["remote", "add", "origin", url]);
+    git(&upstream, &["init", "--quiet", "--bare", "-b", "main"]);
+    let empty = git(&upstream, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let start = git(&clone, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let start = git(&clone, &["commit-tree", "-m", "start", &start]);
+    let src = root.join("task/src");
+    let checkout = src.to_str().unwrap();
+    git(
+        &clone,
+        &[
+            "worktree", "add", "--quiet", "-b", "topic", checkout, &start,
+        ],
+    );
+    let own = git(&src, &["rev-parse", "--absolute-git-dir"]);
+    assert_eq!(Path::new(&own).parent(), Some(&*clone.join("worktrees")));
+    fs::write(clone.join("real-cap"), real_cap()).unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(
+        home.join("forge"),
+        format!("[url \"{}\"]\n insteadOf = \"{url}\"\n", upstream.display()),
+    )
+    .unwrap();
+    let config = home.join("config");
+    let local = Local::new(
+        root.join("service"),
+        Default::default(),
+        Git::isolated(&config),
+    )
+    .recorded_with(Method::Rlimit)
+    .unwrap();
+    for (condition, holds) in [
+        (format!("gitdir:{own}"), true),
+        ("onbranch:topic".to_owned(), true),
+        ("onbranch:main".to_owned(), false),
+    ] {
+        let commit = git(&upstream, &["commit-tree", "-m", &condition, &empty]);
+        git(&upstream, &["update-ref", "refs/heads/main", &commit]);
+        let include = format!("[includeIf \"{condition}\"]\n path = forge\n");
+        fs::write(&config, include).unwrap();
+        let fetched = local.fetch_main(checkout, "demo");
+        assert_eq!(fetched.is_ok(), holds, "{condition}: {fetched:?}");
+        if holds {
+            assert_eq!(git(&clone, &["rev-parse", "origin/main"]), commit);
+        }
+    }
 }

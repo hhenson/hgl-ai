@@ -84,7 +84,7 @@ impl Local {
         let query = |args: &[&str]| {
             let cmd = self.git_command(mirror, args);
             self.launcher
-                .start("git", &[mirror])?
+                .start("git", &[mirror], &[])?
                 .capture_small_git(&cmd, 16 << 20, cancel)
         };
         if !mirror.join("HEAD").exists() {
@@ -103,7 +103,7 @@ impl Local {
                 "+refs/heads/main:refs/heads/input",
             ],
         );
-        let run = self.launcher.start("git", &[mirror])?.fetch_git(
+        let run = self.launcher.start("git", &[mirror], &[])?.fetch_git(
             &fetch,
             Duration::from_secs(120),
             cancel,

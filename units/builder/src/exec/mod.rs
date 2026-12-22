@@ -417,6 +417,14 @@ fn merge_tree_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
     ]
 }
 
+/// The directories to grant for running `program`: where it is and where its link leads.
+fn program_dirs(program: &Path) -> impl Iterator<Item = PathBuf> {
+    [Some(program.to_owned()), program.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.parent()?.canonicalize().ok())
+}
+
 const FETCH_MAIN: &[&str] = &[
     "fetch",
     "--no-auto-maintenance",
