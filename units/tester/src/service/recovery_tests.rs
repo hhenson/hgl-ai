@@ -968,7 +968,7 @@ async fn output_of_an_older_tester_that_cannot_be_checked_is_checked_again() {
     gate["id"] = cut.into();
     let own_dir = w.lane.take(&own).unwrap();
     let dir = w.lane.take(&gate).unwrap();
-    gate["purpose"] = "gate".into();
+    planned_for(&mut gate, "gate");
     gate["about"] = json!({"repo":"demo","pr":12});
     gate["freed"] = true.into();
     h.doc_create(&key(cut), gate).await.unwrap();
