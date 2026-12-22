@@ -1630,13 +1630,13 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "f9e0a70c990d8349a32fb9983ccd935799255640",
+                "211357bce665d80d7b0b0fb4560a7f826412990f",
                 true
             ),
             (
                 "core",
                 "hgl_core",
-                "430dc5c79c143451b3dd2216fa28a41beb422776",
+                "9ca7aee956c5f01b2f82aac419956220b2faf2a6",
                 false
             ),
         ]
@@ -1877,9 +1877,8 @@ fn hgl_core_run_output_step_and_selection() {
 }
 
 /// hgl-ai#1771: hgl_std runs `hgl test --target hgraph` on Linux with
-/// Core's compiler pin and Core's compiler step (so one cached release build
-/// serves both recipes), and takes the SDK and deps from the builder's sdk
-/// table.
+/// Core's compiler step (so one cached release build serves both recipes when
+/// their pins agree), and takes the SDK and deps from the builder's sdk table.
 #[test]
 fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
     use hgl_ai_build::recipe::Need;
@@ -1889,13 +1888,30 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
     let (core, std) = (load("hgl_core.toml"), load("hgl_std.toml"));
     assert_eq!(std.repo, "hgl_std");
 
-    let pins = |r: &Recipe| {
-        r.git_dependencies
-            .iter()
-            .map(|d| (d.name.clone(), d.repo.clone(), d.rev.clone(), d.cargo))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(pins(&std), pins(&core), "one compiler pin for Core and std");
+    // hgl-ai#3313: std moves first; Core's pin follows with hgl_core#750, and
+    // the two are one pin again from then on.
+    let pins = std
+        .git_dependencies
+        .iter()
+        .map(|d| (d.name.as_str(), d.repo.as_str(), d.rev.as_str(), d.cargo))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pins,
+        [
+            (
+                "compiler",
+                "hgl-compiler",
+                "f9e0a70c990d8349a32fb9983ccd935799255640",
+                true
+            ),
+            (
+                "core",
+                "hgl_core",
+                "430dc5c79c143451b3dd2216fa28a41beb422776",
+                false
+            ),
+        ]
+    );
 
     // The same script, so the cache directory, lock and layout are Core's: a
     // build by either recipe satisfies the other.
