@@ -555,6 +555,7 @@ async fn a_pin_takeover_that_won_before_a_push_is_recorded_and_keeps_its_place()
     play(&ctx, &again).await;
     play(&ctx, &ready(14, NEXT, Some(40))).await;
     let mut failed = refused(15, "CONFLICT", "blocked");
+    failed.body["request"] = json!("req-next");
     failed.env.about.as_mut().unwrap().head = Some(NEXT.into());
     play(&ctx, &failed).await;
     let notes = all(&p, "note.sendback");
