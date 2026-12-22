@@ -1,7 +1,7 @@
 //! Freeze selectors at admission. Result rows are never selectors for a retry.
 use crate::lane::{Lane, field};
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, Message, clock::utc_stamp};
+use hgl_ai_kit::{Hub, Message, clock::utc_stamp, hub::Seat};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -56,7 +56,11 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
         event["worktree_trigger"] = if night { "nightly" } else { "full" }.into();
     }
     if custom || purpose == "ready" {
-        event["notify"] = field(b, "notify")?.into();
+        for k in ["notify", "notify_parts"] {
+            if let Some(v) = b.get(k) {
+                event[k] = v.clone()
+            }
+        }
         event["ask"] = m
             .env
             .about
@@ -64,6 +68,11 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
             .and_then(|a| a.ask.clone())
             .context("missing original ask")?
             .into();
+    } else {
+        ensure!(
+            crate::asker::target(b)?.is_none(),
+            "no seat asks for this run"
+        );
     }
     let mut r = initial(
         h,
@@ -73,7 +82,13 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
         json!({"event":event}),
         b,
     );
-    for k in ["purpose", "notify", "worktree_trigger", "times"] {
+    for k in [
+        "purpose",
+        "notify",
+        "notify_parts",
+        "worktree_trigger",
+        "times",
+    ] {
         if let Some(v) = event.get(k) {
             r[k] = v.clone()
         }
@@ -81,6 +96,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
     if let Some(a) = &m.env.about {
         r["about"] = json!(a)
     }
+    selectors(&r)?;
     Ok(r)
 }
 
@@ -94,11 +110,17 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         // Keep the legacy request answerable during the contract transition.
         // It is never executed and cannot contribute a verdict.
         ensure!(m.env.sender == "deploy", "unsupported test kind");
-        return Ok(
-            json!({"v":1,"id":id,"kind":kind,"repo":m.env.about.as_ref().and_then(|a|a.repo.as_deref()).unwrap_or(&m.env.sender),"set":body["set"],"asked":asked,
+        let about = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
+        let repo = body["repo"].as_str().or(about).unwrap_or(&m.env.sender);
+        let mut r = json!({"v":1,"id":id,"kind":kind,"repo":repo,"set":body["set"],"asked":asked,
             "host":host,"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"executor":"local",
-            "started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"}),
-        );
+            "started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"});
+        for k in ["times", "build"] {
+            if let Some(v) = body.get(k) {
+                r[k] = v.clone()
+            }
+        }
+        return Ok(r);
     }
     let b = lane.build(h, field(body, "build")?).await?;
     ensure!(
@@ -113,24 +135,14 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         );
         r["about"] = json!(a)
     }
-    if m.env.sender.starts_with("bridge.") || m.env.sender == "bridge" {
-        let seat = m.env.seat.as_deref().context("missing seat")?;
-        ensure!(
-            m.env.role.is_some()
-                && m.env
-                    .about
-                    .as_ref()
-                    .is_some_and(|a| a.issue.is_some() && a.repo.is_some())
-                && body.get("notify").is_none_or(|v| v == seat),
-            "incomplete or inconsistent asker"
-        );
-        r["notify"] = seat.into();
+    if crate::asker::from_bridge(&m.env.sender) {
+        match m.env.from_seat().context("missing seat")? {
+            Seat::Control { name } => r["notify"] = name.into(),
+            parts => r["notify_parts"] = json!(parts),
+        }
         r["about"]["ask"] = m.env.id.clone().into();
     } else {
-        ensure!(
-            m.env.sender == "operator" && body.get("notify").is_none(),
-            "unexpected sender or destination"
-        )
+        ensure!(m.env.sender == "operator", "unexpected sender")
     }
     for k in ["times", "purpose", "worktree_trigger"] {
         if let Some(v) = body.get(k) {
@@ -138,6 +150,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         }
     }
     selectors(&r)?;
+    crate::asker::of(&r)?;
     Ok(r)
 }
 
@@ -164,6 +177,7 @@ pub fn repeat(h: &dyn Hub, id: &str, old: &Value) -> Value {
         "purpose",
         "worktree_trigger",
         "notify",
+        "notify_parts",
         "set",
         "replaces",
     ] {
@@ -190,7 +204,7 @@ pub fn same_ask(a: &Value, b: &Value) -> bool {
     a.is_object()
         && b.is_object()
         && a["body"] == b["body"]
-        && ["kind", "v", "sender", "role", "seat", "about"]
+        && ["kind", "v", "sender", "role", "seat", "seat_parts", "about"]
             .iter()
             .all(|k| a["env"][k] == b["env"][k])
 }
@@ -205,6 +219,7 @@ fn a_retry_changes_delivery_but_not_the_ask() {
     assert!(same_ask(&first, &next));
     for (part, key) in [
         ("env", "seat"),
+        ("env", "seat_parts"),
         ("env", "role"),
         ("env", "sender"),
         ("env", "about"),

@@ -48,6 +48,12 @@ async fn a_night_leaves_out_documents_that_do_not_fit_the_contract() {
         d["unit"] = json!(["another"]);
     })
     .await;
+    // This one fits the contract, but no seat asks for an artifact.
+    artifact(&p, &built, "20261219-120000-000004", |d| {
+        d["notify"] = "seat-a".into();
+        d["started_at"] = "20261219T120002Z".into();
+    })
+    .await;
     let (w, mut service) = start(&p, &e, dir.path()).await;
     let tick = tick(&p);
     deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
@@ -307,9 +313,10 @@ async fn only_a_good_host_file_changes_the_figures_that_the_service_shows() {
         (Some(good(3601)), 90, false),
         // Cut short, it would otherwise give the default.
         (Some("[tester]\nhost='test-a'\n".into()), 90, false),
+        (Some(good(90) + "progress_wait_seconds=601\n"), 90, false),
         (Some(good(200) + "token='secret\n"), 90, false),
         (None, 90, false),
-        (Some(good(300)), 300, true),
+        (Some(good(300) + "progress_wait_seconds=600\n"), 300, true),
     ] {
         match &text {
             Some(text) => std::fs::write(&path, text).unwrap(),

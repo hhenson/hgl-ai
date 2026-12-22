@@ -4,10 +4,12 @@ use hgl_ai_kit::{Hub, Running};
 use std::sync::Arc;
 
 use crate::cut;
+mod askers;
 mod builds;
 mod converge;
 mod lineage;
 mod overrides;
+mod progress;
 mod replay;
 mod requests;
 mod unskip;
@@ -209,8 +211,9 @@ async fn deliver_build(p: &mut Player, service: &mut Running, built: &Value) {
 async fn deliver(p: &mut Player, service: &mut Running, contract: &str, event: &Value) {
     let place = p.give_raw(contract, event).unwrap();
     let status = service
-        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place) || s.stuck.is_some())
         .await;
+    assert_eq!(status.stuck, None);
     assert_eq!(status.handled.last().unwrap().2, Handled::Done);
 }
 

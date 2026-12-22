@@ -16,11 +16,14 @@ pub struct Builder {
 pub struct Figures {
     /// How long the builder may take to answer one read of an artifact.
     pub artifact_wait_seconds: u32,
+    /// How long a run that has ended waits for its last progress events.
+    pub progress_wait_seconds: u32,
 }
 impl Default for Figures {
     fn default() -> Self {
         Self {
             artifact_wait_seconds: 300,
+            progress_wait_seconds: 5,
         }
     }
 }
@@ -29,12 +32,22 @@ impl Figures {
         if !(1..=3600).contains(&self.artifact_wait_seconds) {
             return Err("artifact_wait_seconds is not 1 to 3600".into());
         }
+        if self.progress_wait_seconds > 600 {
+            return Err("progress_wait_seconds is not 0 to 600".into());
+        }
         Ok(())
     }
 }
 impl std::fmt::Display for Figures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "artifact_wait_seconds={}", self.artifact_wait_seconds)
+        let Self {
+            artifact_wait_seconds: artifact,
+            progress_wait_seconds: progress,
+        } = self;
+        write!(
+            f,
+            "artifact_wait_seconds={artifact} progress_wait_seconds={progress}"
+        )
     }
 }
 pub fn parse_duration(s: &str) -> Option<Duration> {

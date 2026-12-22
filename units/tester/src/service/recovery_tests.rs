@@ -641,6 +641,18 @@ async fn closure_converges_with_publication_and_answers_logs_from_its_tombstone(
     assert_eq!(w.request(h.as_ref(), &log).await.unwrap(), reply);
 }
 
+/// Make `run` one that an event started for `purpose`. No seat asks for it.
+fn planned_for(run: &mut Value, purpose: &str) {
+    run["purpose"] = purpose.into();
+    run.as_object_mut().unwrap().remove("notify");
+    let source = match purpose {
+        "nightly" => "evt.scheduler.tick",
+        _ => "evt.builder.built",
+    };
+    run["asked"] = json!({"event":{"kind":source,"purpose":purpose,"build":run["build"],
+        "unit":run["unit"],"worktree_trigger":run["worktree_trigger"]}});
+}
+
 #[tokio::test]
 async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
     let examples = Examples::new();
@@ -658,11 +670,8 @@ async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
     ] {
         let mut run = own.clone();
         run["id"] = format!("20261218-111111-00000{n}").into();
-        run["purpose"] = purpose.into();
         run["about"] = about;
-        // None of these has an asker who waits for a note.
-        run.as_object_mut().unwrap().remove("notify");
-        run["asked"] = json!({"event":{"kind":"evt.builder.built","purpose":purpose}});
+        planned_for(&mut run, purpose);
         h.doc_create(&key(field(&run, "id").unwrap()), run.clone())
             .await
             .unwrap();
