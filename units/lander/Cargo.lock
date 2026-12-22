@@ -485,6 +485,7 @@ name = "hgl-ai-lander"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "futures",
  "hgl-ai-kit",
@@ -495,6 +496,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "url",
 ]
 

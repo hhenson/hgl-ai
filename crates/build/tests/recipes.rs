@@ -2178,6 +2178,28 @@ fn hgl_core_conformance_execution_selection() {
     );
 }
 
+/// hgl-ai#2932: a pass may follow the base's tree only where every command the step runs was
+/// read and uses the base's files alone. Audit a step before you add it here.
+#[test]
+fn only_audited_comparisons_follow_the_bases_tree() {
+    let read = |text| Recipe::parse(text).unwrap();
+    let ai = read(include_str!("../../../recipes/hgl-ai.toml"));
+    let compiler = read(include_str!("../../../recipes/hgl-compiler.toml"));
+    let steps = |recipe: &Recipe, opted: bool| -> Vec<String> {
+        recipe
+            .steps
+            .iter()
+            .filter(|s| s.requires_base() && s.compares_base_tree() == opted)
+            .map(|s| s.name.clone())
+            .collect()
+    };
+    assert_eq!(steps(&ai, true), ["test-schedule", "structure"]);
+    // `units/checks change` finds a batch's members by commit ancestry.
+    assert_eq!(steps(&ai, false), ["v3", "v3-hub"]);
+    assert_eq!(steps(&compiler, true), ["check-analyser-layers"]);
+    assert_eq!(steps(&compiler, false), [""; 0]);
+}
+
 #[test]
 fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
     use hgl_ai_proto::build::{Platform, Trigger};

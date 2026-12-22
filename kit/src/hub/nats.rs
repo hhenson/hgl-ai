@@ -52,9 +52,9 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
-    Seat, SendReceipt, binding, check_durable, check_event_filters, check_inbox_filters,
-    check_kv_key, check_message_stream, check_name, event_step, first_after, gap_before, is_host,
-    is_sender, is_token, reply_kind, unit_of,
+    Seat, SendReceipt, StreamState, binding, check_durable, check_event_filters,
+    check_inbox_filters, check_kv_key, check_message_stream, check_name, event_step, first_after,
+    gap_before, is_host, is_sender, is_token, reply_kind, stream_and_subject, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -277,6 +277,17 @@ impl Conn {
     async fn stream(&self, name: &str) -> Result<jetstream::stream::Stream<()>> {
         let stream = self.js.get_stream_no_info(name).await;
         stream.map_err(|e| self.failed(&format!("opening stream {name}"), e))
+    }
+
+    /// What the hub says of stream `name` now: a request at each call.
+    async fn stream_info(&self, name: &str) -> Result<jetstream::stream::Info> {
+        let subject = format!("{API_PREFIX}.STREAM.INFO.{name}");
+        self.guarded(&subject, async {
+            let stream = self.js.get_stream(name).await;
+            let stream = stream.map_err(|e| self.failed(&format!("reading stream {name}"), e))?;
+            Ok(stream.cached_info().clone())
+        })
+        .await
     }
 
     async fn consumer_info(
@@ -863,9 +874,14 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
 }
 
 fn stored_place(stream: &str, seq: u64, published: time::OffsetDateTime) -> Result<Place> {
-    let accepted_at = Time::from_timestamp(published.unix_timestamp(), published.nanosecond())
+    let accepted_at = hub_time(published)
         .ok_or_else(|| HubError::Invalid(format!("invalid publish time at {stream}/{seq}")))?;
     Ok(Place::new(stream, seq).with_accepted_at(accepted_at))
+}
+
+/// A time that the hub gave, with its nanoseconds. `None`: it cannot be held.
+fn hub_time(t: time::OffsetDateTime) -> Option<Time> {
+    Time::from_timestamp(t.unix_timestamp(), t.nanosecond())
 }
 
 /// Where and when the hub put `msg`, and how many times it is given: from its JetStream metadata,
@@ -1439,14 +1455,25 @@ impl Hub for NatsHub {
     }
 
     async fn events_tail(&self) -> Result<Place> {
-        let subject = format!("{API_PREFIX}.STREAM.INFO.{EVENTS}");
-        let conn = &self.conn;
-        let stream = conn.guarded(&subject, async {
-            let stream = conn.js.get_stream(EVENTS).await;
-            stream.map_err(|e| conn.failed(&format!("reading stream {EVENTS}"), e))
-        });
-        let last = stream.await?.cached_info().state.last_sequence;
+        let last = self.conn.stream_info(EVENTS).await?.state.last_sequence;
         Ok(Place::new(EVENTS, last))
+    }
+
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        let (stream, subject) = stream_and_subject(of)?;
+        let info = self.conn.stream_info(&stream).await?;
+        let created = hub_time(info.created).ok_or_else(|| {
+            HubError::Invalid(format!(
+                "invalid creation time of {stream}: {}",
+                info.created
+            ))
+        })?;
+        Ok(StreamState {
+            stream,
+            subject,
+            created,
+            last: info.state.last_sequence,
+        })
     }
 
     async fn event_next(

@@ -13,6 +13,7 @@ pub mod artifact;
 pub mod builder;
 pub mod cap;
 pub mod console;
+pub mod figures;
 pub mod fleet;
 pub mod forge;
 pub mod forge_install;

@@ -87,8 +87,40 @@ pub async fn verified_failure(
     key: &str,
     fail: &VerdictValue,
 ) -> Result<Option<Failure>, StoreError> {
-    let (VerdictWord::Fail, Some(seq), Some(recipe)) = (fail.word, fail.delivery, fail.recipe)
-    else {
+    if fail.word != VerdictWord::Fail {
+        return Ok(None);
+    }
+    Ok(verified_completion(bus, key, fail)
+        .await?
+        .map(|completion| Failure { completion }))
+}
+
+/// Whether the builder's own completion proves the pass `v` of `key` on the base tree and
+/// merged tree it names (hgl-ai#2932). The verdict's text alone is no proof: a legacy row
+/// that another account wrote can be mirrored beside the builder's.
+pub async fn verified_comparison(
+    bus: &Bus,
+    key: &str,
+    v: &VerdictValue,
+) -> Result<bool, StoreError> {
+    if v.word != VerdictWord::Pass || v.tree.is_none() || v.base_tree.is_none() {
+        return Ok(false);
+    }
+    let Some(c) = verified_completion(bus, key, v).await? else {
+        return Ok(false);
+    };
+    let recipe = v.recipe.expect("verified completion has a recipe");
+    Ok(c.summary.base_tree == v.base_tree
+        && (!v.release || release_held(bus, &c.job.repo, recipe, &c.summary).await?))
+}
+
+/// The protected completion of the delivery that wrote the judged verdict `v` in `key`.
+async fn verified_completion(
+    bus: &Bus,
+    key: &str,
+    v: &VerdictValue,
+) -> Result<Option<BuildCompletion>, StoreError> {
+    let (true, Some(seq), Some(recipe)) = (v.judged(), v.delivery, v.recipe) else {
         return Ok(None);
     };
     let Some(entry) = bus.build_get(&completion_delivery_key(seq)).await? else {
@@ -102,16 +134,16 @@ pub async fn verified_failure(
         && c.delivery == seq
         && c.job.verdict_key(recipe).as_deref() == Some(key)
         && c.job.verdict.as_deref().and_then(verdict_platform) == Some(s.platform)
-        && s.status == BuildStatus::Fail
+        && VerdictWord::of(s.status) == v.word
         && !s.narrowed()
-        && Some(&s.id) == fail.id.as_ref()
-        && Some(&s.host) == fail.builder.as_ref()
-        && c.job.head == fail.head
-        && c.job.base.as_ref() == Some(&fail.main)
+        && Some(&s.id) == v.id.as_ref()
+        && Some(&s.host) == v.builder.as_ref()
+        && c.job.head == v.head
+        && c.job.base.as_ref() == Some(&v.main)
         && s.base_sha == c.job.base
-        && s.tree == fail.tree
-        && s.recipe_rev == fail.recipe)
-        .then_some(Failure { completion: c }))
+        && s.tree == v.tree
+        && s.recipe_rev == v.recipe)
+        .then_some(c))
 }
 
 /// Both mac aliases can have a failure. A submission preview has no sequence yet.
