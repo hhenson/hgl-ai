@@ -18,6 +18,10 @@ pub struct Waits {
     /// Between TERM and KILL for what a remote command left.
     #[serde(with = "text")]
     pub remote_grace: Duration,
+    /// For the rest of a remote step's output once its session has ended. What still runs
+    /// there can hold the output open.
+    #[serde(with = "text")]
+    pub step_output: Duration,
 }
 
 impl Default for Waits {
@@ -26,6 +30,7 @@ impl Default for Waits {
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
             remote_grace: Duration::from_secs(10),
+            step_output: Duration::from_secs(5),
         }
     }
 }
@@ -40,6 +45,7 @@ impl Waits {
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
                 "remote_grace" => &mut waits.remote_grace,
+                "step_output" => &mut waits.step_output,
                 _ => return Err("waits has a key that is not known".into()),
             };
             *field = value
@@ -62,7 +68,8 @@ impl Waits {
         within("kept_retry", self.kept_retry, 1, 3600)?;
         // cap gives its own command 5 s after a TERM, and the remote kill as a whole has
         // 30 s to answer.
-        within("remote_grace", self.remote_grace, 6, 20)
+        within("remote_grace", self.remote_grace, 6, 20)?;
+        within("step_output", self.step_output, 1, 60)
     }
 }
 
@@ -203,12 +210,13 @@ mod tests {
         assert_eq!(live.shown(), Shown::default());
         file(
             &dir,
-            "[builder.waits]\nkept_retry = '2m'\nremote_grace = '12s'\n",
+            "[builder.waits]\nkept_retry = '2m'\nremote_grace = '12s'\nstep_output = '8s'\n",
         );
         live.reread();
         let good = live.get();
         assert_eq!(good.kept_retry, Duration::from_secs(120));
         assert_eq!(good.remote_grace, Duration::from_secs(12));
+        assert_eq!(good.step_output, Duration::from_secs(8));
         assert_eq!(good.reread, Waits::default().reread);
         for (bad, why) in [
             (
@@ -218,6 +226,10 @@ mod tests {
             (
                 "[builder.waits]\nremote_grace = '5s'\n",
                 "waits.remote_grace is not from 6s",
+            ),
+            (
+                "[builder.waits]\nstep_output = '2m'\n",
+                "waits.step_output is not from 1s to 60s",
             ),
             (
                 "[builder.waits]\nkept_retry = 'credential'\n",
