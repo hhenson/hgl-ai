@@ -4,9 +4,6 @@ use super::*;
 use hgl_ai_kit::settings::{ConfigError, load_from, parse_duration};
 use std::path::Path;
 
-/// The set has a size limit, so the list of ended requests has one too.
-const MOST_CLOSED: usize = 1024;
-
 /// The values in force. The set keeps them, so deploy status shows them and a
 /// restart beside a bad file still has the last good ones.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -15,6 +12,7 @@ pub struct Requests {
     /// A roll that waits this long for its proof or its host is given up.
     pub wait: String,
     /// Requests listed in deploy status after they ended without their roll.
+    /// The oldest go sooner where the set has no room. See `trim_closed`.
     pub closed: usize,
 }
 
@@ -37,9 +35,6 @@ impl Requests {
     fn check(self) -> std::result::Result<Self, String> {
         if self.wait().is_none() {
             return Err("requests.wait must be a time above 0, such as 90m or 24h".into());
-        }
-        if self.closed > MOST_CLOSED {
-            return Err(format!("requests.closed must be at most {MOST_CLOSED}"));
         }
         Ok(self)
     }

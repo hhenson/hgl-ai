@@ -6,14 +6,14 @@ const NEXT: &str = "3333333333333333333333333333333333333333";
 const LAST: &str = "4444444444444444444444444444444444444444";
 const REPO: &str = "hgl-ai";
 
-struct Stream {
+pub(super) struct Stream {
     landed: Value,
     built: Value,
     missing: Value,
     verdict: Value,
 }
 impl Stream {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut s = Self {
             landed: example("lander/evt.lander.landed.v1.examples/ok/by-rules"),
             built: example("builder/evt.builder.built.v1.examples/ok/gate-pass-retried"),
@@ -32,6 +32,14 @@ impl Stream {
         s.verdict["body"]["build"] = json!(BUILD);
         s
     }
+    fn missing_run(&self) -> Value {
+        let mut missing = self.missing.clone();
+        for key in ["kind", "build"] {
+            missing["body"][key] = self.verdict["body"][key].clone();
+        }
+        missing["env"]["kind"] = json!("evt.tester.not_run");
+        missing
+    }
     fn message(m: &Value, seq: u64) -> Message {
         Message {
             env: serde_json::from_value(m["env"].clone()).unwrap(),
@@ -39,7 +47,7 @@ impl Stream {
             place: Place::new("EVT", seq),
         }
     }
-    fn land(&self, seq: u64, version: &str, units: &[&str]) -> Message {
+    pub(super) fn land(&self, seq: u64, version: &str, units: &[&str]) -> Message {
         let mut m = self.landed.clone();
         m["body"]["merge"]["resulting_main"] = json!(version);
         m["body"]["units"] = units
@@ -156,13 +164,50 @@ fn a_late_result_never_replaces_a_newer_attempt() {
 }
 
 #[test]
+fn a_copy_of_an_event_does_not_rank_its_attempt_or_landing() {
+    let s = Stream::new();
+    let p = same_in_any_order(&[
+        Stream::result(&s.built, 1, BUILD, "pass"),
+        Stream::result(&s.built, 2, FRESH_BUILD, "fail"),
+        Stream::result(&s.built, 3, BUILD, "pass"),
+    ]);
+    let latest = p.artifact("builder", MAIN, "linux-x86_64", None);
+    assert!(latest.unwrap_err().to_string().contains(FRESH_BUILD));
+    // A build that was not run ranks from then on.
+    let p = same_in_any_order(&[
+        Stream::result(&s.missing, 1, BUILD, "not-run"),
+        Stream::result(&s.built, 2, FRESH_BUILD, "fail"),
+        Stream::result(&s.built, 3, BUILD, "pass"),
+    ]);
+    let latest = p.artifact("builder", MAIN, "linux-x86_64", None);
+    assert!(latest.unwrap_err().to_string().contains(FRESH_BUILD));
+    let p = same_in_any_order(&[
+        Stream::result(&s.verdict, 1, RUN, "pass"),
+        Stream::result(&s.verdict, 2, FRESH_RUN, "fail"),
+        Stream::result(&s.verdict, 3, RUN, "pass"),
+    ]);
+    assert_eq!(p.runs[BUILD], FRESH_RUN);
+    // The one that counts again did not run, so its retry is due again.
+    let p = same_in_any_order(&[
+        Stream::result(&s.verdict, 1, RUN, "pass"),
+        Stream::result(&s.missing_run(), 2, FRESH_RUN, "not-run"),
+        Stream::result(&s.verdict, 3, RUN, "pass"),
+    ]);
+    assert_eq!(p.runs[BUILD], FRESH_RUN);
+    assert_eq!(p.retries[FRESH_RUN], "tester");
+    let p = same_in_any_order(&[
+        s.land(1, MAIN, &["builder"]),
+        s.land(2, NEXT, &["builder"]),
+        s.land(3, MAIN, &["builder"]),
+    ]);
+    assert_eq!(p.wanted["builder"], NEXT);
+    assert_eq!(p.main_versions["builder"], NEXT);
+}
+
+#[test]
 fn a_late_not_run_asks_for_nothing_once_a_newer_run_has_a_verdict() {
     let s = Stream::new();
-    let mut missing = s.missing.clone();
-    for key in ["kind", "build"] {
-        missing["body"][key] = s.verdict["body"][key].clone();
-    }
-    missing["env"]["kind"] = json!("evt.tester.not_run");
+    let missing = s.missing_run();
     let mut p = Plan {
         places: Some(Default::default()),
         ..Default::default()
@@ -230,6 +275,79 @@ async fn forget(f: &Fleet, change: impl FnOnce(&mut Value)) {
     let mut d = h.doc_get(SET).await.unwrap().unwrap();
     change(&mut d.value);
     h.doc_update(SET, d.value, d.revision).await.unwrap();
+}
+
+async fn build_message(f: &Fleet, seq: u64) -> Message {
+    let mut body = f.work("builder", "build", BUILD).await;
+    body.as_object_mut().unwrap().remove("asked");
+    let mut m = example("builder/evt.builder.built.v1.examples/ok/gate-pass-retried");
+    m["body"] = body;
+    Stream::message(&m, seq)
+}
+
+// The place of an event, by what it gave.
+fn place_of(places: &Value, map: &str, id: &str) -> u64 {
+    places[map][id].as_u64().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_outlives_a_prune_while_its_build_is_set_aside() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    let places = json!(f.tick().await.places);
+    let (build, run) = (
+        place_of(&places, "builds", BUILD),
+        place_of(&places, "verdicts", RUN),
+    );
+    // The build and its first run were set aside. A later run failed.
+    forget(&f, |set| {
+        for map in ["builds", "runs", "verdicts"] {
+            set[map] = json!({});
+            set["places"][map] = json!({});
+        }
+        set["flight"] = Value::Null;
+    })
+    .await;
+    let mut failed = f.work("tester", "run", RUN).await;
+    failed["id"] = json!(FRESH_RUN);
+    failed["status"] = json!("fail");
+    f.result(failed).await;
+    for _ in 0..2 {
+        assert_eq!(f.tick().await.runs[BUILD], FRESH_RUN);
+    }
+    give_again(&f, &build_message(&f, build).await).await;
+    give_again(&f, &verdict_message(&f, run).await).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.unbuilt.is_empty());
+    assert_eq!(p.runs[BUILD], FRESH_RUN);
+    assert!(p.stalled["builder"].contains(FRESH_RUN), "{:?}", p.stalled);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn results_outlive_a_prune_while_their_landing_is_set_aside() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    let places = json!(f.tick().await.places);
+    let at = place_of(&places["landings"], "builder", MAIN);
+    forget(&f, |set| {
+        for map in ["landed", "wanted", "main_versions", "units"] {
+            set[map] = json!({});
+        }
+        for map in ["landings", "wanted", "main_versions"] {
+            set["places"][map] = json!({});
+        }
+        set["flight"] = Value::Null;
+    })
+    .await;
+    for _ in 0..2 {
+        let p = f.tick().await;
+        assert!(p.flight.is_none() && p.verdicts.contains_key(RUN));
+    }
+    give_again(&f, &Stream::new().land(at, MAIN, &["builder"])).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    running.stop().await.unwrap();
 }
 
 async fn verdict_message(f: &Fleet, seq: u64) -> Message {

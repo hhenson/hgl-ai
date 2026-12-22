@@ -141,7 +141,7 @@ impl Deploy {
         (mut p, rev): (Plan, Revision),
         roll: Roll,
     ) -> Result<()> {
-        if p.take_request(&m.env.id, utc_stamp(m.env.time), roll)? {
+        if p.take_request(&m.env.id, utc_stamp(m.env.time), stamp(h), roll)? {
             p.save(h, rev).await?;
         }
         Ok(())
@@ -268,24 +268,22 @@ impl Deploy {
             if r.completed.as_deref() != Some(f.id()) {
                 return Ok(());
             }
-            if let Some(id) = &f.request
-                && p.asks.get(id).is_some_and(|r| r.signed.is_some())
-            {
-                p.asks.remove(id);
-            }
-            if r.build != op.build {
-                let reason = r.reason.clone();
-                if let Some(id) = f.request.clone() {
-                    let why = reason.as_deref().unwrap_or("the roll failed");
+            let request = f.request.clone();
+            let moved = r.build == op.build;
+            p.flight = None;
+            if !moved {
+                if let Some(id) = request {
+                    let why = r.reason.as_deref().unwrap_or("the roll failed");
                     p.close(&id, why, &stamp(h));
                 }
-                p.blocked = reason;
-                p.flight = None;
+                p.blocked.clone_from(&r.reason);
                 return Ok(());
             }
-            p.flight = None;
+            if let Some(id) = request {
+                p.rolled(&id, &hosts, &stamp(h));
+            }
         }
-        p.close_requests(&hosts, h.clock().now());
+        p.close_requests(h.clock().now());
         let mut selected = proof.refresh_waits(p).await;
         let mut stalled = None;
         let mut proofs = Map::new();
@@ -333,16 +331,6 @@ impl Deploy {
                 .retry_pending(p, Set::from([op.build.clone()]), true)
                 .await?;
         }
-        // `prune` leaves an unknown input out. Say why where it matters.
-        let target = request.as_ref().filter(|(_, r)| r.unit == "release");
-        if let Some(version) = target
-            .map(|(_, r)| &r.version)
-            .or_else(|| p.wanted.get("release"))
-            .cloned()
-            && let Err(e) = proof.recover_inputs(p, &version).await
-        {
-            p.stalled.insert("release".into(), e.to_string());
-        }
         p.blocked = None;
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
         if let Some(roll) = override_roll {
@@ -389,7 +377,7 @@ impl Deploy {
                     bail!(reason);
                 }
                 if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
-                    let before = p.wanted.get(&r.unit).cloned();
+                    let before = p.wanted_before(&r.unit);
                     if let Some(ask) = p.asks.get_mut(id) {
                         ask.instead_of = before.or(ask.instead_of.take());
                     }
@@ -964,14 +952,12 @@ impl Unit for Deploy {
             let h = ctx.hub.as_ref();
             let (mut p, rev) = Plan::load(h).await?;
             let proof = self.proof(h);
-            if unit == "release" {
-                proof.recover_inputs(&mut p, version).await?;
-            }
             let platforms = p
                 .landed
                 .get(unit)
                 .and_then(|m| m.get(version))
-                .context("not landed")?;
+                .context("not landed")?
+                .clone();
             ensure!(
                 builds.is_empty()
                     || builds.keys().collect::<Set<_>>() == platforms.iter().collect(),
@@ -988,7 +974,16 @@ impl Unit for Deploy {
                     proof.target_manifest(&p, unit, version, &host.platform)?;
                 }
             }
-            for platform in platforms {
+            if unit == "release" {
+                // The packages can be newer than the last tick.
+                let mut packages = Set::new();
+                for platform in &platforms {
+                    let (id, _) = p.artifact(unit, version, platform, builds.get(platform))?;
+                    packages.insert(id.to_owned());
+                }
+                proof.find_origins(&mut p, &packages).await;
+            }
+            for platform in &platforms {
                 let (id, a) = p.artifact(unit, version, platform, builds.get(platform))?;
                 proof
                     .build(

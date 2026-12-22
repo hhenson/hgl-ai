@@ -1512,13 +1512,13 @@ async fn explicit_override_still_requires_a_landing_and_build() {
     let local = Fake::new(false);
     f.apply(&p, &local).await.unwrap();
     assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
-    assert!(f.tick().await.asks.is_empty());
+    // The override ends, and the round goes on to the tests.
     let (p, retry) = tokio::join!(
         f.tick(),
         f.answer("tester", "req.tester.again", json!({"id":RUN}))
     );
     assert_eq!(retry.body["id"], RUN);
-    assert!(p.retries.is_empty() && p.asks.is_empty());
+    assert!(p.retries.is_empty() && p.asks.is_empty() && p.closed.is_empty());
     running.stop().await.unwrap();
 }
 

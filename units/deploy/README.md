@@ -27,15 +27,17 @@ An event can come again, and `unskip` gives it at its first place, after
 later ones. The set keeps the place behind each version, build and run, and
 an event changes only what an earlier one left. A late landing thus corrects
 the inputs of the releases that landed after it. It does not undo a later
-landing or roll. In a set from an older service, no older event changes what
+landing or roll. A copy of an event from a later place does not make its
+build, run or landing newer. In a set from an older service, no older event changes what
 is wanted: roll that version by request.
 
 A package must hold the versions of its release tree. The set notes them at
 the release's landing. It can lack one that landed before the set began, or
 all of them for a release from before an upgrade. Deploy then takes the
 version that the builder read from the tree and named in the package. The
-artifact's record must name its own landing, and no landing that is known may
-disagree. Otherwise the release stays in `stalled` with the reason. The input
+record of that exact artifact must name its own landing, and no landing that
+is known may disagree. Each proof checks this again, also the agent's.
+Otherwise the release stays in `stalled` with the reason. The input
 still needs a release verdict in the set. Where that event is gone, the
 tester's `fresh` override of the run gives a new one.
 
@@ -83,11 +85,14 @@ are the wanted version and the latest landed one, each host's installed and
 prior versions, the target of a waiting roll or the flight, and every version
 that a package in use packs. Those keep their builds, runs, reuse and retry
 links. Beside them the set keeps, per version and platform, the newest 8
-attempts and the newest 8 that passed, and 8 displaced runs per build. A roll
+attempts and the newest 8 that passed, and 8 displaced runs per build. The
+landing of a result can have been set aside, so the set also keeps, per unit,
+the newest 8 builds with no known landing. A roll
 to any other version, or of a unit with no landing in the set, is refused.
 
 Dropped results leave a fence: a build or run that is unknown and no newer
-than one dropped at its place is ignored. Deploy's own orders carry a
+than one dropped at its place is ignored. A restart's late answer still counts
+while the rules ask for that restart. Deploy's own orders carry a
 sequence number, and are valid only as the flight. The agent refuses a
 sequence that it has passed. It keeps a short digest of each finished order
 that has none. A signed order from elsewhere has no age, so its ID stays:
@@ -99,8 +104,9 @@ A request ends with its roll or without it. One for a version that has not
 landed is refused at once, also a rollback to the version that install put
 there first. One that was taken ends without its roll when its build is
 replaced, when it names a wrong prior, when the roll fails or when it has
-waited too long for its proof or its host. The unit then goes back to the
-version that was wanted before, unless a host already runs the requested one.
+waited too long for its proof or its host. The wait starts when deploy takes
+the request, and again after each host that it moved. The unit then goes back
+to the version that was wanted before, unless the request has moved a host.
 `closed` in deploy status lists the last of these with the reason. Ask again
 to try again.
 
@@ -110,11 +116,13 @@ service reads them again on each tick, so a change needs no restart:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `wait` | `"24h"` | How long a request can wait, above 0: a number with `s`, `m`, `h` or `d`. |
-| `closed` | `32` | How many ended requests deploy status lists, at most 1024. |
+| `closed` | `32` | How many ended requests deploy status lists. The oldest go sooner if the set nears its size limit. |
 
 `requests` in deploy status shows the values in force. If the file or a value
-is bad, both last good values stay, also over a restart, and `settings_error`
-says why. A setting that is left out has its default.
+is bad, both last good values stay and `settings_error` says why. They stay
+over a restart, too, if the rest of the host file still loads: the service
+does not start with a missing or broken file. A setting that is left out has
+its default.
 
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its
