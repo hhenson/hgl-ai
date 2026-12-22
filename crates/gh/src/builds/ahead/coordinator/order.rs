@@ -172,7 +172,8 @@ impl Replacement<'_> {
             return Ok(false);
         };
         let trees = LandingTrees::local(String::new());
-        trees.remember_base(main, candidates.landing_tree(self.repo, main).await?);
+        let base_tree = candidates.landing_tree(self.repo, main).await;
+        trees.remember_base(main, base_tree.ok().flatten());
         // A release cut passes alone only with the nightly's steps (hgl-ai#2441).
         let cut = candidates
             .cut(self.bus, self.repo, &c.head, self.recipe)

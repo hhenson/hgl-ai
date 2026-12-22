@@ -18,8 +18,6 @@ struct Job {
     tree: Option<String>,
     source: VerdictSource,
     requires_base: bool,
-    /// Root tree of the base the builder prepared; absent until it has.
-    base_tree: Option<String>,
     at_ready: bool,
     replayable: bool,
     id: String,
@@ -77,16 +75,6 @@ impl Pending {
             .await
             .map_err(store_err)?;
         Ok(())
-    }
-}
-
-impl Job {
-    /// Whether this job's comparison steps read the base `main` whose root tree is `tree`,
-    /// by the rule its pass is then reused under (hgl-ai#2932).
-    fn compares_with(&self, main: &str, tree: Option<&str>) -> bool {
-        !self.requires_base
-            || self.source.base == main
-            || (tree.is_some() && self.base_tree.as_deref() == tree)
     }
 }
 
@@ -250,7 +238,6 @@ impl Active {
                 }
                 active.jobs.push(Job {
                     requires_base: request.base_required.contains(&job.run.platform),
-                    base_tree: job.run.base_tree.clone(),
                     source: VerdictSource {
                         head: want.head.to_owned(),
                         base: want.main.to_owned(),
@@ -306,7 +293,7 @@ impl Active {
     ) -> Option<(&str, &VerdictSource)> {
         let platform = verdict_platform(want.name)?;
         let pair = want.pair(platform);
-        let candidates: Vec<_> = self
+        let mut candidates = self
             .jobs
             .iter()
             .filter(|job| {
@@ -314,31 +301,17 @@ impl Active {
                     && job.name == want.name
                     && job.platform == platform
                     && job.pair != pair
-                    // An unread base tree is ruled out before Git is.
-                    && (job.base_tree.is_some() || job.compares_with(want.main, None))
+                    && (!job.requires_base || job.source.base == want.main)
                     // A newer Ready cancels superseded Ready jobs. Manual
                     // jobs survive a head change and can still judge the tree.
                     && (!job.at_ready || job.source.head == want.head)
                     && job.tree.is_some()
             })
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
+            .peekable();
+        candidates.peek()?;
         let tree = trees.of(want.head, want.main).await?;
-        let base = if candidates
-            .iter()
-            .all(|job| job.compares_with(want.main, None))
-        {
-            None
-        } else {
-            trees.base_tree(want.main).await
-        };
         candidates
-            .into_iter()
-            .find(|job| {
-                job.tree.as_ref() == Some(&tree) && job.compares_with(want.main, base.as_deref())
-            })
+            .find(|job| job.tree.as_ref() == Some(&tree))
             .map(|job| (job.id.as_str(), &job.source))
     }
 
@@ -348,7 +321,7 @@ impl Active {
         &self,
         want: &Want<'_>,
         platform: Platform,
-        pos: &Position,
+        tree: &str,
     ) -> Option<(&str, &str)> {
         let pair = want.pair(platform);
         self.jobs
@@ -359,8 +332,8 @@ impl Active {
                     j.pr == want.pr
                         && j.name == want.name
                         && j.platform == platform
-                        && j.compares_with(want.main, pos.base_tree.as_deref())
-                        && j.tree.as_ref() == Some(&pos.tree)
+                        && (!j.requires_base || j.source.base == want.main)
+                        && j.tree.as_deref() == Some(tree)
                 })
             })
             .map(|j| (j.pair.as_str(), j.id.as_str()))

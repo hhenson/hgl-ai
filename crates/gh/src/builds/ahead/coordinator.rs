@@ -529,8 +529,11 @@ impl Replacement<'_> {
                         // The job may hold an earlier main's pair that the
                         // projection reused by tree, never recording it.
                         if let Some(platform) = verdict_platform(name)
-                            && let Some((pair, _)) =
-                                active.matching(&pos.want(repo, name, old.recipe), platform, pos)
+                            && let Some((pair, _)) = active.matching(
+                                &pos.want(repo, name, old.recipe),
+                                platform,
+                                &pos.tree,
+                            )
                         {
                             stale.insert(pair.to_owned());
                         }
@@ -785,7 +788,7 @@ impl Replacement<'_> {
             }
             if missing
                 && let Some(platform) = verdict_platform(name)
-                && refill.active.matching(&want, platform, pos).is_none()
+                && refill.active.matching(&want, platform, &pos.tree).is_none()
                 && reuse(&found, &pos.tree).is_none()
             {
                 // Inspect both bases, but keep dispatch and retry history

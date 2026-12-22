@@ -241,7 +241,8 @@ async fn project(
             report.stopped = Some(format!("{repo} #{pr}: merge conflict on {base}"));
             break;
         };
-        let base_tree = projection.landing_tree(&base).await?;
+        // Only a proof for reuse: unread, the ordinary gate still judges the position.
+        let base_tree = projection.landing_tree(&base).await.ok().flatten();
         let url = projection.url()?;
         let cut = crate::gate::release::position_cut(bus, url, repo, &head, &base, recipe).await?;
         let skip = cut == crate::gate::release::Cut::No
@@ -444,7 +445,7 @@ impl Queue {
                     let want = position.want(repo, name, recipe);
                     let mut pair = want.pair(platform);
                     if let Some((original, id)) =
-                        refill.and_then(|r| r.active.matching(&want, platform, position))
+                        refill.and_then(|r| r.active.matching(&want, platform, &pos.tree))
                     {
                         building.insert((pos.pr, platform, pos.tree.clone()), id.to_string());
                         pair = original.to_owned();

@@ -1161,12 +1161,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     under the current recipe whose `tree=` matches, before asking a build. The value
     must sit in its own key; a `fail` of that tree refuses reuse. A car built on its
     proposed main so survives the landings ahead of it; a changed tree builds again.
-    - Where a step sets `HGL_AI_REQUIRES_BASE`, a pass on another base commit counts only
-      if its `base-tree=` is the root tree of the base acted on (hgl-ai#2932). An absent
-      or different base tree builds again. Such a step must read the base's content
-      only, never its commit ID, message, date or ancestry: `git merge-base HEAD <base>`
-      is the base itself in a prepared checkout. Land citations follow the same rule and
-      veto. A running build is followed on the same terms.
+    - A step that sets `HGL_AI_REQUIRES_BASE` ties a pass to its base commit. With
+      `HGL_AI_BASE_COMPARISON = "tree"` as well, the pass also counts on another base
+      commit of the same root tree (hgl-ai#2932). Every such step that applies to the
+      platform must opt in. It then promises to read the base's content only, never its
+      commit ID, message, date or ancestry; `git merge-base HEAD <base>` is the base
+      itself in a prepared checkout. The builder's `completion.<delivery>` must prove the
+      verdict, its `tree=` and its `base-tree=`; anything absent or different builds again.
+    - A Land citation of a pass on another base covers a required verdict only where the
+      gate would reuse it: this pull request's ordinary verdict under the active recipe,
+      with the same veto.
   - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
     repository, head, main, current recipe revision and platform. Concurrent requests
     attach to one build ID. Recovery resumes an interrupted dispatch with that ID.

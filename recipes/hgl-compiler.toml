@@ -96,7 +96,8 @@ parser = "cargo"
 name = "check-analyser-layers"
 on = ["pull-request"]
 paths = ["crates/hgl_analyser/**"]
-env = { HGL_AI_REQUIRES_BASE = "1" }
+# Only the base's layers.toml is read, so a pass follows the base's tree (hgl-ai#2932).
+env = { HGL_AI_REQUIRES_BASE = "1", HGL_AI_BASE_COMPARISON = "tree" }
 run.default = '''
 set -e
 ref=${HGL_AI_BASE_SHA:-}

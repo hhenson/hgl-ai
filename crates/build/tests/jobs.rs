@@ -1887,8 +1887,9 @@ async fn a_comparison_step_reads_exactly_the_recorded_base_tree() {
     let recipe = r#"repo='demo'
 [[step]]
 name='compare'
-env={HGL_AI_REQUIRES_BASE='1'}
+env={HGL_AI_REQUIRES_BASE='1',HGL_AI_BASE_COMPARISON='tree'}
 run='''
+set -e
 test "$(git merge-base HEAD "$HGL_AI_BASE_SHA")" = "$HGL_AI_BASE_SHA"
 test "$HGL_AI_STRUCTURE_BASE" = "$HGL_AI_BASE_SHA"
 git rev-parse "$HGL_AI_BASE_SHA^{tree}"

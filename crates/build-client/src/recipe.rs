@@ -490,6 +490,17 @@ impl Step {
         self.env.contains_key("HGL_AI_REQUIRES_BASE")
     }
 
+    /// The recipe's audited promise that a base comparison reads the base's content only,
+    /// never its commit ID, message, date or ancestry (hgl-ai#2932). Its pass can then
+    /// follow the base's tree. Any other step stays tied to the base commit.
+    pub fn compares_base_tree(&self) -> bool {
+        self.requires_base()
+            && self
+                .env
+                .get("HGL_AI_BASE_COMPARISON")
+                .is_some_and(|value| value == "tree")
+    }
+
     /// A comparison with its own fallback still runs on an unbased iteration.
     /// Its result remains tied to the base for admission and verdict reuse.
     pub fn skip_without_base(&self) -> bool {

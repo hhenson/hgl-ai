@@ -279,9 +279,32 @@ fn sha(value: Option<&str>) -> &str {
     value.filter(|v| check_head(v).is_ok()).unwrap_or("missing")
 }
 
+/// What a cited clean run proves.
+#[derive(Default)]
+struct Confirmed {
+    /// The builder's protected verdict confirms the run.
+    verified: bool,
+    /// The required verdict names it covers for this landing.
+    covers: BTreeSet<String>,
+}
+
+/// The landing a citation is checked for.
+struct Landing<'a> {
+    pr: u64,
+    head: &'a str,
+    main: &'a str,
+    tree: &'a str,
+    cut: &'a crate::gate::release::Cut,
+}
+
 /// A seat may write run summaries. Use the summary to find the builder's
 /// protected verdict and bind the pass, tree and build ID to that evidence.
 /// The job can originate on another PR or a projected base.
+///
+/// A pass on another base covers a required verdict only as the gate itself would reuse
+/// it: this pull request's ordinary verdict under the active recipe, with no failure of
+/// the tree (hgl-ai#2932). Where the recipe compares against the base, nothing else
+/// confirms such a run either.
 ///
 /// A release cut is gated on the nightly's steps (hgl-ai#2441): only a pass with the
 /// builder's release scope counts for one, and none where the change cannot be classified.
@@ -289,20 +312,21 @@ async fn confirmed_verdicts(
     bus: &Bus,
     trees: &crate::builds::LandingTrees,
     run: &Summary,
-    main: &str,
-    cut: &crate::gate::release::Cut,
-) -> Result<BTreeSet<String>> {
-    let mut confirmed = BTreeSet::new();
+    landing: &Landing<'_>,
+) -> Result<Confirmed> {
+    let mut confirmed = Confirmed::default();
     let (Some(pr), Some(head), Some(base), Some(recipe)) =
         (run.issue, &run.head, &run.base, run.recipe_rev)
     else {
         return Ok(confirmed);
     };
-    // Where the cited recipe or the current gate compares against its base, a projected
-    // pass covers another base only with the same root tree (hgl-ai#2932), as the gate's
-    // own reuse has it.
-    let mut same_base = None;
-    if base != main {
+    let alias = (run.platform == Platform::Macos).then_some("mac");
+    let names = || std::iter::once(run.platform.as_str()).chain(alias);
+    let projected = base != landing.main;
+    let mut compares = false;
+    let mut reusable = BTreeSet::new();
+    if projected {
+        let mut active = None;
         for revision in [None, Some(recipe)] {
             let Some(stored) = store::recipe_get(bus, &run.repo, revision)
                 .await
@@ -310,39 +334,40 @@ async fn confirmed_verdicts(
             else {
                 return Ok(confirmed);
             };
-            if same_base.is_none()
-                && crate::builds::requires_base(&stored.recipe, Some(run.platform))
-            {
-                let Some(tree) = trees.base_tree(main).await else {
-                    return Ok(confirmed);
-                };
-                same_base = Some(tree);
-            }
+            active.get_or_insert(stored.revision);
+            compares |= crate::builds::requires_base(&stored.recipe, Some(run.platform));
             if stored.revision == recipe {
                 break;
             }
         }
-    }
-    let alias = (run.platform == Platform::Macos).then_some("mac");
-    for name in std::iter::once(run.platform.as_str()).chain(alias) {
-        // The gate refuses this reuse after any failure of the tree; so does a citation.
-        if same_base.is_some() {
-            let Some(tree) = run.tree.as_deref() else {
-                return Ok(confirmed);
-            };
-            let same_tree = store::SameTree {
-                repo: &run.repo,
-                pr,
+        let active = active.expect("the active recipe was read");
+        for name in names() {
+            let passes = Box::pin(crate::builds::projected_passes(
+                bus,
+                trees,
+                &run.repo,
+                landing.pr,
                 name,
-                recipe,
-                tree,
-            };
-            if Box::pin(same_tree.failed(bus))
-                .await
-                .map_err(crate::store_err)?
-            {
-                continue;
+                landing.head,
+                landing.main,
+                active,
+                landing.tree,
+                landing.cut,
+            ))
+            .await?;
+            if passes.iter().any(|v| {
+                v.id.as_ref() == Some(&run.id)
+                    && v.builder.as_ref() == Some(&run.host)
+                    && v.is_for(head, base)
+            }) {
+                reusable.insert(name);
             }
+        }
+    }
+    for name in names() {
+        let covers = !projected || reusable.contains(name);
+        if compares && !covers {
+            continue;
         }
         for key_for in [
             verdict_key,
@@ -359,10 +384,12 @@ async fn confirmed_verdicts(
                 && v.builder.as_ref() == Some(&run.host)
                 && v.recipe == Some(recipe)
                 && v.tree == run.tree
-                && (same_base.is_none() || v.base_tree == same_base)
-                && release_pass(cut, &v)
+                && release_pass(landing.cut, &v)
             {
-                confirmed.insert(name.to_owned());
+                confirmed.verified = true;
+                if covers {
+                    confirmed.covers.insert(name.to_owned());
+                }
                 break;
             }
         }
@@ -942,11 +969,19 @@ async fn verify_inner(
             if clean_pass && !verified {
                 // A comparison may be valid in its own scope. Only a verified
                 // replacement can supply coverage for a failed gate.
-                let verdicts = Box::pin(confirmed_verdicts(bus, &trees, run, &main, &cut)).await?;
-                verified = !verdicts.is_empty();
+                let landing = Landing {
+                    pr,
+                    head,
+                    main: &main,
+                    tree: &tree,
+                    cut: &cut,
+                };
+                let found = Box::pin(confirmed_verdicts(bus, &trees, run, &landing)).await?;
+                verified = found.verified;
                 if on_builds {
                     confirmed.extend(
-                        verdicts
+                        found
+                            .covers
                             .into_iter()
                             .filter(|name| !failed.contains_key(name)),
                     );

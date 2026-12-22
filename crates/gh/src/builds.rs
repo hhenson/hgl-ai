@@ -763,6 +763,19 @@ pub(crate) fn requires_base(
         .any(|step| step.requires_base() && platform.is_none_or(|p| step.applies(p)))
 }
 
+/// Whether a pass is tied to its base commit: some comparison step of the recipe has not
+/// opted in to a comparison of trees (hgl-ai#2932).
+fn binds_base_commit(
+    recipe: &hgl_ai_build_client::Recipe,
+    platform: Option<hgl_ai_proto::build::Platform>,
+) -> bool {
+    recipe.steps.iter().any(|step| {
+        step.requires_base()
+            && !step.compares_base_tree()
+            && platform.is_none_or(|p| step.applies(p))
+    })
+}
+
 async fn tree_verdicts(
     bus: &Bus,
     trees: &LandingTrees,
@@ -818,22 +831,69 @@ async fn tree_verdicts(
         let platform = verdict_platform(w.name);
         if stored
             .as_ref()
-            .is_none_or(|r| requires_base(&r.recipe, platform))
+            .is_none_or(|r| binds_base_commit(&r.recipe, platform))
         {
-            // The step compared the merged tree with its base's tree: a projected base and
+            found.retain(|(_, v)| !across_bases(v));
+        } else if stored.is_some_and(|r| requires_base(&r.recipe, platform)) {
+            // The steps compared the merged tree with its base's tree: a projected base and
             // the main that landed are the same comparison when both trees are the same
-            // (hgl-ai#2932). A base tree that is absent on either side, or a recipe that
-            // cannot be read, proves nothing.
-            let recorded = |v: &VerdictValue| across_bases(v) && v.base_tree.is_some();
-            let base = if stored.is_some() && found.iter().any(|(_, v)| recorded(v)) {
-                trees.base_tree(w.main).await
-            } else {
-                None
-            };
-            found.retain(|(_, v)| !across_bases(v) || (base.is_some() && v.base_tree == base));
+            // (hgl-ai#2932). The builder's completion must prove both.
+            let mut kept = Vec::new();
+            for (raw, v) in found {
+                if across_bases(&v) {
+                    let key = verdict_key(w.repo, w.pr, w.name, &v.head, &v.main, w.recipe);
+                    if v.base_tree.is_none()
+                        || v.base_tree != trees.base_tree(w.main).await
+                        || !store::rerun::verified_comparison(bus, &key, &v)
+                            .await
+                            .map_err(store_err)?
+                    {
+                        continue;
+                    }
+                }
+                kept.push((raw, v));
+            }
+            found = kept;
         }
     }
     Ok(found)
+}
+
+/// The builds whose pass on another base the gate accepts for verdict `name` of `head` on
+/// `main`, which land `tree`: none where a failure of that tree vetoes. A Land citation of
+/// a projected pass covers a required verdict only from here (hgl-ai#2932).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn projected_passes(
+    bus: &Bus,
+    trees: &LandingTrees,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+    recipe: u64,
+    tree: &str,
+    cut: &crate::gate::release::Cut,
+) -> Result<Vec<VerdictValue>> {
+    let w = Want {
+        forge: None,
+        repo,
+        pr,
+        name,
+        head,
+        main,
+        recipe,
+    };
+    let mut found = tree_verdicts(bus, trees, &w, true).await?;
+    passes_held(&mut found, cut);
+    if reuse(&found, tree).is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(found
+        .into_iter()
+        .map(|(_, v)| v)
+        .filter(|v| v.main != main && v.tree.as_deref() == Some(tree))
+        .collect())
 }
 
 /// A release cut reuses only a pass that shows the release steps passed (hgl-ai#2441): a
@@ -2526,66 +2586,6 @@ mod live_tests {
                 Some(VerdictState::Pass(_))
             ));
         }
-    }
-
-    /// hgl-ai#2932: a comparison step read the merged tree and its base's. The pass covers
-    /// another base commit when both trees are equal, and only on recorded evidence.
-    #[tokio::test]
-    async fn a_base_comparison_is_reused_across_commits_of_one_base_tree() {
-        let hub = crate::live_tests::hub().unwrap();
-        let bus = crate::live_tests::bus(&hub).await;
-        let (head, b1, b2, tree) = (
-            "1".repeat(40),
-            "2".repeat(40),
-            "3".repeat(40),
-            "4".repeat(40),
-        );
-        let (base, moved) = ("6".repeat(40), "7".repeat(40));
-        let text = "repo = 'demo'\n[[step]]\nname = 'guard'\nrun = 'true'\nenv = { HGL_AI_REQUIRES_BASE = '1' }\n";
-        let (repo, recipe) = store::recipe_put(&bus, text, None).await.unwrap();
-        let want = Want {
-            forge: None,
-            repo: &repo,
-            pr: 7,
-            name: "linux",
-            head: &head,
-            main: &b2,
-            recipe,
-        };
-        let trees = |of_b2: Option<&String>| {
-            let trees = LandingTrees::local(String::new());
-            trees.remember(&head, &b2, Some(tree.clone()));
-            trees.remember_base(&b2, of_b2.cloned());
-            trees
-        };
-        let key = Want { main: &b1, ..want }.key();
-        for (recorded, live, reusable) in [
-            (Some(&base), Some(&base), true),
-            (Some(&base), Some(&moved), false),
-            (None, Some(&base), false),
-            (Some(&base), None, false),
-            (None, None, false),
-        ] {
-            let token = recorded.map_or(String::new(), |t| format!(" base-tree={t}"));
-            let pass = format!("{head} {b1} pass build1 lab1 r{recipe} tree={tree}{token}");
-            bus.verdict_put(&key, &pass).await.unwrap();
-            let found = same_tree(&bus, &trees(live), &want).await.unwrap();
-            assert_eq!(
-                found,
-                reusable.then_some(VerdictState::Pass(pass)),
-                "{recorded:?} {live:?}"
-            );
-        }
-        // A failure of the merged tree vetoes, whatever its own base's tree.
-        let pass = format!("{head} {b1} pass build1 lab1 r{recipe} tree={tree} base-tree={base}");
-        bus.verdict_put(&key, &pass).await.unwrap();
-        let trees = trees(Some(&base));
-        assert!(same_tree(&bus, &trees, &want).await.unwrap().is_some());
-        let b3 = "5".repeat(40);
-        let fail = format!("{head} {b3} fail build2 lab1 r{recipe} tree={tree} base-tree={moved}");
-        let failed = Want { main: &b3, ..want }.key();
-        bus.verdict_put(&failed, &fail).await.unwrap();
-        assert_eq!(same_tree(&bus, &trees, &want).await.unwrap(), None);
     }
 }
 
