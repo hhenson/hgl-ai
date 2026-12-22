@@ -1904,7 +1904,10 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
             .map(|s| s.name.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(names(&std, Platform::Linux), ["compiler", "tests-cpp"]);
+    assert_eq!(
+        names(&std, Platform::Linux),
+        ["compiler", "tests-cpp", "native-cpp"]
+    );
     assert!(names(&std, Platform::Macos).is_empty());
     assert!(names(&std, Platform::Windows).is_empty());
 
@@ -1926,10 +1929,33 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
 
     assert!(selected(&std, Platform::Linux, &["README.md"]).is_empty());
     assert!(selected(&std, Platform::Linux, &["spec/modules.md"]).is_empty());
-    // hgl-ai#1742: a path no step and no inert pattern names runs every step.
+    // hgl_std#45: native sources build with the library's HGL tests and run
+    // their own C++ tests, which need only a C++ compiler.
+    let native = step_of(&std, "native-cpp");
+    let run = native.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("source=native/hgraph/std/line_reader.cpp\n")
+            && run.contains("test=tests/native/hgraph/std/line_reader_test.cpp\n")
+            && run.contains("g++-15 -std=c++20 ")
+            && run.contains("\n\"$HGL_AI_BUILD_DIR/line_reader_test\"\n"),
+        "{run}"
+    );
+    assert_eq!(native.needs(), [Need::Tool("g++-15".into())]);
     assert_eq!(
-        selected(&std, Platform::Linux, &["native/std/stream.cpp"]),
-        ["compiler", "tests-cpp"]
+        selected(
+            &std,
+            Platform::Linux,
+            &["native/hgraph/std/line_reader.cpp"]
+        ),
+        ["compiler", "tests-cpp", "native-cpp"]
+    );
+    assert_eq!(
+        selected(
+            &std,
+            Platform::Linux,
+            &["tests/native/hgraph/std/line_reader_test.cpp"]
+        ),
+        ["native-cpp"]
     );
     assert_eq!(
         selected(&std, Platform::Linux, &["tests/stream.hgl"]),

@@ -83,7 +83,7 @@ sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
 } > "$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
 '''
 platforms = ["linux"]
-paths = ["hgl/**", "tests/**/*.hgl", "recipes/**"]
+paths = ["hgl/**", "native/**", "tests/**/*.hgl", "recipes/**"]
 cargo_group = "compiler"
 memcap_gb = 8
 time = "30m"
@@ -106,7 +106,7 @@ export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 "$hgl" test hgl tests --target hgraph
 '''
 platforms = ["linux"]
-paths = ["hgl/**", "tests/**/*.hgl", "recipes/**"]
+paths = ["hgl/**", "native/**", "tests/**/*.hgl", "recipes/**"]
 # hgl-ai#1722: one CMake job at a time.
 env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "1", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "tests-cpp"
@@ -114,3 +114,27 @@ memcap_gb = 16
 time = "40m"
 parser = "hgl-test"
 needs = ["step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
+
+# hgl_std#45: the hand-written C++ under native/ that needs no hgraph header has
+# tests of its own, built with the C++ compiler alone. A tree with neither the
+# line reader nor its test has nothing to run.
+[[step]]
+name = "native-cpp"
+run = '''
+set -eu
+source=native/hgraph/std/line_reader.cpp
+test=tests/native/hgraph/std/line_reader_test.cpp
+if [ ! -e "$source" ] && [ ! -e "$test" ]; then
+  echo "native-cpp: no line reader in this tree"
+  exit 0
+fi
+g++-15 -std=c++20 -Wall -Wextra -Werror -I native/hgraph "$source" "$test" -o "$HGL_AI_BUILD_DIR/line_reader_test"
+"$HGL_AI_BUILD_DIR/line_reader_test"
+'''
+platforms = ["linux"]
+paths = ["native/**", "tests/native/**", "recipes/**"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+patterns = { error = ['^.+:\d+:\d+: (fatal )?error: .+$', '^.+:\d+: \w+: failed: .+$'] }
+needs = ["tool:g++-15"]
