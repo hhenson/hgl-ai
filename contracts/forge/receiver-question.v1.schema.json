@@ -18,11 +18,24 @@
           "pattern": "^[1-9][0-9]{0,18}$"
         },
         "hgl-issues": {
-          "description": "With `hgl-pr`: the issues in the same repository whose labels or state the landing rests on, separated by commas. Absent or empty: none.",
+          "description": "Only with `hgl-pr`: the issues in the same repository whose labels or state the landing rests on, separated by commas. Absent or empty: none.",
           "type": "string",
           "pattern": "^([1-9][0-9]{0,18}(,[1-9][0-9]{0,18})*)?$"
         }
-      }
+      },
+      "oneOf": [
+        {
+          "description": "About a pull request, with or without issues.",
+          "required": ["hgl-pr"]
+        },
+        {
+          "description": "The identity alone: no pull request, so no issues either (an empty enum admits no value).",
+          "properties": {
+            "hgl-pr": {"enum": []},
+            "hgl-issues": {"enum": []}
+          }
+        }
+      ]
     }
   },
   "required": ["ref"]
