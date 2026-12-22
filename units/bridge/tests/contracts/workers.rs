@@ -4,6 +4,9 @@ use super::*;
 use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
 
+#[path = "settling.rs"]
+mod settling;
+
 const DOC: &str = "doc.bridge.seat.worker.impl.demo.12";
 const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.12";
 const THREAD: &str = "doc.state.thread.demo.12";
@@ -3624,8 +3627,19 @@ async fn an_idle_topic_of_a_moved_desk_stops_no_worker() {
     let work = w.assign("work").await;
     w.beats(2).await;
     assert!(theirs.runs().is_empty());
-    w.amend(PLAYED_HOST, TOPIC, |d| d["asks"] = json!([])).await;
-    w.beats(1).await;
+    // The operator ends it. The desk's host answers, though the topic's
+    // binding names the old one (review 12494 item 5).
+    let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    let body = json!({"wait":{"seat":topic,"task":{"repo":"demo","issue":12},"ask":ASK},
+        "decision":{"action":"end"},"reason":"cancel"});
+    let id = w.h.p.ask("bridge", "run", body).unwrap();
+    w.h.p.hub.until(|_| w.h.p.reply(&id).is_some()).await;
+    let reply = w.h.p.reply(&id).unwrap().body;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let ended = w.h.p.hub.writes();
+    let ended = ended.iter().rfind(|x| x.name == TOPIC).unwrap();
+    assert_eq!(ended.writer, "bridge.second");
+    assert_eq!(ended.value["asks"], json!([]));
     w.h.ack(&work).await;
     assert_eq!(notes_of(&theirs.runs()), [json!("work")]);
     let topic = w.h.doc(TOPIC).await;

@@ -71,14 +71,20 @@ impl Handler {
     }
 
     /// Nothing goes out for a turn that the document no longer shows, as
-    /// after a bind wrote it over. A control seat's lease is fenced by the
-    /// revision of each of its own writes.
+    /// after a bind wrote it over, nor for one that has not prepared. A
+    /// control seat's lease is fenced by the revision of each of its own
+    /// writes.
     async fn current(&self) -> Result<()> {
         if !seat::is_bound(&self.cfg.name) {
             return Ok(());
         }
         let doc = self.bus.record(&self.doc).await?;
-        ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+        self.may_send(&doc.value["turn"])
+    }
+
+    fn may_send(&self, turn: &Value) -> Result<()> {
+        ensure!(turn["id"] == self.turn, "turn ended");
+        ensure!(self.prepared_turn(turn), "the turn has not prepared");
         Ok(())
     }
 
@@ -156,7 +162,7 @@ impl Handler {
     async fn publish(&self, draft: Draft, to: Option<kit::hub::Seat>) -> Result<()> {
         let _turn = if seat::is_bound(&self.cfg.name) {
             let doc = self.bus.record(&self.doc).await?;
-            ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+            self.may_send(&doc.value["turn"])?;
             Some(doc)
         } else {
             None
@@ -377,6 +383,16 @@ impl Handler {
             }
             _ => None,
         };
+        if ask.is_some() && matches!(seat, kit::hub::Seat::Topic { .. }) {
+            // Its answer names the ask's task, and a topic takes no note of
+            // another: the ask would never end.
+            let own = seat::task(&seat);
+            ensure!(
+                about.repo.as_ref().is_none_or(|r| own["repo"] == **r)
+                    && about.issue.is_none_or(|i| own["issue"] == i),
+                "another task"
+            );
+        }
         self.bus.check(&format!("{kind}.v{v}"), &body)?;
         let row = if let Some(ask) = ask {
             let key = if ask == "question" {
@@ -600,6 +616,7 @@ mod tests {
 #[cfg(test)]
 mod relay_tests {
     use super::*;
+    use futures::FutureExt;
     use kit::hub::memory::MemoryHub;
     use kit::testing::player::{Player, UnitToml};
     use std::path::Path;
@@ -732,6 +749,81 @@ mod relay_tests {
         let refused = handler.send(&request).await.unwrap_err();
         assert_eq!(refused.to_string(), "turn ended");
         assert!(p.hub.stored().is_empty());
+    }
+
+    /// The relay is open before the turn has prepared: it reads, and sends
+    /// nothing (review 12494 item 9).
+    #[tokio::test(start_paused = true)]
+    async fn a_bound_turn_sends_nothing_before_its_preparation_is_saved() {
+        let (p, handler) = bound_relay().await;
+        let (examples, _) = p.contracts.examples("req.forge.write.v1").unwrap();
+        let request = json!({"kind":"req.forge.write","about":{"repo":"demo","issue":12},
+            "body":examples[0].value["body"]});
+        let refused = handler.send(&request).await.unwrap_err();
+        assert_eq!(refused.to_string(), "the turn has not prepared");
+        assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
+        let key = seat::document("worker.debug.demo.12");
+        let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        let mut next = live.value;
+        next["turn"]["prepared"] = json!({});
+        let hub = &handler.bus.hub;
+        hub.doc_update(&key, next, live.revision).await.unwrap();
+        // Prepared, it goes and waits for its reply.
+        assert!(handler.send(&request).now_or_never().is_none());
+    }
+
+    /// Topic 12 may ask nothing about task 13: the answer would be 13's, and
+    /// the wait here would never end (review 12494 item 8).
+    #[tokio::test(start_paused = true)]
+    async fn a_topic_asks_for_runs_of_its_own_task_only() {
+        let (p, mut handler) = bound_relay().await;
+        let name = "topic.desk.demo.12";
+        let key = seat::document(name);
+        handler.cfg.name = name.into();
+        handler.cfg.role = "designer".into();
+        let turn = "20261219T120000Z-one-desk-demo-12-1";
+        (handler.turn, handler.job) = (turn.into(), turn.into());
+        let host = kit::testing::player::PLAYED_HOST;
+        let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":host,"step":"s","request":"r"}],
+            "turn":{"id":turn,"end_id":"t1-end","notes":["one"],"prepared":{},
+                "started_at":"20261219T120000Z","binding":1}});
+        handler
+            .bus
+            .hub
+            .doc_create(&key, value.clone())
+            .await
+            .unwrap();
+        handler.doc.lock().await.name = key.clone();
+        let asks = |issue: u64| {
+            let about = json!({"repo":"demo","issue":issue});
+            [
+                json!({"kind":"req.builder.run","about":about,"body":{"id":"20261219-085000-4c2a19",
+                    "repo":"demo","issue":issue,"head":"1".repeat(40),"purpose":"iterate",
+                    "unit":"demo"}}),
+                json!({"kind":"req.tester.run","about":about,"body":{"id":"20261219-085000-4c2a19",
+                    "repo":"demo","kind":"custom","build":"20261219-085000-4c2a19","steps":["unit"]}}),
+                json!({"kind":"evt.roles.asked","about":about,"body":{"ask":"debug",
+                    "run":"20261218-170500-9c2e41","text":"Investigate"}}),
+            ]
+        };
+        for ask in asks(13) {
+            let refused = handler.send(&ask).await.unwrap_err();
+            assert_eq!(refused.to_string(), "another task", "{ask}");
+        }
+        handler.bus.check("doc.bridge.seat.v2", &value).unwrap();
+        let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(live.value, value);
+        assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
+        let [build, test, asked] = asks(12);
+        handler.send(&asked).await.unwrap();
+        assert_eq!(p.hub.stored()[0].subject, "evt.roles.asked");
+        for (n, ask) in [build, test].iter().enumerate() {
+            // Its ask is saved, and it waits for the service's reply.
+            assert!(handler.send(ask).now_or_never().is_none(), "{ask}");
+            let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+            assert_eq!(live.value["asks"].as_array().unwrap().len(), n + 2);
+        }
     }
 
     #[test]
@@ -1624,6 +1716,8 @@ mod relay_tests {
             contracts: PathBuf::new(),
             models: Default::default(),
             adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
         };
         let successor = Bus {
             hub: p.connect("bridge.second"),

@@ -334,18 +334,35 @@ pub(super) async fn journal(bus: &Bus, seat: &str, value: &Value) -> Result<reco
     recovery::read(bus, seat).await
 }
 
+/// The ids of the asks of `value` that `msg` ends. A turn keeps them from its
+/// reservation (`answers`): the hub may let the note go before they are
+/// cleared.
+pub(super) fn settled(value: &Value, msg: &Message) -> Value {
+    bindings::list(value, "asks")
+        .iter()
+        .filter(|a| settles(value, a, msg))
+        .map(|a| a["id"].clone())
+        .collect()
+}
+
 pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
+    let ids = settled(value, msg);
+    clear(value, &ids);
+}
+
+/// End the asks named in `ids`. None are where a turn saved none.
+pub(super) fn clear(value: &mut Value, ids: &Value) {
+    let ids = ids.as_array().map_or(&[][..], Vec::as_slice);
     // Recovery can repeat admission after this turn has sent its own asks.
     let turn = value["turn"]["id"].clone();
-    let ends: Vec<bool> = bindings::list(value, "asks")
-        .iter()
-        .map(|a| (!turn.is_string() || a["turn"] != turn) && settles(value, a, msg))
-        .collect();
     let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) else {
         return;
     };
-    let mut ends = ends.into_iter();
-    let cleared: Vec<_> = asks.extract_if(.., |_| ends.next().unwrap()).collect();
+    let cleared: Vec<_> = asks
+        .extract_if(.., |a| {
+            (!turn.is_string() || a["turn"] != turn) && ids.contains(&a["id"])
+        })
+        .collect();
     // The original sender may still be offline when the task closes.
     // Retire its ask draft in the same revision, leaving withdrawals intact.
     if !cleared.is_empty()
@@ -553,9 +570,11 @@ impl SeatRt {
                 Some(topic) => bound::turn_event(&topic.lock().await.value["turn"]),
                 None => record.value["turn"].clone(),
             };
-            // Retry receipts are private to the relay.
+            // Retry receipts are private to the relay, and the asks that the
+            // turn's note ended to recovery.
             if let Some(turn) = body["turn"].as_object_mut() {
                 turn.remove("question_receipts");
+                turn.remove("answers");
             }
             "busy"
         } else if self.retiring {
@@ -666,6 +685,7 @@ impl SeatRt {
         let before = doc.value.clone();
         let mut next = before.clone();
         next["turn"] = job.turn.clone();
+        next["turn"]["answers"] = settled(&before, msg);
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         // A rule changed during admission. Process it in watch order.
@@ -759,6 +779,8 @@ mod tests {
             contracts: "../../contracts".into(),
             models: Default::default(),
             adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
         };
         let p = kit::testing::player::Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let old = p.connect("bridge.first");

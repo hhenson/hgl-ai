@@ -7,6 +7,12 @@ Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748
 It names `host`, the `roles` program, `data_dir` for the local seat lock
 and activity, and the `contracts` directory for schema checks. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
+`[bridge.tuning]` sets the slice 2 figures, none of them 0:
+`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10) and
+`late_note_s` (30). The file is read again at each beat of 30 s, so a change
+needs no restart. A file that does not parse, or a value that is not valid,
+leaves the last good ones in force. The health check `settings` shows those,
+and why the file's are not taken.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
@@ -38,19 +44,25 @@ read, and every write is guarded by its revision.
   through its deciding write, so an ask is seen there or written after it.
   The topics are those that the seats served here list, tracked or not, and
   an idle one counts as it is though its desk moved.
-  A worker's own wait holds its recovery and the tree until its answer or its
-  task's closure is here. The ask goes only at that note's guarded admission,
-  so other notes wait behind it, also after a restart. An ask that names no
-  task is of its worker's.
+  A worker's own waits hold its recovery, its notes and the tree until the
+  answer of each or its task's closure is here: one answered build starts no
+  turn under another. An ask goes only at its note's guarded admission, so
+  other notes wait behind it, also after a restart. The turn's reservation
+  saves the ids of the asks that its note ends (`answers`), so a restart or a
+  bind ends them though the hub let the note go. An ask that names no task is
+  of its worker's. An end or a done that is not published yet keeps the tree
+  for round ends alone, as the debt did.
   A worker's durable has one name, but the kit scopes it to the bridge's
   identity, so the next host is given the retained notes again. The note's
   document decides: a note with an end is acknowledged and not run, once a
   fresh read shows that end published. Each host settles its own copy, also
-  one whose binding is void and released.
+  one whose binding is void and released, and holds it through a failed read.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
   next beat. The adaptor is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
   document and session. The topic follows the seat's row at its next note.
+  An end-wait for it goes to the host that serves its desk, whatever host the
+  topic's binding still names. It asks for runs of its own task only.
   Without a last turn the clearing drops the ending note. A topic's close
   that ended busy or was cut short runs again under the seat's lease, unless
   the seat or the topic is held; the topic takes no other note until it
@@ -81,9 +93,11 @@ The bridge guesses no head.
 
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
-write nothing, and it owes nothing. One that says it acted all the same is a
-crash. A turn whose private fields are lost is recovered from its published
-start. A writer's end claims that the forge has an unmoved head only where a
+write nothing, and it owes nothing. One that says it acted all the same, by
+its messages alone too, is a crash, and none of its messages goes. Its relay
+sends nothing before the preparation is saved. A result of a model that the
+turn prepared not to run is a crash that proves no binding. A turn whose
+private fields are lost is recovered from its published start. A writer's end claims that the forge has an unmoved head only where a
 round end, a done or the carried head shows it; else it owes that head, also
 when a bind displaced it. An owing end states the head committed for it, and
 none where the commit itself was refused. The debt of a turn that states no
@@ -93,17 +107,24 @@ State sets that start aside and takes the end.
 
 The bridge runs alone the newest owed round end that no
 run took up. If the forge refuses it again, the next note's turn takes it
-up, with the refusal and the committed head. The first head that roles names
+up, with the refusal and the committed head. A turn that takes up a writer's
+debt, also a Ready pass, prepares only with its checkpoint, and a pushed one
+has its handoff at the pushed head. Where the forge refuses every path that is
+left, the checkpoint is at the debt's own start with no commit: the debt stays
+owed there until a push covers it. The first head that roles names
 `committed` is the debt's checkpoint, though its list of commits is empty: a
-later refusal never moves it, and only a push of that head pays it. A push
+later refusal never moves it, and only a push of that head pays it. A result
+that names another head changes nothing. A push
 also pays the committed debts before it, each at its own head: those of its
 host, and those that a pushed writer's start stands on, whatever host owes
-them. An ended or closing task's debt is tried again each hour, and the
+them. The first writer of a carried task states its `carried` and `wrote`,
+also where a later bind did not repeat them. An ended or closing task's debt is
+tried again each hour, and the
 clearing waits for it. A closing note waits while its host owes work. A
 closing turn that ended busy, or that a restart cut short, runs again after
 30 s on a free tree, with the note it kept, and the task ends with the one
-that ran. A close whose notes did not all go, whose command gave no
-result, or that a bind displaced runs again; each note keeps an id per
+that ran. A close whose notes did not all go, whose result shows no action,
+or that a bind displaced runs again; each note keeps an id per
 close and place, so none goes twice. Work that `--over` left behind stays owed on its
 host and keeps the tree there. A restart that cut a turn short runs the
 turn's round end alone first, then states the turn failed.
@@ -125,7 +146,7 @@ checked again. A restart drain answers stopped once each worker here is over, ca
 run nothing, or has stated held.
 
 Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
-`first`, `notice`, `closing_note`, `prepared` (what roles said, whole),
+`first`, `notice`, `closing_note`, `answers`, `prepared` (what roles said, whole),
 `proved` (the forge has its start head) and `retained` (its start was found
 published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is

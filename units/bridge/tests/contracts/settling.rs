@@ -1,0 +1,608 @@
+//! What a worker's note, its asks and its debts come to through a fault, a
+//! restart or a bind (review 12494).
+use super::*;
+use hgl_ai_kit::hub::{self, NoteInbox, Revision, Revisions, SendReceipt};
+use hgl_ai_kit::{Deliveries, Doc, Hub, HubError, Time};
+use std::sync::{Arc, Mutex};
+
+const OTHER: &str = "req-0205-aaaa";
+
+/// One bridge's connection that loses reads: the memory hub cuts writes only.
+struct Lossy {
+    hub: Arc<dyn Hub>,
+    /// The hub let these messages go.
+    gone: Vec<&'static str>,
+    /// The read of a document that fails, after some more of it.
+    read: Mutex<Option<(String, usize)>>,
+}
+
+impl Lossy {
+    fn new(w: &W, host: &str, gone: Vec<&'static str>) -> Arc<Self> {
+        Arc::new(Self {
+            hub: Arc::new(w.h.p.hub.connect(&format!("bridge.{host}"))),
+            gone,
+            read: Default::default(),
+        })
+    }
+    fn lose(&self, name: &str, after: usize) {
+        *self.read.lock().unwrap() = Some((name.into(), after));
+    }
+    fn lost(&self) -> bool {
+        self.read.lock().unwrap().is_none()
+    }
+}
+
+#[async_trait::async_trait]
+impl Hub for Lossy {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    async fn pass(&self, request: &Message, host: &str) -> hub::Result<SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+    async fn publish(&self, event: Draft) -> hub::Result<SendReceipt> {
+        self.hub.publish(event).await
+    }
+    async fn send_note(&self, seat: &str, note: Draft) -> hub::Result<SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> hub::Result<SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+    async fn request(&self, request: Draft, until: Time) -> hub::Result<Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn requests(&self, unit: &str) -> hub::Result<Deliveries> {
+        self.hub.requests(unit).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
+        self.hub.answer(request, body).await
+    }
+    async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
+        self.hub.consume(durable, filters).await
+    }
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> hub::Result<NoteInbox> {
+        self.hub.note_inbox(durable, seat).await
+    }
+    async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
+        if self.gone.contains(&id) {
+            return Ok(None);
+        }
+        self.hub.fetch(id).await
+    }
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+    async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
+        let fails = {
+            let mut read = self.read.lock().unwrap();
+            match &mut *read {
+                Some((lost, 0)) if lost == name => {
+                    *read = None;
+                    true
+                }
+                Some((lost, after)) if lost == name => {
+                    *after -= 1;
+                    false
+                }
+                _ => false,
+            }
+        };
+        if fails {
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: format!("a lost read of {name}"),
+            });
+        }
+        self.hub.doc_get(name).await
+    }
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> hub::Result<Option<Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+    async fn doc_create(&self, name: &str, value: Value) -> hub::Result<Revision> {
+        self.hub.doc_create(name, value).await
+    }
+    async fn doc_update(&self, name: &str, value: Value, at: Revision) -> hub::Result<Revision> {
+        self.hub.doc_update(name, value, at).await
+    }
+    async fn doc_delete(&self, name: &str, at: Revision) -> hub::Result<()> {
+        self.hub.doc_delete(name, at).await
+    }
+    async fn doc_watch(&self, name: &str) -> hub::Result<Revisions> {
+        self.hub.doc_watch(name).await
+    }
+    async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
+        self.hub.doc_keys(prefix).await
+    }
+}
+
+impl W {
+    async fn start_on(&self, hub: Arc<Lossy>, opts: Options) -> Running {
+        Bridge::start(hub, opts, self.h.p.clock.now())
+            .await
+            .unwrap()
+    }
+
+    /// The other host's bridge, on a connection that loses reads.
+    async fn second_on(&self, gone: Vec<&'static str>) -> (Running, Script) {
+        let mut opts = self.h.opts.clone();
+        opts.host = "second".into();
+        opts.data_dir.push("second");
+        let head = self.h.opts.data_dir.join("head");
+        let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
+        opts.roles = roles.program();
+        let hub = Lossy::new(self, "second", gone);
+        (self.start_on(hub, opts).await, roles)
+    }
+
+    /// Wait until a note is queued at its worker.
+    async fn taken(&self, note: &str) {
+        self.h
+            .p
+            .hub
+            .until(|hub| {
+                messages(hub, "evt.bridge.note")
+                    .iter()
+                    .any(|e| e.body["note"] == note && e.body["state"] == "taken")
+            })
+            .await;
+    }
+
+    fn layers(&self) -> Vec<Value> {
+        let stored = self.h.p.hub.stored().into_iter();
+        stored
+            .filter_map(|s| s.decode().ok())
+            .filter(|m| m.env.kind == "note.distil")
+            .map(|m| m.body["layer"].clone())
+            .collect()
+    }
+}
+
+fn layer(name: &str) -> Value {
+    let path = format!("roles/note.distil.v1.examples/ok/{name}.json");
+    let example: Value =
+        serde_json::from_slice(&std::fs::read(contracts().join(path)).unwrap()).unwrap();
+    json!({"kind":"note.distil","to":{"kind":"control","name":"desk"},"body":example["body"]})
+}
+
+/// Two builds of one idle implementor: the answer of one starts no turn that
+/// changes the tree under the other. Both answered, each has its turn, and
+/// the work queued before them comes last (item 1).
+#[tokio::test(start_paused = true)]
+async fn a_worker_runs_only_once_every_build_it_awaits_is_answered() {
+    let mut w = W::new().await;
+    w.roles.answers(wrote(H1));
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.amend(PLAYED_HOST, DOC, |d| {
+        d["asks"] = json!([build(ASK), build(OTHER)])
+    })
+    .await;
+    let work = w.assign("work").await;
+    let one = w.built(&worker("impl"), "one", ASK).await;
+    w.taken("one").await;
+    // Loop steps past the one that took it.
+    w.bind("impl", 1).await;
+    w.beats(2).await;
+    assert!(w.roles.runs().is_empty());
+    let doc = w.h.doc(DOC).await;
+    assert!(doc.get("turn").is_none());
+    assert_eq!(doc["asks"].as_array().unwrap().len(), 2);
+    let two = w.built(&worker("impl"), "two", OTHER).await;
+    for place in [&one, &two, &work] {
+        w.h.ack(place).await;
+    }
+    assert_eq!(
+        notes_of(&w.roles.runs()),
+        [json!("one"), json!("two"), json!("work")]
+    );
+    assert_eq!(w.h.doc(DOC).await["asks"], json!([]));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The bridge stops between the end of the answer's note and the write that
+/// ends its ask, and the hub lets the note go. The turn's reservation says
+/// what it answered, to a restart and to a bind over it (item 2).
+#[tokio::test(start_paused = true)]
+async fn an_ask_ends_with_its_admitted_answer_though_the_note_is_gone() {
+    for displaced in [false, true] {
+        let mut w = W::new().await;
+        w.roles.answers(quiet());
+        let running = w.start().await;
+        w.bind("impl", 1).await;
+        w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))
+            .await;
+        let starts = w.h.p.hub.gate(&format!("put:{DOC}"));
+        w.built(&worker("impl"), "built", ASK).await;
+        starts.reached().await;
+        let settles = w.h.p.hub.gate(&format!("put:{DOC}"));
+        starts.open();
+        settles.reached().await;
+        running.stop().await.unwrap();
+        settles.open();
+        let doc = w.h.doc(DOC).await;
+        assert_eq!(doc["turn"]["answers"], json!([ASK]));
+        assert_eq!(doc["asks"][0]["id"], ASK);
+        let (running, theirs) = if displaced {
+            let (second, theirs) = w.second_on(vec!["built"]).await;
+            let mut over = there("impl", 2);
+            over["over"] = json!(true);
+            let reply = w.ask(over).await;
+            assert_eq!(reply["state"], "done", "{reply}");
+            (second, Some(theirs))
+        } else {
+            let hub = Lossy::new(&w, PLAYED_HOST, vec!["built"]);
+            (w.start_on(hub, w.h.opts.clone()).await, None)
+        };
+        let doc = w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+        assert_eq!(doc["asks"], json!([]), "displaced: {displaced}");
+        // Nothing holds the tree: the next work runs.
+        let next = w.assign("next").await;
+        w.h.ack(&next).await;
+        let runs = theirs.as_ref().unwrap_or(&w.roles).runs();
+        assert_eq!(notes_of(&runs), [json!("next")]);
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
+/// The forge refuses every path that a writer left: its round end commits
+/// nothing, and the head that the repair starts at is the one the forge had
+/// before. The repair is accepted, the debt stays owed there, and the
+/// repair's push covers it (item 3).
+#[tokio::test(start_paused = true)]
+async fn a_repair_of_refused_paths_alone_starts_at_the_head_before_them() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    let left = json!({"head":"START_HEAD","pushed":false,"refusal":"hook declined","commits":[]});
+    w.roles.answer(
+        2,
+        failed(json!({"round_end":left,
+            "run":{"session":"model-a-[impl-demo#12]","result_ok":true}})),
+    );
+    let mut alone = left.clone();
+    alone["turn"] = json!("OWED_ID");
+    alone["head"] = json!(H1);
+    w.roles.answer(3, failed(json!({"owed_end":alone})));
+    let mut repair = wrote(H2);
+    repair["owed_end"] = paid(H1, false);
+    repair["owed_end"]["commits"] = json!([]);
+    w.roles.answer(4, repair);
+    w.roles.hold(4);
+    w.assign("owing").await;
+    w.until(DOC, |d| d["turns"][2]["published"] == true).await;
+    let next = w.assign("repair").await;
+    let doc = w.until(DOC, |d| d["turn"]["prepared"].is_object()).await;
+    let owing = &doc["turns"][1];
+    assert_eq!(owing["body"]["start_head"], H1);
+    assert!(owing["owed"].is_object() && owing["owed"].get("done").is_none());
+    // That the forge has the head is no word on the paths left in the tree.
+    assert_eq!(doc["turn"]["proved"], false);
+    assert_eq!(doc["turn"]["start"]["start_head"], H1);
+    assert!(w.turns("round-end-done").is_empty());
+    let turn = doc["turn"]["id"].clone();
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.turn")
+                .iter()
+                .any(|t| t.body["id"] == turn)
+        })
+        .await;
+    assert!(w.roles.reply(4)["accepted"].is_object());
+    w.end_turn(&turn).await;
+    w.h.ack(&next).await;
+    let done = w.turns("round-end-done");
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].body["from_turn"], owing["id"]);
+    assert_eq!(done[0].body["end_head"], H1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A close that fails before it acts, its preparation's exchange lost on
+/// either side of the save, has not closed. It runs again with the handoff
+/// kept, and each layer goes once (item 4).
+#[tokio::test(start_paused = true)]
+async fn a_close_that_fails_before_it_acts_runs_again() {
+    for saved in [false, true] {
+        let mut w = W::new().await;
+        let running = w.start().await;
+        w.bind("impl", 1).await;
+        let first = w.assign("first").await;
+        w.h.ack(&first).await;
+        w.roles
+            .answers(json!({"outcome":"clean","place_removed":true,
+                "messages":[layer("project"),layer("role")]}));
+        if saved {
+            w.h.p.hub.cut("evt.bridge.turn", 0);
+        } else {
+            // The start's write goes, and the save's does not.
+            w.h.p.hub.cut(DOC, 1);
+        }
+        let landed = w
+            .note("impl", "landed", "note.landed", json!({"text":"Landed"}))
+            .await;
+        w.h.ack(&landed).await;
+        let doc = w.until(DOC, |d| d["closing"].is_object()).await;
+        let end = &doc["turns"][1];
+        assert_eq!(end["body"]["ending"]["kind"], "start-failed", "{end:#}");
+        assert_eq!(end["prepared"] == true, saved, "{end:#}");
+        assert!(w.roles.reply(2)["error"].is_string());
+        assert!(doc.get("ended").is_none() && doc["handoff"].is_object());
+        assert_eq!(w.h.doc(HANDOFF).await["role"]["head"], H1);
+        assert!(w.layers().is_empty());
+        w.beats(1).await;
+        w.until(DOC, |d| d.get("cleared_by").is_some()).await;
+        assert_eq!(w.layers(), [json!("project"), json!("role")]);
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
+/// A displaced note's copy at the old host is acknowledged whichever read of
+/// the seat fails there while its command is out (item 6).
+#[tokio::test(start_paused = true)]
+async fn a_displaced_note_is_acknowledged_by_both_hosts_through_a_lost_look_at_its_end() {
+    displaced_through_each_lost_read(DOC, true).await;
+}
+
+/// The same while its start is under way, after the note's end is written.
+#[tokio::test(start_paused = true)]
+async fn a_displaced_note_is_acknowledged_by_both_hosts_through_a_lost_look_at_its_start() {
+    displaced_through_each_lost_read(DOC, false).await;
+}
+
+/// The same where the read of the note's own document fails.
+#[tokio::test(start_paused = true)]
+async fn a_displaced_note_is_acknowledged_by_both_hosts_through_a_lost_look_at_the_note() {
+    displaced_through_each_lost_read("doc.bridge.note.moved", false).await;
+}
+
+/// Lose the old host's first read of `name` after the bind, then in a new
+/// run its second, until a run has no such read left.
+async fn displaced_through_each_lost_read(name: &str, runs: bool) {
+    for after in 0.. {
+        let mut w = W::new().await;
+        w.roles.answers(quiet());
+        let hub = Lossy::new(&w, PLAYED_HOST, vec![]);
+        let running = w.start_on(hub.clone(), w.h.opts.clone()).await;
+        let (second, _theirs) = w.second().await;
+        w.bind("impl", 1).await;
+        let mut over = there("impl", 2);
+        over["over"] = json!(true);
+        // Its command is out, or its start is held at the write that ends
+        // its ask, after the note's end.
+        w.roles.hold(1);
+        w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))
+            .await;
+        let writes = [(); 2].map(|()| w.h.p.hub.gate(&format!("put:{DOC}")));
+        let place = w.built(&worker("impl"), "moved", ASK).await;
+        writes[0].reached().await;
+        writes[0].open();
+        writes[1].reached().await;
+        if runs {
+            writes[1].open();
+            w.until(DOC, |d| d["turn"]["prepared"].is_object()).await;
+        }
+        hub.lose(name, after);
+        let reply = w.ask(over).await;
+        assert_eq!(reply["state"], "done", "{reply}");
+        writes[1].open();
+        w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+        w.beats(3).await;
+        w.acked_by(&place, 2).await;
+        running.stop().await.unwrap();
+        second.stop().await.unwrap();
+        w.check();
+        if !hub.lost() {
+            assert!(after > 0, "no read of {name} failed");
+            return;
+        }
+    }
+}
+
+/// A debt paid and not yet stated so keeps the tree: another worker starts
+/// only once the done is on the hub, and it is paid once (item 7).
+#[tokio::test(start_paused = true)]
+async fn a_tree_is_kept_until_the_done_of_its_debt_is_out() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.bind("review", 1).await;
+    w.roles.answer(1, refused(H1));
+    w.roles.answer(2, alone(H1));
+    w.roles.answers(quiet());
+    w.roles.hold(2);
+    w.assign("owing").await;
+    let doc = w.until(DOC, |d| d["turn"].get("owed").is_some()).await;
+    let review = w
+        .note("review", "look", "note.review", json!({"text":"look"}))
+        .await;
+    w.taken("look").await;
+    w.h.p.hub.cut("evt.bridge.turn", 0);
+    w.end_turn(&doc["turn"]["id"]).await;
+    w.until(DOC, |d| d["turns"][0]["owed"]["done"]["published"] == false)
+        .await;
+    running.stop().await.unwrap();
+    // The next bridge's first publication of it fails too.
+    w.h.p.hub.cut("evt.bridge.turn", 0);
+    let running = w.start().await;
+    w.taken("look").await;
+    w.bind("review", 1).await;
+    w.bind("review", 1).await;
+    assert!(w.turns("round-end-done").is_empty());
+    assert_eq!(w.roles.runs().len(), 2);
+    let reviewer = w.h.doc("doc.bridge.seat.worker.review.demo.12").await;
+    assert!(reviewer.get("turn").is_none(), "{reviewer:#}");
+    w.beats(1).await;
+    w.h.ack(&review).await;
+    let done = w.turns("round-end-done");
+    assert_eq!(done.len(), 1);
+    let started = w.turns("started").pop().unwrap();
+    assert_eq!(started.body["seat"], json!(worker("review")));
+    assert!(done[0].place.seq < started.place.seq);
+    assert_eq!(
+        notes_of(&w.roles.runs()),
+        [json!("owing"), Value::Null, json!("look")]
+    );
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A result that only holds messages is an effect too: without a preparation
+/// none goes out, an implementor's done or a close's layers, and the close
+/// comes again (item 9).
+#[tokio::test(start_paused = true)]
+async fn messages_alone_of_an_unprepared_turn_are_not_sent() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let mut says = quiet();
+    says["messages"] = json!([{"kind":"evt.roles.done","body":{"text":"done"}}]);
+    w.roles.answer(1, says);
+    w.roles.stops(1);
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    let end = &w.turns("failed")[0].body;
+    assert_eq!(end["error"], "the turn acted without preparing");
+    assert!(w.h.events("evt.roles.done").is_empty());
+    let closes = json!({"outcome":"clean","place_removed":true,"messages":[layer("project")]});
+    w.roles.answers(closes);
+    w.roles.stops(2);
+    let landed = w
+        .note("impl", "landed", "note.landed", json!({"text":"Landed"}))
+        .await;
+    w.h.ack(&landed).await;
+    let doc = w.until(DOC, |d| d["closing"].is_object()).await;
+    assert!(doc.get("ended").is_none());
+    assert!(w.layers().is_empty());
+    w.beats(1).await;
+    w.until(DOC, |d| d.get("cleared_by").is_some()).await;
+    assert_eq!(w.layers(), [json!("project")]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A turn that prepared to run no model and says that one ran is a crash. It
+/// proves no binding and keeps no session (item 9).
+#[tokio::test(start_paused = true)]
+async fn a_model_that_was_not_prepared_proves_no_binding() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let path = contracts().join("roles/note.test.v1.examples/ok/ready-pass.json");
+    let pass: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut ran = with_usage(H1);
+    ran.as_object_mut().unwrap().remove("round_end");
+    w.roles.answer(1, ran);
+    let note = Draft::new("note.test", pass["body"].clone())
+        .id("pass")
+        .about(demo());
+    let tester = w.h.p.connect("tester");
+    let sent = tester.send_note_to(&worker("impl"), note).await.unwrap();
+    w.h.ack(&sent.place).await;
+    assert!(w.roles.reply(1)["accepted"].is_object());
+    let end = &w.turns("failed")[0].body;
+    assert_eq!(
+        end["error"],
+        "the turn ran a model that it had not prepared"
+    );
+    let doc = w.h.doc(DOC).await;
+    assert_eq!(doc["bindings"][0]["proven"], false);
+    assert!(doc["bindings"][0].get("session").is_none());
+    assert!(w.h.events("evt.roles.run").is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The first writer states what the task was carried from, though the bind
+/// that said so never ran a turn and a later one does not repeat it (item 12).
+#[tokio::test(start_paused = true)]
+async fn a_rebind_before_the_first_writer_keeps_what_was_carried() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    let mut carries = here("impl", 1);
+    carries["carried"] = json!(H0);
+    carries["wrote"] = json!(["claude", "kimi"]);
+    assert_eq!(w.ask(carries).await["state"], "done");
+    w.roles.stops(1);
+    w.roles.answer(
+        1,
+        json!({"outcome":"cannot-start","why":"no login","messages":[]}),
+    );
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    w.bind("impl", 2).await;
+    let doc = w.h.doc(DOC).await;
+    assert_eq!(doc["bindings"][0]["void"], true);
+    assert!(doc["bindings"][1].get("carried").is_none());
+    for (note, head) in [("second", H1), ("third", H2)] {
+        w.roles.answers(wrote(head));
+        let place = w.assign(note).await;
+        w.h.ack(&place).await;
+    }
+    let started = w.turns("started");
+    let writers: Vec<_> = started
+        .iter()
+        .filter(|t| t.body["can_write"] == true)
+        .collect();
+    assert_eq!(writers.len(), 2);
+    assert_eq!(writers[0].body["binding"], 2);
+    assert_eq!(writers[0].body["carried"], H0);
+    assert_eq!(writers[0].body["wrote"], json!(["claude", "kimi"]));
+    assert!(writers[1].body.get("carried").is_none() && writers[1].body.get("wrote").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The figures of the host file hold from the next beat, without a restart,
+/// and one that is not valid leaves the last good ones in force.
+#[tokio::test(start_paused = true)]
+async fn a_changed_figure_holds_from_the_next_beat_and_a_bad_one_does_not() {
+    let mut w = W::new().await;
+    let file = w.h.opts.data_dir.join("host.toml");
+    let text = |tuning: &str| {
+        let o = &w.h.opts;
+        format!(
+            "[bridge]\nhost='{}'\nroles='{}'\ndata_dir='{}'\ncontracts='{}'\n\
+            [bridge.adaptors]\ncodex='{}'\n[bridge.tuning]\n{tuning}\n",
+            o.host,
+            o.roles.display(),
+            o.data_dir.display(),
+            o.contracts.display(),
+            w.adaptor.program().display()
+        )
+    };
+    std::fs::write(&file, text("close_again_s=3600")).unwrap();
+    let running = w.start_as(Options::load_from(&file).unwrap()).await;
+    w.bind("impl", 1).await;
+    let busy = json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
+    w.roles.answers(busy);
+    w.note("impl", "landed", "note.landed", json!({"text":"Landed"}))
+        .await;
+    w.until(DOC, |d| d["closing"].is_object()).await;
+    w.beats(3).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    std::fs::write(&file, text("close_again_s=0")).unwrap();
+    w.beats(3).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    w.roles
+        .answers(json!({"outcome":"clean","messages":[],"place_removed":true}));
+    std::fs::write(&file, text("close_again_s=60")).unwrap();
+    w.beats(1).await;
+    w.until(DOC, |d| d.get("cleared_by").is_some()).await;
+    assert_eq!(w.roles.runs().len(), 2);
+    running.stop().await.unwrap();
+    w.check();
+}

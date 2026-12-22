@@ -40,7 +40,12 @@ pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
         } else if doc.value["turn"]["id"] != msg.body["turn"] {
             continue;
         }
-        let Some(host) = bindings::holder(&doc.value) else {
+        let desk = if msg.body.get("wait").is_some() {
+            serving(bus, &doc.value).await?
+        } else {
+            None
+        };
+        let Some(host) = desk.as_deref().or(bindings::holder(&doc.value)) else {
             return Ok(None);
         };
         if bus.hub.identity() == format!("bridge.{host}") {
@@ -55,6 +60,16 @@ pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
         return Ok(Some(serde_json::from_value(answer)?));
     }
     Ok(None)
+}
+
+/// The host that serves the desk of a topic. The binding of an idle one names
+/// the desk's host at its last note, and the desk may have moved since.
+async fn serving(bus: &Bus, value: &Value) -> Result<Option<String>> {
+    let kit::hub::Seat::Topic { name, .. } = serde_json::from_value(value["seat"].clone())? else {
+        return Ok(None);
+    };
+    let desk = bus.hub.doc_get(&seat::document(&name)).await?;
+    Ok(desk.and_then(|d| d.value["serving"].as_str().map(str::to_owned)))
 }
 
 pub(super) async fn exchange(bus: &Bus, key: &str, request: Value, until: Time) -> Result<Value> {
@@ -187,6 +202,8 @@ mod tests {
             contracts: path,
             models: Default::default(),
             adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now())
             .await

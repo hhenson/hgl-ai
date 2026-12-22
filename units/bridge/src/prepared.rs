@@ -66,9 +66,13 @@ fn check(value: &Value, cfg: &SeatConfig, p: &Value) -> std::result::Result<(), 
     }
     let owing = owing(value, turn);
     let Some(cp) = p.get("checkpoint") else {
-        // The debt is settled first: its successor starts at its head.
+        // The debt is settled first: its successor starts at its head, and a
+        // pass that writes nothing speaks of a head that holds it. Only a
+        // probe's own copy is no matter to a reader.
         return match owing {
-            Some(_) if writes => Err("a writer after a debt needs its checkpoint"),
+            Some(o) if writes || o["body"]["can_write"] == true => {
+                Err("a turn after a debt needs its checkpoint")
+            }
             _ => Ok(()),
         };
     };
@@ -85,10 +89,44 @@ fn check(value: &Value, cfg: &SeatConfig, p: &Value) -> std::result::Result<(), 
     if role["turn"] != owing["body"]["id"] {
         return Err("the handoff is another turn's");
     }
-    if cp["pushed"] != true && (role["owed"] != true || role["head"] == *committed) {
+    if cp["pushed"] == true {
+        if role["owed"] == true || role["head"] != *committed {
+            return Err("the handoff is not at the pushed head");
+        }
+    } else if role["owed"] != true || (role["head"] == *committed && !prior(value, owing, cp)) {
         return Err("the handoff names a head that the forge lacks");
     }
     Ok(())
+}
+
+/// Whether an unpushed checkpoint is at the debt's own start: the round end
+/// committed nothing, as where the forge refuses every path that is left, so
+/// the head is the one that the forge had before it. A head that another
+/// open debt committed is not: the forge refused that one. A debt that only
+/// stayed at it, as of a repair before this one, says nothing against it.
+fn prior(value: &Value, owing: &Value, cp: &Value) -> bool {
+    let head = &cp["committed"];
+    list(cp, "commits").is_empty()
+        && owing["body"]["start_head"] == *head
+        && !list(value, "turns").iter().any(|t| {
+            t["id"] != owing["id"]
+                && t["owed"].is_object()
+                && t["owed"].get("done").is_none()
+                && t["body"]["start_head"] != *head
+                && work::pinned(t) == Some(head)
+        })
+}
+
+/// What the task was carried from, for its first writer. A bind after the
+/// one that carried it need not say it again: the newest binding whose
+/// carried head is the start has it, void or not. Where none is, the newest
+/// that carries anything is stated, and the readers see that it differs.
+fn carry<'a>(value: &'a Value, start_head: &Value) -> Option<&'a Value> {
+    let carries = |b: &&Value| b.get("carried").is_some() || b.get("wrote").is_some();
+    let newest = || list(value, "bindings").iter().rev().filter(carries);
+    newest()
+        .find(|b| b["carried"] == *start_head)
+        .or_else(|| newest().next())
 }
 
 /// Whether a record shows that the forge has this head of the task: what a
@@ -156,9 +194,8 @@ fn saved(
         .any(|t| t["body"]["can_write"] == true);
     if writes && first {
         // The readers join a carried task at its first writer.
-        let bound = bindings::in_force(value).context("no binding")?;
         for key in ["carried", "wrote"] {
-            if let Some(value) = bound.get(key) {
+            if let Some(value) = carry(value, &p["start_head"]).and_then(|b| b.get(key)) {
                 start[key] = value.clone();
             }
         }
@@ -236,9 +273,13 @@ impl Handler {
             if let Err(why) = check(&doc.value, &self.cfg, p) {
                 return Ok(error(why));
             }
-            let pushed = p["checkpoint"]["pushed"] == true;
+            // After a debt that is still owed, only a push says that the forge
+            // has what this turn stands on: the refused paths are in its tree.
             let proved = p["writes"] == true
-                && (pushed || forge_has(bus, &self.cfg.name, &doc.value, &p["start_head"]).await?);
+                && match p.get("checkpoint") {
+                    Some(cp) => cp["pushed"] == true,
+                    None => forge_has(bus, &self.cfg.name, &doc.value, &p["start_head"]).await?,
+                };
             // The old handoff is kept before the write that says it is done.
             let mut handoff = None;
             if let Some(cp) = p.get("checkpoint") {
@@ -306,20 +347,45 @@ impl Handler {
         })
     }
 
-    /// Whether the command says that it acted, though its turn never prepared.
-    pub async fn unprepared(&self, result: &Value) -> bool {
-        if !seat::is_bound(&self.cfg.name)
-            || !(result.get("run").is_some() || result["round_end"].is_object())
-        {
-            return false;
+    /// Whether the command says that it did what its turn did not prepare. The
+    /// recovery of a debt alone, its handoff too, prepares nothing.
+    pub async fn beyond(&self, result: &Value) -> Option<Beyond> {
+        let ran = result.get("run").is_some();
+        let acted = ran
+            || result["round_end"].is_object()
+            || result["place_removed"] == true
+            || !list(result, "messages").is_empty();
+        if !seat::is_bound(&self.cfg.name) || !acted {
+            return None;
         }
         let mut doc = self.doc.lock().await;
         if let Err(why) = doc.reload(&self.bus).await {
             tracing::warn!("the document of {} is not read: {why:#}", self.job);
         }
         let turn = &doc.value["turn"];
-        turn["id"] == self.turn && !(self.turn == self.job && work::accepted(turn))
+        if turn["id"] != self.turn {
+            // A bind decided the end: nothing of this result is taken.
+            return None;
+        }
+        if !self.prepared_turn(turn) {
+            return Some(Beyond::Unprepared);
+        }
+        (ran && turn["prepared"]["session"] == "none").then_some(Beyond::Model)
     }
+
+    /// Whether `turn` is this command's own, and its preparation is saved.
+    pub(super) fn prepared_turn(&self, turn: &Value) -> bool {
+        self.turn == self.job && work::accepted(turn)
+    }
+}
+
+/// What a command did past its preparation.
+#[derive(Debug, PartialEq)]
+pub(super) enum Beyond {
+    /// It acted, and prepared nothing.
+    Unprepared,
+    /// It ran a model, and prepared to run none.
+    Model,
 }
 
 #[cfg(test)]
@@ -768,11 +834,148 @@ mod tests {
         assert!(start["family"].is_null());
     }
 
+    /// A bind over a turn that took up the debt of the one before it, on
+    /// either side of the save. Before it the debt is as it was. After it the
+    /// checkpoint and the old turn's handoff stand under the debt's own end
+    /// id, the displaced pair is a writer's at the committed head, and the
+    /// same preparation again starts nothing (#2489 comment 106151).
+    #[tokio::test(start_paused = true)]
+    async fn a_displaced_successor_leaves_its_predecessors_debt_or_its_checkpoint() {
+        let record = "doc.bridge.handoff.worker.impl.demo.12";
+        for (kept, pushed) in [(false, false), (true, false), (true, true)] {
+            let owed = json!({"host":PLAYED_HOST});
+            let (p, handler) = begun("impl", Some(owed.clone())).await;
+            let key = seat::document(&handler.cfg.name);
+            let point = if kept { "wrote" } else { "put" };
+            let gate = p.hub.gate(&format!("{point}:{key}"));
+            let good = line(&after(H2, pushed));
+            let moved = async {
+                gate.reached().await;
+                over(&handler).await;
+                gate.open();
+            };
+            let (reply, ()) = tokio::join!(handler.prepared(&good), moved);
+            if kept {
+                assert!(reply["error"].is_string(), "{reply}");
+            } else {
+                assert_eq!(reply["refused"]["code"], "displaced", "{reply}");
+            }
+            state(&handler).await;
+            state(&handler).await;
+            let row = doc(&handler).await;
+            let debt = &row["turns"][0];
+            assert_eq!(debt["id"], "e1");
+            let halves: Vec<_> = turns(&p)
+                .into_iter()
+                .filter(|t| t.body["id"] == T2)
+                .collect();
+            assert_eq!(halves.len(), 2);
+            for half in &halves {
+                assert_eq!(half.body["can_write"], kept);
+                assert_eq!(half.body["binding"], 1);
+                let head = kept.then(|| json!(H2));
+                assert_eq!(half.body.get("start_head"), head.as_ref());
+            }
+            assert_eq!(row["turns"][1]["id"], "e2");
+            assert_eq!(halves[1].body["outcome"], "displaced");
+            assert_eq!(
+                row["bindings"][1].get("left_work").is_some(),
+                !(kept && pushed)
+            );
+            let live = handler.bus.hub.doc_get(record).await.unwrap();
+            if kept {
+                assert_eq!(debt["owed"]["committed"], H2);
+                assert_eq!(debt["owed"].get("done").is_some(), pushed);
+                assert_eq!(row["handoff"]["turn"], T1);
+                let live = live.unwrap();
+                assert_eq!(row["handoff"]["revision"], live.revision.0);
+                assert_eq!(live.value, checkpoint(H2, pushed)["handoff"]);
+                assert_eq!(halves[1].body["end_head"], H2);
+                assert_eq!(halves[1].body["forge_has"], pushed);
+                assert_eq!(row["turns"][1].get("owed").is_some(), !pushed);
+            } else {
+                assert_eq!(debt["owed"], owed);
+                assert!(row.get("handoff").is_none() && live.is_none());
+                assert!(row["turns"][1].get("owed").is_none());
+            }
+            let done: Vec<_> = turns(&p)
+                .into_iter()
+                .filter(|t| t.body["phase"] == "round-end-done")
+                .collect();
+            assert_eq!(done.len(), usize::from(kept && pushed));
+            for done in done {
+                assert_eq!(done.body["from_turn"], "e1");
+                assert_eq!(
+                    (&done.body["id"], &done.body["end_head"]),
+                    (&json!(T1), &json!(H2))
+                );
+            }
+            // The replay changes nothing and grants no launch.
+            let writes = p.hub.writes().len();
+            let stated = turns(&p).len();
+            let again = handler.prepared(&good).await;
+            assert!(again.get("accepted").is_none(), "{again}");
+            assert_eq!(doc(&handler).await, row);
+            assert_eq!((p.hub.writes().len(), turns(&p).len()), (writes, stated));
+        }
+    }
+
+    /// The round end of a debt whose every path is refused selects the head
+    /// that the forge had before it, and commits nothing. Its repair starts
+    /// there and proves nothing of it. A commit that the forge refused is
+    /// another case: the handoff cannot name it as the forge's.
+    #[tokio::test(start_paused = true)]
+    async fn an_unpushed_checkpoint_at_the_debts_own_start_is_its_prior_head() {
+        let at = |head: &str| {
+            let mut says = after(head, false);
+            says["checkpoint"]["handoff"]["role"]["head"] = json!(head);
+            says
+        };
+        let (p, handler) = begun("impl", Some(json!({"host":PLAYED_HOST}))).await;
+        let mut commits = at(H1);
+        commits["checkpoint"]["commits"] = json!([H1]);
+        for wrong in [at(H2), commits] {
+            let reply = handler.prepared(&line(&wrong)).await;
+            assert!(reply["error"].is_string(), "{wrong}: {reply}");
+        }
+        // Another open debt committed that head: the forge refused it.
+        let key = seat::document(&handler.cfg.name);
+        let hub = &handler.bus.hub;
+        let live = hub.doc_get(&key).await.unwrap().unwrap();
+        let mut other = live.value["turns"][0].clone();
+        other["id"] = json!("e0");
+        other["owed"]["committed"] = json!(H1);
+        other["body"]["start_head"] = json!(H2);
+        let mut both = live.value.clone();
+        both["turns"].as_array_mut().unwrap().insert(0, other);
+        let moved = hub
+            .doc_update(&key, both.clone(), live.revision)
+            .await
+            .unwrap();
+        let reply = handler.prepared(&line(&at(H1))).await;
+        assert!(reply["error"].is_string(), "{reply}");
+        assert!(turns(&p).is_empty());
+        // A repair before this one stayed there too, and is no bar.
+        both["turns"][0]["body"]["start_head"] = json!(H1);
+        hub.doc_update(&key, both, moved).await.unwrap();
+        let reply = handler.prepared(&line(&at(H1))).await;
+        assert!(reply["accepted"].is_object(), "{reply}");
+        let doc = doc(&handler).await;
+        assert_eq!(doc["turn"]["proved"], false);
+        let owed = &doc["turns"][1]["owed"];
+        assert!(owed["committed"] == H1 && owed.get("done").is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_checkpoint_that_does_not_match_its_debt_is_not_taken() {
         let edit = |change: &dyn Fn(&mut Value)| {
             let mut says = after(H2, false);
             change(&mut says);
+            says
+        };
+        let stale = |change: &dyn Fn(&mut Value)| {
+            let mut says = after(H2, true);
+            change(&mut says["checkpoint"]["handoff"]["role"]);
             says
         };
         let wrong = [
@@ -782,8 +985,12 @@ mod tests {
             edit(&|s| s["checkpoint"]["handoff"]["role"]["turn"] = json!(T2)),
             edit(&|s| s["checkpoint"]["handoff"]["role"]["owed"] = json!(false)),
             edit(&|s| s["checkpoint"]["handoff"]["role"]["head"] = json!(H2)),
-            // A writer after a debt, with no word of it.
+            // A turn after a debt with no word of it: a writer, and a pass.
             says(true, Some(H2), "new"),
+            says(false, Some(H2), "none"),
+            // Pushed, and the handoff is still from before the push.
+            stale(&|role| role["head"] = json!(H1)),
+            stale(&|role| role["owed"] = json!(true)),
         ];
         let (p, handler) = begun("impl", Some(json!({"host":PLAYED_HOST}))).await;
         for says in &wrong {

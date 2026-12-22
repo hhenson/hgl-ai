@@ -435,6 +435,11 @@ pub(super) async fn begin(
     }
     let mut next = doc.value.clone();
     next["turn"] = job.turn.clone();
+    if let Some(msg) = msg {
+        // Whoever finds the turn admitted ends these, though the hub no
+        // longer has the note.
+        next["turn"]["answers"] = dispatch::settled(&doc.value, msg);
+    }
     if !doc.save_if_current(bus, next).await? {
         return Ok(Begun::Not);
     }
@@ -443,7 +448,7 @@ pub(super) async fn begin(
         withdraw(bus, &mut doc, &job.id).await?;
         return Ok(Begun::Not);
     }
-    let Some(msg) = msg else {
+    if msg.is_none() {
         // A run alone states no start. Its end says all of it. A bind may
         // have taken the turn after its write: the command starts only for
         // the document's own turn.
@@ -452,7 +457,7 @@ pub(super) async fn begin(
             return Ok(Begun::Over);
         }
         return Ok(Begun::Started);
-    };
+    }
     if let Some((key, value, old)) = note {
         match bus.put(&key, value, old).await {
             Err(kit::HubError::Conflict { .. }) => {
@@ -467,7 +472,7 @@ pub(super) async fn begin(
     }
     // A bind may decide the end of this turn at any write from here on. Its
     // write settles the note's answers then, and the command never starts.
-    if !settle_answers(bus, &mut doc, &job.id, msg).await? {
+    if !settle_answers(bus, &mut doc, &job.id).await? {
         return Ok(Begun::Over);
     }
     // Its start is stated once it is prepared, or with its end.
@@ -479,15 +484,15 @@ pub(super) async fn begin(
     Ok(Begun::Started)
 }
 
-/// End the asks that the note answers. False: the turn is no longer the
-/// document's.
-async fn settle_answers(bus: &Bus, doc: &mut Record, id: &str, msg: &Message) -> Result<bool> {
+/// End the asks that the admitted note answers, as the turn's reservation
+/// saved them. False: the turn is no longer the document's.
+async fn settle_answers(bus: &Bus, doc: &mut Record, id: &str) -> Result<bool> {
     doc.amend(bus, &|value: &Value| {
         if value["turn"]["id"] != id {
             return Ok(None);
         }
         let mut next = value.clone();
-        dispatch::clear_answers(&mut next, msg);
+        dispatch::clear(&mut next, &value["turn"]["answers"]);
         Ok((next != *value).then_some(next))
     })
     .await?;
@@ -643,7 +648,8 @@ pub(super) fn round(start: &Value) -> bool {
 
 /// What a bridge that is not the turn's own finds of the document's turn.
 pub(super) enum Cut {
-    /// Its note's end names it. The turn has its start.
+    /// Its note's end names it. The turn has its start, and in `answers` the
+    /// asks that its note ended.
     Admitted(Value),
     /// Its note is fenced and has no end of it: no turn ran.
     Not,
@@ -668,11 +674,17 @@ pub(super) async fn cut(bus: &Bus, value: &Value, rules: &Value) -> Result<Optio
     } else if turn.get("start").is_none() {
         turn["start"] = snapshot(bus, value, rules).await?;
     }
-    if turn.get("notice").is_none()
+    // A turn of a bridge from before these fields has only its note.
+    if (turn.get("notice").is_none() || turn.get("answers").is_none())
         && let Some(note) = turn["notes"][0].as_str()
         && let Some(msg) = bus.hub.fetch(note).await?
     {
-        turn["notice"] = completion::notice(&json!(msg.env.recipient()), &msg);
+        if turn.get("notice").is_none() {
+            turn["notice"] = completion::notice(&json!(msg.env.recipient()), &msg);
+        }
+        if turn.get("answers").is_none() {
+            turn["answers"] = dispatch::settled(value, &msg);
+        }
     }
     // The start of a turn that prepared nothing goes out with its end: its
     // own bridge may still save a preparation, and one write decides.
@@ -717,11 +729,7 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
             Ok(Some(next))
         })
         .await?;
-    if let Some(note) = turn["notes"][0].as_str()
-        && let Some(msg) = bus.hub.fetch(note).await?
-    {
-        settle_answers(bus, &mut record, id, &msg).await?;
-    }
+    settle_answers(bus, &mut record, id).await?;
     drop(record);
     if turn["round"] != true {
         finish(bus, doc, id, &TurnOut::failed("restart")).await?;
@@ -988,7 +996,8 @@ fn done(owing: &Value, head: &Value) -> Result<Value> {
 /// head that roles names committed for a debt is its checkpoint: a later
 /// refusal never moves it, and work past it is its successor's (review 12329
 /// item 9). A push of another head is no proof of it. Where nothing was
-/// committed, the debt is of the head it started at.
+/// committed, the debt is of the head it started at. A result that names
+/// another head than the fixed one is of other work, and changes nothing.
 pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()> {
     let Some(named) = turns
         .iter_mut()
@@ -999,8 +1008,21 @@ pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()>
     if named["owed"].get("done").is_some() {
         return Ok(());
     }
-    if !named["owed"]["committed"].is_string() && paid["committed"].is_string() {
-        named["owed"]["committed"] = paid["committed"].clone();
+    let writer = named["body"]["can_write"] == true;
+    let pin = pinned(named).cloned();
+    let other = |head: &Value| head.is_string() && pin.as_ref().is_some_and(|pin| pin != head);
+    if writer && (other(&paid["committed"]) || (paid["pushed"] == true && other(&paid["head"]))) {
+        tracing::warn!(
+            "a round end names another head than the debt of {}",
+            named["id"]
+        );
+        return Ok(());
+    }
+    if !named["owed"]["committed"].is_string()
+        && let Some(head) = pin.or_else(|| paid.get("committed").cloned())
+        && head.is_string()
+    {
+        named["owed"]["committed"] = head;
     }
     if paid["pushed"] != true {
         if let Some(why) = paid.get("refusal") {
@@ -1008,7 +1030,7 @@ pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()>
         }
         return Ok(());
     }
-    if named["body"]["can_write"] == true {
+    if writer {
         let at = match &named["owed"]["committed"] {
             at if at.is_string() => at,
             _ => &named["body"]["start_head"],
@@ -1027,8 +1049,8 @@ pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()>
         if turn["body"]["can_write"] != true {
             // A debt that was not stated is not stated done.
             turn.as_object_mut().unwrap().remove("owed");
-        } else if turn["owed"]["committed"].is_string() {
-            held.push(turn["owed"]["committed"].clone());
+        } else if let Some(head) = pinned(turn) {
+            held.push(head.clone());
         }
     }
     cover(turns, held)
@@ -1041,7 +1063,8 @@ fn cover(turns: &mut [Value], mut held: Vec<Value>) -> Result<()> {
         for turn in turns.iter_mut() {
             if head.is_string()
                 && turn["body"]["can_write"] == true
-                && turn["owed"]["committed"] == head
+                && turn["owed"].is_object()
+                && pinned(turn) == Some(&head)
                 && turn["owed"].get("done").is_none()
             {
                 turn["owed"]["done"] = done(turn, &head)?;
@@ -1164,11 +1187,15 @@ pub(super) fn ended(
     }
     if let Some(seq) = turn.get("ends_task") {
         // A close that was busy, or cut short, comes again: the task is not
-        // over until a close has run (roles, close).
-        // A command that gave no result did not close either.
+        // over until a close has run (roles, close). One that never prepared,
+        // or whose result shows no action, failed on the way to it.
+        let acted = result["outcome"] == "clean"
+            || result.get("place_removed").is_some()
+            || result.get("run").is_some();
         let again = result["outcome"] == "busy"
             || result["unsent"] == true
-            || result.is_null()
+            || !accepted(&turn)
+            || !acted
             || (first.is_none() && out.ending.as_ref().is_some_and(|e| e["kind"] == "restart"));
         let note = turn["notes"][0].as_str().or(turn["again"].as_str());
         if let (true, Some(note)) = (again, note) {
@@ -1184,10 +1211,10 @@ pub(super) fn ended(
     Ok(next)
 }
 
-/// A close that waits (`closing`) runs again once a while has passed.
-pub(super) fn close_due(closing: &Value, now: Time) -> bool {
+/// A close that waits (`closing`) runs again once `after` has passed.
+pub(super) fn close_due(closing: &Value, now: Time, after: chrono::Duration) -> bool {
     kit::clock::parse_stamp(closing["at"].as_str().unwrap_or_default())
-        .is_none_or(|at| now - at >= bound::CLOSE_AGAIN)
+        .is_none_or(|at| now - at >= after)
 }
 
 /// The note that a waiting close runs again with: as the close kept it,
@@ -1455,16 +1482,22 @@ mod tests {
         assert_eq!(turns[1]["owed"]["committed"], H3);
         assert_eq!(turns[1]["owed"]["refusal"], "protected");
         assert!(turns.iter().all(|t| t["owed"].get("done").is_none()));
-        // A later refusal never moves it.
-        let again = json!({"turn":"b","pushed":false,"commits":["y"],"head":H1,
-            "committed":H1,"refusal":"again"});
+        // A result that names another commit is not of this debt, and one
+        // that names none is: its head is only where the tree stands.
+        let fixed = turns.clone();
+        for other in [
+            json!({"turn":"b","pushed":false,"commits":["y"],"head":H1,
+                "committed":H1,"refusal":"again"}),
+            json!({"turn":"b","pushed":true,"head":H4,"committed":H4}),
+            json!({"turn":"b","pushed":true,"head":H4}),
+        ] {
+            pay(&mut turns, &one, &other).unwrap();
+            assert_eq!(turns, fixed);
+        }
+        let again = json!({"turn":"b","pushed":false,"commits":[],"head":H1,"refusal":"again"});
         pay(&mut turns, &one, &again).unwrap();
         assert_eq!(turns[1]["owed"]["committed"], H3);
         assert_eq!(turns[1]["owed"]["refusal"], "again");
-        // A push of another head proves nothing of it.
-        let other = json!({"turn":"b","pushed":true,"head":H4,"committed":H4});
-        pay(&mut turns, &one, &other).unwrap();
-        assert!(turns.iter().all(|t| t["owed"].get("done").is_none()));
 
         let pushed = json!({"turn":"b","pushed":true,"head":H3,"commits":[]});
         pay(&mut turns, &one, &pushed).unwrap();
@@ -1473,6 +1506,31 @@ mod tests {
             .map(|t| t["owed"]["done"]["body"]["end_head"].clone())
             .collect();
         assert_eq!(heads, [json!(H1), json!(H3), json!(H2)]);
+    }
+
+    /// The stated end is immutable. Where only it names the committed head,
+    /// a solo run at another head changes nothing (review 12494 item 11).
+    #[test]
+    fn a_debt_whose_end_states_its_head_is_paid_at_that_head_alone() {
+        let one = json!("one");
+        let mut turns = vec![debt("a", None), debt("b", None)];
+        turns[0]["body"]["end_head"] = json!(H1);
+        turns[1]["body"]["end_head"] = json!(H2);
+        let before = turns.clone();
+        for wrong in [
+            json!({"turn":"a","pushed":true,"head":H2,"committed":H2}),
+            json!({"turn":"a","pushed":true,"head":H2}),
+            json!({"turn":"a","pushed":true,"head":H1,"committed":H2}),
+            json!({"turn":"a","pushed":false,"head":H2,"committed":H2,"refusal":"no"}),
+        ] {
+            pay(&mut turns, &one, &wrong).unwrap();
+            assert_eq!(turns, before, "{wrong}");
+        }
+        let pushed = json!({"turn":"a","pushed":true,"head":H1,"committed":H1});
+        pay(&mut turns, &one, &pushed).unwrap();
+        for (turn, head) in turns.iter().zip([H1, H2]) {
+            assert_eq!(turn["owed"]["done"]["body"]["end_head"], head);
+        }
     }
 
     #[test]

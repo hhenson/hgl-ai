@@ -63,6 +63,7 @@ fn follow(
         match cut.context("an unsettled turn")? {
             work::Cut::Admitted(turn) => {
                 next["turn"] = turn.clone();
+                dispatch::clear(&mut next, &turn["answers"]);
                 next = work::ended(&next, &TurnOut::failed("restart"), None, now)?;
             }
             work::Cut::Not => {
@@ -408,7 +409,7 @@ impl SeatRt {
             if value.get("turn").is_some()
                 || value.get("ended").is_some()
                 || value["cleared"] == true
-                || !work::close_due(closing, now)
+                || !work::close_due(closing, now, state.tuning.close_again())
             {
                 continue;
             }

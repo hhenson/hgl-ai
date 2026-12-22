@@ -52,17 +52,24 @@ pub(super) async fn turn(
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let result = result?;
     let mut out = job.outcome(&handler.bus, &result)?;
-    if handler.unprepared(&result).await {
-        // It says that it acted, and no preparation is saved for it: nothing
-        // it says of its own work is taken, nor sent.
+    if let Some(beyond) = handler.beyond(&result).await {
+        // Nothing that it says of its own work is taken, nor sent.
         let mut failed = TurnOut::failed("crashed");
-        failed
-            .diagnostics
-            .insert("error".into(), json!("the turn acted without preparing"));
-        failed.result = json!({});
-        if let Some(paid) = result.get("owed_end") {
-            failed.result["owed_end"] = paid.clone();
-        }
+        let why = match beyond {
+            prepared::Beyond::Unprepared => {
+                failed.result = json!({});
+                if let Some(paid) = result.get("owed_end") {
+                    failed.result["owed_end"] = paid.clone();
+                }
+                "the turn acted without preparing"
+            }
+            // It gives no result: what the model left in the tree is unknown.
+            prepared::Beyond::Model => {
+                failed.model_ran = true;
+                "the turn ran a model that it had not prepared"
+            }
+        };
+        failed.diagnostics.insert("error".into(), json!(why));
         return Ok(failed);
     }
     // A close may run again: its notes keep their ids, one per place in

@@ -19,6 +19,7 @@ mod routing;
 mod seat;
 mod service;
 mod topics;
+mod tuning;
 mod work;
 
 use activity::Activity;
@@ -40,6 +41,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{mpsc, oneshot};
+pub use tuning::Tuning;
 
 const RULES: &str = "doc.rules.rules";
 
@@ -56,11 +58,23 @@ pub struct Options {
     /// The seat adaptor's program for a runtime. Without a row, `seat-<runtime>`.
     #[serde(default)]
     pub adaptors: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub tuning: Tuning,
+    /// The host file that these are of. `tuning` follows it.
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
 }
 
 impl Options {
     pub fn load() -> kit::settings::Result<Self> {
-        kit::settings::load("bridge")
+        Self::load_from(&kit::settings::default_path()?)
+    }
+
+    pub fn load_from(file: &std::path::Path) -> kit::settings::Result<Self> {
+        let mut opts: Self = kit::settings::load_from(file, "bridge")?;
+        opts.tuning = opts.tuning.valid()?;
+        opts.file = Some(file.into());
+        Ok(opts)
     }
 }
 
@@ -305,6 +319,7 @@ struct RunState {
     invalid: bool,
     holds: Vec<Hold>,
     stopped: bool,
+    tuning: Tuning,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
     retirements: tokio::task::JoinSet<(String, Result<()>)>,
@@ -326,6 +341,7 @@ pub struct Bridge {
     state: RunState,
     turns: Turns,
     drain: service::Drain,
+    shown: tuning::Shown,
 }
 
 impl Bridge {
@@ -381,6 +397,7 @@ impl Bridge {
                     biased;
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
+                        self.retune();
                         for seat in self.seats.values_mut() {
                             seat.activity.serving(clock.now());
                             seat.refresh(&self.bus).await?;
@@ -440,7 +457,7 @@ impl Bridge {
                     }
                     d = late.next() => {
                         let d = d.context("late inbox ended")??;
-                        if let Err(error) = bound::late(&self.bus, d).await {
+                        if let Err(error) = bound::late(&self.bus, d, self.state.tuning.late_note()).await {
                             tracing::warn!("a late note waits: {error:#}");
                         }
                     }

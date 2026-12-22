@@ -224,7 +224,10 @@ pub(super) async fn recover(
         msg
     };
     let mut next = doc.value.clone();
-    if let Some(msg) = msg {
+    // The note may be gone. A turn from before `answers` has only its note.
+    if turn["answers"].is_array() {
+        dispatch::clear(&mut next, &turn["answers"]);
+    } else if let Some(msg) = msg {
         dispatch::clear_answers(&mut next, &msg);
     }
     next["turn"] = turn;

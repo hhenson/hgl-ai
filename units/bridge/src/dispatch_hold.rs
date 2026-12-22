@@ -223,6 +223,8 @@ mod tests {
             contracts: "contracts".into(),
             models: [("gpt".into(), [("high".into(), "model-b".into())].into())].into(),
             adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
         };
         let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
             "models":{"model-a":{"family":"claude"}}});

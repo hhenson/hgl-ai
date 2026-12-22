@@ -75,6 +75,8 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         contracts: contracts(),
         models: Default::default(),
         adaptors: Default::default(),
+        tuning: Default::default(),
+        file: None,
     }
 }
 

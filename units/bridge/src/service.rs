@@ -10,6 +10,7 @@ struct Inbox {
     requests: mpsc::Sender<RunRequest>,
     task: tokio::task::JoinHandle<Result<()>>,
     bus: Bus,
+    shown: tuning::Shown,
 }
 
 impl Drop for Inbox {
@@ -21,11 +22,12 @@ impl Drop for Inbox {
 #[async_trait::async_trait]
 impl Unit for Inbox {
     async fn checks(&self, _: &Ctx) -> Vec<Check> {
-        vec![if self.task.is_finished() {
+        let seats = if self.task.is_finished() {
             Check::fail("seats", "seat loop stopped", "restart the bridge")
         } else {
             Check::ok("seats", "watching rules")
-        }]
+        };
+        vec![seats, self.shown.check()]
     }
 
     /// A bind is for the bridge of the host that it names.
@@ -120,8 +122,11 @@ pub(super) async fn start(
             .rows
             .values()
             .any(|row| row["body"]["outcome"] == "stopped" && row["body"]["boot"] == boot_stamp),
+        tuning: opts.tuning,
         ..Default::default()
     };
+    let shown = tuning::Shown::default();
+    shown.set(opts.tuning, None);
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
@@ -134,6 +139,7 @@ pub(super) async fn start(
         state,
         turns: Turns::new(),
         drain,
+        shown: shown.clone(),
     };
     let replay_bus = bus.clone();
     let task = tokio::spawn(async move {
@@ -153,6 +159,7 @@ pub(super) async fn start(
             requests,
             task,
             bus,
+            shown,
         })
         .await
 }
@@ -353,7 +360,23 @@ impl Bridge {
             let Some(record) = self.document_of(&wait["seat"])? else {
                 return Ok(Reply::refused("seat is not served here"));
             };
-            let mut doc = self.bus.record(&record).await?;
+            // An idle topic of a desk that moved keeps its old binding until
+            // its next note. Its desk's lease lets this bridge write it, held
+            // through the write as a seat's own pass holds it.
+            let seat: kit::hub::Seat = serde_json::from_value(wait["seat"].clone())?;
+            let desk = match &seat {
+                kit::hub::Seat::Topic { name, .. } => {
+                    let doc = self.seats.get(name).map(|s| s.doc.clone());
+                    Some(desk(&self.bus, doc.context("seat not served")?).await?)
+                }
+                _ => None,
+            };
+            let mut doc = record.lock().await;
+            if desk.is_some() {
+                doc.reload(&self.bus).await?;
+            } else {
+                doc.reconcile(&self.bus).await?;
+            }
             if let Some(reply) = replay_wait(&doc.value, msg) {
                 return Ok(reply);
             }
@@ -424,6 +447,18 @@ impl Bridge {
                 .map(|b| b.doc.clone()),
         })
     }
+}
+
+/// The record of a control seat, whose lease the hub shows here.
+async fn desk(bus: &Bus, doc: Document) -> Result<tokio::sync::OwnedMutexGuard<Record>> {
+    let mut desk = doc.lock_owned().await;
+    desk.reconcile(bus).await?;
+    let live = bus.hub.doc_get(&desk.name).await?;
+    ensure!(
+        live.is_some_and(|d| bindings::holder(&d.value) == bus.host().ok()),
+        "seat not held"
+    );
+    Ok(desk)
 }
 
 pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
@@ -537,6 +572,8 @@ mod tests {
             contracts: "../../contracts".into(),
             models: Default::default(),
             adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let bus = Bus {
@@ -568,6 +605,7 @@ mod tests {
             .await
             .unwrap();
         let mut bridge = Bridge {
+            shown: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts: opts.clone(),
             boot: utc_stamp(bus.hub.clock().now()),
@@ -738,6 +776,8 @@ mod tests {
             contracts: "../../contracts".into(),
             models: Default::default(),
             adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let bus = Bus {
@@ -747,6 +787,7 @@ mod tests {
             bound: Default::default(),
         };
         let mut bridge = Bridge {
+            shown: Default::default(),
             drain: Drain::load(&bus, host).await.unwrap(),
             opts,
             boot: utc_stamp(bus.hub.clock().now()),
@@ -975,6 +1016,8 @@ mod tests {
             contracts: "../../contracts".into(),
             models: Default::default(),
             adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -988,6 +1031,7 @@ mod tests {
             bound: Default::default(),
         };
         let mut bridge = Bridge {
+            shown: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts,
             bus,
