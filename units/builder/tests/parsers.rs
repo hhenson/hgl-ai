@@ -634,6 +634,41 @@ fn hgl_test() {
     assert_eq!(q.unnamed, (8, 1, 2));
 }
 
+/// hgl-ai#3071
+#[test]
+fn hgl_progress_is_no_error() {
+    let none = Reports { files: vec![] };
+    let progress = "hgl: reading: 6 files, 6 modules (0.09s)
+hgl: checking (0.23s)
+hgl: checking... (10.00s)
+hgl: preparing the runtime library... (10.61s)
+hgl: compiling... 4 of 9 units, 2 running (1m05s)
+hgl: compiling: 9 of 9 units (3m05s)
+hgl: running...
+hgl: testing: 1 of 1 case (3.20s)
+hgl: done: 3 files, 2 modules, 0 diagnostics; reading 0.10s, checking 3m05s; 12.34s in all
+passed   executable  demo.calc::adds
+";
+    let p = parse(ParserKind::HglTest, progress.as_bytes(), None, &none);
+    assert_eq!(p.errors, []);
+    assert_eq!(p.tests.len(), 1);
+    // The summary keeps the first 20 errors: progress must not take their place.
+    let failures = [
+        "no test is named `missing` (TST-14)",
+        "cannot read core/lib.hgl: permission denied",
+        "reading core/lib.hgl failed",
+        "running demo.app failed: 2",
+        "done with errors",
+    ];
+    let mut log = progress.repeat(3);
+    for failure in failures {
+        log.push_str(&format!("hgl: {failure}\n"));
+    }
+    let p = parse(ParserKind::HglTest, log.as_bytes(), None, &none);
+    let messages: Vec<_> = p.errors.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(messages, failures);
+}
+
 #[test]
 fn lines_with_patterns_and_defaults() {
     let log = fixture("lines.txt");
