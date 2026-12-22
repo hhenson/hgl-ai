@@ -23,6 +23,9 @@ use std::{
 
 const HOST: &str = "host-a";
 const DOC: &str = "doc.bridge.seat.worker.impl.demo.12";
+/// The build that the note `asks` makes the worker ask for, and its head.
+const BUILD: &str = "20261217-000000-aaaaaa";
+const HEAD: &str = "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695";
 
 /// Keeps its request, says what it may do as roles does, and answers.
 const ROLES: &str = r#"#!/usr/bin/env bash
@@ -38,8 +41,11 @@ IFS= read -r reply <&3
 exec 3>&-
 [[ $reply == '{"accepted":'* ]] || exit 1
 echo "$session" >> "DIR/sessions"
+echo "$request" >> "DIR/requests"
 if [ "$session" = '"none"' ]; then
   echo '{"outcome":"clean","messages":[]}'
+elif [[ $request =~ '"notes":[{'.*'"id":"asks"' ]]; then
+  echo '{"outcome":"clean","messages":[{"kind":"req.builder.run","body":{"id":"BUILD","repo":"demo","issue":12,"head":"HEAD_SHA","purpose":"iterate","unit":"demo"}}],"run":{"session":"saved-session","result_ok":true}}'
 else
   echo '{"outcome":"clean","messages":[],"run":{"session":"saved-session","result_ok":true}}'
 fi
@@ -113,7 +119,14 @@ impl Rig {
     async fn new() -> Self {
         let layout = Layout::read("../../contracts".as_ref()).unwrap();
         let bridge = format!("bridge.{HOST}");
-        let units = ["coordinator", "operator", "rules", "state", &bridge];
+        let units = [
+            "builder",
+            "coordinator",
+            "operator",
+            "rules",
+            "state",
+            &bridge,
+        ];
         let live = LaidOut::start(&layout, &units).await;
         let connect = async |unit: &str| live.connect(unit, Arc::new(UtcClock)).await.unwrap();
         let rules = json!({"accounts":{"login":{"host":HOST,"user":user(),"runtime":"codex"}},
@@ -135,7 +148,9 @@ impl Rig {
         fs::create_dir(dir.path().join("bin")).unwrap();
         for (name, text) in [("roles", ROLES), ("seat-codex", ADAPTOR)] {
             let file = dir.path().join("bin").join(name);
-            fs::write(&file, text.replace("DIR", &at).replace("HOST", HOST)).unwrap();
+            let text = text.replace("DIR", &at).replace("HOST", HOST);
+            let text = text.replace("BUILD", BUILD).replace("HEAD_SHA", HEAD);
+            fs::write(&file, text).unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(dir.path().join("key"), live.credential(&bridge).render()).unwrap();
@@ -185,6 +200,20 @@ impl Rig {
             Answer::Reply(m) => m.body,
             Answer::NoAnswer { .. } => panic!("no answer to {kind}"),
         }
+    }
+
+    /// Also a barrier. The seat loop answers it, so it is past the step that
+    /// published the last turn's end, and that turn's note is acknowledged. A
+    /// stop before that leaves the worker's inbox held (#2538).
+    async fn bind(&self) {
+        let bind = json!({"worker":worker(),"number":1,"account":"login","model":"model-a",
+            "host":HOST,"step":"dec-1"});
+        let bound = self.ask(&self.coordinator, "req.bridge.bind", bind).await;
+        assert_eq!(bound["state"], "done", "{bound}");
+    }
+
+    async fn connect(&self, unit: &str) -> NatsHub {
+        self.live.connect(unit, Arc::new(UtcClock)).await.unwrap()
     }
 
     async fn note(&self, id: &str, kind: &str) {
@@ -270,10 +299,7 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     let why = String::from_utf8(second.stderr).unwrap();
     assert!(why.contains("another bridge"), "{why}");
 
-    let bind = json!({"worker":worker(),"number":1,"account":"login","model":"model-a",
-        "host":HOST,"step":"dec-1"});
-    let bound = rig.ask(&rig.coordinator, "req.bridge.bind", bind).await;
-    assert_eq!(bound["state"], "done", "{bound}");
+    rig.bind().await;
     rig.note("first", "note.assign").await;
     let ended = next(&mut turns, |b| b["phase"] == "ended").await;
     assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
@@ -283,6 +309,7 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     assert_eq!(ended.body["notes"][0]["id"], "first");
 
     // A stop is clean, and the next start goes on from the saved session.
+    rig.bind().await;
     assert!(running.stop().success());
     fs::write(rig.dir.path().join("signed-out"), "").unwrap();
     let running = Program::start(&rig);
@@ -306,13 +333,119 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     rig.note("closed", "note.closed").await;
     next(&mut seats, |b| b["state"] == "cleared").await;
     assert_eq!(rig.lines("adaptor"), ["forget"]);
-    let bridge = rig
-        .live
-        .connect(&format!("bridge.{HOST}"), Arc::new(UtcClock))
-        .await
-        .unwrap();
+    let bridge = rig.connect(&format!("bridge.{HOST}")).await;
     let doc = bridge.doc_get(DOC).await.unwrap().unwrap();
     assert_eq!(doc.value["cleared"], true);
+    assert!(running.stop().success());
+}
+
+/// The builder's record of the build that `request` asked for, and the summary
+/// that its `note.build` carries.
+async fn built(builder: &NatsHub, request: &Message) -> Value {
+    let summary = json!({"v":1,"id":BUILD,"repo":"demo","head":HEAD,"host":"build-a",
+        "platform":"linux","arch":"x86_64","executor":"local","status":"pass",
+        "steps":[{"name":"compile","status":"pass"}],
+        "started_at":"20261217T000000Z","log_dir":""});
+    let mut record = summary.clone();
+    record["purpose"] = json!("iterate");
+    record["unit"] = json!("demo");
+    record["notify_parts"] = json!(worker());
+    record["asked"] = json!({"request":{"env":request.env,"body":request.body}});
+    let name = format!("doc.builder.build.{BUILD}");
+    builder.doc_create(&name, record).await.unwrap();
+    summary
+}
+
+/// An open ask outlives the program. Its reply is sent while no bridge runs,
+/// the next one gives it to one turn, and a further restart does not run it
+/// again. The ask's request is answered before the first stop: a stop that cuts
+/// its turn can leave the note unacknowledged, which holds the inbox (#2538).
+#[tokio::test]
+async fn an_open_ask_survives_a_restart_and_its_reply_is_admitted_once() {
+    let rig = Rig::new().await;
+    let builder = rig.connect("builder").await;
+    let bridge = rig.connect(&format!("bridge.{HOST}")).await;
+    let mut requests = builder.requests("builder").await.unwrap();
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let mut notes = rig.events("notes", "evt.bridge.note").await;
+    let running = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    rig.bind().await;
+    rig.note("asks", "note.assign").await;
+    let delivery = requests.next().await.unwrap().unwrap();
+    let request = delivery.message.clone().unwrap();
+    delivery.ack().await.unwrap();
+    let ask = request.env.id.clone();
+    let reply = json!({"id":ask,"state":"accepted","value":{"id":BUILD}});
+    builder.answer(&request, reply).await.unwrap();
+
+    let mut seen = Vec::new();
+    let mut ended = async |turns: &mut Deliveries, note: &str| loop {
+        let turn = next(turns, |_| true).await.body;
+        seen.push(format!("{} {}", turn["phase"], turn["notes"][0]["id"]).replace('"', ""));
+        if turn["phase"] == "ended" && turn["notes"][0]["id"] == note {
+            break turn;
+        }
+    };
+    ended(&mut turns, "asks").await;
+    rig.bind().await;
+    let doc = bridge.doc_get(DOC).await.unwrap().unwrap().value;
+    let open = &doc["asks"][0];
+    assert_eq!(open["id"], ask.as_str(), "{doc}");
+    assert_eq!(open["ref"], BUILD, "{doc}");
+    assert!(open.get("request").is_none(), "not accepted: {doc}");
+
+    // The wait is open, and its reply arrives with no bridge to take it.
+    assert!(running.stop().success());
+    let summary = built(&builder, &request).await;
+    let about = About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        ask: Some(ask.clone()),
+        ..Default::default()
+    };
+    let note = Draft::new("note.build", summary).id("built").about(about);
+    builder.send_note_to(&worker(), note).await.unwrap();
+    let running = Program::start(&rig);
+
+    let admitted = next(&mut notes, |b| {
+        b["note"] == "built" && b["state"] == "ended"
+    })
+    .await;
+    let about = admitted.env.about.as_ref().and_then(|a| a.ask.as_deref());
+    assert_eq!(about, Some(ask.as_str()), "{}", admitted.body);
+    let turn = ended(&mut turns, "built").await;
+    assert_eq!(turn["outcome"], "clean", "{turn}");
+    rig.bind().await;
+    let doc = bridge.doc_get(DOC).await.unwrap().unwrap().value;
+    assert_eq!(doc["asks"], json!([]), "{doc}");
+
+    // Nothing runs the reply again: the next turn after a restart is that of
+    // the next note.
+    assert!(running.stop().success());
+    let running = Program::start(&rig);
+    rig.note("after", "note.assign").await;
+    ended(&mut turns, "after").await;
+    assert_eq!(
+        seen,
+        [
+            "started asks",
+            "ended asks",
+            "started built",
+            "ended built",
+            "started after",
+            "ended after",
+        ]
+    );
+    let requests = rig.lines("requests");
+    let given: Vec<Value> = requests
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["notes"][0].clone())
+        .filter(|note| note["note"]["env"]["id"] == "built")
+        .collect();
+    assert_eq!(given.len(), 1, "{requests:#?}");
+    assert_eq!(given[0]["matched"]["id"], ask.as_str(), "{given:#?}");
     assert!(running.stop().success());
 }
 
