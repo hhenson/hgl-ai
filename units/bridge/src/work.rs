@@ -34,6 +34,13 @@ pub(super) fn ends_task(msg: &Message, seat: &kit::hub::Seat) -> bool {
     closes(msg) && dispatch::task(msg) == seat::task(seat)
 }
 
+/// Whether a topic's turn for this note claims the task's tree (roles, turn and
+/// close): an architect's sign-off reads it, and a closure removes it. A
+/// second claim ends busy, with its note spent.
+pub(super) fn claims(msg: &Message) -> bool {
+    msg.env.kind == "note.signoff" || closes(msg)
+}
+
 /// A note for a worker or a topic that names another task, or a closure that
 /// names none. Its turn would run in the wrong task.
 pub(super) fn foreign(msg: &Message, seat: &kit::hub::Seat) -> bool {
@@ -639,6 +646,7 @@ pub(super) fn run(
         job: job.id.clone(),
         delivery: None,
         topic: None,
+        claims: None,
         decision,
         warning,
         ending: false,

@@ -1558,6 +1558,7 @@ mod relay_tests {
                         id: job.id,
                         delivery: Some(Delivery::detached(note)),
                         topic: None,
+                        claims: None,
                         decision: mpsc::channel(1).0,
                         warning: handler.warning.clone(),
                         ending: false,
@@ -1848,7 +1849,7 @@ mod relay_tests {
             ..Default::default()
         };
         let mut turns = Turns::new();
-        seat.start_next(&successor, &state, &opts, &mut turns)
+        seat.start_next(&successor, &state, &opts, &mut turns, &Default::default())
             .await
             .unwrap();
         // Admission is durable. Cancel the role task before it runs.
