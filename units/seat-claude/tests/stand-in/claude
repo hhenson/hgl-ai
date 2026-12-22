@@ -33,6 +33,18 @@ signed_in() {
   [ -n "${CLAUDE_CONFIG_DIR:-}" ] && grep -q accessToken "$CLAUDE_CONFIG_DIR/.credentials.json" 2>/dev/null
 }
 
+home=${HOME:-/nonexistent}
+# A helper that keeps our output open, in our group, until the test's FIFO closes.
+if [ -p "$home/helper" ]; then
+  echo $$ >>"$home/groups"
+  (read -r _ <"$home/helper") &
+fi
+# And a CLI that never answers.
+if [ -p "$home/hang" ]; then
+  echo started >"$home/hang"
+  read -r _ <"$home/helper"
+fi
+
 case "${1:-}" in
   --version)
     echo "$version (Claude Code)"
@@ -172,6 +184,8 @@ case $prompt in
     exit 1
     ;;
   *refuse*)
+    # As 2.1.354 does: the refusal in the model's place, then the error result.
+    echo "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"<synthetic>\",\"content\":[{\"type\":\"text\",\"text\":\"API Error: 400 the request was refused\"}]},\"error\":\"unknown\",\"session_id\":\"$session\"}"
     echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":400,\"result\":\"API Error: 400 the request was refused\",\"session_id\":\"$session\",\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}"
     exit 1
     ;;

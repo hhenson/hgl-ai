@@ -1,10 +1,13 @@
-//! Linux filesystem policy. Build and pin every grant in the supervisor.
+//! Linux filesystem and socket policy. Build and pin every grant in the supervisor.
 //! Require Landlock ABI 3 (including truncate), or fail before starting the command.
-use super::{LaunchOptions, Role, Root};
+//! The command enters its scope first. A hidden step of cap ([`confine_and_exec`]) then
+//! applies the policy to itself and becomes the command, so the command needs no bus.
+use super::{LaunchOptions, Role, Root, filter};
 use linux_raw_sys::landlock::*;
+use std::ffi::OsString;
 use std::fs::File;
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -12,7 +15,6 @@ use std::process::Command;
 
 const READ: u32 =
     LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_DIR;
-const WRITE: u32 = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
 // The filesystem rights of ABI 3 occupy consecutive bits through TRUNCATE.
 const ALL: u32 = (LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1;
 
@@ -165,39 +167,176 @@ impl Rules {
         Ok(())
     }
 
-    pub(super) fn apply(
-        &self,
-        cmd: &mut Command,
-        report: Option<&tempfile::NamedTempFile>,
-    ) -> io::Result<()> {
-        if let Some(report) = report {
-            // Only the supervisor's already-created scope counter file, never its directory.
-            self.grant(report.path(), WRITE)?;
+    /// The hidden step for one start of the command. It inherits the ruleset and the
+    /// refusal pipe, and opens nothing by name.
+    pub(super) fn step(&self) -> io::Result<Step> {
+        let mut ends = [0; 2];
+        // SAFETY: ends has room for the two descriptors.
+        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
         }
-        // Set these only after the supervisor has created its scope report.
-        // Keep the report and the caller's other files outside child scratch.
-        cmd.env("TMPDIR", self.scratch.path())
-            .env("CLAUDE_CODE_TMPDIR", self.scratch.path());
+        // SAFETY: pipe2 returned two new descriptors.
+        let [read, write] = ends.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        Ok(Step {
+            program: std::env::current_exe()?,
+            ruleset: above_shell(&self.fd)?,
+            refused: above_shell(&write)?,
+            refusal: Refusal(read.into()),
+            scratch: self.scratch.path().into(),
+            host_file: self.host_file.clone(),
+        })
+    }
+}
+
+// The scope's shell uses descriptors 3 and 9. Keep clear of any it could pick.
+fn above_shell(fd: &OwnedFd) -> io::Result<OwnedFd> {
+    // SAFETY: duplicates a live descriptor.
+    let new = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+    if new < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl returned a new descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+pub(crate) struct Step {
+    program: std::path::PathBuf,
+    ruleset: OwnedFd,
+    refused: OwnedFd,
+    refusal: Refusal,
+    scratch: std::path::PathBuf,
+    host_file: Option<std::path::PathBuf>,
+}
+
+impl Step {
+    /// The step's command line, with the command after it.
+    pub(crate) fn wrap(&self, program: OsString, args: Vec<OsString>) -> (OsString, Vec<OsString>) {
+        let mut line: Vec<OsString> = vec![
+            STEP.into(),
+            "--ruleset".into(),
+            self.ruleset.as_raw_fd().to_string().into(),
+            "--refused".into(),
+            self.refused.as_raw_fd().to_string().into(),
+            "--".into(),
+            program,
+        ];
+        line.extend(args);
+        (self.program.clone().into(), line)
+    }
+
+    /// Call after the supervisor has created its scope report, so that the report and the
+    /// caller's other files stay outside the child's scratch.
+    pub(crate) fn inherit(&self, cmd: &mut Command) {
+        cmd.env("TMPDIR", &self.scratch)
+            .env("CLAUDE_CODE_TMPDIR", &self.scratch);
         // The seat reads this file; any hgl-ai command it runs must too, not the
         // default the grant leaves denied.
         if let Some(host) = &self.host_file {
             cmd.env(hgl_ai_kit::settings::HOST_FILE_ENV, host);
         }
-        let fd = self.fd.try_clone()?;
-        // SAFETY: only raw system calls in the child. The descriptor is held
-        // through restrict_self and closed on exec. No fallback to an unconfined run.
+        let fds = [self.ruleset.as_raw_fd(), self.refused.as_raw_fd()];
+        // SAFETY: only fcntl in the child. This Step keeps both descriptors open.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
-                    || libc::syscall(libc::SYS_landlock_restrict_self, fd.as_raw_fd(), 0) < 0
-                {
-                    return Err(io::Error::last_os_error());
+                for fd in fds {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
         }
-        Ok(())
     }
+
+    /// Once the command is spawned: close this process's copies, keep the read end.
+    pub(crate) fn refusal(self) -> Refusal {
+        self.refusal
+    }
+}
+
+/// Why the step did not start the command, if it did not.
+pub(crate) struct Refusal(File);
+
+impl Refusal {
+    /// The exit status and the message. Call once the run has ended.
+    pub(crate) fn read(mut self) -> Option<(i32, String)> {
+        // One write of the step, below the size a pipe keeps whole.
+        let mut buf = [0; REFUSAL_MAX];
+        let n = self.0.read(&mut buf).ok().filter(|n| *n > 0)?;
+        let text = String::from_utf8_lossy(&buf[..n]);
+        let (code, message) = text.split_once(' ')?;
+        Some((code.parse().ok()?, message.to_owned()))
+    }
+}
+
+const REFUSAL_MAX: usize = 4096;
+
+/// The hidden command's name.
+pub const STEP: &str = "cap-step";
+
+/// Confine this process with the inherited ruleset and the socket filter, then become the
+/// command. It can only take rights away: without a ruleset there is no command. Returns
+/// the exit status when the command did not start; the supervisor reports why.
+pub fn confine_and_exec(ruleset: RawFd, refused: RawFd, command: &[OsString]) -> i32 {
+    let (code, message) = match start(ruleset, command) {
+        Ok(never) => match never {},
+        Err(refusal) => refusal,
+    };
+    let text = format!("{code} {message}");
+    let text = &text.as_bytes()[..text.len().min(REFUSAL_MAX)];
+    // SAFETY: writes a live buffer; a bad descriptor is only an error.
+    let sent =
+        refused > 2 && unsafe { libc::write(refused, text.as_ptr().cast(), text.len()) } >= 0;
+    if !sent {
+        eprintln!("{}: {message}", crate::PREFIX);
+    }
+    code
+}
+
+fn start(ruleset: RawFd, command: &[OsString]) -> Result<std::convert::Infallible, (i32, String)> {
+    let sandbox = |e: io::Error| (1, format!("cannot apply the sandbox: {e}"));
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| (2, "no command to run".to_owned()))?;
+    // The command gets standard input, output and error only. The filter does not stop it
+    // using a socket that the caller left open.
+    // SAFETY: only marks descriptors, for this process, to close at exec.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } < 0
+    {
+        return Err(sandbox(io::Error::last_os_error()));
+    }
+    let filter = filter::sockets().map_err(sandbox)?;
+    restrict(ruleset, &filter).map_err(sandbox)?;
+    let mut error = Command::new(program).args(args).exec();
+    if error.raw_os_error() == Some(libc::ENOEXEC) {
+        // A script with no `#!` line: run it as a shell does.
+        error = Command::new("/bin/sh").arg(program).args(args).exec();
+    }
+    let (code, reason) = crate::exec_error(&error);
+    Err((
+        code,
+        format!("{}: {reason}", program.to_string_lossy().escape_debug()),
+    ))
+}
+
+/// Confine the calling thread and what it starts. No fallback to an unconfined run.
+fn restrict(ruleset: RawFd, filter: &[libc::sock_filter]) -> io::Result<()> {
+    // SAFETY: only raw system calls on a live descriptor and a live filter.
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+            || libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    filter::install(filter)
 }
 
 #[cfg(all(test, feature = "integration"))]
@@ -231,7 +370,12 @@ fn a_parent_changed_after_the_check_does_not_redirect_a_grant() {
         if (echo no > checked/write/new) 2>/dev/null; then exit 12; fi"#,
     );
     cmd.arg("sh").arg(&root);
-    rules.apply(&mut cmd, None).unwrap();
+    let filter = filter::sockets().unwrap();
+    let fd = rules.fd.as_raw_fd();
+    // SAFETY: only raw system calls in the child. `rules` outlives it.
+    unsafe {
+        cmd.pre_exec(move || restrict(fd, &filter));
+    }
     let out = cmd.output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"checkedchecked");

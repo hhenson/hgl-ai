@@ -11,7 +11,7 @@ use hgl_ai_kit::testing::{
     hub_process::OwnedDir,
     layout::{LaidOut, Layout},
 };
-use hgl_ai_kit::{Clock, Draft, Hub, UtcClock};
+use hgl_ai_kit::{Draft, Hub, UtcClock};
 use serde_json::{Value, json};
 
 struct Daemon(Child);
@@ -34,13 +34,15 @@ async fn live_account_reading_rewrite_restart_and_cli() {
     let dir = OwnedDir::new("usage").unwrap();
     let credential = dir.path().join("key");
     fs::write(&credential, live.credential("usage").render()).unwrap();
+    let operator = dir.path().join("operator");
+    fs::write(&operator, live.credential("operator").render()).unwrap();
     let settings = dir.path().join("settings.toml");
     fs::write(
         &settings,
         format!(
-            "[usage.hub]\nurl = {:?}\ncredential = {:?}\n",
-            live.url(),
-            credential
+            "[usage.hub]\nurl = {url:?}\ncredential = {credential:?}\n\
+             [hub]\nurl = {url:?}\ncredential = {operator:?}\n",
+            url = live.url(),
         ),
     )
     .unwrap();
@@ -55,7 +57,6 @@ async fn live_account_reading_rewrite_restart_and_cli() {
         .connect("bridge.host-a", Arc::new(UtcClock))
         .await
         .unwrap();
-    let op = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
 
     let key = "doc.usage.account.claude.5e1f0c2a9b77";
     let mut writes = usage_hub.doc_watch(key).await.unwrap();
@@ -87,32 +88,34 @@ async fn live_account_reading_rewrite_restart_and_cli() {
     assert_eq!(first.value["buckets"][0]["used_pct"], 100.0);
     assert!(usage_hub.doc_keys("doc.usage.account.").await.unwrap() == [key]);
 
-    // Rewrite 5h to 0% via req.usage.override.
-    let rewrite = Draft::new(
-        "req.usage.override",
-        json!({
-            "way": "rewrite",
-            "item": { "runtime": "claude", "id": "5e1f0c2a9b77" },
-            "reason": "stale vendor reading",
-            "value": {
-                "buckets": [{
-                    "scope": "all",
-                    "window": "5h",
-                    "used_pct": 0,
-                    "resets_at": "20261218T190000Z"
-                }]
-            }
-        }),
-    )
-    .id("ov-live-1");
-    let until = UtcClock.now() + chrono::Duration::seconds(30);
-    let answer = op.request(rewrite, until).await.unwrap();
-    match answer {
-        hgl_ai_kit::Answer::Reply(msg) => {
-            assert_eq!(msg.body["state"], "done", "{}", msg.body);
-        }
-        other => panic!("expected reply, got {other:?}"),
-    }
+    // The list of ways and a bad figure need no settings, so no hub.
+    let offline = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hgl-ai-usage"))
+            .env("HGL_AI_HOST_FILE", dir.path().join("missing.toml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ways = offline(&["override"]);
+    assert_eq!(
+        String::from_utf8(ways.stdout).unwrap(),
+        "rewrite\nskip\nunskip\n"
+    );
+    let bad = offline(&["override", "rewrite", "5e1f0c2a9b77", "--reason", "r"]);
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+
+    // Rewrite 5h to 0% with the real command, as the operator.
+    let out = command()
+        .args(["override", "rewrite", "5e1f0c2a9b77"])
+        .args(["--bucket", "all", "5h", "0", "20261218T190000Z"])
+        .args(["--reason", "stale vendor reading", "--id", "ov-live-1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "rewrite claude.5e1f0c2a9b77 done (ov-live-1)\n"
+    );
 
     // One write from Unit::way and one from evt.usage.override advancing place.
     let after_way = writes.next().await.unwrap().unwrap();
@@ -157,6 +160,7 @@ async fn live_account_reading_rewrite_restart_and_cli() {
     );
     let shown: Value = serde_json::from_str(&run(&["--json", "show", "--all"])).unwrap();
     assert_eq!(shown["records"][0]["label"], "primary-claude");
+    assert_eq!(shown["records"][0]["buckets"][0]["used_pct"], 0.0);
     assert_eq!(
         run(&["forget", "5e1f0c2a9b77"]),
         "5e1f0c2a9b77 forgotten: claude.5e1f0c2a9b77\n"

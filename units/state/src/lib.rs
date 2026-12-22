@@ -137,6 +137,11 @@ impl<'a> Event<'a> {
             &Value::Null
         }
     }
+    // The worker or topic that the bridge stamped on a role's message, in
+    // place of the legacy seat name.
+    fn seat_parts(&self) -> Option<Value> {
+        self.msg.env.seat_parts.as_ref().map(|parts| json!(parts))
+    }
     // req.builder.run.v2 uses issue for a gate's PR, and for a role's
     // task otherwise. The builder copies it to either result summary.
     fn gate_pr(&self) -> Option<u64> {
@@ -172,6 +177,7 @@ impl<'a> Event<'a> {
                     .then(|| Task::read(self.b))
                     .flatten(),
             )
+            .chain(self.seat_parts().as_ref().and_then(Task::read))
     }
     fn task(&self) -> Option<Task> {
         self.tasks().next()
@@ -489,8 +495,9 @@ fn control_name(parts: &Value) -> Option<&str> {
 
 // A task topic uses its control seat's inbox. The task is checked
 // separately, and the fleet and turn keys still name the actual topic.
+// A bare name is that control seat's too.
 fn note_address(parts: &Value) -> String {
-    match control_name(parts) {
+    match parts.as_str().or_else(|| control_name(parts)) {
         Some(name) => format!("control.{}", token(name)),
         None => fleet::address(parts),
     }
@@ -512,6 +519,8 @@ impl Recipient {
             let seat = &e.b["seat"];
             if (to.is_object() && note_address(to) != note_address(seat))
                 || (to.is_string() && legacy.is_some_and(|s| to != s))
+                || e.seat_parts()
+                    .is_some_and(|parts| fleet::address(&parts) != fleet::address(seat))
             {
                 return None;
             }
@@ -1283,7 +1292,7 @@ pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Run
         .map_err(start_error)?;
     Service::new("state", env!("CARGO_PKG_VERSION"), hub)
         .consume(&schema::events())
-        .ways(&["rebuild"])
+        .ways(command::WAYS)
         .start(Projector(Mutex::new(Some(picture))))
         .await
 }

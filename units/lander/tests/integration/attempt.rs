@@ -306,6 +306,17 @@ async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Re
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
     let facts = fleet.facts().await?;
     fleet.publish(&facts).await?;
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
+    ))?;
+    let mut built = example["body"].clone();
+    built["repo"] = json!("demo");
+    built["head"] = json!(fleet.rig.staged.head);
+    built["base_sha"] = json!(fleet.rig.staged.main);
+    let id = built["id"].as_str().unwrap().to_owned();
+    let about = fleet.landing().about.unwrap();
+    let event = Draft::new("evt.builder.built", built).v(2).about(about);
+    fleet.hub("builder").publish(event).await?;
     // No event says so: only the receiver knows of the two moves.
     let next = commit(&fleet.rig.primary, &[&fleet.rig.visit], "visit-3").await?;
     let moved = ["update-ref", VISIT, &next];
@@ -313,6 +324,17 @@ async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Re
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     past_errors(&fleet, &hub, &idle, &lander, lacks_review).await;
+    // The status says why the review and the build do not count.
+    let last = super::stated(&hub, STATUS).pop().unwrap();
+    for (item, what) in [(2, " seq "), (5, id.as_str())] {
+        let (status, record) = row(&last, item);
+        assert_eq!(status, "missing");
+        assert!(record.contains(what), "{record}");
+        assert!(
+            record.contains("before the branch's present visit"),
+            "{record}"
+        );
+    }
     assert!(fleet.gates.lock().unwrap().is_empty());
     fleet.publish(&[reviewed_again(&facts)]).await?;
     past_errors(&fleet, &hub, &idle, &lander, landed).await;

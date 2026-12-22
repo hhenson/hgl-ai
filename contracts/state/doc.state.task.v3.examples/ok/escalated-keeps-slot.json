@@ -1,0 +1,36 @@
+{
+  "repo": "demo",
+  "issue": 12,
+  "last": {
+    "stream": "NOTE",
+    "seq": 116210,
+    "kind": "escalate",
+    "sender": "coordinator",
+    "recipient": {
+      "kind": "control",
+      "name": "controller"
+    },
+    "at": "20261219T113001Z"
+  },
+  "slot": {
+    "stream": "NOTE",
+    "seq": 88010
+  },
+  "trees": [
+    {
+      "host": "host-a",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": false,
+      "created_at": "20261219T083000Z"
+    }
+  ],
+  "folded": {
+    "place": 120803,
+    "id": "evt-0412-7c1e"
+  }
+}

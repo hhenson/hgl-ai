@@ -160,6 +160,22 @@ struct Excluded {
     signoff: Option<Refusal>,
 }
 
+impl Excluded {
+    fn note(&mut self, signoff: bool, seq: u64, seat: String, why: String) {
+        let slot = if signoff {
+            &mut self.signoff
+        } else {
+            &mut self.receipt
+        };
+        *slot = Some(Refusal { seq, seat, why });
+    }
+}
+
+/// Why evidence stored up to EVT place `after` does not count.
+pub(crate) fn earlier(after: u64) -> String {
+    format!("from before the branch's present visit, which counts after EVT {after}")
+}
+
 #[derive(Default)]
 pub(crate) struct Reviews<'a> {
     pub eligible: Vec<Review<'a>>,
@@ -351,26 +367,20 @@ pub(crate) fn reviews<'a>(
             }
         }
         // Deduplicate against earlier visits before discarding their credit.
-        if m.place.seq <= after {
-            continue;
-        }
+        let past = m.place.seq <= after;
         if signoff && seat.as_ref().is_ok_and(|key| writers.seats.contains(key)) {
             continue;
         }
-        if revoked {
+        if past || revoked {
             if let Ok(seat) = seat
                 && m.body["verdict"] == "clean"
             {
-                let slot = if signoff {
-                    &mut reviews.excluded.signoff
+                let why = if revoked {
+                    format!("revoked bridge identity {}", m.env.sender)
                 } else {
-                    &mut reviews.excluded.receipt
+                    earlier(after)
                 };
-                *slot = Some(Refusal {
-                    seq: m.place.seq,
-                    seat,
-                    why: format!("revoked bridge identity {}", m.env.sender),
-                });
+                reviews.excluded.note(signoff, m.place.seq, seat, why);
             }
             continue;
         }

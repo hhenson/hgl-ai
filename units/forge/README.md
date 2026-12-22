@@ -237,13 +237,21 @@ is missing, if the labels changed during the read, or if it does not
 account for a label seen before. `seen` keeps each such label across
 partial reads, discarded attempts and restarts:
 
-- Every read that shows a label counts, also of the issue or PR itself,
-  and so does a webhook. An event that shows a label is published only
-  after the documents that name the issue have its row.
+- Every read that shows a label counts, also of the issue or PR itself.
+  An event that shows a label is published only after the documents that
+  name the issue have its row.
+- A signed webhook of any kind counts with the labels it came with. They are
+  written before the forge is read again for it, also if that read shows
+  none, fails, or nothing is published. If the label went in the meantime,
+  it must be added and removed again, as below.
 - `from` is one more than `last`, the greatest ID in a timeline whose read
   began after the label was seen. A removal before `from` clears nothing.
   If a label is removed between the sighting and that read, the history
   stays unknown until the label is added and removed again on the forge.
+- `timelines` has the greatest ID ever read of a timeline that neither
+  `read` nor `kept` states. A later `from` is more than that, so a removal
+  that one read loses and a later one shows again clears nothing newer. If
+  such an entry does not fit, `whole` is false.
 - `names` are the references that led to the subject. If one leads
   elsewhere later, the row follows it, also after the reference was out of
   the set.
@@ -298,7 +306,14 @@ comes first and refuses both refs, or follows both.
 - **Facts:** a digest of the state and labels of the PR and the named issues, the
   PR's title and text, each review with its author, verdict, text, commit and
   dismissal, and each code thread comment with its author, text, place, commits
-  and resolution. An author counts with name and kind of account.
+  and resolution. An author counts with name and kind of account. For the risk
+  evidence it also has the text of each ordinary comment of the PR, the closing
+  references that the forge recorded from any of its texts, and the history of
+  the labels with who added and removed each. An issue that the PR closes counts
+  like a named one, in whichever repository of the forge it is. The question need
+  not name it. Of each of these the length of the timeline and its last record
+  count too. So anything new on one of them, of whatever kind, refuses an attempt
+  from before it, and the lander asks again.
 - **Hub places:** stream, its creation time, subject and sequence for each
   document, set of documents and event subject that the lander read. The receiver
   reads the hub last, under the locks, and refuses if anything is stored there

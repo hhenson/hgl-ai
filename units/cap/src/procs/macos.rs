@@ -418,6 +418,22 @@ impl Sample {
             let _ = p.signal(signal);
         }
     }
+
+    /// `send` to the live leader (`None`) and to each member that `sent` does not hold.
+    /// The leader is unreaped, so its pid alone names it.
+    pub(crate) fn once(
+        &self,
+        sent: &mut super::SentOnce,
+        leader: Option<u32>,
+        send: impl Fn(Option<&Process>) -> bool,
+    ) {
+        if let Some(pid) = leader {
+            sent.send(pid, None, || send(None));
+        }
+        for p in &self.members {
+            sent.send(p.pid(), p.start_token().ok(), || send(Some(p)));
+        }
+    }
 }
 
 /// How a listed PID was bound before the listing that classifies it.
@@ -605,6 +621,51 @@ mod tests {
                     .unwrap();
                 assert!(out.forwarded && out.stopped && !out.killed);
                 assert_eq!(out.command_status, 0);
+            }
+        }
+
+        #[test]
+        fn the_grace_sends_term_once() {
+            use std::io::{BufRead, BufReader};
+            use std::sync::atomic::AtomicU32;
+
+            // Bash (dash leaves `read` at a signal) counts its TERMs and reports them as its status. The time
+            // limit's TERM and a forwarded one are each followed by five more sweeps.
+            for forwarded in [false, true] {
+                let (_dir, mut child) =
+                    child_with_missing_marker(std::process::Command::new("bash").args([
+                        "-c",
+                        r#"n=0; trap 'n=$((n+1))' TERM; echo ready
+                        while :; do read -r x && break; [ $? -gt 128 ] || break; done
+                        exit $n"#,
+                    ]));
+                let mut ready = String::new();
+                BufReader::new(child.take_stdout().unwrap())
+                    .read_line(&mut ready)
+                    .unwrap();
+                assert_eq!(ready, "ready\n");
+                let mut stdin = child.take_stdin();
+                let mut sweeps = 0;
+                let signals = AtomicU32::new(if forwarded { 1 << libc::SIGTERM } else { 0 });
+                let (out, _) = child
+                    .supervise_profile(
+                        Some(&signals),
+                        |_| !forwarded,
+                        |_, _| {
+                            sweeps += 1;
+                            if sweeps == 6 {
+                                drop(stdin.take());
+                            }
+                            Sample::new()
+                        },
+                        || NO_LIMIT,
+                        None,
+                        || true,
+                    )
+                    .unwrap();
+                assert_eq!((out.time_limit, out.forwarded), (!forwarded, forwarded));
+                assert!(!out.killed, "{out:?}");
+                assert_eq!(out.command_status, 1, "{out:?}");
             }
         }
 

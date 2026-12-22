@@ -188,6 +188,10 @@ pub fn check_build(r: &Value, b: &Value) -> Result<()> {
         "build was asked for another purpose"
     );
     ensure!(
+        request["body"]["unit"] == r["unit"],
+        "build was asked for another unit"
+    );
+    ensure!(
         asked == asker && target(b)?.is_none_or(|seat| seat == asker.seat),
         "build answers another ask"
     );
@@ -360,6 +364,8 @@ mod tests {
             ("/asked/request/env/id", json!("ask-other")),
             ("/asked/request/env/kind", json!("req.tester.run")),
             ("/asked/request/body/purpose", json!("iterate")),
+            ("/asked/request/body/unit", json!("another")),
+            ("/asked/request/body/unit", Value::Null),
             ("/asked/request/body/notify", json!("demo-7-impl")),
         ] {
             let mut b = good.clone();

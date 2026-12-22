@@ -3,6 +3,7 @@ use crate::{
     job::Job,
     redact::{escape, redact, single_line},
     review::{Review, Scope},
+    work::Conflict,
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -11,6 +12,13 @@ pub struct Context<'a> {
     pub job: &'a Job,
     pub file: &'a Value,
     pub held: Option<&'a str>,
+    pub merge: Option<&'a Merge>,
+}
+
+/// The role's merge of main for a conflict sent back (hgl-ai#2991).
+pub enum Merge {
+    Waits(String, Vec<Conflict>),
+    Failed(String, String),
 }
 
 // v2 task_class. An assignment sets the class, a sendback only raises
@@ -78,12 +86,45 @@ pub fn build(c: Context<'_>) -> String {
     if let Some(class) = task_class(j, c.file) {
         let _ = write!(s, " ({class})");
     }
-    s.push_str(". The checkout is the current directory.\nThe role commits what you leave as work in progress and pushes it at turn end. Send `hgl-ai note send --kind ready --body-file FILE` to request a Ready build when done. End the turn without waiting for builds or tests. Return a JSON handoff with done, next, open, found and a layer array of {layer, line, rests_on}.\n");
+    s.push_str(". The checkout is the current directory. Git is not available in this turn.\nThe role commits what you leave as work in progress and pushes it at turn end. Send `hgl-ai note send --kind ready --body-file FILE` to request a Ready build when done. End the turn without waiting for builds or tests. Return a JSON handoff with done, next, open, found and a layer array of {layer, line, rests_on}.\n");
     if let Some(reason) = c.held {
         let _ = writeln!(s, "The previous round end was held. {reason}");
     }
+    if let Some(merge) = c.merge {
+        merging(&mut s, merge);
+    }
     context(j, &mut s);
     s
+}
+
+fn merging(s: &mut String, merge: &Merge) {
+    const MAX: usize = 200;
+    let (base, conflicts) = match merge {
+        Merge::Waits(base, conflicts) => (base, conflicts),
+        Merge::Failed(base, why) => {
+            let _ = writeln!(
+                s,
+                "The role could not merge main at {base} for the conflict that was sent back: {why}. If you cannot clear that by editing files, report it with a `blocked` note."
+            );
+            return;
+        }
+    };
+    let _ = writeln!(
+        s,
+        "The role merged main at {base} into the checkout for the conflict that was sent back. It makes the merge commit at turn end, from the files as you leave them."
+    );
+    if conflicts.is_empty() {
+        s.push_str("No conflict is left. Check that both sides still work together.\n");
+        return;
+    }
+    s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");
+    for c in conflicts.iter().take(MAX) {
+        let markers = if c.marked { "" } else { ", no markers" };
+        let _ = writeln!(s, "- {}: {}{markers}", c.path, c.kind);
+    }
+    if conflicts.len() > MAX {
+        let _ = writeln!(s, "- and {} more", conflicts.len() - MAX);
+    }
 }
 
 pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
@@ -111,6 +152,33 @@ pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
     let _ = writeln!(
         s,
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
+    );
+    context(j, &mut s);
+    s
+}
+
+pub fn signoff(j: &Job, r: &Review, scope: &Scope) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nYour sign-off is asked for {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        r.pr,
+        j.repo(),
+        j.issue(),
+        r.head,
+        scope.main
+    );
+    s.push_str("The architect's bar applies to this change. Read the whole assigned diff and judge it against the agreed design, the contracts and the recorded rulings. A reviewer checks it for defects apart from this. An earlier sign-off covers its own head only.\n");
+    let receipt = json!({"kind":"signoff","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
+        "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
+    let _ = writeln!(
+        s,
+        "Send exactly one answer. To sign off, send this JSON with `hgl-ai note send --kind signoff --body-file -` on stdin, with what you checked as evidence and any limitations. To withhold it, send `hgl-ai note send --kind blocked --body-file -` with each objection, its file and line. The bridge publishes the answer.\n{receipt}"
     );
     context(j, &mut s);
     s
@@ -251,6 +319,7 @@ mod tests {
                 job: &job,
                 file: &json!({"branch":"topic"}),
                 held: Some("push refused"),
+                merge: None,
             })
         };
         let s = render(&v);

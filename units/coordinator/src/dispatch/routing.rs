@@ -331,8 +331,8 @@ fn plan_item(
         &judgement,
         |path, index, refuses| {
             let stage = &path.stage[index].id;
-            // MainNeed::Any is independent of a baseline. A checkout alone
-            // cannot establish current main for the other two relations.
+            // MainNeed::Any is independent of a baseline. For the other two
+            // relations the lander has refused what the checkouts showed.
             if main.is_none()
                 && !checked.receipts.is_empty()
                 && path.stage[index].main != crate::review_policy::MainNeed::Any
@@ -607,12 +607,23 @@ impl Dispatch {
                 usage: &usage,
                 now: hub.clock().now(),
             };
-            let check = |carry| {
+            let check = |main, carry| {
                 let (row, landing) = (&j.row, &self.landing);
                 row.proofs
                     .check(task, c, &row.review, &pool, landing, main, carry)
             };
-            let checked = check(None);
+            let denied = j.row.routing.denied(visit.as_ref());
+            // The lander names `main` only for an ask, and the first ask needs
+            // a review (#3386). Until it does, go by the newest review's own
+            // checkout. The lander judges the ask against the real `main`.
+            let assumed = match main {
+                Some(_) => None,
+                None => check(None, None)
+                    .ok()
+                    .and_then(|facts| facts.checkout_main(denied)),
+            };
+            let base = main.or(assumed.as_deref());
+            let checked = check(base, None);
             if sendback.is_none() {
                 let objections: Vec<_> = checked
                     .as_ref()
@@ -673,10 +684,10 @@ impl Dispatch {
                 None
             };
             // Ask the lander before another review of what may still carry.
-            let reviewed = [None, Some(j.row.routing.denied(visit.as_ref()))]
+            let reviewed = [None, Some(denied)]
                 .into_iter()
                 .filter(|_| sendback.is_none())
-                .filter_map(|carry| check(carry).ok())
+                .filter_map(|carry| check(base, carry).ok())
                 .find(|facts| landing::reviewed(doc.as_ref(), facts, &tuning));
             let holds = reviewed.is_some();
             evidence = reviewed
@@ -696,7 +707,7 @@ impl Dispatch {
                     }
                     let open = facts.open_finding.then(|| facts.last_finding()).flatten();
                     let next = match &doc {
-                        Some(doc) => plan_item(&j.row, c, doc, &facts, &pool, main, tuning)?,
+                        Some(doc) => plan_item(&j.row, c, doc, &facts, &pool, base, tuning)?,
                         // No review is due, but contradictions stop the ask.
                         None if facts.conflict => {
                             return Err("conflicting evidence for landing".into());

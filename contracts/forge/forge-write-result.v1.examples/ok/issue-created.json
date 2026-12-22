@@ -1,0 +1,6 @@
+{
+  "op": "create_issue",
+  "key": "release:gh-issue-311",
+  "number": 2400,
+  "created": true
+}
