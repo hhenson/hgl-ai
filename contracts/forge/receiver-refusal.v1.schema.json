@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "receiver-refusal.v1: why the receiver refused a push that states a landing-attempt.v1 (units/forge/README.md, \"Receiver\"; hgl-ai#2962). A part: an example is the value. New in v3; v2 has none. It is one line of the receiver's error output, `hgl-refused ` and this value as JSON. The receiver checks twice. A refusal by the first check reaches the lander in the push's output, where Git puts `remote: ` before the line. A refusal by the second check, while Git holds the refs, is certain only in the forge's log. The lander counts and reports with it and never decides by it: only `main` says whether an attempt landed.",
+  "type": "object",
+  "properties": {
+    "nonce": {
+      "description": "The attempt's nonce. Absent where the receiver could not read the attempt.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "reason": {
+      "description": "The reason, for a person. No reader parses it.",
+      "type": "string",
+      "minLength": 1
+    },
+    "hub": {
+      "description": "The place in the attempt's evidence that the hub has gone past. Absent for every other reason, also where the hub could not be read. The receiver stops at the first such place in the attempt's order, so there can be more.",
+      "type": "object",
+      "properties": {
+        "stream": {"description": "As the attempt states it.", "type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+        "subject": {"description": "As the attempt states it: it can be a filter.", "type": "string", "pattern": "^[^\\s]+$"},
+        "after": {"description": "As the attempt states it.", "type": "integer", "minimum": 0},
+        "found": {"description": "The sequence in `stream` of the first message on `subject` after `after`.", "type": "integer", "minimum": 1}
+      },
+      "required": ["stream", "subject", "after", "found"]
+    }
+  },
+  "required": ["reason"]
+}
