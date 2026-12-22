@@ -52,8 +52,8 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, HOST_PREFIX, Hub, HubError,
     Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat,
-    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_name, is_host, is_sender,
-    is_token, reply_kind, unit_of,
+    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_message_stream,
+    check_name, is_host, is_sender, is_token, reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -1408,12 +1408,8 @@ impl Hub for NatsHub {
     }
 
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+        check_message_stream(place)?;
         let (stream, seq) = (place.stream.as_str(), place.seq);
-        if ![EVENTS, NOTES].contains(&stream) {
-            return Err(HubError::Invalid(format!(
-                "{stream:?} is not a message stream"
-            )));
-        }
         let raw = match self.conn.stream(stream).await?.get_raw_message(seq).await {
             Ok(raw) => raw,
             Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {

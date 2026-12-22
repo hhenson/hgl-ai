@@ -35,8 +35,8 @@ use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, HOST_PREFIX, Hub, HubError,
     Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat,
-    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_name, covers, is_host,
-    matches, reply_kind, unit_of,
+    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_message_stream,
+    check_name, covers, is_host, matches, reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -1213,6 +1213,7 @@ impl Hub for MemoryClient {
     }
 
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+        check_message_stream(place)?;
         let found = {
             let state = self.hub.lock();
             state

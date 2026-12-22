@@ -668,6 +668,9 @@ pub async fn keeps_request_intake(f: &dyn Fixture) {
         assert_eq!(m.env.id, id);
         assert_eq!(m.place.stream, crate::hub::memory::REQUESTS);
         f.check_request_time(m).await;
+        // Its stream holds the request now, and still it is not read by place.
+        let refused = asker.read_at(&m.place).await;
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
         first.push(m.clone());
         batch.push(got);
         if id == "intake-c" {
@@ -1029,6 +1032,9 @@ pub async fn reads_a_message_at_its_place(f: &dyn Fixture) {
     let mut missing = two.place.clone();
     missing.seq += 1000;
     assert_eq!(hub.read_at(&missing).await.unwrap(), None);
+    let other = Place::new("OTHER", 1);
+    let refused = hub.read_at(&other).await;
+    assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
 }
 
 pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
