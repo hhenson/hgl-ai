@@ -834,6 +834,9 @@ impl Lane {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let purpose = field(record, "purpose")?;
+        // An older builder accepted what a request is refused for now.
+        request::check_tests(b)
+            .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
         let (ws, tree_key) = self.take(record, cancel)?;
         let dir = format!("units/{unit}");
         let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();

@@ -222,6 +222,11 @@ Activation and startup share commit-specific snapshots on the hub.
 Ready uses the installed main recipe. A request that names a recipe
 commit uses only data for that commit. The lane verifies the checkout.
 
+A request that names a test twice in `test.steps`, or none, is refused: the
+tester would refuse the event, and the asker would wait for good. A build
+that an older builder accepted so ends as not run with the cause
+`invalid-request`.
+
 For pre-activation lookups, set `[builder.placement_sources]` entries
 by repository to existing, up-to-date Git object stores on each
 executor. Use full repositories with the required commits and history.
