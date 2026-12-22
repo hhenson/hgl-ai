@@ -20,6 +20,8 @@ use std::{
 
 #[path = "roll/hand_over.rs"]
 mod hand_over;
+#[path = "roll/inputs.rs"]
+mod inputs;
 #[path = "roll/limits.rs"]
 mod limits;
 #[path = "roll/replay.rs"]
@@ -28,6 +30,8 @@ mod replay;
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
+// The event that asked for each artifact, by the builder's example.
+const LANDED: &str = "01JFH000000000000000000120";
 const BUILD: &str = "20261218-161000-2b3c4d";
 const DEPLOY_BUILD: &str = "20261218-161010-aaaaaa";
 const PACKAGE: &str = "20261218-161020-123456";
@@ -207,6 +211,7 @@ impl Fleet {
         self.hub("lander")
             .publish(
                 Draft::new("evt.lander.landed", landed["body"].clone())
+                    .id(LANDED)
                     .about(serde_json::from_value(landed["env"]["about"].clone()).unwrap()),
             )
             .await

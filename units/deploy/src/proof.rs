@@ -26,6 +26,11 @@ pub struct Plan {
     // Unlike a roll request, only a landing changes the tree a package saw.
     pub main_versions: Map<String, String>,
     pub release_inputs: Map<String, Map<String, String>>,
+    // Unit and version to the platforms on which an artifact's own record
+    // names its landing. `landed` has every platform of a gate, so a part of
+    // one never goes there. See `recover_inputs`.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub recovered: Map<String, Map<String, Set<String>>>,
     pub builds: Map<String, Artifact>,
     // Latest release attempt per build, including attempts awaiting retry.
     // Only a verdict can supply evidence for the selected attempt.
@@ -374,11 +379,18 @@ impl Plan {
         }
         for (release, inputs) in &mut self.release_inputs {
             let place = |unit: &str, version: &str| landings.get(unit)?.get(version).copied();
-            if place("release", release).is_some_and(|place| place > at)
-                && let Some(input) = inputs.get_mut(unit)
-                && place(unit, input).is_some_and(|place| place < at)
-            {
-                *input = version.into();
+            if place("release", release).is_none_or(|place| place <= at) {
+                continue;
+            }
+            match inputs.get(unit).map(|input| place(unit, input)) {
+                Some(Some(place)) if place < at => {
+                    inputs.insert(unit.into(), version.into());
+                }
+                // Nothing here says which came first. The records can.
+                Some(None) => {
+                    inputs.remove(unit);
+                }
+                _ => {}
             }
         }
     }
@@ -582,6 +594,13 @@ impl Plan {
                     && explicit.map_or(a.without.is_empty(), |wanted| *id == wanted)
             })
             .max_by_key(|(_, a)| a.seq)
+    }
+
+    fn packed_landing(&self, unit: &str, version: &str, platform: &String) -> bool {
+        let landed = self.landed.get(unit).and_then(|v| v.get(version));
+        let recovered = self.recovered.get(unit).and_then(|v| v.get(version));
+        landed.is_some_and(|p| p.contains(platform))
+            || recovered.is_some_and(|p| p.contains(platform))
     }
 
     pub(crate) fn pinned_build(&self, id: &str) -> bool {
@@ -1037,6 +1056,145 @@ impl Proof<'_> {
         Ok(None)
     }
 
+    /// The place of the landing that asked for this artifact, while the hub
+    /// still has the event. The builder keeps what asked in the record.
+    async fn landing(&self, p: &Plan, d: &Value) -> Result<Option<u64>> {
+        let (id, unit, version) = (string(&d["id"]), string(&d["unit"]), string(&d["version"]));
+        let key = platform(d);
+        if let Some(place) = p
+            .places
+            .as_ref()
+            .and_then(|places| places.landings.get(unit)?.get(version))
+        {
+            ensure!(
+                p.landed
+                    .get(unit)
+                    .and_then(|versions| versions.get(version))
+                    .is_some_and(|platforms| platforms.contains(&key)),
+                "{unit} {version} not landed on {key}"
+            );
+            return Ok(Some(*place));
+        }
+        let event = &d["asked"]["event"];
+        let ask = &event["body"];
+        ensure!(
+            event["kind"] == "evt.lander.landed"
+                && ask["purpose"] == "artifact"
+                && ask["repo"] == self.repo
+                && ask["unit"] == unit
+                && ask["head"] == version
+                && platform(ask) == key,
+            "no landing for packed artifact {id} on {key}"
+        );
+        let Some(m) = self.hub.fetch(string(&event["id"])).await? else {
+            return Ok(None);
+        };
+        ensure!(
+            m.env.kind == "evt.lander.landed"
+                && m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(self.repo)
+                && m.body["merge"]["resulting_main"] == version
+                && m.body["units"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["unit"] == unit
+                            && row["platforms"]
+                                .as_array()
+                                .is_some_and(|platforms| platforms.contains(&json!(key)))
+                    })
+                }),
+            "packed artifact {id} names another landing"
+        );
+        Ok(Some(m.place.seq))
+    }
+
+    /// Fill in what a release packed, where the set did not see the landing
+    /// or an older service left no entry. The builder read each version from
+    /// the release tree and named it in the package's record, which must match
+    /// its event. The artifact's own record must name its landing. Every
+    /// landing that is known must agree.
+    pub(crate) async fn recover_inputs(&self, p: &mut Plan, release: &str) -> Result<()> {
+        let mut inputs = p.release_inputs.get(release).cloned().unwrap_or_default();
+        let mut recovered = p.recovered.clone();
+        let mut place = None;
+        for (id, a) in &p.builds {
+            if a.unit != "release" || a.version != release || !a.passed {
+                continue;
+            }
+            // Admission reports what is wrong with the package itself.
+            let Ok(package) = self.work(p, "builder", id).await else {
+                continue;
+            };
+            for row in package.record["packed"].as_array().into_iter().flatten() {
+                let (unit, version) = (string(&row["unit"]), string(&row["version"]));
+                let known = inputs.get(unit);
+                if known.is_some_and(|known| {
+                    known != version || p.packed_landing(unit, version, &a.platform)
+                }) {
+                    continue;
+                }
+                ensure!(
+                    hgl_ai_kit::hub::is_head(version) && platform(row) == a.platform,
+                    "packed {unit} has no version"
+                );
+                let artifact = self.packed_artifact(p, row).await?.with_context(|| {
+                    format!(
+                        "no landed artifact for packed work {}",
+                        string(&row["build"])
+                    )
+                })?;
+                let d = self
+                    .schemas
+                    .doc(
+                        self.hub,
+                        &format!("doc.builder.build.{artifact}"),
+                        "doc.builder.build.v2",
+                    )
+                    .await?
+                    .value;
+                ensure!(
+                    artifact_matches(&d, unit, version, &a.platform) && d["repo"] == self.repo,
+                    "wrong packed input {unit} {artifact}"
+                );
+                p.check_evidence("builder", &artifact, &d)?;
+                let input = self.landing(p, &d).await?;
+                if place.is_none() {
+                    place = Some(self.landing(p, &package.record).await?);
+                }
+                let release_place = place.flatten();
+                // The hub drops its oldest events first.
+                ensure!(
+                    input.is_none_or(|input| release_place.is_some_and(|place| input <= place)),
+                    "packed {unit} {version} landed after release {release}"
+                );
+                if let Some((other, _)) = p
+                    .places
+                    .as_ref()
+                    .and_then(|places| places.landings.get(unit))
+                    .into_iter()
+                    .flatten()
+                    .find(|(other, at)| {
+                        *other != version
+                            && release_place.is_some_and(|place| **at <= place)
+                            && input.is_none_or(|input| **at > input)
+                    })
+                {
+                    bail!("release {release} holds {unit} {other}, not the packed {version}");
+                }
+                recovered
+                    .entry(unit.into())
+                    .or_default()
+                    .entry(version.into())
+                    .or_default()
+                    .insert(a.platform.clone());
+                inputs.insert(unit.into(), version.into());
+            }
+        }
+        if !inputs.is_empty() {
+            p.release_inputs.insert(release.into(), inputs);
+            p.recovered = recovered;
+        }
+        Ok(())
+    }
+
     async fn packed(
         &self,
         plan: &Plan,
@@ -1174,10 +1332,7 @@ impl Proof<'_> {
                 let b = &input.record;
                 let artifact = string(&b["id"]);
                 ensure!(
-                    p.landed
-                        .get(string(&b["unit"]))
-                        .and_then(|v| v.get(string(&b["version"])))
-                        .is_some_and(|platforms| platforms.contains(key)),
+                    p.packed_landing(string(&b["unit"]), string(&b["version"]), key),
                     "no landing for packed artifact {artifact} on {key}"
                 );
                 ensure!(

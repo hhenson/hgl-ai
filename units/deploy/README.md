@@ -30,6 +30,15 @@ the inputs of the releases that landed after it. It does not undo a later
 landing or roll. In a set from an older service, no older event changes what
 is wanted: roll that version by request.
 
+A package must hold the versions of its release tree. The set notes them at
+the release's landing. It can lack one that landed before the set began, or
+all of them for a release from before an upgrade. Deploy then takes the
+version that the builder read from the tree and named in the package. The
+artifact's record must name its own landing, and no landing that is known may
+disagree. Otherwise the release stays in `stalled` with the reason. The input
+still needs a release verdict in the set. Where that event is gone, the
+tester's `fresh` override of the run gives a new one.
+
 The agent rechecks the reserved unit's entire gate before and after staging.
 The reservation records a digest of the builds, runs and reuse chains in that
 proof. Unrelated landings do not invalidate it.

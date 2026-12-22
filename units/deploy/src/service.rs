@@ -318,6 +318,16 @@ impl Deploy {
                 .retry_pending(p, Set::from([op.build.clone()]), true)
                 .await?;
         }
+        // `prune` leaves an unknown input out. Say why where it matters.
+        let target = request.as_ref().filter(|(_, r)| r.unit == "release");
+        if let Some(version) = target
+            .map(|(_, r)| &r.version)
+            .or_else(|| p.wanted.get("release"))
+            .cloned()
+            && let Err(e) = proof.recover_inputs(p, &version).await
+        {
+            p.stalled.insert("release".into(), e.to_string());
+        }
         p.blocked = None;
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
         if let Some(roll) = override_roll {
@@ -928,7 +938,11 @@ impl Unit for Deploy {
                 .transpose()?
                 .unwrap_or_default();
             let h = ctx.hub.as_ref();
-            let (p, rev) = Plan::load(h).await?;
+            let (mut p, rev) = Plan::load(h).await?;
+            let proof = self.proof(h);
+            if unit == "release" {
+                proof.recover_inputs(&mut p, version).await?;
+            }
             let platforms = p
                 .landed
                 .get(unit)
@@ -944,7 +958,6 @@ impl Unit for Deploy {
                 "contract order".to_string(),
                 "pin and previous failure checks".into(),
             ];
-            let proof = self.proof(h);
             for key in h.doc_keys("doc.deploy.host.").await? {
                 let host = proof.host(&key).await?;
                 if host.units.contains_key(unit) {

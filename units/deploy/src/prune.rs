@@ -277,6 +277,19 @@ impl Proof<'_> {
     /// Drop landings and results that no version in use needs. The caller
     /// has read every host: a version is in use while any host reports it.
     pub(crate) async fn prune(&self, p: &mut Plan, hosts: &Map<String, Host>) -> Result<()> {
+        // A package kept for a roll-back needs the versions that it packed.
+        // Until they agree, the landings before it stay to be compared.
+        let mut unsettled = None;
+        for (unit, version) in p.live_versions(hosts) {
+            if unit == "release"
+                && let Err(e) = self.recover_inputs(p, &version).await
+            {
+                tracing::warn!(error = %e, %version, "cannot recover the packed versions");
+                let places = p.places.as_ref();
+                let place = places.and_then(|p| p.landings.get("release")?.get(&version));
+                unsettled = unsettled.max(place.copied());
+            }
+        }
         let live = p.live_versions(hosts);
         let in_use = |a: &Artifact| live.contains(&(a.unit.clone(), a.version.clone()));
         let mut walk = Walk::default();
@@ -374,9 +387,15 @@ impl Proof<'_> {
         for (unit, versions) in &mut p.landed {
             versions.retain(|version, _| live.contains(&(unit.clone(), version.clone())));
         }
+        for (unit, versions) in &mut p.recovered {
+            versions.retain(|version, _| live.contains(&(unit.clone(), version.clone())));
+        }
+        p.recovered.retain(|_, versions| !versions.is_empty());
         let places = p.places.get_or_insert_default();
         for (unit, versions) in &mut places.landings {
-            versions.retain(|version, _| live.contains(&(unit.clone(), version.clone())));
+            versions.retain(|version, place| {
+                Some(*place) <= unsettled || live.contains(&(unit.clone(), version.clone()))
+            });
         }
         for places in [&mut places.builds, &mut places.verdicts, &mut places.runs] {
             places.retain(|id, _| keep.contains(id));
