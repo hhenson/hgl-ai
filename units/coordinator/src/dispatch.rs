@@ -93,6 +93,8 @@ struct Row {
     proofs: crate::proof::Proofs,
     #[serde(default)]
     routing: routing::Routing,
+    #[serde(default)]
+    refusals: crate::refusal::Refusals,
     // A redelivered ask must stay ended when this task returns from the archive.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended_asks: BTreeMap<String, BTreeSet<String>>,
@@ -139,6 +141,7 @@ impl Row {
                 review: Default::default(),
                 proofs: Default::default(),
                 routing: Default::default(),
+                refusals: Default::default(),
                 ended_asks: BTreeMap::new(),
                 label_id: None,
                 pending: None,
@@ -406,6 +409,7 @@ impl Dispatch {
                 "evt.rules.changed",
                 "evt.bridge.seat",
                 "evt.lander.status",
+                "evt.lander.refused",
                 "evt.forge.pr",
                 "evt.bridge.turn",
                 "evt.roles.done",
@@ -810,6 +814,15 @@ impl Dispatch {
                 Ok(None) => return Ok(Handled::Done),
                 Err(why) => return Ok(Handled::Refused(why.into())),
             }
+        } else if let Fact::Refusal(r) = &fact {
+            // A refusal answers an ask for a PR whose task was proved first.
+            match crate::pull::Observation::owner(hub, &r.repo, r.pr).await? {
+                None => return Ok(Handled::Done),
+                Some(task) if r.issue.is_some_and(|n| n != task.issue) => {
+                    return Ok(Handled::Refused("conflicting PR owner".into()));
+                }
+                Some(task) => (task, None),
+            }
         } else if let Some(task) = fact.task() {
             (task.clone(), None)
         } else {
@@ -869,6 +882,12 @@ impl Dispatch {
                 row.proofs.seat(m, &w, observed.workers.get(&w));
                 false
             }
+            Fact::Refusal(refusal) => {
+                let after = row.review.visit().map_or(0, |(_, _, after)| after);
+                let refusal = refusal.bound(tuning.lander_text_bytes);
+                row.refusals.record(&m.env.id, refusal, after);
+                false
+            }
             Fact::Receipt(_, proof) => {
                 row.proofs
                     .record(&m.env.id, *proof, tuning.round_evidence_bytes);
@@ -920,6 +939,7 @@ impl Dispatch {
                 journal.reservations.retain(|(w, _)| w.task != task);
                 journal.reserved_asks.retain(|r| r.worker.task != task);
                 row.ended_asks.clear();
+                row.refusals = Default::default();
                 row.pending = None;
                 row.deferred = None;
                 row.work = Work {

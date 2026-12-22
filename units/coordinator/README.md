@@ -63,11 +63,13 @@ in the last slice.
 | `history_reads` | 64 | 1 to 1024 | EVT places asked for at once while history is read |
 | `review_search_limit` | 100000 | 1 to 10000000 | Stage assignments the judge tries on one path. Past it the review is escalated, and the reason names the limit |
 | `round_evidence_bytes` | 1200 | 64 to 1200 | Evidence of one finding kept for a later round's note. `note.review.v2` allows no more |
-| `escalation_bytes` | 1024 | 64 to 16384 | Reason in an escalation's decision and note |
+| `escalation_bytes` | 1024 | 64 to 16384 | Reason in an escalation's decision and note, or in the wait of a pin update's send-back |
 | `review_value_bytes` | 128 | 16 to 16384 | A seat, model or other value, or a list of them, in the judge's text |
 | `review_reason_bytes` | 256 | 16 to 16384 | One reason in the judge's text, such as a refused proof or a path's miss |
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
+| `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
+| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -198,4 +200,52 @@ Lander status and landing events supply the observed main. The first
 request can precede this evidence. Current and disjoint proofs wait for
 a baseline. Only the lander proves Git carry. A configured architect
 outside the contributors can sign the current visit independently.
-Findings delivery and landing requests follow in later slices.
+Landing requests follow in the next slice.
+
+## Send-backs
+
+Slice 4 adapts the findings branch, `plan_item`, `execute` and supersession
+of `crates/gh/src/routing.rs`, with `author_seats` and `current_seats` of
+`state.rs` and the first lines of `verdict.rs`, at
+`564092aba6cbcb1e934fbae7079941e4eb86914e`. `routing/class.rs` came with
+slice 1. Bridge writers and lander events replace forge reads and comments.
+
+Work goes back for findings in a receipt that answers a request of the
+current visit, for a refusal with failure `checks_failed` or `build_failed`,
+and for a `CONFLICT`. Only the typed fields of `evt.lander.refused` count,
+and only with `retry` false at the current head. Any other refusal, a lander
+status, evidence for another visit and contradictory answers send nothing
+back. Contradictory answers still go to the controller.
+
+The author is the task's bound implementor, else the control seat whose
+topic the task is. Both get the note first, then the decision that names
+it. A control seat's topic never starts an implementor. A pin worker is
+never told. Its failure starts an implementor through the usual admission,
+where the pin update's own PR takes no second place. That order is bind,
+decision, note, and the pin's binding stays. With no room one `park`
+decision gives the reason, and each later event that routes the task tries
+again. An author that cannot be named goes to the controller.
+
+A send-back is made once for each visit and stays as decided. While it
+stands, no review goes out for that head. A later Ready there records one
+wait. A new head, or a push that returns to this one, starts a new visit
+and its review carries the earlier findings. A note that is out gets its
+decision even if the head has moved. A bind that has not won is made void.
+
+The note quotes the receipt from its EVT place, or the line saved in the
+task row once EVT has dropped it. Text is redacted and bounded. `branch`
+and `class` are left out, since no event here names them.
+
+These v2 tests are not ported:
+
+- `manual_sendback_carries_the_split_pr_branch_and_refuses_an_intervening_push`,
+  `split_pr_verdicts_use_the_pr_tree_even_when_the_parent_has_the_exact_ref`
+  and `a_verdict_follows_the_newest_handoff_into_a_reused_tree` choose a
+  seat by branch and tree. A v3 task has one implementor.
+- `approve_and_sendback_comment_on_the_forge_and_refuse_a_moved_head` and
+  the `verdict.rs` tests cover forge comments and manual commands.
+- `coordinator_drops_superseded_heads_and_retargets_reviews` and
+  `retarget_picks_the_review_still_out_at_the_previous_head` came with
+  slice 3's visits.
+- The pre-check send-backs and the tests of `routing/checks.rs` belong to
+  the screen's rules.

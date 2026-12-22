@@ -137,13 +137,18 @@ impl Observation {
         })
     }
 
+    /// The task proved to own this PR, if any.
+    pub async fn owner(hub: &dyn Hub, repo: &str, number: u64) -> Result<Option<Task>> {
+        let saved = crate::evidence::recover::<Stage>(hub, &stage_key(repo, number)?).await?;
+        Ok(saved.and_then(|(stage, _)| stage.issue).map(|issue| Task {
+            repo: repo.into(),
+            issue,
+        }))
+    }
+
     // Refusal is permanent. A CAS miss instead leaves the event for redelivery.
     pub async fn stage(&self, hub: &dyn Hub) -> Result<Result<Option<(Task, Pull)>, &'static str>> {
-        let key = format!(
-            "doc.coordinator.pull.{}.{}",
-            hgl_ai_kit::key_token(&self.repo).map_err(anyhow::Error::msg)?,
-            self.number
-        );
+        let key = stage_key(&self.repo, self.number)?;
         let (mut staged, revision) = match crate::evidence::recover::<Stage>(hub, &key).await? {
             Some((stage, rev)) => (stage, Some(rev)),
             None => (Stage::default(), None),
@@ -171,6 +176,13 @@ impl Observation {
             )
         })))
     }
+}
+
+fn stage_key(repo: &str, number: u64) -> Result<String> {
+    Ok(format!(
+        "doc.coordinator.pull.{}.{number}",
+        hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)?
+    ))
 }
 
 #[derive(Default, Serialize, Deserialize)]

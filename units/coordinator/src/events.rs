@@ -17,6 +17,8 @@ pub(crate) enum Fact {
     Seat(Worker),
     Ready(Task),
     Pull(crate::pull::Observation),
+    // The lander names the PR. Its task comes from the verified binding.
+    Refusal(crate::refusal::Refusal),
     Labelled(Task, Option<Complexity>),
     Closed(Task),
     Turn(Task),
@@ -41,7 +43,7 @@ impl Fact {
             | Self::Wake(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
-            Self::Rules | Self::Main | Self::Other | Self::Pull(_) => None,
+            Self::Rules | Self::Main | Self::Other | Self::Pull(_) | Self::Refusal(_) => None,
         }
     }
 }
@@ -230,6 +232,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             Ok(Fact::Main)
         }
+        ("evt.lander.refused", 1) => Ok(Fact::Refusal(crate::refusal::Refusal::read(m)?)),
         ("evt.roles.receipt" | "evt.roles.signoff", 2) => {
             let schema = if m.env.kind == "evt.roles.receipt" {
                 "evt.roles.receipt.v2"

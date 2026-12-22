@@ -1,4 +1,5 @@
-//! One outstanding review and one independent architect request per PR.
+//! One outstanding review, one independent architect request and one
+//! send-back per PR.
 //! Commit each intent under the pool revision before any external write.
 use super::*;
 use crate::{
@@ -14,6 +15,8 @@ use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod sendback;
+
 enum Delivery {
     Sent,
     Pending,
@@ -24,12 +27,35 @@ enum Delivery {
 pub(super) struct Routing {
     review: Option<Order>,
     signoff: Option<Order>,
+    // What this visit's author has to correct, or why nobody was told yet.
+    // While it stands no review or landing goes out for the same head.
+    #[serde(default)]
+    sendback: Option<Order>,
+    // The last Ready that came for a head already sent back.
+    #[serde(default)]
+    repeated: u64,
     waiting: Option<Waiting>,
     #[serde(default)]
     blocked: Option<(Revision, Intent)>,
 }
 
+/// Routed in this order. A send-back goes before the reviews it retires.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Signoff,
+    Sendback,
+    Review,
+}
+
 impl Routing {
+    fn slot(&mut self, slot: Slot) -> &mut Option<Order> {
+        match slot {
+            Slot::Signoff => &mut self.signoff,
+            Slot::Sendback => &mut self.sendback,
+            Slot::Review => &mut self.review,
+        }
+    }
+
     pub(super) fn complete_turn(&mut self, m: &Message) {
         if self.waiting.as_ref().is_some_and(|w| w.completed(m)) {
             self.waiting = None;
@@ -50,7 +76,15 @@ struct Intent {
     whole: String,
     #[serde(default)]
     missing: Option<Missing>,
+    // The worker this step binds or reuses: a reviewer, or the implementor
+    // that takes over a pin update.
     reviewer: Option<(Worker, Binding)>,
+    // The rule behind a send-back, and the note's whole text. Later evidence
+    // for the same head must not change a note that may already be out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
     stamp: Option<Value>,
     answered: Option<u64>,
 }
@@ -116,6 +150,8 @@ impl Intent {
             whole: String::new(),
             missing: None,
             reviewer: None,
+            rule: None,
+            text: None,
             stamp: None,
             answered: None,
         }
@@ -136,8 +172,13 @@ impl Intent {
 impl Order {
     fn matches(&self, want: &Intent, revision: Revision) -> bool {
         let old = &self.intent;
-        if old.action != "escalate" {
-            return old == want;
+        match old.action.as_str() {
+            "escalate" => (),
+            // One wait per head, whatever keeps it waiting now.
+            "park" => {
+                return old.action == want.action && old.pr == want.pr && old.head == want.head;
+            }
+            _ => return old == want,
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
@@ -171,10 +212,10 @@ impl Order {
     fn decision(&self, t: &Task) -> Draft {
         let i = &self.intent;
         let to = match &i.recipient {
-            Some(Seat::Control { name }) => Some(name),
+            Some(Seat::Control { name } | Seat::Topic { name, .. }) => Some(name),
             _ => None,
         };
-        let mut body = json!({"trigger":self.trigger,"action":i.action,"rule":"ready-review",
+        let mut body = json!({"trigger":self.trigger,"action":i.action,"rule":i.rule.as_deref().unwrap_or("ready-review"),
             "to":to,"reason":format!("rules r{}: {}",self.revision.0,i.reason),"candidates":[],
             "state":if i.recipient.is_some(){"applied"}else{"not-acted"}});
         if let Some((w, b)) = &i.reviewer {
@@ -191,6 +232,10 @@ impl Order {
     }
     fn note(&self, t: &Task, notes: &dyn Notes) -> Option<Draft> {
         let i = &self.intent;
+        if i.action == "sendback" {
+            let note = Draft::new("note.sendback", json!({"text":i.text}));
+            return Some(self.addressed(t, note));
+        }
         let title = match i.action.as_str() {
             "review" => "Review",
             "signoff" => "Sign off",
@@ -207,10 +252,13 @@ impl Order {
             "signoff" => Draft::new("note.signoff", body),
             _ => notes.escalation(body)?,
         };
-        Some(note.id(format!("note-{}", self.id)).about(About {
+        Some(self.addressed(t, note))
+    }
+    fn addressed(&self, t: &Task, note: Draft) -> Draft {
+        note.id(format!("note-{}", self.id)).about(About {
             step: Some(self.id.clone()),
             ..self.about(t)
-        }))
+        })
     }
 }
 
@@ -226,7 +274,7 @@ fn plan_item(
     if checked.conflict {
         return Err("conflicting evidence for review request".into());
     }
-    if !c.assessment.review_receipt || checked.findings {
+    if !c.assessment.review_receipt {
         return Ok(None);
     }
     let judged = |t: &Tuning| judge(Ok(doc), &checked.change, &checked.receipts, t);
@@ -432,6 +480,7 @@ impl Dispatch {
         if self.prove(hub, task, &mut j).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
+        self.settle(hub, &mut j, &mut rev).await?;
         // Persist what the row waits for before this delivery is done.
         let wait = (j.row.review.step.is_some() && !j.row.work.ended)
             .then(|| j.row.review.writers.waiting_for())
@@ -449,12 +498,16 @@ impl Dispatch {
             .current(task, &rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|_| !j.row.work.ended);
+        let ready_at = candidate.as_ref().map_or(0, |c| c.ready_at);
         let mut signoff = None;
         let mut review = None;
+        let mut sendback = self.standing(hub, &j.row, rules_doc.revision).await?;
         let mut snapshot = Snapshot::default();
-        if let Some(c) = candidate
-            .filter(|c| c.assessment.review_receipt || c.assessment.bar == Some(Bar::Architect))
-        {
+        if let Some(c) = candidate.filter(|c| {
+            c.assessment.review_receipt
+                || c.assessment.bar == Some(Bar::Architect)
+                || j.row.faulted(c)
+        }) {
             let main = hub.doc_get(&main_key(&task.repo)?).await?;
             let main = main.as_ref().and_then(|d| d.value["main"].as_str());
             snapshot = j.snapshot(hub).await?;
@@ -466,11 +519,15 @@ impl Dispatch {
                 .is_some_and(|key| contributors.as_ref().is_ok_and(|a| !a.contains(&key)));
             j.row.proofs.restore(&mut snapshot);
             // A retry competes for its own reservation, never against it.
-            if let Some(order) = &j.row.routing.review
-                && let Some((w, b)) = &order.intent.reviewer
-                && snapshot.pending.get(w) == Some(b)
+            for order in [&j.row.routing.review, &j.row.routing.sendback]
+                .into_iter()
+                .flatten()
             {
-                snapshot.pending.remove(w);
+                if let Some((w, b)) = &order.intent.reviewer
+                    && snapshot.pending.get(w) == Some(b)
+                {
+                    snapshot.pending.remove(w);
+                }
             }
             let mut work = j.row.work.clone();
             work.writers.extend(c.writers.iter().cloned());
@@ -487,6 +544,20 @@ impl Dispatch {
                 .row
                 .proofs
                 .check(task, &c, &j.row.review, &pool, &self.landing, main);
+            if sendback.is_none() {
+                let objections = checked
+                    .as_ref()
+                    .ok()
+                    .filter(|facts| !facts.conflict)
+                    .map(|facts| {
+                        let found = facts.objections.iter();
+                        found
+                            .map(|s| s.objection(tuning.review_value_bytes))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                sendback = sendback::correct(hub, &j.row, &c, &pool, objections, &tuning).await?;
+            }
             if c.assessment.bar == Some(Bar::Architect) && !checked.as_ref().is_ok_and(|v| v.signed)
             {
                 signoff = Some(if independent {
@@ -506,22 +577,25 @@ impl Dispatch {
                     doc.revision() == rules_doc.revision.0,
                     "rules changed during review"
                 );
-                review = match checked
-                    .map_err(Why::from)
-                    .and_then(|facts| plan_item(&j.row, &c, &doc, &facts, &pool, main, tuning))
-                {
+                review = match checked.map_err(Why::from).and_then(|facts| {
+                    // What goes back asks for no further review.
+                    if sendback.is_some() && !facts.conflict {
+                        return Ok(None);
+                    }
+                    plan_item(&j.row, &c, &doc, &facts, &pool, main, tuning)
+                }) {
                     Ok(want) => want,
                     Err(e) => Some(Intent::escalate(&c, &rules, e, tuning.escalation_bytes)),
                 };
             }
         }
-        for (architect, want) in [(true, signoff), (false, review)] {
-            let old = if architect {
-                &j.row.routing.signoff
-            } else {
-                &j.row.routing.review
-            }
-            .clone();
+        for (slot, want) in [
+            (Slot::Signoff, signoff),
+            (Slot::Sendback, sendback),
+            (Slot::Review, review),
+        ] {
+            let reviewing = slot == Slot::Review;
+            let old = j.row.routing.slot(slot).clone();
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
                     o.visit == j.row.review.ready_after() && o.matches(i, rules_doc.revision)
@@ -530,13 +604,13 @@ impl Dispatch {
                 _ => false,
             };
             if same && old.as_ref().is_none_or(|o| o.sent) {
-                if !architect && want.is_none() && j.row.routing.waiting.take().is_some() {
+                if reviewing && want.is_none() && j.row.routing.waiting.take().is_some() {
                     j.row.routing.blocked = None;
                     j.save(hub, Some(rev)).await?;
                 }
                 continue;
             }
-            if !architect
+            if reviewing
                 && old.is_none()
                 && j.row.routing.waiting.is_some()
                 && j.row
@@ -547,7 +621,7 @@ impl Dispatch {
             {
                 continue;
             }
-            if !architect && !same {
+            if reviewing && !same {
                 j.row.routing.waiting = None;
                 j.row.routing.blocked = None;
             }
@@ -557,11 +631,7 @@ impl Dispatch {
                 // revision. Preserve its id for any in-flight bridge bind.
                 if order.revision != rules_doc.revision && hub.fetch(&order.id).await?.is_none() {
                     order.revision = rules_doc.revision;
-                    if architect {
-                        j.row.routing.signoff = Some(order.clone());
-                    } else {
-                        j.row.routing.review = Some(order.clone());
-                    }
+                    *j.row.routing.slot(slot) = Some(order.clone());
                 }
                 order
             } else {
@@ -583,9 +653,9 @@ impl Dispatch {
                             .get(step.worker)
                             .is_none_or(|h| h.last_number < step.binding.number)
                     {
-                        j.row.routing.review = None;
+                        *j.row.routing.slot(slot) = None;
                         j.save(hub, Some(rev)).await?;
-                        bail!("review binding settled during routing");
+                        bail!("binding settled during routing");
                     }
                 }
                 let supersedes = match &old {
@@ -598,7 +668,16 @@ impl Dispatch {
                     });
                     Order {
                         // A rules or main event routes every task at its trigger.
-                        id: format!("review-{trigger}-{}-{}", rev.0, crate::review::scope(task)),
+                        id: format!(
+                            "{}-{trigger}-{}-{}",
+                            if slot == Slot::Sendback {
+                                "sendback"
+                            } else {
+                                "review"
+                            },
+                            rev.0,
+                            crate::review::scope(task)
+                        ),
                         trigger,
                         visit: j.row.review.ready_after(),
                         intent,
@@ -608,11 +687,7 @@ impl Dispatch {
                         sent: false,
                     }
                 });
-                if architect {
-                    j.row.routing.signoff = next.clone()
-                } else {
-                    j.row.routing.review = next.clone()
-                }
+                *j.row.routing.slot(slot) = next.clone();
                 let Some(order) = next else {
                     rev = j.save(hub, Some(rev)).await?;
                     continue;
@@ -628,22 +703,28 @@ impl Dispatch {
             let done = self
                 .deliver(hub, &mut j, &order, &mut rev, rules_doc.revision, same)
                 .await?;
-            let slot = if architect {
-                &mut j.row.routing.signoff
-            } else {
-                &mut j.row.routing.review
-            };
             match done {
-                Delivery::Sent => slot.as_mut().unwrap().sent = true,
+                Delivery::Sent => j.row.routing.slot(slot).as_mut().unwrap().sent = true,
                 Delivery::Pending => continue,
                 Delivery::Refused => {
-                    *slot = None;
-                    if j.row.routing.waiting.is_some() {
+                    *j.row.routing.slot(slot) = None;
+                    if reviewing && j.row.routing.waiting.is_some() {
                         j.row.routing.blocked = Some((order.revision, order.intent));
                     }
                 }
             }
             rev = j.save(hub, Some(rev)).await?;
+        }
+        // Only a new head goes on after a send-back. Say so once for a
+        // later Ready, so it does not vanish.
+        if let Some(order) = &j.row.routing.sendback
+            && order.sent
+            && order.intent.action == "sendback"
+            && ready_at > order.trigger.max(j.row.routing.repeated)
+        {
+            crate::wake::sent_back(hub, task, ready_at, &order.id).await?;
+            j.row.routing.repeated = ready_at;
+            j.save(hub, Some(rev)).await?;
         }
         Ok(())
     }
@@ -694,6 +775,12 @@ impl Dispatch {
             Ok::<_, anyhow::Error>(())
         };
         check(*rev).await?;
+        // The author's worker or topic is there already. Its decision names
+        // the note, so the note goes first.
+        if order.told_first() {
+            self.tell(hub, &j.row.task, order).await?;
+            return Ok(Delivery::Sent);
+        }
         if published(hub, &decision, None).await?.is_none() {
             if let Some(step) = order.step() {
                 let b = step.binding;
@@ -759,7 +846,9 @@ impl Dispatch {
             } else {
                 self.notes.send(hub, to, note).await?
             };
-            if let Some((w, b)) = &order.intent.reviewer {
+            if order.intent.action == "review"
+                && let Some((w, b)) = &order.intent.reviewer
+            {
                 j.row
                     .proofs
                     .sent(seq, order.trigger, &order.intent.head, order.visit, w, b)

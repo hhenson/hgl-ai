@@ -80,6 +80,13 @@ async fn publish(hub: &dyn Hub, task: &Task, through: u64) -> Result<()> {
     once(hub, task, id(task, through), through, RULE, "again", reason).await
 }
 
+/// Tell the author of a Ready at a head that was sent back what it waits for.
+pub(crate) async fn sent_back(hub: &dyn Hub, task: &Task, ready: u64, order: &str) -> Result<()> {
+    let id = format!("sent-back-{ready}-{}", crate::review::scope(task));
+    let reason = format!("this head was sent back by {order}: waiting for a new head");
+    once(hub, task, id, ready, "ready-review", "park", reason).await
+}
+
 /// Report a proof that earns no credit because its history is incomplete.
 pub(crate) async fn unproved(
     hub: &dyn Hub,

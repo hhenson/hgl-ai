@@ -87,6 +87,14 @@ impl History {
         self.pull.as_ref().map_or(0, |p| p.current().ready_after)
     }
 
+    /// The open PR, its head and the EVT place its visit starts after.
+    /// Evidence and decisions for another visit never apply to this one.
+    pub fn visit(&self) -> Option<(u64, String, u64)> {
+        let pull = self.pull.as_ref().filter(|p| !p.closed)?;
+        let current = pull.current();
+        Some((pull.number, current.head?.clone(), current.ready_after))
+    }
+
     pub fn active(&self) -> bool {
         self.pull.is_some() || !self.ready.is_empty()
     }

@@ -53,7 +53,9 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
     let defaults = "history_reads 64 (default 64), review_search_limit 100000 (default 100000), \
                     round_evidence_bytes 1200 (default 1200), escalation_bytes 1024 (default 1024), \
                     review_value_bytes 128 (default 128), review_reason_bytes 256 (default 256), \
-                    policy_id_bytes 80 (default 80), policy_error_bytes 512 (default 512)";
+                    policy_id_bytes 80 (default 80), policy_error_bytes 512 (default 512), \
+                    sendback_evidence_bytes 16384 (default 16384), \
+                    lander_text_bytes 1024 (default 1024)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 
@@ -330,6 +332,48 @@ async fn new_policy_text_bounds_show_more_without_repeating_the_decision() {
         broken(second.clone()).await;
         done(&d, &ctx, &changed(43)).await;
         assert_eq!(shown(&second), [false, true], "{key}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_send_back_shows_what_the_bounds_in_force_allow_and_goes_once() {
+    let bounds = |evidence: &str, line: &str| {
+        format!("sendback_evidence_bytes = {evidence}\nlander_text_bytes = {line}")
+    };
+    // Evidence is cut in the note, and the lander's line when it is kept.
+    for (gate, cut) in [
+        (false, format!("\n> {}\n> …", "x".repeat(90))),
+        (true, format!("\n> {}…\n", "x".repeat(77))),
+    ] {
+        let file = HostFile::new(&format!("sendback-{gate}"));
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let d = file.start(service());
+        done(&d, &ctx, &m).await;
+        let long = json!("x".repeat(2000));
+        let failed = if gate {
+            let mut m = sendbacks::refused(42, "BLOCKED", "checks_failed");
+            m.body["line"] = long;
+            m
+        } else {
+            let mut m = receipt(&asks(&p)[0], 42, NEON, "findings");
+            m.body["evidence"] = long;
+            m
+        };
+        file.set(&bounds("90", "80"));
+        done(&d, &ctx, &changed(41)).await;
+        // Bad values keep the last good ones.
+        file.set(&bounds("63", "\"all\""));
+        done(&d, &ctx, &failed).await;
+        // A raised bound sends nothing again.
+        file.set(&bounds("1000", "1000"));
+        done(&d, &ctx, &failed).await;
+        done(&d, &ctx, &changed(43)).await;
+        let notes = all(&p, "note.sendback");
+        assert_eq!((notes.len(), decisions(&p, "sendback").len()), (1, 1));
+        let text = notes[0].body["text"].as_str().unwrap();
+        assert!(text.contains(&cut), "{text}");
         assert!(answering.findings().is_empty());
     }
 }
