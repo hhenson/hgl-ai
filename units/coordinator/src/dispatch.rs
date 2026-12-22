@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod landing;
 mod routing;
 
 const KEY: &str = "doc.coordinator.pool";
@@ -410,6 +411,8 @@ impl Dispatch {
                 "evt.bridge.seat",
                 "evt.lander.status",
                 "evt.lander.refused",
+                "evt.lander.override",
+                "evt.watcher.stall",
                 "evt.forge.pr",
                 "evt.bridge.turn",
                 "evt.roles.done",
@@ -802,11 +805,15 @@ impl Dispatch {
         // The lander answers for a PR. Its task was proved first, or the
         // answer is kept until it is.
         let answered = match &fact {
-            Fact::Main(a) => {
-                let keep = |r: &mut crate::refusal::Refusals| r.asked(&a.request, a.seq);
+            Fact::Lander(a) => {
+                let keep = |r: &mut crate::refusal::Refusals| {
+                    let status = matches!(a.what, crate::lander::What::Status(_));
+                    let request = a.request.as_ref().filter(|_| status);
+                    request.is_some_and(|id| r.asked(id, a.seq))
+                };
                 Some((
                     crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
-                    None,
+                    a.issue,
                 ))
             }
             Fact::Refusal(r) => {
@@ -831,7 +838,7 @@ impl Dispatch {
         let rules = matches!(fact, Fact::Rules);
         let names_main = landed
             || match &fact {
-                Fact::Main(_) => true,
+                Fact::Lander(a) => matches!(a.what, crate::lander::What::Status { .. }),
                 Fact::Refusal(r) => r.main.is_some(),
                 _ => false,
             };
@@ -927,11 +934,10 @@ impl Dispatch {
                 row.proofs.seat(m, &w, observed.workers.get(&w));
                 false
             }
-            Fact::Main(a) => {
-                row.refusals.asked(&a.request, a.seq);
-                false
-            }
             Fact::Refusal(refusal) => {
+                if let Some(land) = &mut row.routing.land {
+                    land.refused(&refusal);
+                }
                 let now = row.review.visit();
                 row.refusals.record(&m.env.id, refusal, now.as_ref());
                 false
@@ -989,7 +995,21 @@ impl Dispatch {
                     completed
                 }
             }
+            Fact::Lander(a) => {
+                // A drop names the queue's entry, not when it was asked for.
+                if let Some(request) = &a.request
+                    && matches!(a.what, crate::lander::What::Status(_))
+                {
+                    row.refusals.asked(request, a.seq);
+                }
+                let now = row.review.visit();
+                row.routing.answered(a, now.as_ref());
+                false
+            }
             Fact::Closed(task) => {
+                if let Some(land) = &mut row.routing.land {
+                    land.ended(m);
+                }
                 row.review.close(trigger);
                 journal.reservations.retain(|(w, _)| w.task != task);
                 journal.reserved_asks.retain(|r| r.worker.task != task);

@@ -294,12 +294,6 @@ pub(super) async fn correct(
 }
 
 impl Row {
-    /// Whether this candidate may have to go back. `correct` decides.
-    pub(super) fn faulted(&self, c: &Candidate) -> bool {
-        let after = self.review.ready_after();
-        self.proofs.may_object(c.pr, &c.head, after) || !self.faults(None).is_empty()
-    }
-
     fn faults(&self, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
         let visit = self.review.visit();
         visit.map_or_else(Vec::new, |now| self.refusals.faults(&now, main))

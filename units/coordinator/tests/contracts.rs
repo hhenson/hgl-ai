@@ -28,6 +28,7 @@ fn contracts() -> Vec<PathBuf> {
         "usage",
         "rules",
         "roles",
+        "watcher",
     ]
     .map(|name| root.join(name))
     .into()
@@ -68,7 +69,13 @@ fn fixtures(player: &mut Player) {
             "control.designer",
             example("bridge/doc.bridge.seat.v2.examples/ok/control-seat.json"),
         )
-        .reply("req.bridge.bind.v1", Reply::done());
+        .reply("req.bridge.bind.v1", Reply::done())
+        .reply("req.lander.land.v1", Reply::accepted())
+        .doc(
+            "doc.lander.queue.v1",
+            "other-repo",
+            example("lander/doc.lander.queue.v1.examples/ok/empty.json"),
+        );
     for (i, (name, a)) in rules["accounts"].as_object().unwrap().iter().enumerate() {
         let mut usage =
             example("usage/doc.usage.account.v1.examples/ok/v3-login-under-a-second-user.json");

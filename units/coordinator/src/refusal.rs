@@ -98,15 +98,6 @@ impl Refusal {
     }
 }
 
-/// A request that a lander status names.
-#[derive(Clone, Debug)]
-pub(crate) struct Ask {
-    pub repo: String,
-    pub pr: u64,
-    pub request: String,
-    pub seq: u64,
-}
-
 /// What the lander answered for one PR.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Refusals {

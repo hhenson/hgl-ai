@@ -30,7 +30,7 @@ async fn check(mut events: Vec<Message>, delayed: usize, wait: Option<&str>) {
         .chain([delayed])
         .collect();
     for order in [ordered, reversed, last] {
-        let (p, ctx) = joined().await;
+        let (p, ctx, _a) = joined().await;
         index(&p, &mut events);
         for seq in (7..=9).chain(order.iter().copied()) {
             play(&ctx, &events[seq - 7]).await;
@@ -323,7 +323,7 @@ async fn visit_history_survives_supplements_and_expired_reads() {
             [9, 10, 12, 13, 14, 15, 16, 11],
             [9, 10, 11, 13, 14, 15, 16, 12],
         ] {
-            let (p, ctx) = joined().await;
+            let (p, ctx, _a) = joined().await;
             let mut events = vec![bound_push(7, HEAD, 71), read_a(8), bound_push(9, NEXT, 72)];
             events.extend(middle.clone());
             events.extend([read_a(14), tier_two(15, HEAD), ready(16, HEAD, None)]);
@@ -395,7 +395,7 @@ async fn read_after_a_contradiction_needs_the_next_distinct_push() {
                     [10, 11, 13, 14, 15, 16, 17, 12],
                     [10, 11, 12, 14, 15, 16, 17, 13],
                 ] {
-                    let (p, ctx) = joined().await;
+                    let (p, ctx, _a) = joined().await;
                     index(&p, &mut events);
                     for seq in (7..=9).chain(order) {
                         play(&ctx, &events[seq - 7]).await;
