@@ -1,0 +1,343 @@
+//! A build, test or helper reply against the wait that the bridge matched it to
+//! (`notes[].matched`, hgl-ai#2664). The bridge proves it from the hub's records. The role
+//! has no hub, and checks what the request itself shows before a wait ends or Ready is made.
+use crate::job::matches;
+use anyhow::{Result, bail, ensure};
+use hgl_ai_kit::testing::layout::Layout;
+use serde_json::Value;
+
+/// The identities of the builder and the tester in this release's contracts.
+fn layout() -> Result<Layout> {
+    let files = [
+        ("common", include_str!("../../../contracts/common/hub.toml")),
+        (
+            "builder",
+            include_str!("../../../contracts/builder/hub.toml"),
+        ),
+        ("tester", include_str!("../../../contracts/tester/hub.toml")),
+    ]
+    .map(|(name, text)| (name.to_owned(), text.to_owned()));
+    Layout::from_files(&files).map_err(anyhow::Error::msg)
+}
+
+/// The service that sends a result of this kind.
+fn service(kind: &str) -> Option<&'static str> {
+    match kind {
+        "note.build" => Some("builder"),
+        "note.test" => Some("tester"),
+        _ => None,
+    }
+}
+
+/// A result comes from its service, and from the host that it states where each host has
+/// an identity of its own.
+fn sent(layout: &Layout, unit: &str, note: &Value) -> Result<()> {
+    let sender = note["env"]["sender"].as_str().unwrap_or_default();
+    ensure!(
+        layout.account_of(sender).as_deref() == Some(unit),
+        "a result from another sender than the {unit}"
+    );
+    let own = layout.units.iter().find(|u| u.unit == unit);
+    if let Some(own) = own.filter(|u| u.per_host) {
+        let host = sender
+            .strip_prefix(own.identity.as_deref().unwrap_or_default())
+            .and_then(|rest| rest.strip_prefix('.'));
+        ensure!(
+            host.is_some() && note["body"]["host"].as_str() == host,
+            "a result of another host than its sender's"
+        );
+    }
+    Ok(())
+}
+
+/// Check one delivery to `seat`, which waits for `asked`. Without a match it ends no wait.
+pub fn check(
+    seat: &Value,
+    asked: Option<&Value>,
+    note: &Value,
+    wait: Option<&Value>,
+) -> Result<()> {
+    let kind = note["env"]["kind"].as_str().unwrap_or_default();
+    if service(kind).is_none() && wait.is_none() {
+        return Ok(());
+    }
+    check_in(&layout()?, seat, asked, note, wait)
+}
+
+fn check_in(
+    layout: &Layout,
+    seat: &Value,
+    asked: Option<&Value>,
+    note: &Value,
+    wait: Option<&Value>,
+) -> Result<()> {
+    let (env, body) = (&note["env"], &note["body"]);
+    let kind = env["kind"].as_str().unwrap_or_default();
+    if let Some(unit) = service(kind) {
+        sent(layout, unit, note)?;
+        ensure!(
+            env["about"]["repo"] == seat["repo"]
+                && env["about"]["issue"] == seat["issue"]
+                && body["repo"] == seat["repo"],
+            "foreign {kind}"
+        );
+    }
+    let Some(wait) = wait else { return Ok(()) };
+    let id = &wait["id"];
+    ensure!(
+        id.as_str().is_some_and(crate::job::id) && *id == env["about"]["ask"],
+        "the reply answers another ask than its match"
+    );
+    let to = match (env.get("to"), env.get("to_parts")) {
+        (None, Some(parts)) => parts == seat,
+        // An ask from before the control seat had topics.
+        (Some(name), None) => seat["kind"] != "worker" && *name == seat["name"],
+        _ => false,
+    };
+    ensure!(to, "the reply is addressed to another seat");
+    ensure!(env["v"] == 1, "a reply of an unknown version");
+    ensure!(
+        asked.is_none_or(|a| a.as_array().is_some_and(|ids| ids.contains(id))),
+        "the handoff does not list the ask that the reply answers"
+    );
+    match (wait["kind"].as_str(), kind) {
+        (Some("build"), "note.build" | "note.test") => built(wait, body, kind == "note.test"),
+        (Some("test"), "note.test") => {
+            ensure!(body["kind"] == "custom", "a direct test has a custom reply");
+            ensure!(
+                wait["ref"] == body["id"],
+                "the run no longer answers this ask"
+            );
+            scope(wait, body)
+        }
+        (Some(of @ ("debug" | "tests")), "note.report") => helped(of, wait, note),
+        _ => bail!("{kind} does not answer this ask"),
+    }
+}
+
+fn built(wait: &Value, body: &Value, tested: bool) -> Result<()> {
+    ensure!(
+        wait["head"].is_string() && wait["purpose"].is_string(),
+        "the build ask has no head or purpose: end the wait and ask again"
+    );
+    ensure!(
+        wait["ref"] == body[if tested { "build" } else { "id" }],
+        "the build no longer answers this ask"
+    );
+    let ends = match wait["purpose"].as_str() {
+        Some("ready") => Some("release"),
+        Some("custom") => Some("custom"),
+        _ => None,
+    };
+    if tested {
+        ensure!(
+            ends.is_none_or(|kind| body["kind"] == kind),
+            "the ask needs another kind of test"
+        );
+    } else {
+        ensure!(
+            ends.is_none() || body["status"] == "fail",
+            "a build alone does not end this ask"
+        );
+    }
+    if tested && body["kind"] == "release" && body["status"] == "pass" {
+        let count = |key: &str| body["tests"][key].as_u64();
+        ensure!(
+            count("failed") == Some(0) && count("passed").is_some() && count("skipped").is_some(),
+            "a release pass without a clean test count"
+        );
+        ensure!(
+            body["steps"].as_array().is_some_and(|steps| steps
+                .iter()
+                .all(|s| matches!(s["status"].as_str(), Some("pass" | "skipped")))),
+            "a release pass with a step that did not pass"
+        );
+    }
+    scope(wait, body)
+}
+
+/// The result is of what was asked for. Only a pass must state its head.
+fn scope(wait: &Value, body: &Value) -> Result<()> {
+    let pass = body["status"] == "pass";
+    ensure!(pass || body["status"] == "fail", "a reply without a result");
+    for (key, stated) in [
+        ("platform", true),
+        ("arch", true),
+        ("head", pass),
+        ("purpose", false),
+    ] {
+        let (want, got) = (wait.get(key), body.get(key));
+        ensure!(
+            want.is_none() || got == want || (got.is_none() && !stated),
+            "the result has another {key} than the ask"
+        );
+    }
+    Ok(())
+}
+
+fn helped(of: &str, wait: &Value, note: &Value) -> Result<()> {
+    let (env, body) = (&note["env"], &note["body"]);
+    let role = if of == "debug" {
+        "debugger"
+    } else {
+        "test-writer"
+    };
+    ensure!(
+        env["role"] == role
+            && env["sender"]
+                .as_str()
+                .is_some_and(|s| matches(s, r"^bridge\.[a-z0-9][a-z0-9-]{0,31}$")),
+        "the report is not from the helper that was asked"
+    );
+    ensure!(
+        body["of"] == of && body["ask"] == wait["id"],
+        "the report is of another ask"
+    );
+    let field = match (of, wait["ref_kind"].as_str()) {
+        ("tests", None | Some("build")) | ("debug", Some("build")) => "build",
+        ("debug", Some("run")) => "run",
+        _ => bail!("the ask does not name a build or a run"),
+    };
+    let other = if field == "build" { "run" } else { "build" };
+    ensure!(
+        wait["ref"].is_string() && body[field] == wait["ref"] && body.get(other).is_none(),
+        "the report is not of the {field} that was asked about"
+    );
+    Ok(())
+}
+
+/// Whether a checked reply is the one that makes Ready.
+pub fn ready(note: &Value, wait: Option<&Value>) -> bool {
+    wait.is_some_and(|w| w["kind"] == "build" && w["purpose"] == "ready")
+        && note["env"]["kind"] == "note.test"
+        && note["body"]["kind"] == "release"
+        && note["body"]["purpose"] == "ready"
+        && note["body"]["status"] == "pass"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn identities(per_host: bool) -> Layout {
+        let unit = |name: &str| {
+            (
+                name.to_owned(),
+                format!("unit = \"{name}\"\nidentity = \"{name}\"\nper_host = {per_host}\n"),
+            )
+        };
+        let common = "operator = \"operator\"\nstream = []\n".to_owned();
+        Layout::from_files(&[("common".into(), common), unit("builder"), unit("tester")]).unwrap()
+    }
+
+    /// The seat, the outstanding ids and the delivery of an example's request.
+    fn request(name: &str) -> (Value, Value, Value, Value) {
+        let mut r = crate::job::example(name);
+        let seat = match r["topic"].get("seat") {
+            Some(topic) => topic.clone(),
+            None => r["seat"].clone(),
+        };
+        let asked = r["handoff"]["record"]["role"]["asked"].take();
+        let item = &mut r["notes"][0];
+        (seat, asked, item["note"].take(), item["matched"].take())
+    }
+
+    #[test]
+    fn every_matched_example_ends_its_wait_and_every_refused_one_does_not() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/roles/cmd.roles.turn.v2.examples/ok");
+        let mut seen = [0, 0];
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().path();
+            let name = name.file_stem().unwrap().to_str().unwrap();
+            let refused = name.starts_with("refused-");
+            if !refused && !name.starts_with("matched-") {
+                continue;
+            }
+            let (seat, asked, note, wait) = request(name);
+            let got = check(&seat, Some(&asked), &note, Some(&wait));
+            assert_eq!(got.is_err(), refused, "{name}: {got:?}");
+            seen[usize::from(refused)] += 1;
+        }
+        assert!(seen[0] >= 10 && seen[1] >= 10, "{seen:?}");
+    }
+
+    #[test]
+    fn a_result_comes_from_its_service_on_the_host_that_it_states() {
+        for (name, unit, other) in [
+            ("matched-release-linux", "tester", "builder"),
+            ("matched-build-failure", "builder", "tester"),
+        ] {
+            let (seat, asked, note, wait) = request(name);
+            let host = note["body"]["host"].as_str().unwrap().to_owned();
+            let own = format!("{unit}.{host}");
+            for (per_host, sender, good) in [
+                (false, unit.to_owned(), true),
+                (false, own.clone(), false),
+                (true, own.clone(), true),
+                (true, unit.to_owned(), false),
+                (true, format!("{unit}.host-z"), false),
+                (true, format!("{own}.x"), false),
+                (true, format!("{unit}."), false),
+                (true, format!("{unit}x.{host}"), false),
+                (true, format!("{other}.{host}"), false),
+                (false, other.to_owned(), false),
+                (false, format!("bridge.{host}"), false),
+            ] {
+                let mut note = note.clone();
+                note["env"]["sender"] = json!(sender);
+                for wait in [Some(&wait), None] {
+                    let layout = identities(per_host);
+                    let got = check_in(&layout, &seat, Some(&asked), &note, wait);
+                    assert_eq!(got.is_ok(), good, "{per_host} {sender}: {got:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ready_reply_is_the_release_test_of_exactly_what_was_asked() {
+        let (seat, asked, note, wait) = request("matched-release-linux");
+        let ok = |note: &Value, wait: &Value| check(&seat, Some(&asked), note, Some(wait)).is_ok();
+        assert!(ok(&note, &wait) && ready(&note, Some(&wait)));
+        assert!(!ready(&note, None));
+        let head = "a".repeat(40);
+        for status in ["pass", "fail"] {
+            for (part, key, value) in [
+                ("env", "v", json!(2)),
+                ("body", "build", json!("20261220-020100-ab0009")),
+                ("body", "kind", json!("custom")),
+                ("body", "head", json!(head)),
+                ("body", "purpose", json!("gate")),
+                ("body", "platform", Value::Null),
+                ("body", "arch", json!("aarch64")),
+                ("body", "status", json!("not-run")),
+                ("body", "repo", json!("other")),
+            ] {
+                let mut bad = note.clone();
+                bad["body"]["status"] = json!(status);
+                assert!(ok(&bad, &wait));
+                bad[part][key] = value;
+                assert!(!ok(&bad, &wait), "{status} {key}");
+            }
+            for (key, value) in [
+                ("id", json!("20261220-020100-ab0000")),
+                ("kind", json!("tests")),
+                ("ref", Value::Null),
+                ("head", json!(head)),
+            ] {
+                let mut other = wait.clone();
+                other[key] = value;
+                let mut note = note.clone();
+                note["body"]["status"] = json!(status);
+                assert!(!ok(&note, &other), "{status} {key}");
+            }
+        }
+        // The build alone is no test.
+        let (seat, asked, mut built, wait) = request("matched-build-failure");
+        assert!(!ready(&built, Some(&wait)));
+        built["body"]["status"] = json!("pass");
+        assert!(check(&seat, Some(&asked), &built, Some(&wait)).is_err());
+    }
+}

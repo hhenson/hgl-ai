@@ -99,10 +99,29 @@ does not merge where a submodule conflicts, and the prompt says so.
 
 Inside the turn, `note send --kind ready --body-file FILE [--unit UNIT]`
 requests a release build at the pushed head. The unit defaults to the
-repository name. A local acknowledgement has sequence zero. The role
-records the requested build ID in `asked` and checks the tester's `build`.
-The bridge assigns the envelope ID separately (#2565). Only a matching
-tester pass on a clean, pushed head yields Ready, without running a model.
+repository name. A local acknowledgement has sequence zero.
+
+## Replies
+
+The handoff's `asked` holds envelope IDs that the bridge supplied, less
+those that a delivery of this turn answered. The role never lists the ID of
+a build, or one for a message that is not published yet (#2666): the bridge
+adds the turn's own asks. A turn that did not act, or whose release failed,
+returns the list as it came.
+
+A reply ends a wait only with `notes[].matched`, the row that the bridge
+proved. The role checks that row against the note before the turn starts:
+the ask, the recipient, the reference, the requested head, purpose,
+platform and arch, and the kind of test. A mismatch refuses the request. A
+build or test note must also come from the builder or the tester, by the
+identities in `contracts/{builder,tester}/hub.toml` that were compiled in.
+Where those are per host, the sender's host must be the one the note
+states. A note without a match is news and ends nothing.
+
+Ready needs the matched release pass of a Ready build at the clean pushed
+head of the last round end, with nothing owed. It runs no model. It names
+the remote branch that was checked, and a pull request only where the
+tester's note has one. A failure ends its wait and goes to the model.
 
 ## Review
 
@@ -233,6 +252,11 @@ restart and replay order, duplicate assigns and v2 legacy records
 retrying a failed removal is a case here. The other 13 test bridge
 cursors, the hub tree registry and the host report. `service.rs` and
 `cleanup.rs` have no inline tests.
+
+For #2666 the clean and pushed checks stay as moved for #2487. Matched
+replies and the envelope IDs of the handoff have no v2 source at
+`564092aba6cbcb1e934fbae7079941e4eb86914e`, so no v2 test was moved or left
+out. The cases are the matched and refused examples of `cmd.roles.turn.v2`.
 
 Run `sh ci/v3-gate.sh roles` from the repository root. Integration tests
 run the built command against real Git and a bare remote with the kit

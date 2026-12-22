@@ -1,8 +1,6 @@
 //! The role makes Ready on the tester's pass, never on the agent's say-so.
-use crate::{
-    TaskFile, Trees,
-    job::{Job, build_id, id},
-};
+use crate::{TaskFile, Trees, job::Job};
+use serde_json::Value;
 
 fn refusal(message: impl std::fmt::Display) -> String {
     crate::redact::single_line(&message.to_string(), 1024)
@@ -21,49 +19,19 @@ impl Trees {
     }
 }
 
-pub fn passing_head(job: &Job) -> anyhow::Result<&str> {
-    let n = job.pass().unwrap();
-    let about = &n["env"]["about"];
-    let b = &n["body"];
-    let head = b["head"].as_str().unwrap_or_default();
+/// Why the matched pass makes no Ready at `head`, which is checked out and pushed.
+pub fn check_pass(job: &Job, pass: &Value, head: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        crate::check_head(head).is_ok()
-            && about["head"] == head
-            && n["env"]["v"] == 1
-            && b["v"] == 1
-            && b["steps"].as_array().is_some_and(|steps| steps
-                .iter()
-                .all(|s| matches!(s["status"].as_str(), Some("pass" | "skipped"))))
-            && b["tests"]["skipped"].is_u64()
-            && b["tests"]["failed"] == 0
-            && b["tests"]["passed"].is_u64()
-            && b["build"].as_str().is_some_and(build_id)
-            && b["id"].as_str().is_some_and(build_id)
-            && about["ask"].as_str().is_some_and(id),
-        "invalid release test proof"
+        pass["body"]["head"] == head && pass["env"]["about"]["head"] == head,
+        "test for a different head"
     );
-    {
-        let h = job
-            .handoff
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing Ready build request"))?;
-        let role = &h["record"]["role"];
-        anyhow::ensure!(
-            role["head"] == head
-                && role["owed"] != true
-                // Only the bridge knows the envelope id it assigns. A role
-                // can correlate its own build via req.builder.run.body.id.
-                && role["asked"].as_array().is_some_and(|ids| {
-                    if ids.iter().any(|i| i.as_str().is_some_and(build_id)) {
-                        ids.contains(&b["build"])
-                    } else {
-                        ids.contains(&about["ask"])
-                    }
-                }),
-            "test is not for this request and head"
-        );
-    }
-    Ok(head)
+    let handoff = job.handoff.as_ref();
+    let role = handoff.map(|h| &h["record"]["role"]);
+    anyhow::ensure!(
+        role.is_some_and(|r| r["head"] == head && r["owed"] != true),
+        "the last round end is not at the tested head"
+    );
+    Ok(())
 }
 
 async fn require_pushed<F: Future<Output = Result<String, String>> + Send>(

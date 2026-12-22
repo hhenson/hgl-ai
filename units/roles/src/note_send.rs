@@ -274,24 +274,28 @@ pub fn ready_build(job: &Job, head: &str, unit: &str) -> Value {
     json!({"kind":"req.builder.run","about":about,"body":body})
 }
 
-pub fn stamp_ready(job: &Job, head: &str) -> Value {
-    let note = job.pass().unwrap();
+/// `branch` is the remote branch that has `head`. A first Ready has no pull request.
+pub fn stamp_ready(job: &Job, note: &Value, branch: &str, head: &str) -> Value {
     let mut about = job.task();
     about["head"] = json!(head);
     if let Some(pr) = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0) {
         about["pr"] = json!(pr);
     }
     let b = &job.binding;
+    let (ready, number) = match about["pr"].as_u64() {
+        Some(pr) => ("Ready:", pr),
+        None => ("Ready for task", job.issue()),
+    };
     let text = format!(
-        "[{}] Ready: {}#{} at {head}\n\nFamily {}, model {}. Release tests passed on build {}.",
+        "[{}] {ready} {}#{} at {head}\n\nFamily {}, model {}. Release tests passed on build {}.",
         b.runtime,
         job.repo(),
-        about["pr"].as_u64().unwrap_or(job.issue()),
+        number,
         b.family,
         b.model,
         note["body"]["build"].as_str().unwrap()
     );
-    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text}})
+    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text,"branch":branch}})
 }
 
 #[cfg(test)]

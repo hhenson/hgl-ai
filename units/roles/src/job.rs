@@ -21,6 +21,8 @@ pub struct Item {
     pub seq: u64,
     pub delivery: u64,
     pub note: Value,
+    /// The wait that the note ends, as the bridge proved it.
+    pub matched: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -234,15 +236,8 @@ impl Job {
                         "bad conflict base"
                     );
                 }
-                if e["kind"] == "note.test" {
-                    ensure!(
-                        e["sender"] == "tester"
-                            && about["repo"] == j.repo()
-                            && about["issue"] == j.issue()
-                            && item.note["body"]["repo"] == j.repo(),
-                        "foreign test note"
-                    );
-                }
+                let asked = j.handoff.as_ref().map(|h| &h["record"]["role"]["asked"]);
+                crate::replies::check(&j.seat, asked, &item.note, item.matched.as_ref())?;
             }
             ensure!(
                 notes.len() == 1 || j.pass().is_none(),
@@ -333,16 +328,31 @@ impl Job {
     pub fn items(&self) -> &[Item] {
         self.notes.as_deref().unwrap_or_default()
     }
+    /// The seat's outstanding asks before this turn.
+    pub fn asked(&self) -> Vec<Value> {
+        self.handoff
+            .as_ref()
+            .and_then(|h| h["record"]["role"]["asked"].as_array())
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// Those that no delivery of this turn answers. The bridge adds the turn's own asks:
+    /// only it knows the ids that it gave them.
+    pub fn waits(&self) -> Vec<Value> {
+        let mut asked = self.asked();
+        let ended = |id: &Value| {
+            let ends = |i: &Item| i.matched.as_ref().is_some_and(|m| m["id"] == *id);
+            self.items().iter().any(ends)
+        };
+        asked.retain(|id| !ended(id));
+        asked
+    }
+    /// The matched release pass of a Ready build.
     pub fn pass(&self) -> Option<&Value> {
-        self.items().iter().find_map(|item| {
-            let n = &item.note;
-            let b = &n["body"];
-            (n["env"]["kind"] == "note.test"
-                && b["kind"] == "release"
-                && b["purpose"] == "ready"
-                && b["status"] == "pass")
-                .then_some(n)
-        })
+        self.items()
+            .iter()
+            .find(|i| crate::replies::ready(&i.note, i.matched.as_ref()))
+            .map(|i| &i.note)
     }
     /// The commit of `main` to merge, where the newest send-back names a real conflict.
     pub fn conflict(&self) -> Option<&str> {

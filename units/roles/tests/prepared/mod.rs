@@ -623,17 +623,16 @@ fn a_ready_pass_states_what_it_reads_and_the_debt_that_it_paid() {
     let h1 = f.head();
     f.open();
     let owed = json!({"turn":"evt-first","committed":h1});
-    let mut j = turn(SECOND, Some(owed));
-    let mut pass = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
-    let build = pass["body"]["build"].clone();
-    pass["body"]["head"] = json!(h1);
-    pass["env"]["about"]["head"] = json!(h1);
-    j["notes"][0]["note"] = pass;
-    j["handoff"] = json!({"revision":1,"record":{"role":{"turn":FIRST,"head":h1,"asked":[build]}}});
+    let handoff = json!({"role":{"turn":FIRST,"head":h1}});
+    let mut j = f.ready_pass(&handoff, &json!("20261219-085000-4c2a19"));
+    j["owed"] = owed;
     let (r, _) = f.bound(&j, |_| None);
     f.held_back(&r, 1);
     assert_eq!(r["owed_end"]["pushed"], true);
-    assert_eq!(r["handoff"]["role"]["asked"], json!([build]));
+    assert_eq!(
+        r["handoff"]["role"]["asked"],
+        json!([OTHER_ASK, "evt-ready"])
+    );
     let (r, p) = f.accepted(&j);
     assert!(find(&r, "evt.roles.ready").is_some(), "{r}");
     assert_eq!(

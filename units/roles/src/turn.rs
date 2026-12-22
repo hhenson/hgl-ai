@@ -3,7 +3,7 @@ use crate::{
     Env, Git, TaskFile, Trees, check_head,
     job::{Job, turn_id},
     launch::{self, Run},
-    note_checks::passing_head,
+    note_checks::check_pass,
     note_send::{self, TurnHandler},
     prepared::{self, Answer, Bridge},
     prompt, record,
@@ -52,14 +52,6 @@ pub(crate) fn open_lock(path: &std::path::Path) -> Result<File> {
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(path)?)
-}
-
-fn prior_asks(j: &Job) -> Vec<Value> {
-    j.handoff
-        .as_ref()
-        .and_then(|h| h["record"]["role"]["asked"].as_array())
-        .cloned()
-        .unwrap_or_default()
 }
 
 impl Trees {
@@ -291,10 +283,10 @@ impl Checkout {
         })
     }
     /// `prepared.checkpoint`: the owed round end, with the handoff of the turn that owed it.
-    fn checkpoint(&self, j: &Job, writer: &str, end: &Value, asked: &[Value]) -> Value {
+    fn checkpoint(&self, j: &Job, writer: &str, end: &Value) -> Value {
         let mut checkpoint = end.clone();
         checkpoint.as_object_mut().unwrap().remove("branch");
-        checkpoint["handoff"] = self.handoff(j, end, json!(asked));
+        checkpoint["handoff"] = self.handoff(j, end, json!(j.asked()));
         checkpoint["handoff"]["role"]["turn"] = json!(writer);
         checkpoint
     }
@@ -316,7 +308,7 @@ impl Checkout {
         }
         if let Some(end) = result.get("owed_end") {
             draft.round_end(end, true);
-            result["handoff"] = self.handoff(j, end, json!(prior_asks(j)));
+            result["handoff"] = self.handoff(j, end, json!(j.asked()));
         }
         result["record"] = draft.finish(j, &result, start, &self.dir, None);
         result
@@ -470,7 +462,7 @@ async fn execute(
         // no wait was added or retired. Omission preserves the prior model.
         if let Some(handoff) = result.get_mut("handoff") {
             handoff.as_object_mut().unwrap().remove("model");
-            handoff["role"]["asked"] = json!(prior_asks(j));
+            handoff["role"]["asked"] = json!(j.asked());
         }
         result["record"]["phase"] = json!("failed");
         result["record"]["outcome"] = json!("failed");
@@ -520,7 +512,6 @@ async fn run_held(
     {
         anyhow::bail!("{reason}");
     }
-    let mut asked = prior_asks(j);
     let mut held = j
         .owed
         .as_ref()
@@ -592,7 +583,7 @@ async fn run_held(
         if !stop_after_owed && control.bridge.is_some() {
             // The bridge checks whose round end this is.
             if turn_id(&writer.0) {
-                checkpoint = Some(ck.checkpoint(j, &writer.0, &end, &asked));
+                checkpoint = Some(ck.checkpoint(j, &writer.0, &end));
             } else {
                 stop_after_owed = true;
                 refusal.get_or_insert_with(|| {
@@ -607,7 +598,7 @@ async fn run_held(
             } else if let Some(reason) = refusal {
                 fail(j, &mut result, &reason, None);
             }
-            result["handoff"] = ck.handoff(j, &end, json!(asked));
+            result["handoff"] = ck.handoff(j, &end, json!(j.asked()));
             draft.round_end(&end, committed);
             result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
             return Ok(result);
@@ -638,7 +629,7 @@ async fn run_held(
             // remote supplied evidence of a new writer or a new debt.
             if let Some(end) = result.get("owed_end") {
                 draft.round_end(end, true);
-                result["handoff"] = ck.handoff(j, end, json!(asked));
+                result["handoff"] = ck.handoff(j, end, json!(j.asked()));
             } else if let Some(h) = &j.handoff {
                 result["handoff"] = json!({"role":h["record"]["role"]});
             }
@@ -658,17 +649,16 @@ async fn run_held(
         }
         let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
         draft.round_end(&end, true);
-        match passing_head(j) {
-            Err(e) => fail(j, &mut result, &e.to_string(), None),
-            Ok(head) if head != start => fail(j, &mut result, "test for a different head", None),
-            _ => {
-                asked.retain(|id| {
-                    id != &pass["body"]["build"] && id != &pass["env"]["about"]["ask"]
-                });
-                result["messages"] = json!([note_send::stamp_ready(j, &start)]);
+        match (check_pass(j, pass, &start), &ck.file.branch) {
+            (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
+            // The branch that `check_ready` read on the forge.
+            (Ok(()), Some(branch)) => {
+                result["messages"] = json!([note_send::stamp_ready(j, pass, branch, &start)]);
             }
+            (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
         }
-        result["handoff"] = ck.handoff(j, &end, json!(asked));
+        // Pass or fail, the reply ended its wait.
+        result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
         result["round_end"] = end;
         result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
         return Ok(result);
@@ -799,16 +789,7 @@ async fn run_held(
             None => {}
         }
     }
-    // The body id identifies the requested build even when the bridge
-    // assigns an unrelated envelope id. Keep unrelated outstanding asks.
-    asked.extend(
-        events
-            .messages
-            .iter()
-            .filter(|m| m["kind"] == "req.builder.run")
-            .map(|m| m["body"]["id"].clone()),
-    );
-    let mut handoff = ck.handoff(j, &end, json!(asked));
+    let mut handoff = ck.handoff(j, &end, json!(j.waits()));
     if result["outcome"] == "clean"
         && let Some(model) = run
             .capture
