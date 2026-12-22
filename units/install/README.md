@@ -280,53 +280,90 @@ release set.
 
 The rules take an account only once the bridge has reported its login as
 signed in. So start rules, state, usage and the bridge, sign the logins in
-(step 5), and set the rules before the coordinator starts. Host, user, names,
-models and figures here are examples:
+(step 5), and set the rules before the coordinator starts.
+
+The first landing uses Claude alone: the implementor on one login, the reviewer
+on another. Host, user, names, models and figures here are examples:
 
 ```json
 {
   "models": {
-    "model-a": { "family": "gpt" },
-    "model-b": { "family": "gemini" }
+    "model-a": { "family": "claude" },
+    "model-b": { "family": "claude" }
   },
   "accounts": {
-    "codex-a": { "host": "host-a", "user": "hgl-v3", "runtime": "codex", "workers": 1 },
-    "agy-a": { "host": "host-a", "user": "hgl-v3", "runtime": "agy", "workers": 1 }
+    "claude-a": { "host": "host-a", "user": "hgl-v3", "runtime": "claude", "workers": 1 },
+    "claude-b": { "host": "host-a", "user": "hgl-v3", "runtime": "claude", "workers": 1 }
   },
   "usage_dispatch": {
     "guards": {
-      "codex-a": {
-        "runtime": "codex",
-        "profile": "codex-a",
+      "claude-a": {
+        "runtime": "claude",
+        "profile": "claude-a",
         "model": "model-a",
         "account": "7a3c9e1b2d44",
         "max_age_s": 1800,
-        "limits": [
-          { "scope": "all", "window": "5h", "stop_at_pct": 90 },
-          { "scope": "all", "window": "week", "stop_at_pct": 90 }
-        ]
+        "limits": [{ "scope": "all", "window": "week", "stop_at_pct": 90 }]
       },
-      "agy-a": {
-        "runtime": "agy",
-        "profile": "agy-a",
+      "claude-b": {
+        "runtime": "claude",
+        "profile": "claude-b",
         "model": "model-b",
         "account": "5e1f0c2a9b77",
         "max_age_s": 1800,
-        "limits": [
-          { "scope": "gemini", "window": "5h", "stop_at_pct": 90 },
-          { "scope": "gemini", "window": "week", "stop_at_pct": 90 }
-        ]
+        "limits": [{ "scope": "all", "window": "week", "stop_at_pct": 90 }]
       }
     },
     "reservations": []
   },
+  "review": {
+    "rule": [
+      {
+        "id": "first-landing",
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "reviewer": { "model": ["model-b"] },
+                "proof": ["bridge"],
+                "seat_not_in": ["contributors"],
+                "main": "any",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
   "mix": [
-    { "role": "impl", "class": "standard", "models": [{ "model": "model-a", "accounts": ["codex-a"] }] },
-    { "role": "review-final", "class": "standard", "models": [{ "model": "model-b", "accounts": ["agy-a"] }] }
+    { "role": "impl", "class": "standard", "models": [{ "model": "model-a", "accounts": ["claude-a"] }] },
+    { "role": "review-final", "class": "standard", "models": [{ "model": "model-b", "accounts": ["claude-b"] }] }
   ],
   "tasks_in_hand": 1
 }
 ```
+
+**These rules are not enough yet (#3470).** `review` has no `family_not_in`, so
+it accepts a reviewer of the writer's family. The coordinator and the lander
+still refuse one in code: the task is not started, and nothing lands. #3470 adds
+a setting to the stage that lets one count. Put it in the `review` stage here,
+and use builds of both that read it.
+
+Set the keys in the order of the file, since each is checked against those
+before it:
+
+```sh
+file=first-rules.json
+for key in $(jq -r 'keys_unsorted[]' $file); do
+  HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set "$key" \
+    "$(jq -c --arg key "$key" '.[$key]' $file)" --reason 'first rules' || break
+done
+```
+
+The mix needs a row for each class and role that the first task takes.
 
 **Every login has a guard.** Only a guard names the vendor account behind a
 login. Without one, a login that was signed in as another account is not
@@ -336,25 +373,96 @@ noticed.
 - `account` is the fingerprint that `hgl-ai usage show` has under ACCOUNT once
   the bridge has reported the login. Check first that it is the account you
   want: the guard fixes what is there.
-- `limits` name only windows that `usage show` lists for the login. One that
-  is missing there stops the login. AGY's scope is `gemini`, not `all`.
+- `limits` name only windows that `usage show` always lists for the login. One
+  that is missing stops the login. Claude lists `5h` only while a session
+  window runs, so name `week`. A full `5h` window stops the login anyway.
+  If it lists a week of the model's own, such as `fable`, name that too: only the
+  guard makes it count.
 - A guard's stops and age count for its `model` alone, so a login that runs two
   models has two guards.
 - After a change of account the login takes no turn until its guard has the new
   fingerprint.
 
-The mix needs a row for each class and role that the first task takes. Set the
-keys in this order, since each is checked against those before it:
+### Later: Codex and AGY
 
-```sh
-for key in $(jq -r 'keys_unsorted[]' first-rules.json); do
-  HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set "$key" \
-    "$(jq -c --arg key "$key" '.[$key]' first-rules.json)" --reason 'first rules' || break
-done
+Once their logins are signed in, add them the same way, from a second file.
+Its keys add to the maps and replace `review` and `mix`. From then on the
+reviewer is of another family:
+
+```json
+{
+  "models.model-c": { "family": "gpt" },
+  "models.model-d": { "family": "gemini" },
+  "accounts.codex-a": { "host": "host-a", "user": "hgl-v3", "runtime": "codex", "workers": 1 },
+  "accounts.agy-a": { "host": "host-a", "user": "hgl-v3", "runtime": "agy", "workers": 1 },
+  "usage_dispatch.guards.codex-a": {
+    "runtime": "codex",
+    "profile": "codex-a",
+    "model": "model-c",
+    "account": "0a1b2c3d4e5f",
+    "max_age_s": 1800,
+    "limits": [
+      { "scope": "all", "window": "5h", "stop_at_pct": 90 },
+      { "scope": "all", "window": "week", "stop_at_pct": 90 }
+    ]
+  },
+  "usage_dispatch.guards.agy-a": {
+    "runtime": "agy",
+    "profile": "agy-a",
+    "model": "model-d",
+    "account": "f5e4d3c2b1a0",
+    "max_age_s": 1800,
+    "limits": [
+      { "scope": "gemini", "window": "5h", "stop_at_pct": 90 },
+      { "scope": "gemini", "window": "week", "stop_at_pct": 90 }
+    ]
+  },
+  "review": {
+    "rule": [
+      {
+        "id": "other-family",
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "proof": ["bridge"],
+                "family_not_in": ["authors", "signers"],
+                "seat_not_in": ["contributors"],
+                "main": "any",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "mix": [
+    {
+      "role": "impl",
+      "class": "standard",
+      "models": [
+        { "model": "model-c", "accounts": ["codex-a"] },
+        { "model": "model-a", "accounts": ["claude-a"] }
+      ]
+    },
+    {
+      "role": "review-final",
+      "class": "standard",
+      "models": [
+        { "model": "model-d", "accounts": ["agy-a"] },
+        { "model": "model-b", "accounts": ["claude-b"] }
+      ]
+    }
+  ]
+}
 ```
 
-An AGY login gets no worker without a guard: only the guard says that the scope
-`gemini` holds the model. The coordinator's build needs #3466 for this.
+AGY's scope is `gemini`, not `all`. An AGY login gets no worker without a
+guard: only the guard says that the scope holds the model. The coordinator's
+build needs #3466 for this. The first landing does not.
 
 ## Health
 
