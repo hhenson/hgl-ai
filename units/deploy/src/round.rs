@@ -231,6 +231,15 @@ impl Deployer<'_, '_> {
         self.record = self.store.host.units.remove(unit).unwrap();
         result
     }
+    // Every unit's journal can make room, so the host needs this record too.
+    fn make_room(&mut self) -> Result<()> {
+        let unit = &self.flight.op().unit;
+        let units = &mut self.store.host.units;
+        units.insert(unit.clone(), std::mem::take(&mut self.record));
+        let result = self.store.host.make_room();
+        self.record = self.store.host.units.remove(unit).unwrap();
+        result
+    }
     async fn enter(&mut self, state: State) -> Result<()> {
         let now = self.now();
         if let Some(stage) = self.record.state.stage() {
@@ -382,6 +391,7 @@ impl Deployer<'_, '_> {
             bail!("repeated completed order");
         }
         self.record.prune(&op.unit, self.plan);
+        self.make_room()?;
         if serde_json::to_vec(&self.store.host)?.len() + serde_json::to_vec(&self.record)?.len()
             > ADMIT_LIMIT
         {

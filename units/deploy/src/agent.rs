@@ -87,23 +87,34 @@ impl Journal {
             .max(self.floor)
     }
 
-    /// Replace finished outcomes with a record that refuses their orders.
-    pub fn retire(&mut self) {
-        let active = self.change.as_ref().map(|c| c.id.clone());
-        for (id, outcome) in std::mem::take(&mut self.results) {
-            if active.as_ref() == Some(&id) {
-                self.results.insert(id, outcome);
-            } else if outcome.signer.is_some() {
-                match crate::prune::sequence(&id) {
-                    Some(n) => self.floor = self.floor.max(n),
-                    None => {
-                        self.spent.insert(short(&id));
-                    }
+    /// Finished orders. Those without a sequence are the oldest.
+    pub fn finished(&self) -> impl Iterator<Item = (Option<u64>, &str, &Outcome)> {
+        self.results
+            .iter()
+            .filter(|(id, _)| self.active().all(|active| active != *id))
+            .map(|(id, outcome)| (crate::prune::sequence(id), id.as_str(), outcome))
+    }
+
+    /// Replace a finished outcome with a record that refuses its order.
+    /// Retire the oldest first: `floor` also refuses each order before it.
+    pub fn retire(&mut self, id: &str) {
+        self.dirty.remove(id);
+        if self.results.remove(id).is_some_and(|o| o.signer.is_some()) {
+            match crate::prune::sequence(id) {
+                Some(n) => self.floor = self.floor.max(n),
+                None => {
+                    self.spent.insert(short(id));
                 }
             }
         }
-        self.refusals.clear();
-        self.dirty.retain(|id| self.results.contains_key(id));
+    }
+
+    pub fn forget_refusals(&mut self) {
+        for id in std::mem::take(&mut self.refusals).into_keys() {
+            if !self.results.contains_key(&id) {
+                self.dirty.remove(&id);
+            }
+        }
     }
 
     /// This order was taken before, whether or not its outcome is kept.

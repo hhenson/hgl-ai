@@ -8,6 +8,10 @@ use restart::Restart;
 pub const WARN_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 2;
 /// Prune before the next tick above this size.
 const PRESSURE_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 4 * 3;
+/// Retire finished orders from a host report above this size, down to
+/// `REST_BYTES`. Health warns only if that did not make enough room.
+const RETIRE_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 8 * 3;
+const REST_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 4;
 /// Attempts kept beyond those in use: builds at each version and platform,
 /// passing ones apart, and displaced runs of each build.
 const ATTEMPTS: usize = 8;
@@ -72,6 +76,25 @@ pub(crate) fn size(v: impl Serialize) -> Result<usize> {
     Ok(serde_json::to_vec(&v)?.len())
 }
 
+/// The next order's sequence. It is above every host's journal, also in a
+/// restored set.
+pub(crate) fn next_order(p: &Plan, hosts: &Map<String, Host>) -> Result<u64> {
+    let (newest, source) = hosts
+        .iter()
+        .flat_map(|(host, h)| h.units.iter().map(move |(unit, r)| (host, unit, r)))
+        .map(|(host, unit, r)| (r.journal.newest(), Some((host, unit))))
+        .chain([(p.orders, None)])
+        .max()
+        .unwrap_or_default();
+    newest.checked_add(1).with_context(|| match source {
+        Some((host, unit)) => format!(
+            "order sequence exhausted by the journal of {unit} in {}",
+            host_key(host)
+        ),
+        None => format!("order sequence exhausted in {SET}"),
+    })
+}
+
 fn place(a: &Artifact) -> String {
     format!("{}@{}/{}", a.unit, a.version, a.platform)
 }
@@ -114,28 +137,36 @@ impl Plan {
         runs.push(run.into());
     }
 
-    /// An unknown build that is no newer than one dropped at its place.
+    /// An unknown build that is no newer than one dropped at its place. Its
+    /// event is ignored, so say why: the unit only shows that it waits.
     pub(crate) fn late_build(&self, id: &str, b: &Value) -> bool {
-        !self.builds.contains_key(id)
-            && !self.build_dispatches.contains_key(id)
-            && self
-                .fences
-                .as_ref()
-                .and_then(|f| f.builds.get(&place(&Artifact::from_summary(b, 0))))
-                .is_some_and(|fence| id <= fence.as_str())
+        if self.builds.contains_key(id) || self.build_dispatches.contains_key(id) {
+            return false;
+        }
+        let place = place(&Artifact::from_summary(b, 0));
+        let fence = self.fences.as_ref().and_then(|f| f.builds.get(&place));
+        let Some(fence) = fence.filter(|fence| id <= fence.as_str()) else {
+            return false;
+        };
+        tracing::warn!(build = %id, %fence, %place, "ignored a build no newer than a dropped one");
+        true
     }
 
     /// An unknown run that is no newer than one dropped for its build.
     pub(crate) fn late_run(&self, id: &str, build: &str) -> bool {
-        !self.verdicts.contains_key(id)
-            && !self.retries.contains_key(id)
-            && !self.superseded_runs.contains(id)
-            && self.runs.get(build).is_none_or(|run| run != id)
-            && self
-                .fences
-                .as_ref()
-                .and_then(|f| f.runs.get(build))
-                .is_some_and(|fence| id <= fence.as_str())
+        if self.verdicts.contains_key(id)
+            || self.retries.contains_key(id)
+            || self.superseded_runs.contains(id)
+            || self.runs.get(build).is_some_and(|run| run == id)
+        {
+            return false;
+        }
+        let fence = self.fences.as_ref().and_then(|f| f.runs.get(build));
+        let Some(fence) = fence.filter(|fence| id <= fence.as_str()) else {
+            return false;
+        };
+        tracing::warn!(run = %id, %fence, %build, "ignored a run no newer than a dropped one");
+        true
     }
 
     /// Queue a request once. False means that it was taken before.
@@ -448,6 +479,7 @@ impl Host {
         for (unit, r) in &mut self.units {
             r.prune(unit, p);
         }
+        self.make_room()?;
         if size(&*self)? <= round::ADMIT_LIMIT {
             for r in self.units.values_mut() {
                 // This stop came before any work. There is room again.
@@ -457,6 +489,44 @@ impl Host {
                     r.state = State::Idle;
                     r.reason = None;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Retire the oldest finished orders of a large report. An older agent
+    /// does not know the journal's fences, so after a rollback of deploy it
+    /// refuses only the orders whose outcome is still here.
+    pub(crate) fn make_room(&mut self) -> Result<()> {
+        let bytes = size(&*self)?;
+        if bytes <= RETIRE_BYTES {
+            return Ok(());
+        }
+        let mut finished = Vec::new();
+        for (unit, r) in &mut self.units {
+            // Recovery of an order under way still reads its outcome.
+            if matches!(r.state, State::Idle | State::Broken) {
+                r.journal.forget_refusals();
+                for (sequence, id, outcome) in r.journal.finished() {
+                    // At most this much goes: `dirty` can hold the ID too.
+                    let bytes = size(outcome)? + 2 * id.len() + 8;
+                    finished.push((sequence, unit.clone(), id.to_owned(), bytes));
+                }
+            }
+        }
+        finished.sort();
+        let mut finished = finished.into_iter().peekable();
+        while finished.peek().is_some() {
+            let mut excess = size(&*self)?.saturating_sub(REST_BYTES);
+            if excess == 0 {
+                break;
+            }
+            while excess > 0
+                && let Some((_, unit, id, bytes)) = finished.next()
+            {
+                let r = self.units.get_mut(&unit).context("missing unit")?;
+                r.journal.retire(&id);
+                excess = excess.saturating_sub(bytes);
             }
         }
         Ok(())
@@ -481,13 +551,8 @@ impl Host {
 }
 
 impl Record {
-    /// Keep failures that the plan could still select. Finished orders
-    /// become the journal's replay fence.
+    /// Keep failures that the plan could still select.
     pub(crate) fn prune(&mut self, unit: &str, p: &Plan) {
-        // Recovery of an order under way still reads its outcome.
-        if matches!(self.state, State::Idle | State::Broken) {
-            self.journal.retire();
-        }
         // No landing yet: the set cannot say which versions are gone.
         let Some(landed) = p.landed.get(unit) else {
             return;
@@ -698,12 +763,9 @@ mod tests {
         assert_eq!(host.units["builder"].state, State::Idle);
         assert_eq!(host.units["builder"].reason, None);
         assert_eq!(host.units["tester"].state, State::Broken);
-        for unit in ["builder", "tester"] {
-            let journal = &host.units[unit].journal;
-            assert!(journal.results.is_empty() && journal.taken("order"));
+        for r in host.units.values() {
+            assert!(r.journal.results.contains_key("order"), "there is room");
         }
-        // An order under way keeps its outcome.
-        assert!(host.units["rules"].journal.results.contains_key("order"));
         full.prune(&plan()).unwrap();
         assert_eq!(full.units["builder"].state, State::Broken);
         // Once the plan knows the unit's versions, the failure goes too.
@@ -711,6 +773,96 @@ mod tests {
         p.landed.insert("builder".into(), Map::new());
         full.prune(&p).unwrap();
         assert_eq!(full.units["builder"].state, State::Idle);
+    }
+
+    #[test]
+    fn a_large_report_retires_its_oldest_finished_orders() {
+        let outcome = || agent::Outcome {
+            state: "x".repeat(400),
+            signer: Some("install/U".into()),
+            ..Default::default()
+        };
+        let own = |n: u64| order_id(n, &digest(n));
+        let mut host = Host::default();
+        for (unit, state) in [
+            ("builder", State::Idle),
+            ("rules", State::Verifying),
+            ("tester", State::Broken),
+        ] {
+            let r = Record {
+                deploy: DeployRecord {
+                    state,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            host.units.insert(unit.into(), r);
+        }
+        let add = |host: &mut Host, unit: &str, id: String| {
+            let journal = &mut host.units.get_mut(unit).unwrap().journal;
+            journal.dirty.insert(id.clone());
+            journal.results.insert(id, outcome());
+        };
+        // The orders of an older service, then ours, in turn on two units.
+        for n in 0..50 {
+            add(&mut host, "builder", digest(n));
+        }
+        add(&mut host, "rules", own(1));
+        let mut n = 1;
+        while size(&host).unwrap() <= RETIRE_BYTES - 1024 {
+            n += 1;
+            add(&mut host, ["builder", "tester"][n as usize % 2], own(n));
+        }
+        let before = json!(host);
+        host.make_room().unwrap();
+        assert_eq!(json!(host), before, "there is room");
+        for _ in 0..4 {
+            n += 1;
+            add(&mut host, ["builder", "tester"][n as usize % 2], own(n));
+        }
+        host.make_room().unwrap();
+        let bytes = size(&host).unwrap();
+        assert!(bytes <= REST_BYTES && bytes > REST_BYTES - 1024, "{bytes}");
+        // Recovery reads the outcome of an order under way.
+        assert!(host.units["rules"].journal.results.contains_key(&own(1)));
+        let journal = |n: u64| &host.units[["builder", "tester"][n as usize % 2]].journal;
+        let kept = |n: &u64| journal(*n).results.contains_key(&own(*n));
+        let oldest = (2..=n).find(kept).unwrap();
+        assert!(oldest > 2 && (oldest..=n).all(|n| kept(&n)), "{oldest}");
+        for n in 2..=n {
+            assert!(journal(n).taken(&own(n)), "{n}");
+            assert_eq!(journal(n).dirty.contains(&own(n)), kept(&n));
+        }
+        assert!(!journal(n).taken(&own(n + 2)));
+        let builder = &host.units["builder"].journal;
+        for n in 0..50 {
+            let id = digest(n);
+            assert!(builder.taken(&id) && !builder.results.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn an_exhausted_order_sequence_names_its_source() {
+        let mut host = Host::default();
+        for (unit, newest) in [("builder", 7), ("tester", u64::MAX)] {
+            let mut r = Record::default();
+            r.journal
+                .results
+                .insert(order_id(newest, &digest(unit)), Default::default());
+            host.units.insert(unit.into(), r);
+        }
+        let mut hosts = Map::from([("bad".to_owned(), host), ("good".into(), Host::default())]);
+        let mut p = plan();
+        p.orders = 9;
+        let error = next_order(&p, &hosts).unwrap_err().to_string();
+        assert!(error.contains("tester in doc.deploy.host.bad"), "{error}");
+        hosts.get_mut("bad").unwrap().units.remove("tester");
+        assert_eq!(next_order(&p, &hosts).unwrap(), 10);
+        p.orders = 2;
+        assert_eq!(next_order(&p, &hosts).unwrap(), 8);
+        p.orders = u64::MAX;
+        let error = next_order(&p, &hosts).unwrap_err().to_string();
+        assert!(error.contains(SET), "{error}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -71,13 +71,25 @@ attempts and the newest 8 that passed, and 8 displaced runs per build. A roll
 to any other version, or of a unit with no landing in the set, is refused.
 
 Dropped results leave a fence: a build or run that is unknown and no newer
-than one dropped at its place is ignored. Deploy's own orders carry a
-sequence number, and are valid only as the flight. The agent refuses a
-sequence that it has passed. It keeps a short digest of each finished order
-that has none. A signed order from elsewhere has no age, so its ID stays:
-after 1024 of them use `hgl-ai deploy override roll`. Request IDs from before
-this limit also stay, but do not count. A signed order's ID must not look like
-one of deploy's, a SHA-256 in hex. 64 rolls can wait, and 64 overrides more.
+than one dropped at its place is ignored, with a warning in the log that
+names both. Deploy's own orders carry a sequence number, and are valid only
+as the flight.
+
+A host report keeps the outcome of each finished order, which refuses a copy
+of it. Above 3/8 of the limit the agent drops the oldest outcomes, down to a
+quarter. It then refuses each sequence that it has passed, and keeps a short
+digest of a dropped order that has none.
+
+A signed order from elsewhere has no age, so its ID stays: after 1024 of them
+use `hgl-ai deploy override roll`. Request IDs from before this limit also
+stay, but do not count. A signed order's ID must not look like one of
+deploy's, a SHA-256 in hex. 64 rolls can wait, and 64 overrides more.
+
+An older deploy does not know these fences, and its first save removes them.
+After a rollback its agent still refuses every order whose outcome is in the
+report, but no longer those whose outcome was dropped. Its service can queue
+a late copy of a finished order as a new one, or take a dropped build or run
+again.
 
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its

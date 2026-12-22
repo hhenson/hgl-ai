@@ -407,15 +407,7 @@ impl Deploy {
                 .map(|(name, entry)| (name.clone(), entry.version.clone()))
                 .collect(),
         };
-        // Stay above every host's journal, also in a restored set.
-        let orders = hosts
-            .values()
-            .flat_map(|h| h.units.values())
-            .map(|r| r.journal.newest())
-            .max()
-            .unwrap_or_default()
-            .max(p.orders)
-            + 1;
+        let orders = prune::next_order(p, &hosts)?;
         // Finish a partially rolled unit before considering its successors.
         let mut jobs = Vec::new();
         for (unit, version) in targets {

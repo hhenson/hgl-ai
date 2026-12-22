@@ -300,6 +300,81 @@ async fn a_dropped_build_or_verdict_cannot_return() {
     running.stop().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_impossible_order_sequence_names_its_report() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    edit_builder(&f, |unit| unit["journal"]["floor"] = json!(u64::MAX)).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    let why = p.blocked.unwrap();
+    assert!(
+        why.contains("journal of builder in doc.deploy.host.demo"),
+        "{why}"
+    );
+    running.stop().await.unwrap();
+}
+
+#[derive(Clone, Default)]
+struct Sink(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for Sink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_event_ignored_at_a_fence_is_logged() {
+    let mut p = Plan::default();
+    let mut history = History::new();
+    history.land(&mut p, "builder");
+    let version = p.wanted["builder"].clone();
+    let build = p.runs.keys().next().unwrap().clone();
+    let mut old = json!(p);
+    for key in ["builds", "runs", "verdicts", "retries", "retried"] {
+        old[key] = json!({});
+    }
+    let (late_build, late_run) = ("20261217-000001-00000a", "20261217-000001-00000b");
+    let fence = "20261217-000009-000000";
+    old["fences"]["builds"] = json!({format!("builder@{version}/linux-x86_64"): fence});
+    old["fences"]["runs"] = json!({build.clone(): fence});
+    let mut p: Plan = serde_json::from_value(old).unwrap();
+    for m in [&mut history.built, &mut history.missing] {
+        m["body"]["id"] = json!(late_build);
+    }
+    history.verdict["body"]["id"] = json!(late_run);
+    let mut not_run = example("tester/evt.tester.not_run.v1.examples/ok/no-tester");
+    for (key, value) in [
+        ("id", late_run),
+        ("build", build.as_str()),
+        ("purpose", "artifact"),
+        ("kind", "release"),
+    ] {
+        not_run["body"][key] = json!(value);
+    }
+    for (event, id) in [
+        (&history.built, late_build),
+        (&history.missing, late_build),
+        (&history.verdict, late_run),
+        (&not_run, late_run),
+    ] {
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || History::feed(&mut p, event));
+        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN") && log.contains("ignored a"), "{log}");
+        assert!(log.contains(id) && log.contains(fence), "{log}");
+    }
+    assert!(p.builds.is_empty() && p.verdicts.is_empty() && p.retries.is_empty());
+}
+
 async fn replay(f: &Fleet, p: &Plan) -> Reply {
     let signed = &p.flight.as_ref().unwrap().signed;
     let mut body = json!(signed.order.operation);
@@ -317,37 +392,73 @@ async fn replay(f: &Fleet, p: &Plan) -> Reply {
     Reply::of(&reply.body).unwrap().1
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_order_is_refused_after_its_outcome_was_dropped() {
-    let (f, running) = memory().await;
+// Roll two versions in turn. `edit` changes the unit's report in between.
+async fn two_rolls(f: &Fleet, edit: impl FnOnce(&mut Value)) -> Plan {
     f.seed_builder().await;
     let helper = Fake::new(false);
     let first = f.tick().await;
     f.apply(&first, &helper).await.unwrap();
+    edit_builder(f, edit).await;
     let (build, run) = ("20261219-100000-aaaaaa", "20261219-100001-aaaaaa");
-    land_next(&f, "builder", build, run).await;
+    land_next(f, "builder", build, run).await;
     let second = f.tick().await;
     assert_eq!(second.flight.as_ref().unwrap().op().build, build);
     f.apply(&second, &helper).await.unwrap();
     assert!(f.tick().await.flight.is_none());
+    first
+}
 
+async fn edit_builder(f: &Fleet, edit: impl FnOnce(&mut Value)) {
+    let hub = f.hub("deploy");
+    let mut d = hub.doc_get(HOST).await.unwrap().unwrap();
+    edit(&mut d.value["units"]["builder"]);
+    hub.doc_update(HOST, d.value, d.revision).await.unwrap();
+}
+
+// The version it names as prior is installed again, so only the journal
+// stands between the copy and the helper.
+async fn refuse_copy(f: &Fleet, first: &Plan) {
+    edit_builder(f, |unit| {
+        unit["installed"] = json!(OLD);
+        unit["build"] = json!(BASE);
+    })
+    .await;
+    let again = Fake::new(false);
+    let error = f.apply(first, &again).await.unwrap_err();
+    assert!(error.to_string().contains("repeated completed order"));
+    assert!(again.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rollback_of_deploy_still_refuses_every_finished_order() {
+    let (f, running) = memory().await;
+    let first = two_rolls(&f, |_| {}).await;
+    // The older agent saves the journal without the fields it does not know.
+    // It refuses an order only by its outcome.
+    edit_builder(&f, |unit| {
+        let journal = unit["journal"].as_object_mut().unwrap();
+        journal.remove("floor");
+        journal.remove("spent");
+        assert_eq!(journal["results"].as_object().unwrap().len(), 2);
+    })
+    .await;
+    refuse_copy(&f, &first).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_is_refused_after_its_outcome_was_dropped() {
+    let (f, running) = memory().await;
+    let first = two_rolls(&f, |unit| {
+        unit["failed"][OLD] = json!("x".repeat(LIMIT / 2));
+    })
+    .await;
     let old = first.flight.as_ref().unwrap();
     let report = f.report().await;
     let journal = &report["units"]["builder"]["journal"];
     assert!(journal["results"].get(old.id()).is_none());
     assert!(!set(&f).await.to_string().contains(old.id()));
-    // The version it names as prior is installed again, so only the fence
-    // stands between the copy and the helper.
-    let hub = f.hub("deploy");
-    let mut d = hub.doc_get(HOST).await.unwrap().unwrap();
-    let unit = &mut d.value["units"]["builder"];
-    unit["installed"] = json!(OLD);
-    unit["build"] = json!(BASE);
-    hub.doc_update(HOST, d.value, d.revision).await.unwrap();
-    let again = Fake::new(false);
-    let error = f.apply(&first, &again).await.unwrap_err();
-    assert!(error.to_string().contains("repeated completed order"));
-    assert!(again.calls.lock().unwrap().is_empty());
+    refuse_copy(&f, &first).await;
 
     let reply = replay(&f, &first).await;
     assert_eq!(reply.state, hgl_ai_kit::State::Refused);
@@ -382,7 +493,9 @@ async fn a_full_journal_of_finished_orders_makes_room_for_the_next() {
     f.apply(&p, &Fake::new(false)).await.unwrap();
     let report = f.report().await;
     assert_eq!(report["units"]["builder"]["build"], BUILD);
-    assert!(size(&report) < 128 * 1024, "{}", size(&report));
+    assert!(size(&report) < LIMIT / 8 * 3, "{}", size(&report));
+    let journal = &report["units"]["builder"]["journal"];
+    assert!(journal["results"].as_object().unwrap().len() > 200);
     // An order of the older service stays refused on its own ID.
     let mut old = f.tick().await;
     assert!(old.flight.is_none());
