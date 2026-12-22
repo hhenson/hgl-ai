@@ -134,6 +134,77 @@ fn missing_duplicate_and_inconsistent_writer_ends_block_until_repaired() {
 }
 
 #[test]
+fn conflicting_implementor_stamps_fail_in_either_delivery_order() {
+    let (mut start, mut end, _) = turns();
+    end.body["end_head"] = json!(HEAD);
+    for m in [&mut start, &mut end] {
+        m.env.seat = None;
+        m.env.role = None;
+        m.body["family"] = json!("gpt");
+        m.body["model"] = json!("model-a");
+        m.body["runtime"] = json!("codex");
+        m.body["account"] = json!("codex-a");
+    }
+    let check_orders = |mut events: Vec<Message>, valid: bool| {
+        for _ in 0..2 {
+            assert!(
+                events
+                    .iter()
+                    .all(|m| crate::schema::accepts("evt.bridge.turn.v2", &m.body))
+            );
+            assert_eq!(chain(&events).is_ok(), valid);
+            events.reverse();
+        }
+    };
+    check_orders(vec![start.clone(), end.clone()], true);
+    for mutate in [
+        |m: &mut Message| m.body["account"] = json!("codex-b"),
+        |m: &mut Message| {
+            m.body.as_object_mut().unwrap().remove("account");
+        },
+        |m: &mut Message| m.body["runtime"] = json!("claude"),
+        |m: &mut Message| m.body["started_at"] = json!("20261219T083001Z"),
+        |m: &mut Message| {
+            m.env.seat_parts =
+                Some(serde_json::from_value(pin_writer().body["seat"].clone()).unwrap());
+            m.env.role = Some("pin-updater".into());
+        },
+    ] {
+        let mut bad = end.clone();
+        mutate(&mut bad);
+        check_orders(vec![start.clone(), bad], false);
+    }
+    let mut wrong_role = vec![start.clone(), end.clone()];
+    for m in &mut wrong_role {
+        m.body["role"] = json!("reviewer");
+    }
+    check_orders(wrong_role, false);
+    for original in [&start, &end] {
+        let mut replay = original.clone();
+        replay.place.seq = 3;
+        if replay.body["phase"] == "started" {
+            replay.env.id = "second-start".into();
+        } else {
+            replay.env.sender = "bridge.host-b".into();
+        }
+        check_orders(vec![start.clone(), end.clone(), replay.clone()], true);
+        replay.body["account"] = json!("codex-b");
+        check_orders(vec![start.clone(), end.clone(), replay], false);
+    }
+    end.body["forge_has"] = json!(false);
+    let mut done = evt!("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 3);
+    done.body["from_turn"] = json!(end.env.id);
+    for key in ["id", "family", "end_head"] {
+        done.body[key] = end.body[key].clone();
+    }
+    check_orders(vec![start.clone(), end.clone(), done.clone()], true);
+    let mut other = done.clone();
+    other.env.id = "second-completion".into();
+    other.place.seq = 4;
+    check_orders(vec![start, end, done, other], false);
+}
+
+#[test]
 fn predecessor_names_an_end_at_the_start_head_and_cannot_cycle() {
     let (_, mut end, mut next) = turns();
     next.body["from_turn"] = json!(end.env.id);

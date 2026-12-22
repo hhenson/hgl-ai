@@ -1,5 +1,7 @@
 #![cfg(feature = "integration")]
 
+#[path = "integration/jetstream.rs"]
+mod jetstream;
 #[path = "integration/pending.rs"]
 mod pending;
 
@@ -190,6 +192,14 @@ impl Peers {
     }
 }
 async fn dispatch_inputs<'a>(r: &'a Rig, hub: &MemoryHub) -> Result<(Message, Checked<'a>, Peers)> {
+    gate_inputs(r, &hub.connect("builder"), &hub.connect("tester")).await
+}
+
+async fn gate_inputs<'a>(
+    r: &'a Rig,
+    builder: &dyn Hub,
+    tester: &dyn Hub,
+) -> Result<(Message, Checked<'a>, Peers)> {
     let mut ask = Message::decode(
         include_bytes!(
             "../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
@@ -271,9 +281,10 @@ async fn dispatch_inputs<'a>(r: &'a Rig, hub: &MemoryHub) -> Result<(Message, Ch
     tested.body = run.clone();
     tested.body.as_object_mut().unwrap().remove("asked");
     tested.body["word"] = json!("pass");
-    for (sender, kind, d) in [("builder", "build", build), ("tester", "run", run)] {
+    for (hub, kind, d) in [(builder, "build", build), (tester, "run", run)] {
+        let sender = hub.identity();
         let key = format!("doc.{sender}.{kind}.{}", d["id"].as_str().unwrap());
-        hub.connect(sender).doc_create(&key, d).await?;
+        hub.doc_create(&key, d).await?;
     }
     events.extend([built, tested]);
     let facts = Checked::check(

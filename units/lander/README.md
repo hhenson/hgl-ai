@@ -63,15 +63,26 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   Pair each statement with its original using the work and artifact checks
   from `units/deploy/src/proof.rs`. Read both build event versions.
 
+## JetStream integration
+
+The integration tier runs isolated NATS servers and bare Git repositories.
+Played peers publish the request, gate events, work documents and rules.
+After a push, the test replaces the lease holder and Git workspace twice,
+changes the policy and checks for one landed event with the saved judgement.
+A second case publishes a late risk change after the fenced save and checks
+that neither Git ref moves. It deletes the first event to simulate expiry.
+The missing prefix blocks retry. Restoring the original event in the test
+leaves the higher tier in force even after a later label omission.
+
 ## Limits before live use
 
 - Accepted IDs accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
 - The dispatch tests use a single unit with explicit verdicts, exact heads,
   current main and a required review. They refuse a separate signoff bar
-  or omitted platforms. Simulated peers supply recipe revisions, gate
-  event places and revocations pending the protected file change (#2645).
-  The dispatch tests use bare Git and MemoryHub. Service intake, land check,
+  or omitted platforms. Simulated peers supply recipe revisions, work
+  selection and revocations pending the protected file change (#2645).
+  Service intake, land check,
   status publication, the remaining prerequisites, overrides and end-to-end
   landing and recovery on Forgejo and JetStream are outstanding.
 
@@ -80,8 +91,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.
 - The reader retains `risk-high` independently on the bound task and PR.
   Other closing issues and owner removal need forge evidence (#2392, #2930).
-- Simulated peers supply the task scope and an independent current EVT
-  position. The check requires every place from 1 through that position
+- Tests supply task scope and the current EVT position. The JetStream test
+  reads the stream tail through its test administrator. The service has no
+  such access. The check requires every place from 1 through that position
   after the Git recheck. The hub retains events for 14 days, so the first
   expired place blocks this replay. Live use needs authoritative scope,
   retained evidence and proof of catch-up under the lease (#2930).

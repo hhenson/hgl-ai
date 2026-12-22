@@ -1,31 +1,12 @@
 //! Real JetStream, a played coordinator and the pending executable.
 use super::*;
 use futures::StreamExt;
-use hgl_ai_kit::{
-    Draft, ScriptedClock,
-    clock::parse_stamp,
-    testing::layout::{LaidOut, Layout},
-};
+use hgl_ai_kit::{Draft, ScriptedClock, clock::parse_stamp};
 use std::{fs, process::Command};
 
 #[tokio::test]
 async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()> {
-    let layout = Layout::from_files(&[
-        (
-            "common".into(),
-            include_str!("../../../../contracts/common/hub.toml").into(),
-        ),
-        (
-            "lander".into(),
-            include_str!("../../../../contracts/lander/hub.toml").into(),
-        ),
-        (
-            "coordinator".into(),
-            include_str!("../../../../contracts/coordinator/hub.toml").into(),
-        ),
-    ])
-    .map_err(anyhow::Error::msg)?;
-    let live = LaidOut::start(&layout, &["lander", "operator", "coordinator"]).await;
+    let live = jetstream::start().await?;
     let dir = tempfile::tempdir()?;
     let credential = dir.path().join("key");
     fs::write(&credential, live.credential("operator").render())?;
@@ -66,12 +47,7 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
     let ask = Draft::new("req.lander.land", example["body"].clone())
         .id(example["env"]["id"].as_str().unwrap())
         .about(serde_json::from_value(example["env"]["about"].clone())?);
-    let sender = live.connect("coordinator", clock.clone()).await?;
-    let mut requests = h.requests("lander").await?;
-    let delivery = tokio::select! {
-        result = sender.request(ask, intake + TTL) => panic!("request ended before delivery {result:?}"),
-        d = requests.next() => d.unwrap()?,
-    };
+    let delivery = jetstream::deliver(&live, h.as_ref(), ask).await?;
     let m = delivery.message.as_ref().unwrap();
     // Inject the intake time until #2915 lands. The REQ place is JetStream's.
     first.enqueue(m, intake).await?;
@@ -100,7 +76,6 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
     let h2 = Arc::new(live.connect("lander", clock).await?);
     let mut next = Journal::acquire(h2.clone(), "demo", "next", TTL).await?;
     assert!(first.withdraw(&item).await.is_err());
-    drop(requests);
     delivery.nak(std::time::Duration::ZERO).await?;
     let mut reopened = h2.requests("lander").await?;
     let again = reopened.next().await.unwrap()?;
