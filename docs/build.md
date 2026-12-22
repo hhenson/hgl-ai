@@ -766,9 +766,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     a step its live cgroup RSS plus the growth still expected: how far the
     reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904). A
     step past its peak holds little more than its RSS in the pool.
-    `MemAvailable` less the reserve stays the safety limit: it still pays each
-    step's regrowth up to its whole reservation, since a step past one peak
-    can reach another while a competing grant runs or a retry relaunches. A
+    `MemAvailable` less the reserve stays the safety limit: on Linux it pays
+    `step_growth_percent` (0 to 100, default 50, rounded up) of each step's
+    regrowth up to its whole reservation, since a step past one peak can reach
+    another while a competing grant runs or a retry relaunches. Peaks are short
+    and rarely coincide, so the default holds back half; 100 holds all of it
+    and 0 none (hgl-ai#3039). The builder logs the value at startup and
+    `builder list` shows it. A changed value applies at the next builder
+    handover (`hgl-ai builder handover`), which cuts no running build. A
     step without both RSS reads around the `MemAvailable` sample (no slice
     yet, or a failed read) gets no RSS credit and no peak discount: both pay
     the larger of its reservation, the most it was seen to hold and any read
