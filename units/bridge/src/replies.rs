@@ -698,6 +698,9 @@ mod tests {
             let mut another = row(ask, expected);
             another["id"] = json!("ask-b");
             assert!(!candidate(&layout(true), &seat, &another, &msg));
+            let mut another = row(ask, expected);
+            another["task"]["issue"] = json!(13);
+            assert!(!candidate(&layout(true), &seat, &another, &msg));
             let msg = note(kind, &at, "other", &body);
             assert!(!candidate(&layout(true), &seat, &row(ask, expected), &msg));
         }
