@@ -13,7 +13,11 @@ The kit host file's `[deploy]` section supplies `host`, `repo`, `contracts`,
 a separate signing credential at `signer`. Both service and agents read
 `manifests/<commit>/<unit>/unit.toml` for installation permissions and
 `manifests/<commit>/release/release.toml` to check package inputs against
-the versions at that landing.
+the versions at that landing. A unit's version is the commit that last
+changed it, which can be earlier than the landing. The first build of a
+landing names the version. From then on the set, a roll and an override go by
+that version, and `heads` in the set maps it to its landing. A build that names
+a second version for a landing, or the version of another one, is ignored.
 
 The service stores the current set, proof references, pending requests and
 one signed order in `doc.deploy.set`. Each scheduler tick admits ordinary

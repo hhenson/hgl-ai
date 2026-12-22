@@ -23,6 +23,18 @@ use E::{Build, Land, Roll as Ask, Run};
 fn head(version: &str) -> String {
     version.repeat(40)
 }
+// A build of a landing with a digit names an earlier commit as the version.
+fn named(version: &str) -> String {
+    if version.as_bytes()[0].is_ascii_digit() {
+        format!("0{version}").repeat(20)
+    } else {
+        head(version)
+    }
+}
+// Until a build names it, the set can have only the landing of a version.
+fn landed(version: &str) -> String {
+    head(version.trim_start_matches('0').get(..1).unwrap())
+}
 fn id(n: u64) -> String {
     format!("20261218-{n:06}-abcdef")
 }
@@ -32,7 +44,7 @@ impl E {
         let word = |pass| if pass { "pass" } else { "fail" };
         let result = |n, version, pass| {
             json!({"id":id(n),"repo":REPO,"purpose":"artifact","unit":"builder",
-                "version":head(version),"head":head(version),"platform":"linux","arch":"x86_64",
+                "version":named(version),"head":head(version),"platform":"linux","arch":"x86_64",
                 "status":word(pass),"word":word(pass)})
         };
         let (kind, body) = match self {
@@ -46,6 +58,8 @@ impl E {
                 let mut body = result(n, version, pass);
                 body["kind"] = json!("release");
                 body["build"] = json!(id(build));
+                // The tester has only the landing.
+                body.as_object_mut().unwrap().remove("version");
                 ("evt.tester.verdict", body)
             }
             Ask(_) => ("evt.scheduler.tick", json!({})),
@@ -81,7 +95,7 @@ fn artifact(p: &mut Plan, unit: &str, version: &str, n: Option<usize>) -> Value 
         other: false,
     };
     p.origins.insert(version.into(), origin);
-    json!({"id":version,"unit":unit,"version":head(version),
+    json!({"id":version,"unit":unit,"version":named(version),"head":head(version),
         "platform":"linux","arch":"x86_64",
         "asked":{"event":{"kind":"evt.lander.landed","id":version,"body":body}}})
 }
@@ -93,7 +107,7 @@ fn says(p: &mut Plan, events: &[E], expired: bool) -> Says {
     });
     let packs = RELEASES.into_iter().filter_map(|release| {
         let inputs = p.inputs(&head(release));
-        Some((release, inputs.get("builder")?.clone()))
+        Some((release, landed(inputs.get("builder")?)))
     });
     let packs = packs.collect();
     let mut holds = Vec::new();
@@ -185,7 +199,7 @@ async fn run(proof: &Proof<'_>, case: &Case<'_>, prune: Prune, last_first: bool)
         if let Ask(version) = event {
             let ask = Roll {
                 unit: "builder".into(),
-                version: head(version),
+                version: named(version),
                 ..Default::default()
             };
             p.asks.insert("ask".into(), ask);
@@ -442,6 +456,35 @@ async fn a_roll_by_request_stands_until_a_later_landing() {
     any_order(&[&[B, A, C][..], &built].concat(), 2).await;
     any_order(&[&[A, B][..], &built, &[C]].concat(), 1).await;
     any_order(&[&[B][..], &built, &[Build(3, "e", true)]].concat(), 1).await;
+}
+
+// The same with versions that only their builds name.
+#[tokio::test(start_paused = true)]
+async fn a_version_apart_from_its_landing_keeps_every_order() {
+    let one = [
+        Land("1", "builder"),
+        Build(1, "1", true),
+        Run(2, 1, "1", true),
+    ];
+    let two = [
+        Land("2", "builder"),
+        Build(3, "2", true),
+        Run(4, 3, "2", true),
+    ];
+    any_order(&[&one[..], &two].concat(), 2).await;
+    any_order(&[&one[..], &[Build(3, "1", false)]].concat(), 3).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_packs_a_version_apart_from_its_landing() {
+    let one = [
+        Land("1", "builder"),
+        Build(1, "1", true),
+        Run(2, 1, "1", true),
+    ];
+    let two = [Land("2", "builder"), Build(3, "2", true)];
+    any_order(&[&one[..], &[R], &two].concat(), 2).await;
+    any_order(&[&two[..], &one, &[Ask("2"), R, S]].concat(), 1).await;
 }
 
 // With one attempt kept, the landing before the last one keeps its results.

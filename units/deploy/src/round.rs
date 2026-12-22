@@ -666,7 +666,9 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         p.up.get(&op.host)?.get(&op.unit).filter(|u| {
             u["boot"] == self.store.host.boot
-                && u["running_commit"] == image.version
+                && (u["running_commit"] == image.version
+                    // A stamp names the commit that was built, or the version.
+                    || u["running_commit"] == p.head(&op.unit, &image.version))
                 && u["seq"]
                     .as_u64()
                     .is_some_and(|seq| seq > self.record.switch_seq)

@@ -771,12 +771,19 @@ impl Proof<'_> {
         Ok(())
     }
 
-    fn manifest(&self, unit: &str, version: &str) -> Result<hgl_ai_kit::testing::player::UnitToml> {
+    // The archive has one directory for each landing.
+    fn manifest(
+        &self,
+        plan: &Plan,
+        unit: &str,
+        version: &str,
+    ) -> Result<hgl_ai_kit::testing::player::UnitToml> {
         ensure!(
             hgl_ai_kit::hub::is_head(version) && hgl_ai_kit::hub::is_id(unit),
             "invalid manifest name"
         );
-        let path = self.manifests.join(version).join(unit).join("unit.toml");
+        let landing = self.manifests.join(plan.head(unit, version));
+        let path = landing.join(unit).join("unit.toml");
         let value: toml::Value = toml::from_str(
             &std::fs::read_to_string(path)
                 .with_context(|| format!("missing manifest {unit} {version}"))?,
@@ -802,7 +809,7 @@ impl Proof<'_> {
                 .is_some_and(|platforms| platforms.iter().any(|p| p == platform)),
             "{unit} {version} not landed on {platform}"
         );
-        let manifest = self.manifest(unit, version)?;
+        let manifest = self.manifest(plan, unit, version)?;
         ensure!(
             manifest.platforms.iter().any(|p| p == platform),
             "unsupported platform {platform} for {unit} {version}"
@@ -819,7 +826,7 @@ impl Proof<'_> {
         plan: &Plan,
     ) -> Result<Set<String>> {
         let new = self.target_manifest(plan, &op.unit, &op.version, &hosts[&op.host].platform)?;
-        let old = self.manifest(&op.unit, &op.prior)?;
+        let old = self.manifest(plan, &op.unit, &op.prior)?;
         // No external requirement and no withdrawn contract means there
         // is no dependency on another unit's manifest.
         if new
@@ -855,7 +862,7 @@ impl Proof<'_> {
             if *name == op.unit {
                 continue;
             }
-            let target = self.manifest(name, version)?;
+            let target = self.manifest(plan, name, version)?;
             providers.insert(name, offered(&target.provides));
         }
         let mut instances = Vec::new();
@@ -865,6 +872,7 @@ impl Proof<'_> {
                     continue;
                 }
                 let installed = self.manifest(
+                    plan,
                     name,
                     r.installed
                         .as_deref()
@@ -880,7 +888,7 @@ impl Proof<'_> {
                 let prior = r
                     .prior
                     .as_ref()
-                    .map(|v| self.manifest(name, v))
+                    .map(|v| self.manifest(plan, name, v))
                     .transpose()?;
                 if let Some(prior) = &prior {
                     known.extend(offered(&prior.provides));

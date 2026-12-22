@@ -311,7 +311,7 @@ impl Plan {
     /// An unknown build that is no newer than one dropped at its place. Its
     /// event is ignored, so say why: the unit only shows that it waits.
     pub(crate) fn late_build(&self, id: &str, b: &Value) -> bool {
-        let place = place_of(&Artifact::from_summary(b, 0));
+        let place = place_of(&self.summary(b, 0));
         let Some(fence) = self.build_fence(id, &place) else {
             return false;
         };
@@ -326,6 +326,23 @@ impl Plan {
         }
         tracing::warn!(build = %id, %fence, %place, "ignored a build no newer than a dropped one");
         true
+    }
+
+    /// Keep the fences of a landing under the version that its build names.
+    pub(crate) fn move_fences(&mut self, unit: &str, head: &str, version: &str) {
+        let Some(fences) = &mut self.fences else {
+            return;
+        };
+        let from = format!("{unit}@{head}/");
+        let old: Vec<_> = fences.builds.keys().cloned().collect();
+        for key in old {
+            if let Some(platform) = key.strip_prefix(&from)
+                && let Some(id) = fences.builds.remove(&key)
+            {
+                let at = fences.builds_at.remove(&key);
+                fences.drop_build(&place(unit, version, platform), &id, at);
+            }
+        }
     }
 
     // An unknown landing came after some results of the unit without one were
@@ -715,7 +732,7 @@ impl Plan {
     }
 
     // A landing or its results can still come for a version in neither list.
-    fn landing_known(&self, unit: &str, version: &str) -> bool {
+    pub(crate) fn landing_known(&self, unit: &str, version: &str) -> bool {
         let landed = self.landed.get(unit);
         landed.is_some_and(|versions| versions.contains_key(version))
             || self.landing(unit, version).is_some()
@@ -962,6 +979,18 @@ impl Proof<'_> {
         for (unit, versions) in &mut p.landed {
             versions.retain(|version, _| live.contains(&(unit.clone(), version.clone())));
         }
+        let kept: Vec<_> = p.builds.values().chain(p.unbuilt.values()).collect();
+        for (unit, versions) in &mut p.heads {
+            versions.retain(|version, _| {
+                let of = (unit.clone(), version.clone());
+                live.contains(&of)
+                    || known.contains(&of)
+                    || kept
+                        .iter()
+                        .any(|a| a.unit == *unit && a.version == *version)
+            });
+        }
+        p.heads.retain(|_, versions| !versions.is_empty());
         let places = p.places.get_or_insert_default();
         for (unit, versions) in &mut places.landings {
             versions.retain(|version, _| known.contains(&(unit.clone(), version.clone())));
@@ -1687,6 +1716,7 @@ mod tests {
                 id(n),
                 Artifact {
                     unit: "builder".into(),
+                    names: None,
                     version: version.clone(),
                     platform: "linux-x86_64".into(),
                     without: vec![],
