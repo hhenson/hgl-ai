@@ -1,0 +1,416 @@
+//! Every figure of the step admission rules is a setting (hgl-ai#3128): `resources` of
+//! the host file at the start, then `builder.<figure>.<host>` of the rules document,
+//! which applies to waiting steps while the builder runs. 0 switches a rule off.
+use crate::config::Builder;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// Each figure with its lowest and highest value in the rules document.
+pub(crate) const FIGURES: [(&str, u32, u32); 17] = [
+    ("step_pool_gib", 0, 65_536),
+    ("step_reserve_gib", 0, 65_536),
+    ("step_backfill_seconds", 0, u32::MAX),
+    ("step_small_mib", 0, 1 << 20),
+    ("step_small_total_mib", 0, 1 << 20),
+    ("step_growth_percent", 0, 100),
+    ("step_growth_largest_percent", 0, 100),
+    ("step_peak_margin_percent", 0, u32::MAX),
+    ("step_peak_runs", 0, 1000),
+    ("step_peaks_kept", 0, 1000),
+    ("step_min_jobs", 0, 1024),
+    ("step_sdk_jobs", 0, 1024),
+    ("step_max_parallel", 0, 1024),
+    // No rules but the pace of sampling and of a waiting build: never off.
+    ("step_cpu_sample_ms", 100, 60_000),
+    ("step_cpu_burst_ms", 10, 60_000),
+    ("step_poll_ms", 100, 60_000),
+    ("step_reprobe_heartbeats", 0, 1024),
+];
+
+/// How idle cores are sampled, and how often a waiting build looks again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Times {
+    /// The shortest interval of the average reading.
+    pub average: Duration,
+    /// The same for the recent one: dispatches in one burst share a reading.
+    pub recent: Duration,
+    /// A build that waits on a pool shared with another builder process looks again
+    /// this often for what that process released.
+    pub poll: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            average: Duration::from_secs(if cfg!(target_os = "macos") { 1 } else { 2 }),
+            recent: Duration::from_millis(250),
+            poll: Duration::from_secs(1),
+        }
+    }
+}
+
+/// The figures in force, as admission uses them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rules {
+    /// The pool's size, and the setting that caps it (0: only the reserve does).
+    pub total: u64,
+    pub pool_gib: u32,
+    /// Memory the host keeps outside the pool.
+    pub reserve: u64,
+    /// How long smaller requests may pass a waiting one. `MAX`: always.
+    pub backfill: Duration,
+    /// A step that asks at most `small` may pass a request that does not fit after
+    /// that, while such steps hold at most `passed` together (hgl-ai#3155).
+    pub small: u64,
+    pub passed: u64,
+    /// Share of the running steps' summed growth held back ([`super::capacity::Growth`]).
+    /// The default is as measured for v2 on a full Linux builder on 22 December 2026:
+    /// within five minutes running steps together grew by 8% of their summed expected
+    /// growth at the median and 21% at p90 (hgl-ai#3066).
+    pub growth_percent: u32,
+    /// The least held back, as a share of the largest growth of one step.
+    pub largest_percent: u32,
+    /// Added to the highest of a step's last `peak_runs` passing peaks.
+    pub margin: u32,
+    pub peak_runs: usize,
+    /// The passing runs kept for each step, so that a higher `peak_runs` finds them. Never
+    /// fewer than that.
+    pub peaks_kept: usize,
+    /// The least jobs of a step without `min_jobs`.
+    pub min_jobs: usize,
+    /// The most jobs of an SDK installation, within its build's share of the cores.
+    pub sdk_jobs: usize,
+    /// Steps that one build runs at a time.
+    pub parallel: usize,
+    pub times: Times,
+    /// The longest wait, in heartbeats, between two probes of a serial macOS pool.
+    /// 0: no probe.
+    pub reprobe: u32,
+}
+
+impl Rules {
+    /// A pool of `total` with every other figure at its default.
+    pub fn of(total: u64) -> Self {
+        Self {
+            total,
+            pool_gib: 0,
+            reserve: 0,
+            backfill: Duration::from_secs(120),
+            small: 1 << 30,
+            passed: 4 << 30,
+            growth_percent: 25,
+            largest_percent: 100,
+            margin: 10,
+            peak_runs: 10,
+            peaks_kept: 50,
+            min_jobs: 2,
+            sdk_jobs: 4,
+            parallel: 8,
+            times: Times::default(),
+            reprobe: 32,
+        }
+    }
+
+    /// The figures that `cfg` sets on a host with `ram` bytes.
+    pub fn new(cfg: &Builder, ram: u64) -> Result<Self, String> {
+        check(cfg)?;
+        let reserve = host_reserve(ram, cfg.step_reserve_gib, cfg!(target_os = "linux"));
+        let pool_gib = cfg.step_pool_gib.unwrap_or(0);
+        let pool = match pool_gib {
+            0 => u64::MAX,
+            gib => u64::from(gib) << 30,
+        };
+        let total = pool.min(ram.saturating_sub(reserve));
+        if total == 0 {
+            return Err("step_reserve_gib leaves no memory for steps".into());
+        }
+        let was = Self::of(total);
+        let ms = |set: Option<u32>, was| set.map_or(was, |n| Duration::from_millis(n.into()));
+        let mib = |set: Option<u32>, was| set.map_or(was, |n| u64::from(n) << 20);
+        // 0 sets no limit.
+        let most = |set: Option<u32>, was| match set {
+            Some(0) => usize::MAX,
+            set => set.map_or(was, |n| n as usize),
+        };
+        let runs = |set: Option<u32>, was| set.map_or(was, |n| n as usize);
+        let peak_runs = runs(cfg.step_peak_runs, was.peak_runs);
+        Ok(Self {
+            total,
+            pool_gib,
+            reserve,
+            backfill: match cfg.step_backfill_seconds {
+                Some(0) => Duration::MAX,
+                set => set.map_or(was.backfill, |n| Duration::from_secs(n.into())),
+            },
+            small: mib(cfg.step_small_mib, was.small),
+            passed: mib(cfg.step_small_total_mib, was.passed),
+            growth_percent: cfg.step_growth_percent.unwrap_or(was.growth_percent),
+            largest_percent: (cfg.step_growth_largest_percent).unwrap_or(was.largest_percent),
+            margin: cfg.step_peak_margin_percent.unwrap_or(was.margin),
+            peak_runs,
+            peaks_kept: runs(cfg.step_peaks_kept, was.peaks_kept).max(peak_runs),
+            min_jobs: cfg.step_min_jobs.map_or(was.min_jobs, |n| n as usize),
+            sdk_jobs: most(cfg.step_sdk_jobs, was.sdk_jobs),
+            parallel: most(cfg.step_max_parallel, was.parallel),
+            times: Times {
+                average: ms(cfg.step_cpu_sample_ms, was.times.average),
+                recent: ms(cfg.step_cpu_burst_ms, was.times.recent),
+                poll: ms(cfg.step_poll_ms, was.times.poll),
+            },
+            reprobe: cfg.step_reprobe_heartbeats.unwrap_or(was.reprobe),
+        })
+    }
+
+    /// The figures under their settings' names.
+    pub fn report(&self) -> Value {
+        let whole = |n: u64, unit: u64| match n % unit {
+            0 => json!(n / unit),
+            _ => json!((n as f64 / unit as f64 * 100.0).round() / 100.0),
+        };
+        let off = |n: usize| if n == usize::MAX { 0 } else { n };
+        let backfill = match self.backfill {
+            Duration::MAX => 0,
+            bound => bound.as_secs(),
+        };
+        json!({
+            "step_pool_gib": self.pool_gib,
+            "step_reserve_gib": whole(self.reserve, 1 << 30),
+            "step_backfill_seconds": backfill,
+            "step_small_mib": self.small >> 20,
+            "step_small_total_mib": self.passed >> 20,
+            "step_growth_percent": self.growth_percent,
+            "step_growth_largest_percent": self.largest_percent,
+            "step_peak_margin_percent": self.margin,
+            "step_peak_runs": self.peak_runs,
+            "step_peaks_kept": self.peaks_kept,
+            "step_min_jobs": self.min_jobs,
+            "step_sdk_jobs": off(self.sdk_jobs),
+            "step_max_parallel": off(self.parallel),
+            "step_cpu_sample_ms": self.times.average.as_millis() as u64,
+            "step_cpu_burst_ms": self.times.recent.as_millis() as u64,
+            "step_poll_ms": self.times.poll.as_millis() as u64,
+            "step_reprobe_heartbeats": self.reprobe,
+        })
+    }
+}
+
+/// Memory the host keeps outside the step pool: `step_reserve_gib` where set, so a
+/// build-only Mac can give steps nearly all of it (hgl-ai#2364); else 24 GiB on
+/// Linux and an eighth of RAM on macOS.
+pub(super) fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u64 {
+    match configured {
+        Some(gib) => u64::from(gib) << 30,
+        None if linux => (24 << 30).min(ram / 4),
+        None => ram / 8,
+    }
+}
+
+fn check(cfg: &Builder) -> Result<(), String> {
+    let set = json!(cfg);
+    for (name, low, high) in FIGURES {
+        // Host files that were good before these figures had a range must stay so. More
+        // than the host's memory is no limit.
+        let high = match name {
+            "step_pool_gib" | "step_reserve_gib" => u32::MAX,
+            _ => high,
+        };
+        if !set[name].is_null() {
+            range(name, &set[name], low, high)?;
+        }
+    }
+    Ok(())
+}
+
+fn range(name: &str, value: &Value, low: u32, high: u32) -> Result<(), String> {
+    let good = |n| (u64::from(low)..=u64::from(high)).contains(&n);
+    if value.as_u64().is_some_and(good) {
+        return Ok(());
+    }
+    Err(format!(
+        "{name} must be from {low} to {high}, not {}",
+        shown(value)
+    ))
+}
+
+fn shown(value: &Value) -> String {
+    value.to_string().chars().take(40).collect()
+}
+
+/// `start` with the figures that the rules document's `builder` section has for `host`,
+/// and the names there that this version does not know. What is absent is as the start has
+/// it. What is there in another shape is an error, and never the same as absent.
+pub(crate) fn live(
+    start: &Builder,
+    section: &Value,
+    host: &str,
+) -> Result<(Builder, Vec<String>), String> {
+    let mut set = json!(start);
+    let mut unknown = Vec::new();
+    if !section.is_object() && !section.is_null() {
+        return Err(format!(
+            "builder must be a table of figures, not {}",
+            shown(section)
+        ));
+    }
+    for (name, hosts) in section.as_object().into_iter().flatten() {
+        let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) else {
+            if !hosts[host].is_null() {
+                unknown.push(crate::redact::single_line(name, 40));
+            }
+            continue;
+        };
+        let Some(hosts) = hosts.as_object() else {
+            return Err(format!(
+                "{name} must have a value for each host, not {}",
+                shown(hosts)
+            ));
+        };
+        let Some(value) = hosts.get(host) else {
+            continue;
+        };
+        range(name, value, low, high)?;
+        set[name] = value.clone();
+    }
+    let set = serde_json::from_value(set).map_err(|e| e.to_string())?;
+    Ok((set, unknown))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const RAM: u64 = 128 << 30;
+
+    #[test]
+    fn every_figure_is_a_setting_with_todays_value_as_its_default() {
+        let set = json!(Builder::default());
+        let mut names: Vec<_> = set
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.retain(|n| *n != "concurrency");
+        let mut known = FIGURES.map(|(name, ..)| name);
+        known.sort_unstable();
+        names.sort_unstable();
+        assert_eq!(names, known);
+
+        let cfg = Builder::default();
+        let rules = Rules::new(&cfg, RAM).unwrap();
+        let (reserve, average) = if cfg!(target_os = "linux") {
+            (24, 2000)
+        } else {
+            (16, 1000)
+        };
+        assert_eq!(rules.total, (128 - reserve) << 30);
+        assert_eq!(
+            rules.report(),
+            json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,
+                "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
+                "step_growth_largest_percent":100,"step_reprobe_heartbeats":32,
+                "step_peak_margin_percent":10,"step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
+                "step_sdk_jobs":4,"step_max_parallel":8,"step_cpu_sample_ms":average,
+                "step_cpu_burst_ms":250,"step_poll_ms":1000})
+        );
+    }
+
+    #[test]
+    fn each_figure_can_be_set_and_zero_switches_its_rule_off() {
+        for (name, low, high) in FIGURES {
+            for value in [low, high] {
+                let section = json!({name:{"host-a":value,"host-b":"other"}});
+                let (cfg, unknown) = live(&Builder::default(), &section, "host-a").unwrap();
+                assert!(unknown.is_empty());
+                // As many runs are kept as are used.
+                let value = match name {
+                    "step_peaks_kept" => value.max(10),
+                    _ => value,
+                };
+                // A reserve of the highest value leaves nothing, which is refused.
+                match Rules::new(&cfg, RAM) {
+                    Ok(rules) => assert_eq!(rules.report()[name], value, "{name}"),
+                    Err(why) => assert!(name == "step_reserve_gib" && value == high, "{why}"),
+                }
+            }
+        }
+        let zero = FIGURES.map(|(name, low, _)| (name.to_owned(), json!({"host-a":low})));
+        let section = Value::Object(zero.into_iter().collect());
+        let (cfg, _) = live(&Builder::default(), &section, "host-a").unwrap();
+        let rules = Rules::new(&cfg, RAM).unwrap();
+        assert_eq!((rules.total, rules.reserve), (RAM, 0));
+        assert_eq!(rules.backfill, Duration::MAX);
+        assert_eq!((rules.small, rules.passed, rules.margin), (0, 0, 0));
+        assert_eq!((rules.sdk_jobs, rules.parallel), (usize::MAX, usize::MAX));
+        let more = Builder {
+            step_peak_runs: Some(80),
+            ..Default::default()
+        };
+        assert_eq!(Rules::new(&more, RAM).unwrap().peaks_kept, 80);
+    }
+
+    #[test]
+    fn a_bad_value_names_its_figure_and_an_unknown_one_is_told() {
+        let start = Builder {
+            step_backfill_seconds: Some(60),
+            ..Default::default()
+        };
+        for bad in [json!(101), json!(-1), json!("25"), json!(2.5), json!([])] {
+            let why = live(&start, &json!({"step_growth_percent":{"h":bad}}), "h").unwrap_err();
+            assert!(why.starts_with("step_growth_percent must be from 0 to 100, not "));
+        }
+        let bad = Builder {
+            step_poll_ms: Some(0),
+            ..start.clone()
+        };
+        let why = Rules::new(&bad, RAM).unwrap_err();
+        assert_eq!(why, "step_poll_ms must be from 100 to 60000, not 0");
+        // Another shape is not the same as no value, which would bring the start's back.
+        for bad in [
+            json!(40),
+            json!([]),
+            json!("off"),
+            json!({"step_pool_gib":40}),
+            json!({"step_pool_gib":null}),
+            json!({"step_pool_gib":{"h":null}}),
+        ] {
+            assert!(live(&start, &bad, "h").is_err(), "{bad}");
+        }
+        // In the host file a misspelt one is refused, as in v2.
+        assert!(serde_json::from_value::<Builder>(json!({"step_growht_percent":1})).is_err());
+        // The start's own values stay where the document names none for this host.
+        let section = json!({"step_later":{"h":1},"concurrency":{"h":9},"step_min_jobs":{"x":7}});
+        let (cfg, unknown) = live(&start, &section, "h").unwrap();
+        assert_eq!(json!(cfg), json!(start));
+        assert_eq!(unknown, ["concurrency", "step_later"]);
+        assert_eq!(
+            json!(live(&start, &Value::Null, "h").unwrap().0),
+            json!(start)
+        );
+    }
+
+    /// Such a host file started before the figures had ranges.
+    #[test]
+    fn a_host_file_may_name_more_memory_than_the_live_range() {
+        let start = Builder {
+            step_pool_gib: Some(u32::MAX),
+            ..Default::default()
+        };
+        let none = Rules::new(&Builder::default(), RAM).unwrap();
+        assert_eq!(Rules::new(&start, RAM).unwrap().total, none.total);
+        let (cfg, _) = live(&start, &json!({"step_min_jobs":{"h":3}}), "h").unwrap();
+        assert_eq!(Rules::new(&cfg, RAM).unwrap().min_jobs, 3);
+        let section = json!({"step_pool_gib":{"h":u32::MAX}});
+        assert!(live(&start, &section, "h").is_err());
+    }
+
+    #[test]
+    fn a_configured_reserve_applies_on_macos_too() {
+        let ram = 256 << 30;
+        // A configured reserve wins on either platform; the defaults differ.
+        assert_eq!(host_reserve(ram, Some(16), false), 16 << 30);
+        assert_eq!(host_reserve(ram, None, false), 32 << 30);
+        assert_eq!(host_reserve(16 << 30, None, true), 4 << 30);
+        assert_eq!(host_reserve(ram, None, true), 24 << 30);
+        assert_eq!(host_reserve(ram, Some(12), true), 12 << 30);
+    }
+}

@@ -135,6 +135,22 @@ pub(crate) fn generated_checks(purpose: &str) -> impl Iterator<Item = &'static s
         .filter(move |check| !main || *check != "change")
 }
 
+/// A built-in check as a step. It has no limit of its own, so it asks for the default.
+fn check_step(check: &str, run: &str) -> Result<crate::recipe::Step> {
+    let step = json!({"name":format!("checks-{check}"),"run":run});
+    Ok(serde_json::from_value(step)?)
+}
+
+/// The built-in check that asks for the most memory, and the bytes.
+pub(crate) fn largest_check() -> (String, u64) {
+    let checks = generated_checks("change").map(|check| {
+        let step = check_step(check, "").expect("a built-in check is a step");
+        (step.memcap_bytes(), step.name)
+    });
+    let (bytes, name) = checks.max().expect("there are built-in checks");
+    (name, bytes)
+}
+
 pub(crate) fn reserved_check(step: &crate::recipe::Step) -> bool {
     step.name.starts_with("checks-")
 }
@@ -153,9 +169,7 @@ pub(crate) fn add_checks(
             String::new()
         };
         let run = format!("{checks} {check}{base}");
-        steps.push(serde_json::from_value(
-            json!({"name":format!("checks-{check}"),"run":run}),
-        )?);
+        steps.push(check_step(check, &run)?);
     }
     ensure!(
         !recipe.steps.iter().any(reserved_check),
@@ -321,7 +335,6 @@ impl Lane {
                     cfg!(target_os = "macos"),
                     #[cfg(target_os = "macos")]
                     crate::exec::record::Records::new(cfg.root.join("records")),
-                    cfg.resources.step_pool_gib.unwrap_or(u32::MAX),
                     &cfg.resources,
                     &cfg.root.join("ledger"),
                     &cfg.root.join("logs"),
@@ -355,6 +368,10 @@ impl Lane {
     pub fn shell_marker(&self, user: &str) -> Result<PathBuf> {
         crate::build::check_build_id(user)?;
         Ok(self.cfg.root.join("shell-users").join(user))
+    }
+    /// The step pool, on a native lane that has one.
+    pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
+        self.admission.as_ref()
     }
     /// Free the checkouts whose user is no build and has ended: a shell, or a recipe
     /// activation whose command would not end. With `main`, only the main checkout of that

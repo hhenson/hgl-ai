@@ -424,6 +424,7 @@ impl StepContext<'_> {
             .zip(failed.cpu_ms)
             .map(|(a, b)| a.saturating_add(b));
         result.peak_bytes = result.peak_bytes.max(failed.peak_bytes);
+        result.peak_at_us = result.peak_at_us.max(failed.peak_at_us);
         // The step's place on the build timeline is its first launch.
         result.start_offset_ms = failed.start_offset_ms.or(result.start_offset_ms);
         // The first attempt warms the target for the retry: report the cache the
@@ -465,6 +466,9 @@ impl StepContext<'_> {
         st.wall_ms = r.wall.as_millis() as u64;
         st.cpu_ms = r.cpu.map(|d| d.as_millis() as u64);
         st.peak_bytes = r.peak;
+        if self.opts.admission.is_some() {
+            st.peak_at_us = r.peak.and(r.ended).map(|at| at.timestamp_micros());
+        }
         st.cap_bytes = r.cap;
         st.limit = r.limit.map(String::from);
         st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);

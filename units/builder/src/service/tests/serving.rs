@@ -18,6 +18,10 @@ struct Site {
 
 impl Site {
     async fn new(recipe: &str) -> Self {
+        Self::with(recipe, |_| {}).await
+    }
+
+    async fn with(recipe: &str, set: impl FnOnce(&mut crate::config::Builder)) -> Self {
         let recipe = format!("repo='hgl-ai'\nunit='demo'\n{recipe}");
         let mut fixture = LinkedFixture::with_recipe(&recipe).await;
         let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
@@ -25,6 +29,7 @@ impl Site {
         let free = json!({"key":PLACE,"freed":true});
         fs::write(fixture.root.join("free.json"), free.to_string()).unwrap();
         fixture.lane.cfg.resources.concurrency = 1;
+        set(&mut fixture.lane.cfg.resources);
         let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
         let (sender, armed) = tokio::sync::mpsc::unbounded_channel();
         let (memory, h) = on(MemoryHub::new(Arc::new(Waits {
@@ -613,4 +618,132 @@ async fn a_cancel_ends_the_wait_for_the_lock_of_the_shared_clone() {
         assert!(fetch.join().unwrap().is_err());
     });
     assert!(!fixture.common.join("fetches").exists());
+}
+
+/// hgl-ai#3128: the owner or the operator corrects a figure in the rules document, and
+/// the step that it holds starts in the same process.
+#[tokio::test(start_paused = true)]
+async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
+    let recipe = "[[step]]\nname='lint'\nrun='true'\n";
+    let site = Site::with(recipe, |r| {
+        r.step_pool_gib = Some(32);
+        r.step_reserve_gib = Some(0);
+    })
+    .await;
+    let rules = site.memory.connect("rules");
+    let set = async |builder: Value| {
+        let name = "doc.rules.rules";
+        let value = json!({"builder":builder});
+        match rules.doc_get(name).await.unwrap() {
+            Some(d) => rules.doc_update(name, value, d.revision).await,
+            None => rules.doc_create(name, value).await,
+        }
+        .unwrap()
+        .0
+    };
+    let mut shown = {
+        let follow = site.worker.follow_resources(site.h.clone()).await;
+        let name = "doc.builder.resources.host-a";
+        (follow, site.h.doc_watch(name).await.unwrap())
+    };
+    let mut next = async || shown.1.next().await.unwrap().unwrap().value;
+    let start = soon("the first figures", next()).await;
+    assert_eq!(start["in_force"]["figures"]["step_pool_gib"], 32, "{start}");
+    assert_eq!(start["in_force"]["pool_bytes"], 32u64 << 30);
+
+    // A bad value, with a good one beside it: nothing changes, and the reason shows.
+    // Before the build: paused time cannot end a wait while a step waits in its thread.
+    let bad = set(json!({"step_pool_gib":{"host-a":40},"step_poll_ms":{"host-a":0}})).await;
+    let row = soon("the refused set", next()).await;
+    assert_eq!(row["in_force"], start["in_force"]);
+    let why = "step_poll_ms must be from 100 to 60000, not 0";
+    assert_eq!(row["refused"], json!({"rules_revision":bad,"error":why}));
+
+    // Each built-in check asks for 32 GiB. Another step holds 1 to the end of the test.
+    let pool = site.worker.lane.pool().unwrap();
+    let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
+    let _held = pool.build().provision(1 << 30, &wait).unwrap();
+    site.submit(FIRST).await;
+    soon("the refusal", pool.blocked.notified()).await;
+
+    let good = set(json!({"step_pool_gib":{"host-a":40,"host-b":7},"later":{"host-a":1}})).await;
+    let row = soon("the new figures", next()).await;
+    assert_eq!(row["in_force"]["figures"]["step_pool_gib"], 40, "{row}");
+    assert_eq!(row["in_force"]["rules_revision"], good);
+    assert_eq!(
+        (&row["refused"], &row["unknown"]),
+        (&Value::Null, &json!(["later"]))
+    );
+    let ended = soon("the held step", site.ended(FIRST)).await;
+    assert_eq!(ended["status"], "pass", "{ended}");
+    site.worker.drained().await;
+
+    // Without the row the host file's figure is in force again.
+    set(json!({})).await;
+    let row = soon("the host file's figures", next()).await;
+    assert_eq!(row["in_force"]["figures"], start["in_force"]["figures"]);
+    shown.0.abort();
+}
+
+/// The hub refuses a write of the row that shows the figures. The changes to the figures
+/// count all the same, and the row is written again after the wait in force.
+#[tokio::test(start_paused = true)]
+async fn figures_change_while_the_row_that_shows_them_cannot_be_written() {
+    const ROW: &str = "doc.builder.resources.host-a";
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_pool_gib = Some(32);
+        r.step_reserve_gib = Some(0);
+    })
+    .await;
+    let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+    let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let memory = MemoryHub::new(Arc::new(Waits {
+        clock: clock.clone(),
+        armed,
+    }));
+    let h: Bus = Arc::new(memory.connect("builder"));
+    let rules = memory.connect("rules");
+    let set = async |builder: Value| {
+        let name = "doc.rules.rules";
+        let value = json!({"builder":builder});
+        match rules.doc_get(name).await.unwrap() {
+            Some(d) => rules.doc_update(name, value, d.revision).await,
+            None => rules.doc_create(name, value).await,
+        }
+        .unwrap()
+        .0
+    };
+    let pool = |row: &Value| row["in_force"]["figures"]["step_pool_gib"].clone();
+    let follow = site.worker.follow_resources(h.clone()).await;
+    let mut rows = h.doc_watch(ROW).await.unwrap();
+    let mut next = async || soon("the row", rows.next()).await.unwrap().unwrap().value;
+    let mut armed = async || soon("the retry", waits.recv()).await.unwrap();
+    let row = next().await;
+    assert_eq!((pool(&row), &row["retry"]), (json!(32), &json!("30s")));
+
+    memory.cut(ROW, 0);
+    set(json!({"step_pool_gib":{"host-a":40}})).await;
+    // Armed once the write has failed.
+    assert_eq!(armed().await, chrono::Duration::seconds(30));
+    let good = set(json!({"step_pool_gib":{"host-a":48}})).await;
+    let row = next().await;
+    assert_eq!(pool(&row), 48, "{row}");
+    assert_eq!(row["in_force"]["rules_revision"], good);
+    // A value for no host is no reset of this host's.
+    let bad = set(json!({"step_pool_gib":40})).await;
+    let row = next().await;
+    assert_eq!(pool(&row), 48, "{row}");
+    assert_eq!(row["refused"]["rules_revision"], bad, "{row}");
+
+    let file = site.fixture.root.join("host.toml");
+    fs::write(file, "[builder.waits]\nrules_retry = '1m'\n").unwrap();
+    site.worker.lane.cfg.waits.reread();
+    assert_eq!(next().await["retry"], "60s");
+    memory.cut(ROW, 0);
+    set(json!({})).await;
+    assert_eq!(armed().await, chrono::Duration::seconds(60));
+    clock.advance(chrono::Duration::seconds(60));
+    let row = next().await;
+    assert_eq!((pool(&row), &row["refused"]), (json!(32), &Value::Null));
+    follow.abort();
 }

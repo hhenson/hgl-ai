@@ -34,6 +34,10 @@ pub struct Waits {
     /// builder's value and not their own.
     #[serde(with = "text")]
     pub alive_for: Duration,
+    /// Before the rules document is watched again after its watch ended, and between two
+    /// tries to show the step figures in force.
+    #[serde(with = "text")]
+    pub rules_retry: Duration,
 }
 
 impl Default for Waits {
@@ -47,6 +51,7 @@ impl Default for Waits {
             alive_every: Duration::from_secs(30),
             // Four signs: a slow hub or a short restart does not move work.
             alive_for: Duration::from_secs(120),
+            rules_retry: Duration::from_secs(30),
         }
     }
 }
@@ -65,6 +70,7 @@ impl Waits {
                 "cap_grace" => &mut waits.cap_grace,
                 "alive_every" => &mut waits.alive_every,
                 "alive_for" => &mut waits.alive_for,
+                "rules_retry" => &mut waits.rules_retry,
                 _ => return Err("waits has a key that is not known".into()),
             };
             *field = value
@@ -92,6 +98,7 @@ impl Waits {
         // cap uses its own grace once for the command and once for what that left.
         let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
         within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        within("rules_retry", self.rules_retry, 1, 3600)?;
         within("alive_every", self.alive_every, 1, 1800)?;
         // One sign may be late or lost.
         let two = 2 * self.alive_every.as_secs();

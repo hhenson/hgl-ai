@@ -30,6 +30,7 @@ mod owner;
 pub(crate) use owner::waits_doc;
 mod progress;
 mod queue;
+pub(crate) mod resources;
 mod routing;
 #[cfg(test)]
 mod tests;
@@ -682,6 +683,19 @@ impl Worker {
     pub async fn drained(&self) {
         while !self.active.lock().unwrap().is_empty() {
             self.finished.notified().await;
+        }
+    }
+    /// After the last build: a successor runs already, and has only the shared file to
+    /// learn these peaks from. A next start finds them in the saved summaries.
+    pub async fn share_peaks(&self, h: &dyn Hub) {
+        let share = async || {
+            let lane = self.lane.clone();
+            let share = move || lane.pool().is_none_or(|p| p.share_peaks());
+            tokio::task::spawn_blocking(share).await.unwrap_or(true)
+        };
+        if !share().await {
+            self.kept_pause(h).await;
+            share().await;
         }
     }
     pub async fn reconcile_runs(&self, h: Bus) -> Result<()> {

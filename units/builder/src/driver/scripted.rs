@@ -1318,6 +1318,22 @@ fn only_dispatchable_waiters_can_hold_up_other_builds() {
     }
 }
 
+/// hgl-ai#3165: the peak has the time at which the executor saw its command end. Here the
+/// step that the build takes up first ended last.
+#[test]
+fn a_peak_has_the_time_at_which_its_command_ended() {
+    let host = super::admission::Host::new(12 << 30, 32, true);
+    let build = pooled_build(&host, &[("first", 1, None), ("second", 1, None)]);
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| StepRun {
+        peak: Some(1 << 20),
+        ended: chrono::DateTime::from_timestamp_micros(if step.name == "first" { 2 } else { 1 }),
+        ..pass()
+    });
+    let run = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    let ended: Vec<_> = run.summary.steps.iter().map(|s| s.peak_at_us).collect();
+    assert_eq!(ended, [Some(2), Some(1)]);
+}
+
 /// hgl-ai#2904: a build waiting at the step pool shows what holds its step and
 /// the pool's charged and resident bytes, and drops the wait once it starts.
 #[test]
@@ -1358,6 +1374,70 @@ fn a_waiting_step_shows_what_holds_it_until_it_starts() {
     assert_eq!(seen.last(), Some(&None));
     assert_eq!(result.summary.admission, None);
     assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
+}
+
+/// `step_max_parallel` over a 12 GiB pool.
+fn set_width(host: &super::admission::Host, width: u32) {
+    let cfg = crate::config::Builder {
+        step_pool_gib: Some(12),
+        step_reserve_gib: Some(0),
+        step_max_parallel: Some(width),
+        // No step is small enough to pass a protected request.
+        step_small_mib: Some(0),
+        ..Default::default()
+    };
+    host.adjust(&cfg).unwrap();
+}
+
+/// As in v2's #3152: the steps already running can fill a lowered width. The step still
+/// queued cannot start then, so it holds back no other build.
+#[test]
+fn a_build_full_at_a_lowered_width_withdraws_its_request() {
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let time = host.script_clock();
+    let peer = host.build().client(|| {});
+    let build = pooled_build(
+        &host,
+        &[
+            ("a", 1, Some("a")),
+            ("b", 1, Some("b")),
+            ("c", 1, Some("c")),
+            ("large", 12, Some("d")),
+        ],
+    );
+    let release = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        if step.name != "large" {
+            release.wait();
+        }
+        pass()
+    });
+    // Whether the peer waited before the change and after it, and whether the wait was
+    // still shown then. The steps end one after another whatever the build does.
+    let (mut held, mut after, mut shown) = (None, None, None);
+    let mut ended = 0;
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        let waits = s.admission.as_ref().is_some_and(|w| w.step == "large");
+        let passed = s.steps.iter().filter(|s| s.status == StepStatus::Pass);
+        let passed = passed.count();
+        if held.is_none() && waits {
+            time(120);
+            held = Some(peer.take(1 << 30, false).is_none());
+            set_width(&host, 2);
+            release.open();
+        } else if passed > ended && passed < 3 {
+            // The build has looked again since the first of them ended: two still ran.
+            if passed == 2 {
+                after = Some(peer.take(1 << 30, false).is_none());
+                shown = Some(waits);
+            }
+            release.open();
+        }
+        ended = passed;
+    });
+    assert_eq!((held, after), (Some(true), Some(false)), "withdrawn");
+    assert_eq!(shown, Some(false), "and not reported");
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 4]);
 }
 
 /// After its report a waiting build looks again only when something wakes it, also

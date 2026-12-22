@@ -16,6 +16,7 @@ use crate::selection;
 pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
+pub(crate) mod figures;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
 mod peaks;

@@ -324,6 +324,8 @@ pub enum CargoPaths {
 pub struct StepRun {
     /// Set only when the process launch succeeds.
     pub launched: Option<std::time::Instant>,
+    /// When its end was seen, before anything is cleaned up after it.
+    pub ended: Option<chrono::DateTime<chrono::Utc>>,
     pub exit: Option<i32>,
     pub wall: Duration,
     pub cpu: Option<Duration>,

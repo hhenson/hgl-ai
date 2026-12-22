@@ -45,6 +45,7 @@ the key and never its value.
 | `cap_grace` | `25s` | 21 s to 5 min | for a former builder's cap to end its command after a TERM, at a start |
 | `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
 | `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
+| `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
 
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
@@ -87,13 +88,65 @@ Otherwise make sure that the command is gone, remove the record's `.json`
 file and restart the builder.
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
-For local step admission set `resources.concurrency`. An optional
-`resources.step_pool_gib` caps the pool after the host reserve.
-On Linux the pool and `MemAvailable` each hold back
-`resources.step_growth_percent` (0 to 100, default 25, rounded up) of the
-growth still expected of all running steps together, and at least the
-largest growth of one step. 100 holds back all of it, 0 only the largest.
-The builder logs the value at its start.
+For local step admission set `resources.concurrency`, the builds at a time.
+Each figure of the admission rules is a setting, named as in v2 (whose
+`step_memory_gib` is `step_pool_gib` here). 0 switches its rule off, except for
+the three times in milliseconds, which are never off.
+
+| Figure | Default | Rule |
+| --- | --- | --- |
+| `step_pool_gib` | 0 | The pool's size, at most what the reserve leaves. |
+| `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | Memory the host keeps outside the pool. |
+| `step_backfill_seconds` | 120 | How long smaller requests may pass a waiting one. 0: always. |
+| `step_small_mib` | 1024 | A step that asks at most this with its least jobs may pass it after that too, while it does not fit. It then gets no more jobs than fit in this. |
+| `step_small_total_mib` | 4096 | What the steps that passed one this way hold together, over both builders in a handover. 0: none passes. |
+| `step_growth_percent` | 25 | Linux: the pool and `MemAvailable` each hold back this share of the growth still expected of all running steps. |
+| `step_growth_largest_percent` | 100 | The least held back, as a share of the largest growth of one step. |
+| `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it asks for. |
+| `step_peak_runs` | 10 | The passing runs that count as recent, at most 1000. 0: a step asks for its cap. |
+| `step_peaks_kept` | 50 | The passing runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
+| `step_min_jobs` | 2 | The least jobs of a step whose recipe sets no `min_jobs`. |
+| `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
+| `step_max_parallel` | 8 | The steps that one build runs at a time. |
+| `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
+| `step_cpu_burst_ms` | 250 | The same for the recent reading. |
+| `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
+| `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
+
+The host file's `resources` holds the figures at the start. It is install's,
+so only the owner changes it. The owner's channels and the operator change a
+figure while the builder runs, with one command:
+
+    hgl-ai rules set builder.step_backfill_seconds.HOST 60 --reason TEXT
+
+`null` in place of the value brings the host file's figure back, and `hgl-ai
+rules revert` undoes a change. The builder follows `doc.rules.rules` and
+applies a change to waiting steps at once. A running step keeps its grant.
+The builder checks all of a host's figures together: with a bad one, or with
+`builder` or a known figure in another shape, the last good set stays in
+force. A pool that is smaller than the host file's and too
+small for a built-in check is bad too, and the refusal names the check. A
+change of `concurrency` needs a restart.
+
+A step that asks for more than the pool ends as not run only if the pool was
+never that large since the builder started. Where a figure made the pool
+smaller, the step waits for a larger one and holds no other step back. Its
+build keeps its place among the builds at a time.
+
+`builder resources [HOST]` shows `doc.builder.resources.<host>`: the figures
+in force, since when and from which revision of the rules, the pool's bytes,
+what was refused and why, and the `rules_retry` in force. The builder logs
+each change with the old and the new value. A row that the hub does not take
+is written again later, and the figures change all the same.
+
+The builder processes of a lane share the peaks of their steps in
+`ledger/.peaks`, so a handover loses none. The newest runs are those whose
+step completed last; its time is in the build's summary (`peak_at_us`). A
+write that fails is tried again at each admission check and before the
+process ends. Their waiting steps form one line, by the time each joined: an
+earlier step that fits goes before a small step that would pass a protected
+request, in either process. What an earlier step asks for follows from the
+peaks and the figures at the time of each check.
 
 While the first ready step of a running build waits for memory, the build's
 `status.json` in its log directory has `admission`: the step, what holds it
@@ -225,7 +278,7 @@ the wrapper.
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list`, `log ID`, `speed`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--host HOST]`
+`list`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 Build and tree overrides follow the saved owner. Use `--host HOST` for

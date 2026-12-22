@@ -3,7 +3,7 @@
 use crate::{
     build::{Summary, check_build_id, new_build_id},
     lane::{Lane, Settings},
-    service::{Builder, Worker, records, saved_host, waits_doc},
+    service::{Builder, Worker, records, resources::IN_FORCE, saved_host, waits_doc},
     waits::Live,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -153,6 +153,9 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             .await?;
     }
     let worker = Worker::new(lane);
+    // First, so that no recovered build starts under the host file's figures alone. To
+    // the end of the process, so that a change reaches the steps of a handover too.
+    let resources = worker.follow_resources(h.clone()).await;
     let mut ownership = worker.start(h.clone()).await?;
     // Deploy takes a new version only from an `up` with the boot that its agent read.
     let boot = way::boot().context("cannot read boot")?;
@@ -191,7 +194,9 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     }
     worker.quiesce();
     worker.drained().await;
+    worker.share_peaks(h.as_ref()).await;
     ownership.abort();
+    resources.abort();
     worker.shutdown_remote().await;
     // Why the request service ended says more than that it did.
     stopped?;
@@ -346,6 +351,20 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 .map(|(k, rows)| (k, summarize(&rows.iter().collect::<Vec<_>>())))
                 .collect();
             display(serde_json::to_value(report)?)
+        }
+        // The step figures in force, by host: each builder writes its own.
+        "resources" => {
+            let names = match args {
+                [] => h.doc_keys(IN_FORCE).await?,
+                [host] if hgl_ai_kit::hub::is_host(host) => vec![format!("{IN_FORCE}{host}")],
+                _ => bail!("builder resources [HOST]"),
+            };
+            let mut rows = Vec::new();
+            for name in names {
+                let doc = h.doc_get(&name).await?;
+                rows.push(doc.with_context(|| format!("no {name}"))?.value);
+            }
+            display(rows.into())
         }
         "status" => {
             let id = args.first().context("status BUILD")?;
