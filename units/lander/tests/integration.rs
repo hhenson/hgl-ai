@@ -286,7 +286,15 @@ async fn gate_inputs<'a>(
         let key = format!("doc.{sender}.{kind}.{}", d["id"].as_str().unwrap());
         hub.doc_create(&key, d).await?;
     }
-    events.extend([built, tested]);
+    let mut threads = Message::decode(
+        include_bytes!(
+            "../../../contracts/forge/evt.forge.review.v1.examples/ok/threads-resolved.json"
+        ),
+        Place::new("EVT", 9),
+    )
+    .unwrap();
+    threads.env.about = ask.env.about.clone();
+    events.extend([built, tested, threads]);
     let facts = Checked::check(
         t,
         &events,
@@ -362,7 +370,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
                 stale,
                 r.mark.clone(),
                 &peers.gate(),
-                async || Ok(8)
+                async || Ok(9)
             )
             .await
             .is_err()
@@ -375,7 +383,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
             r.staged.clone(),
             r.mark.clone(),
             &peers.gate(),
-            async || Ok(8),
+            async || Ok(9),
         )
         .await?;
     assert!(
@@ -385,7 +393,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
                 r.staged.clone(),
                 r.mark.clone(),
                 &peers.gate(),
-                async || Ok(8)
+                async || Ok(9)
             )
             .await
             .is_err()
@@ -485,7 +493,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
             r.staged.clone(),
             r.mark.clone(),
             &peers.gate(),
-            async || Ok(8),
+            async || Ok(9),
         )
         .await
         .unwrap_err()
@@ -514,7 +522,7 @@ async fn missed_attempt_settles_only_after_fencing_and_never_publishes() -> Resu
                 r.staged.clone(),
                 r.mark.clone(),
                 &peers.gate(),
-                async || Ok(8)
+                async || Ok(9)
             )
             .await
             .is_err()
@@ -535,7 +543,7 @@ async fn missed_attempt_settles_only_after_fencing_and_never_publishes() -> Resu
                 r.staged.clone(),
                 r.mark.clone(),
                 &peers.gate(),
-                async || Ok(8)
+                async || Ok(9)
             )
             .await
             .is_err()
@@ -628,7 +636,7 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
         let position = async || {
             if !first.replace(false) {
                 match change {
-                    "tail" => return Ok(9),
+                    "tail" => return Ok(10),
                     "rules" => {
                         rules
                             .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, rev)
@@ -645,7 +653,7 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
                     }
                 }
             }
-            Ok(8)
+            Ok(9)
         };
         let result = journal
             .dispatch(
@@ -670,7 +678,7 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
                     r.staged.clone(),
                     r.mark.clone(),
                     &peers.gate(),
-                    async || Ok(8),
+                    async || Ok(9),
                 )
                 .await
                 .unwrap_err();
@@ -689,6 +697,112 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
 
 #[path = "integration/independence.rs"]
 mod independence;
+
+#[tokio::test]
+async fn only_a_current_zero_from_forge_clears_blocking_threads() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h, "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let zero = peers.events.pop().unwrap();
+    peers.events[3].body["unresolved"] = json!(0);
+    let refuse = async |peers: &Peers, journal: &mut Journal, why: &str| -> Result<()> {
+        let err = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(peers.events.len() as u64),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(why), "{err}");
+        assert!(journal.record().is_none());
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+        Ok(())
+    };
+    refuse(&peers, &mut journal, "missing blocking").await?;
+    let mut blocked = Message::decode(
+        include_bytes!("../../../contracts/forge/evt.forge.review.v1.examples/ok/changes.json"),
+        Place::new("EVT", 10),
+    )
+    .unwrap();
+    blocked.env.about = zero.env.about.clone();
+    let mut replay = zero.clone();
+    replay.place.seq = 11;
+    peers.events.extend([zero.clone(), blocked.clone(), replay]);
+    peers.events.reverse();
+    refuse(&peers, &mut journal, "2 blocking").await?;
+    for field in ["sender", "repo", "pr", "head"] {
+        let mut other = blocked.clone();
+        other.env.id = format!("other-{field}");
+        other.place.seq = peers.events.len() as u64 + 1;
+        other.body["blocking"] = json!(0);
+        let about = other.env.about.as_mut().unwrap();
+        match field {
+            "sender" => other.env.sender = "tester".into(),
+            "repo" => about.repo = Some("other".into()),
+            "pr" => about.pr = Some(35),
+            _ => about.head = Some("b".repeat(40)),
+        }
+        peers.events.push(other);
+        refuse(&peers, &mut journal, "2 blocking").await?;
+    }
+    let mut unknown = zero.clone();
+    unknown.env.id = "unknown".into();
+    unknown.place.seq = peers.events.len() as u64 + 1;
+    unknown.body["blocking"] = Value::Null;
+    peers.events.push(unknown);
+    refuse(&peers, &mut journal, "unknown blocking").await?;
+    for field in ["version", "count", "closed", "other-visit"] {
+        let mut bad = zero.clone();
+        bad.place.seq = peers.events.len() as u64 + 1;
+        bad.env.id = format!("bad-{field}");
+        match field {
+            "version" => bad.env.v = 2,
+            "count" => bad.body["blocking"] = json!(-1),
+            "closed" => {
+                bad.env.kind = "evt.forge.pr".into();
+                bad.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-18T17:00:00Z"});
+            }
+            _ => bad.env.about.as_mut().unwrap().head = Some("c".repeat(40)),
+        }
+        peers.events.push(bad);
+        let why = if matches!(field, "version" | "count") {
+            "invalid blocking"
+        } else {
+            "missing blocking"
+        };
+        refuse(&peers, &mut journal, why).await?;
+        peers.events.pop();
+    }
+    let mut clear = blocked;
+    clear.env.id = "fresh-review".into();
+    clear.place.seq = peers.events.len() as u64 + 1;
+    clear.body["review"] = json!(57);
+    clear.body["verdict"] = json!("commented");
+    clear.body["blocking"] = json!(0);
+    peers.events.push(clear);
+    journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &peers.gate(),
+            async || Ok(peers.events.len() as u64),
+        )
+        .await?;
+    journal.finish(&r.remote).await?;
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
+    Ok(())
+}
 
 #[tokio::test]
 async fn only_independent_signoffs_can_request_git_reads_at_dispatch() -> Result<()> {
@@ -713,7 +827,7 @@ async fn only_independent_signoffs_can_request_git_reads_at_dispatch() -> Result
             include_bytes!(
                 "../../../contracts/roles/evt.roles.signoff.v2.examples/ok/v3-architect.json"
             ),
-            Place::new("EVT", 9),
+            Place::new("EVT", 10),
         )
         .unwrap();
         signoff.env.seat = Some("architect".into());
@@ -731,7 +845,7 @@ async fn only_independent_signoffs_can_request_git_reads_at_dispatch() -> Result
                 r.staged.clone(),
                 r.mark.clone(),
                 &peers.gate(),
-                async || Ok(9),
+                async || Ok(10),
             )
             .await;
         if self_signoff {
@@ -768,21 +882,21 @@ async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
     let mut copy = peers.events[5].clone();
     copy.env.id = "other-review".into();
     copy.env.sender = "bridge.host-b".into();
-    copy.place.seq = 9;
+    copy.place.seq = 10;
     copy.body["receipt_checkout"]["request"] = json!(21);
     copy.body["review_base"] = json!(r.staged.tree);
     peers.events.push(copy);
 
     // An eligible delta still propagates Git errors, even with a good review.
     let mut gate = peers.gate();
-    gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 8;
+    gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 9;
     let err = journal
         .dispatch(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
             &gate,
-            async || Ok(9),
+            async || Ok(10),
         )
         .await
         .unwrap_err();
@@ -793,14 +907,14 @@ async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
     assert!(journal.record().is_none());
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
 
-    gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 9;
+    gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 10;
     journal
         .dispatch(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
             &gate,
-            async || Ok(9),
+            async || Ok(10),
         )
         .await?;
     let id = journal.record().unwrap().landed_id();

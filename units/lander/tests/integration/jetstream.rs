@@ -179,7 +179,7 @@ async fn published_work_and_decision_survive_interruption_after_push() -> Result
     assert_eq!(event.body["review"]["revision"], rev.0);
     assert_eq!(event.body["review"]["stages"][0]["seq"], 6);
     assert_eq!(event.body["merge"]["merge_commit"], saved.staged.merge);
-    assert_eq!(event.place.seq, 9);
+    assert_eq!(event.place.seq, 10);
     run.takeover("fourth").await?;
     assert!(run.journal.recover(&run.rig.remote).await?.is_none());
     assert!(run.journal.queue().asks().is_empty());
@@ -195,7 +195,7 @@ async fn save_prefix(h: Arc<NatsHub>) -> Result<Lease> {
     let mut lease = lock_acquire(h.clone(), PREFIX, "first", TTL).await?;
     let mut history = h.consume("prefix", &["evt.>".into()]).await?;
     let mut rows = Vec::new();
-    for seq in 1..=9 {
+    for seq in 1..=10 {
         let delivery = history.next().await.unwrap()?;
         assert_eq!(delivery.place(), &Place::new("EVT", seq));
         let event = delivery.message.as_ref().unwrap();
@@ -210,7 +210,7 @@ async fn save_prefix(h: Arc<NatsHub>) -> Result<Lease> {
 fn reload_prefix(lease: &Lease) -> Vec<Message> {
     let rows = lease.value()["rows"].as_array().unwrap();
     assert_eq!(lease.value()["through"], rows.len());
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 10);
     rows.iter()
         .enumerate()
         .map(|(i, row)| {
@@ -232,7 +232,7 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
         // The first check sees a complete stream. Inject the missing tail
         // only after the dispatch record has been durably saved.
         if run.h.doc_get(KEY).await?.unwrap().value["attempt"].is_object() {
-            assert_eq!(forge.publish(high.clone()).await?.place.seq, 9);
+            assert_eq!(forge.publish(high.clone()).await?.place.seq, 10);
         }
         tail(&run.live).await
     };
@@ -262,10 +262,10 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
             .await?
             .place
             .seq,
-        10
+        11
     );
     let stream = run.live.admin().get_stream("EVT").await?;
-    for seq in 1..=9 {
+    for seq in 1..=10 {
         assert!(stream.delete_message(seq).await?);
     }
     run.peers.events.clear();
@@ -287,14 +287,14 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
         .await?;
     let mut history = run.h.consume("restart", &["evt.>".into()]).await?;
     let latest = history.next().await.unwrap()?;
-    assert_eq!(latest.place(), &Place::new("EVT", 10));
+    assert_eq!(latest.place(), &Place::new("EVT", 11));
     let suffix = std::slice::from_ref(latest.message.as_ref().unwrap());
     for (prefix, rest, expected) in [
         (&saved[..0], suffix, "incomplete EVT history"),
         (&saved[1..], suffix, "incomplete EVT history"),
-        (&saved[..8], suffix, "incomplete EVT history"),
-        (&saved[..8], &[][..], "evidence is not current"),
-        (&saved[..9], suffix, "PR tier 2 below minimum 3"),
+        (&saved[..9], suffix, "incomplete EVT history"),
+        (&saved[..9], &[][..], "evidence is not current"),
+        (&saved[..10], suffix, "PR tier 2 below minimum 3"),
     ] {
         run.peers.events = [prefix, rest].concat();
         let err = run
@@ -317,9 +317,9 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
     // Complete history and a tier meeting the retained floor allow a retry.
     let mut higher = draft(&run.peers.events[1]).id("higher-tier");
     higher.body["names"] = json!(["tier-3"]);
-    assert_eq!(forge.publish(higher).await?.place.seq, 11);
+    assert_eq!(forge.publish(higher).await?.place.seq, 12);
     let event = history.next().await.unwrap()?;
-    assert_eq!(event.place().seq, 11);
+    assert_eq!(event.place().seq, 12);
     run.peers
         .events
         .push(event.message.as_ref().unwrap().clone());
@@ -335,6 +335,6 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
         .await?;
     run.journal.finish(&r.remote).await?;
     assert_eq!(r.primary.resolve_commit(MAIN).await?, staged.merge);
-    assert_eq!(run.h.fetch(&id).await?.unwrap().place.seq, 12);
+    assert_eq!(run.h.fetch(&id).await?.unwrap().place.seq, 13);
     Ok(())
 }

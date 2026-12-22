@@ -14,7 +14,7 @@ fn sol_then(
     sol.body["model"] = json!("gpt-6.2-sol");
     sol.body["family"] = json!(first);
     let mut second = sol.clone();
-    second.place.seq = 9;
+    second.place.seq = 10;
     second.env.id = "final-review".into();
     second.env.account = Some("review-b".into());
     second.env.model = Some(final_model.into());
@@ -53,7 +53,7 @@ fn assert_pair(review: &Value, path: &str, first: &str, last: &str) {
     assert_eq!(review["path"], path);
     let stages = review["stages"].as_array().unwrap();
     assert_eq!(stages.len(), 2);
-    for (row, seq, family) in [(&stages[0], 6, first), (&stages[1], 9, last)] {
+    for (row, seq, family) in [(&stages[0], 6, first), (&stages[1], 10, last)] {
         assert_eq!(row["seq"], seq);
         assert_eq!(row["family"], family);
     }
@@ -82,7 +82,7 @@ async fn dispatch_names_writer_families_even_when_the_policy_omits_exclusions() 
         journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
         let mut neon = peers.events[5].clone();
         sol_then(&mut peers, first, "gpt-6.3-astra", last, effort)?;
-        let result = dispatch(&mut journal, &r, &peers, 9).await;
+        let result = dispatch(&mut journal, &r, &peers, 10).await;
         let Some(stage) = missing else {
             result?;
             let review = landed_review(&mut journal, &r, h.as_ref()).await?;
@@ -98,7 +98,7 @@ async fn dispatch_names_writer_families_even_when_the_policy_omits_exclusions() 
         assert!(refusal.contains("gpt-only-complex"), "{refusal}");
         assert!(refusal.contains(&format!("{stage} missing")), "{refusal}");
         assert!(
-            refusal.contains("worker.review-final.demo.12 seq 9"),
+            refusal.contains("worker.review-final.demo.12 seq 10"),
             "{refusal}"
         );
         if stage == "first" {
@@ -119,18 +119,18 @@ async fn dispatch_names_writer_families_even_when_the_policy_omits_exclusions() 
         if first == "gpt" && last == "gpt" {
             // Both refused originals remain in the prefix. An eligible
             // alternative must still be able to take the Neon path.
-            neon.place.seq = 10;
+            neon.place.seq = 11;
             neon.env.id = "alternative".into();
             neon.env.account = Some("review-c".into());
             neon.body["reviewer"]["role"] = json!("review-alt");
             neon.env.seat_parts = Some(serde_json::from_value(neon.body["reviewer"].clone())?);
             neon.body["receipt_checkout"]["request"] = json!(22);
             peers.events.push(neon);
-            dispatch(&mut journal, &r, &peers, 10).await?;
+            dispatch(&mut journal, &r, &peers, 11).await?;
             let review = landed_review(&mut journal, &r, h.as_ref()).await?;
             assert_eq!(review["path"], "neon");
             assert_eq!(review["stages"].as_array().unwrap().len(), 1);
-            assert_eq!(review["stages"][0]["seq"], 10);
+            assert_eq!(review["stages"][0]["seq"], 11);
         }
     }
     Ok(())
@@ -150,10 +150,10 @@ async fn dec19_requires_an_independent_first_review_even_with_carbon_final() -> 
         let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
         journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
         sol_then(&mut peers, first, "gemini-4-carbon", "gemini", None)?;
-        for i in [5, 8] {
+        for i in [5, 9] {
             assert!(peers.events[i].body.get("receipt_effort").is_none());
         }
-        let result = dispatch(&mut journal, &r, &peers, 9).await;
+        let result = dispatch(&mut journal, &r, &peers, 10).await;
         if first == "gpt" {
             let error = result.unwrap_err();
             let conflict = error.downcast_ref::<WriterConflict>().unwrap();
@@ -200,7 +200,7 @@ async fn finding_on_replay(family: &str, bad_stamp: bool) -> Result<()> {
     journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
     let mut neon = peers.events[5].clone();
     let mut finding = neon.clone();
-    finding.place.seq = 9;
+    finding.place.seq = 10;
     finding.env.id = "finding".into();
     finding.env.account = Some("review-b".into());
     finding.env.model = Some("gpt-6.2-sol".into());
@@ -214,29 +214,29 @@ async fn finding_on_replay(family: &str, bad_stamp: bool) -> Result<()> {
     finding.body["receipt_checkout"]["request"] = json!(21);
     finding.body["verdict"] = json!("findings");
     finding.body["findings"] = json!([{"rule":"PC-10"}]);
-    neon.place.seq = 10;
+    neon.place.seq = 11;
     neon.env.id = "neon-republished".into();
     peers.events.extend([finding.clone(), neon.clone()]);
-    let error = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
+    let error = dispatch(&mut journal, &r, &peers, 11).await.unwrap_err();
     assert!(error.downcast_ref::<WriterConflict>().is_none());
     assert!(
         error
             .to_string()
-            .contains("seq 6 is not after finding seq 9"),
+            .contains("seq 6 is not after finding seq 10"),
         "{error}"
     );
     assert!(journal.record().is_none());
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
 
-    neon.place.seq = 11;
+    neon.place.seq = 12;
     neon.env.id = "fresh-neon".into();
     neon.body["receipt_checkout"]["request"] = json!(22);
-    finding.place.seq = 12;
+    finding.place.seq = 13;
     finding.env.id = "finding-republished".into();
     peers.events.extend([neon, finding]);
-    dispatch(&mut journal, &r, &peers, 12).await?;
+    dispatch(&mut journal, &r, &peers, 13).await?;
     let review = landed_review(&mut journal, &r, h.as_ref()).await?;
-    assert_eq!(review["stages"][0]["seq"], 11);
+    assert_eq!(review["stages"][0]["seq"], 12);
     Ok(())
 }

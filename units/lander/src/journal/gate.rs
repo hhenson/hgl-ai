@@ -64,6 +64,7 @@ impl Gate<'_> {
             main: &staged.main,
         };
         let originals = complete_originals(self.events).map_err(anyhow::Error::msg)?;
+        require_clear_threads(target, &originals)?;
         let chain = Writers::trace(&target, &originals).map_err(anyhow::Error::msg)?;
         ensure!(
             full_head(target.main) && remote.ws.commit_exists(target.main).await?,
@@ -186,6 +187,47 @@ impl Gate<'_> {
             settings,
         })
     }
+}
+
+// Forge applies v2's blocking_threads rules. Only the latest original
+// review or thread count at this PR and head can establish zero. A PR
+// read's unresolved total does not distinguish blocking threads.
+fn require_clear_threads(target: Target<'_>, originals: &[&Message]) -> Result<()> {
+    for m in originals.iter().rev() {
+        let Some(a) = &m.env.about else { continue };
+        if m.env.sender != "forge"
+            || a.repo.as_deref() != Some(target.repo)
+            || a.pr != Some(target.pr)
+        {
+            continue;
+        }
+        if m.env.kind == "evt.forge.pr" && m.body["kind"] == "pull-request-closed" {
+            break;
+        }
+        if m.env.kind != "evt.forge.review" {
+            continue;
+        }
+        // A delayed review describes the reviewed commit. A thread
+        // snapshot for another head ends the previous visit.
+        if a.head.as_deref() != Some(target.head) {
+            if m.body["kind"] == "review" && a.head.as_deref().is_some_and(full_head) {
+                continue;
+            }
+            break;
+        }
+        ensure!(
+            m.env.v == 1
+                && m.env.check().is_ok()
+                && crate::schema::accepts("evt.forge.review.v1", &m.body),
+            "invalid blocking thread evidence"
+        );
+        let count = m.body["blocking"]
+            .as_u64()
+            .context("unknown blocking thread count")?;
+        ensure!(count == 0, "{count} blocking review threads");
+        return Ok(());
+    }
+    anyhow::bail!("missing blocking thread count")
 }
 
 // Prove only the validated writer chain and eligible review deltas. The

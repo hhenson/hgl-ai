@@ -229,14 +229,14 @@ async fn carried_authors_still_exclude_a_review_when_main_has_the_base() -> Resu
     start.body["carried"] = json!(base);
     start.body["wrote"] = json!(["gemini"]);
     let mut end = std::mem::replace(&mut peers.events[4], start);
-    end.place.seq = 9;
+    end.place.seq = 10;
     end.body["family"] = json!("claude");
     end.body["start_head"] = json!(base);
 
     // The start alone cannot cover the missing end. After late delivery
     // both the original v2 writer and the completing family count.
-    for through in [8, 9] {
-        if through == 9 {
+    for through in [9, 10] {
+        if through == 10 {
             peers.events.push(end.clone());
         }
         let mut gate = peers.gate();
@@ -251,7 +251,7 @@ async fn carried_authors_still_exclude_a_review_when_main_has_the_base() -> Resu
             )
             .await
             .unwrap_err();
-        if through == 8 {
+        if through == 9 {
             assert_eq!(error.to_string(), base);
         } else {
             let conflict = error
@@ -307,7 +307,7 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
                 r.staged.clone(),
                 r.mark.clone(),
                 &gate,
-                async || Ok(8),
+                async || Ok(9),
             )
             .await
             .unwrap_err()
@@ -331,7 +331,7 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
                 r.staged.clone(),
                 r.mark.clone(),
                 &gate,
-                async || Ok(8),
+                async || Ok(9),
             )
             .await?;
         let id = journal.record().unwrap().landed_id();

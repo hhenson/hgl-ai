@@ -62,6 +62,10 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/builds.rs` supplies the gate target and dispatch pass.
   Pair each statement with its original using the work and artifact checks
   from `units/deploy/src/proof.rs`. Read both build event versions.
+- For v2's `blocking_threads` check in `crates/gh/src/gate.rs`, Forge
+  publishes the count on reviews and thread snapshots. Dispatch requires
+  the latest original at this PR and head to report zero. A PR read's
+  unresolved total cannot establish that the blocking count is zero.
 
 ## JetStream integration
 
@@ -70,7 +74,7 @@ Played peers publish the request, gate events, work documents and rules.
 After a push, the test replaces the lease holder and Git workspace twice,
 changes the policy and checks for one landed event with the saved judgement.
 A second case publishes a late risk change after the fenced save and checks
-that neither Git ref moves. The fixture checkpoints nine events with their
+that neither Git ref moves. The fixture checkpoints ten events with their
 original places under a private lander lease before deleting them from EVT.
 After takeover, a gap or stale prefix blocks retry. Reloading the checkpoint
 keeps the higher tier in force even though the surviving snapshot omits it.
@@ -97,4 +101,4 @@ keeps the higher tier in force even though the surviving snapshot omits it.
   test administrator supplies the tail. Dispatch requires every place
   from 1 through that position after the Git recheck. EVT retains 14 days.
   Live use needs authoritative scope, bounded durable evidence and proof
-  of catch-up under the lease. The nine-event checkpoint is test-only.
+  of catch-up under the lease. The ten-event checkpoint is test-only.
