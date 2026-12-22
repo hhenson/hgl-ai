@@ -21,6 +21,15 @@ pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
     }
 }
 
+/// Written when a builder of `host` that has lost the lane still accepted a build.
+pub(super) fn late_doc(host: &str) -> String {
+    format!("doc.builder.late.{host}")
+}
+
+fn owner_doc(host: &str) -> String {
+    format!("doc.builder.owner.{host}")
+}
+
 /// Take the owner document. Its epoch, with the revision, is this start's marker on a
 /// remote, where the highest one owns it. So the epoch follows the clock but never goes
 /// back: a start after the clock was set back still comes after its predecessor. The
@@ -71,6 +80,78 @@ impl Kept {
 }
 
 impl Worker {
+    fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether no other worker has taken the lane since this one did.
+    pub(super) async fn leads(&self, h: &dyn Hub) -> Result<bool> {
+        if self.fenced.is_cancelled() {
+            return Ok(false);
+        }
+        if self.generation() == 0 {
+            return Ok(true);
+        }
+        let owner = h.doc_get(&owner_doc(&self.lane.cfg.host)).await?;
+        Ok(owner.is_some_and(|d| d.revision.0 == self.generation()))
+    }
+
+    /// A pending record that a later owner took is no longer this worker's to end.
+    pub(super) fn check_owner(&self, r: &Value) -> Result<()> {
+        let later = r["owner"].as_u64().is_some_and(|n| n > self.generation());
+        ensure!(self.generation() == 0 || !later, "successor took over");
+        Ok(())
+    }
+
+    /// Whether build `id`, which has stopped here, is a successor's now.
+    pub(super) async fn lost(&self, h: &dyn Hub, id: &str) -> bool {
+        self.fenced.is_cancelled()
+            || get(h, id)
+                .await
+                .is_ok_and(|d| self.check_owner(&d.value).is_err())
+    }
+
+    /// Take a pending record: its new revision ends every earlier owner's write to it.
+    pub(super) async fn claim_record(&self, h: &dyn Hub, mut d: Doc) -> Result<Doc> {
+        while pending(&d.value) && self.generation() != 0 {
+            self.check_owner(&d.value)?;
+            d.value["owner"] = self.generation().into();
+            match h.doc_update(&d.name, d.value.clone(), d.revision).await {
+                Ok(revision) => {
+                    d.revision = revision;
+                    break;
+                }
+                Err(HubError::Conflict { .. }) => {
+                    d = h.doc_get(&d.name).await?.context("lost build record")?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(d)
+    }
+
+    /// Start the queued builds that an earlier owner still accepted after this one had
+    /// looked at the queue.
+    async fn adopt(&self, h: &Bus) -> Result<()> {
+        if self.shutdown.is_cancelled() {
+            return Ok(());
+        }
+        for r in records(h.as_ref()).await? {
+            let id = field(&r, "id")?;
+            if r["host"] != self.lane.cfg.host
+                || r["status"] != "queued"
+                || self.active.lock().unwrap().contains_key(id)
+            {
+                continue;
+            }
+            let d = get(h.as_ref(), id).await?;
+            if self.claim_record(h.as_ref(), d).await?.value["status"] == "queued" {
+                self.dispatch(h.clone(), id.into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn free_owned(&self, id: &str) -> Result<bool> {
         let lane = self.lane.clone();
         let user = id.to_owned();
@@ -168,9 +249,10 @@ impl Worker {
     }
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
         self.check_identity(h.as_ref())?;
-        let host = &self.lane.cfg.host;
-        let owner = format!("doc.builder.owner.{host}");
+        let owner = owner_doc(&self.lane.cfg.host);
         let (epoch, generation) = claim(h.as_ref(), &owner).await?;
+        self.generation
+            .store(generation, std::sync::atomic::Ordering::SeqCst);
         let mut shown = Some(self.first_waits(h.as_ref()).await?);
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {
@@ -193,6 +275,7 @@ impl Worker {
         } else {
             futures::stream::pending().boxed()
         };
+        let mut late = h.doc_watch(&late_doc(&self.lane.cfg.host)).await?;
         self.beat(h.as_ref()).await?;
         self.reconcile_runs(h.clone()).await?;
         let worker = self.clone();
@@ -212,8 +295,10 @@ impl Worker {
                 bail!("lost ownership")
             };
             let joins = async {
+                let mut adopt = false;
                 loop {
                     tokio::select! {
+                        change = late.next() => { change.context("lost queue watch")??; adopt = true; }
                         change = artifacts.next() => { change.context("lost artifact watch")??; }
                         _ = worker.retry_due(h.as_ref()) => {}
                     }
@@ -221,6 +306,14 @@ impl Worker {
                     // reconcile all pending joins, including other tasks.
                     if h.host().is_some() {
                         worker.resume_artifacts(h.clone(), false).await?;
+                    }
+                    if adopt {
+                        if let Err(error) = worker.adopt(&h).await {
+                            tracing::warn!(%error, "listing the queue needs retry");
+                            worker.retry_landing.notify_one();
+                        } else {
+                            adopt = false;
+                        }
                     }
                     if let Err(error) = worker.resume_landings(h.as_ref()).await {
                         tracing::warn!(%error, "listing the landings needs retry");

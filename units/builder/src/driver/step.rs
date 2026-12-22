@@ -498,8 +498,12 @@ impl StepContext<'_> {
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if !step.artifacts.is_empty() {
             let dest = log_dir.join("artifacts").join(&step.name);
-            let collect = |seen: &mut BTreeSet<(PathBuf, String)>| {
-                let target = crate::exec::ArtifactTarget { dir: &dest, seen };
+            let collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
+                let target = crate::exec::ArtifactTarget {
+                    dir: &dest,
+                    kept,
+                    seen,
+                };
                 let files = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
                 let named = files.into_iter().map(|p| {
                     let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
@@ -509,17 +513,19 @@ impl StepContext<'_> {
             };
             // What this attempt wrote. Only that can hold its test results.
             let earlier = versions.clone();
-            for (rel, p) in collect(versions) {
+            let mut kept = Vec::new();
+            for (rel, p) in collect(versions, &[]) {
                 if rel.ends_with(".xml") {
                     reports.push((rel.clone(), read_log(&p)));
                 }
                 st.artifacts.push(rel);
+                kept.push(p);
             }
             // What the first attempt wrote and a retry left as it was is still
-            // the step's artifact, for the pack.
+            // the step's artifact, for the pack. A new file of its name goes first.
             if !earlier.is_empty() {
                 let mut written = versions.difference(&earlier).cloned().collect();
-                let left = collect(&mut written).into_iter().map(|(rel, _)| rel);
+                let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
                 st.artifacts.extend(left);
             }
         }

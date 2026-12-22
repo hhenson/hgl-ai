@@ -1754,7 +1754,7 @@ cargo fetch --offline --locked --target "$host""#;
         let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
         let mut out = Vec::new();
-        let mut total = 0u64;
+        let mut total = target.kept_bytes();
         for p in patterns {
             let p = expand_vars(p, env);
             let full = if Path::new(&p).is_absolute() {
@@ -1807,9 +1807,15 @@ cargo fetch --offline --locked --target "$host""#;
                 if !target.seen.insert((dir.join(&n), version)) {
                     continue;
                 }
-                let budget = ARTIFACT_LIMIT - total;
+                let to = dest.join(&n);
+                let budget = ARTIFACT_LIMIT.saturating_sub(total);
+                let count = out.len() + target.kept.len();
                 // The copy limit must not truncate the first attempt's inventory.
-                if out.len() >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
+                if count >= ARTIFACT_FILES
+                    || !meta.is_file()
+                    || meta.len() > budget
+                    || target.kept.contains(&to)
+                {
                     continue;
                 }
                 if std::fs::create_dir_all(dest).is_err() {
@@ -1823,7 +1829,6 @@ cargo fetch --offline --locked --target "$host""#;
                 let Ok(bytes) = std::io::copy(&mut file.take(budget + 1), &mut tmp) else {
                     continue;
                 };
-                let to = dest.join(&n);
                 use std::os::unix::fs::PermissionsExt;
                 let permissions =
                     std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);

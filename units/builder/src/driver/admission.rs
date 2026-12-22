@@ -379,29 +379,50 @@ pub struct Host {
 
 // The cap command owns the cgroup name. The private record nonce
 // identifies the processes of one reservation across launcher restarts.
-fn live_rss(nonce: &str) -> Option<u64> {
+pub(crate) fn live_rss(nonce: &str) -> Option<u64> {
     if !cfg!(target_os = "linux") || !crate::container::valid_nonce(nonce) {
         return None;
     }
-    let mut bytes = 0u64;
-    for process in crate::container::nonce_carriers(nonce) {
-        let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", process.pid())) else {
-            continue;
+    residency(crate::procs::table(), |pid| {
+        let process = crate::procs::Process::open(pid)?;
+        if !process.carries(crate::container::NONCE_ENV, nonce)? {
+            return Ok(None);
+        }
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        // The pid is still this process, so the file was its own.
+        process.signal(0)?;
+        let Some(line) = status.lines().find_map(|l| l.strip_prefix("RssAnon:")) else {
+            // It has given back its memory: it exits.
+            return Ok(Some(0));
         };
-        if let Some(kib) = status.lines().find_map(|l| {
-            l.strip_prefix("RssAnon:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        }) && process
-            .carries(crate::container::NONCE_ENV, nonce)
-            .unwrap_or(false)
-        {
-            bytes = bytes.saturating_add(kib.saturating_mul(1024));
+        let kib = line.split_whitespace().next().map(str::parse::<u64>);
+        let kib = kib
+            .and_then(Result::ok)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(Some(kib.saturating_mul(1024)))
+    })
+}
+
+/// The sum of what `read` finds in the processes of `table` that are the step's. `None`
+/// where it can be too low: a read failed, or no process was found, though a step that
+/// was started has one. Its charge then stays whole. A process that has gone holds
+/// nothing. One that may not be read is another's, unless its parent is the step's.
+fn residency(
+    table: std::io::Result<Vec<crate::procs::Proc>>,
+    read: impl Fn(u32) -> std::io::Result<Option<u64>>,
+) -> Option<u64> {
+    let (mut found, mut hidden) = (BTreeMap::new(), Vec::new());
+    for p in table.ok()?.into_iter().filter(|p| !p.zombie) {
+        match read(p.pid) {
+            Ok(Some(bytes)) => drop(found.insert(p.pid, bytes)),
+            Ok(None) => {}
+            Err(e) if crate::procs::is_gone(&e) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => hidden.push(p.ppid),
+            Err(_) => return None,
         }
     }
-    Some(bytes)
+    let whole = !found.is_empty() && !hidden.iter().any(|parent| found.contains_key(parent));
+    whole.then(|| found.values().fold(0u64, |sum, n| sum.saturating_add(*n)))
 }
 
 impl Host {
@@ -1250,10 +1271,17 @@ impl Client {
         let permit = self.request(&mut state, index, minimum, monotonic, true, |free| {
             // A pool that can profile sizes serial steps from idle cores too.
             let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
-                Some(share) if exclusive => free.jobs(step, 1).min(share),
-                Some(share) => step.job_budget_mib.map_or(share, |mib| {
-                    share.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
-                }),
+                // The recipe's check keeps `min_jobs` within the step's memory.
+                Some(share) => {
+                    let most = share.max(step.min_jobs.map_or(0, |n| n as usize));
+                    if exclusive {
+                        free.jobs(step, 1).min(most)
+                    } else {
+                        step.job_budget_mib.map_or(most, |mib| {
+                            most.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
+                        })
+                    }
+                }
                 None if self.profiling() => {
                     let mut bytes = free.bytes - minimum;
                     let group = |s: &Step| {
@@ -3386,10 +3414,65 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(limited.jobs, 2);
+        drop(limited);
+        // hgl-ai#3076: the floor holds above the share, and memory still bounds it.
+        let floored = |total: u64, fields: &str| {
+            let mut host = Host::new(total << 30, 2, false);
+            Arc::get_mut(&mut host).unwrap().session_jobs = Some(2);
+            let client = host.build().client(|| {});
+            client
+                .admit(0, "demo", &step(fields), 1)
+                .unwrap()
+                .unwrap()
+                .jobs
+        };
+        let fields = "memory_per_job_mib=512\nmin_jobs=8";
+        assert_eq!(floored(64, fields), 8);
+        assert_eq!(floored(64, &format!("{fields}\njob_budget_mib=4096")), 8);
+        assert_eq!(floored(3, fields), 6);
+        assert_eq!(floored(64, "memory_per_job_mib=512"), 2);
         let cold = Host::new(64 << 30, 32, true);
         let c = cold.build().client(|| {});
         let _held = c.admit(0, "demo", &step(""), 1).unwrap().unwrap();
         assert_eq!(cold.state.lock().unwrap().reserved, 40 << 30);
+    }
+
+    /// hgl-ai#3008: a reading that can be too low is none, so the step pays its grant.
+    #[test]
+    fn a_residency_with_a_failed_read_is_none() {
+        use std::io::{Error, ErrorKind};
+        let proc = |pid, ppid| crate::procs::Proc {
+            pid,
+            ppid,
+            pgid: 1,
+            zombie: false,
+            rss: 0,
+        };
+        let table = || Ok(vec![proc(10, 1), proc(11, 10), proc(20, 1)]);
+        let sum = |third: fn() -> std::io::Result<Option<u64>>, at: u32| {
+            residency(table(), move |pid| match pid {
+                pid if pid == at => third(),
+                10 => Ok(Some(40)),
+                11 => Ok(Some(15)),
+                _ => Ok(None),
+            })
+        };
+        let gone = || Err(Error::from_raw_os_error(libc::ESRCH));
+        let denied = || Err(ErrorKind::PermissionDenied.into());
+        let no_descriptor = || Err(Error::from_raw_os_error(libc::EMFILE));
+        assert_eq!(sum(|| Ok(None), 20), Some(55));
+        assert_eq!(sum(gone, 11), Some(40));
+        assert_eq!(sum(|| Err(ErrorKind::NotFound.into()), 11), Some(40));
+        assert_eq!(sum(denied, 20), Some(55), "another user's process");
+        assert_eq!(sum(denied, 11), None, "a child of the step");
+        for pid in [10, 11, 20] {
+            assert_eq!(sum(no_descriptor, pid), None);
+        }
+        let none = |_| Ok(None);
+        assert_eq!(residency(table(), none), None, "no process of the step");
+        assert_eq!(residency(Err(ErrorKind::Other.into()), none), None);
+        let hold = Hold::new(60, 55, None, None);
+        assert_eq!((hold.charged, hold.growth), (60, 0), "whole, no share");
     }
 
     #[test]

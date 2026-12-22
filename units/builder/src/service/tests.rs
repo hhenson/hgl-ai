@@ -116,6 +116,33 @@ async fn fresh_waits_for_the_new_record_and_checks_its_inputs() {
     }
 }
 
+/// hgl-ai#3024: the stop comes after the follower has read the leader's record.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_follower_leaves_a_queued_leader_at_a_stop_and_keeps_a_running_one() {
+    for (status, leaves) in [("queued", true), ("running", false)] {
+        let (_, h) = hub();
+        h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+        let leader = record(FIRST, status);
+        let written = h.doc_create(&key(FIRST), leader).await.unwrap();
+        let follower = record(THIRD, "running");
+        let (cancel, shutdown) = (Cancel::default(), Cancel::default());
+        let free = async { Ok(()) };
+        let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, free);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        shutdown.cancel();
+        if leaves {
+            assert!(matches!(waiting.await.unwrap(), Admitted::Successor));
+            continue;
+        }
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let mut passed = record(FIRST, "pass");
+        passed["fingerprint"] = CLAIM.into();
+        h.doc_update(&key(FIRST), passed, written).await.unwrap();
+        assert!(matches!(waiting.await.unwrap(), Admitted::Answer(..)));
+    }
+}
+
 async fn worker(root: &std::path::Path) -> Worker {
     let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
     Worker::new(Lane::new(cfg).await.unwrap())
@@ -210,11 +237,47 @@ async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
     let row = get(h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(row["status"], "queued", "{row}");
     assert!(memory.stored().is_empty());
-    // What the first is still asked, it leaves in the queue too.
+    // What the first is still asked goes to the second, which had looked at the queue.
     r["id"] = SECOND.into();
     first.submit(h.clone(), r).await.unwrap();
     first.drained().await;
-    let row = get(h.as_ref(), SECOND).await.unwrap().value;
+    let owner = second.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let mut late = h.doc_watch(&key(SECOND)).await.unwrap();
+    while late.next().await.unwrap().unwrap().value["owner"] != owner {
+        assert!(!next.is_finished());
+    }
+    assert!(second.active.lock().unwrap().contains_key(SECOND));
+    next.abort();
+}
+
+/// hgl-ai#3028, item 2: the first builder has not heard of the takeover yet.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_takeover_ends_the_writes_that_were_under_way() {
+    let (_, h) = hub();
+    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (first, second) = (worker(roots[0].path()).await, worker(roots[1].path()).await);
+    let _busy = first.slots.acquire().await.unwrap();
+    let _slot = second.slots.acquire().await.unwrap();
+    first.start(h.clone()).await.unwrap().abort();
+    let mut r = record(FIRST, "queued");
+    r["head"] = "1".repeat(40).into();
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut read = get(h.as_ref(), FIRST).await.unwrap();
+    let next = second.start(h.clone()).await.unwrap();
+    assert!(!first.fenced.is_cancelled());
+
+    read.value["status"] = "running".into();
+    let late = first.save(h.as_ref(), &mut read).await.unwrap_err();
+    assert!(
+        matches!(late.downcast_ref(), Some(HubError::Conflict { .. })),
+        "{late}"
+    );
+    let failed = Some(anyhow::anyhow!("a build error"));
+    let late = first.recover(h.as_ref(), FIRST, failed).await.unwrap_err();
+    assert_eq!(late.to_string(), "successor took over");
+    assert!(first.lost(h.as_ref(), FIRST).await && !second.lost(h.as_ref(), FIRST).await);
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
     assert_eq!(row["status"], "queued", "{row}");
     next.abort();
 }
@@ -229,30 +292,28 @@ async fn a_failed_listing_of_the_landings_is_tried_again() {
     let h: Bus = Arc::new(memory.connect("lane"));
     let root = tempfile::tempdir().unwrap();
     let worker = worker(root.path()).await;
-    let mut ownership = worker.start(h.clone()).await.unwrap();
+    let ownership = worker.start(h.clone()).await.unwrap();
     let name = "doc.builder.landing.demo.12";
     let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"salvaged":true});
     h.doc_create(name, row).await.unwrap();
     memory.reads("lane", &["doc.builder.owner.>".into()]);
     worker.retry_landing.notify_one();
-    for _ in 0..2 {
-        // Paused time passes only once the lane is idle.
-        let hour = std::time::Duration::from_secs(3600);
-        let ended = tokio::time::timeout(hour, &mut ownership).await;
-        assert!(ended.is_err(), "the lane ended: {ended:?}");
+    let mut turns = 0..1000;
+    // One turn of the lane at a time. Each passes the time of a retry.
+    let mut turn = async || {
+        turns.next().expect("no retry");
+        assert!(!ownership.is_finished(), "the lane ended");
         clock.advance(chrono::Duration::seconds(31));
-    }
-    let refused = memory.refused_reads();
-    assert_eq!(refused, [("lane".into(), "doc.builder.landing.>".into())]);
-    memory.reads("lane", &["doc.builder.>".into()]);
-    let mut landing = h.doc_watch(name).await.unwrap();
-    let hour = std::time::Duration::from_secs(3600);
-    let done = async {
-        while landing.next().await.unwrap().unwrap().value["done"] != true {
-            clock.advance(chrono::Duration::seconds(31));
-        }
+        tokio::task::yield_now().await;
     };
-    tokio::time::timeout(hour, done).await.expect("no retry");
+    let listing = ("lane".to_owned(), "doc.builder.landing.>".to_owned());
+    while !memory.refused_reads().contains(&listing) {
+        turn().await;
+    }
+    memory.reads("lane", &["doc.builder.>".into()]);
+    while h.doc_get(name).await.unwrap().unwrap().value["done"] != true {
+        turn().await;
+    }
     ownership.abort();
 }
 

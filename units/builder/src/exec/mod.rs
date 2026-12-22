@@ -142,7 +142,7 @@ impl Cancel {
     }
 }
 
-/// One bounded wait across cross-process file locks and step reservations.
+/// One wait across cross-process file locks and step reservations.
 /// In-process releases and cancellation wake it immediately. An external
 /// holder has no channel here, so retry as for the scheduler's shared ledger.
 pub(crate) struct ResourceWait {
@@ -151,15 +151,19 @@ pub(crate) struct ResourceWait {
     _hook: Hook,
     tx: std::sync::mpsc::SyncSender<()>,
     rx: std::sync::mpsc::Receiver<()>,
-    deadline: std::time::Instant,
+    deadline: Option<std::time::Instant>,
 }
 
 impl ResourceWait {
     pub fn new(cancel: &Cancel) -> Self {
-        Self::of("SDK preparation", cancel)
+        Self {
+            deadline: Some(std::time::Instant::now() + crate::driver::SDK_WAIT),
+            ..Self::unbounded("SDK preparation", cancel)
+        }
     }
 
-    pub fn of(what: &'static str, cancel: &Cancel) -> Self {
+    /// A wait that only its end or the cancel ends.
+    pub fn unbounded(what: &'static str, cancel: &Cancel) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let wake = tx.clone();
         let hook = cancel.hook(move || {
@@ -171,7 +175,7 @@ impl ResourceWait {
             _hook: hook,
             tx,
             rx,
-            deadline: std::time::Instant::now() + crate::driver::SDK_WAIT,
+            deadline: None,
         }
     }
 
@@ -187,7 +191,10 @@ impl ResourceWait {
         if self.cancel.is_cancelled() {
             return Err("stopped".into());
         }
-        self.deadline
+        let Some(deadline) = self.deadline else {
+            return Ok(Duration::MAX);
+        };
+        deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| format!("{} exceeded its wait budget", self.what))
@@ -414,7 +421,17 @@ impl From<HostError> for Prep {
 /// copies separately. Never unlink a recipe's files in the checkout.
 pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,
+    /// What this attempt has saved in `dir` already. It keeps its names, and counts
+    /// towards the attempt's limits.
+    pub kept: &'a [PathBuf],
     pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
+}
+
+impl ArtifactTarget<'_> {
+    fn kept_bytes(&self) -> u64 {
+        let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
+        self.kept.iter().map(size).sum()
+    }
 }
 
 const INDEX_TREE: &[&str] = &["--no-replace-objects", "write-tree"];
