@@ -1234,6 +1234,7 @@ pub(super) async fn drain(
         infos,
         lease,
         now,
+        spans,
         ..
     } = *route;
     let mut error = None;
@@ -1258,17 +1259,15 @@ pub(super) async fn drain(
                 head,
             };
             let mut line = None;
-            match job
-                .advance(
-                    infos,
-                    judgement,
-                    &mut retry,
-                    &mut line,
-                    &mut c.merge_wait,
-                    &mut c.merge_carried,
-                )
-                .await
-            {
+            let advance = job.advance(
+                infos,
+                judgement,
+                &mut retry,
+                &mut line,
+                &mut c.merge_wait,
+                &mut c.merge_carried,
+            );
+            match spans.time("pre-checks", repo, Box::pin(advance)).await {
                 Ok(true) => (),
                 Ok(false) => continue,
                 Err(e) if stop_round(&e) => return Err(e),

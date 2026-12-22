@@ -186,14 +186,16 @@ impl Worker {
                 if owner == here && d.value["status"] == "queued" {
                     // The create may have succeeded just before a lost reply.
                     self.dispatch(h, id.into());
-                } else if owner == here && unplaced(&d.value) && d.value["published"] != true {
+                } else if unplaced(&d.value) && d.value["published"] != true {
+                    // Whoever finds it finishes it: its reporter may be gone.
                     publish(h.as_ref(), &d.value).await?;
                     self.artifact_ended(h.as_ref(), id).await?;
                 }
                 return Ok(());
             }
             if let Some(submission) = claim.value.get("submission") {
-                if owner != here {
+                // Queued work is its owner's. An end without any builder is not work.
+                if owner != here && !unplaced(submission) {
                     return Ok(());
                 }
                 match h.doc_create(&key(id), submission.clone()).await {
@@ -425,14 +427,12 @@ impl Worker {
                     "wrong landing artifact"
                 );
             }
-            // Nothing can run it again on a builder that was away and then retired.
-            let retired = match build.value["away"].as_str() {
-                Some(host) => routing::control(h, host).await? == "retired",
-                None => false,
-            };
+            // It ended while its builders were away. Once all that could still run it are
+            // retired, no retry can use the place.
+            let over = build.value["away"].is_string() && !self.can_retry(h, &build.value).await?;
             if !judged(&build.value)
                 && build.value["not_run_cause"] != "no-builder"
-                && !retired
+                && !over
                 && !records(h).await?.iter().any(|r| {
                     r["retry_of"] == *id && r["landing"] == build.value["landing"] && judged(r)
                 })

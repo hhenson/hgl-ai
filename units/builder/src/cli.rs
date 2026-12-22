@@ -121,15 +121,17 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         // crashed shell without releasing a still-live one.
         let user = new_build_id();
         let marker = lane.shell_marker(&user)?;
-        let _held = crate::lock::FileLock::lock(&marker)?;
+        let _held = crate::lock::FileLock::lock_file(&marker)?;
         let mut record = d.value;
         record["id"] = user.clone().into();
         let result = (|| -> Result<_> {
             let (ws, _) = lane.take(&record)?;
             Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
         })();
-        lane.free_owned(&user)?;
-        std::fs::remove_file(marker)?;
+        // The builder frees what the marker still names.
+        if lane.free_owned(&user)? {
+            std::fs::remove_file(marker)?;
+        }
         let status = result?;
         ensure!(status == 0, "shell exited {status}");
         return display(Value::Null);
@@ -158,6 +160,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         .boot(boot, Some(&host))
         .start(Builder::new(contracts, worker.clone()))
         .await?;
+    worker.admit();
     let served: Result<()> = async {
         use futures::StreamExt;
         let mut control = h.doc_watch(&key).await?;
@@ -178,6 +181,9 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         Ok(())
     }
     .await;
+    if let Err(error) = worker.withdraw(h.as_ref()).await {
+        tracing::warn!(%error, "the last sign of life stays until it is too old");
+    }
     let stopped = running.stop().await;
     // Say so now: the exit waits for the running builds.
     if let Err(error) = &stopped {
