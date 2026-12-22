@@ -10,6 +10,8 @@ pub struct Builder {
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
     pub step_peak_margin_percent: Option<u32>,
+    /// Share of the running steps' summed growth held back, 0 to 100 (default 25).
+    pub step_growth_percent: Option<u32>,
 }
 pub fn expand(s: &str) -> std::io::Result<PathBuf> {
     match s.strip_prefix("~/") {

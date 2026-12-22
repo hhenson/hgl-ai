@@ -62,6 +62,11 @@ SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional
 `resources.step_pool_gib` caps the pool after the host reserve.
+On Linux the pool and `MemAvailable` each hold back
+`resources.step_growth_percent` (0 to 100, default 25, rounded up) of the
+growth still expected of all running steps together, and at least the
+largest growth of one step. 100 holds back all of it, 0 only the largest.
+The builder logs the value at its start.
 
 ## Grants
 
