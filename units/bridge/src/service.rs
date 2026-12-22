@@ -105,13 +105,22 @@ pub(super) async fn serve(
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     tokio::pin!(stop);
-    let (mut running, link) = tokio::select! {
+    let (mut running, link, stops) = tokio::select! {
         started = start(hub, opts, boot) => started?,
         () = &mut stop => return Ok(()),
     };
     tokio::select! {
         biased;
-        () = &mut stop => Ok(running.stop().await?),
+        () = &mut stop => {
+            // The loop returns the notes it holds before the service goes. A
+            // hub that does not answer is not waited for any more: the call
+            // that the loop waits in gives up, and `given` ends with the loop.
+            link.stop();
+            let (done, given) = oneshot::channel();
+            let _ = stops.send(done).await;
+            let _ = given.await;
+            Ok(running.stop().await?)
+        }
         // Before the service's own end, which the loop's end brings about.
         why = link.ended() => {
             // A request that still runs is cut short: its loop is gone.
@@ -131,7 +140,11 @@ pub(super) async fn start(
     hub: Arc<dyn Hub>,
     opts: Options,
     boot: Time,
-) -> kit::hub::Result<(kit::Running, outage::Link)> {
+) -> kit::hub::Result<(
+    kit::Running,
+    outage::Link,
+    mpsc::Sender<oneshot::Sender<()>>,
+)> {
     let host = opts.host.clone();
     if hub.identity() != format!("bridge.{host}") || !kit::hub::is_seat(&host) || host.contains('_')
     {
@@ -185,10 +198,11 @@ pub(super) async fn start(
         accounts: reports,
     };
     let replay_bus = bus.clone();
+    let (stops, stopped) = mpsc::channel(1);
     let serving = link.serving();
     let task = tokio::spawn(async move {
         let result = tokio::select! {
-            result = bridge.serve_inbox(rules, rx) => result,
+            result = bridge.serve_inbox(rules, rx, stopped) => result,
             result = requests::serve_replays(replay_bus) => result,
         };
         if let Err(e) = result {
@@ -209,7 +223,7 @@ pub(super) async fn start(
             accounts,
         })
         .await?;
-    Ok((running, link))
+    Ok((running, link, stops))
 }
 
 // Private outbox, keyed by host. A hold id is never reused. A stopped

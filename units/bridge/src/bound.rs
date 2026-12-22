@@ -47,6 +47,8 @@ pub(super) struct Bound {
     inbox: Option<kit::Deliveries>,
     _lock: Option<FileLock>,
     activity: Activity,
+    /// What the open inbox had given before it opened.
+    owed: held::Owed,
     pending: VecDeque<Delivery>,
     /// The waits that a note taken here ends, as last judged.
     ended: Vec<Value>,
@@ -310,6 +312,7 @@ impl Bound {
             inbox: None,
             _lock: None,
             activity: Activity::load(path, bus.hub.clock().now()),
+            owed: Default::default(),
             pending: VecDeque::new(),
             settling: Vec::new(),
             ended: Vec::new(),
@@ -405,7 +408,7 @@ impl Bound {
                         None if self.serves(bus.host()?) => {
                             completion::taken(bus, &self.name, msg).await?;
                             let (_, d) = self.settling.remove(i);
-                            self.pending.push_back(d);
+                            held::queue(&mut self.pending, d);
                             continue;
                         }
                         // The inbox gives it again once it is open here.
@@ -507,8 +510,9 @@ impl Bound {
         // The durable is scoped to this host's identity: a new host reads the
         // notes again, and each one's document says whether it is over.
         let durable = format!("seat-{:x}", Sha256::digest(&self.name));
-        let filters = self.seat.note_filters().map_err(anyhow::Error::msg)?;
-        self.inbox = Some(bus.hub.consume(&durable, &filters).await?);
+        let inbox = bus.hub.note_inbox(&durable, &self.seat).await?;
+        self.owed = held::Owed::open(&inbox, bus.hub.clock().now());
+        self.inbox = Some(inbox.deliveries);
         self._lock = Some(lock);
         self.quiet = 0;
         self.resume(bus).await
@@ -602,7 +606,10 @@ impl Bound {
     /// A cleared worker's inbox closes once no note came for it for `quiet`
     /// beats. The host's late inbox drops what comes after.
     async fn close_drained(&mut self, bus: &Bus, quiet: u32) -> Result<()> {
-        if self.seen.get("cleared_by").is_none() || !self.pending.is_empty() {
+        if self.seen.get("cleared_by").is_none()
+            || !self.pending.is_empty()
+            || self.owed.out(bus.hub.clock().now())
+        {
             return Ok(());
         }
         self.quiet += 1;
@@ -638,6 +645,7 @@ impl Bound {
             return Ok(d.term().await?);
         }
         self.quiet = 0;
+        self.owed.given(&d);
         if let Some(run) = &mut self.running
             && let Some(old) = &mut run.delivery
             && old.place() == d.place()
@@ -661,6 +669,20 @@ impl Bound {
         // hold, or with its run alone still to come.
         self.settling.push((None, d));
         self.ack_settled(bus).await
+    }
+
+    pub fn trim(&mut self, window: u32) {
+        held::trim(&mut self.pending, window);
+    }
+
+    /// Close the inbox for a stop, and give every delivery that is held.
+    pub fn give_up(&mut self) -> Vec<Delivery> {
+        self.inbox = None;
+        self.pending
+            .drain(..)
+            .chain(self.settling.drain(..).map(|(_, d)| d))
+            .chain(self.running.as_mut().and_then(|r| r.delivery.take()))
+            .collect()
     }
 
     pub async fn finish(&mut self, bus: &Bus, out: Result<TurnOut>) -> Result<()> {
@@ -841,7 +863,8 @@ impl Bound {
         let mut i = 0;
         while let Some(d) = self.pending.get(i) {
             let msg = d.message.as_ref().unwrap();
-            if dispatch::waits(&bus.senders, &self.seen, msg)
+            if self.owed.holds(msg, now)
+                || dispatch::waits(&bus.senders, &self.seen, msg)
                 || dispatch::publishing(&bus.senders, &self.seen, &journal, msg)
             {
                 i += 1;
@@ -853,11 +876,17 @@ impl Bound {
                 i += 1;
                 continue;
             }
+            let Some(whole) = held::whole(bus, msg).await? else {
+                tracing::warn!("a note of {} is gone from the hub", self.name);
+                self.pending.remove(i).unwrap().term().await?;
+                continue;
+            };
+            let (msg, delivered) = (&whole, d.delivered);
             let order = work::Order {
                 cfg: &cfg,
                 value: &self.seen,
                 control: None,
-                note: Some((msg, d.delivered)),
+                note: Some((msg, delivered)),
                 owing: if last { None } else { owing },
                 again: false,
                 rules,

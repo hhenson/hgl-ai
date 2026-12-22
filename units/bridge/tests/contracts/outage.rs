@@ -307,6 +307,30 @@ async fn an_outage_longer_than_the_lease_ends_a_served_bridge() {
     assert_eq!(hgl_ai_kit::command::exit_code_for(&ended), 10, "{ended:#}");
 }
 
+/// A stop does not wait for a hub that is away: the loop gives its call up,
+/// and the served bridge ends before the lease does.
+#[tokio::test(start_paused = true)]
+async fn a_stop_in_an_outage_ends_a_served_bridge() {
+    let h = H::new(json!([hold()])).await;
+    let hub = Away::new(&h, false);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(Bridge::serve(
+        Arc::new(hub.clone()),
+        h.opts.clone(),
+        h.p.clock.now(),
+        async { stopped.await.unwrap() },
+    ));
+    h.state("held", Some(0)).await;
+    hub.at(|point, value| point == SEAT && value.is_object());
+    h.beat();
+    hub.fails(1).await;
+    stop.send(()).unwrap();
+    tokio::select! {
+        ended = served => drop(ended.unwrap()),
+        () = hub.stays(&h, 50) => panic!("the stop waited for the hub"),
+    }
+}
+
 /// The hub comes back with the seat at another host.
 #[tokio::test(start_paused = true)]
 async fn a_lease_lost_in_an_outage_still_stops_the_seat() {
