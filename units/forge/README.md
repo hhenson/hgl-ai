@@ -275,7 +275,8 @@ shows them, with what is wrong and the first PR without evidence.
 ## Receiver
 
 `hgl-ai-forge receive` is the forge's side of a landing (#2962). Git runs it as
-a hook of each protected repository. It only reads the hub and has no API token.
+a hook of each protected repository. It has no API token. It reads the hub, and
+writes nothing there but its own reports.
 The lander's push stays an ordinary `git push --atomic` of `main` and
 `refs/lander/mark`, so branch protection and writer rights are unchanged.
 
@@ -316,9 +317,28 @@ comes first and refuses both refs, or follows both.
   the operator has checked the repository and run `renew N`. That gives it
   another identity, so older attempts stay refused. While a push has not
   recorded how it ended, a ref that has not moved is refused too: the push may
-  have landed and a backup come back. A killed landing is recorded by the process
-  that keeps its locks. If that was killed too, or the host stopped, only
-  `renew N` goes on. Other pushes to these refs have no such process.
+  have landed and a backup come back.
+- **A push with no recorded end:** Git's `committed` or `aborted` hook records the
+  end. If the push was killed first, the process that keeps a landing's locks
+  looks at both refs. It records a landing if both are where the push would put
+  them. If not, or if it was killed too, or the host stopped, nothing can tell a
+  push that never landed from a landing that a backup undid. A fence or the
+  owner's own merge has no such process. The record then stays open, and every
+  question, fence and landing says so. The way out, for the operator:
+  1. See that no push is running, and ask once more.
+  2. `STATE/N.refs` has for each ref where it was (`last`) and where the push
+     would put it (`next`). Compare with `git rev-parse main refs/lander/mark` in
+     the repository, and find out if a backup was put back since. If one was, a
+     landing may be missing: recover it first, or accept its loss.
+  3. If only one of the two refs moved, decide which state of `main` is right.
+  4. Run `renew N`. It takes the refs as they are now, and every older attempt is
+     void. The lander then asks for the new identity.
+- **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
+  the hook has not accepted yet is then refused, because it names the old
+  identity. One that it has accepted can still commit, and Git cannot be told
+  otherwise. So `renew` waits until that push has ended, and says which process
+  it waits for. After `renew` no older attempt moves a ref. Run it where the
+  forge's own process numbers are visible, not from outside its container.
 - **Mark:** only the lander can move it, always forward from the last one.
 - **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
   the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its
@@ -349,11 +369,36 @@ credential = "/srv/forge/receiver.key"
 
 ```sh
 hgl-ai-forge receive --config FILE --state STATE --push 1 init N
-# hooks/reference-transaction
+```
+
+Two hooks in the repository, both executable. The tests run them as they are here.
+
+`hooks/reference-transaction`:
+
+```sh
+#!/bin/sh
 exec hgl-ai-forge receive --config FILE --state STATE --push $PPID "$1"
-# hooks/pre-receive.d/receiver
+```
+
+`hooks/pre-receive.d/receiver`:
+
+```sh
+#!/bin/sh
 exec hgl-ai-forge receive --config FILE --state STATE --push $PPID pre-receive
 ```
+
+**Reports.** On a push that succeeds, Git and Forgejo drop what these hooks print.
+So the receiver appends each report to `STATE/receiver.log`, with the time, and
+`show` prints that file on its error stream. Nothing shortens it. It has a line
+for:
+- a landing whose locks were lost or gave no answer, with the PR and head;
+- a killed landing whose end is not known, and an end that could not be recorded;
+- settings that were refused, once until another line comes;
+- a guarded ref that was moved outside the forge.
+
+The first two are also sent as the event `evt.receiver.report`, if the hub answers
+in `hub_wait`. If it does not, the log says so. No unit reads that event yet, so
+the operator has to look at the log or the stream.
 
 The file is read once for each hook that Git runs. A bad one keeps the last good
 settings, and `show` prints those in force. With neither, only pushes to the mark
@@ -367,8 +412,8 @@ Limits:
 - Event subjects name no repository. An event of any other task on a bound
   subject refuses the attempt, and the lander tries again.
 - If a process that holds the locks is killed (SIGKILL) between the check and
-  Git's commit, the push can commit without them. The forge's log then names the
-  PR and head, as it does if a lock gives no answer in `answer_wait`. If it was
+  Git's commit, the push can commit without them. A report then names the PR and
+  head, as it does if a lock gives no answer in `answer_wait`. If it was
   the source's `git`, its `<branch>.lock` file stays until someone removes it.
   SIGTERM, as from a restart of the forge, does not end these processes: they go
   on until the push has ended.
