@@ -1934,10 +1934,10 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
     let native = step_of(&std, "native-cpp");
     let run = native.run_for(Platform::Linux).unwrap();
     assert!(
-        run.contains("source=native/hgraph/std/line_reader.cpp\n")
-            && run.contains("test=tests/native/hgraph/std/line_reader_test.cpp\n")
+        run.contains("find tests/native -name '*_test.cpp' ")
             && run.contains("g++-15 -std=c++20 ")
-            && run.contains("\n\"$HGL_AI_BUILD_DIR/line_reader_test\"\n"),
+            && run.contains("\"native/${path%_test.cpp}.cpp\" \"$test\"")
+            && run.contains("\n  \"$HGL_AI_BUILD_DIR/native_test\" < /dev/null\n"),
         "{run}"
     );
     assert_eq!(native.needs(), [Need::Tool("g++-15".into())]);

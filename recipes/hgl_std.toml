@@ -115,21 +115,27 @@ time = "40m"
 parser = "hgl-test"
 needs = ["step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
 
-# hgl_std#45: the hand-written C++ under native/ that needs no hgraph header has
-# tests of its own, built with the C++ compiler alone. A tree with neither the
-# line reader nor its test has nothing to run.
+# Hand-written C++ with tests of its own, built with the C++ compiler alone.
+# tests/native/<root>/<path>_test.cpp tests native/<root>/<path>.cpp, with
+# native/<root> on the include path. A tree without such a test has nothing to run.
 [[step]]
 name = "native-cpp"
 run = '''
 set -eu
-source=native/hgraph/std/line_reader.cpp
-test=tests/native/hgraph/std/line_reader_test.cpp
-if [ ! -e "$source" ] && [ ! -e "$test" ]; then
-  echo "native-cpp: no line reader in this tree"
+list="$HGL_AI_BUILD_DIR/native-tests"
+: > "$list"
+if [ -d tests/native ]; then
+  find tests/native -name '*_test.cpp' | sort > "$list"
+fi
+if [ ! -s "$list" ]; then
+  echo "native-cpp: no native tests in this tree"
   exit 0
 fi
-g++-15 -std=c++20 -Wall -Wextra -Werror -I native/hgraph "$source" "$test" -o "$HGL_AI_BUILD_DIR/line_reader_test"
-"$HGL_AI_BUILD_DIR/line_reader_test"
+while IFS= read -r test; do
+  path=${test#tests/native/}
+  g++-15 -std=c++20 -Wall -Wextra -Werror -I "native/${path%%/*}" "native/${path%_test.cpp}.cpp" "$test" -o "$HGL_AI_BUILD_DIR/native_test"
+  "$HGL_AI_BUILD_DIR/native_test" < /dev/null
+done < "$list"
 '''
 platforms = ["linux"]
 paths = ["native/**", "tests/native/**", "recipes/**"]
