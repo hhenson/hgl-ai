@@ -1400,6 +1400,7 @@ mod tests {
         let aside = crate::Aside {
             message: m.to_json(),
             place,
+            accepted_at: None,
             skip: None,
             unskip: None,
             extra: Map::new(),

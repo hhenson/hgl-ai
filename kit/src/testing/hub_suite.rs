@@ -19,7 +19,7 @@ use crate::{
 
 /// A hub to run the suite on. Its identities have the rights that follow the names, and
 /// these rows: `noter` writes notes; `asker` sends `req.answerer.add` and `req.intake.x`, `asker2`
-/// `req.late.x` and `asker3` `req.due.x`; `per-host` is a unit on every host, which
+/// `req.late.x` and `asker3` `req.due.x`; `aside` accepts overrides from `asker`; `per-host` is a unit on every host, which
 /// writes `evt.roles.>` and accepts `req.per-host.work.item`, health and override
 /// from `asker`.
 #[async_trait]
@@ -52,6 +52,7 @@ impl Default for Memory {
         hub.only("req.intake.x", &["asker"]);
         hub.only("req.late.x", &["asker2"]);
         hub.only("req.due.x", &["asker3"]);
+        hub.only("req.aside.override", &["asker"]);
         hub.grant("per-host", "evt.roles.>");
         hub.unit("per-host", "per-host", true);
         for name in ["work.item", "health", "override"] {
@@ -96,6 +97,7 @@ pub async fn run(f: &dyn Fixture) {
     publishes_once_for_an_id(f).await;
     gives_each_message_its_place(f).await;
     gives_again_what_is_not_acknowledged(f).await;
+    Box::pin(keeps_the_time_of_a_message_set_aside(f)).await;
     keeps_what_a_durable_acknowledged(f).await;
     Box::pin(delivers_by_parts(f)).await;
     Box::pin(answer_past_held_notes(f)).await;
@@ -179,10 +181,68 @@ pub async fn gives_again_what_is_not_acknowledged(f: &dyn Fixture) {
     let hub = f.connect("again").await;
     let p = hub.publish(event("evt.again.x", 1)).await.unwrap();
     let mut d = hub.consume("c", &["evt.again.>".into()]).await.unwrap();
-    next(&mut d).await.nak(Duration::ZERO).await.unwrap();
+    let first = next(&mut d).await;
+    let taken = first.message.as_ref().unwrap().accepted_at();
+    assert!(taken.is_some());
+    // Given again later: the time is still when the hub took it.
+    f.clock().advance(chrono::Duration::seconds(5));
+    first.nak(Duration::ZERO).await.unwrap();
     let got = next(&mut d).await;
     assert_eq!(got.place(), &p.place);
+    assert_eq!(got.message.as_ref().unwrap().accepted_at(), taken);
+    let fetched = hub.fetch(&p.id).await.unwrap().unwrap();
+    assert_eq!(fetched.accepted_at(), taken);
     got.ack().await.unwrap();
+}
+
+/// Stuck on what it is first given, and has it when it is given again: the times at which
+/// the hub took each.
+struct Jams(
+    tokio::sync::mpsc::UnboundedSender<Option<crate::Time>>,
+    std::sync::atomic::AtomicBool,
+);
+
+#[async_trait]
+impl Unit for Jams {
+    async fn handle(&self, _: &Ctx, m: &Message) -> crate::Handled {
+        self.0.send(m.accepted_at()).unwrap();
+        match self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            true => crate::Handled::Stuck("jammed".into()),
+            false => crate::Handled::Done,
+        }
+    }
+}
+
+/// A message set aside and given again later has the time at which the hub took it, to
+/// the fraction of a second, and not that of its skip or unskip.
+pub async fn keeps_the_time_of_a_message_set_aside(f: &dyn Fixture) {
+    let clock = f.clock();
+    clock.advance(chrono::Duration::nanoseconds(123_456_789));
+    let hub = f.connect("aside").await;
+    let asker = f.connect("asker").await;
+    let sent = hub.publish(event("evt.aside.jam", 1)).await.unwrap();
+    let taken = hub.fetch(&sent.id).await.unwrap().unwrap().accepted_at();
+    assert!(taken.is_some());
+    let (tx, mut given) = tokio::sync::mpsc::unbounded_channel();
+    let mut service = Service::new("aside", "v1", hub)
+        .boot(clock.now(), None)
+        .started(clock.now())
+        .consume(&["evt.aside.jam"])
+        .start(Jams(tx, true.into()))
+        .await
+        .unwrap();
+    service.wait(|s| s.stuck.is_some()).await;
+    assert_eq!(given.recv().await.unwrap(), taken);
+    for way in ["skip", "unskip"] {
+        clock.advance(chrono::Duration::seconds(5));
+        let body = json!({ "way": way, "item": { "id": sent.id }, "reason": "jammed" });
+        let until = clock.now() + chrono::Duration::seconds(30);
+        let asked = asker.request(Draft::new("req.aside.override", body), until);
+        assert_eq!(reply(asked.await).body["state"], "done");
+    }
+    assert_eq!(given.recv().await.unwrap(), taken);
+    service.stop().await.unwrap();
+    clock.set(crate::clock::whole_second_up(clock.now()));
 }
 
 pub async fn keeps_what_a_durable_acknowledged(f: &dyn Fixture) {

@@ -91,6 +91,7 @@ impl Nats {
         units.push(unit("intake", &ask("req.intake.x", "asker")));
         units.push(unit("late", &ask("req.late.x", "asker2")));
         units.push(unit("due", &ask("req.due.x", "asker3")));
+        units.push(unit("aside", &ask("req.aside.override", "asker")));
         let mut ids: Vec<&str> = vec![
             "stamp",
             "once",
@@ -113,6 +114,7 @@ impl Nats {
             "intake",
             "late",
             "due",
+            "aside",
         ];
         ids.extend(["per-host.host-a", "per-host.host-b", "per-host.host-c"]);
         let hub = LaidOut::start(&layout(&units), &ids).await;
@@ -723,6 +725,42 @@ async fn a_document_that_cannot_be_stored_now_is_the_hub_away() {
     }
     let kept = docs.doc_get("doc.docs.held").await.unwrap().unwrap();
     assert_eq!((kept.value, kept.revision), (json!(1), held));
+}
+
+/// A document that the hub dropped for its age, with a marker in its place, is not there,
+/// and a watch passes the marker over (hgl-ai#2824).
+#[tokio::test]
+async fn an_expired_document_is_not_there() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let name = "doc.docs.row";
+    let first = docs.doc_create(name, json!(1)).await.unwrap();
+    let mut watch = docs.doc_watch(name).await.unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap().revision, first);
+    let admin = f.hub.admin();
+    let store = admin.get_key_value("doc_docs").await.unwrap();
+    let mut raw = store.watch("row").await.unwrap();
+    let set_age = async |age: std::time::Duration| {
+        let mut s = admin.get_stream("KV_doc_docs").await.unwrap();
+        let mut config = s.info().await.unwrap().config.clone();
+        config.max_age = age;
+        config.duplicate_window = std::time::Duration::from_secs(1);
+        config.allow_message_ttl = true;
+        config.subject_delete_marker_ttl = Some(std::time::Duration::from_secs(600));
+        admin.update_stream(config).await.unwrap();
+    };
+    set_age(std::time::Duration::from_secs(1)).await;
+    let marker = raw.next().await.unwrap().unwrap();
+    assert!(marker.revision > first.0 && marker.value.is_empty());
+    // No age for what follows.
+    set_age(std::time::Duration::ZERO).await;
+    assert_eq!(docs.doc_get(name).await.unwrap(), None);
+    assert!(docs.doc_keys("doc.docs.").await.unwrap().is_empty());
+    let at = hgl_ai_kit::Revision(marker.revision);
+    assert_eq!(docs.doc_get_at(name, at).await.unwrap(), None);
+    let restored = docs.doc_create(name, json!(2)).await.unwrap();
+    let seen = watch.next().await.unwrap().unwrap();
+    assert_eq!((seen.revision, seen.value), (restored, json!(2)));
 }
 
 /// Fails its own check, or not: which of two processes it is.
