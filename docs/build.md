@@ -764,7 +764,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     the job count times `memory_per_job_mib` and the highest of the last ten
     passing peaks for this repository and step on the lane plus
     `step_peak_margin_percent` (default 10%). The history term stops at the
-    enforced step cap. Without either estimate it
+    enforced step cap. On Linux the lane's builder processes on a host share
+    these peaks in `.peaks`, beside the pool's ledger, so a running builder uses
+    what the other measured during a handover (hgl-ai#3149). Without either estimate it
     reserves the step's kill limit, `memcap_gb`. Once it runs, the pool charges
     a step its live cgroup RSS. The growth it still expects is how far the
     reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904).
