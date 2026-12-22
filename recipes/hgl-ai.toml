@@ -2,9 +2,11 @@
 # Linux and macOS only: the binary does not build on Windows (crates/cap is Unix).
 # Import: hgl-ai build recipe import recipes/hgl-ai.toml
 # memcap_gb (hgl-ai#1654): a cap over 1.5 times its step's highest recorded `peak_bytes`
-# is 1.3 times that peak, in GiB rounded up, at least 4 (it is also each process's address
-# space limit). Peaks are from the `build list` records of 2026-12-02 to 2026-12-22.
-# A cap that a recorded run reached is left alone.
+# is 1.3 times that peak, in GiB rounded up, at least 4, unless a step's note says why not.
+# Peaks are from the `build list` records of 2026-12-02 to 2026-12-22. A cap that a
+# recorded run reached is left alone. The cap limits a step's whole tree (Linux scope
+# memory; macOS resident watchdog). Only the Linux fallback without systemd also limits
+# each process's address space, which these peaks do not measure.
 repo = "hgl-ai"
 env = { CARGO_TERM_COLOR = "never" }
 
@@ -229,6 +231,11 @@ paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
 cargo_group = "v3"
 parallel_safe = true
 memcap_gb = 16
+# Linux reserves jobs times this, or the recent peak if larger (#1654). Peaks do not rise
+# with jobs, so it is small: it replaces the full cap on a builder with no history. The
+# budget fits 128 jobs.
+memory_per_job_mib = 48
+job_budget_mib = 6144
 time = "60m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server"]
@@ -264,6 +271,11 @@ cargo_group = "v3"
 parallel_safe = true
 # Highest peak 10.31 GiB of 250 runs (Linux 10.31).
 memcap_gb = 14
+# Linux reserves jobs times this, or the recent peak if larger (#1654). Peaks do not rise
+# with jobs, so it is small: it replaces the full cap on a builder with no history. The
+# budget fits 128 jobs.
+memory_per_job_mib = 48
+job_budget_mib = 6144
 time = "60m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:node", "tool:npm"]
@@ -578,8 +590,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test build_c
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/cap/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-# Highest peak 2.67 GiB of 15 runs (Linux 2.67, macOS 1.14).
-memcap_gb = 4
+# Builds build_cli, which has reached 9.21 GiB; this is 1.3 times that.
+memcap_gb = 12
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -876,8 +888,8 @@ paths = [
     ".github/workflows/ci.yml",
 ]
 parallel_safe = true
-# Highest peak 5.20 GiB of 14 runs (Linux 0.34, macOS 5.20).
-memcap_gb = 7
+# Compiles the gh library tests; cold, that passed 4 and 7 GiB (#1654).
+memcap_gb = 16
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1051,8 +1063,8 @@ run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- li
 platforms = ["linux", "macos"]
 paths = ["crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-# Highest peak 0.51 GiB of 12 runs (Linux 0.37, macOS 0.51).
-memcap_gb = 4
+# Compiles the gh library tests; cold, that passed 4 and 7 GiB (#1654).
+memcap_gb = 16
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1136,8 +1148,8 @@ run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- li
 platforms = ["linux", "macos"]
 paths = ["release.toml", "crates/release/**", "crates/forge/src/forge/git.rs", "crates/forge/src/forge/github/git.rs", "crates/forge/src/forge/version_only.rs", "crates/gh/src/tests/live/bump*.rs", "crates/gh/src/tier.rs", "crates/forge/src/exec.rs", "crates/forge/src/guard.rs", "crates/bus/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 parallel_safe = true
-# Highest peak 1.72 GiB of 8 runs (Linux 1.72, macOS 1.21).
-memcap_gb = 4
+# Compiles the gh library tests; cold, that passed 4 and 7 GiB (#1654).
+memcap_gb = 16
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
@@ -1150,8 +1162,8 @@ run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- fo
 platforms = ["linux"]
 paths = ["crates/forge/src/forge/forgejo.rs", "crates/forge/src/forge/forgejo/**", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/forge/src/forge/private_text.rs", "crates/forge/src/forge/write.rs", "crates/hgl-ai/src/cmd/forge.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/forge/tests/forgejo_live_write/**", "crates/gh/src/thread_resolve.rs", "crates/config/**", "crates/bus/**", "crates/proto/**", "crates/install/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 parallel_safe = true
-# Highest peak 0.59 GiB of 5 runs (Linux 0.59).
-memcap_gb = 4
+# Compiles the gh library tests; cold, that passed 4 and 7 GiB (#1654).
+memcap_gb = 16
 time = "15m"
 parser = "lines"
 needs = ["tool:cargo", "tool:forgejo", "tool:nats-server"]
@@ -1365,8 +1377,8 @@ cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --t
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-# Highest peak 4.35 GiB of 12 runs (Linux 4.35, macOS 2.33).
-memcap_gb = 6
+# Builds build_cli, which has reached 9.21 GiB; this is 1.3 times that.
+memcap_gb = 12
 time = "40m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
@@ -1444,8 +1456,8 @@ paths = [
     ".github/workflows/ci.yml",
 ]
 parallel_safe = true
-# Highest peak 2.58 GiB of 12 runs (Linux 2.58, macOS 1.89).
-memcap_gb = 4
+# Compiles the gh library tests; cold, that passed 4 and 7 GiB (#1654).
+memcap_gb = 16
 time = "30m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
