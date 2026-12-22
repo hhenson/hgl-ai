@@ -3,7 +3,8 @@
 # checks (so even invalid inputs reach the runner) and stub Cargo test tiers.
 set -eu
 root=$(pwd)
-work=$(mktemp -d "${TMPDIR:-/tmp}/v3-proof.XXXXXX")
+# A scratch path containing a double quote must not break generated TOML.
+work=$(mktemp -d "${TMPDIR:-/tmp}/v3-proof.\"XXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/bin" "$work/repo"
 REAL_CARGO=$(command -v cargo)
@@ -67,6 +68,17 @@ first
 first: cargo test --locked
 first: cargo test --locked --features integration
 EXPECTED
+# An identical manifest keeps its inode. A stale one must be replaced.
+runner=target/v3-gate
+ln "$runner/Cargo.toml" "$work/original"
+gate first
+test "$runner/Cargo.toml" -ef "$work/original" || { echo "unchanged manifest replaced"; exit 1; }
+test -z "$(find "$runner" -name 'manifest.*' -print)"
+echo 'invalid manifest' >"$runner/stale"
+mv "$runner/stale" "$runner/Cargo.toml"
+gate first
+cmp "$runner/Cargo.toml" "$work/original"
+
 cat >>"$recipe" <<'TOML'
 [[step]]
 name = "skip"
@@ -151,16 +163,48 @@ bad() {
   test ! -s "$LOG"
 }
 bad 'needs = ["tool:no-such-v3-tool"]' 'missing tool'
+bad 'needs = ["tool:if"]' 'missing tool if'
+
+# Neither a recipe nor a step can supply its own prerequisite.
 mkdir -p units/first/sub/tools
-for tool in if printf; do
-  bad "env.PATH = 'sub/tools'
-needs = ['tool:$tool']" "missing tool $tool"
-done
-touch units/first/sub/tools/example
+cp "$work/bin/cargo" units/first/sub/tools/v3-local
 bad "cwd = 'sub'
 env.PATH = 'tools'
-needs = ['tool:example']" 'missing tool example'
-chmod +x units/first/sub/tools/example
+needs = ['tool:v3-local']" 'missing tool v3-local'
+cat >"$recipe" <<TOML
+$repo_line
+unit = "first"
+env.PATH = "\$HGL_AI_SRC/units/first/sub/tools"
+[[step]]
+name = "visible"
+run = "command -v v3-local"
+[[step]]
+name = "local"
+needs = ["tool:v3-local"]
+run = "true"
+TOML
+(HGL_AI_SRC="$PWD" reject 'missing tool v3-local' first)
+# Relative host entries must not resolve from the unit or step directory.
+(PATH="$PATH:sub/tools:tools" bad "cwd = 'sub'
+needs = ['tool:v3-local']" 'missing tool v3-local')
+
+# Only an earlier recipe value is expanded. The builder inherits the host
+# PATH at launch and uses it separately for the tool check.
+touch "$work/bin/v3-host"
+printf '%s\n' "$repo_line" 'unit = "first"' >"$recipe"
+cat >>"$recipe" <<'TOML'
+env.PATH = "recipe:$PATH"
+[[step]]
+name = "expand"
+env.PATH = "step:${PATH}"
+run = 'test "$PATH" = "step:recipe:\$PATH"'
+[[step]]
+name = "host"
+cwd = "sub"
+env.PATH = "tools"
+needs = ["tool:v3-host"]
+run = 'test "$PATH" = tools && test "${PWD##*/}" = sub'
+TOML
 gate first
 bad 'needs = ["sdk:other"]' 'unsupported prerequisite'
 bad 'on = ["nightly"]' 'no applicable steps'
