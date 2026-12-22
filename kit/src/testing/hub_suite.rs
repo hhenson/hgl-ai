@@ -123,6 +123,7 @@ pub async fn run(f: &dyn Fixture) {
     reads_a_message_at_its_place(f).await;
     keeps_documents_at_revisions(f).await;
     watches_a_document(f).await;
+    Box::pin(ends_a_watch_with_its_bucket(f)).await;
     deletes_only_the_current_revision(f).await;
     refuses_what_the_names_do_not_grant(f).await;
     refuses_what_no_reader_reads(f).await;
@@ -1476,6 +1477,39 @@ pub async fn watches_a_document(f: &dyn Fixture) {
     assert_eq!((got.value, got.revision), (json!(2), r2));
     let rw = hub.doc_create("doc.watch.w", json!("w")).await.unwrap();
     assert_eq!(fresh.next().await.unwrap().unwrap().revision, rw);
+}
+
+/// A bucket made again counts its revisions anew: a watch of the old one ends, also
+/// where the new one is past what it gave, and one begun now gives each from the first.
+pub async fn ends_a_watch_with_its_bucket(f: &dyn Fixture) {
+    let hub = f.connect("watch").await;
+    let (name, other) = ("doc.watch.again", "doc.watch.other");
+    let mut at = hub.doc_create(name, json!(0)).await.unwrap();
+    for n in 1..5 {
+        at = hub.doc_update(name, json!(n), at).await.unwrap();
+    }
+    let mut read = hub.doc_watch(name).await.unwrap();
+    assert_eq!(read.next().await.unwrap().unwrap().revision, at);
+    let mut unread = hub.doc_watch(name).await.unwrap();
+    let mut absent = hub.doc_watch("doc.watch.never").await.unwrap();
+
+    f.remake("KV_doc_watch").await;
+    let mut fresh = hub.doc_watch(name).await.unwrap();
+    let first = hub.doc_create(name, json!("new")).await.unwrap();
+    assert!(first < at);
+    let mut last = hub.doc_create(other, json!(0)).await.unwrap();
+    while last <= at {
+        last = hub.doc_update(other, json!(last.0), last).await.unwrap();
+    }
+    let next = hub.doc_update(name, json!("next"), first).await.unwrap();
+    for old in [&mut read, &mut unread, &mut absent] {
+        let ended = old.next().await.expect("why it ended");
+        assert!(matches!(ended, Err(HubError::Invalid(_))), "{ended:?}");
+        assert!(old.next().await.is_none());
+    }
+    for revision in [first, next] {
+        assert_eq!(fresh.next().await.unwrap().unwrap().revision, revision);
+    }
 }
 
 pub async fn deletes_only_the_current_revision(f: &dyn Fixture) {

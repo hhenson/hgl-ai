@@ -1143,7 +1143,9 @@ pub trait Hub: Send + Sync {
 
     /// The current value, if any, then subsequent writes and deletions. A deletion
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
-    /// A purge may discard unread revisions.
+    /// A purge may discard unread revisions. A bucket that is deleted and made again
+    /// counts its revisions anew, so the watch then ends with an error, whatever they are:
+    /// watch and read the document again.
     async fn doc_watch(&self, name: &str) -> Result<Revisions>;
 
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
@@ -1234,6 +1236,13 @@ fn stream_and_subject(of: &str) -> Result<(String, String)> {
             "{of:?} is not a filter of evt. or of doc.<unit>."
         ))),
     }
+}
+
+/// Why a watch of the document `name` ended with its bucket ([`Hub::doc_watch`]).
+fn bucket_made_again(name: &str) -> HubError {
+    HubError::Invalid(format!(
+        "the watch of {name} ended: its bucket was made again"
+    ))
 }
 
 /// Filters of events only, `evt.` and tokens, `*` for one and `>` for the rest.
