@@ -235,11 +235,9 @@ impl Table {
                     .entry((key.clone(), h.into()))
                     .or_insert(t);
             }
-            if heads
-                .current
-                .get(&key)
-                .is_some_and(|c| c.authoritative && c.sha != h)
-            {
+            // Also before Forge confirms the head: a Ready that moves it has
+            // done so by now, and the fold takes any other head as stale.
+            if heads.current.get(&key).is_some_and(|c| c.sha != h) {
                 return;
             }
         }

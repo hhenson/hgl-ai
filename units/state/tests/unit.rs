@@ -6384,3 +6384,48 @@ async fn an_override_asks_the_service_and_reports_its_one_answer() {
     assert_eq!(ways.value, json!(["rebuild", "skip", "unskip"]));
     assert!(command::ways(&again).is_none());
 }
+
+// Work for PR 18 of demo at one head, which names the task it ran for.
+fn work_at(issue: u64, head: &str) -> Value {
+    let mut v = example("evt.builder.not_run.v1", "no-builder");
+    v["env"]["about"] = json!({"repo":"demo","pr":18,"issue":issue,"head":head});
+    v["body"]["repo"] = json!("demo");
+    v["body"]["head"] = json!(head);
+    v["body"]["id"] = json!(format!("20261219-0900{issue}-aaaaaa"));
+    v
+}
+fn review_at(head: &str) -> Value {
+    let mut v = example("evt.forge.review.v1", "changes-with-text");
+    v["env"]["about"]["head"] = json!(head);
+    v
+}
+async fn has_thread(c: &Ctx, issue: u64) -> bool {
+    let key = format!("doc.state.thread.demo.{issue}");
+    c.hub.doc_get(&key).await.unwrap().is_some()
+}
+
+#[tokio::test]
+async fn work_at_another_head_cannot_claim_a_provisional_pr() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    // A review alone supplies the head, which Forge has yet to confirm.
+    apply(&p, &c, review_at(&a), 1).await;
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, work_at(12, &b), 2).await;
+        let pr = get(&c, "pr.demo.18").await;
+        assert_eq!(pr["head"], a);
+        assert!(pr.get("task").is_none());
+        assert!(!has_thread(&c, 12).await);
+    }
+    // The same head still links, and so does a Ready that moves it.
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, work_at(17, &a), 3).await;
+        assert_eq!(get(&c, "pr.demo.18").await["task"]["issue"], 17);
+        assert_eq!(get(&c, "thread.demo.17").await["reviews"][0]["id"], 45);
+        assert!(!has_thread(&c, 12).await);
+    }
+    apply(&p, &c, ready_for(12, &b), 4).await;
+    let pr = get(&c, "pr.demo.18").await;
+    assert_eq!((&pr["head"], &pr["task"]["issue"]), (&json!(b), &json!(12)));
+}
