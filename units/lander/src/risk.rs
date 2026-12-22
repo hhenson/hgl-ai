@@ -286,26 +286,22 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
     for (id, s) in &subjects {
         let names = &named[id];
         let all = || memory["labels"].as_array().into_iter().flatten();
-        let mut rows = all().filter(|r| identity(r).is_ok_and(|r| r == *id));
-        // An unknown part leaves the floor up, whatever is remembered.
+        // Such a row holds only until the history is known again.
         ensure!(
-            !(known(&s["labels"]) && known(&s["transitions"])) || rows.next().is_none(),
+            !(known(&s["labels"]) && known(&s["transitions"]))
+                || !all().any(|r| r["from"].is_u64() && identity(r).is_ok_and(|r| r == *id)),
             "a label seen on {}#{} is not accounted for",
             id.0,
             id.1
         );
-        let moved = |r: &Value| {
-            let high = r["label"]
-                .as_str()
-                .is_some_and(|l| l.eq_ignore_ascii_case(HIGH));
-            high && identity(r).is_ok_and(|r| names.contains(&r))
+        let high = |r: &Value| {
+            let label = r["label"].as_str().unwrap_or_default();
+            label.eq_ignore_ascii_case(HIGH) && identity(r).is_ok_and(|r| names.contains(&r))
         };
-        let seen = memory["whole"] == false
-            || all().any(moved)
-            || names
-                .iter()
-                .any(|name| now.seen.high.contains(&own_events(name)));
-        found.insert(id.clone(), subject(s, seen)?);
+        let remembered = memory["whole"] == false || all().any(high);
+        let mut events = names.iter().map(own_events);
+        let seen = events.any(|name| now.seen.high.contains(&name));
+        found.insert(id.clone(), subject(s, remembered, seen)?);
     }
     let pr = found[&own].clone();
     let issue = found[&task].clone();
@@ -356,11 +352,12 @@ fn row<'a>(s: &'a Value, label: &str) -> Option<&'a Value> {
     })
 }
 
-/// v2's `risk_high_with_forge`. `seen`: an event or the document's memory may
-/// have shown risk-high here, so an empty history does not clear it. An
-/// unknown history clears nothing, so it leaves the floor up. Unknown labels
-/// can also hide an owner question.
-fn subject(s: &Value, seen: bool) -> Result<LabelHistory> {
+/// v2's `risk_high_with_forge`. `remembered`: risk-high may be in the
+/// document's memory, and a removal on record can be older than that
+/// sighting, so none clears it. `seen`: an event showed it, so an empty
+/// history does not clear it. An unknown history clears nothing either.
+/// Unknown labels can also hide an owner question.
+fn subject(s: &Value, remembered: bool, seen: bool) -> Result<LabelHistory> {
     let id = || format!("{}#{}", s["full_repo"].as_str().unwrap_or("?"), s["number"]);
     let current = names(s).with_context(|| format!("labels of {} unknown", id()))?;
     let mut once = BTreeSet::new();
@@ -373,7 +370,8 @@ fn subject(s: &Value, seen: bool) -> Result<LabelHistory> {
             id()
         );
     }
-    let cleared = known(&s["transitions"])
+    let cleared = !remembered
+        && known(&s["transitions"])
         && match row(s, HIGH) {
             Some(r) => r["action"] == "removed" && r["actor"]["owner"] == true,
             None => !seen,

@@ -202,11 +202,27 @@ fn an_empty_history_does_not_clear_a_remembered_label() {
     doc["seen"] = json!({"labels":[],"whole":false});
     let labels = plain(&doc).unwrap();
     assert!(labels.pr.high && labels.issue.high);
-    // The owner's removal clears it all the same.
-    let mut doc = example("asked-for-a-landing");
-    doc["seen"] = json!({"labels":[],"whole":false});
-    let labels = plain(&doc).unwrap();
-    assert!(labels.pr.high && !labels.closing[0].high);
+    // The owner's removal on record can be older than what did not fit, and
+    // than a sighting that states no record. Other labels hold nothing back.
+    let base = example("asked-for-a-landing");
+    assert!(!plain(&base).unwrap().closing[0].high);
+    let row = |label: &str| json!({"full_repo":"acme/demo","number":41,"label":label});
+    for (seen, high) in [
+        (json!({"labels":[],"whole":false}), true),
+        (json!({"labels":[row("Risk-High")],"whole":true}), true),
+        (json!({"labels":[row("bug")],"whole":true}), false),
+    ] {
+        let mut doc = base.clone();
+        doc["seen"] = seen;
+        let labels = plain(&doc).unwrap();
+        assert_eq!(labels.closing[0].high, high, "{}", doc["seen"]);
+    }
+    for name in [
+        "linked-issue-high-by-a-webhook-after-a-restart",
+        "seen-label-did-not-fit-after-a-restart",
+    ] {
+        assert!(plain(&example(name)).unwrap().closing[0].high, "{name}");
+    }
 }
 
 #[test]
@@ -230,7 +246,7 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
             d["read"]["visit"] = json!({"by":"push","push":70})
         }),
         ("a label seen on acme/demo#41 is not accounted for", |d| {
-            let row = json!({"full_repo":"acme/demo","number":41,"label":"bug"});
+            let row = json!({"full_repo":"acme/demo","number":41,"label":"bug","from":1});
             d["seen"] = json!({"labels":[row],"whole":true});
         }),
         ("risk evidence without the task", |d| {
