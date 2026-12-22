@@ -25,6 +25,8 @@ pub trait Fixture: Send + Sync {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub>;
     /// Store a note under its id without the sender's address checks.
     async fn inject_note(&self, subject: &str, note: &Message);
+    /// Store `bytes` as they are, under no id that the hub knows a repeat by.
+    async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place;
     /// Check the first delivery against the hub before advancing the clock.
     async fn check_request_time(&self, message: &Message);
     /// The clock that the hub's connections wait on.
@@ -65,6 +67,10 @@ impl Fixture for Memory {
         self.hub.inject(subject, note.encode());
     }
 
+    async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
+        self.hub.inject(subject, bytes)
+    }
+
     async fn check_request_time(&self, message: &Message) {
         assert_eq!(message.accepted_at(), Some(self.clock.now()));
     }
@@ -92,6 +98,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(requests_by_host(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
     fetches_a_message_by_id(f).await;
+    reads_a_message_at_its_place(f).await;
     keeps_documents_at_revisions(f).await;
     watches_a_document(f).await;
     deletes_only_the_current_revision(f).await;
@@ -667,6 +674,9 @@ pub async fn keeps_request_intake(f: &dyn Fixture) {
         assert_eq!(m.env.id, id);
         assert_eq!(m.place.stream, crate::hub::memory::REQUESTS);
         f.check_request_time(m).await;
+        // Its stream holds the request now, and still it is not read by place.
+        let refused = asker.read_at(&m.place).await;
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
         first.push(m.clone());
         batch.push(got);
         if id == "intake-c" {
@@ -1000,6 +1010,58 @@ pub async fn fetches_a_message_by_id(f: &dyn Fixture) {
     assert_eq!(got.place, p.place);
     assert_eq!(got.body["n"], 7);
     assert_eq!(hub.fetch("none").await.unwrap(), None);
+}
+
+pub async fn reads_a_message_at_its_place(f: &dyn Fixture) {
+    let hub = f.connect("fetch").await;
+    let one = hub
+        .publish(event("evt.fetch.x", 8).id("at-1"))
+        .await
+        .unwrap();
+    let two = hub
+        .publish(event("evt.fetch.x", 9).id("at-2"))
+        .await
+        .unwrap();
+    for (p, n) in [(&one.place, 8), (&two.place, 9)] {
+        let got = hub.read_at(p).await.unwrap().unwrap();
+        assert_eq!((&got.place, got.body["n"].as_u64()), (p, Some(n)));
+        // The record's own time, whatever time the caller's place carries.
+        let stored = hub.fetch(&got.env.id).await.unwrap().unwrap();
+        assert!(stored.accepted_at().is_some());
+        let bare = Place::new(&p.stream, p.seq);
+        let stale = bare.clone().with_accepted_at(crate::Time::UNIX_EPOCH);
+        for place in [bare, stale] {
+            let got = hub.read_at(&place).await.unwrap().unwrap();
+            assert_eq!(got.accepted_at(), stored.accepted_at());
+        }
+    }
+    // A copy under the first one's id, with another body: each is read at its own place.
+    let first = hub.read_at(&one.place).await.unwrap().unwrap();
+    let mut copy = first.clone();
+    copy.body["n"] = json!(10);
+    let again = f.inject("evt.fetch.x", copy.encode()).await;
+    assert!(again.seq > two.place.seq);
+    let got = hub.read_at(&again).await.unwrap().unwrap();
+    assert_eq!((&got.place, &got.env), (&again, &first.env));
+    assert_eq!(got.body, copy.body);
+    assert_eq!(hub.read_at(&one.place).await.unwrap().unwrap(), first);
+    let note = Draft::new("note.assign", json!({ "n": 11 })).id("at-note");
+    let sent = f.connect("noter").await.send_note("s1", note).await;
+    let sent = sent.unwrap().place;
+    let seat = f.connect("seat-host").await;
+    let got = seat.read_at(&sent).await.unwrap().unwrap();
+    assert_eq!((&got.place, got.env.id.as_str()), (&sent, "at-note"));
+    assert_eq!(got.body, json!({ "n": 11 }));
+    // Nothing to read: a record that is no message, a place past the last, and zero.
+    let unreadable = f.inject("evt.fetch.x", b"not a message".to_vec()).await;
+    let missing = Place::new(&unreadable.stream, unreadable.seq + 1000);
+    let zero = Place::new(&unreadable.stream, 0);
+    for place in [unreadable, missing, zero] {
+        assert_eq!(hub.read_at(&place).await.unwrap(), None, "{place:?}");
+    }
+    let other = Place::new("OTHER", 1);
+    let refused = hub.read_at(&other).await;
+    assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
 }
 
 pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {

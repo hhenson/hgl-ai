@@ -23,6 +23,11 @@ impl Lane {
         self.ssh.as_ref().is_none_or(|s| *s.conn().watch().borrow())
     }
 
+    /// Its `changed` returns when a remote executor is lost or back.
+    pub(crate) fn connection_changes(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.ssh.as_ref().map(|s| s.conn().watch())
+    }
+
     pub(super) fn checks(&self) -> Result<&str> {
         match &self.cfg.remote {
             Some(remote) => remote.checks.as_deref().context("missing remote checks"),

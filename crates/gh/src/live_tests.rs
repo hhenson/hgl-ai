@@ -153,9 +153,21 @@ pub(crate) fn review_registry(
     s: &mut crate::Settings,
     seats: &[&str],
 ) {
+    review_registry_as(h, users, s, seats, None);
+}
+
+/// [`review_registry`] with `fleet.review_controller_user`.
+pub(crate) fn review_registry_as(
+    h: &Hub,
+    users: &hgl_ai_install::users::Registry,
+    s: &mut crate::Settings,
+    seats: &[&str],
+    controller_user: Option<&str>,
+) {
     let mut cfg = hgl_ai_config::Config::new("hub");
     cfg.server = Some(Default::default());
     cfg.fleet.review_coordinator_user = Some("coord".into());
+    cfg.fleet.review_controller_user = controller_user.map(Into::into);
     cfg.paths.data_dir = h.inner.dir().display().to_string();
     cfg.fleet.bridge_hosts.insert(
         "review".into(),
