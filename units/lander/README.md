@@ -80,9 +80,13 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   record validation, revision checks and the outstanding push obligation.
   Dispatch checks the same evidence before and after the fenced save.
   After object transfer, recheck owner thread revisions and keys, retained
-  rules, every work revision and the landing file. A replacement write
-  invalidates a pass even before its event arrives. Refresh the lease
-  and compare the EVT tail immediately before acceptance.
+  rules, every work revision and the landing file. Then refresh the lease,
+  read the EVT tail, and read every one of those revisions once more.
+  The last EVT read is the fixture's evidence snapshot: a replacement
+  or freeze written before it, or while it runs, rejects acceptance even
+  without its event. The freeze time, the landing file and then the lease
+  deadline are checked, with no further await, before submission.
+  Recovery and retry first require the saved primary identity.
   Recovery publishes the original review and task (#2607) with v2's
   merge event ID before settling the queue. A conflicting event blocks
   settlement.
@@ -128,7 +132,13 @@ both refs before the next holder reconciles the missed push.
   original SHA still changes the visit. The fixture supplies these changes
   explicitly. Live tracking, cross-repository enforcement and any shared
   binding or visit contract with #2392 remain open. Hub reads and the Git
-  transaction remain separate.
+  transaction remain separate, so a write after the evidence snapshot can
+  still precede the commit. Live use requires the receiver to serialize
+  invalidations of work, original producers, rules and freezes, owner
+  thread membership and revisions, protected settings and EVT coverage
+  with the conditional main and mark commit (#2962). It must also supply a
+  primary identity that survives reconnect and restart and that a copy
+  cannot inherit. The fixture assigns one to each disposable repository.
 - Accepted IDs accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot
