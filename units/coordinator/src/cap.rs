@@ -1,6 +1,6 @@
 //! Admission from routing/cap.rs and its pending reservations. The bridge owns
 //! binding history. Only the repository cap looks at open work in state.
-use crate::{Binding, Complexity, Pool, Worker};
+use crate::{Binding, Complexity, Pool, Risk, Worker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,6 +24,9 @@ pub struct Work {
     // A control seat only takes a task slot by an explicit assignment.
     pub control: Option<String>,
     pub class: Option<Complexity>,
+    // Absent in rows from before #3470, until the task's labels change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<Risk>,
     #[serde(default)]
     pub labels_at: u64,
     pub writers: BTreeSet<String>,

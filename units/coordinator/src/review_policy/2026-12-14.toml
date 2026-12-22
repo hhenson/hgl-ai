@@ -17,6 +17,7 @@ when = { authors_within = ["gpt"], class = ["complex", "unknown"] }
     [[rule.path.stage]]
     id = "first"
     reviewer = "neon"
+    writer_family_counts = true
     proof = ["sender", "key", "bridge"]
     seat_not_in = ["contributors"]
     main = "current"
@@ -26,6 +27,7 @@ when = { authors_within = ["gpt"], class = ["complex", "unknown"] }
     [[rule.path.stage]]
     id = "first"
     reviewer = "sol"
+    writer_family_counts = true
     proof = ["sender", "key", "bridge"]
     seat_not_in = ["contributors"]
     main = "current"
@@ -33,6 +35,7 @@ when = { authors_within = ["gpt"], class = ["complex", "unknown"] }
     [[rule.path.stage]]
     id = "final"
     reviewer = "astra-high"
+    writer_family_counts = true
     proof = ["sender", "key", "bridge"]
     after = ["first"]
     seat_not_in = ["contributors", "stage:first"]
@@ -47,6 +50,7 @@ when = { authors_within = ["gpt"] }
     [[rule.path.stage]]
     id = "first"
     reviewer = { model = ["gemini-*-neon*", "gpt-*-sol"] }
+    writer_family_counts = true
     proof = ["sender", "key", "bridge"]
     seat_not_in = ["contributors"]
     main = "current"

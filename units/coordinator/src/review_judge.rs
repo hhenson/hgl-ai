@@ -214,6 +214,24 @@ pub fn judge(
     judged(revision, Outcome::NoRule(misses))
 }
 
+/// The rules that can apply to the change: the first that matches, and each before it
+/// that an unknown fact leaves open. Empty if none can.
+pub(crate) fn possible<'p>(policy: &'p Policy, change: &Change, tuning: &Tuning) -> Vec<&'p Rule> {
+    let change = Normal::of(change, &[], tuning);
+    let mut found = Vec::new();
+    for rule in &policy.rule {
+        match when(&rule.when, &change) {
+            When3::False(_) => {}
+            When3::Unknown { .. } => found.push(rule),
+            When3::True => {
+                found.push(rule);
+                return found;
+            }
+        }
+    }
+    found
+}
+
 /// The change's facts as the conditions read them: an empty author or contributor list
 /// is unknown, and receipts with findings move the newest finding.
 struct Normal<'a> {
@@ -750,6 +768,15 @@ impl<'a> Search<'a> {
                     return Some(format!("family {} is among {e}", value(family, t)));
                 }
                 Err(why) => return Some(unknown(&e.to_string(), why, t)),
+            }
+        }
+        if !stage.writer_family_counts {
+            match self.change.authors.known() {
+                Ok(a) if a.contains(&r.family) => {
+                    return Some(format!("family {} wrote the change", value(&r.family, t)));
+                }
+                Ok(_) => {}
+                Err(why) => return Some(unknown("authors", why, t)),
             }
         }
         for e in &stage.seat_not_in {
