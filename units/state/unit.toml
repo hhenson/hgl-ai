@@ -16,6 +16,7 @@ consumes = [
   "evt.bridge.seat.v1",
   "evt.bridge.turn.v2",
   "evt.builder.built.v1",
+  "evt.builder.built.v2",
   "evt.builder.not_run.v1",
   "evt.builder.progress.v1",
   "evt.coordinator.decision.v2",

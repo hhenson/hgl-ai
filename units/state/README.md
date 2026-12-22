@@ -28,6 +28,33 @@ as split in hgl-ai#2391. All paths below are relative to the v2 source tree.
 - The event projector, unit history, timeline and editable thread are new.
   The kit owns transport and conditional writes. The contracts supply wire types.
 
+For #2669 the same port keeps the table and pipeline tests. No tests were
+omitted from #2391. Typed requester and ask matching has no v2 source.
+State reads both built majors. A name selects a control seat. Worker and
+topic results use the kit's seat parts. Only the request envelope ID
+correlates a result with its ask, within that seat and task.
+
+The seat document shows one wait. The newest outstanding retry takes
+precedence, followed by the current bridge wait and then a test handoff.
+Replay retains the other asks. A release verdict ends its test wait.
+Recovery can publish an older start late. State compares distinct stored
+start stamps from one tester first, then matching run starts in EVT order.
+A newer active verdict settles an earlier stop even while publication of
+the verdict replaced by the stopped attempt is pending.
+Tester omits the retry link on `again`. If the starts cannot distinguish
+the runs, state favors the unlinked stop over a fresh stop, then uses EVT
+order for stops of the same kind.
+
+Named and custom tests need a matching admitted test note. After a fresh
+build, the ask alone is ambiguous. State joins the tester's `test-<run>`
+note ID to the run start and keeps the wait without matching build evidence.
+When a topic admits a test delivered to its control inbox, the run's
+asker selects the requester. Settling a control wait this way requires
+the same task, ask and build. Typed topic waits remain independent.
+A helper's done does not deliver the report to its requester. A topic
+can answer a legacy control ask when the report's bridge delivery proves
+the original inbox and the admission identifies that exact ask.
+
 ## Recovery and limits
 
 The single writer indexes accepted events under private

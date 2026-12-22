@@ -112,7 +112,7 @@ impl Heads {
     // Discovery and publication must see the same replacements in EVT
     // order. A replacement can identify its work without naming a PR.
     fn record_replacement(&mut self, e: &Event) -> Option<&[Value]> {
-        if !is_result(e) || !e.b["replaces"].is_string() {
+        if !is_result(e.kind) || !e.b["replaces"].is_string() {
             return None;
         }
         let ids = self.replaced.entry(e.repo()?.into()).or_default();
@@ -124,7 +124,7 @@ impl Heads {
     }
 
     fn obsolete(&self, e: &Event, repo: &str) -> bool {
-        is_result(e)
+        is_result(e.kind)
             && self
                 .replaced
                 .get(repo)
@@ -636,9 +636,9 @@ impl Table {
         historical.or(task)
     }
 }
-fn is_result(e: &Event) -> bool {
+pub(super) fn is_result(kind: &str) -> bool {
     matches!(
-        e.kind,
+        kind,
         "evt.builder.built" | "evt.builder.not_run" | "evt.tester.verdict" | "evt.tester.not_run"
     )
 }

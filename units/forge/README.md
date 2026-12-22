@@ -58,13 +58,20 @@ and root-only reads are outside this slice.
 
 Only the holder of the `doc.forge.binding.*` claim can POST. After taking
 the claim by revision, it checks the issue, base and branch again. A
-failed check restores the unsent state by revision so another Ready can
-try. Once the POST starts the claim stays spent. The adaptor saves any
-returned number before the next read. After a lost reply or restart, the
-adaptor reconciles by branch, writer, marker, any saved number and current
-PR fields. An empty list cannot rule out an in-flight write. A crash after
-claiming but before sending therefore needs operator investigation and
-proof of non-creation before the claim can be reset. Keep the marker until
+failed check, a pre-send failure or a definite rejection restores the
+unsent state at that claim revision. Connection failures and HTTP 421,
+425 or 429 defer the Ready for retry. A permanent rejection such as 403
+or 422 records the refused Ready ID in the same reset. A replay after
+a failed acknowledgement or queue advance cannot retry it. A corrected
+Ready with a new ID can still create the PR.
+
+Uncertain outcomes keep the claim spent, including malformed success
+replies and server or gateway failures that may follow creation.
+The adaptor saves any returned number before the next read. After a lost
+reply or restart, it reconciles by branch, writer, marker, any saved
+number and current PR fields. An empty list cannot rule out an in-flight
+write. A crash before sending or before recording a rejection requires
+operator proof of non-creation to reset the claim. Keep the marker until
 the binding is confirmed. Never reuse a task branch. A push updates
 the PR on the forge. Each subsequent Ready rechecks the association
 and comparison. A stamped PR must agree. Branchless Ready can refresh

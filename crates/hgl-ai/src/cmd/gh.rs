@@ -1590,16 +1590,21 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             };
             let mut out = hgl_ai_output::stdout();
             if dry_run {
-                coord::run(&ReadOnly(gh), &s, None, &o, &mut out)
+                Box::pin(coord::run(&ReadOnly(gh), &s, None, &o, &mut out))
                     .await
                     .map_err(lift)?;
             } else {
                 let bus = Bus::connect(&cfg).await?;
                 let judgement = super::precheck::judgement::Coordinator::new(&cfg)?;
-                let round =
-                    coord::run_with_hook(&gh, &s, Some(&bus), &o, &mut out, &judgement, || {
-                        coordinator_train_round(ctx, &cfg, &s, &gh, &bus)
-                    });
+                let round = Box::pin(coord::run_with_hook(
+                    &gh,
+                    &s,
+                    Some(&bus),
+                    &o,
+                    &mut out,
+                    &judgement,
+                    || coordinator_train_round(ctx, &cfg, &s, &gh, &bus),
+                ));
                 if once {
                     round.await.map_err(lift)?;
                     judgement.shadow_pass(&gh, &bus, &s).await?;
