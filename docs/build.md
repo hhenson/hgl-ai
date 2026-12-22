@@ -1166,7 +1166,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     the build id, its label and `r<rev>@<delivery>` before the final `run.<id>`.
     The delivery is the build request’s JetStream sequence. After a handoff, the gate and
     builder check it before accepting a verdict or skipping a build. On `pass` and `fail`, `tree=<40 hex>` follows the recipe and
-    delivery when the builder recorded the prepared checkout’s root tree. The gate and
+    delivery when the builder recorded the prepared checkout’s root tree, and
+    `base-tree=<40 hex>` follows the scopes when it recorded the root tree of `<main>`. The gate and
     `build gate` prefer a final verdict in the new bucket, then a final legacy verdict.
     Otherwise they use the newest matching non-final copy by the hub's write time.
     Provision the new bucket and updated hub permissions before deploying these readers
@@ -1196,6 +1197,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     under the current recipe whose `tree=` matches, before asking a build. The value
     must sit in its own key; a `fail` of that tree refuses reuse. A car built on its
     proposed main so survives the landings ahead of it; a changed tree builds again.
+    - A step that sets `HGL_AI_REQUIRES_BASE` ties a pass to its base commit. With
+      `HGL_AI_BASE_COMPARISON = "tree"` as well, the pass also counts on another base
+      commit of the same root tree (hgl-ai#2932). Every such step that applies to the
+      platform must opt in. It then promises to read the base's content only, never its
+      commit ID, message, date or ancestry; `git merge-base HEAD <base>` is the base
+      itself in a prepared checkout. The builder's `completion.<delivery>` must prove the
+      verdict, its `tree=` and its `base-tree=`; anything absent or different builds again.
+      hgl-ai's `v3` steps read ancestry and do not opt in, so an hgl-ai pass still holds
+      for its base commit only.
+    - A Land citation covers a required verdict only with a pass of the active recipe. On
+      another base it covers one only where the gate would reuse it: this pull request's
+      ordinary verdict, with the same veto. The check confirms each covering pass again
+      at its end, and refuses if the recipe changed.
   - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
     repository, head, main, current recipe revision and platform. Concurrent requests
     attach to one build ID. Recovery resumes an interrupted dispatch with that ID.

@@ -165,6 +165,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         head: meta.head.clone(),
         base: meta.base.clone(),
         base_sha: meta.base_sha.clone(),
+        base_tree: None,
         dirty: meta.dirty || meta.worktree,
         host: meta.host.clone(),
         platform: exec.platform(),
@@ -659,6 +660,26 @@ fn verify_input(
     }
 }
 
+/// Root tree of the prepared base (hgl-ai#2932). HEAD descends from that commit, so a step's
+/// merge base with it is the commit itself, and a comparison reads this tree. `None` where
+/// Git cannot say: the pass then counts on this base commit only.
+fn base_tree(exec: &dyn Executor, ws: &Workspace) -> Option<String> {
+    let base = ws.base_sha.as_deref()?;
+    hgl_ai_proto::check_head(base).ok()?;
+    let args = [
+        "--no-replace-objects",
+        "show",
+        "-s",
+        "--no-show-signature",
+        "--format=%H %T",
+        base,
+        "--",
+    ];
+    let out = exec.git(&ws.src, &args).ok().filter(|out| out.ok)?;
+    let (sha, tree) = checkout_ids(&out.stdout)?;
+    (sha == base).then(|| tree.to_owned())
+}
+
 pub fn drive(
     exec: &dyn Executor,
     ws: &Workspace,
@@ -762,6 +783,9 @@ pub(crate) fn drive_started<const WIDTH: usize>(
         // The caller's mutable edits have no verified root tree.
         if meta.builder_job || !meta.dirty {
             s.tree = Some(tree.to_owned());
+        }
+        if meta.builder_job {
+            s.base_tree = base_tree(exec, ws);
         }
     }
     // hgl-ai#887: a local recipe is selected by repository, but the checkout is the

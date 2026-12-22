@@ -104,6 +104,11 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         if args.first() == Some(&"show") {
             return answer(0, format!("{} {}\n", "a".repeat(40), "c".repeat(40)));
         }
+        // The prepared base's root tree (hgl-ai#2932).
+        let base = "b".repeat(40);
+        if args.contains(&"show") && args.contains(&base.as_str()) {
+            return answer(0, format!("{base} {}\n", "d".repeat(40)));
+        }
         // A pull request comparison (BUILD-15): HEAD descends from the base and differs.
         if args.contains(&"rev-parse") {
             return answer(0, format!("{}\n", "b".repeat(40)));
@@ -568,6 +573,10 @@ fn projected_gate_steps_compare_against_the_prepared_base() {
         &mut |_| {},
     );
     assert_eq!(statuses(&done.summary), [StepStatus::Pass; 3]);
+    // The verdict names both trees that those comparisons read (hgl-ai#2932).
+    let verdict = hgl_ai_proto::build::VerdictValue::of(&done.summary).unwrap();
+    assert_eq!(verdict.tree, Some("c".repeat(40)));
+    assert_eq!(verdict.base_tree, Some("d".repeat(40)));
 }
 
 #[test]
