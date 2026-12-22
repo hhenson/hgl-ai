@@ -40,19 +40,79 @@ pub(super) struct Decision {
     pub unit: GateUnit,
     passes: Vec<DispatchPass>,
     settings: String,
-    pub questions: Questions,
+    questions: Questions,
+}
+
+async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<Judgement> {
+    let policy = PolicyDoc::read(hub).await;
+    let review = facts.require_review(judge(
+        policy.as_ref().map_err(String::as_str),
+        &facts.change,
+        &facts.receipts,
+    ))?;
+    let rules = policy.map_err(anyhow::Error::msg)?;
+    ensure!(
+        !rules.frozen(facts.target.repo, hub.clock().now()),
+        "repository frozen at rules r{}",
+        rules.revision()
+    );
+    Ok(review)
+}
+
+impl Decision {
+    async fn verify_work(&self, hub: &dyn Hub) -> Result<()> {
+        for pass in &self.passes {
+            for (key, revision) in &pass.records {
+                ensure!(
+                    hub.doc_get(key)
+                        .await?
+                        .is_some_and(|d| d.revision == *revision),
+                    "work changed during gate"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_rules(&self, hub: &dyn Hub, facts: &Checked<'_>) -> Result<()> {
+        let current = assess(hub, facts).await?;
+        ensure!(
+            current == self.review,
+            "rules changed during gate ({current})"
+        );
+        Ok(())
+    }
+
+    // A replacement takes effect on the document write, even if its
+    // publisher stops before emitting an event. Revisit every dependency
+    // of each pass, including the producers behind restatements.
+    pub(super) async fn before_acceptance(
+        &self,
+        hub: &dyn Hub,
+        facts: &Checked<'_>,
+        settings: &Path,
+    ) -> Result<()> {
+        self.questions.verify(hub).await?;
+        self.verify_rules(hub, facts).await?;
+        self.verify_work(hub).await?;
+        ensure!(
+            self.settings == std::fs::read_to_string(settings)?,
+            "landing settings changed"
+        );
+        Ok(())
+    }
 }
 
 impl Gate<'_> {
-    pub(super) async fn check(
+    pub(super) async fn check<'a>(
         &self,
         hub: &dyn Hub,
         remote: &Remotes,
-        ask: &LandAsk,
-        staged: &Staged,
+        ask: &'a LandAsk,
+        staged: &'a Staged,
         mark: &str,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
-    ) -> Result<Decision> {
+    ) -> Result<(Decision, Checked<'a>)> {
         ensure!(
             ask.pr == staged.pr && ask.head == staged.head,
             "queue target changed"
@@ -125,22 +185,7 @@ impl Gate<'_> {
                     .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
             },
         );
-        let assess = async || {
-            let policy = PolicyDoc::read(hub).await;
-            let review = facts.require_review(judge(
-                policy.as_ref().map_err(String::as_str),
-                &facts.change,
-                &facts.receipts,
-            ))?;
-            let rules = policy.map_err(anyhow::Error::msg)?;
-            ensure!(
-                !rules.frozen(target.repo, hub.clock().now()),
-                "repository frozen at rules r{}",
-                rules.revision()
-            );
-            Ok::<_, anyhow::Error>(review)
-        };
-        let review = assess().await?;
+        let review = assess(hub, &facts).await?;
 
         let row = &file["github"]["gate"][&ask.repo]["units"][self.unit];
         let platforms: Vec<String> = serde_json::from_value(row["verdicts"].clone())?;
@@ -214,19 +259,7 @@ impl Gate<'_> {
             settings == std::fs::read_to_string(self.settings)?,
             "landing settings changed"
         );
-        for pass in &passes {
-            for (key, revision) in &pass.records {
-                ensure!(
-                    hub.doc_get(key)
-                        .await?
-                        .is_some_and(|d| d.revision == *revision),
-                    "work changed during gate"
-                );
-            }
-        }
-        let current = assess().await?;
-        ensure!(current == review, "rules changed during gate ({current})");
-        Ok(Decision {
+        let decision = Decision {
             review,
             unit: GateUnit {
                 unit: self.unit.into(),
@@ -235,7 +268,10 @@ impl Gate<'_> {
             passes,
             settings,
             questions,
-        })
+        };
+        decision.verify_work(hub).await?;
+        decision.verify_rules(hub, &facts).await?;
+        Ok((decision, facts))
     }
 }
 
@@ -244,10 +280,10 @@ impl Gate<'_> {
 const PREFIX: &str = "doc.owner.thread.";
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Questions(BTreeMap<String, hgl_ai_kit::hub::Revision>);
+struct Questions(BTreeMap<String, hgl_ai_kit::hub::Revision>);
 
 impl Questions {
-    pub(super) async fn verify(&self, hub: &dyn Hub) -> Result<()> {
+    async fn verify(&self, hub: &dyn Hub) -> Result<()> {
         for (key, revision) in &self.0 {
             ensure!(
                 hub.doc_get(key)

@@ -260,7 +260,7 @@ impl Journal {
         let mut queue = self.queue.clone();
         let ask = queue.asks().first().context("empty queue")?.clone();
         queue.begin(&ask)?;
-        let decision = gate
+        let (decision, _) = gate
             .check(
                 self.hub.as_ref(),
                 remote,
@@ -289,7 +289,7 @@ impl Journal {
         remote.receiver(record.staged.pr)?;
         self.save(queue, Some(record.clone())).await?;
         self.refresh().await?;
-        let current = gate
+        let (current, facts) = gate
             .check(
                 self.hub.as_ref(),
                 remote,
@@ -302,7 +302,9 @@ impl Journal {
         ensure!(current == decision, "landing decision changed");
         remote
             .accept(&record.staged, &record.mark, async || {
-                current.questions.verify(self.hub.as_ref()).await?;
+                current
+                    .before_acceptance(self.hub.as_ref(), &facts, gate.settings)
+                    .await?;
                 self.refresh().await?;
                 crate::tier::require_current(gate.events, current_evt().await?)
             })

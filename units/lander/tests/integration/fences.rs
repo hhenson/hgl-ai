@@ -216,6 +216,91 @@ async fn replacing_one_open_question_with_another_cannot_clear_the_gate() -> Res
     scan_race(true).await
 }
 
+#[tokio::test]
+async fn changes_during_the_post_save_rules_read_block_acceptance_without_an_event() -> Result<()> {
+    #[derive(Clone, Copy)]
+    enum Write {
+        Replace(&'static str, &'static str, &'static str),
+        Freeze,
+        Settings,
+    }
+    let build = Write::Replace(
+        "builder",
+        "doc.builder.build.20261220-070100-ab0005",
+        "20261220-070100-ab0007",
+    );
+    let run = Write::Replace(
+        "tester",
+        "doc.tester.run.20261220-070200-cd0005",
+        "20261220-070200-cd0007",
+    );
+    for (write, reuse, why) in [
+        (build, false, "work changed during gate"),
+        (run, false, "work changed during gate"),
+        (build, true, "work changed during gate"),
+        (run, true, "work changed during gate"),
+        (Write::Freeze, false, "repository frozen at rules r"),
+        (Write::Settings, false, "landing settings changed"),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let r = Rig::new().await?;
+        let (mut journal, mut peers) = ready(&hub, &r).await?;
+        if reuse {
+            restate(&hub, &mut peers).await?;
+        }
+        let first = std::cell::Cell::new(true);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let send = std::cell::RefCell::new(Some(tx));
+        let position = async || {
+            if !first.replace(false)
+                && let Some(tx) = send.borrow_mut().take()
+            {
+                assert!(tx.send(hub.gate("get:doc.rules.rules")).is_ok());
+            }
+            Ok(peers.events.len() as u64)
+        };
+        let gate = peers.gate();
+        let dispatch =
+            journal.dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
+        let replace = async {
+            // The gate has already compared the work revisions. Stop the
+            // producer after its first replacement write, before any EVT.
+            let held = rx.await.unwrap();
+            held.reached().await;
+            match write {
+                Write::Replace(owner, key, replacement) => {
+                    let h = hub.connect(owner);
+                    let mut doc = h.doc_get(key).await.unwrap().unwrap();
+                    doc.value["replaced"] = json!({"by":replacement});
+                    h.doc_update(key, doc.value, doc.revision).await.unwrap();
+                }
+                Write::Freeze => {
+                    let h = hub.connect("rules");
+                    let key = "doc.rules.rules";
+                    let rev = h.doc_get(key).await.unwrap().unwrap().revision;
+                    h.doc_update(key, frozen_rules().unwrap(), rev)
+                        .await
+                        .unwrap();
+                }
+                Write::Settings => std::fs::write(peers.settings.path(), "").unwrap(),
+            }
+            held.open();
+        };
+        let err = {
+            tokio::pin!(dispatch);
+            tokio::select! {
+                result = &mut dispatch => panic!("ended before rules read {result:?}"),
+                () = replace => dispatch.await.unwrap_err(),
+            }
+        };
+        assert!(err.to_string().contains(why), "{err}");
+        let id = journal.record().unwrap().landed_id();
+        missed(&mut journal, &r).await?;
+        assert!(hub.connect("lander").fetch(&id).await?.is_none());
+    }
+    Ok(())
+}
+
 async fn scan_race(replace: bool) -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let r = Rig::new().await?;

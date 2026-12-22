@@ -79,8 +79,10 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/land/service/record.rs` and `crates/gh/src/landing.rs` supply
   record validation, revision checks and the outstanding push obligation.
   Dispatch checks the same evidence before and after the fenced save.
-  Check owner thread revisions and the complete key set again before
-  refreshing the lease. Compare the EVT tail after that refresh.
+  After object transfer, recheck owner thread revisions and keys, retained
+  rules, every work revision and the landing file. A replacement write
+  invalidates a pass even before its event arrives. Refresh the lease
+  and compare the EVT tail immediately before acceptance.
   Recovery publishes the original review and task (#2607) with v2's
   merge event ID before settling the queue. A conflicting event blocks
   settlement.

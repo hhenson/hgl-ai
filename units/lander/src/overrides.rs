@@ -65,8 +65,8 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
     );
     let ov: Override = serde_json::from_value(body.clone())
         .map_err(|_| anyhow::anyhow!("expected an override with a reason"))?;
-    ov.check()
-        .map_err(|why| anyhow::Error::msg(single_line(&why, 512)))?;
+    // Item::check can include Debug-escaped request values in its error.
+    ensure!(ov.check().is_ok(), "invalid override request");
     ensure!(!ov.reason.trim().is_empty(), "override requires a reason");
     match ov.way.as_str() {
         "merge" | "drop" => {

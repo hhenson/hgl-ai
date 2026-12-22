@@ -30,25 +30,21 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
         ),
     )?;
     let program = program()?;
-    let invalid = Command::new(&program)
-        .args([
-            "--json",
-            "override",
-            "merge",
-            "demo#34",
-            "token=example",
-            "--reason",
-            "test",
-        ])
-        .output()?;
-    assert!(!invalid.status.success());
-    let diagnostic: Value = serde_json::from_slice(&invalid.stdout)?;
-    let error = diagnostic["error"].as_str().unwrap();
-    assert!(error.contains("[redacted]") && !error.contains("example") && error.len() <= 512);
-    assert_eq!(
-        String::from_utf8(invalid.stderr)?.trim(),
-        format!("lander: {error}")
-    );
+    for head in ["token=example", r#"token="example""#, "token='example'"] {
+        let invalid = Command::new(&program)
+            .args([
+                "--json", "override", "merge", "demo#34", head, "--reason", "test",
+            ])
+            .output()?;
+        assert!(!invalid.status.success());
+        let diagnostic: Value = serde_json::from_slice(&invalid.stdout)?;
+        let error = diagnostic["error"].as_str().unwrap();
+        assert_eq!(diagnostic, json!({"error":"invalid override request"}));
+        assert_eq!(
+            String::from_utf8(invalid.stderr)?.trim(),
+            format!("lander: {error}")
+        );
+    }
     assert_eq!(
         run_ways(&program)?,
         json!(["merge", "drop", "skip", "unskip"])
