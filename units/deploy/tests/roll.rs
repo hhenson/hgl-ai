@@ -105,6 +105,24 @@ impl Fleet {
     async fn seed(&self) {
         self.seed_with_package("builder", None).await;
     }
+    async fn seed_builder(&self) {
+        self.seed_platforms("builder", None, &["linux-x86_64"], false)
+            .await;
+    }
+
+    // Keep unrelated, eligible units available for a later step of a story.
+    async fn pin(&self, units: &[&str]) {
+        let h = self.hub("rules");
+        let d = h.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = json!({"pins":{}});
+        for unit in units {
+            rules["pins"][unit] =
+                json!({"version":OLD, "reason":"hold", "by":"operator", "at":BOOT});
+        }
+        self.check("doc.rules.v2", &rules);
+        h.doc_update(RULES, rules, d.revision).await.unwrap();
+    }
+
     fn builder_platforms(&self, platforms: &[&str]) {
         std::fs::write(
             self.opts.manifests.join(MAIN).join("builder/unit.toml"),
@@ -448,6 +466,7 @@ struct Fake {
     replace: Option<(Arc<dyn Hub>, String)>,
     remove_manifest: Option<PathBuf>,
     broken: bool,
+    stage: Option<tokio::sync::Barrier>,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
     unavailable: Mutex<(usize, bool)>,
@@ -467,6 +486,7 @@ impl Fake {
             replace: None,
             remove_manifest: None,
             broken: false,
+            stage: None,
             stop: None,
             busy: false,
             unavailable: Mutex::new((0, false)),
@@ -492,6 +512,10 @@ impl Helper for Fake {
     }
     async fn check(&self, _: &dyn Hub, _: &Value, main: &Image, base: &Image) -> Result<()> {
         self.log("check");
+        if let Some(stage) = &self.stage {
+            stage.wait().await;
+            stage.wait().await;
+        }
         if let Some((hub, key)) = &self.replace {
             replace(hub.as_ref(), key).await;
         }
@@ -618,6 +642,7 @@ async fn only_fresh_main_and_a_matching_ticket_install() {
 // omitting only the service heartbeat. No result events follow the restore.
 async fn restore_pre_upgrade(f: &Fleet, pending_retry: bool) {
     f.seed().await;
+    f.pin(&["deploy"]).await;
     let mut old: Value = serde_json::from_str(include_str!("fixtures/pre-upgrade.json")).unwrap();
     old["seq"] = json!(f.tick().await.seq);
     if pending_retry {
@@ -827,6 +852,7 @@ async fn dependent_recovery_on_jetstream() {
             }])),
         )
         .await;
+        f.pin(&["deploy", "tester"]).await;
         replace(f.hub("builder"), &format!("doc.builder.build.{BUILD}")).await;
         assert_eq!(f.tick().await.retries[BUILD], "builder");
         let (_, retry) = tokio::join!(
@@ -839,6 +865,7 @@ async fn dependent_recovery_on_jetstream() {
         f.result(pass).await;
         assert_eq!(f.tick().await.waiting[PACKAGE], BUILD);
         f.recover("builder", PACKAGE, None).await;
+        f.pin(&[]).await;
         let p = f.tick().await;
         assert_eq!(
             p.release.units["release"].builds["linux-x86_64"],
@@ -920,7 +947,7 @@ async fn run_replaced_after_staging_cancels_install() {
 #[tokio::test(start_paused = true)]
 async fn build_replaced_after_staging_cancels_install() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     let p = f.tick().await;
     let mut local = Fake::new(false);
     local.replace = Some((
@@ -950,7 +977,7 @@ async fn build_replaced_after_staging_cancels_install() {
 #[tokio::test(start_paused = true)]
 async fn replaced_release_run_prevents_an_order() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
     let p = f.tick().await;
     assert!(p.blocked.unwrap().contains(RUN));
@@ -961,6 +988,133 @@ async fn replaced_release_run_prevents_an_order() {
     );
     assert_eq!(m.body["id"], RUN);
     running.stop().await.unwrap();
+}
+
+async fn land_during_roll(f: &Fleet, unit: &str) {
+    let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
+    landed["body"]["units"][0] = json!({"unit":unit,"platforms":["linux-x86_64"]});
+    let seq = f
+        .hub("lander")
+        .publish(
+            Draft::new("evt.lander.landed", landed["body"].clone())
+                .about(serde_json::from_value(landed["env"]["about"].clone()).unwrap()),
+        )
+        .await
+        .unwrap()
+        .place
+        .seq;
+    assert!(f.tick().await.seq > seq);
+}
+
+async fn during_staging(
+    f: &Fleet,
+    p: &Plan,
+    change: impl Future<Output = ()>,
+) -> Vec<&'static str> {
+    let mut local = Fake::new(false);
+    local.stage = Some(tokio::sync::Barrier::new(2));
+    let stage = local.stage.as_ref().unwrap();
+    let apply = f.apply(p, &local);
+    tokio::pin!(apply);
+    tokio::select! {
+        result = &mut apply => panic!("never staged: {result:?}"),
+        _ = stage.wait() => {}
+    }
+    change.await;
+    stage.wait().await;
+    apply.await.unwrap();
+    local.calls.lock().unwrap().clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_roll_rechecks_only_the_reserved_unit_during_staging() {
+    for unit in ["deploy", "builder"] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let p = f.tick().await;
+        assert_eq!(p.flight.as_ref().unwrap().op().unit, "builder");
+        let calls = during_staging(&f, &p, land_during_roll(&f, unit)).await;
+        let report = f.report().await;
+        let record = &report["units"]["builder"];
+        if unit == "deploy" {
+            assert_eq!(calls, ["check", "install", "health"]);
+            assert_eq!(record["build"], BUILD);
+        } else {
+            assert_eq!(calls, ["check"]);
+            assert_eq!(record["build"], BASE);
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_reservation_or_new_passing_run_cancels_the_staged_order() {
+    for change_flight in [true, false] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let p = f.tick().await;
+        let calls = during_staging(&f, &p, async {
+            if change_flight {
+                let h = f.hub("deploy");
+                let (mut active, rev) = Plan::load(h).await.unwrap();
+                active.flight.as_mut().unwrap().prior_build = DEPLOY_BUILD.into();
+                active.save(h, rev).await.unwrap();
+            } else {
+                let mut pass = f.work("tester", "run", RUN).await;
+                pass["id"] = json!(FRESH_RUN);
+                f.result(pass).await;
+                assert_eq!(f.tick().await.runs[BUILD], FRESH_RUN);
+            }
+        })
+        .await;
+        assert_eq!(calls, ["check"]);
+        let report = f.report().await;
+        let record = &report["units"]["builder"];
+        assert_eq!(record["build"], BASE);
+        assert_eq!(
+            record["reason"],
+            if change_flight {
+                "lost reservation"
+            } else {
+                "release set changed"
+            }
+        );
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rewriting_the_selected_result_and_event_together_cannot_change_staged_proof() {
+    for (unit, kind, event, id) in [
+        ("builder", "build", "built", BUILD),
+        ("tester", "run", "verdict", RUN),
+    ] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let p = f.tick().await;
+        let calls = during_staging(&f, &p, async {
+            let h = f.hub(unit);
+            let key = format!("doc.{unit}.{kind}.{id}");
+            let mut d = h.doc_get(&key).await.unwrap().unwrap();
+            d.value["recipe_rev"] = json!(99);
+            h.doc_update(&key, d.value.clone(), d.revision)
+                .await
+                .unwrap();
+            d.value.as_object_mut().unwrap().remove("asked");
+            if unit == "tester" {
+                d.value["word"] = json!("pass");
+            }
+            f.publish(unit, event, d.value).await;
+            assert_eq!(f.tick().await.release, p.release);
+        })
+        .await;
+        assert_eq!(calls, ["check"]);
+        let report = f.report().await;
+        let record = &report["units"]["builder"];
+        assert_eq!(record["build"], BASE);
+        assert!(record["reason"].as_str().unwrap().contains(id));
+        running.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -975,19 +1129,7 @@ async fn intervening_landing_or_lost_revision_prevents_install() {
     hub.doc_update(HOST, d.value, d.revision).await.unwrap();
     assert!(stale.apply(&p, &f.opts, &f.schemas, &local).await.is_err());
     assert!(local.calls.lock().unwrap().is_empty());
-    let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
-    landed["body"]["units"][0] = json!({"unit":"builder","platforms":["linux-x86_64"]});
-    let seq = f
-        .hub("lander")
-        .publish(
-            Draft::new("evt.lander.landed", landed["body"].clone())
-                .about(serde_json::from_value(landed["env"]["about"].clone()).unwrap()),
-        )
-        .await
-        .unwrap()
-        .place
-        .seq;
-    assert!(f.tick().await.seq > seq);
+    land_during_roll(&f, "builder").await;
     f.apply(&p, &local).await.unwrap();
     assert!(local.calls.lock().unwrap().is_empty());
     running.stop().await.unwrap();
@@ -1185,7 +1327,7 @@ async fn heartbeat_proof_binds_the_slot_the_bytes_and_the_switch() {
 #[tokio::test(start_paused = true)]
 async fn gate_work_replaced_under_a_restated_build() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     let maker = "20261218-160005-100005";
     let h = f.hub("builder");
     let key = format!("doc.builder.build.{BUILD}");
@@ -1234,10 +1376,102 @@ async fn override_builder(f: &Fleet, version: &str) -> Result<()> {
     Ok(())
 }
 
+async fn override_then_ordinary(f: &Fleet) {
+    f.seed().await;
+    f.pin(&["deploy"]).await;
+    // The latest builder artifact has no ordinary release verdict.
+    let (artifact, _) = fresh_pair(f).await;
+    f.result(artifact).await;
+    let pending = f.tick().await;
+    assert!(pending.flight.is_none() && !pending.runs.contains_key(FRESH_BUILD));
+    override_builder(f, MAIN).await.unwrap();
+    let forced = f.tick().await;
+    assert!(forced.flight.as_ref().unwrap().force.is_some());
+    f.apply(&forced, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], FRESH_BUILD);
+    assert!(f.tick().await.asks.is_empty());
+
+    f.pin(&[]).await;
+    let p = f.tick().await;
+    let flight = p.flight.as_ref().unwrap();
+    assert!(flight.force.is_none() && flight.request.is_none());
+    assert_eq!(flight.op().build, DEPLOY_BUILD);
+    assert!(!p.release.units.contains_key("builder"));
+    assert_eq!(p.wanted["builder"], MAIN);
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let report = f.report().await;
+    assert_eq!(report["units"]["deploy"]["build"], DEPLOY_BUILD);
+    assert_eq!(report["units"]["builder"]["build"], FRESH_BUILD);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_override_without_tests_does_not_block_an_unrelated_ordinary_roll() {
+    let (f, running) = memory().await;
+    override_then_ordinary(&f).await;
+    running.stop().await.unwrap();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn independent_rolls_on_jetstream() {
+    jetstream(async |f| override_then_ordinary(f).await).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_retry_of_a_packed_build_does_not_mark_its_successor_stalled() {
+    let (f, running) = memory().await;
+    let packed = json!([{
+        "unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":BUILD
+    }]);
+    f.seed_platforms("builder", Some(packed), &["linux-x86_64"], false)
+        .await;
+    f.pin(&["builder"]).await;
+    let (artifact, pass) = fresh_pair(&f).await;
+    f.result(artifact).await;
+    f.result(pass).await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
+    let pending = f.tick().await;
+    assert!(pending.flight.is_none());
+    assert_eq!(pending.retries[RUN], "tester");
+
+    f.pin(&[]).await;
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.reply("tester", "req.tester.again", Reply::refused("unavailable"))
+    );
+    assert_eq!(retry.body["id"], RUN);
+    assert_eq!(p.flight.as_ref().unwrap().op().build, FRESH_BUILD);
+    assert!(!p.stalled.contains_key("builder"));
+    assert_eq!(p.stalled["release"], "req.tester.again refused");
+    assert_eq!(f.tick().await.stalled, p.stalled);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_retry_cannot_block_an_unrelated_ordinary_roll() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    f.pin(&["deploy"]).await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
+    assert_eq!(f.tick().await.retries[RUN], "tester");
+    f.pin(&[]).await;
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.reply("tester", "req.tester.again", Reply::refused("unavailable"))
+    );
+    assert_eq!(retry.body["id"], RUN);
+    assert_eq!(p.retries[RUN], "tester");
+    assert_eq!(p.stalled["builder"], "req.tester.again refused");
+    assert_eq!(p.flight.as_ref().unwrap().op().build, DEPLOY_BUILD);
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["deploy"]["build"], DEPLOY_BUILD);
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn explicit_override_still_requires_a_landing_and_build() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     assert!(override_builder(&f, OLD).await.is_err());
     replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
     assert!(f.tick().await.flight.is_none());
@@ -1267,7 +1501,7 @@ async fn explicit_override_still_requires_a_landing_and_build() {
 #[tokio::test(start_paused = true)]
 async fn override_checks_the_target_platform_at_request_signing_and_install() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
     assert!(f.tick().await.flight.is_none());
     f.builder_platforms(&["macos-arm64"]);
@@ -1291,7 +1525,7 @@ async fn override_checks_the_target_platform_at_request_signing_and_install() {
 #[tokio::test(start_paused = true)]
 async fn override_cannot_install_outside_the_landed_platforms() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
     assert!(f.tick().await.flight.is_none());
     override_builder(&f, MAIN).await.unwrap();
@@ -1631,7 +1865,7 @@ async fn legacy_replacement_chain_retries_until_a_new_build_supersedes_it() {
 #[tokio::test(start_paused = true)]
 async fn ordinary_roll_defers_tests_of_a_replaced_artifact() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     let missing = "20261218-181000-010101";
     queue_not_run(&f, missing).await;
     let (p, _) = tokio::join!(
@@ -1666,7 +1900,7 @@ async fn ordinary_roll_defers_tests_of_a_replaced_artifact() {
 #[tokio::test(start_paused = true)]
 async fn replay_cannot_promote_an_older_pass_over_a_failed_build() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     let mut original = f.work("builder", "build", BUILD).await;
     let mut failed = original.clone();
     failed["id"] = json!("20261218-181000-abc123");
@@ -1724,7 +1958,7 @@ async fn remove_short_count(f: &Fleet, unit: &str, id: &str) -> String {
 
 async fn check_short_source(unit: &str) {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     let (mut build, mut run) = fresh_pair(&f).await;
     let restatement = if unit == "builder" {
         &mut build
@@ -1766,7 +2000,8 @@ async fn indirect_build(f: &Fleet, key: &Credential, packed: bool, arch: &str) {
             "unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":INPUT
         }])
     });
-    f.seed_with_package("builder", inputs).await;
+    f.seed_platforms("builder", inputs, &["linux-x86_64"], false)
+        .await;
     let (mut artifact, run) = fresh_pair(f).await;
     artifact["tree"] = run["tree"].clone();
     let mut source = artifact.clone();
@@ -1775,6 +2010,10 @@ async fn indirect_build(f: &Fleet, key: &Credential, packed: bool, arch: &str) {
     source["arch"] = json!(arch);
     f.result(source).await;
     if packed {
+        let mut pass = run;
+        pass["build"] = json!(INPUT);
+        pass["asked"]["event"]["build"] = json!(INPUT);
+        f.result(pass).await;
         request_signed_roll(f, key, "release", PACKAGE).await;
     } else {
         artifact["reused"] = json!({"from":INPUT,"how":"pass","host":artifact["host"]});
@@ -1905,7 +2144,7 @@ async fn signed_release_rejects_a_short_packed_input_event() {
 #[tokio::test(start_paused = true)]
 async fn override_without_a_build_rejects_a_short_artifact_event() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     let (build, run) = fresh_pair(&f).await;
     short_result(&f, build).await;
     f.result(run).await;
@@ -1919,7 +2158,7 @@ async fn override_without_a_build_rejects_a_short_artifact_event() {
 async fn override_rechecks_a_short_build_event_at_signing_and_on_the_agent() {
     for signed in [false, true] {
         let (f, running) = memory().await;
-        f.seed().await;
+        f.seed_builder().await;
         replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
         assert!(f.tick().await.flight.is_none());
         override_builder(&f, MAIN).await.unwrap();
@@ -1952,7 +2191,7 @@ async fn override_rechecks_a_short_build_event_at_signing_and_on_the_agent() {
 async fn removing_the_declared_count_cannot_repair_an_incomplete_event() {
     for (unit, id) in [("builder", FRESH_BUILD), ("tester", FRESH_RUN)] {
         let (f, running) = memory().await;
-        f.seed().await;
+        f.seed_builder().await;
         let (build, run) = fresh_pair(&f).await;
         if unit == "builder" {
             short_result(&f, build).await;
@@ -1977,7 +2216,7 @@ async fn a_pass_requires_complete_final_steps_in_both_records() {
     for builder in [true, false] {
         for status in ["running", "fail", "not-run", "stopped", "short", "skipped"] {
             let (f, running) = memory().await;
-            f.seed().await;
+            f.seed_builder().await;
             let (mut build, mut run) = fresh_pair(&f).await;
             // The fixture's successful compile includes a failed first attempt.
             let doc = if builder { &mut build } else { &mut run };
@@ -2055,7 +2294,7 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
         (true, Some("builder")),
     ] {
         let (f, running) = memory().await;
-        f.seed().await;
+        f.seed_builder().await;
         let mut gate = f.work("builder", "build", BUILD).await;
         gate["id"] = json!(GATE);
         gate["purpose"] = json!("gate");
@@ -2114,7 +2353,7 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
 async fn builder_reuse_without_tree_requires_both_commits_to_match() {
     for mismatch in [None, Some("head"), Some("base_sha")] {
         let (f, running) = memory().await;
-        f.seed().await;
+        f.seed_builder().await;
         let mut gate = f.work("builder", "build", BUILD).await;
         assert!(gate["tree"].is_null());
         gate["id"] = json!("20261218-160005-100005");
@@ -2168,6 +2407,7 @@ async fn a_late_reused_verdict_cannot_displace_the_operator_pass() {
 
 async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool, late: Option<LateVerdict>) {
     f.seed().await;
+    f.pin(&["deploy"]).await;
     let side = "20261218-161005-100005";
     let (mut artifact, mut run) = fresh_pair(f).await;
     let gate = maker_record(side, purpose, &run["tree"]);
@@ -2271,6 +2511,7 @@ async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool, late: Option
     f.publish("builder", "not_run", missing.clone()).await;
     missing["id"] = json!(next);
     f.publish("builder", "not_run", missing.clone()).await;
+    f.pin(&[]).await;
     let successor = "20261218-190003-101010";
     let (p, retry) = tokio::join!(
         f.tick(),
@@ -2316,8 +2557,10 @@ async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool, late: Option
 async fn still_in_force_retires_only_the_refused_attempt() {
     let (f, running) = memory().await;
     f.seed().await;
+    f.pin(&["deploy"]).await;
     replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
     assert_eq!(f.tick().await.retries[RUN], "tester");
+    f.pin(&[]).await;
     let refuse = || {
         f.reply(
             "tester",
@@ -2347,17 +2590,19 @@ async fn still_in_force_retires_only_the_refused_attempt() {
 
 #[tokio::test(start_paused = true)]
 async fn mixed_gates_wait_for_the_mac_build_and_its_own_full_release_pass() {
-    mixed_gates(true).await;
-    mixed_gates(false).await;
+    mixed_gates(true, false).await;
+    mixed_gates(false, false).await;
+    mixed_gates(false, true).await;
 }
 
-async fn mixed_gates(install_mac: bool) {
+async fn mixed_gates(install_mac: bool, replace_mac: bool) {
     const MAC: &str = "macos-arm64";
     const MAC_BUILD: &str = "20261218-162020-123456";
     const MAC_RUN: &str = "20261218-172255-123456";
     let (mut f, running) = memory().await;
     f.seed_platforms("builder", None, &["linux-x86_64", MAC], true)
         .await;
+    f.pin(&["deploy"]).await;
     if !install_mac {
         // Even without permission to install on Mac, the gate requires its proof.
         f.builder_platforms(&["linux-x86_64"]);
@@ -2406,6 +2651,7 @@ async fn mixed_gates(install_mac: bool) {
     v["platform"] = json!("macos");
     v["arch"] = json!("aarch64");
     f.result(v).await;
+    f.pin(&[]).await;
     let p = f.tick().await;
     let flight = p.flight.as_ref().unwrap();
     assert_eq!(p.release.units["builder"].runs[MAC], MAC_RUN);
@@ -2418,9 +2664,20 @@ async fn mixed_gates(install_mac: bool) {
         assert_eq!(flight.op().host, "demo");
         assert_eq!(flight.op().build, BUILD);
     }
-    let local = Fake::new(false);
+    let mut local = Fake::new(false);
+    if replace_mac {
+        local.replace = Some((
+            f.clients["tester"].clone(),
+            format!("doc.tester.run.{MAC_RUN}"),
+        ));
+    }
     f.apply(&p, &local).await.unwrap();
-    assert_eq!(*local.calls.lock().unwrap(), ["check", "install", "health"]);
+    if replace_mac {
+        assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+        assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+    } else {
+        assert_eq!(*local.calls.lock().unwrap(), ["check", "install", "health"]);
+    }
     if install_mac {
         let linux = f.tick().await.flight.unwrap();
         assert_eq!(linux.op().host, "demo");
@@ -2432,7 +2689,7 @@ async fn mixed_gates(install_mac: bool) {
 #[tokio::test(start_paused = true)]
 async fn failed_partial_stale_and_unrelated_runs_cannot_authorize_a_roll() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     let original = f.work("tester", "run", RUN).await;
     for (n, (field, value)) in [
         ("status", json!("fail")),
@@ -2464,7 +2721,7 @@ async fn failed_partial_stale_and_unrelated_runs_cannot_authorize_a_roll() {
 #[tokio::test(start_paused = true)]
 async fn retry_of_reused_tests_names_the_artifact_run_and_waits_for_its_answer() {
     let (f, running) = memory().await;
-    f.seed().await;
+    f.seed_builder().await;
     let maker = "20261218-164000-aabbcc";
     let h = f.hub("tester");
     let key = format!("doc.tester.run.{RUN}");
@@ -2686,11 +2943,126 @@ async fn packed_pair(f: &Fleet) -> (Value, Value) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_passing_package_needs_the_packed_builds_own_platform_verdict() {
+    for failed in [false, true] {
+        let (f, running) = memory().await;
+        let packed = json!([{
+            "unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":FRESH_BUILD
+        }]);
+        f.seed_with_package("builder", Some(packed)).await;
+        // BUILD passed at the very same landing, but isn't the packed artifact.
+        let (artifact, pass) = fresh_pair(&f).await;
+        f.result(artifact).await;
+        if failed {
+            let mut failure = pass.clone();
+            failure["id"] = json!("20261218-181003-aabbcc");
+            failure["status"] = json!("fail");
+            f.result(failure).await;
+        }
+        let p = f.tick().await;
+        assert_eq!(p.flight.as_ref().unwrap().op().build, DEPLOY_BUILD);
+        assert!(!p.release.units.contains_key("release"));
+        let reason = if failed {
+            "did not pass"
+        } else {
+            "waiting for release tests"
+        };
+        for unit in ["builder", "release"] {
+            assert!(p.stalled[unit].contains(reason));
+        }
+        assert_eq!(f.tick().await.stalled, p.stalled);
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let pending = f.tick().await;
+        assert!(pending.flight.is_none());
+        // A verdict for another platform cannot authorize this input.
+        let mut other = pass.clone();
+        other["id"] = json!("20261218-181004-aabbcc");
+        other["platform"] = json!("macos");
+        other["arch"] = json!("aarch64");
+        f.result(other).await;
+        assert!(f.tick().await.flight.is_none());
+
+        f.pin(&["builder"]).await;
+        f.result(pass).await;
+        let p = f.tick().await;
+        assert!(!p.stalled.contains_key("release"));
+        assert_eq!(p.flight.as_ref().unwrap().op().build, PACKAGE);
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        assert_eq!(f.report().await["units"]["release"]["build"], PACKAGE);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn package_uses_only_its_platform_and_keeps_the_selected_input_run() {
+    let (f, running) = memory().await;
+    let packed = json!([{
+        "unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":BUILD
+    }]);
+    // Builder itself still lacks a Mac build. Release packs only Linux.
+    f.seed_platforms(
+        "builder",
+        Some(packed),
+        &["linux-x86_64", "macos-arm64"],
+        false,
+    )
+    .await;
+    let p = f.tick().await;
+    assert!(p.stalled["builder"].contains("macos-arm64"));
+    assert_eq!(p.flight.as_ref().unwrap().op().build, PACKAGE);
+    let calls = during_staging(&f, &p, async {
+        let mut newer = f.work("tester", "run", RUN).await;
+        newer["id"] = json!(FRESH_RUN);
+        f.result(newer).await;
+        assert_eq!(f.tick().await.runs[BUILD], FRESH_RUN);
+    })
+    .await;
+    assert_eq!(calls, ["check"]);
+    assert_eq!(f.report().await["units"]["release"]["build"], BASE);
+    assert!(f.tick().await.flight.is_none());
+    let fresh = f.tick().await;
+    f.apply(&fresh, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["release"]["build"], PACKAGE);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn staged_proof_rejects_rewritten_packed_and_reused_work() {
+    for packed in [true, false] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        indirect_build(&f, &key, packed, "x86_64").await;
+        let p = f.tick().await;
+        let calls = during_staging(&f, &p, async {
+            let h = f.hub("builder");
+            let path = format!("doc.builder.build.{INPUT}");
+            let mut d = h.doc_get(&path).await.unwrap().unwrap();
+            d.value["steps"][0]["wall_ms"] = json!(12345);
+            h.doc_update(&path, d.value.clone(), d.revision)
+                .await
+                .unwrap();
+            d.value.as_object_mut().unwrap().remove("asked");
+            f.publish("builder", "built", d.value).await;
+            assert_ne!(
+                f.tick().await.builds[INPUT].evidence,
+                p.builds[INPUT].evidence
+            );
+        })
+        .await;
+        assert_eq!(calls, ["check"], "packed={packed}");
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn directly_packed_artifact_predating_the_index_survives_restatement() {
     for restated in [false, true] {
         let key = Credential::generate("signer").unwrap();
         let (f, running) = signed_memory(&key).await;
-        let (mut artifact, _) = packed_pair(&f).await;
+        let (mut artifact, mut pass) = packed_pair(&f).await;
+        pass["build"] = json!(INPUT);
+        pass["asked"]["event"]["build"] = json!(INPUT);
+        f.result(pass).await;
         // Only the document survives for the build named in the package.
         let mut direct = artifact.clone();
         direct["id"] = json!(INPUT);
@@ -2953,8 +3325,9 @@ async fn agent_rechecks_both_ends_of_packed_reuse_after_staging() {
     for id in [FRESH_BUILD, INPUT] {
         let key = Credential::generate("signer").unwrap();
         let (f, running) = signed_memory(&key).await;
-        let (artifact, _) = packed_reuse(&f, "ready").await;
+        let (artifact, pass) = packed_reuse(&f, "ready").await;
         f.result(artifact).await;
+        f.result(pass).await;
         request_signed_roll(&f, &key, "release", PACKAGE).await;
         let p = f.tick().await;
         assert!(p.flight.is_some(), "{:?}", p.blocked);
@@ -2979,6 +3352,7 @@ async fn package_rechecks_the_packed_artifacts_and_their_gate_work() {
         json!([{"unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":input}]),
     ))
     .await;
+    f.pin(&["builder", "deploy"]).await;
     let builder = f.hub("builder");
     let mut d = builder
         .doc_get(&format!("doc.builder.build.{BUILD}"))
@@ -3027,6 +3401,7 @@ async fn retry_packed_input(signed: bool) {
         }])),
     )
     .await;
+    f.pin(&["deploy"]).await;
     let builder = f.hub("builder");
     replace(builder, &format!("doc.builder.build.{BUILD}")).await;
     let p = f.tick().await;
@@ -3073,6 +3448,7 @@ async fn hold_historical_package(f: &Fleet, missing_verdict: &str) -> (Value, Va
         }])),
     )
     .await;
+    f.pin(&["tester", "deploy"]).await;
     let builder = f.hub("builder");
     let key = format!("doc.builder.build.{input}");
     let mut old = builder
@@ -3097,7 +3473,11 @@ async fn hold_historical_package(f: &Fleet, missing_verdict: &str) -> (Value, Va
         .get_mut(MAIN)
         .unwrap()
         .insert("tester".into(), OLD.into());
-    // Either gap prevents the normal candidate proof walk.
+    p.landed
+        .get_mut("tester")
+        .unwrap()
+        .insert(OLD.into(), vec!["linux-x86_64".into()]);
+    // Exercise both a gap in the package gate and a gap in another unit.
     let missing_run = p.runs.remove(missing_verdict).unwrap();
     p.verdicts.remove(&missing_run).unwrap();
     if missing_verdict == DEPLOY_BUILD {
@@ -3126,6 +3506,7 @@ async fn hold_historical_package(f: &Fleet, missing_verdict: &str) -> (Value, Va
     old["id"] = json!(next);
     old["asked"] = f.work("builder", "build", input).await["asked"].clone();
     f.result(old.clone()).await;
+    f.pin(&["tester"]).await;
     let p = f.tick().await;
     assert!(p.retries.is_empty());
     assert_eq!(p.waiting[PACKAGE], input);
@@ -3142,6 +3523,7 @@ async fn hold_historical_package(f: &Fleet, missing_verdict: &str) -> (Value, Va
     assert_eq!(p.flight.as_ref().unwrap().op().unit, "deploy");
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["release"]["build"], BASE);
+    f.pin(&[]).await;
     (old, missing)
 }
 
@@ -3282,6 +3664,33 @@ async fn repack_historical_input(f: &Fleet, current: &str) {
     assert_eq!(package["packed"][0]["build"], current);
     replay.as_object_mut().unwrap().remove("asked");
     f.publish("builder", "built", replay).await;
+    // The pass for tester@MAIN must not stand in for the packed tester@OLD.
+    f.pin(&["tester"]).await;
+    let pending = f.tick().await;
+    assert!(pending.flight.is_none() && pending.stalled["release"].contains(current));
+    let mut pass = f.work("tester", "run", RUN).await;
+    pass["head"] = json!(OLD);
+    pass["base_sha"] = json!(OLD);
+    pass["id"] = json!(FRESH_RUN);
+    pass["build"] = json!(current);
+    pass["asked"]["event"]["build"] = json!(current);
+    f.result(pass.clone()).await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{FRESH_RUN}")).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert_eq!(p.retries[FRESH_RUN], "tester");
+    let fresh = "20261218-191008-abcdef";
+    let tick = f.tick();
+    tokio::pin!(tick);
+    let retry = tokio::select! {
+        p = &mut tick => panic!("lost historical verdict retry: {:?}", p.blocked),
+        retry = f.answer("tester", "req.tester.again", json!({"id":fresh})) => retry,
+    };
+    assert_eq!(retry.body["id"], FRESH_RUN);
+    assert!(tick.await.flight.is_none());
+    pass["id"] = json!(fresh);
+    f.result(pass).await;
+    f.pin(&[]).await;
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op().build, repacked);
     f.apply(&p, &Fake::new(false)).await.unwrap();
@@ -3372,6 +3781,7 @@ async fn a_consumer_needs_one_installed_alternative_and_all_installed_ones_ready
 async fn package_requires_the_whole_platform_list() {
     let (f, running) = memory().await;
     f.seed_with_package("builder", Some(json!([]))).await;
+    f.pin(&["builder", "deploy"]).await;
     let p = f.tick().await;
     assert!(
         p.blocked
@@ -3395,6 +3805,7 @@ async fn defer_unrelated_retry(unit: &str, kind: &str, unrelated: &str) {
     let key = Credential::generate("signer").unwrap();
     let (f, running) = signed_memory(&key).await;
     f.seed().await;
+    f.pin(&["builder"]).await;
     replace(f.hub(unit), &format!("doc.{unit}.{kind}.{unrelated}")).await;
     let queued = f.tick().await;
     assert_eq!(queued.retries[unrelated], unit);
@@ -3405,6 +3816,7 @@ async fn defer_unrelated_retry(unit: &str, kind: &str, unrelated: &str) {
     assert_eq!(blocked.blocked, Some(format!("{again} refused")));
     assert_eq!(blocked.retries, queued.retries);
 
+    f.pin(&[]).await;
     let signed = request_signed_roll(&f, &key, "builder", BUILD).await;
     let p = tokio::select! {
         p = f.tick() => p,
@@ -3468,7 +3880,7 @@ async fn signed_roll_uses_the_new_pass_after_a_refused_not_run_retry() {
 async fn signed_roll_still_retries_its_own_replaced_release_run() {
     let key = Credential::generate("signer").unwrap();
     let (f, running) = signed_memory(&key).await;
-    f.seed().await;
+    f.seed_builder().await;
     queue_not_run(&f, "20261218-181000-010101").await;
     let newer = "20261218-181500-101010";
     let mut pass = f.work("tester", "run", RUN).await;
@@ -3498,6 +3910,7 @@ async fn signed_roll_selects_only_its_host_and_its_proven_build() {
     let key = Credential::generate("signer").unwrap();
     let (f, running) = signed_memory(&key).await;
     f.seed().await;
+    f.pin(&["deploy"]).await;
     let hub = f.hub("deploy");
     let mut other = f.report().await;
     other["platform"] = json!("macos-arm64");

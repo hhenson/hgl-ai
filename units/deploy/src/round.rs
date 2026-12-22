@@ -256,7 +256,7 @@ impl Deployer<'_, '_> {
         )
     }
 
-    async fn verify(&self) -> Result<Value> {
+    async fn verify(&self) -> Result<(Value, Option<String>)> {
         let f = self.flight;
         let op = f.op();
         let (mut p, _) = Plan::load(self.proof.hub).await?;
@@ -266,6 +266,13 @@ impl Deployer<'_, '_> {
                 .is_some_and(|active| json!(active) == json!(f)),
             "lost reservation"
         );
+        if let Some(id) = &f.request {
+            let request = p.asks.get(id).context("lost request")?;
+            ensure!(
+                json!(self.plan.asks.get(id)) == json!(request),
+                "changed request"
+            );
+        }
         ensure!(self.store.host.platform == f.platform, "wrong platform");
         self.proof
             .target_manifest(&p, &op.unit, &op.version, &f.platform)?;
@@ -286,28 +293,61 @@ impl Deployer<'_, '_> {
                 .map(|s| &s.order.operation);
             if let Some(target) = signed {
                 ensure!(target == op, "changed signed target");
-                // Older services stored the full set even for incoming
-                // signed orders. Narrow this local snapshot to the order.
-                p.release.units.retain(|unit, _| unit == &op.unit);
-                if let Some(entry) = p.release.units.get_mut(&op.unit) {
-                    entry.builds.retain(|key, _| key == &f.platform);
-                    entry.runs.retain(|key, _| key == &f.platform);
-                }
             }
-            ensure!(p.candidate(signed)? == p.release, "release set changed");
+            let entry = p.candidate(&op.unit, signed)?;
             ensure!(
-                p.release.units.get(&op.unit).is_some_and(
-                    |e| e.version == op.version && e.builds.get(&f.platform) == Some(&op.build)
-                ) && f.without.is_empty(),
+                entry.version == op.version
+                    && entry.builds.get(&f.platform) == Some(&op.build)
+                    && f.without.is_empty(),
                 "changed target"
             );
-            self.proof.check(&p).await?;
+            // Compare both the original reservation and the live set. Older
+            // services stored other units and platforms with signed orders.
+            for plan in [self.plan, &p] {
+                let mut reserved = plan
+                    .release
+                    .units
+                    .get(&op.unit)
+                    .context("missing target")?
+                    .clone();
+                if signed.is_some() {
+                    reserved.builds.retain(|key, _| key == &f.platform);
+                    reserved.runs.retain(|key, _| key == &f.platform);
+                }
+                ensure!(entry == reserved, "release set changed");
+            }
+            // A second event for the same ID can change the evidence even
+            // if the producer also updated its document to match.
+            for id in entry.builds.values() {
+                ensure!(
+                    self.plan
+                        .builds
+                        .get(id)
+                        .is_some_and(|b| b.evidence == p.builds[id].evidence),
+                    "changed build {id}"
+                );
+            }
+            for id in entry.runs.values() {
+                ensure!(
+                    self.plan.verdicts.get(id) == p.verdicts.get(id),
+                    "changed verdict {id}"
+                );
+            }
+            let mut checked = self.proof.check(&p, &op.unit, &entry).await?;
+            ensure!(
+                f.proof
+                    .as_ref()
+                    .is_none_or(|reserved| reserved == &checked.proof),
+                "changed deployment proof"
+            );
+            let record = checked
+                .records
+                .remove(&f.platform)
+                .context("missing target build")?;
+            return Ok((record, Some(checked.proof)));
         }
-        Ok(self
-            .proof
-            .build(&p, op, &f.platform, &f.without)
-            .await?
-            .record)
+        let build = self.proof.build(&p, op, &f.platform, &f.without).await?;
+        Ok((build.record, None))
     }
 
     async fn recover(&mut self, keys: &proto::HostKeys) -> Result<()> {
@@ -391,7 +431,7 @@ impl Deployer<'_, '_> {
             // the exact signed pair, never issue a new install over it.
             return self.reconcile(false).await;
         }
-        let build = match self.verify().await {
+        let (build, staged) = match self.verify().await {
             Ok(v) => v,
             Err(e) => return self.cancel(&e.to_string()).await,
         };
@@ -406,8 +446,14 @@ impl Deployer<'_, '_> {
         self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
         self.enter(State::Installing).await?;
         // The ticket and intent can both outlive an earlier proof.
-        if let Err(e) = self.verify().await {
-            return self.cancel(&e.to_string()).await;
+        match self.verify().await {
+            // Orders saved before proof fingerprints still need a stable
+            // selection over both sides of the helper call.
+            Ok((_, live)) if live != staged => {
+                return self.cancel("changed deployment proof").await;
+            }
+            Err(e) => return self.cancel(&e.to_string()).await,
+            Ok(_) => {}
         }
         let _ = self.local.install().await;
         self.reconcile(true).await
