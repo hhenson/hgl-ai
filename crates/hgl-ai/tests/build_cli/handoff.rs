@@ -515,8 +515,9 @@ async fn late_verdict_after_return_to_the_same_builder_cannot_judge_or_skip_the_
     assert_eq!(summary.status, BuildStatus::Pass, "{:?}", summary.reason);
     assert_eq!(summary.steps.len(), 1);
     let tree = git(&seed, &["rev-parse", "HEAD^{tree}"]);
+    // The base is the head itself, so the merged tree is also the base's (hgl-ai#2932).
     let pass = format!(
-        "{} {} pass {} lab1 r{rev}@{third} tree={tree}",
+        "{} {} pass {} lab1 r{rev}@{third} tree={tree} base-tree={tree}",
         job.head, job.head, job.id
     );
     assert_eq!(gate().await.unwrap(), VerdictState::Pass(pass.clone()));

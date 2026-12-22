@@ -144,6 +144,7 @@ pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
         s.tree = None;
         s.source_head = None;
         s.base_sha = None;
+        s.base_tree = None;
         s.slot = None;
         s.log_dir.clear();
         s.steps.clear();

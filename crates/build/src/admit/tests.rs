@@ -286,6 +286,7 @@ pub(crate) fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime
         tree: Some("3".repeat(40)),
         base: None,
         base_sha: None,
+        base_tree: None,
         dirty: false,
         host: host.into(),
         platform: Platform::Linux,

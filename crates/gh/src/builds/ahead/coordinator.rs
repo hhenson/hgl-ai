@@ -809,7 +809,7 @@ impl Replacement<'_> {
         let mut notices = BTreeMap::new();
         for name in &self.names {
             let want = pos.want(self.repo, name, self.recipe);
-            let mut found = tree_verdicts(self.bus, &want, true).await?;
+            let mut found = tree_verdicts(self.bus, &pos.trees(), &want, true).await?;
             // A reduced pass of a release cut is no pass of it (hgl-ai#2441).
             pos.passes_held(&mut found);
             let mut missing = true;
