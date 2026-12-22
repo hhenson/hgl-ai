@@ -222,7 +222,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 return Ok(Reply::new(200, json!(page).to_string())
                     .with_header("x-total-count", feed.len().to_string()));
             }
-            "pulls/40/reviews?limit=50" => json!([]),
+            "pulls/40/reviews?page=0" => json!([]),
             "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
                 return Ok(Reply::new(503, ""));
             }

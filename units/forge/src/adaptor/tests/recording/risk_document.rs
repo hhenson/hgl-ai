@@ -191,7 +191,7 @@ impl World {
         let rest = parts.next().unwrap();
         match rest {
             "pulls/40" => return Reply::new(200, self.pull.to_string()),
-            "pulls/40/reviews?limit=50" => {
+            "pulls/40/reviews?page=0" | "pulls/40/reviews?limit=50" => {
                 let reviews = self.reviews.iter().enumerate();
                 let row = |(i, rows): (usize, &Vec<Value>)| json!({"id":i + 1,"comments_count":rows.len()});
                 return list(&reviews.map(row).collect::<Vec<_>>());

@@ -315,7 +315,7 @@ async fn fork_sync_records_the_current_base_pr_without_reading_the_fork() {
     )
     .await
     .unwrap();
-    assert_eq!(script.calls(), [PR, &format!("{PR}/reviews?limit=50")]);
+    assert_eq!(script.calls(), [PR, &format!("{PR}/reviews?page=0")]);
     let event = bus.stored()[1].decode().unwrap();
     assert_eq!(event.body["kind"], "pull-request-opened");
     assert_eq!(event.env.about.unwrap().head.as_deref(), Some(HEAD));

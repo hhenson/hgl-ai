@@ -351,10 +351,9 @@ async fn idless_review_requires_consistent_visible_evidence() {
             &bus,
             Scripted::new(API)
                 .ok(PR, &pr().to_string())
-                .ok(&format!("{PR}/reviews?page=0"), &page_zero.to_string())
-                .page(LIST, &listing.to_string(), usize::from(!empty), None)
-                .ok(&format!("{PR}/reviews?page=0"), &json!([row]).to_string())
-                .page(LIST, &json!([row]).to_string(), 1, None),
+                .ok(LIST, &page_zero.to_string())
+                .ok(LIST, &listing.to_string())
+                .ok(LIST, &json!([row]).to_string()),
         );
         let signal = || {
             signed(

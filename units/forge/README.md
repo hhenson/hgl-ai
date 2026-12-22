@@ -486,8 +486,10 @@ Invalid old pending records are kept in `doc.forge.rejected.*` for inspection.
 ## Blocking review threads
 
 Subscribe to `pull_request_review`, `pull_request_comment`,
-`pull_request` and `pull_request_sync`. The adaptor reads all reviews
-and each nonempty review's inline comments. Replies share a path and
+`pull_request` and `pull_request_sync`. The adaptor reads all submitted
+reviews and each nonempty review's inline comments. It leaves out `PENDING`
+drafts, which some tokens can see. It asks for page zero, whose rows are
+complete even if `X-Total-Count` includes a hidden draft. Replies share a path and
 signed line across reviews. The lowest comment ID opens the conversation.
 A matching login alone cannot exempt a human finding. With provider proof
 of bot identity, the configured bot's first-line P0 and P1 badges block

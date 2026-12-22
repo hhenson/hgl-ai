@@ -176,10 +176,11 @@ async fn conversations(repo: &ForgejoForge, pr: u64) -> Result<Vec<(u64, Value, 
     let path = format!("{api}/pulls/{pr}/reviews");
     let mut found = Vec::new();
     let mut budget = MAX_LIST;
-    for review in repo.list(WHAT, &path).await? {
+    let mut ids = BTreeSet::new();
+    for review in review::submitted(repo, &path).await? {
         let review_id = review["id"]
             .as_u64()
-            .filter(|n| *n > 0)
+            .filter(|n| *n > 0 && ids.insert(*n))
             .ok_or_else(incomplete)?;
         let count = review["comments_count"].as_u64().ok_or_else(incomplete)?;
         if count == 0 {
