@@ -28,6 +28,10 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 "testcase" => {
                     let n = attr(&attrs, "name").unwrap_or_default();
                     let class = attr(&attrs, "classname").unwrap_or_default();
+                    // Catch2 names its program here. Two programs that write to one
+                    // log can each have a test of one name.
+                    let program = class.strip_suffix(".global").filter(|p| !p.is_empty());
+                    let group = program.map(String::from);
                     let full = if class.is_empty() || class.ends_with(".global") || class == n {
                         n
                     } else {
@@ -39,6 +43,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                     );
                     let c = Case {
                         name: full,
+                        group,
                         outcome: if skipped {
                             Outcome::Skip
                         } else {
@@ -101,6 +106,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
 
 struct Case {
     name: String,
+    group: Option<String>,
     outcome: Outcome,
     message: String,
     start: u64,
@@ -116,7 +122,7 @@ impl Case {
             start: self.start,
             end: self.end,
             source: source.map(String::from),
-            group: None,
+            group: self.group,
         }
     }
 }

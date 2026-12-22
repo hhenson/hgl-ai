@@ -12,7 +12,10 @@ use std::{
 use axum::{
     Router,
     body::Bytes,
-    http::header::CONTENT_TYPE,
+    http::{
+        HeaderMap,
+        header::{AUTHORIZATION, CONTENT_TYPE},
+    },
     routing::{get, post},
 };
 use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
@@ -22,6 +25,7 @@ pub(crate) struct GitHttp {
     pub url: String,
     fetches: Arc<AtomicUsize>,
     wanted: Arc<Mutex<BTreeSet<String>>>,
+    authorization: Arc<Mutex<Option<String>>>,
     _server: AbortOnDropHandle<()>,
 }
 
@@ -36,10 +40,15 @@ impl GitHttp {
         let asked = fetches.clone();
         let wanted = Arc::new(Mutex::new(BTreeSet::new()));
         let wants = wanted.clone();
+        let authorization = Arc::new(Mutex::new(None));
+        let presented = authorization.clone();
         let routes = Router::new()
             .route(
                 "/repo.git/info/refs",
-                get(move || async move {
+                get(move |headers: HeaderMap| async move {
+                    *presented.lock().unwrap() = headers
+                        .get(AUTHORIZATION)
+                        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
                     asked.fetch_add(1, Ordering::SeqCst);
                     // Smart HTTP v0 service announcement and flush, then Git's advertised refs.
                     let mut body = b"001e# service=git-upload-pack\n0000".to_vec();
@@ -67,6 +76,7 @@ impl GitHttp {
             url,
             fetches,
             wanted,
+            authorization,
             _server: AbortOnDropHandle::new(server),
         }
     }
@@ -74,6 +84,11 @@ impl GitHttp {
     /// Fetches begun since this was last asked.
     pub fn fetches(&self) -> usize {
         self.fetches.swap(0, Ordering::SeqCst)
+    }
+
+    /// The `Authorization` header of the last fetch begun.
+    pub fn authorization(&self) -> Option<String> {
+        self.authorization.lock().unwrap().clone()
     }
 
     /// Commits asked for since this was last asked.

@@ -11,10 +11,18 @@ use std::io::{BufRead as _, Read};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use hgl_ai_cap::admission::{Nested, Settings};
 use hgl_ai_cap::{CapCommand, CapSpec, Method, STATUS_KILL, STATUS_TERM};
 
 const HELPER: &str = "HGL_AI_CAP_TEST_HELPER";
 const MIB: u64 = 1 << 20;
+
+/// Its cgroup, and the memory limit of the slice that is in.
+#[cfg(target_os = "linux")]
+const WHERE: &str = r#"read -r cg < /proc/self/cgroup
+read -r max < "/sys/fs/cgroup$(dirname "${cg#0::}")/memory.max"
+printf '%s\nlimit %s\n' "$cg" "$max" >&2"#;
 
 /// Not a test: the body of a helper process. `alloc:MIB:HOLD_MS` touches MIB of
 /// memory and holds it; `tree:K:MIB:HOLD_MS` starts K such children.
@@ -75,6 +83,77 @@ fn helper() {
                 .collect();
             let code = hgl_ai_cap::run_with(&spec, Method::Scope, &argv).unwrap();
             std::process::exit(code);
+        }
+        // Holds a share of a scripted host until it is killed.
+        #[cfg(target_os = "linux")]
+        ["share", space] => {
+            let _share = shared_host(space).admit(40 << 30, |_| ()).unwrap();
+            // stderr: the harness writes on stdout.
+            eprintln!("held");
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            std::process::exit(0);
+        }
+        // An admitted cap of 1G runs the helper `INNER`.
+        #[cfg(target_os = "linux")]
+        ["admitted", space, ref inner @ ..] => {
+            let inner = &inner.join(":");
+            let share = shared_host(space).admit(1024 * MIB, |_| ()).unwrap();
+            // SAFETY: single-threaded at this point of the helper.
+            unsafe { std::env::set_var(HELPER, inner) };
+            let me = helper_cmd(inner);
+            let argv: Vec<std::ffi::OsString> = std::iter::once(me.get_program().to_owned())
+                .chain(me.get_args().map(|a| a.to_owned()))
+                .collect();
+            let spec = CapSpec::new(1024 * MIB);
+            let code = hgl_ai_cap::run_admitted(&spec, &argv, &share.admitted()).unwrap();
+            std::process::exit(code);
+        }
+        // Inside an admitted cap: a larger cap's cgroup.
+        #[cfg(target_os = "linux")]
+        ["within"] => {
+            let argv = ["sh", "-c", WHERE].map(Into::into);
+            hgl_ai_cap::run(&CapSpec::new(2048 * MIB), &argv).unwrap();
+            let share = std::env::var(hgl_ai_cap::SHARE_ENV).unwrap();
+            assert!(share.ends_with("/slice"), "no slice was made: {share}");
+            std::process::exit(0);
+        }
+        // Inside an admitted cap: leaves this many caps running behind it.
+        #[cfg(target_os = "linux")]
+        ["leaves", space, count] => {
+            let leave = |_| {
+                let mut left = helper_cmd(&format!("left:{space}"))
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let lines = std::io::BufReader::new(left.stdout.take().unwrap()).lines();
+                assert!(lines.map_while(Result::ok).any(|l| l.contains("joined")));
+                left
+            };
+            let _left: Vec<_> = (0..count.parse::<u32>().unwrap()).map(leave).collect();
+            std::process::exit(0);
+        }
+        // The cap it leaves: runs until stdin closes.
+        #[cfg(target_os = "linux")]
+        ["left", space] => {
+            let var = |name| std::env::var(name).ok();
+            let (share, slice) = (var(hgl_ai_cap::SHARE_ENV), var(hgl_ai_cap::SLICE_ENV));
+            let host = shared_host(space);
+            let nested = host.join(share.as_deref(), slice.as_deref(), |_| ());
+            let argv = ["/bin/sh", "-c", "read -r _"].map(Into::into);
+            let spec = CapSpec::new(64 * MIB);
+            match nested.unwrap() {
+                Nested::Inside(_held) => {
+                    println!("joined");
+                    hgl_ai_cap::run(&spec, &argv).unwrap();
+                }
+                Nested::Loose => {
+                    let share = host.admit_now(30 << 30, |_| ()).unwrap();
+                    println!("joined");
+                    hgl_ai_cap::run_admitted(&spec, &argv, &share.admitted()).unwrap();
+                }
+                Nested::Outside => panic!("not in the outer cap"),
+            }
+            std::process::exit(0);
         }
         _ => panic!("unknown helper mode {mode}"),
     }
@@ -648,4 +727,190 @@ fn a_dead_bridges_turn_slice_is_removed() {
     let _ = Command::new("systemctl")
         .args(["--user", "revert", &live])
         .output();
+}
+
+/// hgl-ai#3051: an admitted cap's slice has its limit and holds the caps inside it, larger
+/// ones too; the slice goes with the cap.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_admitted_cap_holds_the_caps_inside_it() {
+    if Method::detect() != Method::Scope {
+        eprintln!("skipped: systemd-run --user --scope is not available here");
+        return;
+    }
+    let space = format!("hgl-ai-cap-within-{}", std::process::id());
+    let out = helper_cmd(&format!("admitted:{space}:within"))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    let inner = text.lines().find_map(|l| l.strip_prefix("0::")).unwrap();
+    let slice = std::path::Path::new(inner).parent().unwrap();
+    let name = slice.file_name().unwrap().to_str().unwrap();
+    assert!(name.contains("-hgl_ai_cap_"), "{text}");
+    assert!(text.contains(&format!("limit {}", 1024 * MIB)), "{text}");
+    let dir = format!("/sys/fs/cgroup{}", slice.display());
+    assert!(!std::path::Path::new(&dir).exists(), "{dir}");
+}
+
+/// hgl-ai#3051: a cap left running by an admitted one keeps that one's share of the host,
+/// and gives it back when it ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cap_left_running_keeps_the_share_of_the_outer_one() {
+    if Method::detect() != Method::Scope {
+        eprintln!("skipped: systemd-run --user --scope is not available here");
+        return;
+    }
+    let space = format!("hgl-ai-cap-left-{}", std::process::id());
+    // All there is for caps, so not beside the outer cap's 1G.
+    let said = wait_for_caps_left(&space, 1, 70 << 30, helper_cmd);
+    assert!(said[0].contains(": 1G pid "), "{said:?}");
+}
+
+/// hgl-ai#3051: where no slice can be made, caps left running by an admitted one have
+/// shares of their own, as nothing holds them together.
+#[cfg(target_os = "linux")]
+#[test]
+fn caps_left_running_without_a_slice_have_their_own_shares() {
+    let space = format!("hgl-ai-cap-loose-{}", std::process::id());
+    // Each of the two took 30G, and 10G is left.
+    let said = wait_for_caps_left(&space, 2, 11 << 30, |mode| {
+        let mut cmd = helper_cmd(mode);
+        // No systemd-run here.
+        cmd.env("PATH", "/nonexistent");
+        cmd
+    });
+    assert!(
+        said[0].contains("2 running cap(s) have 60G of 70G"),
+        "{said:?}"
+    );
+    assert!(said[0].contains(": 30G pid "), "{said:?}");
+}
+
+/// Run an admitted cap that leaves `count` caps running, then ask for `bytes`, which do not
+/// fit until those end: what the wait said.
+#[cfg(target_os = "linux")]
+fn wait_for_caps_left(
+    space: &str,
+    count: u32,
+    bytes: u64,
+    helper: impl Fn(&str) -> Command,
+) -> Vec<String> {
+    let mut outer = helper(&format!("admitted:{space}:leaves:{space}:{count}"))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = outer.stdin.take();
+    let mut stderr = outer.stderr.take().unwrap();
+    let status = outer.wait().unwrap();
+    if !status.success() {
+        drop(stdin.take());
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).unwrap();
+        panic!("{status}: {text}");
+    }
+    let mut said = Vec::new();
+    let share = shared_host(space).admit(bytes, |line| {
+        if stdin.take().is_some() {
+            // The caps left behind have the other end of stderr until they end.
+            stderr.read_to_end(&mut Vec::new()).unwrap();
+        }
+        said.push(line);
+    });
+    share.unwrap();
+    assert_eq!(said.len(), 2, "{said:?}");
+    said
+}
+
+/// hgl-ai#3051: a turn's slice gets its CPU limit, over the command and the caps inside
+/// it; without one it gets none. This reads the slice's own drop-ins: a host may have
+/// others for every turn, which apply too.
+#[test]
+fn a_turn_slice_gets_its_cpu_limit() {
+    if Method::detect() != Method::Scope {
+        eprintln!("skipped: systemd-run --user --scope is not available here");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let unit = |name: &str, cpus| {
+        let slice = hgl_ai_cap::turn_slice(&format!("cap-test-{name}-{}", std::process::id()));
+        let mut cmd = sh("systemctl --user cat \"$HGL_AI_SLICE\"");
+        cmd.env("TMPDIR", tmp.path());
+        let mut child = CapCommand::new(CapSpec::new(128 * MIB), &cmd)
+            .method(Method::Scope)
+            .slice(&slice)
+            .slice_cpus(cpus)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = String::new();
+        child
+            .take_stdout()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(child.wait().unwrap().status, 0);
+        assert!(
+            out.contains(&format!("{slice}.d/50-MemoryMax.conf")),
+            "{out}"
+        );
+        (out, format!("{slice}.d/50-CPUQuota.conf"))
+    };
+    let (out, file) = unit("cpus", Some(3));
+    let own = out.split_once(&file).unwrap_or_else(|| panic!("{out}")).1;
+    let own = own.split("\n# /").next().unwrap();
+    assert!(own.contains("CPUQuota=300.00%"), "{out}");
+    let (out, file) = unit("nocpus", None);
+    assert!(!out.contains(&file), "{out}");
+}
+
+/// 70 GiB for all caps: two of 40 do not fit together.
+#[cfg(target_os = "linux")]
+fn shared_host(space: &str) -> hgl_ai_cap::admission::Host {
+    let settings = Settings {
+        total: 70 << 30,
+        reserve: 0,
+        start_percent: 25,
+        block_for: Duration::from_secs(300),
+        recheck: Duration::from_secs(2),
+        report_every: Duration::from_secs(60),
+        slice_wait: Duration::from_secs(1),
+    };
+    hgl_ai_cap::admission::Host::scripted(space, settings)
+}
+
+/// hgl-ai#3051: a cap in another process holds its share of the host until that process
+/// is gone, killed without a chance to give it back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_cap_frees_its_share_of_the_host() {
+    let space = format!("hgl-ai-cap-killed-{}", std::process::id());
+    let mut holder = helper_cmd(&format!("share:{space}"))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(holder.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "held\n");
+    let pid = holder.id();
+    let mut said = Vec::new();
+    let share = shared_host(&space).admit(40 << 30, |line| {
+        if said.is_empty() {
+            // Reaped, so its sockets are closed before the next check.
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+        }
+        said.push(line);
+    });
+    holder.wait().unwrap();
+    share.unwrap();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains(&format!("40G pid {pid}")), "{said:?}");
+    assert!(said[1].starts_with("the host has room"), "{said:?}");
 }

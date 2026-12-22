@@ -104,6 +104,11 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         if args.first() == Some(&"show") {
             return answer(0, format!("{} {}\n", "a".repeat(40), "c".repeat(40)));
         }
+        // The prepared base's root tree (hgl-ai#2932).
+        let base = "b".repeat(40);
+        if args.contains(&"show") && args.contains(&base.as_str()) {
+            return answer(0, format!("{base} {}\n", "d".repeat(40)));
+        }
         // A pull request comparison (BUILD-15): HEAD descends from the base and differs.
         if args.contains(&"rev-parse") {
             return answer(0, format!("{}\n", "b".repeat(40)));
@@ -568,6 +573,10 @@ fn projected_gate_steps_compare_against_the_prepared_base() {
         &mut |_| {},
     );
     assert_eq!(statuses(&done.summary), [StepStatus::Pass; 3]);
+    // The verdict names both trees that those comparisons read (hgl-ai#2932).
+    let verdict = hgl_ai_proto::build::VerdictValue::of(&done.summary).unwrap();
+    assert_eq!(verdict.tree, Some("c".repeat(40)));
+    assert_eq!(verdict.base_tree, Some("d".repeat(40)));
 }
 
 #[test]
@@ -1544,6 +1553,33 @@ fn pooled_build(
     b
 }
 
+/// hgl-ai#3051: a step's caps go without a share of the host only where the pool counted
+/// the step; a recipe cannot claim it.
+#[test]
+fn only_a_pooled_step_is_marked_as_admitted() {
+    let host = super::admission::Host::new(8 << 30, 8, true);
+    for pooled in [true, false] {
+        let mut build = pooled_build(&host, &[("a", 1, None)]);
+        if !pooled {
+            build.opts.admission = None;
+        }
+        let forged = (super::POOLED_ENV.to_owned(), "forged".to_owned());
+        build.recipe.env.extend([forged]);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let marks: Vec<_> = step
+                .env
+                .iter()
+                .filter(|(k, _)| k == super::POOLED_ENV)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(marks, if pooled { vec!["1"] } else { vec![] });
+            pass()
+        });
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        assert_eq!(statuses(&done.summary), [StepStatus::Pass]);
+    }
+}
+
 #[test]
 fn only_dispatchable_waiters_can_hold_up_other_builds() {
     for (group, busy, peer_can_start) in [
@@ -1624,6 +1660,164 @@ fn a_waiting_step_shows_what_holds_it_until_it_starts() {
     assert_eq!(seen.last(), Some(&None));
     assert_eq!(result.summary.admission, None);
     assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
+}
+
+/// hgl-ai#3066 (owner, 22 December 2026): "critical so we can fix manually when
+/// something is not working as expected". A file that cannot be used changes nothing;
+/// the next good one starts the waiting step in the same process.
+#[test]
+fn a_step_held_by_a_figure_starts_once_the_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    let write = |backfill, growth| {
+        let mut cfg = hgl_ai_config::Config::new("lab1");
+        cfg.builder.step_memory_gib = Some(12);
+        cfg.builder.step_reserve_gib = Some(0);
+        cfg.builder.step_backfill_seconds = Some(backfill);
+        let text = toml::to_string(&cfg).unwrap();
+        let text = text.replace(
+            "[builder]",
+            &format!("[builder]\nstep_growth_percent = {growth}"),
+        );
+        std::fs::write(&file, text).unwrap();
+    };
+    write(120, 25);
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let time = host.script_clock();
+    host.follow(&file);
+    let peer = host.build().client(|| {});
+    let running = peer.take(6 << 30, false).unwrap();
+    assert!(peer.take(8 << 30, true).is_none());
+    time(120);
+    // It fits beside the running step, but the older request holds it back.
+    let build = pooled_build(&host, &[("held", 4, None)]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let mut seen = Vec::new();
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        let Some(wait) = &s.admission else { return };
+        assert_eq!(wait.reason, hgl_ai_proto::build::AdmissionBlock::Backfill);
+        seen.push(wait.figures.clone().unwrap());
+        match seen.len() {
+            1 => write(0, 101),
+            _ => write(0, 25),
+        }
+    });
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].contains("step_backfill_seconds=120 "), "{seen:?}");
+    assert!(seen[1].contains("step_backfill_seconds=120 "), "{seen:?}");
+    let why = "builder.step_growth_percent must be from 0 to 100";
+    assert!(
+        seen[1].contains("configuration file refused ") && seen[1].contains(why),
+        "{seen:?}"
+    );
+    let now = host.figures();
+    assert!(
+        now.contains("step_backfill_seconds=0 ") && now.contains("(changed "),
+        "{now}"
+    );
+    assert!(!now.contains("refused"), "{now}");
+    drop(running);
+}
+
+/// `[builder] step_max_parallel` over a 12 GiB pool.
+fn write_width(file: &Path, width: u32) {
+    let mut cfg = hgl_ai_config::Config::new("lab1");
+    cfg.builder.step_memory_gib = Some(12);
+    cfg.builder.step_reserve_gib = Some(0);
+    cfg.builder.step_max_parallel = Some(width);
+    cfg.save(file).unwrap();
+}
+
+/// r5 on #3152: a step queued while the width was larger headed the queue for good
+/// once an earlier step became the only one that could run next.
+#[test]
+fn a_width_lowered_to_one_does_not_leave_a_later_step_at_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    write_width(&file, 8);
+    let host = super::admission::Host::new(12 << 30, 32, true);
+    host.follow(&file);
+    let mut build = pooled_build(
+        &host,
+        &[
+            ("first", 4, Some("a")),
+            ("second", 4, Some("b")),
+            ("large", 12, Some("c")),
+        ],
+    );
+    build.recipe.steps[1].needs = vec!["step:first".into()];
+    let release = Gate::new();
+    let order = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        order.lock().unwrap().push(step.name.clone());
+        if step.name == "first" {
+            release.wait();
+        }
+        pass()
+    });
+    let mut lowered = false;
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        if !lowered && s.admission.as_ref().is_some_and(|w| w.step == "large") {
+            write_width(&file, 1);
+            lowered = true;
+            release.open();
+        }
+    });
+    assert!(lowered);
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    assert_eq!(*order.lock().unwrap(), ["first", "second", "large"]);
+}
+
+/// r5 on #3152: the steps already running can fill a lowered width. The step still
+/// queued cannot start then, so it holds back no other build.
+#[test]
+fn a_build_full_at_a_lowered_width_withdraws_its_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    write_width(&file, 8);
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let time = host.script_clock();
+    host.follow(&file);
+    let peer = host.build().client(|| {});
+    let build = pooled_build(
+        &host,
+        &[
+            ("a", 1, Some("a")),
+            ("b", 1, Some("b")),
+            ("large", 12, Some("c")),
+        ],
+    );
+    let release = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        if step.name != "large" {
+            release.wait();
+        }
+        pass()
+    });
+    // Over step_small_mib, so it may not pass the waiting step.
+    let ask = || peer.take(2 << 30, false);
+    let mut held = None;
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        let waits = s.admission.as_ref().is_some_and(|w| w.step == "large");
+        match held {
+            None if waits => {
+                time(120);
+                held = Some(ask().is_none());
+                write_width(&file, 2);
+                host.retry_waiter();
+            }
+            Some(true) if !waits => {
+                assert!(ask().is_some());
+                held = Some(false);
+                release.open();
+                release.open();
+            }
+            _ => {}
+        }
+    });
+    assert_eq!(held, Some(false));
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
 }
 
 #[test]
@@ -1891,7 +2085,7 @@ fn a_failed_prerequisites_group_does_not_take_idle_cores() {
 }
 
 #[test]
-fn census_loss_serializes_queued_steps_without_stopping_a_peer_build() {
+fn a_fallback_serializes_queued_steps_without_stopping_a_peer_build() {
     use super::admission::Host;
     let mut host = Host::new(9 << 30, 12, false);
     std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
@@ -1963,53 +2157,63 @@ fn census_loss_serializes_queued_steps_without_stopping_a_peer_build() {
 }
 
 #[test]
-fn a_census_abort_retry_stays_serial_while_another_job_regains_parallel_steps() {
-    let mut host = super::admission::Host::new(9 << 30, 12, false);
-    let pool = std::sync::Arc::get_mut(&mut host).unwrap();
-    pool.profiles = true;
-    pool.probe = Some(Box::new(|| Ok(())));
-    host.fall_back("census abort: test");
-    let other = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
-    let peer = other.opts.admission.as_ref().unwrap();
-    assert_eq!(peer.width(), 1);
-    assert!(!peer.profiling());
-    // The probe passes between the abort and the job's retry.
-    assert!(host.reprobe().unwrap().is_ok());
-    assert_eq!(peer.width(), 8);
-    assert!(peer.profiling());
-    let mut retry = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
-    retry.opts.admission = Some(host.retry_build());
-    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        assert!(!spec.track_profile);
-        pass()
-    });
-    let result = retry.run::<1>(&exec, &Cancel::default(), |s| {
-        assert!(
-            statuses(s)
-                .iter()
-                .filter(|s| **s == StepStatus::Running)
-                .count()
-                <= 1
-        );
-    });
-    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
-
-    let release = Gate::new();
+fn a_lost_process_count_gives_the_build_its_cause() {
+    let mut host = super::admission::Host::new(2 << 30, 4, false);
+    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
+    let build = pooled_build(&host, &[("step", 1, None)]);
     let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
         assert!(spec.track_profile);
-        release.wait();
-        pass()
-    });
-    let mut overlap = false;
-    let result = other.run::<1>(&exec, &Cancel::default(), |s| {
-        if !overlap && statuses(s) == [StepStatus::Running; 2] {
-            overlap = true;
-            release.open();
-            release.open();
+        StepRun {
+            unreachable: true,
+            error: Some("no complete count".into()),
+            ..Default::default()
         }
     });
-    assert!(overlap);
-    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert!(result.unreachable);
+    assert_eq!(result.summary.reason.as_deref(), Some("no complete count"));
+}
+
+#[test]
+fn a_census_abort_retry_keeps_parallel_steps_unless_the_probe_fails() {
+    for works in [true, false] {
+        let mut host = super::admission::Host::new(9 << 30, 12, false);
+        let pool = std::sync::Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.probe = Some(Box::new(move || match works {
+            true => Ok(()),
+            false => Err(std::io::Error::other("no profile")),
+        }));
+        host.recheck();
+        let build = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
+        let release = Gate::new();
+        let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(spec.track_profile, works);
+            if works {
+                release.wait();
+            }
+            pass()
+        });
+        let mut overlap = false;
+        let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+            if !overlap && statuses(s) == [StepStatus::Running; 2] {
+                overlap = true;
+                release.open();
+                release.open();
+            }
+        });
+        assert_eq!(overlap, works);
+        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
+        assert_eq!(
+            host.mode(),
+            if works {
+                "distinct step trees verified"
+            } else {
+                "serial steps (cannot distinguish process trees: probe failed after a \
+                 census abort: no profile; probing again)"
+            }
+        );
+    }
 }
 
 #[test]

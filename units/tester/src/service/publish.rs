@@ -1,13 +1,20 @@
 //! The record is final before its events. Each send has its own stable
 //! message id and acknowledgement, so restart can finish the sequence.
 use super::*;
+use crate::asker::{self, Asker};
+use hgl_ai_kit::hub::Seat;
 
-fn change(r: &Value) -> About {
-    let mut a: About = serde_json::from_value(r["about"].clone()).unwrap_or_default();
+fn change(r: &Value, asker: Option<&Asker>) -> About {
+    // A saved request is evidence of its task even without the copied about.
+    let about = match &r["about"] {
+        Value::Null => &r["asked"]["request"]["env"]["about"],
+        about => about,
+    };
+    let mut a: About = serde_json::from_value(about.clone()).unwrap_or_default();
     a.repo = Some(r["repo"].as_str().unwrap_or_default().into());
     a.head = r["head"].as_str().map(String::from);
-    if a.ask.is_none() {
-        a.ask = r["asked"]["event"]["ask"].as_str().map(String::from);
+    if let Some(asker) = asker {
+        a.ask = Some(asker.ask.clone());
     }
     a
 }
@@ -23,15 +30,13 @@ fn run(r: &Value, event: &str) -> Value {
 }
 pub(super) async fn started(h: &dyn Hub, r: &Value) -> Result<()> {
     let id = field(r, "id")?;
+    let asker = asker::of(r)?;
     let mut v = run(r, "started");
     if let Some(b) = r.get("build") {
         v["build"] = b.clone()
     }
-    if let Some(seat) = r["notify"]
-        .as_str()
-        .or_else(|| r["asked"]["event"]["notify"].as_str())
-    {
-        v["asker"] = json!({"kind":"control","name":seat});
+    if let Some(asker) = &asker {
+        v["asker"] = json!(asker.seat);
     } else {
         v["by"] = r["asked"]["request"]["env"]["sender"]
             .as_str()
@@ -45,30 +50,24 @@ pub(super) async fn started(h: &dyn Hub, r: &Value) -> Result<()> {
     }
     if let Some(steps) = plan::selectors(r)? {
         v["tests"] = json!(steps);
-        v["times"] = json!(r["times"].as_u64().unwrap_or(1))
+        v["times"] = json!(plan::times(&r["times"])?)
     }
     h.publish(
         Draft::new("evt.tester.run", v)
             .id(format!("run-{id}-s"))
-            .about(change(r)),
+            .about(change(r, asker.as_ref())),
     )
     .await?;
     Ok(())
 }
-pub(super) fn progress(
-    r: &Value,
-    seq: u64,
-    passed: u64,
-    failed: u64,
-    left: u64,
-    suite: Option<&str>,
-) -> Draft {
+pub(super) fn progress(r: &Value, seq: u64, now: &super::progress::Change) -> Draft {
+    let (passed, failed, left) = (now.passed, now.failed, now.left);
     let mut fields = vec![
         json!({"name":"passed","value":passed,"unit":"tests"}),
         json!({"name":"failed","value":failed,"unit":"tests"}),
         json!({"name":"suites_left","value":left,"unit":"suites"}),
     ];
-    if let Some(name) = suite {
+    if let Some(name) = &now.suite {
         fields.push(json!({"name":"suite","value":crate::redact::single_line(name, 200)}))
     }
     let mut v = json!({"work":{"kind":"run","id":r["id"]},"fields":fields});
@@ -77,27 +76,24 @@ pub(super) fn progress(
     }
     Draft::new("evt.tester.progress", v)
         .id(format!("run-{}-p{seq}", work(r)))
-        .about(change(r))
+        .about(change(r, asker::of(r).ok().flatten().as_ref()))
 }
 pub(super) async fn mark(h: &dyn Hub, id: &str, flag: &str) -> Result<()> {
-    loop {
-        let mut d = get(h, id).await?;
-        if d.value[flag] == true {
-            return Ok(());
-        }
-        d.value[flag] = true.into();
-        match h.doc_update(&d.name, d.value, d.revision).await {
-            Ok(_) => return Ok(()),
-            Err(HubError::Conflict { .. }) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
+    amend(h, id, |r| {
+        let owed = r[flag] != true;
+        r[flag] = true.into();
+        Ok(owed)
+    })
+    .await
+    .map(drop)
 }
 pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
     if r["published"] == true {
         return Ok(());
     }
     let id = field(r, "id")?;
+    // Refuse a record with two answers to who asked before any result is sent.
+    let asker = asker::of(r)?;
     let mut body = r.clone();
     for k in [
         "asked",
@@ -121,8 +117,14 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
     ] {
         body.as_object_mut().unwrap().remove(k);
     }
-    let about = change(r);
-    if (r["sent_start"] == true || judged(r)) && r["sent_end"] != true {
+    if !plan::is_replacement(r) {
+        // Readers take a second result that replaces the same run for a
+        // repeat of the first, and would drop this one (hgl-ai#2887).
+        body.as_object_mut().unwrap().remove("replaces");
+    }
+    let about = change(r, asker.as_ref());
+    // A run that did not run ends in evt.tester.not_run alone.
+    if judged(r) && r["sent_end"] != true {
         let mut ended = run(r, "ended");
         ended["counts"] = json!({
             "passed":r["tests"]["passed"].as_u64().unwrap_or(0),
@@ -157,18 +159,14 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
             .await?;
             mark(h, id, "sent_verdict").await?;
         }
-        if let Some(seat) = r["notify"]
-            .as_str()
-            .or_else(|| r["asked"]["event"]["notify"].as_str())
-        {
-            ensure!(about.ask.is_some(), "missing note correlation");
-            h.send_note(
-                seat,
-                Draft::new("note.test", body)
-                    .id(format!("test-{id}"))
-                    .about(about),
-            )
-            .await?;
+        if let Some(asker) = &asker {
+            let note = Draft::new("note.test", body)
+                .id(format!("test-{id}"))
+                .about(about);
+            match &asker.seat {
+                Seat::Control { name } => h.send_note(name, note).await?,
+                parts => h.send_note_to(parts, note).await?,
+            };
         }
     }
     mark(h, id, "published").await

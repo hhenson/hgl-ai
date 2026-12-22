@@ -8,13 +8,20 @@ use hgl_ai_kit::{
         player::{Fixtures, PLAYED_HOST, Player, UnitToml},
     },
 };
+use replies::{builder_wrote, direct_wrote, ready_pass, tester_wrote};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 kit::command_player_test!();
 
+#[path = "contracts/replies.rs"]
+mod replies;
+#[path = "contracts/workers.rs"]
+mod workers;
+
 const RULES: &str = "doc.rules.rules";
 const SEAT: &str = "doc.bridge.seat.control.desk";
+const TOPIC: &str = "doc.bridge.seat.topic.desk.demo.12";
 const CLEAN: &str = "control-seat-topic.json";
 fn contracts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts")
@@ -24,12 +31,43 @@ fn unit() -> UnitToml {
 }
 fn rules(holds: Value) -> Value {
     json!({"accounts":{"login":{"host":PLAYED_HOST,"user":"user","runtime":"codex"}},
+        "models":{"model-a":{"family":"gpt"}},
         "seat":[{"name":"desk","role":"designer","model":"model-a","account":"login"}],
         "dispatch_hold":{"holds":holds}})
 }
 
+/// The text of a task, as state folds it: a new session starts from it.
+fn thread(issue: u64) -> Value {
+    json!({"repo":"demo","issue":issue,"parts":1,
+        "issue_text":{"title":"Fix drain","author":"owner"},"comments":[],
+        "folded":{"place":1,"id":format!("issue-{issue}")}})
+}
+
 fn hold() -> Value {
     json!({"id":7,"by":"operator","reason":"maintenance","at":"20261219T120000Z","host":PLAYED_HOST,"seats":["desk"]})
+}
+
+/// The played command, as a topic's session runs it: it prepares first
+/// (cmd.bridge.prepared.v1). A control seat's own turn does not.
+fn preparing(dir: &Path, roles: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let text = r#"#!/usr/bin/env bash
+request=$(cat "$3")
+if [ "$5" = --prepared-v1 ]; then
+  [[ $request =~ '"turn_id":"'([^'"']*) ]] && turn=${BASH_REMATCH[1]}
+  [[ $request =~ '"binding":{'[^}]*'"number":'([0-9]+) ]] && number=${BASH_REMATCH[1]}
+  exec 3<> "/dev/tcp/${HGL_AI_NOTE_ENDPOINT/://}"
+  echo "{\"token\":\"$HGL_AI_NOTE_TOKEN\",\"prepared\":{\"turn_id\":\"$turn\",\"binding\":$number,\"writes\":false,\"start_head\":null,\"session\":\"new\"}}" >&3
+  IFS= read -r reply <&3
+  exec 3>&-
+  [[ $reply == '{"accepted":'* ]] || exit 1
+fi
+exec "ROLES" "$@"
+"#;
+    let program = dir.join("preparing");
+    std::fs::write(&program, text.replace("ROLES", roles.to_str().unwrap())).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
 }
 
 fn options(dir: &Path, roles: PathBuf) -> Options {
@@ -39,6 +77,9 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         data_dir: dir.into(),
         contracts: contracts(),
         models: Default::default(),
+        adaptors: Default::default(),
+        tuning: Default::default(),
+        file: None,
     }
 }
 
@@ -60,31 +101,67 @@ fn copy_fixtures(src: &Path, dst: &Path) {
         }
     }
 }
-// The kit expects every ok request to succeed. Give its end-wait example
-// a seat served in this slice. Play the original worker request below too.
-fn control_fixture(root: &Path) -> Value {
-    copy_fixtures(&contracts(), root);
-    let mut example = worker_wait();
-    example["body"]["wait"]["seat"] = json!({"kind":"control","name":"desk"});
-    std::fs::write(root.join(END_WAIT), example.to_string()).unwrap();
-    let wait = &example["body"]["wait"];
-    json!({"seat":wait["seat"],"asks":[{"kind":"build","id":wait["ask"],"task":wait["task"]}]})
+/// The documents that the ok examples of the bridge's requests act on: a
+/// worker that waits on a build here, and one whose turn a dead host left.
+fn seeded() -> Vec<(&'static str, Value)> {
+    let end_wait = worker_wait();
+    let wait = &end_wait["body"]["wait"];
+    let turn = "20261219T120000Z-host-a-impl-demo-18-1-1";
+    let displaced = json!({"kind":"worker","role":"impl","repo":"demo","issue":18});
+    let start = json!({"phase":"started","id":turn,"host":"host-a","seat":displaced,
+        "role":"implementor","family":"claude","started_at":"20261219T120000Z","can_write":true,
+        "notes":[{"id":"note-1801-7c1e"}],"task":{"repo":"demo","issue":18},"binding":1});
+    vec![
+        (
+            "doc.bridge.seat.worker.debug.demo.12",
+            json!({"seat":wait["seat"],"repo":"demo","issue":12,
+                "asks":[{"kind":"build","id":wait["ask"],"task":wait["task"]}],
+                "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+                    "level":"task-only","proven":false,"step":"seeded"}]}),
+        ),
+        (
+            "doc.bridge.seat.worker.impl.demo.18",
+            json!({"seat":displaced,"repo":"demo","issue":18,
+                "bindings":[{"number":1,"host":"host-a","account":"claude-a",
+                    "model":"claude-opus-5-5","level":"task-only","proven":true,"step":"seeded"}],
+                "turn":{"id":turn,"started_at":"20261219T120000Z","notes":["note-1801-7c1e"],
+                    "end_id":"evt-1811-7c1e","binding":1,"start":start}}),
+        ),
+    ]
+}
+
+/// The accounts and the mix that the ok binds name.
+fn example_rules() -> Value {
+    let mut rules = rules(json!([]));
+    for (name, host, runtime) in [
+        ("claude-a", "host-a", "claude"),
+        ("claude-b", "host-b", "claude"),
+        ("kimi-a", "host-a", "kimi"),
+    ] {
+        rules["accounts"][name] = json!({"host":host,"user":"user","runtime":runtime});
+    }
+    rules["models"] = json!({"model-a":{"family":"gpt"},"claude-opus-5-5":{"family":"claude"},
+        "kimi-code/k3.1-pro":{"family":"kimi"}});
+    rules["mix"] = json!([{"role":"impl","class":"standard","models":[
+        {"model":"claude-opus-5-5","accounts":["claude-a","claude-b"]},
+        {"model":"kimi-code/k3.1-pro","accounts":["kimi-a"]}]}]);
+    rules
 }
 
 #[tokio::test(start_paused = true)]
 async fn service() {
     let dir = tempfile::tempdir().unwrap();
     let opts = options(dir.path(), "roles".into());
-    let root = dir.path().join("contracts");
-    let seat = control_fixture(&root);
     let report = contract::service_with(
-        &[root],
+        &[contracts()],
         Path::new("unit.toml"),
         |p| {
-            p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules(json!([])));
+            p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", example_rules());
         },
         |hub| async move {
-            hub.doc_create(SEAT, seat).await?;
+            for (name, value) in seeded() {
+                hub.doc_create(name, value).await?;
+            }
             let boot = hub.clock().now();
             Bridge::start(hub, opts, boot).await
         },
@@ -113,6 +190,14 @@ async fn service() {
     assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
 }
 
+fn demo() -> kit::About {
+    kit::About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        ..Default::default()
+    }
+}
+
 struct H {
     _dir: tempfile::TempDir,
     p: Player,
@@ -136,6 +221,11 @@ impl H {
         p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules(holds));
         let findings = p.supply_docs(&unit()).await;
         assert!(findings.is_empty(), "{findings:?}");
+        let state = p.connect(&p.identity("state"));
+        for issue in [11, 12, 13] {
+            let key = format!("doc.state.thread.demo.{issue}");
+            state.doc_create(&key, thread(issue)).await.unwrap();
+        }
         let roles = CommandPlayer::new(
             &[contracts()],
             "cmd.roles.turn.v2",
@@ -143,7 +233,7 @@ impl H {
         )
         .unwrap();
         roles.answer(CLEAN).unwrap();
-        let opts = options(dir.path(), roles.program().into());
+        let opts = options(dir.path(), preparing(dir.path(), roles.program()));
         Self {
             _dir: dir,
             p,
@@ -165,18 +255,27 @@ impl H {
         let doc = hub.doc_get(RULES).await.unwrap().unwrap();
         hub.doc_update(RULES, rules, doc.revision).await.unwrap();
     }
+    /// A note that names no task, so its turn is the control seat's own.
     async fn send(&self, id: &str) -> Place {
+        self.p
+            .connect("coordinator")
+            .send_note(
+                "desk",
+                Draft::new("note.assign", json!({"text":"private"})).id(id),
+            )
+            .await
+            .unwrap()
+            .place
+    }
+    /// A note about demo#12, which goes to that task's topic.
+    async fn send_task(&self, id: &str) -> Place {
         self.p
             .connect("coordinator")
             .send_note(
                 "desk",
                 Draft::new("note.assign", json!({"text":"private"}))
                     .id(id)
-                    .about(kit::About {
-                        repo: Some("demo".into()),
-                        issue: Some(12),
-                        ..Default::default()
-                    }),
+                    .about(demo()),
             )
             .await
             .unwrap()
@@ -218,6 +317,10 @@ impl H {
             .unwrap()
             .unwrap()
             .value
+    }
+    async fn doc(&self, name: &str) -> Value {
+        let hub = self.p.connect(&self.p.identity("bridge"));
+        hub.doc_get(name).await.unwrap().unwrap().value
     }
     fn events(&self, kind: &str) -> Vec<Message> {
         messages(&self.p.hub, kind)
@@ -673,15 +776,16 @@ async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_fir
     let builder = h.p.connect(&h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
     let running = h.start().await;
-    let first = h.send("asking").await;
+    let first = h.send_task("asking").await;
     let d = requests.next().await.unwrap().unwrap();
     let request = d.message.as_ref().unwrap();
     let id = &request.env.id;
     assert_eq!(request.env.sender, h.p.identity("bridge"));
     assert_eq!(request.env.role.as_deref(), Some("designer"));
-    assert_eq!(request.env.seat.as_deref(), Some("desk"));
-    assert_eq!(request.body["notify"], "desk");
-    assert_eq!(h.record().await["asks"][0]["id"], *id);
+    assert!(request.env.seat.is_none() && request.body.get("notify").is_none());
+    let topic = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    assert_eq!(json!(request.env.from_seat()), topic);
+    assert_eq!(h.doc(TOPIC).await["asks"][0]["id"], *id);
     h.p.hub.redeliver(&first);
     h.change(rules(json!([restart()]))).await;
     h.p.hub
@@ -715,15 +819,22 @@ async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_fir
     d.ack().await.unwrap();
     h.ack(&first).await;
     h.state("waiting", None).await;
-    let later = h.send("queued").await;
-    let (ok, _) = h.p.contracts.examples("note.test.v1").unwrap();
-    let mut example = ok[0].value.clone();
+    let later = h.send_task("queued").await;
+    let mut example = ready_pass(&h);
     example["env"]["about"]["ask"] = json!(id);
-    h.p.seat = "desk".into();
-    let (answer, place) = h.p.give(&example, false).unwrap();
+    tester_wrote(&h.p, &topic, id, &example["body"]).await;
+    // The topic asked, so the tester answers the topic.
+    let answer = "tested";
+    let about = serde_json::from_value(example["env"]["about"].clone()).unwrap();
+    let note = Draft::new("note.test", example["body"].clone())
+        .id(answer)
+        .about(about);
+    let tester = h.p.connect(&h.p.identity("tester"));
+    let asker = serde_json::from_value(topic.clone()).unwrap();
+    let place = tester.send_note_to(&asker, note).await.unwrap().place;
     h.ack(&place).await;
     h.ack(&later).await;
-    assert_eq!(h.record().await["asks"], json!([]));
+    assert_eq!(h.doc(TOPIC).await["asks"], json!([]));
     let runs = h.roles.runs();
     assert_eq!(runs.len(), 3);
     assert_eq!(runs[1]["request"]["notes"][0]["note"]["env"]["id"], answer);
@@ -748,7 +859,7 @@ async fn an_ending_note_waits_and_keeps_its_place() {
         .await
         .unwrap();
     let running = h.start().await;
-    let place = h.send("queued").await;
+    let place = h.send_task("queued").await;
     let end =
         h.p.connect("coordinator")
             .send_note(
@@ -768,10 +879,13 @@ async fn an_ending_note_waits_and_keeps_its_place() {
     h.change(rules(json!([]))).await;
     h.ack(&end).await;
     h.ack(&place).await;
-    assert_eq!(
-        h.roles.runs()[0]["request"]["notes"][0]["note"]["env"]["id"],
-        "closed"
-    );
+    // The closure ends the topic with no turn, so both notes are dropped.
+    assert!(h.roles.runs().is_empty());
+    for note in ["closed", "queued"] {
+        let end = &h.doc(&format!("doc.bridge.note.{note}")).await["end"];
+        assert_eq!(end["kind"], "drop");
+        assert!(end["cleared"]["revision"].as_u64().unwrap() > 0);
+    }
     assert_eq!(h.record().await["asks"], json!([]));
     running.stop().await.unwrap();
     h.check();
@@ -843,7 +957,7 @@ async fn a_task_hold_is_visible_behind_a_moved_note() {
         )
         .await
         .unwrap();
-    let place = h.send("paused").await;
+    let place = h.send_task("paused").await;
     h.state("held", Some(2)).await;
     assert_eq!(
         h.events("evt.bridge.seat").last().unwrap().body["held"]["id"],
@@ -865,7 +979,7 @@ async fn an_unreadable_hold_holds_and_a_fleet_hold_covers_the_seat() {
     h.state("idle", None).await;
     h.change(rules(json!("broken"))).await;
     h.state("held", Some(0)).await;
-    let place = h.send("wait").await;
+    let place = h.send_task("wait").await;
     h.state("held", Some(1)).await;
     for (n, scope) in [
         json!({"kind":"fleet"}),
@@ -1418,7 +1532,7 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     let m = delivery.message.as_ref().unwrap();
     assert_eq!(m.env.sender, sender);
     assert_eq!(m.env.id, "test-y");
-    let queued = h.send("queued-y").await;
+    let queued = h.send_task("queued-y").await;
     tester
         .answer(
             m,
@@ -1440,6 +1554,8 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     let (examples, _) = h.p.contracts.examples("note.test.v1").unwrap();
     let mut answer = examples[0].value.clone();
     answer["env"]["about"]["ask"] = json!("test-y");
+    let desk = json!({"kind":"control","name":"desk"});
+    answer["body"] = direct_wrote(&h.p, &desk, &test).await;
     h.p.seat = "desk".into();
     let (_, place) = h.p.give(&answer, false).unwrap();
     h.ack(&place).await;
@@ -1843,7 +1959,7 @@ async fn retire_without_saved_start(helped: bool) {
     let mut value =
         json!({"seat":seat,"serving":"first","turn":turn,"asks":[ask],"events":[event]});
     let revision = first.doc_create(SEAT, value.clone()).await.unwrap();
-    h.send("admitted").await;
+    h.send_task("admitted").await;
     first
         .doc_create(
             "doc.bridge.note.admitted",
@@ -1965,7 +2081,7 @@ async fn inherited_turn(retiring: bool, expired: bool) -> (H, Value) {
         .unwrap();
     let mut note = json!({"id":"admitted","kind":"assign","from":"coordinator"});
     if !expired {
-        note["seq"] = json!(h.send("admitted").await.seq);
+        note["seq"] = json!(h.send_task("admitted").await.seq);
     }
     let start = json!({"id":id,"started_at":turn["started_at"],"seat":seat,
         "task":{"repo":"demo","issue":12},"phase":"started","notes":[note],
@@ -2533,7 +2649,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
         Some(m.env.id.as_str())
     );
     h.roles.answer(CLEAN).unwrap();
-    let queued = h.send("after-replay").await;
+    let queued = h.send_task("after-replay").await;
     let reply = if sent {
         json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]},"repeated":true})
     } else {
@@ -2556,9 +2672,11 @@ async fn replay_after_cut(sent: bool, moved: bool) {
         usize::from(sent)
     );
     if sent {
-        let (examples, _) = h.p.contracts.examples("note.test.v1").unwrap();
-        let mut answer = examples[0].value.clone();
+        let mut answer = ready_pass(&h);
         answer["env"]["about"]["ask"] = ask["id"].clone();
+        let desk = json!({"kind":"control","name":"desk"});
+        let id = ask["id"].as_str().unwrap();
+        tester_wrote(&h.p, &desk, id, &answer["body"]).await;
         h.p.seat = "desk".into();
         let (_, place) = h.p.give(&answer, false).unwrap();
         h.ack(&place).await;

@@ -50,10 +50,11 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, HOST_PREFIX, Hub, HubError,
-    Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat,
-    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_message_stream,
-    check_name, is_host, is_sender, is_token, reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
+    HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
+    Seat, SendReceipt, StreamState, binding, check_durable, check_event_filters,
+    check_inbox_filters, check_kv_key, check_message_stream, check_name, event_step, first_after,
+    gap_before, is_host, is_sender, is_token, reply_kind, stream_and_subject, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -276,6 +277,17 @@ impl Conn {
     async fn stream(&self, name: &str) -> Result<jetstream::stream::Stream<()>> {
         let stream = self.js.get_stream_no_info(name).await;
         stream.map_err(|e| self.failed(&format!("opening stream {name}"), e))
+    }
+
+    /// What the hub says of stream `name` now: a request at each call.
+    async fn stream_info(&self, name: &str) -> Result<jetstream::stream::Info> {
+        let subject = format!("{API_PREFIX}.STREAM.INFO.{name}");
+        self.guarded(&subject, async {
+            let stream = self.js.get_stream(name).await;
+            let stream = stream.map_err(|e| self.failed(&format!("reading stream {name}"), e))?;
+            Ok(stream.cached_info().clone())
+        })
+        .await
     }
 
     async fn consumer_info(
@@ -704,24 +716,36 @@ impl NatsHub {
                 return Err(conflict(r.0));
             }
         }
-        let bytes = |value: Value| serde_json::to_vec(&value).expect("a value is JSON").into();
+        let bytes = |value: Value| serde_json::to_vec(&value).expect("a value is JSON");
         let failed = |r: Revision, e: kv::UpdateError| match e.kind() {
             kv::UpdateErrorKind::WrongLastRevision => conflict(r.0),
             _ => conn.failed(&format!("writing {name}"), e),
         };
         let written = conn.guarded(&subject, async {
             match change {
+                // As async-nats' `create`, whose error does not keep what the hub said: a
+                // hub that is away or full would read as a refusal.
                 DocWrite::Create(value) => {
-                    store
-                        .create(key, bytes(value))
+                    let (value, new) = (bytes(value), Revision(0));
+                    match store.update(key, value.clone().into(), new.0).await {
+                        Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {}
+                        written => return written.map_err(|e| failed(new, e)),
+                    }
+                    let entry = store
+                        .entry(key)
                         .await
-                        .map_err(|e| match e.kind() {
-                            kv::CreateErrorKind::AlreadyExists => conflict(0),
-                            _ => conn.failed(&format!("creating {name}"), e),
-                        })
+                        .map_err(|e| conn.failed(&format!("reading {name}"), e))?;
+                    match entry {
+                        // Deleted: made again over what is left of it.
+                        Some(e) if e.operation != kv::Operation::Put => store
+                            .update(key, value.into(), e.revision)
+                            .await
+                            .map_err(|e| failed(new, e)),
+                        _ => Err(conflict(new.0)),
+                    }
                 }
                 DocWrite::Update(value, r) => store
-                    .update(key, bytes(value), r.0)
+                    .update(key, bytes(value).into(), r.0)
                     .await
                     .map_err(|e| failed(r, e)),
                 DocWrite::Delete(r) => store
@@ -850,9 +874,14 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
 }
 
 fn stored_place(stream: &str, seq: u64, published: time::OffsetDateTime) -> Result<Place> {
-    let accepted_at = Time::from_timestamp(published.unix_timestamp(), published.nanosecond())
+    let accepted_at = hub_time(published)
         .ok_or_else(|| HubError::Invalid(format!("invalid publish time at {stream}/{seq}")))?;
     Ok(Place::new(stream, seq).with_accepted_at(accepted_at))
+}
+
+/// A time that the hub gave, with its nanoseconds. `None`: it cannot be held.
+fn hub_time(t: time::OffsetDateTime) -> Option<Time> {
+    Time::from_timestamp(t.unix_timestamp(), t.nanosecond())
 }
 
 /// Where and when the hub put `msg`, and how many times it is given: from its JetStream metadata,
@@ -864,21 +893,6 @@ fn place_of(msg: &jetstream::Message) -> Result<(Place, u64)> {
     let delivered = u64::try_from(i.delivered).unwrap_or(1);
     let place = stored_place(i.stream, i.stream_sequence, i.published)?;
     Ok((place, delivered))
-}
-
-/// What `msg` fixed: the hex SHA-256 of its fixed envelope and its body. A request asked
-/// again under its id is the same request only where this is the same.
-fn binding(msg: &Message) -> String {
-    let mut env = msg.env.fixed();
-    if msg.env.passed
-        && let Some(fields) = env.as_object_mut()
-    {
-        // Only the unit's private pass subject can attest that the asker named no host.
-        fields.remove("host");
-    }
-    let fixed = serde_json::json!({ "env": env, "body": msg.body });
-    let digest = sha2::Sha256::digest(fixed.to_string().as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `r`, the reply on the reply subject of the request `kind` of `id` whose binding is
@@ -1101,8 +1115,8 @@ fn missing_hint(reason: String) -> String {
     }
 }
 
-/// Whether a JetStream request failed because the hub timed out or had no responders
-/// (exit 10), rather than a refusal (`is_unreachable_request`).
+/// Whether a JetStream request failed because the hub timed out, had no responders or
+/// could not do it now (exit 10), rather than a refusal (`is_unreachable_request`).
 fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
     use jetstream::context::{
         ConsumerInfoError, ConsumerInfoErrorKind, PublishError, PublishErrorKind, RequestError,
@@ -1123,7 +1137,8 @@ fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
     while let Some(e) = cur {
         away!(e;
             RequestError => RequestErrorKind::TimedOut | RequestErrorKind::NoResponders,
-            PublishError => PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe,
+            // No stream took it: async-nats' name for a publish with no responders.
+            PublishError => PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe | PublishErrorKind::StreamNotFound,
             ConsumerError => ConsumerErrorKind::TimedOut,
             // async-nats 0.42 drops the request source (including no
             // responders or a broken pipe) converting these two errors.
@@ -1135,9 +1150,21 @@ fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
             kv::UpdateError => kv::UpdateErrorKind::TimedOut,
             kv::StatusError => kv::StatusErrorKind::TimedOut,
         );
+        if e.is::<PublishError>()
+            && let Some(refusal) = e.source().and_then(|s| s.downcast_ref())
+            && is_the_hubs_state(refusal)
+        {
+            return true;
+        }
         cur = e.source();
     }
     false
+}
+
+/// The hub took a publish and could not store it, as with its storage full (503): its own
+/// state, which passes, and not what was sent (400).
+fn is_the_hubs_state(refusal: &jetstream::Error) -> bool {
+    refusal.code() >= 500
 }
 
 /// `create` again after each pause while it is refused at the consumer limit; any other
@@ -1174,8 +1201,9 @@ fn is_put(headers: Option<&async_nats::HeaderMap>) -> bool {
     if let Some(op) = headers.get("KV-Operation") {
         return !matches!(op.as_str(), "DEL" | "PURGE");
     }
+    // By its own name: one from the wire is not found under the same text.
     !headers
-        .get("Nats-Marker-Reason")
+        .get(async_nats::header::NATS_MARKER_REASON)
         .is_some_and(|reason| matches!(reason.as_str(), "MaxAge" | "Purge" | "Remove"))
 }
 
@@ -1426,6 +1454,68 @@ impl Hub for NatsHub {
         Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
     }
 
+    async fn events_tail(&self) -> Result<Place> {
+        let last = self.conn.stream_info(EVENTS).await?.state.last_sequence;
+        Ok(Place::new(EVENTS, last))
+    }
+
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        let (stream, subject) = stream_and_subject(of)?;
+        let info = self.conn.stream_info(&stream).await?;
+        let created = hub_time(info.created).ok_or_else(|| {
+            HubError::Invalid(format!(
+                "invalid creation time of {stream}: {}",
+                info.created
+            ))
+        })?;
+        Ok(StreamState {
+            stream,
+            subject,
+            created,
+            last: info.state.last_sequence,
+        })
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<EventStep> {
+        check_event_filters(filters)?;
+        let Some(first) = first_after(after, through)? else {
+            return Ok(EventStep::End);
+        };
+        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{EVENTS}");
+        let conn = &self.conn;
+        let stream = conn.stream(EVENTS).await?;
+        // Every subject of the stream, so that a place with no event is told from one
+        // whose event the filters pass by.
+        let found = conn.guarded(&subject, async {
+            match stream
+                .get_first_raw_message_by_subject("evt.>", first)
+                .await
+            {
+                Ok(raw) => Ok(Some(raw)),
+                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
+                    Ok(None)
+                }
+                Err(e) => Err(conn.failed(&format!("reading {EVENTS}/{first}"), e)),
+            }
+        });
+        let found = found.await?;
+        if let Some(gap) = gap_before(first, found.as_ref().map(|raw| raw.sequence), through) {
+            return Ok(gap);
+        }
+        let raw = found.expect("no gap: an event at the first place");
+        let place = stored_place(EVENTS, raw.sequence, raw.time)?;
+        let subject = raw.subject.as_str();
+        if !filters.iter().any(|f| crate::hub::matches(f, subject)) {
+            return Ok(EventStep::Passed(place));
+        }
+        Ok(event_step(subject, &raw.payload, place))
+    }
+
     /// Settled only at or below the consumer's acknowledgement floor: JetStream says no
     /// more of one message, so one settled above it reads as not settled yet.
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
@@ -1573,8 +1663,7 @@ mod tests {
     #[tokio::test]
     async fn a_watch_skips_a_raw_kv_delete_but_reports_a_document_purge() {
         use crate::testing::layout::{LaidOut, Layout};
-        let layout =
-            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["state"]).await;
         let hub = server
             .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
@@ -1596,8 +1685,7 @@ mod tests {
     #[tokio::test]
     async fn inbox_handles_disappearance_and_replacement_after_inspection() {
         use crate::testing::layout::{LaidOut, Layout};
-        let layout =
-            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["bridge.host-a"]).await;
         let hub = server
             .connect("bridge.host-a", Arc::new(crate::ScriptedClock::at_epoch()))
@@ -1652,8 +1740,7 @@ mod tests {
     #[tokio::test]
     async fn inbox_reopen_rechecks_the_current_durable() {
         use crate::testing::layout::{LaidOut, Layout};
-        let layout =
-            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["bridge.host-a"]).await;
         let hub = server
             .connect("bridge.host-a", Arc::new(crate::ScriptedClock::at_epoch()))
@@ -1735,7 +1822,7 @@ mod tests {
         h.insert("KV-Operation", "DEL");
         assert!(!is_put(Some(&h)));
         let mut m = async_nats::HeaderMap::new();
-        m.insert("Nats-Marker-Reason", "MaxAge");
+        m.insert(async_nats::header::NATS_MARKER_REASON, "MaxAge");
         assert!(!is_put(Some(&m)));
     }
 
@@ -2069,6 +2156,30 @@ mod tests {
         let other =
             jetstream::context::RequestError::from(jetstream::context::RequestErrorKind::Other);
         assert!(!boxed(ConsumerError::from(other).into()));
+    }
+
+    /// A publish that the hub could not store now is the hub away; one that it refuses for
+    /// what was sent is not (hgl-ai#3037).
+    #[test]
+    fn a_publish_the_hub_cannot_store_now_is_the_hub_away() {
+        use jetstream::context::{PublishError, PublishErrorKind};
+        let refused = |code: u64, err_code: u64| -> jetstream::Error {
+            serde_json::from_value(serde_json::json!({
+                "code": code, "err_code": err_code, "description": "refused"
+            }))
+            .unwrap()
+        };
+        // Insufficient resources, and a stream's store that failed.
+        assert!(is_the_hubs_state(&refused(503, 10023)));
+        assert!(is_the_hubs_state(&refused(503, 10077)));
+        // Larger than the stream takes.
+        assert!(!is_the_hubs_state(&refused(400, 10054)));
+        let publish = |kind: PublishErrorKind| PublishError::from(kind);
+        assert!(is_unreachable(&publish(PublishErrorKind::StreamNotFound)));
+        // As a document's write wraps it.
+        let write = kv::UpdateError::from(publish(PublishErrorKind::StreamNotFound));
+        assert!(is_unreachable(&write));
+        assert!(!is_unreachable(&publish(PublishErrorKind::Other)));
     }
 
     /// The binding is the same on both sides of the hub: the asker's of what it sends, the

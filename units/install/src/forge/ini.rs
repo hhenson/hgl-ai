@@ -104,6 +104,7 @@ impl<'a> Ini<'a> {
                     "unsupported app.ini section"
                 );
                 section = name;
+                raw.entry(section).or_default();
                 continue;
             }
             let Some((k, v)) = l.split_once(['=', ':']) else {
@@ -147,6 +148,30 @@ impl<'a> Ini<'a> {
             .map(String::as_str)
     }
 
+    /// Every section with its resolved values, also one without keys.
+    pub(super) fn sections(&self) -> BTreeMap<String, BTreeMap<String, String>> {
+        self.0
+            .iter()
+            .map(|(name, keys)| {
+                let keys = keys.iter().map(|(k, v)| ((*k).to_owned(), v.clone()));
+                ((*name).to_owned(), keys.collect())
+            })
+            .collect()
+    }
+
+    /// Whether only this one key differs.
+    pub(super) fn same_but(&self, other: &Self, section: &str, key: &str) -> bool {
+        let rest = |ini: &Self| {
+            let all = ini.0.iter().flat_map(|(s, keys)| {
+                keys.iter()
+                    .map(|(k, v)| (s.to_string(), k.to_string(), v.clone()))
+            });
+            all.filter(|(s, k, _)| s != section || k != key)
+                .collect::<Vec<_>>()
+        };
+        rest(self) == rest(other)
+    }
+
     pub(super) fn storage_sections(&self) -> impl Iterator<Item = &str> {
         self.0
             .keys()
@@ -162,6 +187,23 @@ impl<'a> Ini<'a> {
             | "off" | "Off" => Some(false),
             _ => None,
         }
+    }
+
+    /// The file that Forgejo opens for a valid `{key}_URI`. It uses the escaped path as the file
+    /// name: `%20` stays three characters. `None` without a URI. An error for a character that
+    /// Go's URL parser would escape, since the name would then differ from the spelling here.
+    pub(super) fn secret_file(&self, section: &str, key: &str) -> Option<Result<&str>> {
+        let uri = self
+            .get(section, &format!("{key}_URI"))
+            .filter(|uri| !uri.is_empty())?;
+        let path = uri.split_once(':').map_or("", |(_, rest)| rest);
+        let path = path.strip_prefix("//").unwrap_or(path);
+        let kept = |b: u8| b.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:@[]%/".contains(&b);
+        Some(if path.starts_with('/') && path.bytes().all(kept) {
+            Ok(path)
+        } else {
+            Err(anyhow::anyhow!("unsupported secret file reference"))
+        })
     }
 
     pub(super) fn valid_secret_source(&self, section: &str, key: &str) -> bool {

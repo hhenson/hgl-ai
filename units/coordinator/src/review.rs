@@ -21,6 +21,25 @@ pub(crate) struct History {
     pub step: Option<ReviewDecision>,
 }
 
+/// One stay of a PR at a head.
+pub(crate) struct Visit {
+    pub pr: u64,
+    pub head: String,
+    /// The EVT place of the push that returned to the head, or 0.
+    pub from: u64,
+    /// The EVT place after which evidence can belong to it.
+    pub after: u64,
+}
+
+impl Visit {
+    /// Whether something that rests on this EVT place belongs here. Compare
+    /// places, never two visits: an earlier event that comes late can show
+    /// that this visit is a return, or move the place it starts after.
+    pub fn holds(&self, at: u64) -> bool {
+        at >= self.from
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Ready {
     at: u64,
@@ -46,6 +65,20 @@ pub struct ReviewDecision {
     pub pr: Option<u64>,
     pub choice: Result<Candidate, String>,
     supersedes: Option<String>,
+    // One trigger can fold several tasks, for a same-ID writer conflict.
+    // Each task then needs its own decision ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+}
+
+/// A stable ID fragment for one task, for IDs shared by a trigger.
+pub(crate) fn scope(task: &Task) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(format!("{}#{}", task.repo, task.issue))
+    );
+    digest[..16].to_owned()
 }
 
 impl History {
@@ -67,6 +100,27 @@ impl History {
         {
             labels.push("risk-high".into());
         }
+    }
+
+    pub fn ready_after(&self) -> u64 {
+        self.pull.as_ref().map_or(0, |p| p.current().ready_after)
+    }
+
+    /// The open PR's current visit. Evidence and decisions for another one
+    /// never apply to it.
+    pub fn visit(&self) -> Option<Visit> {
+        let pull = self.pull.as_ref().filter(|p| !p.closed)?;
+        let current = pull.current();
+        Some(Visit {
+            pr: pull.number,
+            head: current.head?.clone(),
+            from: current.returned,
+            after: current.ready_after,
+        })
+    }
+
+    pub fn has_pull(&self) -> bool {
+        self.pull.is_some()
     }
 
     pub fn active(&self) -> bool {
@@ -203,6 +257,7 @@ impl History {
         &mut self,
         task: &Task,
         trigger: u64,
+        shared: bool,
         rules: &Rules,
         settings: &LandingSettings,
     ) {
@@ -235,6 +290,7 @@ impl History {
             pr,
             choice,
             supersedes: self.step.as_ref().map(ReviewDecision::id),
+            scope: shared.then(|| scope(task)),
         });
     }
 
@@ -242,6 +298,7 @@ impl History {
         if let Some(step) = &mut self.step {
             step.supersedes = Some(step.id());
             step.trigger = trigger;
+            step.scope = None;
             step.choice = Err("task closed".into());
         }
         self.ready.clear();
@@ -252,7 +309,10 @@ impl History {
 
 impl ReviewDecision {
     pub(crate) fn id(&self) -> String {
-        format!("inputs-{}", self.trigger)
+        match &self.scope {
+            Some(scope) => format!("inputs-{}-{scope}", self.trigger),
+            None => format!("inputs-{}", self.trigger),
+        }
     }
 
     pub(crate) fn decision_event(&self) -> Draft {

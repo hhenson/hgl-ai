@@ -1,9 +1,10 @@
 //! A tree checkout can share its refs and object store with other places.
 //! Only the fetch of main gets write access to that store. A step or a query reads it.
 use super::Local;
+use crate::exec::{Cancel, ResourceWait};
 use anyhow::{Context, Result, ensure};
 use std::{
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -90,7 +91,7 @@ pub(super) fn checkout_reads(src: &Path) -> io::Result<Vec<PathBuf>> {
 
 // When tree has a clone lock, coordinate with its own Git commands too.
 // Tree reserves turn-<64 hex digits>.lock for turn locks.
-fn tree_lock(common: &Path, repo: &str) -> Result<Option<File>> {
+fn tree_lock(common: &Path, repo: &str, cancel: &Cancel) -> Result<Option<File>> {
     let locks = common
         .parent()
         .context("missing clones directory")?
@@ -121,7 +122,13 @@ fn tree_lock(common: &Path, repo: &str) -> Result<Option<File>> {
         Err(e) => return Err(e.into()),
     };
     ensure!(lock.metadata()?.is_file(), "invalid tree clone lock");
-    lock.lock()?;
+    ResourceWait::unbounded("the fetch of main", cancel)
+        .until(|| match lock.try_lock() {
+            Ok(()) => Ok(Some(())),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        })
+        .map_err(anyhow::Error::msg)?;
     Ok(Some(lock))
 }
 
@@ -170,11 +177,11 @@ impl Local {
             .capture(&cmd)?)
     }
 
-    pub(super) fn fetch_tree_main(&self, src: &Path, repo: &str) -> Result<()> {
+    pub(super) fn fetch_tree_main(&self, src: &Path, repo: &str, cancel: &Cancel) -> Result<()> {
         let clone = linked_tree(src, Some(repo))?.map(|tree| tree.common);
         let _held = clone
             .as_deref()
-            .map(|path| tree_lock(path, repo))
+            .map(|path| tree_lock(path, repo, cancel))
             .transpose()?;
         // Run in the shared clone, which has the remote and the ref. Then the fetch
         // needs no grant of the checkout, whose .git a macOS fetch cannot read. A
@@ -187,7 +194,7 @@ impl Local {
             .launcher
             .start("fetch", &[dir], &[])?
             .git_config_from(src)
-            .capture(&cmd)?;
+            .capture_within(&cmd, self.waits.get().fetch_main, cancel)?;
         ensure!(result.status.success(), "cannot fetch origin/main");
         Ok(())
     }

@@ -2043,7 +2043,13 @@ async fn ask_author_for_reset<G: crate::exec::Gh>(
         return Ok(None);
     }
     let trees = bus.trees().await?;
-    let issue = crate::state::pr_task(&trees, repo, &pr.branch, pending.pr);
+    let issue = crate::state::pr_task(
+        &trees,
+        repo,
+        &pr.branch,
+        pending.pr,
+        &settings.branch_prefix,
+    );
     let seat = if let Some(tree) = crate::state::current_implementor(&trees, repo, issue) {
         tree.seat.clone()
     } else if hold_now(bus).await?.is_none() {
@@ -2598,7 +2604,7 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             ));
         }
         let trees = bus.trees().await?;
-        let issue = state::pr_task(&trees, repo, &pr.branch, car.pr);
+        let issue = state::pr_task(&trees, repo, &pr.branch, car.pr, &settings.branch_prefix);
         let seats = land::author_seats(
             gh,
             settings,
@@ -3070,7 +3076,7 @@ pub(crate) async fn stale_answer(
         return Ok(false);
     }
     let pr = forge.fetch_pr(repo, car.pr).await?;
-    let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
+    let authors = policy::review_authors(bus, repo, car.pr, &pr.branch, &s.branch_prefix).await?;
     if pr.head != car.head || !policy::gpt(&authors.families) {
         return Ok(false);
     }
@@ -3164,7 +3170,8 @@ pub async fn request_review<G: crate::exec::Gh>(
         // Older binaries persisted both direct requests and controller
         // handoffs under the former GPT policy. Reconcile either against
         // retained deliveries below before refreshing an unsent envelope.
-        let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
+        let authors =
+            policy::review_authors(bus, repo, car.pr, &pr.branch, &settings.branch_prefix).await?;
         policy::gpt(&authors.families).then_some(authors)
     } else {
         if !settings.gate_rules(repo).receipt {
@@ -3175,7 +3182,7 @@ pub async fn request_review<G: crate::exec::Gh>(
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
         }
-        Some(policy::review_authors(bus, repo, car.pr, &pr.branch).await?)
+        Some(policy::review_authors(bus, repo, car.pr, &pr.branch, &settings.branch_prefix).await?)
     };
     if let Some(authors) = plan {
         let gpt = policy::gpt(&authors.families);
@@ -5482,7 +5489,13 @@ async fn notify_departed(
         if !needs_ready && !departure.has_history() {
             continue;
         }
-        let issue = crate::state::pr_task(&trees, repo, &info.branch, departure.pr);
+        let issue = crate::state::pr_task(
+            &trees,
+            repo,
+            &info.branch,
+            departure.pr,
+            &settings.branch_prefix,
+        );
         let Some(author) = crate::state::current_implementor(&trees, repo, issue) else {
             continue;
         };

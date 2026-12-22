@@ -1,8 +1,8 @@
 //! Current open records at startup and an explicit read of one issue or PR.
-use super::{Delivery, ForgejoForge, Ingress, record};
+use super::{Delivery, ForgejoForge, Ingress, record, risk};
 use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
 use axum::http::StatusCode;
-use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Unit, WayOutcome};
+use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Reply, Unit, WayOutcome};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -11,11 +11,20 @@ pub(super) struct Reader(pub(super) Arc<Ingress>);
 #[async_trait::async_trait]
 impl Unit for Reader {
     async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
-        super::ready::checks(&self.0, ctx.hub.as_ref()).await
+        let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
+        checks.push(self.0.risk.check());
+        checks
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> hgl_ai_kit::Handled {
         super::ready::handle(&self.0, ctx.hub.as_ref(), msg).await
+    }
+
+    async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
+        if msg.env.kind != risk::REQUEST {
+            return Reply::refused(format!("{} is not a request of this unit", msg.env.kind));
+        }
+        risk::answer(&self.0, ctx.hub.as_ref(), msg).await
     }
 
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
@@ -81,7 +90,7 @@ impl Ingress {
         loop {
             let outcome = {
                 let _guard = self.lock(key).await;
-                record::completed(hub, key, id).await
+                record::completed(hub, &self.risk, key, id).await
             };
             match outcome {
                 Err(StatusCode::SERVICE_UNAVAILABLE) => backoff(hub).await,
@@ -101,7 +110,7 @@ impl Ingress {
             let _guard = self.lock(&key).await;
             // Start the kit even if a prior unskip lost its lease. Its
             // redelivered override must finish that PR on a fenced hub.
-            match record::resume(hub, &key).await {
+            match record::resume(hub, &self.risk, &key).await {
                 Ok(_) | Err(StatusCode::LOCKED) => (),
                 Err(_) => return Err(invalid("could not replay pending forge records")),
             }
@@ -128,6 +137,9 @@ impl Ingress {
                     .as_u64()
                     .filter(|n| *n > 0)
                     .ok_or_else(|| invalid("invalid open issue number"))?;
+                if item["pull_request"].is_object() {
+                    self.risk.found_open(&repo.repo, number);
+                }
                 match self.read(hub, repo, number, None).await {
                     Ok(()) => (),
                     Err(StatusCode::LOCKED) => deferred.push((repo, number)),
@@ -211,7 +223,7 @@ impl Ingress {
         };
         let _guard = self.lock(&key).await;
         if let Some(id) = request
-            && record::completed(hub, &key, id).await?
+            && record::completed(hub, &self.risk, &key, id).await?
         {
             return Ok(());
         }
@@ -219,8 +231,13 @@ impl Ingress {
             Some((before, row)) if before == revision().await? => row,
             _ => fetch().await?,
         };
+        let pull = issue["pull_request"].is_object();
         let (facts, payload) = self.snapshot(hub, repo, number, issue).await?;
-        record::publish(hub, repo, facts, &payload, request).await
+        record::publish(hub, &self.risk, repo, facts, &payload, request).await?;
+        if pull && let Some(id) = request {
+            self.risk.read_asked(&repo.repo, number, id);
+        }
+        Ok(())
     }
 
     async fn snapshot(
@@ -321,7 +338,7 @@ impl Ingress {
         repo: &ForgejoForge,
         number: u64,
     ) -> std::result::Result<(Value, Option<String>), StatusCode> {
-        record::resume(hub, &record::key(&repo.repo, number)).await?;
+        record::resume(hub, &self.risk, &record::key(&repo.repo, number)).await?;
         let item = repo
             .pr_value(&repo.repo, number, MAX_JSON)
             .await

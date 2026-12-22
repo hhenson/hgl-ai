@@ -1,7 +1,8 @@
 use super::*;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
+use limits::Limits;
 use nkeys::KeyPair;
-use proof::{Flight, Proof, Replaced, Roll};
+use proof::{Flight, Proof, Replaced, Roll, Unprovided};
 
 #[derive(Deserialize)]
 pub struct Options {
@@ -16,6 +17,9 @@ pub struct Options {
     pub credential: PathBuf,
     pub signer: Option<PathBuf>,
     pub agent: Option<local::Config>,
+    /// The host file, for the settings that a running process reads again.
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
 }
 
 impl Options {
@@ -27,6 +31,7 @@ impl Options {
                 local.host_file = path.to_owned();
             }
         }
+        options.file = Some(path.to_owned());
         Ok(options)
     }
 
@@ -81,6 +86,11 @@ impl Deploy {
                 "requires deploy identity".into(),
             ));
         }
+        // Every event saves the set, so make room before the first one. A
+        // process that is still draining can win the save. Then it had room.
+        if let Err(e) = self.reduce(h.as_ref()).await {
+            tracing::warn!(error = %e, "cannot prune the deploy set");
+        }
         Service::new("deploy", env!("CARGO_PKG_VERSION"), h.clone())
             .boot(boot, Some(&self.options.host))
             .started(h.clock().now())
@@ -99,10 +109,57 @@ impl Deploy {
             .await
     }
 
-    async fn queue(&self, h: &dyn Hub, m: &Message, roll: Roll) -> Result<()> {
+    fn proof<'a>(&'a self, h: &'a dyn Hub) -> Proof<'a> {
+        Proof {
+            hub: h,
+            schemas: &self.schemas,
+            repo: &self.options.repo,
+            manifests: &self.options.manifests,
+        }
+    }
+
+    // The plan, with the limits that now apply to it. Changed ones are saved
+    // before the caller edits the plan: it can still refuse the request, and
+    // the next file can be a bad one.
+    async fn load(&self, h: &dyn Hub) -> Result<(Plan, Revision)> {
+        let (mut p, mut rev) = Plan::load(h).await?;
+        if p.limits.refresh(self.options.file.as_deref()) {
+            rev = p.save(h, rev).await?;
+        }
+        Ok((p, rev))
+    }
+
+    async fn reduce(&self, h: &dyn Hub) -> Result<()> {
+        // A full set has no room for new limits until it is pruned.
         let (mut p, rev) = Plan::load(h).await?;
-        if p.seen.insert(m.env.id.clone()) {
-            p.asks.insert(m.env.id.clone(), roll);
+        let limits = p.limits.refresh(self.options.file.as_deref());
+        let before = json!(p);
+        let pruned = async {
+            // An older service named a pending attempt only in its retries.
+            // The prune follows `runs`, and would drop that name.
+            p.restore_attempts(h, &self.options.repo).await?;
+            self.proof(h).reduce(&mut p).await
+        };
+        if let Err(e) = pruned.await {
+            self.load(h).await?;
+            return Err(e);
+        }
+        if limits || json!(p) != before {
+            p.save(h, rev).await?;
+        }
+        Ok(())
+    }
+
+    // Save the plan that admitted the roll. One read again could have lost
+    // the landing or the build to a prune of another process.
+    async fn queue(
+        &self,
+        h: &dyn Hub,
+        m: &Message,
+        (mut p, rev): (Plan, Revision),
+        roll: Roll,
+    ) -> Result<()> {
+        if p.take_request(&m.env.id, utc_stamp(m.env.time), stamp(h), roll)? {
             p.save(h, rev).await?;
         }
         Ok(())
@@ -121,6 +178,7 @@ impl Deploy {
             prior: b["prior"].as_str().map(String::from),
             ..Default::default()
         };
+        let (plan, rev) = self.load(h).await?;
         if b.get("host").is_some() {
             ensure!(m.env.sender == "deploy", "agent orders require deploy");
             let signed = SignedOrder {
@@ -134,8 +192,7 @@ impl Deploy {
             signed
                 .verify(string(&b["host"]), &self.options.keys)
                 .map_err(anyhow::Error::msg)?;
-            let (plan, _) = Plan::load(h).await?;
-            if let Some(f) = plan.flight.filter(|f| f.id() == m.env.id) {
+            if let Some(f) = plan.flight.as_ref().filter(|f| f.id() == m.env.id) {
                 ensure!(
                     f.signed.order == signed.order && f.signed.signature == signed.signature,
                     "wrong order"
@@ -144,7 +201,10 @@ impl Deploy {
             }
             // A delayed confirmation of an order we already issued must
             // never be interpreted as a fresh request to roll the unit.
-            ensure!(!plan.seen.contains(&m.env.id), "inactive signed order");
+            ensure!(
+                !prune::own_order(&m.env.id) && !plan.seen.contains(&m.env.id),
+                "inactive signed order"
+            );
             roll.signed = Some(signed);
         } else {
             ensure!(
@@ -155,64 +215,79 @@ impl Deploy {
                 "unknown sender"
             );
         }
-        self.queue(h, m, roll).await
+        // It would wait for a landing that is not coming.
+        ensure!(
+            plan.landed
+                .get(&roll.unit)
+                .is_some_and(|versions| versions.contains_key(&roll.version)),
+            "{} {} has not landed or is no longer kept",
+            roll.unit,
+            roll.version
+        );
+        // Its build would never come, and the other rolls would wait for it.
+        if let Some(s) = &roll.signed {
+            let op = &s.order.operation;
+            let key = host_key(&op.host);
+            let host = match h.doc_get(&key).await? {
+                Some(_) => Some(self.proof(h).host(&key).await?),
+                None => None,
+            };
+            roll.awaits = plan.awaits(op, host.as_ref())?;
+        }
+        self.queue(h, m, (plan, rev), roll).await
     }
 
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
+        // The save below stores the limits, once there is room for them.
         let (mut p, rev) = Plan::load(h).await?;
-        if m.place.seq <= p.seq {
-            return Ok(());
-        }
+        let limits = p.limits.refresh(self.options.file.as_deref());
+        // The kit gives an event again after a lost acknowledgement, and at
+        // its old place after `unskip`. Only `ingest` can tell them apart.
+        let before = (!limits && m.place.seq <= p.seq).then(|| json!(p));
+        let round = p.next_tick(m);
         p.restore_attempts(h, &self.options.repo).await?;
         p.ingest(m, &self.options.repo);
-        if m.env.kind == "evt.scheduler.tick"
-            && let Err(e) = self.round(h, &mut p).await
-        {
+        if before.is_some_and(|before| before == json!(p)) {
+            return Ok(());
+        }
+        if round && let Err(e) = self.round(h, &mut p).await {
             if let Some(r) = e.downcast_ref::<Replaced>() {
                 r.recover(&mut p);
             }
             p.blocked = Some(e.to_string());
         }
+        self.proof(h).relieve(&mut p).await?;
         p.save(h, rev).await?;
         Ok(())
     }
 
     async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
-        let proof = Proof {
-            hub: h,
-            schemas: &self.schemas,
-            repo: &self.options.repo,
-            manifests: &self.options.manifests,
-        };
+        if let Some(path) = &self.options.file {
+            p.take_settings(path);
+        }
+        let proof = self.proof(h);
         p.last_round = stamp(h);
         let mut hosts = Map::new();
-        let mut names = p
-            .health
-            .active
-            .keys()
-            .map(|host| host_key(host))
-            .collect::<Set<_>>();
-        names.extend(h.doc_keys("doc.deploy.host.").await?);
         let mut unreadable = Vec::new();
-        for key in names {
-            let host = key
-                .strip_prefix("doc.deploy.host.")
-                .context("invalid host key")?;
-            let record = proof.host(&key).await.ok();
+        for (host, record) in proof.hosts().await? {
+            let record = record.ok();
             p.health
-                .observe(host, record.as_ref(), &p.main, &p.wanted, h.clock().now());
+                .observe(&host, record.as_ref(), &p.main, &p.wanted, h.clock().now());
             match record {
                 Some(host_doc) => {
-                    hosts.insert(host.to_owned(), host_doc);
+                    hosts.insert(host, host_doc);
                 }
-                None => unreadable.push(host.to_owned()),
+                None => unreadable.push(host),
             }
         }
+        p.health
+            .retain(|name| hosts.contains_key(name) || unreadable.iter().any(|u| u == name));
         ensure!(
             unreadable.is_empty(),
             "unreadable host reports for {}",
             unreadable.join(", ")
         );
+        proof.prune(p, &hosts).await?;
         if let Some(f) = &p.flight {
             let op = f.op();
             let r = hosts
@@ -223,22 +298,22 @@ impl Deploy {
             if r.completed.as_deref() != Some(f.id()) {
                 return Ok(());
             }
-            p.seen.insert(f.id().into());
-            if let Some(id) = &f.request
-                && p.asks.get(id).is_some_and(|r| r.signed.is_some())
-            {
-                p.asks.remove(id);
-            }
-            if r.build != op.build {
-                if let Some(id) = &f.request {
-                    p.asks.remove(id);
+            let request = f.request.clone();
+            let op = op.clone();
+            let moved = r.build == op.build;
+            p.flight = None;
+            p.unprovided.clear();
+            if !moved {
+                if let Some(id) = request {
+                    let why = r.reason.as_deref().unwrap_or("the roll failed");
+                    p.close(&id, why, &stamp(h));
                 }
-                p.blocked = r.reason.clone();
-                p.flight = None;
+                p.blocked.clone_from(&r.reason);
                 return Ok(());
             }
-            p.flight = None;
+            p.rolled(&op, request.as_deref(), &hosts, &stamp(h));
         }
+        p.close_requests(&hosts, h.clock().now());
         let mut selected = proof.refresh_waits(p).await;
         let mut stalled = None;
         let mut proofs = Map::new();
@@ -308,10 +383,11 @@ impl Deploy {
                         .context("unknown signed host or unit")?;
                     let (_, artifact) =
                         p.artifact(&op.unit, &op.version, &host.platform, Some(&op.build))?;
-                    ensure!(
-                        artifact.without.is_empty(),
-                        "marked build requires override"
-                    );
+                    if !artifact.without.is_empty() {
+                        let reason = "marked build requires override";
+                        p.close(id, reason, &stamp(h));
+                        bail!(reason);
+                    }
                 }
                 if hosts
                     .iter()
@@ -326,11 +402,12 @@ impl Deploy {
                         })
                     })
                 {
-                    p.asks.remove(id);
-                    bail!("wrong prior version");
+                    let reason = "wrong prior version";
+                    p.close(id, reason, &stamp(h));
+                    bail!(reason);
                 }
-                if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
-                    p.wanted.insert(r.unit.clone(), r.version.clone());
+                if signed_target.is_none() {
+                    p.set_target(id);
                 }
             }
             let units: Vec<_> = if let Some(op) = signed_target {
@@ -377,6 +454,7 @@ impl Deploy {
                 .map(|(name, entry)| (name.clone(), entry.version.clone()))
                 .collect(),
         };
+        let orders = prune::next_order(p, &hosts)?;
         // Finish a partially rolled unit before considering its successors.
         let mut jobs = Vec::new();
         for (unit, version) in targets {
@@ -416,29 +494,35 @@ impl Deploy {
                 }
                 let target = builds
                     .get(&host.platform)
-                    .context("missing platform build")?;
+                    .with_context(|| format!("no build named for {}", host.platform))?;
                 let (build, a) = p.artifact(&unit, &version, &host.platform, Some(target))?;
+                let (build, without) = (build.to_owned(), a.without.clone());
                 if r.build == build && r.installed.as_ref() == Some(&version) {
                     continue;
                 }
                 pending = true;
+                let mut unprovided = Set::new();
                 let op = Operation {
                     unit: unit.clone(),
                     version: version.clone(),
                     host: name.clone(),
                     prior: r.installed.clone().context("unknown installed version")?,
-                    build: build.into(),
+                    build,
                 };
-                if !forced
-                    && let Err(e) = allowed(&op, r, &rules, &stamp(h))
-                        .and_then(|_| proof.compatible(&op, &hosts, p))
-                {
-                    p.stalled.insert(unit.clone(), e.to_string());
-                    if started {
-                        return Err(e);
+                if !forced {
+                    let judged = allowed(&op, r, &rules, &stamp(h))
+                        .and_then(|_| proof.compatible(&op, &hosts, p));
+                    match judged {
+                        Ok(contracts) => unprovided = contracts,
+                        Err(e) => {
+                            p.stalled.insert(unit.clone(), e.to_string());
+                            if started {
+                                return Err(e);
+                            }
+                            stalled.get_or_insert(e);
+                            break;
+                        }
                     }
-                    stalled.get_or_insert(e);
-                    break;
                 }
                 ensure!(
                     r.state == State::Idle && host.blocked.is_none(),
@@ -448,7 +532,10 @@ impl Deploy {
                     build_id(&r.build),
                     "unknown prior build for {unit} on {name}"
                 );
-                proof.build(p, &op, &host.platform, &a.without).await?;
+                proof.build(p, &op, &host.platform, &without).await?;
+                if forced && unit == "release" {
+                    proof.check_together(builds).await?;
+                }
                 let fingerprint = if forced {
                     None
                 } else {
@@ -459,7 +546,7 @@ impl Deploy {
                     s.clone()
                 } else {
                     Order {
-                        id: digest((&p.tick, &op)),
+                        id: prune::order_id(orders, &digest((&p.tick, &op))),
                         operation: op,
                     }
                     .sign(&self.signer)
@@ -469,11 +556,19 @@ impl Deploy {
                     signed,
                     platform: host.platform.clone(),
                     prior_build: r.build.clone(),
-                    without: a.without.clone(),
+                    without,
                     force: roll.and_then(|r| r.force.clone()),
                     request: req.map(|(id, _)| id.clone()),
                     proof: fingerprint,
                 });
+                p.orders = orders;
+                if !unprovided.is_empty() {
+                    let contracts = unprovided;
+                    p.unprovided.insert(unit, Unprovided { version, contracts });
+                }
+                if let Some(ask) = req.and_then(|(id, _)| p.asks.get_mut(id)) {
+                    ask.since = stamp(h);
+                }
                 return Ok(());
             }
             if !pending && let Some((id, _)) = req {
@@ -509,7 +604,7 @@ impl Proof<'_> {
         Ok((entry, checked.proof))
     }
 
-    async fn host(&self, key: &str) -> Result<Host> {
+    pub(crate) async fn host(&self, key: &str) -> Result<Host> {
         let doc = self
             .schemas
             .doc(self.hub, key, "doc.deploy.host.v1")
@@ -697,7 +792,14 @@ impl Proof<'_> {
         Ok(manifest)
     }
 
-    fn compatible(&self, op: &Operation, hosts: &Map<String, Host>, plan: &Plan) -> Result<()> {
+    /// The contracts that the target consumes and no other unit is known to
+    /// provide. An error holds the roll.
+    fn compatible(
+        &self,
+        op: &Operation,
+        hosts: &Map<String, Host>,
+        plan: &Plan,
+    ) -> Result<Set<String>> {
         let new = self.target_manifest(plan, &op.unit, &op.version, &hosts[&op.host].platform)?;
         let old = self.manifest(&op.unit, &op.prior)?;
         // No external requirement and no withdrawn contract means there
@@ -708,17 +810,27 @@ impl Proof<'_> {
             .chain(&old.provides)
             .all(|c| new.provides.contains(c))
         {
-            return Ok(());
+            return Ok(Set::new());
         }
-        // A contract can have alternative providers. Require one to be
-        // installed and check every installed instance for readiness.
-        let mut providers = Map::<_, Set<_>>::new();
-        let needs = |provides: &[String]| {
-            new.consumes
+        // Start from what the target needs of other units. A contract can
+        // have alternative providers. Require one to be installed and check
+        // every installed instance for readiness.
+        let needs: Set<_> = new
+            .consumes
+            .iter()
+            .filter(|c| !new.provides.contains(c) && !self.schemas.shared(c))
+            .collect();
+        let offered = |provides: &[String]| {
+            needs
                 .iter()
-                .filter(|c| !new.provides.contains(c) && provides.contains(c))
+                .copied()
+                .filter(|c| provides.contains(c))
                 .collect::<Set<_>>()
         };
+        let mut providers = Map::<_, Set<_>>::new();
+        // A contract that a wanted, installed or kept version of another
+        // unit provides must be installed.
+        let mut known = Set::new();
         // A signed order narrows the proof, but does not waive readiness
         // of providers elsewhere in the fleet.
         for (name, version) in &plan.wanted {
@@ -726,7 +838,7 @@ impl Proof<'_> {
                 continue;
             }
             let target = self.manifest(name, version)?;
-            providers.insert(name, needs(&target.provides));
+            providers.insert(name, offered(&target.provides));
         }
         let mut instances = Vec::new();
         for host in hosts.values() {
@@ -740,19 +852,21 @@ impl Proof<'_> {
                         .as_deref()
                         .context("unknown installed version")?,
                 )?;
-                // An untouched provider can satisfy the same contract.
-                // Discover all its installed versions before checking any.
-                if !plan.wanted.contains_key(name) {
-                    providers
-                        .entry(name)
-                        .or_default()
-                        .extend(needs(&installed.provides));
-                }
+                // An untouched provider can satisfy the same contract, and
+                // a wanted downgrade can hide one that is installed.
+                // Discover all installed versions before checking any.
+                providers
+                    .entry(name)
+                    .or_default()
+                    .extend(offered(&installed.provides));
                 let prior = r
                     .prior
                     .as_ref()
                     .map(|v| self.manifest(name, v))
                     .transpose()?;
+                if let Some(prior) = &prior {
+                    known.extend(offered(&prior.provides));
+                }
                 for other in std::iter::once(&installed).chain(prior.as_ref()) {
                     for c in &other.consumes {
                         ensure!(
@@ -764,17 +878,20 @@ impl Proof<'_> {
                 instances.push((name, installed.provides));
             }
         }
-        let mut missing: Set<_> = providers.values().flatten().copied().collect();
+        known.extend(providers.values().flatten().copied());
+        let mut missing = known.clone();
         for (name, provides) in instances {
             for c in &providers[name] {
                 ensure!(provides.contains(c), "{name} does not yet provide {c}");
-                missing.remove(*c);
+                missing.remove(c);
             }
         }
         if let Some(contract) = missing.first() {
             bail!("missing provider for {contract}");
         }
-        Ok(())
+        // A reader can land before its provider. Notes and files that a
+        // person writes never have one.
+        Ok(needs.difference(&known).map(|c| (*c).clone()).collect())
     }
 }
 
@@ -807,6 +924,35 @@ impl Unit for Deploy {
             )];
         };
         let mut checks = vec![];
+        let mut documents = vec![("set".to_owned(), prune::size(&plan), plan.limits.clone())];
+        for host in plan.health.active.keys() {
+            if let Some(d) = ctx.hub.doc_get(&host_key(host)).await.ok().flatten() {
+                let limits = serde_json::from_value(d.value["limits"].clone()).unwrap_or_default();
+                documents.push((host.clone(), prune::size(d.value), limits));
+            }
+        }
+        for (name, bytes, limits) in documents {
+            checks.push(match &limits.refused {
+                None => Check::ok(format!("{name}-limits"), limits.to_string()),
+                Some(why) => Check::warn(
+                    format!("{name}-limits"),
+                    format!("{why}. Still in force: {}", limits.values),
+                    "correct [deploy.limits] in the host file, no restart is needed",
+                ),
+            });
+            let warn = Limits::bytes(limits.warn);
+            if let Some(bytes) = bytes.ok().filter(|n| *n > warn) {
+                checks.push(Check::warn(
+                    format!("{name}-size"),
+                    format!(
+                        "{bytes} bytes, above limit warn {} ({warn} bytes), the hub refuses more than {}",
+                        limits.warn,
+                        hgl_ai_kit::hub::nats::MAX_DOC_BYTES
+                    ),
+                    "repair unreadable host reports or delete those of retired hosts, then see Limits in units/deploy/README.md",
+                ));
+            }
+        }
         for (host, conditions) in plan.health.active {
             for condition in conditions {
                 checks.push(Check::warn(
@@ -869,35 +1015,59 @@ impl Unit for Deploy {
                 .transpose()?
                 .unwrap_or_default();
             let h = ctx.hub.as_ref();
-            let (p, _) = Plan::load(h).await?;
-            let platforms = p
+            let (mut p, rev) = self.load(h).await?;
+            let proof = self.proof(h);
+            let landed = p
                 .landed
                 .get(unit)
                 .and_then(|m| m.get(version))
                 .context("not landed")?;
-            ensure!(
-                builds.is_empty()
-                    || builds.keys().collect::<Set<_>>() == platforms.iter().collect(),
-                "name one build for each platform"
-            );
+            // The gate can prove platforms where no host runs the unit. Only
+            // the hosts' own platforms need a build.
+            let mut targets = Set::new();
+            for key in h.doc_keys("doc.deploy.host.").await? {
+                let host = proof.host(&key).await?;
+                if host.units.contains_key(unit) {
+                    proof.target_manifest(&p, unit, version, &host.platform)?;
+                    targets.insert(host.platform);
+                }
+            }
+            ensure!(!targets.is_empty(), "no host runs {unit}");
+            if !builds.is_empty() {
+                let unnamed: Vec<_> = targets
+                    .iter()
+                    .filter(|platform| !builds.contains_key(*platform))
+                    .cloned()
+                    .collect();
+                ensure!(
+                    unnamed.is_empty(),
+                    "name a build for {}",
+                    unnamed.join(", ")
+                );
+                // A build named for another platform is checked, too.
+                for platform in builds.keys() {
+                    ensure!(
+                        landed.contains(platform),
+                        "{unit} {version} not landed on {platform}"
+                    );
+                    targets.insert(platform.clone());
+                }
+            }
             let mut selected = Map::new();
             let mut skipped = vec![
                 "contract order".to_string(),
                 "pin and previous failure checks".into(),
             ];
-            let proof = Proof {
-                hub: h,
-                schemas: &self.schemas,
-                repo: &self.options.repo,
-                manifests: &self.options.manifests,
-            };
-            for key in h.doc_keys("doc.deploy.host.").await? {
-                let host = proof.host(&key).await?;
-                if host.units.contains_key(unit) {
-                    proof.target_manifest(&p, unit, version, &host.platform)?;
+            if unit == "release" {
+                // The packages can be newer than the last tick.
+                let mut packages = Set::new();
+                for platform in &targets {
+                    let (id, _) = p.artifact(unit, version, platform, builds.get(platform))?;
+                    packages.insert(id.to_owned());
                 }
+                proof.find_origins(&mut p, &packages).await;
             }
-            for platform in platforms {
+            for platform in &targets {
                 let (id, a) = p.artifact(unit, version, platform, builds.get(platform))?;
                 proof
                     .build(
@@ -917,9 +1087,13 @@ impl Unit for Deploy {
                 skipped.push(format!("release tests of {id} on {platform}"));
                 skipped.extend(a.without.iter().map(|step| format!("{id} without {step}")));
             }
+            if unit == "release" {
+                proof.check_together(&selected).await?;
+            }
             self.queue(
                 h,
                 m,
+                (p, rev),
                 Roll {
                     unit: unit.into(),
                     version: version.into(),

@@ -2,6 +2,7 @@
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
     client::{Host, Policy, Settings, digest},
+    components::{self, Local, Units},
     hub, plan, requests,
     sys::{Cmd, RealSystem, System},
 };
@@ -56,6 +57,21 @@ pub fn landing(p: &Policy, home: &Path) -> Result<()> {
 
 const POLICY_SCHEMA: &str = "lander/file.lander.landing.v1.schema.json";
 
+/// The one contract that the landing policy is checked against. A tree of
+/// contracts that was staged before keeps its own copy.
+pub fn policy_schema(host: &Host) -> Result<()> {
+    let path = host.base.join("contracts").join(POLICY_SCHEMA);
+    let dir = path.parent().unwrap();
+    if !dir.try_exists()? {
+        host.managed.mkdir(dir)?;
+    }
+    if !path.try_exists()? {
+        let text = include_str!("../../../contracts/lander/file.lander.landing.v1.schema.json");
+        host.managed.write(&path, text, None)?;
+    }
+    Ok(())
+}
+
 /// The policy text against the pinned schema under `root`, after the checks
 /// JSON cannot make.
 fn policy(text: &str, root: &Path) -> Result<()> {
@@ -69,6 +85,19 @@ fn policy(text: &str, root: &Path) -> Result<()> {
         "invalid landing policy"
     );
     Ok(())
+}
+
+/// The same check with the contract that this installer carries, for a file
+/// that is not installed yet.
+pub fn reviewed_policy(text: &str) -> Result<toml::Table> {
+    let table: toml::Table =
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("the landing file is not valid TOML"))?;
+    revoked_cutoffs(&table)?;
+    ensure!(
+        crate::reader::accepts("file.lander.landing.v1", &serde_json::to_value(&table)?),
+        "the landing file does not match its contract"
+    );
+    Ok(table)
 }
 
 /// Each present `landing.revoked[].through_seq` is a TOML integer from 1 to
@@ -145,14 +174,21 @@ fn summary(unit: &str, value: &Value) -> Result<Vec<Check>> {
 }
 
 pub(crate) async fn service(hub: &dyn Hub, unit: &str, host: Option<&str>) -> Result<Vec<Check>> {
+    service_within(hub, unit, host, Duration::from_secs(20)).await
+}
+
+/// The request waits on the hub until the service takes it.
+pub(crate) async fn service_within(
+    hub: &dyn Hub,
+    unit: &str,
+    host: Option<&str>,
+    wait: Duration,
+) -> Result<Vec<Check>> {
     let mut draft = Draft::new(format!("req.{unit}.health"), serde_json::json!({}));
     if let Some(h) = host {
         draft = draft.host(h);
     }
-    let Answer::Reply(m) = hub
-        .request(draft, hub.clock().now() + Duration::from_secs(20))
-        .await?
-    else {
+    let Answer::Reply(m) = hub.request(draft, hub.clock().now() + wait).await? else {
         anyhow::bail!("missing health")
     };
     check_sender(&m.env.sender, unit, host)?;
@@ -166,7 +202,7 @@ fn check_sender(sender: &str, unit: &str, host: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
+async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Check>> {
     let layout = hub::contracts()?;
     let (keys, hosts, expected) = host.audit(s)?;
     let (name, js) = keys.admin(&s.endpoint).await?;
@@ -178,24 +214,11 @@ async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
         .context("missing operator")?;
     let client = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
     let req = js.get_stream("REQ").await?;
-    service_checks(&req, &client, &layout, &hosts, s, |worker| {
-        // A disconnected process can leave a pull behind until its expiry.
-        let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
-        let cmd = Cmd::new("/usr/bin/systemctl")
-            .env("HOME", host.home.display().to_string())
-            .env("XDG_RUNTIME_DIR", &runtime)
-            .env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                format!("unix:path={runtime}/bus"),
-            )
-            .args(["--user", "--no-pager", "--no-ask-password", "is-active"])
-            .arg(format!("hgl-v3-{worker}.service"))
-            .bounded_output(4096);
-        RealSystem
-            .run(&cmd)
-            .is_ok_and(|o| o.ok() && o.stdout.trim() == "active")
-    })
-    .await
+    // A disconnected process can leave a pull behind until its expiry.
+    let local = components::watch(before, |unit| components::read(host, &[unit]));
+    let mut checks = components::records(&js, s, &local).await?;
+    checks.extend(service_checks(&req, &client, &layout, &hosts, s, local).await?);
+    Ok(checks)
 }
 
 pub(crate) async fn service_checks(
@@ -204,7 +227,7 @@ pub(crate) async fn service_checks(
     layout: &hgl_ai_kit::testing::layout::Layout,
     hosts: &[String],
     s: &Settings,
-    local_active: impl Fn(&str) -> bool,
+    local: impl Fn(&str) -> Local,
 ) -> Result<Vec<Check>> {
     let switching = plan::per_host_workers(layout);
     let mut checks = vec![];
@@ -272,7 +295,7 @@ pub(crate) async fn service_checks(
                     ));
                     continue;
                 }
-                if !local_active(&u.unit) {
+                if local(&u.unit) != Local::Running {
                     checks.push(Check::fail(
                         reader,
                         "worker inactive or manager unavailable, health skipped",
@@ -289,10 +312,36 @@ pub(crate) async fn service_checks(
                     ));
                     continue;
                 }
+            } else if u.per_host && target != &s.host {
+                // As for a worker. An ask would wait in REQ if it is stopped.
+                checks.push(Check::warn(
+                    format!("{target} {}", u.unit),
+                    "remote service unverified, health skipped",
+                    "check the service on its host",
+                ));
+                continue;
+            } else {
+                match local(&u.unit) {
+                    Local::Running => {}
+                    // Its component row says so. An ask would wait in REQ for
+                    // its next start.
+                    Local::Stopped => continue,
+                    Local::Unsure => {
+                        checks.push(Check::fail(
+                            &u.unit,
+                            "state unknown or changed during the check, health skipped",
+                            "check the service, then run doctor again",
+                        ));
+                        continue;
+                    }
+                }
             }
             let mut result =
                 match service(client, &u.unit, u.per_host.then_some(target.as_str())).await {
-                    Ok(checks) => checks,
+                    Ok(mut checks) => {
+                        components::evidence(&u.unit, &mut checks);
+                        checks
+                    }
                     Err(e) if crate::offline(&e) => return Err(e),
                     Err(_) => vec![unavailable(&u.unit)],
                 };
@@ -384,7 +433,7 @@ fn unavailable(unit: &str) -> Check {
 
 pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     let mut unreachable = false;
-    let s = host.settings()?;
+    let s = host.checked()?;
     let mut checks = vec![];
     let disk = RealSystem.run(
         &Cmd::new("df")
@@ -406,7 +455,9 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         ));
     }
     if !cfg!(target_os = "macos") {
-        match hub_checks(host, &s).await {
+        let units = components::read(host, hub::APPLICATIONS);
+        checks.extend(components::rows(&s, &units));
+        match hub_checks(host, &s, &units).await {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {
                 unreachable = crate::offline(&e);
@@ -445,6 +496,10 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         });
     }
     checks.extend(crate::isolation::worker_checks(host, &s));
+    checks.push(Check::ok(
+        "adaptor limit",
+        format!("{} s (limits.adaptor_seconds)", s.limits.adaptor_seconds),
+    ));
     if s.program.contains_key("bridge") {
         checks.extend(crate::isolation::checks(host, &s));
     }

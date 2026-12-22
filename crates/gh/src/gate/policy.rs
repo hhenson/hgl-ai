@@ -189,13 +189,14 @@ pub(crate) async fn review_authors(
     repo: &str,
     pr: u64,
     branch: &str,
+    prefix: &str,
 ) -> crate::Result<crate::authors::Authorship> {
     Ok(
         match crate::authors::authors_or_branch_tasks(bus, repo, pr, branch).await {
             Ok(bound) => bound,
             Err(crate::Error::Invalid(e)) if e == crate::authors::TASK_UNKNOWN => {
                 let trees = bus.trees_strict().await?;
-                let issue = crate::state::pr_task(&trees, repo, branch, pr);
+                let issue = crate::state::pr_task(&trees, repo, branch, pr, prefix);
                 crate::authors::Authorship {
                     seats: crate::state::author_seats(&trees, repo, branch, issue, &[], &[])
                         .into_iter()

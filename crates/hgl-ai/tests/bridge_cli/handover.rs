@@ -417,6 +417,8 @@ fn seat_reload_observes_a_saved_login_when_a_native_fallback_is_added() {
     });
     assert_eq!(report(), Some(serde_json::json!({})));
 
+    // A `[cap]` change with it needs no handover: the bridge does not use it.
+    cfg.cap.total_gib = 300;
     cfg.seats[0].fallback.push(native);
     cfg.save(&cfg_path).unwrap();
     until(

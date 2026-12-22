@@ -4,7 +4,7 @@ use crate::build::{ReuseKind, Reused, Summary};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-pub fn identity(r: &Value, b: &Value) -> String {
+pub fn identity(r: &Value, b: &Value) -> anyhow::Result<String> {
     let key = json!([
         b["repo"],
         b["unit"],
@@ -12,12 +12,12 @@ pub fn identity(r: &Value, b: &Value) -> String {
         b["arch"],
         b["reused"].get("from").unwrap_or(&b["id"]),
         r["worktree_trigger"],
-        r["times"].as_u64().unwrap_or(1)
+        crate::plan::times(&r["times"])?
     ]);
-    format!(
+    Ok(format!(
         "doc.tester.admit.{}",
         hex::encode(Sha256::digest(key.to_string()))
-    )
+    ))
 }
 pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<Utc>) -> Summary {
     own.status = leader.status;

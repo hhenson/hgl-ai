@@ -1,0 +1,553 @@
+//! A control seat's topics. A note that names a task runs in that task's own
+//! session, with a document and bindings shaped as a worker's. The seat still
+//! runs one turn at a time, and its lease decides who starts it.
+use super::*;
+use bindings::list;
+use kit::hub::Seat;
+
+/// What became of a note that names a task.
+pub(super) enum Taken {
+    Started,
+    /// It waits. The loop looks at the next note.
+    Waits,
+    /// It is acknowledged and out of the queue.
+    Over,
+}
+
+/// The topic that a note opens or continues. None: it names no task.
+pub(super) fn name(seat: &str, msg: &Message) -> Result<Option<String>> {
+    let topic = match msg.env.recipient() {
+        Some(topic @ Seat::Topic { .. }) => topic,
+        _ => {
+            let task = dispatch::task(msg);
+            let (Some(repo), Some(issue)) = (task["repo"].as_str(), task["issue"].as_u64()) else {
+                return Ok(None);
+            };
+            Seat::Topic {
+                name: seat.into(),
+                repo: repo.into(),
+                issue,
+            }
+        }
+    };
+    Ok(Some(seat::key(&topic)?))
+}
+
+/// Bind the topic as the control seat's row has it now. None: it is so already.
+/// `cut`: what became of the turn that the document shows, whose bridge is gone.
+fn follow(
+    value: &Value,
+    topic: &Seat,
+    cfg: &SeatConfig,
+    rules: u64,
+    cut: Option<&work::Cut>,
+    now: Time,
+) -> Result<Option<Value>> {
+    let row = &cfg.binding;
+    if let Some(bound) = bindings::in_force(value)
+        && ["host", "account", "model"]
+            .iter()
+            .all(|k| bound[*k] == row[*k])
+        && value.get("turn").is_none()
+    {
+        return Ok(None);
+    }
+    let mut next = if value.is_null() {
+        let task = seat::task(topic);
+        json!({"seat":topic,"repo":task["repo"],"issue":task["issue"],"bindings":[],"turns":[]})
+    } else {
+        value.clone()
+    };
+    if next.get("turn").is_some() {
+        // This host holds the seat's lease, so the turn's bridge is gone.
+        match cut.context("an unsettled turn")? {
+            work::Cut::Admitted(turn) => {
+                next["turn"] = turn.clone();
+                replies::commit(&seat::document(&seat::key(topic)?), &mut next);
+                next = work::ended(&next, &TurnOut::failed("restart"), None, now)?;
+            }
+            work::Cut::Not => {
+                next.as_object_mut().unwrap().remove("turn");
+            }
+        }
+    }
+    if let Some(bound) = bindings::in_force(&next)
+        && ["host", "account", "model"]
+            .iter()
+            .all(|k| bound[*k] == row[*k])
+    {
+        return Ok(Some(next));
+    }
+    let binding = json!({"number":bindings::next_number(&next),"host":row["host"],
+        "account":row["account"],"model":row["model"],"rules":{"revision":rules}});
+    bindings::append(&mut next, binding)?;
+    Ok(Some(next))
+}
+
+/// Mark the task's end where no last turn runs, and end what the topic
+/// waited for. The clearing follows it.
+fn close(value: &Value, msg: &Message, now: Time) -> Option<Value> {
+    if value.get("ended").is_some() || value.get("turn").is_some() {
+        return None;
+    }
+    let mut next = value.clone();
+    dispatch::clear(&mut next, &dispatch::closed(value, msg));
+    next["ended"] = json!({"seq":msg.place.seq,"ended_at":utc_stamp(now)});
+    Some(next)
+}
+
+/// Retire the seat's own asks that the note closes or is proven to answer,
+/// unless a send of one is being published. The caller holds the seat's record.
+pub(super) async fn settle_parent(bus: &Bus, doc: &mut Record, msg: &Message) -> Result<bool> {
+    let journal = dispatch::journal(bus, &doc.name, &doc.value).await?;
+    if dispatch::publishing(&bus.senders, &doc.value, &journal, msg) {
+        return Ok(false);
+    }
+    let mut ids = dispatch::closed(&doc.value, msg);
+    if let Some(Some(found)) = replies::admit(bus, (&doc.name, &doc.value), None, msg).await?
+        && let Some(ids) = ids.as_array_mut()
+    {
+        ids.push(found.ask["id"].clone());
+    }
+    let mut next = doc.value.clone();
+    dispatch::clear(&mut next, &ids);
+    if next != doc.value {
+        doc.save(bus, next).await?;
+    }
+    Ok(true)
+}
+
+/// The rules document, read once where a topic needs it.
+async fn rules_doc<'a>(bus: &Bus, rules: &'a mut Option<Doc>) -> Result<&'a Doc> {
+    if rules.is_none() {
+        *rules = Some(bus.hub.doc_get(RULES).await?.context("no rules")?);
+    }
+    Ok(rules.as_ref().unwrap())
+}
+
+impl SeatRt {
+    /// Open the topics that the seat's document lists, and settle what the
+    /// bridge before this one left in them.
+    pub(super) async fn open_topics(&mut self, bus: &Bus) -> Result<()> {
+        let listed: Vec<Seat> = {
+            let doc = bus.record(&self.doc).await?;
+            list(&doc.value, "topics")
+                .iter()
+                .map(|t| Ok(serde_json::from_value(t.clone())?))
+                .collect::<Result<_>>()?
+        };
+        let mut rules = None;
+        for topic in listed {
+            let name = seat::key(&topic)?;
+            let doc = bus.bound.open(&name);
+            let value = {
+                let mut doc = doc.lock().await;
+                doc.reload(bus).await?;
+                doc.value.clone()
+            };
+            // A clearing that is not stated yet stays listed until it is.
+            if value.is_null() || value.get("cleared_by").is_some() {
+                self.close_topic(bus, &name).await?;
+                continue;
+            }
+            let here = bindings::host(&value) == Some(bus.host()?);
+            if value["cleared"] == true {
+                // Its clearing goes on here, by the binding's host or by the lease.
+            } else if here {
+                let rules = rules_doc(bus, &mut rules).await?;
+                self.settle_claim(bus, &doc).await?;
+                work::recover(bus, &doc, &rules.value).await?;
+            } else if value.get("turn").is_some()
+                || value.get("events").is_some()
+                || value.get("ended").is_some()
+                || list(&value, "asks")
+                    .iter()
+                    .any(|a| a.get("request").is_some())
+            {
+                let rules = rules_doc(bus, &mut rules).await?.clone();
+                self.follow(bus, &doc, &topic, &rules).await?;
+            }
+            self.topics.insert(name, doc);
+        }
+        Ok(())
+    }
+
+    /// Finish a claim on a wait of the seat's own, from before its topics:
+    /// the note is proven, the topic keeps the snapshot, and then the seat's
+    /// row goes. Each write is made again after a restart until both are in.
+    async fn settle_claim(&mut self, bus: &Bus, doc: &Document) -> Result<()> {
+        let mut parent = bus.record(&self.doc).await?;
+        let mut topic = doc.lock().await;
+        topic.reload(bus).await?;
+        let claim = topic.value["turn"]["claim"].clone();
+        if claim["source"] != parent.name.as_str() || !work::admitted(bus, &topic.value).await? {
+            return Ok(());
+        }
+        let name = topic.name.clone();
+        let id = topic.value["turn"]["id"].clone();
+        topic
+            .amend(bus, &|value: &Value| {
+                if value["turn"]["id"] != id {
+                    return Ok(None);
+                }
+                let mut next = value.clone();
+                replies::commit(&name, &mut next);
+                Ok((next != *value).then_some(next))
+            })
+            .await?;
+        let mut next = parent.value.clone();
+        dispatch::clear(&mut next, &json!([claim["match"]["id"]]));
+        if next != parent.value {
+            parent.save(bus, next).await?;
+        }
+        topic
+            .amend(bus, &|value: &Value| {
+                if value["turn"]["id"] != id {
+                    return Ok(None);
+                }
+                let mut next = value.clone();
+                let turn = next["turn"].as_object_mut().context("no turn")?;
+                Ok(turn.remove("claim").map(|_| next))
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn follow(&mut self, bus: &Bus, doc: &Document, topic: &Seat, rules: &Doc) -> Result<()> {
+        self.settle_claim(bus, doc).await?;
+        let now = bus.hub.clock().now();
+        let cfg = self.cfg.clone();
+        loop {
+            let value = {
+                let mut doc = doc.lock().await;
+                doc.reload(bus).await?;
+                doc.value.clone()
+            };
+            let cut = work::cut(bus, &value, &rules.value).await?;
+            let Some(mut next) = follow(&value, topic, &cfg, rules.revision.0, cut.as_ref(), now)?
+            else {
+                return Ok(());
+            };
+            let mut doc = doc.lock().await;
+            if doc.value != value {
+                continue;
+            }
+            if let Some(work::Cut::Admitted(turn)) = &cut {
+                let mut ran = value.clone();
+                ran["turn"] = turn.clone();
+                replies::commit(&doc.name, &mut ran);
+                if let Some(revision) = work::relisted(bus, &doc, &ran).await? {
+                    next["handoff"]["revision"] = json!(revision.0);
+                }
+            }
+            if doc.save_if_current(bus, next).await? {
+                return work::publish_ends(bus, &mut doc).await;
+            }
+        }
+    }
+
+    /// A cleared topic leaves the list that a new session is given.
+    pub(super) async fn close_topic(&mut self, bus: &Bus, name: &str) -> Result<()> {
+        let topic = json!(seat::parts(name)?);
+        self.topics.remove(name);
+        let mut doc = bus.record(&self.doc).await?;
+        if !list(&doc.value, "topics").contains(&topic) {
+            return Ok(());
+        }
+        let mut next = doc.value.clone();
+        next["topics"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|t| *t != topic);
+        doc.save(bus, next).await
+    }
+
+    /// The seat's document names a topic before the topic has its own.
+    async fn list_topic(&mut self, bus: &Bus, name: &str, topic: &Seat) -> Result<()> {
+        let topic = json!(topic);
+        let mut doc = bus.record(&self.doc).await?;
+        if !list(&doc.value, "topics").contains(&topic) {
+            let mut next = doc.value.clone();
+            next.as_object_mut()
+                .unwrap()
+                .entry("topics")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .context("invalid topics")?
+                .push(topic);
+            doc.save(bus, next).await?;
+        }
+        self.topics.insert(name.into(), bus.bound.open(name));
+        Ok(())
+    }
+
+    /// An ask from before the seat had topics is in its own document.
+    /// False: a send of it that the note would retire is being published
+    /// (a replay marks it under this lock); the note waits for it.
+    pub(super) async fn answered(&mut self, bus: &Bus, msg: &Message) -> Result<bool> {
+        let mut doc = bus.record(&self.doc).await?;
+        settle_parent(bus, &mut doc, msg).await
+    }
+
+    /// Take the pending note `i`, which names a task, to its topic.
+    pub(super) async fn on_topic(
+        &mut self,
+        bus: &Bus,
+        state: &RunState,
+        opts: &Options,
+        turns: &mut Turns,
+        i: usize,
+        name: &str,
+    ) -> Result<Taken> {
+        let topic = seat::parts(name)?;
+        let delivery = &self.pending[i];
+        let msg = delivery.message.as_ref().unwrap().clone();
+        let delivered = delivery.delivered;
+        ensure!(
+            matches!(&topic, Seat::Topic { name, .. } if *name == self.cfg.name),
+            "another seat's topic"
+        );
+        if work::foreign(&msg, &topic) {
+            tracing::warn!("note {} to {name} names another task", msg.env.id);
+            self.pending[i].term().await?;
+            self.pending.remove(i);
+            return Ok(Taken::Over);
+        }
+        let doc = bus.bound.open(name);
+        let mut value = {
+            let mut doc = doc.lock().await;
+            doc.reload(bus).await?;
+            doc.value.clone()
+        };
+        if value["cleared"] == true {
+            let Some(at) = value["cleared_by"]["revision"].as_u64() else {
+                return Ok(Taken::Waits);
+            };
+            if !self.answered(bus, &msg).await? {
+                return Ok(Taken::Waits);
+            }
+            bound::drop_note(bus, name, at, &msg).await?;
+            self.pending[i].ack().await?;
+            self.pending.remove(i);
+            return Ok(Taken::Over);
+        }
+        if value.get("ended").is_some() {
+            return Ok(Taken::Waits);
+        }
+        // A close that waits runs again with the note it kept, under this
+        // seat's lease; the topic takes no other note until it is settled.
+        if let Some(closing) = value.get("closing") {
+            if closing["note"] == msg.env.id {
+                if !self.answered(bus, &msg).await? {
+                    return Ok(Taken::Waits);
+                }
+                self.pending[i].ack().await?;
+                self.pending.remove(i);
+                return Ok(Taken::Over);
+            }
+            return Ok(Taken::Waits);
+        }
+        let now = bus.hub.clock().now();
+        let last = work::ends_task(&msg, &topic);
+        let distils = list(&state.rules["context"], "distil").contains(&json!(self.cfg.role));
+        self.list_topic(bus, name, &topic).await?;
+        let rules = bus.hub.doc_get(RULES).await?.context("no rules")?;
+        self.follow(bus, &doc, &topic, &rules).await?;
+        if last && !(distils && !list(&value, "turns").is_empty()) {
+            // The topic ends with no turn. Its clearing drops this note. A
+            // send of the topic that closure would retire is confirmed first,
+            // checked again at the revision that the closing write replaces.
+            // The seat's own asks are checked and retired under its record,
+            // held across the closing write: a replay marks under it.
+            let mut doc = doc.lock().await;
+            loop {
+                doc.reload(bus).await?;
+                let journal = dispatch::journal(bus, &seat::document(name), &doc.value).await?;
+                if dispatch::publishing(&bus.senders, &doc.value, &journal, &msg) {
+                    return Ok(Taken::Waits);
+                }
+                // The seat's asks go first: a restart between the two writes
+                // then has no draft left for its replay to send.
+                let mut parent = bus.record(&self.doc).await?;
+                if !settle_parent(bus, &mut parent, &msg).await? {
+                    return Ok(Taken::Waits);
+                }
+                let Some(next) = close(&doc.value, &msg, now) else {
+                    break;
+                };
+                if doc.save_if_current(bus, next).await? {
+                    break;
+                }
+            }
+            return Ok(Taken::Waits);
+        }
+        value = {
+            let mut doc = doc.lock().await;
+            doc.reload(bus).await?;
+            doc.value.clone()
+        };
+        let cfg = match work::config(name, &value, &state.rules, Some(&self.cfg)) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                tracing::warn!("{name} starts no turn: {error:#}");
+                return Ok(Taken::Waits);
+            }
+        };
+        let journal = dispatch::journal(bus, &seat::document(name), &value).await?;
+        let own = bus.record(&self.doc).await?.value.clone();
+        // A reply to the seat's own older ask passes the topic's waits, which
+        // stay.
+        if state.holding(&cfg, &seat::task(&topic)).is_some()
+            || (dispatch::waits(&bus.senders, &value, &msg)
+                && !dispatch::replies_to(&bus.senders, &own, &msg))
+            || dispatch::publishing(&bus.senders, &value, &journal, &msg)
+        {
+            return Ok(Taken::Waits);
+        }
+        let topics = own["topics"].clone();
+        let order = work::Order {
+            cfg: &cfg,
+            value: &value,
+            control: Some((&self.cfg, topics)),
+            note: Some((&msg, delivered)),
+            owing: None,
+            again: false,
+            rules: state.revision,
+        };
+        let Some(mut job) = order.job(bus).await? else {
+            tracing::warn!("{name} waits for the inputs of its turn");
+            return Ok(Taken::Waits);
+        };
+        // A closure ends the seat's own asks before the admission, and a
+        // reply's wait goes once its note is claimed. Both under the seat's
+        // record held through it: a replay marks under that record.
+        let mut parent = bus.record(&self.doc).await?;
+        if work::closes(&msg) {
+            if !settle_parent(bus, &mut parent, &msg).await? {
+                return Ok(Taken::Waits);
+            }
+        } else {
+            let journal = dispatch::journal(bus, &parent.name, &parent.value).await?;
+            if dispatch::publishing(&bus.senders, &parent.value, &journal, &msg) {
+                return Ok(Taken::Waits);
+            }
+        }
+        let asked = Some((parent.name.as_str(), &parent.value));
+        let begun = work::begin(bus, &doc, &mut job, Some(&msg), state.revision, asked).await?;
+        drop(parent);
+        self.settle_claim(bus, &doc).await?;
+        match begun {
+            work::Begun::Not => Ok(Taken::Waits),
+            work::Begun::Over => {
+                self.pending[i].ack().await?;
+                self.pending.remove(i);
+                Ok(Taken::Over)
+            }
+            work::Begun::Started => {
+                let control = self.cfg.name.clone();
+                let job = (job.id.clone(), job);
+                let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
+                run.delivery = self.pending.remove(i);
+                run.topic = Some(doc);
+                self.running = Some(run);
+                Ok(Taken::Started)
+            }
+        }
+    }
+
+    /// Run again the close of a topic that a restart or a busy end left
+    /// waiting. True: a turn started.
+    pub(super) async fn close_again(
+        &mut self,
+        bus: &Bus,
+        state: &RunState,
+        opts: &Options,
+        turns: &mut Turns,
+    ) -> Result<bool> {
+        let now = bus.hub.clock().now();
+        let topics: Vec<_> = self
+            .topics
+            .iter()
+            .map(|(n, d)| (n.clone(), d.clone()))
+            .collect();
+        for (name, doc) in topics {
+            let value = {
+                let mut doc = doc.lock().await;
+                doc.reload(bus).await?;
+                doc.value.clone()
+            };
+            let Some(closing) = value.get("closing") else {
+                continue;
+            };
+            if value.get("turn").is_some()
+                || value.get("ended").is_some()
+                || value["cleared"] == true
+                || !work::close_due(closing, now, state.tuning.close_again())
+            {
+                continue;
+            }
+            let topic = seat::parts(&name)?;
+            let cfg = match work::config(&name, &value, &state.rules, Some(&self.cfg)) {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    tracing::warn!("{name} starts no turn: {error:#}");
+                    continue;
+                }
+            };
+            // A hold of the control seat, or of its topic, holds the close.
+            let task = seat::task(&topic);
+            if state.holding(&self.cfg, &task).is_some() || state.holding(&cfg, &task).is_some() {
+                continue;
+            }
+            let Some(msg) = work::closing_note(bus, &name, closing).await? else {
+                continue;
+            };
+            let topics = bus.record(&self.doc).await?.value["topics"].clone();
+            let order = work::Order {
+                cfg: &cfg,
+                value: &value,
+                control: Some((&self.cfg, topics)),
+                note: Some((&msg, 1)),
+                owing: None,
+                again: true,
+                rules: state.revision,
+            };
+            let Some(mut job) = order.job(bus).await? else {
+                continue;
+            };
+            if matches!(
+                work::begin(bus, &doc, &mut job, None, state.revision, None).await?,
+                work::Begun::Started
+            ) {
+                let control = self.cfg.name.clone();
+                let job = (job.id.clone(), job);
+                let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
+                run.topic = Some(doc);
+                self.running = Some(run);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) async fn finish_topic(
+        &mut self,
+        bus: &Bus,
+        doc: Document,
+        run: RunningTurn,
+        out: Result<TurnOut>,
+    ) -> Result<()> {
+        let out = out.unwrap_or_else(|_| TurnOut::failed("crashed"));
+        ensure!(work::finish(bus, &doc, &run.id, &out).await?, "lost turn");
+        self.activity.turn_ended(bus.hub.clock().now());
+        // A close run again has no delivery of its own. A send of the seat's
+        // own ask that admission found publishing settles before the note goes.
+        if let Some(delivery) = run.delivery {
+            match &delivery.message {
+                Ok(msg) if !self.answered(bus, msg).await? => self.pending.push_back(delivery),
+                _ => delivery.ack().await?,
+            }
+        }
+        self.resume_sends(bus).await
+    }
+}

@@ -47,12 +47,12 @@ pub(crate) struct Candidate {
 
 impl Candidate {
     /// A carried review can precede a Ready on the merge head.
-    pub(crate) async fn author(&self, bus: &Bus, repo: &str) -> Result<Option<Seat>> {
+    pub(crate) async fn author(&self, bus: &Bus, repo: &str, prefix: &str) -> Result<Option<Seat>> {
         if let Some(author) = &self.author {
             return Ok(Some(author.clone()));
         }
         let trees = bus.trees_strict().await?;
-        let task = crate::state::pr_task(&trees, repo, &self.branch, self.pr);
+        let task = crate::state::pr_task(&trees, repo, &self.branch, self.pr, prefix);
         Ok(
             crate::state::current_seats(&trees, repo, &self.branch, task, &[], &[])
                 .into_iter()

@@ -1061,6 +1061,165 @@
         }
       }
     },
+    "builder": {
+      "type": "object",
+      "description": "Added (owner, 2026-12-22, hgl-ai#3128): the figures of the builder's step admission rules that replace those of a host's own file, by figure and by the host of the builder. One is set by `builder.<figure>.<host>`. Only the owner's channels and the operator set one; the controller reads them (operator, 2026-12-22). 0 switches its rule off, where the range has it. The builder applies a change to waiting steps without a restart, keeps the last good set where one is bad, and shows what is in force.",
+      "properties": {
+        "step_pool_gib": {
+          "type": "object",
+          "description": "The size of the step pool in GiB, at most what the reserve leaves. 0: only the reserve bounds it.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65536
+          }
+        },
+        "step_reserve_gib": {
+          "type": "object",
+          "description": "Memory in GiB that the host keeps outside the pool.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65536
+          }
+        },
+        "step_backfill_seconds": {
+          "type": "object",
+          "description": "How long smaller requests may pass a waiting one. 0: always.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        },
+        "step_small_mib": {
+          "type": "object",
+          "description": "A step that asks at most this many MiB may pass a waiting request after that too, while it does not fit.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
+        },
+        "step_small_total_mib": {
+          "type": "object",
+          "description": "What the steps that passed one this way hold together, in MiB. 0: none passes.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
+        },
+        "step_growth_percent": {
+          "type": "object",
+          "description": "The share held back of the growth still expected of all running steps.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          }
+        },
+        "step_growth_largest_percent": {
+          "type": "object",
+          "description": "The least held back, as a share of the largest growth of one step.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          }
+        },
+        "step_peak_margin_percent": {
+          "type": "object",
+          "description": "Added to the highest recent peak of a step to give what it asks for.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        },
+        "step_peak_runs": {
+          "type": "object",
+          "description": "The passing runs whose peaks count as recent. 0: a step asks for its cap.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          }
+        },
+        "step_peaks_kept": {
+          "type": "object",
+          "description": "The passing runs whose peaks are kept for each step, never fewer than `step_peak_runs`.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          }
+        },
+        "step_min_jobs": {
+          "type": "object",
+          "description": "The least jobs of a step whose recipe sets no min_jobs.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024
+          }
+        },
+        "step_sdk_jobs": {
+          "type": "object",
+          "description": "The most jobs of an SDK installation. 0: no limit.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024
+          }
+        },
+        "step_max_parallel": {
+          "type": "object",
+          "description": "The steps that one build runs at a time. 0: no limit.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024
+          }
+        },
+        "step_cpu_sample_ms": {
+          "type": "object",
+          "description": "The shortest interval of the average reading of idle cores, in milliseconds. Never off.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 60000
+          }
+        },
+        "step_cpu_burst_ms": {
+          "type": "object",
+          "description": "The same for the recent reading, which dispatches this close together share. Never off.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 60000
+          }
+        },
+        "step_poll_ms": {
+          "type": "object",
+          "description": "How often a waiting build looks again for what another builder process released, in milliseconds. Never off.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 60000
+          }
+        },
+        "step_reprobe_heartbeats": {
+          "type": "object",
+          "description": "macOS: the longest wait, in heartbeats, between two probes of a serial pool. 0: no probe.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024
+          }
+        }
+      }
+    },
     "seat": {
       "type": "array",
       "items": {

@@ -561,6 +561,31 @@ required_approvals = 1
         "{c:#?}"
     );
 
+    // A configured extra push user (hgl-ai#3294) stays: the forge's own record of it passes
+    // the check, and a second run writes nothing. Without the setting it is taken away again.
+    let mut extra = inventory.clone();
+    let one = extra.repositories.get_mut("one").unwrap();
+    one.protection.push_users = vec!["bridge-a".into()];
+    provision::provision_with_inventory(&sys, &f, &extra, &client)
+        .await
+        .unwrap();
+    provision::provision_with_inventory(&sys, &f, &extra, &reject_writes(&f.url))
+        .await
+        .unwrap();
+    let c = forge_checks_with_inventory(&sys, &f, &extra, &http).await;
+    assert!(
+        failures_except(&c, "forge token scopes").is_empty(),
+        "{c:#?}"
+    );
+    provision::provision_with_inventory(&sys, &f, &inventory, &client)
+        .await
+        .unwrap();
+    let c = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
+    assert!(
+        failures_except(&c, "forge token scopes").is_empty(),
+        "{c:#?}"
+    );
+
     // A label changed by hand is named with the repository and the field, and provisioning
     // puts it back.
     let labels = client

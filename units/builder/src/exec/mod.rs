@@ -142,30 +142,40 @@ impl Cancel {
     }
 }
 
-/// One bounded wait across cross-process file locks and step reservations.
+/// One wait across cross-process file locks and step reservations.
 /// In-process releases and cancellation wake it immediately. An external
 /// holder has no channel here, so retry as for the scheduler's shared ledger.
 pub(crate) struct ResourceWait {
+    what: &'static str,
     cancel: Cancel,
     _hook: Hook,
     tx: std::sync::mpsc::SyncSender<()>,
     rx: std::sync::mpsc::Receiver<()>,
-    deadline: std::time::Instant,
+    deadline: Option<std::time::Instant>,
 }
 
 impl ResourceWait {
     pub fn new(cancel: &Cancel) -> Self {
+        Self {
+            deadline: Some(std::time::Instant::now() + crate::driver::SDK_WAIT),
+            ..Self::unbounded("SDK preparation", cancel)
+        }
+    }
+
+    /// A wait that only its end or the cancel ends.
+    pub fn unbounded(what: &'static str, cancel: &Cancel) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let wake = tx.clone();
         let hook = cancel.hook(move || {
             let _ = wake.try_send(());
         });
         Self {
+            what,
             cancel: cancel.clone(),
             _hook: hook,
             tx,
             rx,
-            deadline: std::time::Instant::now() + crate::driver::SDK_WAIT,
+            deadline: None,
         }
     }
 
@@ -181,10 +191,13 @@ impl ResourceWait {
         if self.cancel.is_cancelled() {
             return Err("stopped".into());
         }
-        self.deadline
+        let Some(deadline) = self.deadline else {
+            return Ok(Duration::MAX);
+        };
+        deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
-            .ok_or_else(|| "SDK preparation exceeded its wait budget".into())
+            .ok_or_else(|| format!("{} exceeded its wait budget", self.what))
     }
 
     pub fn again(&self) -> Result<(), String> {
@@ -193,11 +206,17 @@ impl ResourceWait {
     }
 
     pub fn lock(&self, path: &Path) -> Result<crate::lock::FileLock, String> {
+        self.until(|| crate::lock::FileLock::try_lock(path))
+    }
+
+    /// Try to take a lock until `take` has it.
+    pub fn until<T>(
+        &self,
+        mut take: impl FnMut() -> std::io::Result<Option<T>>,
+    ) -> Result<T, String> {
         loop {
             self.check()?;
-            if let Some(guard) =
-                crate::lock::FileLock::try_lock(path).map_err(|e| format!("SDK lock: {e}"))?
-            {
+            if let Some(guard) = take().map_err(|e| format!("{} lock: {e}", self.what))? {
                 return Ok(guard);
             }
             self.again()?;
@@ -305,6 +324,8 @@ pub enum CargoPaths {
 pub struct StepRun {
     /// Set only when the process launch succeeds.
     pub launched: Option<std::time::Instant>,
+    /// When its end was seen, before anything is cleaned up after it.
+    pub ended: Option<chrono::DateTime<chrono::Utc>>,
     pub exit: Option<i32>,
     pub wall: Duration,
     pub cpu: Option<Duration>,
@@ -402,7 +423,25 @@ impl From<HostError> for Prep {
 /// copies separately. Never unlink a recipe's files in the checkout.
 pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,
+    /// What this attempt has saved in `dir` already. It keeps its names, and counts
+    /// towards the attempt's limits.
+    pub kept: &'a [PathBuf],
     pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
+}
+
+impl ArtifactTarget<'_> {
+    fn kept_bytes(&self) -> u64 {
+        let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
+        self.kept.iter().map(size).sum()
+    }
+
+    /// Whether `to` is one of the kept files. `dir` may take two spellings for one name,
+    /// so the files are compared and not the names.
+    fn keeps(&self, to: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let file = |p: &Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
+        file(to).is_ok_and(|to| self.kept.iter().any(|k| file(k).is_ok_and(|k| k == to)))
+    }
 }
 
 const INDEX_TREE: &[&str] = &["--no-replace-objects", "write-tree"];
@@ -487,7 +526,7 @@ pub trait Executor: Send + Sync {
         self.git(src, &merge_tree_args(start, head))
     }
     /// Update origin/main in a checkout registered by tree.
-    fn fetch_main(&self, src: &str, _repo: &str) -> Result<(), HostError> {
+    fn fetch_main(&self, src: &str, _repo: &str, _cancel: &Cancel) -> Result<(), HostError> {
         if self.git(src, FETCH_MAIN)?.ok {
             Ok(())
         } else {
@@ -582,6 +621,19 @@ pub trait Executor: Send + Sync {
     ) -> Vec<PathBuf>;
     /// Remove the job directory and its worktree. Always called after `prepare` succeeded.
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError>;
+    /// End every command that may still write in the checkout `dir` (in any, for `None`).
+    /// `Ok` is proof that none does.
+    fn settle(&self, _dir: Option<&str>) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// The same for every command that may write outside each of the directories `others`.
+    fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// Whether some command is not proven gone, before another try to end it.
+    fn unsettled(&self) -> bool {
+        false
+    }
     /// Bind the lane's hub lease `(locks, generation)` to this executor before its takeover
     /// (BUILD-19: `owner/<locks>.<generation>` on a remote). No-op for executors that do
     /// not use remote owner markers.

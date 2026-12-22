@@ -1,0 +1,177 @@
+//! What the lander and the forge's receiver say to each other (#2962):
+//! `landing-attempt.v1`, `receiver-question.v1`, `receiver-answer.v1` and
+//! `receiver-refusal.v1`. A field that is not known here is ignored.
+use crate::schema;
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::Time;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// The first line of every mark commit, before the attempt.
+const TITLE: &str = "lander mark";
+const VERSION: u64 = 1;
+const ANSWER: &str = "hgl-receiver ";
+const REFUSED: &str = "hgl-refused ";
+
+/// What a mark commit states. Without `land` it only stops older pushes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub v: u64,
+    pub receiver: String,
+    pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<Land>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Land {
+    pub pr: u64,
+    pub base: String,
+    pub head: String,
+    pub visit: String,
+    pub by: By,
+    pub evidence: Evidence,
+}
+
+/// `override` stays closed, so this lander never writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    Rules,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    #[serde(default)]
+    pub issues: Vec<u64>,
+    pub facts: String,
+    pub hub: Vec<Bound>,
+    pub settings: String,
+}
+
+/// `stream` holds nothing on `subject` after the place `after`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bound {
+    pub stream: String,
+    pub subject: String,
+    pub after: u64,
+    pub created: Time,
+}
+
+impl Attempt {
+    pub fn new(receiver: &str, nonce: &str, land: Option<Land>) -> Self {
+        Self {
+            v: VERSION,
+            receiver: receiver.into(),
+            nonce: nonce.into(),
+            land,
+        }
+    }
+
+    /// The message of the mark commit.
+    pub fn message(&self) -> Result<String> {
+        let stated = serde_json::to_value(self)?;
+        ensure!(
+            schema::accepts("landing-attempt.v1", &stated),
+            "the attempt breaks landing-attempt.v1"
+        );
+        Ok(format!("{TITLE}\n\n{stated}\n"))
+    }
+
+    pub fn of_message(text: &str) -> Result<Self> {
+        let body = text.strip_prefix(TITLE).context("not a lander mark")?;
+        Ok(serde_json::from_str(body.trim())?)
+    }
+}
+
+pub fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// The push options of a question about a pull request.
+pub(crate) fn question(pr: u64, issues: &[u64]) -> Vec<String> {
+    let issues: Vec<_> = issues.iter().map(u64::to_string).collect();
+    vec![
+        format!("hgl-pr={pr}"),
+        format!("hgl-issues={}", issues.join(",")),
+    ]
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Answer {
+    pub receiver: String,
+    pub source: Option<Source>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Source {
+    pub pr: u64,
+    pub head: String,
+    pub visit: String,
+    pub facts: String,
+}
+
+impl Answer {
+    /// The one answer in the output of a refused push. `pr`: what was asked.
+    pub fn read(output: &str, pr: Option<u64>) -> Result<Self> {
+        let mut lines = stated(output, ANSWER);
+        let line = lines.next().context("the forge gave no receiver answer")?;
+        ensure!(
+            lines.next().is_none(),
+            "the forge gave two receiver answers"
+        );
+        let line: Value =
+            serde_json::from_str(line).context("the forge gave an unreadable receiver answer")?;
+        ensure!(
+            schema::accepts("receiver-answer.v1", &line),
+            "the forge's receiver answer breaks receiver-answer.v1"
+        );
+        let answer: Self = serde_json::from_value(line)?;
+        ensure!(
+            answer.source.as_ref().map(|s| s.pr) == pr,
+            "the forge answered another question"
+        );
+        Ok(answer)
+    }
+}
+
+/// Why the receiver refused an attempt. It is counted and shown. Only `main`
+/// says whether an attempt landed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Refusal {
+    pub nonce: Option<String>,
+    pub reason: String,
+    pub hub: Option<Passed>,
+}
+
+/// The bound place that the hub had gone past.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passed {
+    pub stream: String,
+    pub subject: String,
+    pub after: u64,
+    pub found: u64,
+}
+
+impl Refusal {
+    /// The refusal of the attempt `nonce`, if the push output states one.
+    pub fn read(output: &str, nonce: &str) -> Option<Self> {
+        stated(output, REFUSED)
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|line| schema::accepts("receiver-refusal.v1", line))
+            .filter_map(|line| serde_json::from_value::<Self>(line).ok())
+            .find(|r| r.nonce.as_deref() == Some(nonce))
+    }
+}
+
+/// What follows `word` in the lines of a remote's error output.
+fn stated<'a>(output: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> {
+    output.lines().filter_map(move |line| {
+        let line = line.strip_prefix("remote: ").unwrap_or(line);
+        Some(line.strip_prefix(word)?.trim())
+    })
+}
+
+#[cfg(test)]
+mod tests;

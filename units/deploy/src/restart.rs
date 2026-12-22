@@ -9,6 +9,11 @@ pub enum Restart {
     Refused,
     Done,
 }
+impl Restart {
+    pub(crate) fn finished(&self) -> bool {
+        matches!(self, Self::Done | Self::Refused)
+    }
+}
 
 pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
     ensure!(h.doc_get(&host_key(host)).await?.is_some(), "unknown host");
@@ -58,7 +63,7 @@ fn decide(
     prior: Option<&Restart>,
     up: Option<&Map<String, Value>>,
 ) -> Option<Restart> {
-    if matches!(prior, Some(Restart::Done | Restart::Refused)) {
+    if prior.is_some_and(Restart::finished) {
         return None;
     }
     let boot = match prior {
@@ -88,6 +93,16 @@ fn decide(
     }
 }
 
+/// The restarts that the rules ask of this host.
+pub(crate) fn holds(rules: &Value, host: &str) -> Result<Set<u64>> {
+    let rows = rules["dispatch_hold"]["holds"].as_array();
+    rows.into_iter()
+        .flatten()
+        .filter(|hold| hold["host"] == host && hold["restart"] == true && hold["until"].is_null())
+        .map(|hold| hold["id"].as_u64().context("bad hold"))
+        .collect()
+}
+
 pub async fn step(
     h: &dyn Hub,
     host: &mut Host,
@@ -95,17 +110,9 @@ pub async fn step(
     options: &Options,
 ) -> Result<Option<PathBuf>> {
     let rules = h.doc_get(RULES).await?.context("missing rules")?;
-    let mut ids = Set::new();
-    for hold in rules.value["dispatch_hold"]["holds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        if hold["host"] == options.host && hold["restart"] == true && hold["until"].is_null() {
-            ids.insert(hold["id"].as_u64().context("bad hold")?);
-        }
-    }
+    let ids = holds(&rules.value, &options.host)?;
     let answers = p.drains.get(&options.host);
+    host.drop_restarts(&ids, answers);
     let mut pending = ids.clone();
     if host.services.contains("bridge") {
         pending.extend(answers.into_iter().flat_map(|m| m.keys().copied()));
@@ -202,6 +209,12 @@ impl FleetHealth {
         }
         self.active.insert(name.into(), issues);
     }
+
+    /// Forget hosts whose report was deleted.
+    pub fn retain(&mut self, known: impl Fn(&str) -> bool) {
+        self.active.retain(|name, _| known(name));
+        self.behind.retain(|name, _| known(name));
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +250,7 @@ mod tests {
             credential: PathBuf::new(),
             signer: None,
             agent: None,
+            file: None,
         };
         let mut stream = rules.requests("rules").await.unwrap();
         let plan = Plan::default();

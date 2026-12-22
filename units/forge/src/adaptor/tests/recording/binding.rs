@@ -392,6 +392,44 @@ async fn first_ready_recovers_lost_create_after_early_webhook_and_restart() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_binding_whose_answer_is_lost_is_the_task_of_the_risk_document() {
+    const DOC: &str = "doc.forge.risk.demo.40";
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let mut service = start(&bus, &state);
+    let lost = Arc::new(skip::fault::FailReads::new(service.hub.clone()));
+    Arc::get_mut(&mut service).unwrap().hub = lost.clone();
+    // The claim, the pull request that was opened, and the binding.
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    let answers = [
+        (key.clone(), false),
+        (key.clone(), false),
+        (key.clone(), true),
+    ];
+    lost.answers.lock().unwrap().extend(answers);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    let hub = bus.connect(ROLE);
+    assert_eq!(hub.doc_get(&key).await.unwrap().unwrap().value["pr"], 40);
+    let doc = hub.doc_get(DOC).await.unwrap().unwrap().value;
+    assert_eq!(doc["refreshing"]["causes"], json!(["bound"]));
+    // The same Ready again, here or after a stop.
+    let restarted = start(&bus, &state);
+    risk::load(&restarted).await.unwrap();
+    for service in [&service, &restarted] {
+        assert_eq!(apply(service, &msg).await, Handled::Done);
+        let seen = hub.doc_get(DOC).await.unwrap().unwrap().revision;
+        let task = risk::Subject::Issue(12);
+        let names = [json!("risk-high")];
+        let fence = service.risk.before(&hub, "demo", task, &names).await;
+        assert!(fence.unwrap().is_some());
+        let doc = hub.doc_get(DOC).await.unwrap().unwrap();
+        assert!(doc.revision > seen);
+        assert_eq!(doc.value["seen"]["labels"][0]["number"], 12);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge::default()));
@@ -571,5 +609,5 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
 mod claim;
 mod recovery;
 
-mod skip;
+pub(super) mod skip;
 mod transitions;

@@ -260,10 +260,7 @@ mod tests {
 
     fn examples(contract: &str, check: impl Fn(Value, bool)) {
         for (dir, good) in [("ok", true), ("bad", false)] {
-            let path = format!(
-                "{}/../contracts/{contract}.examples/{dir}",
-                env!("CARGO_MANIFEST_DIR")
-            );
+            let path = crate::testing::data::contracts().join(format!("{contract}.examples/{dir}"));
             let mut count = 0;
             for entry in std::fs::read_dir(path).unwrap() {
                 let bytes = std::fs::read(entry.unwrap().path()).unwrap();
