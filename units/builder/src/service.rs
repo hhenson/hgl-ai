@@ -1381,7 +1381,11 @@ impl Worker {
                 let admin = self.admin.clone();
                 let unit = unit.to_owned();
                 let name = unit.clone();
-                let _guard = self.main_tree.acquire().await?;
+                // Wait for no build here: the service takes one request at a
+                // time, so the `end` of that build would wait behind this one.
+                let _guard = self.main_tree.try_acquire().context(
+                    "a build has or waits for the main tree; activate again after it, or end it",
+                )?;
                 tokio::task::spawn_blocking(move || admin.refresh(&name)).await??;
                 if h.host().is_some() {
                     self.share_placements(h.as_ref(), Some(&unit)).await?;
