@@ -83,10 +83,15 @@ impl Worker {
             Ok(bytes) => Ok(Reply::value(json!({"data":STANDARD.encode(bytes)}))),
             Err(e) => {
                 // Closure removes the output first and marks the run after.
-                // Its tombstone is older than both.
-                if let Some(t) = task(&leader)
-                    && !self.lane.has_output(id)?
-                    && h.doc_get(&closed(&t)).await?.is_some()
+                // Its tombstone is older than both. An older tester's can have
+                // been cut short in between: see `former_task`.
+                let removed = match task(&leader) {
+                    Some(_) => !self.lane.has_output(id)?,
+                    None => leader["freed"] == true && !self.lane.has_log(id)?,
+                };
+                if let Some(t) = &owner
+                    && removed
+                    && h.doc_get(&closed(t)).await?.is_some()
                 {
                     return Ok(gone());
                 }
