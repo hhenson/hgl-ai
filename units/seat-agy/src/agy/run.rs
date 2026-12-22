@@ -215,10 +215,14 @@ pub fn read_binding(file: &Path) -> Result<Binding, String> {
 
 /// The result line of a run that cannot start.
 pub fn cannot_start(why: &str) -> Value {
+    not_started(&Ended::CannotStart(why.into()))
+}
+
+fn not_started(end: &Ended) -> Value {
     let mut m = Map::new();
     m.insert("line".into(), "result".into());
     m.insert("result_ok".into(), Value::Null);
-    m.insert("ended".into(), ended(&Ended::CannotStart(why.into())));
+    m.insert("ended".into(), ended(end));
     Value::Object(m)
 }
 
@@ -322,7 +326,12 @@ pub async fn run(
         cleanup: cfg.cleanup(),
     };
     if let Err(e) = super::usage::probe(&src).await {
-        return (false, cannot_start(&e.why));
+        // A code names what a retry cannot change: no login, or no CLI.
+        let end = match e.code {
+            Some(_) => Ended::CannotStart(e.why),
+            None => Ended::SpawnFailed(e.why),
+        };
+        return (false, not_started(&end));
     }
     let masker = proc::launch_masker(&spec, SECRET_KEYS);
     let marker = format!("seat-agy-{}", uuid::Uuid::new_v4());
