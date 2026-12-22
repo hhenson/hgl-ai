@@ -91,8 +91,9 @@ document shows its removal by the owner of the pull request's repository.
   document, and its revision is the last read before the push. `owner_question_labels`
   does not change this. Unknown labels leave line 7 `missing`. As in v2, the labels
   of the task do not count here.
-- Every closing issue counts for `risk-high` and for owner questions, in any
-  repository. The task alone gives the `risk:` label and a named tier, and
+- The task counts for `risk-high` and for owner questions, also where it moved to
+  another repository. So would every other closing issue, but that one is refused
+  (below). The task alone gives the `risk:` label and a named tier, and
   the class and risk for the review rules. The pull request is never its own
   task.
 - Without a usable document the review is not judged: labels that were not
@@ -111,6 +112,24 @@ that leaves the head and a later one that returns to it end this, as they start
 another visit for the coordinator. A landing of the pull request ends it too. `override merge` is
 refused until #2962.
 
+### Closing
+
+The task is the only issue that a landing may close (#1380, #3446). Any other ends
+the ask `blocked` with `retry` false, at line 1, before a gate is asked for.
+
+- **Commits.** Each commit of `main..head` of the staged merge is read. A keyword that
+  the forge acts on is refused if it is negated, reopens an issue or names another
+  issue than the task. The line has the short SHA, the issue and the phrase.
+  Reword the commit.
+- **Title, description, comments.** The lander reads none of them. It refuses each
+  issue in the risk document's `closing.references` that is not the task, compared
+  by `to`. Edit or delete the text, then ask again once the forge was read again: the
+  forge drops its record then (seen on Forgejo 15.0.12: an edit of the description or
+  of a comment, and a delete of a comment or a review).
+- The forge also acts on the URL of one of its issues and on `#099` in a commit, which
+  v2 let through. The lander does not know the forge's public address, so a URL of
+  any host counts.
+
 ### Attempt
 
 - **Places.** The attempt binds every event kind that the judge reads, the rules,
@@ -122,8 +141,8 @@ refused until #2962.
   an EVT made again the place is taken anew. Evidence counts only after that place. So a branch that left a head and came back needs its evidence again, also
   if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
   or build that is from before the branch's present visit, and the visit's place.
-- **Issues.** The question names the task and each closing issue in the PR's own
-  repository, by the risk document. If the refreshed document names one more,
+- **Issues.** The question names each issue of the risk document in the PR's own
+  repository. If the refreshed document names one more,
   there is no attempt and the next look asks again.
 - **Count.** The first attempts of each repository are kept by outcome: landed,
   refused by the hub (with the place), refused for another reason, or unknown. An
@@ -266,6 +285,17 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   check. The label default is `needs-owner`. An empty replacement leaves
   the thread check in force.
 
+## Not carried
+
+From v2's closing keywords (`crates/forge/src/forge/closing.rs`), by the
+architect's ruling on #3446:
+
+- `Closes-task:`. The task is the only issue that a landing may close.
+- v2 only counted the risk of an issue that a comment closes. It is refused now.
+- In the title, the description and the comments a reopen keyword, or a negated one
+  about the task itself, is not seen: the risk document does not state them.
+- The warnings about a reference that the forge does not act on (#1787).
+
 ## Integration tests
 
 `tests/integration/service.rs` runs the service against a played coordinator,
@@ -299,7 +329,7 @@ both refs before the next holder reconciles the missed push.
 - Each refresh writes the risk document again, also when nothing changed. One
   between the last read and the push gives a hub refusal, which counts. The count
   keeps the refused subject.
-- The receiver does not cover the labels of a closing issue in another
+- The receiver does not cover the labels of a task that moved to another
   repository. Only its events and the risk document do.
 - The receiver refuses a question that names an issue which is gone. If the risk
   document still names it, the ask waits with that reason until the forge reads

@@ -140,6 +140,30 @@ fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
     assert_eq!(why, "risk evidence without the task");
 }
 
+/// hgl-ai#3446: each closing issue by where it is now, the task apart.
+#[test]
+fn every_closing_issue_but_the_task_is_named() {
+    let of = |doc: &Value| others(&doc["read"], "acme/demo").unwrap();
+    for (name, closed) in [
+        ("closes-nothing", vec![]),
+        ("closing-reference-is-a-pull-request", vec![]),
+        ("asked-for-a-landing", vec!["#41"]),
+        ("closing-issue-was-moved", vec!["acme/tools#5"]),
+    ] {
+        assert_eq!(of(&example(name)), closed, "{name}");
+    }
+    // The task moved: its old and its new name are one issue.
+    let mut doc = example("closes-nothing");
+    let id = |repo: &str, n: u64| json!({"full_repo":repo,"number":n});
+    let now = id("acme/tools", 5);
+    doc["read"]["task"]["to"] = now.clone();
+    doc["read"]["closing"]["references"] = json!([
+        {"named":id("acme/demo", 12),"is":"issue","to":now},
+        {"named":now,"is":"issue","to":now},
+    ]);
+    assert!(of(&doc).is_empty());
+}
+
 /// v2: only_the_owner_can_clear_risk_high_on_a_pr_or_issue.
 #[test]
 fn only_the_owner_can_clear_risk_high_on_a_pr_or_issue() {
