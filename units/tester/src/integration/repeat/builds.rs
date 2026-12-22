@@ -254,6 +254,12 @@ async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
         let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
         let ask = asked.next().await.unwrap().unwrap();
         p.clock.advance(chrono::Duration::seconds(61));
+        if planned == 1 {
+            // The wait is over before the answer comes.
+            service
+                .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
+                .await;
+        }
         let m = ask.message.as_ref().unwrap();
         let value = json!({"size":day.len(),"mode":0o644,"data":STANDARD.encode(day)});
         hub.answer(m, Reply::value(value).body(&m.env.id))
