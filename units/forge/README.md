@@ -49,7 +49,8 @@ requests. The adaptor makes no Git pushes.
 
 An implementor Ready from that bridge must name the task and exact live
 head. A structured seat must be the task's `impl` worker.
-First creation also needs the checked branch (#2664, #2666). The
+The Ready may omit its branch, also on first creation. The assignment
+names the branch, and a stated one must agree. The
 adaptor checks the open issue, required label, branch, main and complete
 changed paths from the unique merge base. A comparison with inconsistent
 tree pages, incompatible Git modes or an oversized encoded snapshot is
@@ -76,8 +77,7 @@ write. A crash before sending or before recording a rejection requires
 operator proof of non-creation to reset the claim. Keep the marker until
 the binding is confirmed. Never reuse a task branch. A push updates
 the PR on the forge. Each subsequent Ready rechecks the association
-and comparison. A stamped PR must agree. Branchless Ready can refresh
-an established association only.
+and comparison. A stamped PR must agree.
 
 Exhausting the page limit on a fixed commit range refuses the comparison.
 On a transient failure the adaptor saves the whole event and its place in

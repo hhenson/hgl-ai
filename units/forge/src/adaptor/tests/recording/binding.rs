@@ -503,7 +503,7 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
 #[tokio::test(start_paused = true)]
 async fn no_create_for_stale_foreign_or_ambiguous_ready() {
     for case in [
-        "missing",
+        "empty",
         "role",
         "sender",
         "branch",
@@ -525,7 +525,7 @@ async fn no_create_for_stale_foreign_or_ambiguous_ready() {
         {
             let mut f = state.lock().unwrap();
             match case {
-                "missing" => msg.body = json!({"text":"no branch"}),
+                "empty" => msg.body["branch"] = json!(""),
                 "role" => msg.env.role = Some("reviewer".into()),
                 "sender" => msg.env.sender = "bridge.other".into(),
                 "branch" => msg.body["branch"] = json!("another"),
@@ -551,6 +551,44 @@ async fn no_create_for_stale_foreign_or_ambiguous_ready() {
         assert_eq!(state.lock().unwrap().posts, 0, "{case}");
         assert!(bus.stored().is_empty());
     }
+}
+
+// The body that units/roles::note_send::stamp_ready writes before a PR
+// exists. evt.roles.ready.v1 requires only `text`.
+#[tokio::test(start_paused = true)]
+async fn a_ready_without_a_branch_opens_and_binds_the_assigned_one() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let service = start(&bus, &state);
+    let mut msg = ready_note(&service);
+    msg.body = json!({"text":format!(
+        "[claude] Ready: demo#12 at {HEAD}\n\nFamily claude, model claude-opus-5-6. \
+         Release tests passed on build b1."
+    )});
+    let dir = contracts();
+    let errors = contract::check(
+        &[dir.path().to_owned()],
+        "evt.roles.ready.v1",
+        &msg.to_json(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    // Without a branch the head must still be the assigned branch's tip.
+    state.lock().unwrap().head = NEXT;
+    assert!(matches!(apply(&service, &msg).await, Handled::Refused(_)));
+    assert_eq!(state.lock().unwrap().posts, 0);
+    state.lock().unwrap().head = HEAD;
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+    let bound = bus
+        .stored()
+        .iter()
+        .map(|s| s.decode().unwrap())
+        .find(|m| m.body["kind"] == "pull-request-opened")
+        .unwrap();
+    let about = bound.env.about.unwrap();
+    assert_eq!((about.issue, about.pr), (Some(12), Some(40)));
+    assert_eq!(about.head.as_deref(), Some(HEAD));
+    assert_eq!(bound.body["whole"], true);
 }
 
 // The create cases of v2 forge/write/conformance.rs::pull_requests.

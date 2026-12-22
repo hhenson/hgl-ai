@@ -267,7 +267,6 @@ struct Work {
     id: String,
     head: String,
     pr: Option<u64>,
-    has_branch: bool,
 }
 
 fn assignment_id(ingress: &Ingress, row: &Assignment) -> String {
@@ -303,6 +302,8 @@ fn checked<'a>(ingress: &'a Ingress, msg: &Message) -> Result<Option<(&'a Assign
     {
         return Err(refuse());
     }
+    // The branch is optional in v1. The assignment names the branch, whose
+    // live tip must be this head. A stated branch can only disagree.
     let branch = msg.body["branch"].as_str();
     if row.bridge != msg.env.sender
         || branch.is_some_and(|s| s != row.branch)
@@ -317,7 +318,6 @@ fn checked<'a>(ingress: &'a Ingress, msg: &Message) -> Result<Option<(&'a Assign
             id: msg.env.id.clone(),
             head: head.to_owned(),
             pr: about.pr,
-            has_branch: branch.is_some(),
         },
     )))
 }
@@ -481,10 +481,6 @@ async fn apply(
             None,
         ),
     };
-    // Old branchless messages can refresh an independently proven binding.
-    if !work.has_branch && intent.pr.is_none() {
-        return Err(refuse());
-    }
     let request = attempt.request(&work.id);
     // Save exact tips on the claim before PR discovery can fail.
     // They affect a PR only after ownership verification.
