@@ -33,6 +33,7 @@ pub use risk::Figures;
 mod normalize;
 mod review;
 mod sync;
+pub(crate) use sync::Anchor;
 mod threads;
 use normalize::Delivery;
 

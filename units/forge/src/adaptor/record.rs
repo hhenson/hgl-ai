@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 mod order;
-pub(super) use order::{Observation, begin_claim, observe_cursor, published, saved_opening};
+pub(super) use order::{Observation, begin_claim, observe_cursor, published, saved_origin};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -95,6 +95,8 @@ struct Record {
     observed_push: Option<u64>,
     #[serde(default)]
     observed_updates: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<sync::Anchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activity_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,11 +290,15 @@ async fn draft(
         bind_files(&mut body, &binding.files);
     }
     let id = push_id.unwrap_or_else(|| digest(&(event.id, &about, read)));
+    let (observed_push, observed_updates, anchor) = event
+        .binding
+        .map_or((None, 0, None), |b| (b.position, b.updates, b.anchor));
     Ok(Record {
         kind: format!("evt.forge.{kind}"),
         historical: false,
-        observed_push: event.binding.as_ref().and_then(|b| b.position),
-        observed_updates: event.binding.map_or(0, |b| b.updates),
+        observed_push,
+        observed_updates,
+        anchor,
         activity_length: None,
         activity_first: None,
         body,
@@ -443,6 +449,7 @@ pub(super) fn check_binding(
         historical: false,
         observed_push: None,
         observed_updates: 0,
+        anchor: None,
         activity_length: None,
         activity_first: None,
         kind: "evt.forge.pr".into(),
@@ -606,8 +613,7 @@ impl Record {
                         self.observed_push = sync::visible_push(repo, pr, pull, &progress).await;
                     }
                     let (position, length, first) =
-                        sync::activity_position(repo, pr, pull, progress.empty_opening.as_deref())
-                            .await?;
+                        sync::activity_position(repo, pr, pull, &progress.origin()).await?;
                     self.observed_updates = position;
                     self.activity_length = Some(length);
                     self.activity_first = first;

@@ -1,5 +1,5 @@
 //! Current open records at startup and an explicit read of one issue or PR.
-use super::{Delivery, ForgejoForge, Ingress, record, risk};
+use super::{Delivery, ForgejoForge, Ingress, record, risk, sync::Origin};
 use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
 use axum::http::StatusCode;
 use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Reply, Unit, WayOutcome};
@@ -423,8 +423,9 @@ impl Ingress {
         subscriptions: Option<&[String]>,
         mut facts: Vec<Event>,
     ) -> std::result::Result<Vec<Event>, StatusCode> {
+        let origin = Origin::default();
         let normalize = |delivery: Delivery| {
-            delivery.normalize(repo, &self.main_branch, &self.review_bot, payload, None)
+            delivery.normalize(repo, &self.main_branch, &self.review_bot, payload, &origin)
         };
         let observed = normalize(kind).await?;
         facts.extend(observed.events);
@@ -461,7 +462,7 @@ impl Ingress {
         hub: &dyn Hub,
         repo: &ForgejoForge,
         number: u64,
-    ) -> std::result::Result<(Value, Option<String>), StatusCode> {
+    ) -> std::result::Result<(Value, Origin), StatusCode> {
         record::resume(hub, &self.risk, &record::key(&repo.repo, number)).await?;
         let item = repo
             .pr_value(&repo.repo, number, MAX_JSON)
@@ -497,9 +498,9 @@ impl Ingress {
                 assigned: assignment.is_some(),
             };
             let (_, progress) = record::observe_cursor(hub, repo, number, observation).await?;
-            return Ok((item, progress.empty_opening));
+            return Ok((item, progress.origin()));
         }
-        Ok((item, None))
+        Ok((item, Origin::default()))
     }
 }
 
@@ -547,7 +548,7 @@ impl Delivery {
             }
             _ => return Ok((self, payload, vec![])),
         };
-        let (item, empty_opening) = if pull {
+        let (item, mut origin) = if pull {
             ingress
                 .tracked_pull(ingress.hub.as_ref(), repo, number)
                 .await?
@@ -556,7 +557,7 @@ impl Delivery {
                 .get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
                 .await
                 .map_err(|_| fail)?;
-            (issue, None)
+            (issue, Origin::default())
         };
         if item["number"] != number || (!pull && item["pull_request"].is_object()) {
             return Err(fail);
@@ -576,19 +577,15 @@ impl Delivery {
                     .is_some_and(|s| s.eq_ignore_ascii_case(&full))
             };
             if local(&payload[key]) && local(&item) {
-                let empty_opening = if item["state"] == "closed" {
+                if item["state"] == "closed" {
                     let hub = ingress.hub.as_ref();
-                    let saved = record::saved_opening(hub, repo, number).await?;
-                    if saved.is_none()
+                    origin = record::saved_origin(hub, repo, number).await?;
+                    if origin.empty.is_none()
                         && let Some(row) = ingress.ready.iter().find(|row| row.tracks(repo, &item))
                     {
-                        row.recover_claim(hub, repo, number, &item).await?
-                    } else {
-                        saved
+                        origin.empty = row.recover_claim(hub, repo, number, &item).await?;
                     }
-                } else {
-                    empty_opening
-                };
+                }
                 // Bound the timeline proof by the signed revision even if
                 // the current read has already advanced or closed.
                 pushes = self
@@ -597,7 +594,7 @@ impl Delivery {
                         &ingress.main_branch,
                         &ingress.review_bot,
                         &payload,
-                        empty_opening.as_deref(),
+                        &origin,
                     )
                     .await?
                     .events;

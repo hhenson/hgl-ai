@@ -128,11 +128,11 @@ pub(super) fn close_progress(previous: &Value, value: &mut Value) -> Outcome<()>
 
 // A signed push may arrive on either side of the closure publication.
 // Read its opening without treating the closed branch as a live move.
-pub(in crate::adaptor) async fn saved_opening(
+pub(in crate::adaptor) async fn saved_origin(
     hub: &dyn Hub,
     repo: &ForgejoForge,
     pr: u64,
-) -> Outcome<Option<String>> {
+) -> Outcome<sync::Origin> {
     let about = About {
         repo: Some(repo.repo.clone()),
         pr: Some(pr),
@@ -143,9 +143,9 @@ pub(in crate::adaptor) async fn saved_opening(
         .await
         .map_err(lookup_error)?
     else {
-        return Ok(None);
+        return Ok(sync::Origin::default());
     };
-    Ok(progress(&doc.value)?.empty_opening)
+    Ok(progress(&doc.value)?.origin())
 }
 
 // A verified create can precede the first opening. Track exact tips
@@ -168,7 +168,9 @@ pub(in crate::adaptor) async fn begin_claim(
     let (mut cursor, revision) = match hub.doc_get(&key).await.map_err(lookup_error)? {
         Some(doc) => {
             // A scan can precede the write of the create response.
-            if empty_opening.is_none() {
+            if empty_opening.is_none()
+                && (create_head.is_none() || progress(&doc.value)?.opening.is_some())
+            {
                 return Ok(());
             }
             (doc.value, Some(doc.revision))
@@ -181,8 +183,14 @@ pub(in crate::adaptor) async fn begin_claim(
             (json!({"unpublished":true, "create_head":opening}), None)
         }
     };
+    // The feed can lack the opening for good. Keep what the claim knew.
+    let mut seen = progress(&cursor)?;
+    if seen.opening.is_none() {
+        seen.opening = create_head
+            .or_else(|| crate::sha_at(&cursor, "/create_head"))
+            .map(str::to_owned);
+    }
     if let Some(head) = empty_opening {
-        let mut seen = progress(&cursor)?;
         if let Some(previous) = seen.empty_opening {
             return if previous == head { Ok(()) } else { Err(BAD) };
         }
@@ -211,8 +219,8 @@ pub(in crate::adaptor) async fn begin_claim(
             seen.activity_length = seen.activity_length.checked_sub(1).ok_or(BAD)?;
         }
         seen.empty_opening = Some(head.to_owned());
-        cursor["progress"] = json!(seen);
     }
+    cursor["progress"] = json!(seen);
     put(hub, &key, cursor, revision).await?;
     Ok(())
 }
@@ -308,7 +316,7 @@ pub(in crate::adaptor) async fn observe_cursor(
         && let Some(close) = cursor["close_id"].as_u64()
         && seen.reopen_action.is_none_or(|(id, _)| id < close)
     {
-        sync::reopen_boundary(repo, pr, pull, close).await
+        sync::reopen_boundary(repo, pr, pull, close, &seen.origin()).await
     } else {
         Ok(None)
     };
@@ -484,10 +492,13 @@ impl Record {
             {
                 let pr = self.about.pr.ok_or(BAD)?;
                 match sync::current_position(repo, pr, pull, &seen, moved, Some(push)).await? {
-                    (Some(id), updates) if id == push => self.observed_updates = updates,
+                    found if found.push == Some(push) => {
+                        self.observed_updates = found.updates;
+                        self.anchor = found.anchor;
+                    }
                     // The saved prefix is still ambiguous. Do not
                     // spend this push on a receipt.
-                    (None, _) => return Ok(false),
+                    sync::Position { push: None, .. } => return Ok(false),
                     _ => stale = true,
                 }
             }
@@ -562,6 +573,9 @@ impl Record {
         if self.observed_updates > seen.updates {
             seen.updates = self.observed_updates;
             seen.updates_first.clone_from(&self.activity_first);
+        }
+        if self.anchor.is_some() {
+            seen.anchor.clone_from(&self.anchor);
         }
         if let Some(push) = self.position() {
             // Ready and signed gap recovery checked the entire feed.

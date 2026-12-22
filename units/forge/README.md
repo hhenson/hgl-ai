@@ -141,6 +141,13 @@ activity position across retries and restarts.
 Missing or inconsistent history defers publication. The pending batch
 saves both the timeline position and the branch update count.
 
+Each verified position also saves its place in the activity feed. A
+later read stops there, so its cost does not grow with the age of the
+PR. The rows of the newest page are read again, since a row can appear
+late. If the read limit comes before the saved place, the timeline must
+show no closure since then and no push that the feed rows do not explain.
+A PR that was bound before this place was saved needs one full read.
+
 Both histories can lag the live branch. Tracking starts on the assigned
 branch even if a scan or hook published the opening before the first
 binding. Until the PR is verified, Ready saves exact task branch tips
@@ -150,6 +157,13 @@ an empty opening. Forgejo can record the corresponding branch action
 after creation without an opening timeline row. The adaptor checks
 that the first action connects the preceding tip to that exact head
 before excluding it from the post-opening updates.
+
+Forgejo queues branch activity, so all of it can follow the PR's own
+row. The empty row for the new branch, or the end of the feed, shows that
+no earlier push exists. The first push is then the opening. Its head
+must be the one in the create reply or, if the reply was lost, in the
+opening timeline row. That row has the PR's author and creation time.
+Any other first push defers.
 
 For a lost reply or another changed head, the adaptor uses branch
 activity immediately before creation to identify the opening. A

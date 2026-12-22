@@ -675,7 +675,11 @@ async fn apply(
             .map_err(|_| retry())?;
     }
     drop(binding);
-    let (position, updates) = sync::current_position(repo, number, &pull, &progress, moved, None)
+    let sync::Position {
+        push: position,
+        updates,
+        anchor,
+    } = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
         .map_err(|_| retry())?;
     let fact = if moved {
@@ -693,6 +697,7 @@ async fn apply(
         files,
         position,
         updates,
+        anchor,
     });
     // Include the current labels and thread count in the same ordered batch.
     let payload = json!({"pull_request":pull});
