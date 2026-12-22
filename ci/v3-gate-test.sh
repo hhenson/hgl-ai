@@ -348,6 +348,29 @@ if grep -x 'v3-gate: units/other: ends' "$work/out"; then exit 1; fi
 # Each target's output is whole: no line of another one is inside it.
 sed -n '/^v3-gate: units\/other: recipe.toml$/,/^failed late$/p' "$work/out" >"$work/block"
 if grep units/first "$work/block"; then exit 1; fi
+# Two units build a program of one name side by side: each runs its own (#3504), and both
+# compile in one directory. Each has built before either runs.
+git restore --source="$good" --staged --worktree .
+for unit in first other; do
+  mkdir -p "units/$unit/src"
+  printf '[package]\nname = "fixture-%s"\nversion = "0.1.0"\nedition = "2021"\n[[bin]]\nname = "same"\npath = "src/main.rs"\n[workspace]\n' \
+    "$unit" >"units/$unit/Cargo.toml"
+  echo "fn main() { println!(\"program of $unit\"); }" >"units/$unit/src/main.rs"
+done
+own='"$REAL_CARGO" build --offline && MEET && "$CARGO_TARGET_DIR/debug/same" && echo "compiled in $CARGO_BUILD_BUILD_DIR"'
+meet first "$(echo "$own" | sed 's/MEET/echo go >"$ONE" \&\& read -r x <"$TWO"/')"
+meet other "$(echo "$own" | sed 's/MEET/read -r x <"$ONE" \&\& echo go >"$TWO"/')"
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) HGL_AI_V3_AT_ONCE=2
+export HGL_AI_STRUCTURE_BASE HGL_AI_V3_AT_ONCE
+gate) >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+for unit in first other; do
+  sed -n "/^v3-gate: units\/$unit: recipe.toml$/,/^compiled in /p" "$work/out" >"$work/block"
+  grep -x "program of $unit" "$work/block" || { cat "$work/out"; exit 1; }
+done
+test "$(grep '^compiled in ' "$work/out" | sort -u | wc -l)" -eq 1
+
 # A bad figure gives the default, and says so.
 git restore --source="$good" "$recipe"
 for bad in 0 x 101 ''; do
