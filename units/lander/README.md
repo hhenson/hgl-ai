@@ -72,8 +72,9 @@ document shows its removal by the owner of the pull request's repository.
   unknown labels leave line 1 `missing`, and the ask waits. So does an event
   after the document's `through` that makes the forge read again.
 - An unknown history keeps the floor at tier 3. It holds up nothing else.
-- A label in the document's own memory (`seen`), or a memory that is not
-  whole, is not cleared by an empty history either.
+- A label in the document's own memory (`seen`) is not cleared, also not by
+  the owner's removal, which can be older than the sighting. Where the memory
+  is not whole, that holds for every label.
 - Every closing issue counts for `risk-high` and for owner questions, in any
   repository. The task alone gives the `risk:` label and a named tier, and
   the class and risk for the review rules. The pull request is never its own
