@@ -699,8 +699,7 @@ platforms = ["linux"]
 paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "packaging/hub-deploy/**", "packaging/hgl-approve-and-merge", "packaging/hgl-builder-step", "packaging/hgl-buildwatch", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
 memcap_gb = 8
-# A normal pass takes about 8 minutes on a busy builder (hgl-ai#3127).
-time = "20m"
+time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:podman", "tool:jq", "tool:flock", "tool:unshare", "tool:setpriv", "tool:prlimit", "tool:setsid", "tool:mount", "tool:getent", "tool:timeout", "tool:sync", "tool:sha256sum", "tool:install", "tool:truncate"]
 
