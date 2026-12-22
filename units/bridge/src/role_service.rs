@@ -1,6 +1,7 @@
 //! v2 RoleService::turn at the roles command boundary.
 use super::*;
 use crate::note_send::{ENDPOINT_ENV, Endpoint, Handler, TOKEN_ENV};
+use sha2::{Digest, Sha256};
 use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -51,12 +52,30 @@ pub(super) async fn turn(
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let result = result?;
     let mut out = job.outcome(&handler.bus, &result)?;
-    for message in result["messages"].as_array().context("missing messages")? {
-        if let Err(error) = handler.send(message).await {
+    // A close may run again: its notes keep their ids, one per place in
+    // its list, so each goes once (roles, close: the layers in order).
+    let closing = job
+        .turn
+        .get("ends_task")
+        .and(job.turn["notes"][0].as_str().or(job.turn["again"].as_str()));
+    let messages = result["messages"].as_array().context("missing messages")?;
+    for (i, message) in messages.iter().enumerate() {
+        let stable = closing.map(|note| {
+            format!(
+                "close-{:x}",
+                Sha256::digest(format!("{note}\0{i}").as_bytes())
+            )
+        });
+        if let Err(error) = handler.send_as(message, stable).await {
             let mut failed = TurnOut::failed("crashed");
             failed.model_ran = out.model_ran;
             // The round end and the session stand, whatever became of the message.
             failed.result = std::mem::take(&mut out.result);
+            // A close whose notes did not all go runs again; the task is
+            // not over meanwhile.
+            if closing.is_some() {
+                failed.result["unsent"] = json!(true);
+            }
             if let Some(unknown) = error.downcast_ref::<requests::Unknown>() {
                 failed
                     .diagnostics

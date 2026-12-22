@@ -250,6 +250,12 @@ impl Handler {
     }
 
     pub async fn send(&self, message: &Value) -> Result<Value> {
+        self.send_as(message, None).await
+    }
+
+    /// Send under `stable` where it is given: a note already on the hub under
+    /// it is not sent again (a close that runs again sends each layer once).
+    pub async fn send_as(&self, message: &Value, stable: Option<String>) -> Result<Value> {
         self.current().await?;
         let kind = message["kind"].as_str().context("no kind")?;
         let v = version(&self.cfg.role, kind).context("role may not send this kind")?;
@@ -325,7 +331,9 @@ impl Handler {
                 body["binding"] = self.cfg.binding["number"].clone();
             }
         }
-        let id = new_id();
+        let stable = stable.filter(|_| kind.starts_with("note."));
+        let once = stable.is_some();
+        let id = stable.unwrap_or_else(new_id);
         let ask = match kind {
             "req.builder.run" | "req.tester.run" => {
                 ensure!(
@@ -426,6 +434,9 @@ impl Handler {
             self.current().await?;
             requests::submit(&self.bus, &self.doc, draft, false).await
         } else {
+            if once && self.bus.hub.fetch(&id).await?.is_some() {
+                return Ok(json!({"id":id}));
+            }
             self.publish(draft, to).await?;
             Ok(json!({"id":id}))
         }

@@ -30,7 +30,8 @@ read, and every write is guarded by its revision.
   the turn or the binding again at each. An end that `--over` decided is
   published by the binding bridge alone.
 - `bound.rs`: the inbox of each worker bound here, and one turn at a time in a
-  tree. Another worker's open debt, or its wait for a build, holds the tree.
+  tree. Another worker's open debt, or its wait for a build, holds the tree,
+  as does a topic's or the control seat's wait for a build of the task.
   A worker's durable has one name, but the kit scopes it to the bridge's
   identity, so the next host is given the retained notes again. The note's
   document decides: a note with an end is acknowledged and not run.
@@ -38,7 +39,11 @@ read, and every write is guarded by its revision.
   next beat. The adaptor is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
   document and session. The topic follows the seat's row at its next note.
-  Without a last turn the clearing drops the ending note.
+  Without a last turn the clearing drops the ending note. A topic's close
+  that ended busy or was cut short runs again under the seat's lease; the
+  topic takes no other note until it ends. The seat's own asks that a topic
+  note answers go only once no send of them is publishing, also after a
+  restart.
 
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
@@ -47,32 +52,40 @@ any reviewer role starts a new session even where one is saved. A turn's
 family is the rules' `models.<model>.family`, and a model without a row takes
 no work. Only a topic binding that names no model takes its row's `family`. A
 binding that no turn could run under, such as a pin with a login, is neither
-stated nor served. Each binding of this host that a bind wrote is stated once.
+stated nor served, with or without readable rules. Each binding that a bind
+wrote is stated once by the host that holds it, also after a move.
 
 A writer's turn starts at the newest link of the task's branch across the
-writers' documents. The bridge runs alone the newest owed round end that no
+writers' documents. Its start and end pair as the coordinator reads them: a
+turn whose start head is unknown, that takes up a debt, or that runs no model
+(a passing test note) states no writing at its start. An owing end states no
+`end_head`; its round end done does. The bridge runs alone the newest owed round end that no
 run took up. If the forge refuses it again, the next note's turn takes it
 up, with the refusal. A push pays every debt of its host; each keeps its own
 committed head. An ended or closing task's debt is tried again each hour, and
 the clearing waits for it. A closing note waits while its host owes work. A
 closing turn that ended busy, or that a restart cut short, runs again after
-30 s on a free tree, and the task ends with the one that ran. Work that `--over` left behind stays owed on its
+30 s on a free tree, with the note it kept, and the task ends with the one
+that ran. A close whose notes did not all go runs again; each note keeps an
+id per close and place, so none goes twice. Work that `--over` left behind stays owed on its
 host and keeps the tree there. A restart that cut a turn short runs the
 turn's round end alone first, then states the turn failed.
 
 A bridge ends its run whose turn a bind took over or back. A bind after a
 note's write settles its answers, and the note does not run. A handoff record
-that neither the document nor its turn names is removed at take. A worker
+that neither the live document nor a running turn names is removed at take.
+A run alone or a close run again starts only for the document's own turn. A worker
 whose document cannot be read holds its task's tree. A bind whose
 outcome a failure left unknown is answered at its deadline from
 the document. A cleared worker keeps its inbox for ten quiet beats, then
 marks `cleared_by.drained` and closes it. The bridge's `late-notes` inbox
 naks a cleared worker's note until it drains, then drops it, and terminates
-the rest. A restart drain answers stopped once each worker here is over, can
+the rest; a clearing not yet marked is naked too. A note delivered again
+whose turn's end is not yet published is acknowledged after it is. A restart drain answers stopped once each worker here is over, can
 run nothing, or has stated held.
 
 Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
-`first` and `notice`; `cleared_by.revision`, the clearing that is
+`first`, `notice`, `writes` and `closing_note`; `closing.message`; `cleared_by.revision`, the clearing that is
 published, and `cleared_by.drained`.
 
 Not here yet: `full` and `replay`, `evt.bridge.account`, `bridge status`.

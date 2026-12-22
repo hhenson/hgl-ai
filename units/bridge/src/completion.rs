@@ -292,9 +292,13 @@ pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
         diagnostics: Default::default(),
         result: Value::Null,
     };
-    Ok(
-        json!({"id":turn["end_id"],"body":out.end_event(turn, now)?,"model_ran":false,"published":false}),
-    )
+    let mut body = out.end_event(turn, now)?;
+    // A writing start ends writing. What the displaced turn did is not
+    // known: as far as the task's branch shows, its link moved nothing.
+    if body["can_write"] == true {
+        work::unmoved(&mut body);
+    }
+    Ok(json!({"id":turn["end_id"],"body":body,"model_ran":false,"published":false}))
 }
 
 async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: TurnOut) -> Result<()> {

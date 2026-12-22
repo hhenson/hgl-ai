@@ -10,7 +10,7 @@ use std::sync::Weak;
 
 /// One record per bound document in this process, so its writers take turns.
 /// A close that was busy runs again after a beat.
-const CLOSE_AGAIN: chrono::Duration = chrono::Duration::seconds(30);
+pub(super) const CLOSE_AGAIN: chrono::Duration = chrono::Duration::seconds(30);
 
 /// A record lives as long as a seat or a task holds it.
 #[derive(Default)]
@@ -51,6 +51,9 @@ pub(super) struct Bound {
     _lock: Option<FileLock>,
     activity: Activity,
     pending: VecDeque<Delivery>,
+    /// Notes whose turn was admitted, held until that turn's end is
+    /// published: then they are acknowledged.
+    settling: Vec<(Value, Delivery)>,
     pub running: Option<RunningTurn>,
     /// The result of the running turn, whose end is still to be written.
     done: Option<TurnOut>,
@@ -85,6 +88,39 @@ pub(super) async fn state_once(
         bus.hub
             .publish(Draft::new("evt.bridge.seat", body).id(id))
             .await?;
+    }
+    Ok(())
+}
+
+/// Whether the turn `id` is still the document's, or its end is not yet
+/// published.
+fn unsettled(value: &Value, id: &Value) -> bool {
+    value["turn"]["id"] == *id
+        || list(value, "turns")
+            .iter()
+            .any(|t| t["body"]["id"] == *id && t["published"] != true)
+}
+
+/// Whether a turn could run under the worker's binding in force. A pin
+/// worker's binding is of its host alone, and a model worker's names its
+/// login, whether or not the rules are read; with the rules, the turn's
+/// whole configuration is checked.
+fn runnable(name: &str, value: &Value, rules: &Value) -> Result<()> {
+    let binding = bindings::in_force(value).context("no binding")?;
+    let Seat::Worker { role, .. } = seat::parts(name)? else {
+        anyhow::bail!("not a worker");
+    };
+    let login = ["account", "model", "session"].map(|key| binding.get(key).is_some());
+    if role == "pin" {
+        ensure!(
+            !login.iter().any(|named| *named),
+            "a pin worker's binding is of its host alone"
+        );
+    } else {
+        ensure!(login[0] && login[1], "the binding has no account or model");
+    }
+    if !rules.is_null() {
+        work::config(name, value, rules, None)?;
     }
     Ok(())
 }
@@ -170,6 +206,7 @@ impl Bound {
             _lock: None,
             activity: Activity::load(path, bus.hub.clock().now()),
             pending: VecDeque::new(),
+            settling: Vec::new(),
             running: None,
             done: None,
             replays: requests::Replays::new(),
@@ -219,6 +256,9 @@ impl Bound {
         for d in self.pending.drain(..) {
             let _ = d.nak(std::time::Duration::ZERO).await;
         }
+        for (_, d) in self.settling.drain(..) {
+            let _ = d.nak(std::time::Duration::ZERO).await;
+        }
         self.inbox = None;
         self.watch = None;
         if self.running.is_none() {
@@ -228,12 +268,25 @@ impl Bound {
         self.said = Value::Null;
     }
 
+    /// Acknowledge the held notes whose turn's end is out.
+    async fn ack_settled(&mut self) -> Result<()> {
+        let mut i = 0;
+        while let Some((turn, _)) = self.settling.get(i) {
+            if unsettled(&self.seen, turn) {
+                i += 1;
+            } else {
+                self.settling.remove(i).1.ack().await?;
+            }
+        }
+        Ok(())
+    }
+
     /// What a bind or a bridge before this one left unstated: decided ends,
     /// and the binding that this host now has.
     async fn settle(&mut self, bus: &Bus, rules: &Value) -> Result<()> {
         let host = bus.host()?;
         if !self.here(host) {
-            return Ok(());
+            return self.ack_settled().await;
         }
         {
             let mut doc = self.doc.lock().await;
@@ -241,17 +294,18 @@ impl Bound {
             work::publish_ends(bus, &mut doc).await?;
         }
         self.look(bus).await?;
+        self.ack_settled().await?;
         // A binding that no turn could run under is neither stated nor
         // served: the seat stays aside. Unread rules hold every seat instead.
-        if self.worker() && !rules.is_null() {
-            work::config(&self.name, &self.seen, rules, None)
-                .context("the binding in force cannot run")?;
+        if self.worker() {
+            runnable(&self.name, &self.seen, rules).context("the binding in force cannot run")?;
         }
         // The bridge can stop between a bind's write and its statement, and
-        // another bind can follow before the retry: each is stated, in order.
+        // another bind, also to another host, can follow before the retry:
+        // the binding's host states each, in order, under its one id.
         let unstated: Vec<_> = list(&self.seen, "bindings")
             .iter()
-            .filter(|b| b["host"] == host && b.get("step").is_some())
+            .filter(|b| b.get("step").is_some())
             .filter(|b| {
                 b["number"]
                     .as_u64()
@@ -266,8 +320,7 @@ impl Bound {
             // Each is checked as if in force: a later bind voids it.
             let mut alone = binding.clone();
             alone.as_object_mut().map(|b| b.remove("void"));
-            let fits = rules.is_null()
-                || work::config(&self.name, &json!({"bindings":[alone]}), rules, None).is_ok();
+            let fits = runnable(&self.name, &json!({"bindings":[alone]}), rules).is_ok();
             if !self.cleared() && !ran && fits {
                 state_bound(bus, &self.name, &binding, rules).await?;
             }
@@ -448,6 +501,13 @@ impl Bound {
         }
         let note = bus.hub.doc_get(&dispatch::note_key(&msg.env.id)).await?;
         if let Some(end) = note.as_ref().and_then(|n| n.value.get("end")) {
+            // The turn that admitted it may not be over: a restart under a
+            // hold, or with its run alone still to come. Acknowledged only
+            // once that turn's end is out.
+            if end["kind"] == "turn" && unsettled(&self.seen, &end["turn"]) {
+                self.settling.push((end["turn"].clone(), d));
+                return Ok(());
+            }
             if end["kind"] == "drop" && end.get("cleared").is_some() {
                 completion::dropped(bus, &self.name, msg).await?;
             }
@@ -529,12 +589,10 @@ impl Bound {
         let closing = self.seen.get("closing").is_some() || self.pending.iter().any(closes);
         let debt = bindings::due(&self.seen, host, now, closing);
         let owes = bindings::owing(&self.seen, host).next().is_some();
-        let again = self.seen.get("closing").filter(|c| {
-            !owes
-                && tree == Tree::Free
-                && kit::clock::parse_stamp(c["at"].as_str().unwrap_or_default())
-                    .is_none_or(|at| now - at >= CLOSE_AGAIN)
-        });
+        let again = self
+            .seen
+            .get("closing")
+            .filter(|c| !owes && tree == Tree::Free && work::close_due(c, now));
         let notes = !self.pending.is_empty()
             && tree == Tree::Free
             && !self.over()
@@ -586,9 +644,7 @@ impl Bound {
         }
         if let Some(closing) = again {
             // The close runs again with the note that it ran for.
-            let id = closing["note"].as_str().context("no closing note")?;
-            let Some(msg) = bus.hub.fetch(id).await? else {
-                tracing::warn!("{}: the closing note {id} is gone", self.name);
+            let Some(msg) = work::closing_note(bus, &self.name, closing).await? else {
                 return Ok(());
             };
             let order = work::Order {
@@ -674,9 +730,13 @@ impl Bound {
         }
         let binding = bindings::in_force(&self.seen).context("no binding")?;
         let cfg = work::config(&self.name, &self.seen, &state.rules, None);
-        if self.worker() && self.running.is_none() && !state.invalid {
-            cfg.as_ref()
-                .map_err(|e| anyhow::anyhow!("the binding in force cannot run: {e:#}"))?;
+        if self.worker() && self.running.is_none() {
+            let rules = if state.invalid {
+                &Value::Null
+            } else {
+                &state.rules
+            };
+            runnable(&self.name, &self.seen, rules).context("the binding in force cannot run")?;
         }
         let mut body = seat_event(&self.name, binding, &state.rules, "idle")?;
         body["activity"] = json!(self.activity.advertise());
@@ -843,13 +903,15 @@ pub(super) async fn late(bus: &Bus, d: Delivery) -> Result<()> {
         let name = seat::key(&seat)?;
         if let Some(doc) = bus.hub.doc_get(&seat::document(&name)).await?
             && bindings::host(&doc.value) == Some(bus.host()?)
-            && let Some(at) = doc.value["cleared_by"]["revision"].as_u64()
+            && doc.value["cleared"] == true
         {
-            if !drained(&doc.value) {
-                // The worker's own inbox may take it, or close first: this
-                // inbox looks again after the drain could have come.
+            let at = doc.value["cleared_by"]["revision"].as_u64();
+            let Some(at) = at.filter(|_| drained(&doc.value)) else {
+                // The clearing is not marked yet, or the worker's own inbox
+                // may take it or close first: this inbox looks again after
+                // the drain could have come.
                 return Ok(d.nak(std::time::Duration::from_secs(30)).await?);
-            }
+            };
             drop_note(bus, &name, at, msg).await?;
             return Ok(d.ack().await?);
         }
@@ -961,6 +1023,36 @@ impl Bridge {
                     .entry(tree)
                     .or_default()
                     .push((b.name.clone(), b.tree_state(host)));
+            }
+        }
+        // A topic or a control seat that waits on a build or a test run of a
+        // task keeps that task's tree: no worker's turn changes it meanwhile.
+        let mut wait = |name: &str, task: &Value| {
+            if let (Some(repo), Some(issue)) = (task["repo"].as_str(), task["issue"].as_u64()) {
+                trees
+                    .entry(format!("{host}={repo}={issue}"))
+                    .or_default()
+                    .push((name.to_owned(), Tree::Kept));
+            }
+        };
+        let listed = self.listed();
+        for b in self.bound.values() {
+            if matches!(b.seat, Seat::Topic { .. })
+                && listed.contains(&b.name)
+                && list(&b.seen, "asks").iter().any(dispatch::waiting)
+            {
+                wait(&b.name, &seat::task(&b.seat));
+            }
+        }
+        for (name, seat) in &self.seats {
+            // A document being written now is read at the next pass.
+            if let Ok(doc) = seat.doc.try_lock() {
+                for ask in list(&doc.value, "asks")
+                    .iter()
+                    .filter(|a| dispatch::waiting(a))
+                {
+                    wait(name, &ask["task"]);
+                }
             }
         }
         // A seat whose document could not be read may run or owe there: its
@@ -1199,5 +1291,72 @@ mod tests {
         let stated = p.hub.stored();
         assert_eq!(stated.len(), 1);
         assert_eq!(stated[0].decode().unwrap().body["note"], "late");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_note_waits_through_a_clearing_not_yet_marked() {
+        use futures::StreamExt;
+        let contracts = std::path::PathBuf::from("../../contracts");
+        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
+        let coordinator = p.connect("coordinator");
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+        };
+        let host = bus.host().unwrap().to_owned();
+        let seat = Seat::Worker {
+            role: "impl".into(),
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let name = seat::key(&seat).unwrap();
+        // Cleared, and stopped before it marked the clearing.
+        let value = json!({"seat":seat,"bindings":[{"number":1,"host":host}],"cleared":true});
+        let at = bus
+            .hub
+            .doc_create(&seat::document(&name), value.clone())
+            .await
+            .unwrap();
+        let note = Draft::new("note.assign", json!({"text":"work"}))
+            .id("late")
+            .about(kit::About {
+                repo: Some("demo".into()),
+                issue: Some(12),
+                ..Default::default()
+            });
+        let place = coordinator.send_note_to(&seat, note).await.unwrap().place;
+        let filters = kit::hub::SeatKind::Worker.note_filters();
+        let mut late_inbox = bus.hub.consume("late-notes", &filters).await.unwrap();
+        let d = late_inbox.next().await.unwrap().unwrap();
+        late(&bus, d).await.unwrap();
+        let events = p.hub.events(&place);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, kit::hub::memory::Ev::Nak(_))),
+            "{events:?}"
+        );
+        assert!(!events.contains(&kit::hub::memory::Ev::Term));
+        // Marked and drained, it is dropped.
+        let mut marked = value;
+        marked["cleared_by"] = json!({"revision":at.0,"drained":true});
+        bus.hub
+            .doc_update(&seat::document(&name), marked, at)
+            .await
+            .unwrap();
+        p.clock.advance(chrono::Duration::seconds(31));
+        let d = late_inbox.next().await.unwrap().unwrap();
+        late(&bus, d).await.unwrap();
+        assert!(p.hub.events(&place).contains(&kit::hub::memory::Ev::Ack));
+        let end = &bus
+            .hub
+            .doc_get("doc.bridge.note.late")
+            .await
+            .unwrap()
+            .unwrap()
+            .value["end"];
+        assert_eq!(end["kind"], "drop");
     }
 }

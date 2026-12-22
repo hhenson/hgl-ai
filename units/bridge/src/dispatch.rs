@@ -485,11 +485,17 @@ impl SeatRt {
                 bus.check("doc.bridge.note.v1", &existing.value)?;
                 ensure!(existing.value["note"] == msg.env.id, "wrong note");
                 if let Some(end) = existing.value.get("end") {
+                    let topic = topics::name(&self.cfg.name, msg)?;
                     // A drop at a topic's clearing is stated before the note goes.
                     if end["kind"] == "drop" && end.get("cleared").is_some() {
-                        let name = topics::name(&self.cfg.name, msg)?;
-                        let name = name.as_deref().unwrap_or(&self.cfg.name);
+                        let name = topic.as_deref().unwrap_or(&self.cfg.name);
                         completion::dropped(bus, name, msg).await?;
+                    }
+                    // A restart after a topic took the note: the seat's own
+                    // asks that it answers are settled before it goes.
+                    if topic.is_some() && !self.answered(bus, msg).await? {
+                        self.pending.push_back(d);
+                        return Ok(());
                     }
                     return Ok(d.ack().await?);
                 }
@@ -556,7 +562,13 @@ impl SeatRt {
         opts: &Options,
         turns: &mut Turns,
     ) -> Result<()> {
-        if self.retiring || self.running.is_some() || self.pending.is_empty() {
+        if self.retiring || self.running.is_some() {
+            return Ok(());
+        }
+        if self.close_again(bus, state, opts, turns).await? {
+            return Ok(());
+        }
+        if self.pending.is_empty() {
             return Ok(());
         }
         let mut doc = bus.record(&self.doc).await?;

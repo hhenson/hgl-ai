@@ -95,6 +95,21 @@ fn close(value: &Value, msg: &Message, now: Time) -> Option<Value> {
     Some(next)
 }
 
+/// Retire the seat's own asks that the note answers, unless a send of one
+/// is being published. The caller holds the seat's record.
+pub(super) async fn settle_parent(bus: &Bus, doc: &mut Record, msg: &Message) -> Result<bool> {
+    let journal = dispatch::journal(bus, &doc.name, &doc.value).await?;
+    if dispatch::publishing(&doc.value, &journal, msg) {
+        return Ok(false);
+    }
+    let mut next = doc.value.clone();
+    dispatch::clear_answers(&mut next, msg);
+    if next != doc.value {
+        doc.save(bus, next).await?;
+    }
+    Ok(true)
+}
+
 /// The rules document, read once where a topic needs it.
 async fn rules_doc<'a>(bus: &Bus, rules: &'a mut Option<Doc>) -> Result<&'a Doc> {
     if rules.is_none() {
@@ -206,14 +221,11 @@ impl SeatRt {
     }
 
     /// An ask from before the seat had topics is in its own document.
-    async fn answered(&mut self, bus: &Bus, msg: &Message) -> Result<()> {
+    /// False: a send of it that the note would retire is being published
+    /// (a replay marks it under this lock); the note waits for it.
+    pub(super) async fn answered(&mut self, bus: &Bus, msg: &Message) -> Result<bool> {
         let mut doc = bus.record(&self.doc).await?;
-        let mut next = doc.value.clone();
-        dispatch::clear_answers(&mut next, msg);
-        if next != doc.value {
-            doc.save(bus, next).await?;
-        }
-        Ok(())
+        settle_parent(bus, &mut doc, msg).await
     }
 
     /// Take the pending note `i`, which names a task, to its topic.
@@ -250,13 +262,28 @@ impl SeatRt {
             let Some(at) = value["cleared_by"]["revision"].as_u64() else {
                 return Ok(Taken::Waits);
             };
-            self.answered(bus, &msg).await?;
+            if !self.answered(bus, &msg).await? {
+                return Ok(Taken::Waits);
+            }
             bound::drop_note(bus, name, at, &msg).await?;
             self.pending[i].ack().await?;
             self.pending.remove(i);
             return Ok(Taken::Over);
         }
         if value.get("ended").is_some() {
+            return Ok(Taken::Waits);
+        }
+        // A close that waits runs again with the note it kept, under this
+        // seat's lease; the topic takes no other note until it is settled.
+        if let Some(closing) = value.get("closing") {
+            if closing["note"] == msg.env.id {
+                if !self.answered(bus, &msg).await? {
+                    return Ok(Taken::Waits);
+                }
+                self.pending[i].ack().await?;
+                self.pending.remove(i);
+                return Ok(Taken::Over);
+            }
             return Ok(Taken::Waits);
         }
         let now = bus.hub.clock().now();
@@ -269,6 +296,8 @@ impl SeatRt {
             // The topic ends with no turn. Its clearing drops this note. A
             // send of the topic that closure would retire is confirmed first,
             // checked again at the revision that the closing write replaces.
+            // The seat's own asks are checked and retired under its record,
+            // held across the closing write: a replay marks under it.
             let mut doc = doc.lock().await;
             loop {
                 doc.reload(bus).await?;
@@ -276,15 +305,20 @@ impl SeatRt {
                 if dispatch::publishing(&doc.value, &journal, &msg) {
                     return Ok(Taken::Waits);
                 }
+                let mut parent = bus.record(&self.doc).await?;
+                let journal = dispatch::journal(bus, &parent.name, &parent.value).await?;
+                if dispatch::publishing(&parent.value, &journal, &msg) {
+                    return Ok(Taken::Waits);
+                }
                 let Some(next) = close(&doc.value, &msg, now) else {
+                    settle_parent(bus, &mut parent, &msg).await?;
                     break;
                 };
                 if doc.save_if_current(bus, next).await? {
+                    settle_parent(bus, &mut parent, &msg).await?;
                     break;
                 }
             }
-            drop(doc);
-            self.answered(bus, &msg).await?;
             return Ok(Taken::Waits);
         }
         value = {
@@ -323,6 +357,10 @@ impl SeatRt {
         match work::begin(bus, &doc, &job, Some(&msg), state.revision).await? {
             work::Begun::Not => Ok(Taken::Waits),
             work::Begun::Over => {
+                // A restart after admission: the seat's own asks are settled here.
+                if !self.answered(bus, &msg).await? {
+                    return Ok(Taken::Waits);
+                }
                 self.pending[i].ack().await?;
                 self.pending.remove(i);
                 Ok(Taken::Over)
@@ -340,6 +378,79 @@ impl SeatRt {
         }
     }
 
+    /// Run again the close of a topic that a restart or a busy end left
+    /// waiting. True: a turn started.
+    pub(super) async fn close_again(
+        &mut self,
+        bus: &Bus,
+        state: &RunState,
+        opts: &Options,
+        turns: &mut Turns,
+    ) -> Result<bool> {
+        let now = bus.hub.clock().now();
+        let topics: Vec<_> = self
+            .topics
+            .iter()
+            .map(|(n, d)| (n.clone(), d.clone()))
+            .collect();
+        for (name, doc) in topics {
+            let value = {
+                let mut doc = doc.lock().await;
+                doc.reload(bus).await?;
+                doc.value.clone()
+            };
+            let Some(closing) = value.get("closing") else {
+                continue;
+            };
+            if value.get("turn").is_some()
+                || value.get("ended").is_some()
+                || value["cleared"] == true
+                || !work::close_due(closing, now)
+            {
+                continue;
+            }
+            let topic = seat::parts(&name)?;
+            let cfg = match work::config(&name, &value, &state.rules, Some(&self.cfg)) {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    tracing::warn!("{name} starts no turn: {error:#}");
+                    continue;
+                }
+            };
+            if state.holding(&cfg, &seat::task(&topic)).is_some() {
+                continue;
+            }
+            let Some(msg) = work::closing_note(bus, &name, closing).await? else {
+                continue;
+            };
+            let topics = bus.record(&self.doc).await?.value["topics"].clone();
+            let order = work::Order {
+                cfg: &cfg,
+                value: &value,
+                control: Some((&self.cfg, topics)),
+                note: Some((&msg, 1)),
+                owing: None,
+                again: true,
+                rules: state.revision,
+            };
+            let Some(job) = order.job(bus).await? else {
+                continue;
+            };
+            if matches!(
+                work::begin(bus, &doc, &job, None, state.revision).await?,
+                work::Begun::Started
+            ) {
+                let control = self.cfg.name.clone();
+                let job = (job.id.clone(), job);
+                let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
+                run.topic = Some(doc);
+                self.running = Some(run);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn finish_topic(
         &mut self,
         bus: &Bus,
@@ -350,7 +461,14 @@ impl SeatRt {
         let out = out.unwrap_or_else(|_| TurnOut::failed("crashed"));
         ensure!(work::finish(bus, &doc, &run.id, &out).await?, "lost turn");
         self.activity.turn_ended(bus.hub.clock().now());
-        run.delivery.context("no note")?.ack().await?;
+        // A close run again has no delivery of its own. A send of the seat's
+        // own ask that admission found publishing settles before the note goes.
+        if let Some(delivery) = run.delivery {
+            match &delivery.message {
+                Ok(msg) if !self.answered(bus, msg).await? => self.pending.push_back(delivery),
+                _ => delivery.ack().await?,
+            }
+        }
         self.resume_sends(bus).await
     }
 }
