@@ -419,22 +419,25 @@ impl From<HostError> for Prep {
     }
 }
 
+/// The copies of one attempt. One that a later copy replaced counts too.
+#[derive(Debug, Default)]
+pub struct Spent {
+    pub files: usize,
+    pub bytes: u64,
+}
+
 /// Keep the source versions across attempts, while saving each attempt's
 /// copies separately. Never unlink a recipe's files in the checkout.
 pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,
-    /// What this attempt has saved in `dir` already. It keeps its names, and counts
-    /// towards the attempt's limits.
+    /// What this attempt has saved in `dir` already. It keeps its names.
     pub kept: &'a [PathBuf],
+    /// What this attempt has used of its limits.
+    pub spent: &'a mut Spent,
     pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
 }
 
 impl ArtifactTarget<'_> {
-    fn kept_bytes(&self) -> u64 {
-        let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
-        self.kept.iter().map(size).sum()
-    }
-
     /// Whether `to` is one of the kept files. `dir` may take two spellings for one name,
     /// so the files are compared and not the names.
     fn keeps(&self, to: &Path) -> bool {
@@ -639,6 +642,10 @@ pub trait Executor: Send + Sync {
     /// not use remote owner markers.
     fn set_owner(&self, _locks: i128, _generation: u64) -> Result<(), HostError> {
         Ok(())
+    }
+    /// Whether the remote has refused a command of this owner for a higher one.
+    fn superseded(&self) -> bool {
+        false
     }
     /// During a cooperative same-host handover (hgl-ai#1122), temporarily adopt the live
     /// outgoing builder's active remote owner marker and root generation while it finishes

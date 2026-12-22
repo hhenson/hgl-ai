@@ -328,10 +328,8 @@ impl Worker {
         let worker = self.clone();
         tokio::spawn(async move {
             let result = worker.run_job(h.clone(), &id, &cancel).await;
-            if worker.lost(h.as_ref(), &id).await {
-                tracing::warn!(%id, "build left to the successor");
-                worker.leave(h.as_ref(), &id).await;
-            } else {
+            let mut lost = worker.lost(h.as_ref(), &id).await;
+            if !lost {
                 if let Err(error) = result {
                     tracing::warn!(%id,%error,"builder could not finish");
                     if let Err(e) = worker.recover(h.as_ref(), &id, Some(error)).await {
@@ -341,6 +339,12 @@ impl Worker {
                 if let Err(e) = worker.artifact_ended(h.as_ref(), &id).await {
                     tracing::error!(%id,%e,"landing needs recovery");
                 }
+                // A successor can have taken the build since, and ended it.
+                lost = worker.lost(h.as_ref(), &id).await;
+            }
+            if lost {
+                tracing::warn!(%id, "build left to the successor");
+                worker.leave(h.as_ref(), &id).await;
             }
             worker.active.lock().unwrap().remove(&id);
             worker.finished.notify_one();
@@ -372,6 +376,11 @@ impl Worker {
                     Ok(()) => told = true,
                     Err(e) => tracing::error!(%id,%e,"cannot tell the successor of the tree"),
                 }
+            }
+            // The new owner of a remote root has the same tree, and lets this worker do
+            // nothing there any more. The checkout is its to free.
+            if told && self.lane.exec.superseded() {
+                return;
             }
             // Such a command may never end. A stop does not wait for it: the next start
             // here finds the tree.
@@ -453,21 +462,9 @@ impl Worker {
         Ok(None)
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
-        if !self.leads(h.as_ref()).await? {
+        let Some(mut d) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
-        }
-        let mut d = get(h.as_ref(), id).await?;
-        let queued =
-            |d: &Doc| d.value["host"] == self.lane.cfg.host && d.value["status"] == "queued";
-        if !queued(&d) {
-            return Ok(());
-        }
-        // Only the job itself takes its record. Another write to it here would make the
-        // job's next one fail.
-        d = self.claim_record(h.as_ref(), d).await?;
-        if !queued(&d) {
-            return Ok(());
-        }
+        };
         let tree_lock = self.tree_lock(&d.value);
         let Some((mut main_guard, permit)) = self
             .claim_tree(h.as_ref(), &mut d, cancel, &tree_lock)
@@ -633,7 +630,6 @@ impl Worker {
         summary: Summary,
         cancel: &Cancel,
     ) -> Result<()> {
-        ensure!(!self.fenced.is_cancelled(), "successor took over");
         let r = &mut d.value;
         let mut portable = crate::summary::bounded(&summary);
         portable.started_at = field(r, "started_at")?.to_owned();
@@ -774,6 +770,8 @@ impl Worker {
         {
             d.value["test"] = test;
         }
+        // The successor's claim may still be to come, so the revision alone does not do.
+        ensure!(!self.fenced.is_cancelled(), "successor took over");
         h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         // The row has ended now, whether or not its result can be published.
         self.kept.add(&d.value);

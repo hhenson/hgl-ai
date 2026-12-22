@@ -40,6 +40,7 @@ the key and never its value.
 | --- | --- | --- | --- |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
+| `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build after the hub did not answer |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |
@@ -56,7 +57,8 @@ accepts it only once that wake is written. The same wake has the new one
 free each checkout that tree still lists for an ended build, as does every
 start. A successor on another machine cannot see such a checkout, so the
 former builder also tries again every `waits.kept_retry`. Its stop waits for
-that, except where a command may still write there.
+that, except where a command may still write there. It does not wait for the
+checkout of a remote root that has a new owner: that one frees it.
 
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
