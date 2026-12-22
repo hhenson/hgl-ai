@@ -40,6 +40,8 @@ mod providers;
 mod replay;
 #[path = "roll/requests.rs"]
 mod requests;
+#[path = "roll/restarts.rs"]
+mod restarts;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";

@@ -90,7 +90,8 @@ in `unprovided`, with the unit and version that consume it, while that unit
 rolls.
 
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
-`hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
+`hgl-ai restart HOST`. Restart waits for the agent's decision, which
+waits for a roll under way on that host but not for a broken unit. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
 marked artifact, give `--build BUILD` for each platform on which a host runs
 the unit. Other platforms of the gate need no build. An override can

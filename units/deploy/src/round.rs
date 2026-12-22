@@ -48,6 +48,31 @@ impl<'h> Store<'h> {
             host: serde_json::from_value(doc.value)?,
         })
     }
+    /// Work on this host's order, or else on its restarts. A broken unit
+    /// ends all work on the order, so it holds no restart back: a reboot
+    /// leaves the order and the stop as they are. Returns the reboot helper,
+    /// once the report says that it runs.
+    pub async fn turn<'l>(
+        &mut self,
+        p: &Plan,
+        options: &Options,
+        schemas: &Schemas,
+        units: impl FnOnce(&str) -> Option<&'l dyn Helper>,
+    ) -> Result<Option<PathBuf>> {
+        if let Some(f) = p.flight.as_ref().filter(|f| f.op().host == options.host) {
+            let unit = &f.op().unit;
+            let local = units(unit).context("unknown unit")?;
+            self.apply(p, options, schemas, local).await?;
+            if self.host.units[unit].state != State::Broken {
+                return Ok(None);
+            }
+        } else {
+            self.refresh(options).await?;
+        }
+        let reboot = restart::step(self.hub, &mut self.host, p, options).await?;
+        self.save().await?;
+        Ok(reboot)
+    }
     pub async fn apply(
         &mut self,
         p: &Plan,
@@ -196,17 +221,11 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
             next=rules.next()=>{next.context("rules watch ended")??;}
         }
         let (p, _) = Plan::load(h.as_ref()).await?;
-        if let Some(f) = p.flight.as_ref().filter(|f| f.op().host == options.host) {
-            let unit = &f.op().unit;
-            let local = cfg.units.get(unit).context("unknown unit")?;
-            store.apply(&p, options, &schemas, local).await?;
-        } else {
-            store.refresh(options).await?;
-            if let Some(path) = restart::step(h.as_ref(), &mut store.host, &p, options).await? {
-                store.save().await?;
-                local::reboot(&path).await?;
-            }
-            store.save().await?;
+        let turn = store.turn(&p, options, &schemas, |unit| {
+            cfg.units.get(unit).map(|local| local as &dyn Helper)
+        });
+        if let Some(path) = turn.await? {
+            local::reboot(&path).await?;
         }
     }
 }
