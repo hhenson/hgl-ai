@@ -151,7 +151,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     }
     let worker = Worker::new(lane);
     let mut ownership = worker.start(h.clone()).await?;
-    let running = Builder::service(h.clone())
+    let mut running = Builder::service(h.clone())
         .boot(h.clock().now(), Some(&host))
         .start(Builder::new(contracts, worker.clone()))
         .await?;
@@ -162,6 +162,8 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             tokio::select! {
                 result = &mut ownership => { result??; break }
                 signal = tokio::signal::ctrl_c() => { signal?; break }
+                // Closing the runner's status channel wakes this wait.
+                _ = running.wait(|_| false) => bail!("the request service ended"),
                 update = control.next() => {
                     let d = update.context("control stream ended")??;
                     if d.value["state"] == "handover" || d.value["state"] == "retired" {
@@ -174,12 +176,17 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     }
     .await;
     let stopped = running.stop().await;
+    // Say so now: the exit waits for the running builds.
+    if let Err(error) = &stopped {
+        tracing::error!(%error, "the request service failed; exiting after the running builds");
+    }
     worker.quiesce();
     worker.drained().await;
     ownership.abort();
     worker.shutdown_remote().await;
-    served?;
+    // Why the request service ended says more than that it did.
     stopped?;
+    served?;
     display(json!({"stopped":true}))
 }
 // A builder that is down cannot be reached on its own host, so its peers can set its state.
@@ -451,6 +458,61 @@ fn summarize(runs: &[&Summary]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// hgl-ai#3027
+    #[cfg(feature = "integration")]
+    #[tokio::test(start_paused = true)]
+    async fn serve_ends_with_the_hub_error_that_ended_its_requests() {
+        for control in [None, Some("handover"), Some("retired")] {
+            let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+            let mut layout: Value =
+                toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
+            layout["per_host"] = true.into();
+            hub.rights(&layout);
+            hub.unit("bridge", "bridge", true);
+            let root = tempfile::tempdir().unwrap();
+            let contracts = crate::integration::examples::Examples::new();
+            assert!(contracts.manifest().is_file());
+            let cfg: Settings = serde_json::from_value(json!({"host":"host-a","root":root.path(),
+                "contracts":contracts.roots()[0],"tree":"unused","checks":"unused",
+                "toolchain":"example"}))
+            .unwrap();
+            let builder = Arc::new(hub.connect("builder.host-a"));
+            let service = administer(builder.clone(), cfg, "serve", &[]);
+            let ask = async {
+                hub.until(|h| h.stored().iter().any(|s| s.subject == "evt.builder.up"))
+                    .await;
+                if let Some(state) = control {
+                    builder
+                        .doc_create("doc.builder.control.host-a", json!({"state":state}))
+                        .await
+                        .unwrap();
+                    return;
+                }
+                hub.cut("ack:REQ/1", 0);
+                let bridge = hub.connect("bridge.host-a");
+                let draft = Draft::new(
+                    "req.builder.log",
+                    json!({"id":"20261218-163500-4c2a19","step":null}),
+                );
+                let until = bridge.clock().now() + chrono::Duration::seconds(30);
+                bridge.request(draft, until).await.unwrap();
+            };
+            // Paused time moves only once nothing runs: a service that no one
+            // can end fails here at once.
+            let hour = std::time::Duration::from_secs(3600);
+            let both = async { tokio::join!(service, ask).0 };
+            let ended = tokio::time::timeout(hour, both)
+                .await
+                .expect("serve keeps its lock without its request service");
+            match control {
+                None => {
+                    let error = ended.err().unwrap().to_string();
+                    assert!(error.contains("ack:REQ/1"), "{error}");
+                }
+                Some(_) => drop(ended.unwrap()),
+            }
+        }
+    }
     #[tokio::test(start_paused = true)]
     async fn only_the_service_user_can_write_local_controls() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
