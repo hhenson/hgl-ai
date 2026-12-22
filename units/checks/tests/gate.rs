@@ -398,3 +398,30 @@ fn a_consumed_contract_that_no_unit_provides_is_reported_and_does_not_fail_the_g
         "the advisory is not shown:\n{all}"
     );
 }
+
+/// A batch of one member for each unit runs the tests of both (hgl-ai#3075), and one whose
+/// member alone crosses areas runs none.
+#[test]
+fn a_batch_runs_the_tests_of_every_unit_that_its_members_touch() {
+    let gate = Gate::new();
+    let repo = &gate.repo;
+    repo.pull_request(11, "main", &[(LIB, "// change\n")]);
+    repo.pull_request(12, "main", &[("units/checks/src/lib.rs", "// change\n")]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    gate.accepts();
+    let log = gate.log();
+    for unit in ["units/tree", "units/checks"] {
+        for tier in ["--locked", "--locked --features integration"] {
+            let line = format!("{unit}: cargo test {tier}");
+            assert!(log.lines().any(|l| l == line), "{line} is not in:\n{log}");
+        }
+    }
+    let both = [(LIB, "// two\n"), ("kit/src/lib.rs", "// two\n")];
+    repo.pull_request(13, "main", &both);
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.merge_member(12);
+    repo.merge_member(13);
+    gate.rejects("one-area", LIB);
+    assert!(!gate.log().contains("cargo test"), "{}", gate.log());
+}

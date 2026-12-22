@@ -539,6 +539,27 @@ fn the_checks_unit_takes_over_the_change_and_lock_rules() {
     assert_eq!(gate.log(), change);
 }
 
+/// Commits that cancel out are still judged: they may be the members of a batch, and each
+/// must keep the change rule (hgl-ai#3075).
+#[test]
+fn a_change_with_no_net_diff_is_still_judged_by_the_checks_unit() {
+    let gate = Gate::new();
+    gate.change(&[("units/checks/Cargo.toml", "[package]\n[workspace]\n")]);
+    gate.set_origin_main();
+    let base = gate.rev("HEAD");
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    gate.change(&[("units/tree/src/lib.rs", "")]);
+    let checks = "cargo run --quiet --locked --manifest-path units/checks/Cargo.toml --";
+    let change = format!(".: {checks} change --base {base}\n");
+    for args in [&[][..], &["--hub"]] {
+        gate.stub("cargo", "");
+        assert_output(gate.run(args), 0, &["nothing changed against"]);
+        assert_eq!(gate.log(), change, "{args:?}");
+        gate.stub("cargo", "case \"$*\" in *' change '*) exit 1;; esac");
+        assert_output(gate.run(args), 1, &["FAIL units/checks: change"]);
+    }
+}
+
 /// With units/checks, a run that gates no package still runs cargo for the unit's
 /// checks, so a missing cargo fails by name before anything runs.
 #[test]

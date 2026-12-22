@@ -1,0 +1,23 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "prepared": {
+      "turn_id": "20261220T110000Z-host-a-review-demo-7-1-3",
+      "binding": 1,
+      "writes": false,
+      "start_head": "c5fd961c9f737a955a308050062e7a2c34ee67c3",
+      "session": "resume"
+    }
+  },
+  "reply": {
+    "accepted": {
+      "turn_id": "20261220T110000Z-host-a-review-demo-7-1-3",
+      "binding": 1,
+      "writes": false,
+      "start_head": "c5fd961c9f737a955a308050062e7a2c34ee67c3",
+      "session": "resume",
+      "start": "evt-0703-7c1e",
+      "repeat": false
+    }
+  }
+}

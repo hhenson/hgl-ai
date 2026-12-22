@@ -1,0 +1,890 @@
+use hgl_ai_kit::{Message, Place, clock::parse_stamp};
+use hgl_ai_lander::queue::{Queue, Settlement, Withdrawal, read_document};
+use serde_json::{Value, json};
+
+#[test]
+fn release_suites_use_packed_cargo_targets_and_stable_libtest() {
+    let recipe: Value = toml::from_str(include_str!("../tests.toml")).unwrap();
+    let steps = recipe["step"].as_array().unwrap();
+    let expected = [
+        ("unit", "tests/hgl_ai_lander", &[][..]),
+        ("contracts", "tests/contracts", &["step:unit"]),
+        (
+            "integration",
+            "tests/integration",
+            &["step:contracts", "tool:git", "tool:nats-server"],
+        ),
+    ];
+    assert_eq!(steps.len(), expected.len());
+    for (step, (name, run, needs)) in steps.iter().zip(expected) {
+        assert_eq!(step["name"], name);
+        assert_eq!(step["run"], run, "{name}");
+        assert_eq!(step["needs"].as_array().cloned().unwrap_or_default(), needs);
+    }
+}
+
+fn request() -> Message {
+    Message::decode(
+        include_bytes!("../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator.json"),
+        Place::new("REQ", 3),
+    )
+    .unwrap()
+}
+fn intake() -> hgl_ai_kit::Time {
+    parse_stamp("20261218T201000Z").unwrap()
+}
+fn queue() -> Queue {
+    let mut value: Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/doc.lander.queue.v1.examples/ok/two-asks.json"
+    ))
+    .unwrap();
+    let mut queue = Queue::new("hgl-ai").unwrap();
+    for (i, a) in read_document("hgl-ai", &value).unwrap().iter().enumerate() {
+        let mut m = request();
+        m.place.seq = i as u64 + 1;
+        m.env.id = a.request.clone();
+        m.env.about = Some(a.about());
+        queue.apply(&m, a.asked_at).unwrap();
+    }
+    value["accepted"] = json!(queue)["accepted"].take();
+    value["through"] = json!(2);
+    value["dropping"] = Value::Null;
+    Queue::restore("hgl-ai", &value).unwrap()
+}
+
+#[test]
+fn pending_matches_the_fold_at_a_scripted_time() {
+    let queue = queue();
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/cmd.lander.pending.v1.examples/ok/two-asks.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        json!(queue.pending(parse_stamp("20261218T204000Z").unwrap())),
+        expected["result"]
+    );
+    let at = queue.pending(parse_stamp("20261218T203000Z").unwrap());
+    assert!(!at[0].overdue);
+    assert!(
+        at[0]
+            .line()
+            .ends_with("age 30m (request land-2410-1, revision 3) under way")
+    );
+    let later = queue.pending(parse_stamp("20261219T231500Z").unwrap());
+    assert!(
+        later[1]
+            .line()
+            .ends_with("age 1d 3h (request land-2376-4, revision 1) overdue")
+    );
+}
+
+#[test]
+fn withdrawal_matches_the_original_request_even_after_a_retry() {
+    let mut q = queue();
+    let drop: Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/override.lander.v1.examples/ok/drop.json"
+    ))
+    .unwrap();
+    let item = &drop["body"]["item"];
+    q.withdraw(item).unwrap();
+    q.settle(&q.asks()[0].clone(), false).unwrap();
+    let mut retry = request();
+    retry.env.about = Some(queue().asks()[1].about());
+    retry.env.id = "land-2376-7".into();
+    q.apply(&retry, intake()).unwrap();
+    let mut q = Queue::restore("hgl-ai", &json!(q)).unwrap();
+    assert!(q.withdraw(item).is_err());
+    assert_eq!(q.asks().len(), 2);
+}
+
+#[test]
+fn only_the_front_begins_and_a_lost_response_freezes_it() {
+    let mut q = queue();
+    let mut m = request();
+    m.env.id = "another".into();
+    let front = q.asks()[0].clone();
+    assert!(q.apply(&m, intake()).is_err());
+    q.settle(&front, false).unwrap();
+    q.apply(&m, intake()).unwrap();
+    assert_eq!(q.asks()[0].revision, 5);
+    assert_eq!(q.asks()[0].request, front.request);
+    assert_eq!(q.asks()[0].asked_at, front.asked_at);
+    assert!(q.begin(&front).is_err());
+    assert!(q.begin(&q.asks()[1].clone()).is_err());
+    q.begin(&q.asks()[0].clone()).unwrap();
+    let active = q.asks()[0].clone();
+    q.settle(&active, true).unwrap();
+    assert!(q.settle(&active, true).is_err());
+    assert_eq!(q.asks()[0].pr, 2376);
+}
+
+#[test]
+fn a_push_replaces_the_ask_and_a_foreign_request_changes_nothing() {
+    let mut q = queue();
+    let mut m = request();
+    q.settle(&q.asks()[0].clone(), false).unwrap();
+    m.env.id = "new-head".into();
+    m.env.about.as_mut().unwrap().head = Some("b".repeat(40));
+    q.apply(&m, intake()).unwrap();
+    assert_eq!(q.asks().len(), 2);
+    assert_eq!(q.asks()[1].request, "new-head");
+    m.place.seq += 1;
+    m.env.id = "foreign".into();
+    let before = q.clone();
+    m.env.sender = "bridge.host-a".into();
+    assert!(q.apply(&m, intake()).is_err());
+    m.env.sender = "coordinator".into();
+    m.env.about.as_mut().unwrap().pr = None;
+    assert!(q.apply(&m, intake()).is_err());
+    assert_eq!(q, before);
+}
+
+use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+use hgl_ai_lander::{builds::Want, evidence::Target};
+
+#[tokio::test]
+async fn both_build_versions_require_current_originals_for_the_build_and_run() {
+    let mut built = Message::decode(
+        include_bytes!("../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"),
+        Place::new("EVT", 3),
+    )
+    .unwrap();
+    let run: Value = serde_json::from_str(include_str!(
+        "../../../contracts/tester/doc.tester.run.v2.examples/ok/gate.json"
+    ))
+    .unwrap();
+    let mut verdict = built.clone();
+    verdict.place.seq = 4;
+    verdict.env.id = "verdict".into();
+    verdict.env.kind = "evt.tester.verdict".into();
+    verdict.env.sender = "tester".into();
+    verdict.env.v = 1;
+    verdict.body = run.clone();
+    verdict.body.as_object_mut().unwrap().remove("asked");
+    verdict.body["word"] = json!("pass");
+    let want = Want {
+        target: Target {
+            repo: "demo",
+            pr: 11,
+            issue: 7,
+            head: run["head"].as_str().unwrap(),
+            main: run["base_sha"].as_str().unwrap(),
+        },
+        unit: "demo",
+        tree: "",
+        platform: "linux-x86_64",
+        build_recipe: 41,
+        test_recipe: 7,
+        packed: &Default::default(),
+    };
+    let mut ask: Value = serde_json::from_str(include_str!(
+        "../../../contracts/builder/req.builder.run.v2.examples/ok/gate.json"
+    ))
+    .unwrap();
+    ask["env"]["about"] = json!(built.env.about);
+    for field in ["repo", "unit", "head", "id"] {
+        ask["body"][field] = built.body[field].clone();
+    }
+    ask["body"]["issue"] = json!(11);
+    ask["body"]["base"] = built.body["base_sha"].clone();
+    let mut build = built.body.clone();
+    build["asked"] = json!({"request":ask});
+    let mut maker = build.clone();
+    maker["id"] = json!("20261220-070100-abcdef");
+    maker["asked"]["request"]["body"]["id"] = maker["id"].clone();
+    maker["asked"]["request"]["env"]["id"] = json!("original-ask");
+    let mut original = run.clone();
+    original["id"] = json!("20261220-070200-abcdef");
+    original["build"] = maker["id"].clone();
+    original["asked"]["event"]["build"] = maker["id"].clone();
+    original["asked"]["event"]["id"] = json!("original-event");
+    built.body["reused"] = json!({"from":maker["id"],"host":maker["host"],"how":"pass"});
+    build["reused"] = built.body["reused"].clone();
+    verdict.body["reused"] = json!({"from":original["id"],"host":original["host"],"how":"pass"});
+    let mut restated = run.clone();
+    restated["reused"] = verdict.body["reused"].clone();
+    for replaced in [0, 1] {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("lander");
+        let mut records = vec![];
+        for (who, kind, value) in [
+            ("builder", "build", &maker),
+            ("tester", "run", &original),
+            ("builder", "build", &build),
+            ("tester", "run", &restated),
+        ] {
+            let name = format!("doc.{who}.{kind}.{}", value["id"].as_str().unwrap());
+            let writer = hub.connect(who);
+            let rev = writer.doc_create(&name, value.clone()).await.unwrap();
+            records.push((writer, name, rev, value.clone()));
+        }
+        for version in [1, 2] {
+            built.env.v = version;
+            assert_eq!(
+                want.verdict_state(&h, &built, &verdict)
+                    .await
+                    .unwrap()
+                    .records
+                    .len(),
+                4
+            );
+        }
+        for field in [
+            "head",
+            "base_sha",
+            "build",
+            "purpose",
+            "arch",
+            "unit",
+            "recipe_rev",
+        ] {
+            let mut wrong = verdict.clone();
+            wrong.body[field] = json!("other");
+            assert!(
+                want.verdict_state(&h, &built, &wrong).await.is_err(),
+                "{field}"
+            );
+        }
+        for (writer, key, rev, value) in &mut records {
+            let mut bad = value.clone();
+            bad.as_object_mut().unwrap().remove("asked");
+            *rev = writer.doc_update(key, bad, *rev).await.unwrap();
+            assert!(want.verdict_state(&h, &built, &verdict).await.is_err());
+            *rev = writer.doc_update(key, value.clone(), *rev).await.unwrap();
+        }
+        let (writer, key, rev, mut value) = records.swap_remove(replaced);
+        value["replaced"] = json!({"by":"20261220-080000-bbbbbb","override":"fresh"});
+        writer.doc_update(&key, value, rev).await.unwrap();
+        assert!(want.verdict_state(&h, &built, &verdict).await.is_err());
+    }
+}
+
+#[test]
+fn active_drop_survives_restart_and_racing_settlement() {
+    for landed in [true, false] {
+        let mut q = queue();
+        let front = q.asks()[0].clone();
+        let mut item = json!({"repo":front.repo,"pr":front.pr,"head":front.head,"id":front.request,"at":front.revision-1});
+        assert!(q.withdraw(&item).is_err());
+        let mut stale = q.clone();
+        item["at"] = json!(front.revision);
+        assert_eq!(q.withdraw(&item).unwrap(), Withdrawal::Reconcile);
+        let mut corrupt = json!(q);
+        corrupt["dropping"]["revision"] = json!(front.revision + 1);
+        assert!(Queue::restore(&front.repo, &corrupt).is_err());
+        assert_eq!(stale.settle(&front, false).unwrap(), Settlement::Retry);
+        let mut restarted = Queue::restore(&front.repo, &json!(q)).unwrap();
+        assert_eq!(restarted.asks()[0], front);
+        assert!(restarted.begin(&front).is_err());
+        assert_eq!(
+            restarted.settle(&front, landed).unwrap(),
+            if landed {
+                Settlement::Landed
+            } else {
+                Settlement::Dropped
+            }
+        );
+        let mut after = Queue::restore(&front.repo, &json!(restarted)).unwrap();
+        assert_eq!(after.asks().len(), 1);
+        assert!(after.settle(&front, landed).is_err());
+        assert!(after.withdraw(&item).is_err());
+        assert!(after.begin(&front).is_err());
+    }
+}
+
+#[tokio::test]
+async fn dispatch_uses_req_order_even_with_equal_intake_or_skewed_clocks() {
+    let (hub, _) = MemoryHub::scripted();
+    let h = hub.connect("lander");
+    let h = std::sync::Arc::new(h);
+    let ttl = chrono::Duration::seconds(60);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl)
+        .await
+        .unwrap();
+    let mut m = request();
+    for (seq, pr, when) in [(10, 50, "20261219T120000Z"), (11, 12, "20261217T120000Z")] {
+        m.env.id = format!("ask-{pr}");
+        m.env.about.as_mut().unwrap().pr = Some(pr);
+        m.place.seq = seq;
+        m.env.time = parse_stamp(when).unwrap();
+        journal.enqueue(&m, intake()).await.unwrap();
+    }
+    assert!(journal.release().await.unwrap());
+    let next = Journal::acquire(h, "hgl-ai", "second", ttl).await.unwrap();
+    let mut restarted = next.queue().clone();
+    let q = restarted.clone();
+    let mut inverted = json!(q);
+    inverted["asks"] = q.document()["asks"].take();
+    assert_eq!(inverted["asks"][0]["pr"], 12);
+    assert!(Queue::restore("hgl-ai", &inverted).is_err());
+    restarted.begin(&q.asks()[0]).unwrap();
+    assert_eq!(restarted.asks()[0].pr, 50);
+    assert_eq!(restarted.asks()[1].pr, 12);
+    let doc = restarted.document();
+    assert_eq!(read_document("hgl-ai", &doc).unwrap()[0].pr, 12);
+    assert_eq!(doc["asks"][1]["under_way"], true);
+    assert!(doc.get("through").is_none());
+    assert!(Queue::restore("hgl-ai", &doc).is_err());
+    let pending = restarted.pending(parse_stamp("20261218T204001Z").unwrap());
+    assert_eq!(pending[0].entry.pr, 12);
+    assert!(pending.iter().all(|p| p.age_seconds == 1801 && p.overdue));
+    restarted
+        .settle(&restarted.asks()[0].clone(), true)
+        .unwrap();
+    m.place.seq = 9;
+    m.env.id = "older".into();
+    assert!(restarted.apply(&m, intake()).is_err());
+}
+
+#[test]
+fn sender_and_version_are_checked_at_intake_and_on_private_reload() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    let original = request();
+    q.apply(&original, intake()).unwrap();
+    for (key, value) in [("sender", json!("tester")), ("v", json!(2))] {
+        let mut bad = original.clone();
+        let mut env = json!(original.env);
+        env[key] = value.clone();
+        bad.env = serde_json::from_value(env).unwrap();
+        bad.env.check().unwrap();
+        assert!(Queue::new("hgl-ai").unwrap().apply(&bad, intake()).is_err());
+
+        let mut state = json!(q);
+        state["accepted"][&original.env.id]["fixed"][key] = value;
+        assert!(Queue::restore("hgl-ai", &state).is_err());
+        state["asks"] = json!([]);
+        assert!(Queue::restore("hgl-ai", &state).is_err());
+    }
+}
+
+#[test]
+fn zero_head_cannot_replace_a_live_ask_or_survive_a_restart() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    q.apply(&request(), intake()).unwrap();
+    let before = q.clone();
+    let zero = "0".repeat(40);
+    let mut m = request();
+    m.env.id = "replacement".into();
+    m.place.seq = 4;
+    m.env.about.as_mut().unwrap().head = Some(zero.clone());
+    assert!(q.apply(&m, intake()).is_err());
+    assert_eq!(q, before);
+    let mut state = json!(q);
+    let id = &q.asks()[0].request;
+    state["asks"][0]["head"] = json!(zero);
+    state["accepted"][id]["fixed"]["about"]["head"] = json!(zero);
+    assert!(read_document("hgl-ai", &state).is_err());
+    assert!(Queue::restore("hgl-ai", &state).is_err());
+    state["asks"] = json!([]);
+    assert!(Queue::restore("hgl-ai", &state).is_err());
+    m.env.about.as_mut().unwrap().head = Some("b".repeat(40));
+    q.apply(&m, intake()).unwrap();
+    assert_eq!(q.asks()[0].request, "replacement");
+    assert_eq!(Queue::restore("hgl-ai", &json!(q)).unwrap(), q);
+}
+
+#[test]
+fn bad_land_bodies_cannot_change_the_front() {
+    let mut m = Message::decode(
+        include_bytes!(
+            "../../../contracts/lander/req.lander.land.v1.examples/bad/build-not-an-id.json"
+        ),
+        Place::new("REQ", 4),
+    )
+    .unwrap();
+    let mut q = Queue::new("hgl-ai").unwrap();
+    q.apply(&request(), intake()).unwrap();
+    let before = q.clone();
+    m.env.id = "retry".into();
+    for body in [
+        m.body.clone(),
+        Value::Null,
+        json!([]),
+        json!({"builds":null}),
+        json!({"builds":["abcdef","ABCDEF"]}),
+        json!({"builds":[1]}),
+        json!({"thread":""}),
+        json!({"thread":null}),
+        json!({"thread":"x".repeat(129)}),
+    ] {
+        m.body = body;
+        assert!(q.apply(&m, intake()).is_err());
+        assert_eq!(q, before);
+    }
+    m.body = json!({"builds":["abc123"],"thread":"x".repeat(128),"future":true});
+    q.apply(&m, intake()).unwrap();
+    assert_eq!(q.asks()[0].revision, 2);
+    m.place.seq += 1;
+    m.env.id = request().env.id;
+    m.env.about.as_mut().unwrap().pr = Some(5);
+    assert!(q.apply(&m, intake()).is_err());
+}
+
+#[test]
+fn restart_refuses_positional_records_and_duplicate_requests() {
+    let state = json!(queue());
+    let mut duplicate = state.clone();
+    duplicate["asks"][1]["request"] = state["asks"][0]["request"].clone();
+    let mut positional = state.clone();
+    let a = &state["asks"][0];
+    positional["asks"][0] = json!([
+        a["repo"],
+        a["pr"],
+        a["head"],
+        a["asked_at"],
+        a["request"],
+        a["revision"],
+        true
+    ]);
+    for bad in [duplicate, positional, json!(["hgl-ai", state["asks"]])] {
+        assert!(Queue::restore("hgl-ai", &bad).is_err());
+        assert!(read_document("hgl-ai", &bad).is_err());
+    }
+}
+
+#[tokio::test]
+async fn nightly_selector_never_proves_a_gate_even_with_the_good_records() {
+    let mut built = Message::decode(
+        include_bytes!(
+            "../../../contracts/builder/evt.builder.built.v1.examples/ok/gate-pass-retried.json"
+        ),
+        Place::new("EVT", 1),
+    )
+    .unwrap();
+    let good = Message::decode(
+        include_bytes!(
+            "../../../contracts/tester/evt.tester.verdict.v1.examples/ok/gate-pass.json"
+        ),
+        Place::new("EVT", 2),
+    )
+    .unwrap();
+    let bad = Message::decode(
+        include_bytes!(
+            "../../../contracts/tester/evt.tester.verdict.v1.examples/bad/gate-nightly-trigger.json"
+        ),
+        Place::new("EVT", 3),
+    )
+    .unwrap();
+    let mut build: Value = serde_json::from_str(include_str!(
+        "../../../contracts/builder/doc.builder.build.v2.examples/ok/gate-pass-replaced.json"
+    ))
+    .unwrap();
+    let mut run: Value = serde_json::from_str(include_str!(
+        "../../../contracts/tester/doc.tester.run.v1.examples/ok/release-replaced.json"
+    ))
+    .unwrap();
+    build.as_object_mut().unwrap().remove("replaced");
+    run.as_object_mut().unwrap().remove("replaced");
+    built.env.id = run["asked"]["event"]["id"].as_str().unwrap().into();
+    let want = Want {
+        target: Target {
+            repo: "hgl-ai",
+            pr: 2420,
+            issue: 2420,
+            head: good.body["head"].as_str().unwrap(),
+            main: good.body["base_sha"].as_str().unwrap(),
+        },
+        unit: "builder",
+        tree: good.body["tree"].as_str().unwrap(),
+        platform: "linux-x86_64",
+        build_recipe: 41,
+        test_recipe: 7,
+        packed: &Default::default(),
+    };
+    let (hub, _) = MemoryHub::scripted();
+    let h = hub.connect("lander");
+    let test = hub.connect("tester");
+    let name = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
+    let mut rev = test.doc_create(&name, run.clone()).await.unwrap();
+    hub.connect("builder")
+        .doc_create(
+            &format!("doc.builder.build.{}", build["id"].as_str().unwrap()),
+            build,
+        )
+        .await
+        .unwrap();
+    want.verdict_state(&h, &built, &good).await.unwrap();
+    assert!(want.verdict_state(&h, &built, &bad).await.is_err());
+    for path in [
+        "/asked/event/worktree_trigger",
+        "/asked/event/id",
+        "/worktree_trigger",
+    ] {
+        let mut wrong = run.clone();
+        wrong["worktree_trigger"] = json!("full");
+        *wrong.pointer_mut(path).unwrap() = json!("nightly");
+        rev = test.doc_update(&name, wrong, rev).await.unwrap();
+        assert!(
+            want.verdict_state(&h, &built, &good).await.is_err(),
+            "{path}"
+        );
+    }
+}
+
+use hgl_ai_lander::journal::Journal;
+use hgl_ai_lander::queue::read_pending;
+
+const VIEW: &str = "doc.lander.queue.hgl-ai";
+
+#[tokio::test]
+async fn pending_reads_only_public_queues_and_sorts_across_repositories() -> anyhow::Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = hub.connect("lander");
+    let reader = hub.connect("reader");
+    hub.reads("reader", &["doc.lander.queue.>".into()]);
+    clock.set(parse_stamp("20261218T204000Z").unwrap());
+    h.doc_create(VIEW, queue().document()).await?;
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/cmd.lander.pending.v1.examples/ok/two-asks.json"
+    ))?;
+    assert_eq!(
+        json!(read_pending(&reader, None).await?),
+        expected["result"]
+    );
+    assert!(read_pending(&reader, Some("demo")).await?.is_empty());
+    let mut other = queue().document();
+    other["repo"] = json!("a.b_c");
+    other["asks"][0]["repo"] = json!("a.b_c");
+    other["asks"][0]["request"] = json!("another");
+    other["asks"].as_array_mut().unwrap().truncate(1);
+    h.doc_create("doc.lander.queue.a_2eb_5fc", other.clone())
+        .await?;
+    let all = read_pending(&reader, None).await?;
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].entry.repo, "a.b_c");
+    assert_eq!(all[0].age_seconds, 2400);
+    assert_eq!(read_pending(&reader, Some("a.b_c")).await?.len(), 1);
+    assert_eq!(
+        json!(read_pending(&reader, Some("hgl-ai")).await?),
+        expected["result"]
+    );
+    h.doc_create("doc.lander.queue.wrong", other).await?;
+    assert!(read_pending(&reader, None).await.is_err());
+    assert!(hub.refused_reads().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_and_restart_repair_publication_without_renewing_an_ask() -> anyhow::Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(30);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    hub.cut(VIEW, 0);
+    assert!(journal.enqueue(&request(), intake()).await.is_err());
+    let saved = journal.queue().document();
+    assert_eq!(saved["asks"][0]["revision"], 1);
+    assert!(read_pending(h.as_ref(), None).await?.is_empty());
+    journal.enqueue(&request(), intake()).await?;
+    let published = h.doc_get(VIEW).await?.unwrap();
+    assert_eq!(published.value, saved);
+    journal.enqueue(&request(), intake()).await?;
+    assert_eq!(h.doc_get(VIEW).await?.unwrap().revision, published.revision);
+    let mut renewal = request();
+    renewal.env.id = "new".into();
+    renewal.place.seq += 1;
+    hub.cut(VIEW, 0);
+    assert!(journal.enqueue(&renewal, intake()).await.is_err());
+    clock.advance(ttl);
+    let mut next = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    assert_eq!(
+        h.doc_get(VIEW).await?.unwrap().value,
+        next.queue().document()
+    );
+    next.enqueue(&renewal, intake()).await?;
+    assert_eq!(read_pending(h.as_ref(), None).await?[0].entry.revision, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn takeover_fences_a_delayed_public_write() -> anyhow::Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(30);
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    first.enqueue(&request(), intake()).await?;
+    let gate = hub.gate(&format!("put:{VIEW}"));
+    let mut m = request();
+    m.env.id = "renewal".into();
+    m.place.seq += 1;
+    let delayed = first.enqueue(&m, intake());
+    tokio::pin!(delayed);
+    tokio::select! {
+        result = &mut delayed => panic!("missed public write {result:?}"),
+        () = gate.reached() => {}
+    }
+    clock.advance(ttl);
+    let mut next = Journal::acquire(h.clone(), "hgl-ai", "second", ttl).await?;
+    let ask = &next.queue().asks()[0];
+    assert_eq!(ask.revision, 2);
+    let item = json!({"repo":ask.repo,"pr":ask.pr,"head":ask.head,"id":ask.request,"at":2});
+    next.withdraw(&item).await?;
+    gate.open();
+    assert!(delayed.await.is_err());
+    assert!(read_pending(h.as_ref(), None).await?.is_empty());
+    let before = h.doc_get(VIEW).await?.unwrap();
+    clock.advance(ttl);
+    let _third = Journal::acquire(h.clone(), "hgl-ai", "third", ttl).await?;
+    let after = h.doc_get(VIEW).await?.unwrap();
+    assert_eq!(before.value, after.value);
+    assert_ne!(before.revision, after.revision);
+    let private = "doc.lander.dispatch.hgl-ai";
+    h.doc_delete(private, h.doc_get(private).await?.unwrap().revision)
+        .await?;
+    assert!(Journal::acquire(h, "hgl-ai", "fourth", ttl).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn lease_takeover_preserves_task_and_fences_an_old_holder() -> anyhow::Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut first = Journal::acquire(h.clone(), "demo", "first", ttl).await?;
+    assert!(
+        Journal::acquire(h.clone(), "demo", "second", ttl)
+            .await
+            .is_err()
+    );
+    let mut m = Message::decode(
+        include_bytes!(
+            "../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
+        ),
+        Place::new("REQ", 7),
+    )
+    .unwrap();
+    let time = parse_stamp("20261219T101300Z").unwrap();
+    first.enqueue(&m, time).await?;
+    let original = m.clone();
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/doc.lander.queue.v1.examples/ok/coordinator-task.json"
+    ))?;
+    assert_eq!(first.queue().document(), expected);
+    clock.advance(ttl);
+    let mut second = Journal::acquire(h, "demo", "second", ttl).await?;
+    let ask = &second.queue().asks()[0];
+    assert_eq!(ask.task(), 12);
+    assert_eq!(ask.about(), m.env.about.clone().unwrap());
+    let item = json!({"repo":"demo","pr":34,"head":ask.head,"id":ask.request,"at":1});
+    assert!(first.withdraw(&item).await.is_err());
+    assert!(first.refresh().await.is_err());
+    assert!(!first.release().await?);
+    m.env.id = "again".into();
+    m.place.seq += 1;
+    for issue in [None, Some(34), Some(13), Some(0)] {
+        m.env.about.as_mut().unwrap().issue = issue;
+        assert!(second.enqueue(&m, time).await.is_err());
+    }
+    for invalid in [json!(0), json!(null), json!(34)] {
+        let mut bad = expected.clone();
+        bad["asks"][0]["issue"] = invalid;
+        assert!(read_document("demo", &bad).is_err());
+    }
+    assert_eq!(second.queue().document(), expected);
+    assert_eq!(second.withdraw(&item).await?, Withdrawal::Removed);
+    second.enqueue(&original, time).await?;
+    assert!(second.queue().asks().is_empty());
+    m.env.about.as_mut().unwrap().issue = Some(34);
+    second.enqueue(&m, time).await?;
+    assert_eq!(second.queue().asks()[0].task(), 34);
+    assert!(second.queue().document()["asks"][0].get("issue").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_request_after_save_before_ack_replays_the_same_decision() -> anyhow::Result<()> {
+    use futures::StreamExt;
+    use hgl_ai_kit::{Clock, Draft};
+    use std::sync::Arc;
+
+    let (hub, clock) = MemoryHub::scripted();
+    hub.rights(&toml::from_str(include_str!(
+        "../../../contracts/lander/hub.toml"
+    ))?);
+    clock.set(intake());
+    let h = Arc::new(hub.connect("lander"));
+    let sender = hub.connect("coordinator");
+    let ttl = chrono::Duration::seconds(30);
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    let mut requests = h.requests("lander").await?;
+    // A second request for the same head renews the queue entry but keeps
+    // the initial request id and intake, even after a process restart.
+    let ask = |id: &str| {
+        Draft::new("req.lander.land", request().body)
+            .id(id)
+            .about(request().env.about.unwrap())
+    };
+    let until = intake() + chrono::Duration::minutes(5);
+    let initial = tokio::select! {
+        r=sender.request(ask("initial"),until)=>panic!("ended before delivery {r:?}"),
+        d=requests.next()=>d.unwrap()?,
+    };
+    first
+        .enqueue(initial.message.as_ref().unwrap(), intake())
+        .await?;
+    initial.ack().await?;
+    clock.advance(chrono::Duration::seconds(7));
+    let renewed = clock.now();
+    let delivery = tokio::select! {
+        r=sender.request(ask("renew"),until)=>panic!("ended before delivery {r:?}"),
+        d=requests.next()=>d.unwrap()?,
+    };
+    let m = delivery.message.as_ref().unwrap();
+    first.enqueue(m, renewed).await?;
+    let saved = first.queue().clone();
+    let front = &saved.asks()[0];
+    assert_eq!(front.request, "initial");
+    assert_eq!(front.revision, 2);
+    assert_eq!(front.asked_at, intake());
+    assert!(
+        !saved
+            .document()
+            .as_object()
+            .unwrap()
+            .contains_key("accepted")
+    );
+
+    drop(requests);
+    clock.advance(ttl);
+    let mut next = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    assert!(first.enqueue(m, renewed).await.is_err());
+    // A retry before acknowledgment joins the still retained record.
+    sender.request(ask("renew"), clock.now()).await?;
+    hub.redeliver(&m.place);
+    let mut reopened = h.requests("lander").await?;
+    let again = reopened.next().await.unwrap()?;
+    assert_eq!(again.delivered, 2);
+    let replay = again.message.as_ref().unwrap();
+    assert_eq!(replay, m);
+    assert_eq!(next.queue(), &saved);
+    next.enqueue(initial.message.as_ref().unwrap(), intake())
+        .await?;
+    let mut conflict = replay.clone();
+    conflict.body = json!({"thread":"conflict"});
+    assert!(next.enqueue(&conflict, renewed).await.is_err());
+    assert!(next.enqueue(replay, clock.now()).await.is_err());
+    next.enqueue(replay, renewed).await?;
+    assert_eq!(next.queue(), &saved);
+    again.ack().await?;
+    // An acknowledgment releases the retained REQ. A retry now has a new
+    // reply address, sender time, intake and sequence, but the same effect.
+    clock.advance(chrono::Duration::seconds(1));
+    let renewal = tokio::select! {
+        r=sender.request(ask("renew"),until)=>panic!("ended before delivery {r:?}"),
+        d=reopened.next()=>d.unwrap()?,
+    };
+    let retry = renewal.message.as_ref().unwrap();
+    assert!(retry.place.seq > replay.place.seq);
+    assert_ne!(retry.env.reply, replay.env.reply);
+    next.enqueue(retry, clock.now()).await?;
+    assert_eq!(next.queue(), &saved);
+    renewal.ack().await?;
+    let later = tokio::select! {
+        r=sender.request(ask("fresh"),until)=>panic!("ended before delivery {r:?}"),
+        d=reopened.next()=>d.unwrap()?,
+    };
+    let fresh = later.message.as_ref().unwrap();
+    assert_eq!(fresh.env.id, "fresh");
+    assert!(fresh.place.seq > replay.place.seq);
+    next.enqueue(fresh, clock.now()).await?;
+    later.ack().await?;
+    assert_eq!(next.queue().asks()[0].revision, 3);
+    let item = json!({"repo":front.repo,"pr":front.pr,"head":front.head,"id":front.request,"at":3});
+    assert_eq!(next.withdraw(&item).await?, Withdrawal::Removed);
+    assert!(next.release().await?);
+    let mut restarted = Journal::acquire(h, "hgl-ai", "third", ttl).await?;
+    clock.advance(chrono::Duration::seconds(1));
+    for id in ["initial", "renew", "fresh"] {
+        let after_drop = tokio::select! {
+            r=sender.request(ask(id),until)=>panic!("ended before delivery {r:?}"),
+            d=reopened.next()=>d.unwrap()?,
+        };
+        let msg = after_drop.message.as_ref().unwrap();
+        assert!(msg.place.seq > fresh.place.seq);
+        let mut conflict = msg.clone();
+        conflict.body = json!({});
+        assert!(restarted.enqueue(&conflict, clock.now()).await.is_err());
+        conflict = msg.clone();
+        conflict.env.about.as_mut().unwrap().issue = Some(55);
+        assert!(restarted.enqueue(&conflict, clock.now()).await.is_err());
+        restarted.enqueue(msg, clock.now()).await?;
+        after_drop.ack().await?;
+        assert!(restarted.queue().asks().is_empty());
+        assert!(restarted.withdraw(&item).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_reply_after_ack_and_drop_cannot_restore_revision_one() -> anyhow::Result<()> {
+    use futures::StreamExt;
+    use hgl_ai_kit::{Clock, Draft};
+    use std::sync::Arc;
+    let (hub, clock) = MemoryHub::scripted();
+    hub.rights(&toml::from_str(include_str!(
+        "../../../contracts/lander/hub.toml"
+    ))?);
+    let h = Arc::new(hub.connect("lander"));
+    let sender = hub.connect("coordinator");
+    let mut requests = h.requests("lander").await?;
+    let ttl = chrono::Duration::seconds(30);
+    let m = request();
+    let ask = Draft::new(m.env.kind, m.body)
+        .id(m.env.id)
+        .about(m.env.about.unwrap());
+    let receive = async |requests: &mut hgl_ai_kit::Deliveries| {
+        tokio::select! {
+            r=sender.request(ask.clone(),clock.now()+ttl)=>panic!("ended before delivery {r:?}"),
+            d=requests.next()=>d.unwrap().unwrap(),
+        }
+    };
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    let a = receive(&mut requests).await;
+    let initial = a.message.as_ref().unwrap();
+    first.enqueue(initial, clock.now()).await?;
+    a.ack().await?;
+    let front = &first.queue().asks()[0];
+    let item = json!({"repo":front.repo,"pr":front.pr,"head":front.head,"id":front.request,"at":1});
+    assert_eq!(first.withdraw(&item).await?, Withdrawal::Removed);
+    assert!(first.release().await?);
+    clock.advance(ttl);
+    let mut restarted = Journal::acquire(h, "hgl-ai", "second", ttl).await?;
+    let before = restarted.queue().clone();
+    let retry = receive(&mut requests).await;
+    let second = retry.message.as_ref().unwrap();
+    assert!(second.place.seq > initial.place.seq);
+    assert_ne!(second.env.time, initial.env.time);
+    let writes = hub.writes().len();
+    restarted.enqueue(second, clock.now()).await?;
+    retry.ack().await?;
+    assert_eq!(hub.writes().len(), writes);
+    assert_eq!(restarted.queue(), &before);
+    assert!(restarted.withdraw(&item).await.is_err());
+    Ok(())
+}
+
+#[test]
+fn saved_targets_allow_only_positive_numbers_even_for_spent_ids() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    let original = request();
+    q.apply(&original, intake()).unwrap();
+    let mut state = json!(q);
+    let about = &mut state["accepted"][&original.env.id]["fixed"]["about"];
+    assert!(about.get("issue").is_none());
+    for active in [true, false] {
+        if !active {
+            state["asks"] = json!([]);
+        }
+        Queue::restore("hgl-ai", &state).unwrap();
+        for field in ["pr", "issue"] {
+            for bad in [json!("12"), json!(0), json!(-1), json!(1.0), Value::Null] {
+                let mut invalid = state.clone();
+                invalid["accepted"][&original.env.id]["fixed"]["about"][field] = bad;
+                assert!(
+                    Queue::restore("hgl-ai", &invalid).is_err(),
+                    "{field} {active}"
+                );
+            }
+        }
+    }
+}

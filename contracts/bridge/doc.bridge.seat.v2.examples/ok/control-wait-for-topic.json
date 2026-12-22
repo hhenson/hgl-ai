@@ -1,0 +1,12 @@
+{
+  "seat": {"kind": "control", "name": "designer"},
+  "topics": [{"kind": "topic", "name": "designer", "repo": "demo", "issue": 7}],
+  "asks": [
+    {
+      "id": "legacy-control-test",
+      "kind": "test",
+      "ref": "20261220-113000-cd0013",
+      "turn": "20261220T112000Z-host-a-designer-1-1"
+    }
+  ]
+}

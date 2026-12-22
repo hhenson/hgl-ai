@@ -189,7 +189,7 @@ impl Record {
         self.save_if_current(bus, released).await
     }
 
-    async fn save_if_current(&mut self, bus: &Bus, value: Value) -> Result<bool> {
+    pub(super) async fn save_if_current(&mut self, bus: &Bus, value: Value) -> Result<bool> {
         match self.save(bus, value).await {
             Ok(()) => Ok(true),
             Err(e)
@@ -213,6 +213,12 @@ pub(super) fn task(msg: &Message) -> Value {
         return json!({"repo":repo,"issue":issue});
     }
     Value::Null
+}
+
+/// The subjects of every topic of a control seat. Each part is a key token.
+fn topic_filter(name: &str) -> Result<String> {
+    let token = kit::hub::key_token(name).map_err(anyhow::Error::msg)?;
+    Ok(format!("note.topic.{token}.*.*"))
 }
 
 pub(super) fn note_key(id: &str) -> String {
@@ -249,29 +255,50 @@ pub(super) fn answers(ask: &Value, msg: &Message) -> bool {
     )
 }
 
-fn closes(ask: &Value, msg: &Message) -> bool {
+/// The task of an ask in the document `value`: the ask's own, else the one
+/// that a worker or a topic is of. The contract's rows need not name it.
+pub(super) fn ask_task(value: &Value, ask: &Value) -> Value {
+    if ask["task"].is_object() {
+        return ask["task"].clone();
+    }
+    match value["seat"]["kind"].as_str() {
+        Some("worker" | "topic") => {
+            json!({"repo":value["seat"]["repo"],"issue":value["seat"]["issue"]})
+        }
+        _ => Value::Null,
+    }
+}
+
+fn closes(value: &Value, ask: &Value, msg: &Message) -> bool {
+    let of = ask_task(value, ask);
     matches!(msg.env.kind.as_str(), "note.landed" | "note.closed")
         && msg.env.sender == "coordinator"
-        && ask["task"].is_object()
-        && ask["task"] == task(msg)
+        && of.is_object()
+        && of == task(msg)
+}
+
+/// Whether `msg` ends `ask` of the document `value`.
+pub(super) fn settles(value: &Value, ask: &Value, msg: &Message) -> bool {
+    answers(ask, msg) || closes(value, ask, msg)
 }
 
 pub(super) fn waiting(ask: &Value) -> bool {
     matches!(ask["kind"].as_str(), Some("build" | "test"))
 }
 
-fn waits(asks: &[Value], msg: &Message) -> bool {
-    !asks
-        .iter()
-        .any(|a| waiting(a) && (answers(a, msg) || closes(a, msg)))
-        && asks
+/// Whether `msg` waits behind a build or a test run that the seat of `value`
+/// awaits. Every note of a worker or a topic is of its one task.
+pub(super) fn waits(value: &Value, msg: &Message) -> bool {
+    let bound = matches!(value["seat"]["kind"].as_str(), Some("worker" | "topic"));
+    !releases(value, msg)
+        && bindings::list(value, "asks")
             .iter()
-            .any(|a| waiting(a) && (a["task"].is_null() || a["task"] == task(msg)))
+            .any(|a| waiting(a) && (bound || a["task"].is_null() || a["task"] == task(msg)))
 }
 
 // Once the sender has permission to publish, defer only the notes that
 // could retire that publication. Replay completion wakes admission.
-fn publishing(value: &Value, journal: &recovery::Journal, msg: &Message) -> bool {
+pub(super) fn publishing(value: &Value, journal: &recovery::Journal, msg: &Message) -> bool {
     value["events"].as_array().into_iter().flatten().any(|e| {
         (e["publishing"] == true
             || e["id"]
@@ -281,11 +308,51 @@ fn publishing(value: &Value, journal: &recovery::Journal, msg: &Message) -> bool
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|a| a["event_id"] == e["id"] && (answers(a, msg) || closes(a, msg)))
+                .any(|a| a["event_id"] == e["id"] && settles(value, a, msg))
     })
 }
 
+/// Whether the seat, in its own document or in a topic's, waits on a build.
+async fn waits_on(own: &Value, topics: &BTreeMap<String, Document>) -> bool {
+    let waits = |value: &Value| bindings::list(value, "asks").iter().any(waiting);
+    if waits(own) {
+        return true;
+    }
+    for topic in topics.values() {
+        if waits(&topic.lock().await.value) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The replay journal, read only where a draft can need it.
+pub(super) async fn journal(bus: &Bus, seat: &str, value: &Value) -> Result<recovery::Journal> {
+    if value["events"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(recovery::Journal::default());
+    }
+    recovery::read(bus, seat).await
+}
+
+/// The ids of the asks of `value` that `msg` ends. A turn keeps them from its
+/// reservation (`answers`): the hub may let the note go before they are
+/// cleared.
+pub(super) fn settled(value: &Value, msg: &Message) -> Value {
+    bindings::list(value, "asks")
+        .iter()
+        .filter(|a| settles(value, a, msg))
+        .map(|a| a["id"].clone())
+        .collect()
+}
+
 pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
+    let ids = settled(value, msg);
+    clear(value, &ids);
+}
+
+/// End the asks named in `ids`. None are where a turn saved none.
+pub(super) fn clear(value: &mut Value, ids: &Value) {
+    let ids = ids.as_array().map_or(&[][..], Vec::as_slice);
     // Recovery can repeat admission after this turn has sent its own asks.
     let turn = value["turn"]["id"].clone();
     let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) else {
@@ -293,7 +360,7 @@ pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
     };
     let cleared: Vec<_> = asks
         .extract_if(.., |a| {
-            (!turn.is_string() || a["turn"] != turn) && (answers(a, msg) || closes(a, msg))
+            (!turn.is_string() || a["turn"] != turn) && ids.contains(&a["id"])
         })
         .collect();
     // The original sender may still be offline when the task closes.
@@ -309,6 +376,13 @@ pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
             value.as_object_mut().unwrap().remove("events");
         }
     }
+}
+
+/// Whether `msg` answers or closes one of the asks awaited in `value`.
+pub(super) fn releases(value: &Value, msg: &Message) -> bool {
+    bindings::list(value, "asks")
+        .iter()
+        .any(|a| waiting(a) && settles(value, a, msg))
 }
 
 impl SeatRt {
@@ -389,27 +463,28 @@ impl SeatRt {
         if !completion::recover(bus, &mut record, Some(&cfg), &mut activity, prepared).await? {
             return Ok(None);
         }
+        // A topic's notes come by the bare name, or by the topic's own parts.
+        let mut filters = seat::parts(&cfg.name)?
+            .note_filters()
+            .map_err(anyhow::Error::msg)?;
+        filters.push(topic_filter(&cfg.name)?);
         let inbox = bus
             .hub
-            .consume(
-                &format!("control-{}", cfg.name),
-                &[
-                    format!("note.{}", cfg.name),
-                    format!("note.control.{}", cfg.name),
-                ],
-            )
+            .consume(&format!("control-{}", cfg.name), &filters)
             .await?;
         let mut seat = Self {
             cfg,
             _lock: lock,
             activity,
             doc: Arc::new(tokio::sync::Mutex::new(record)),
+            topics: BTreeMap::new(),
             inbox,
             replays: requests::Replays::new(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
         };
+        seat.open_topics(bus).await?;
         seat.resume_sends(bus).await?;
         Ok(Some(seat))
     }
@@ -421,8 +496,8 @@ impl SeatRt {
         for d in &self.pending {
             d.in_progress().await?;
         }
-        if let Some(run) = &self.running {
-            run.delivery.in_progress().await?;
+        if let Some(d) = self.running.as_ref().and_then(|r| r.delivery.as_ref()) {
+            d.in_progress().await?;
         }
         Ok(())
     }
@@ -431,33 +506,52 @@ impl SeatRt {
         let Ok(msg) = &d.message else {
             return Ok(d.term().await?);
         };
-        let addressed = match &msg.env.to {
-            Some(name) => *name == self.cfg.name,
+        use kit::hub::Seat;
+        let addressed = match msg.env.recipient() {
+            Some(Seat::Control { name } | Seat::Topic { name, .. }) => name == self.cfg.name,
+            Some(Seat::Worker { .. }) => false,
             None => d.subject == format!("note.control.{}", self.cfg.name),
         };
         if !addressed || !msg.env.kind.starts_with("note.") {
             return Ok(d.term().await?);
         }
+        let to = msg.env.recipient().map_or(self.cfg.seat(), |to| json!(to));
         // Redelivery replaces the handle, even while the command is out.
         if let Some(run) = &mut self.running
-            && run.delivery.place() == d.place()
+            && run
+                .delivery
+                .as_ref()
+                .is_some_and(|r| r.place() == d.place())
         {
-            run.delivery = d;
+            run.delivery = Some(d);
         } else if let Some(p) = self.pending.iter_mut().find(|p| p.place() == d.place()) {
             *p = d;
         } else {
             if let Some(existing) = bus.hub.doc_get(&note_key(&msg.env.id)).await? {
                 bus.check("doc.bridge.note.v1", &existing.value)?;
                 ensure!(existing.value["note"] == msg.env.id, "wrong note");
-                if existing.value.get("end").is_some() {
+                if let Some(end) = existing.value.get("end") {
+                    let topic = topics::name(&self.cfg.name, msg)?;
+                    // A drop at a topic's clearing is stated before the note goes.
+                    if end["kind"] == "drop" && end.get("cleared").is_some() {
+                        let name = topic.as_deref().unwrap_or(&self.cfg.name);
+                        completion::dropped(bus, name, msg).await?;
+                    }
+                    // A restart after a topic took the note: the seat's own
+                    // asks that it answers are settled before it goes.
+                    if topic.is_some() && !self.answered(bus, msg).await? {
+                        self.pending.push_back(d);
+                        return Ok(());
+                    }
                     return Ok(d.ack().await?);
                 }
-                if existing.value["seat"] != self.cfg.seat() {
+                if existing.value["seat"] != to {
                     self.pending.push_back(d);
                     return Ok(());
                 }
             }
-            completion::taken(bus, &self.cfg, msg).await?;
+            let to: Seat = serde_json::from_value(to)?;
+            completion::taken(bus, &seat::key(&to)?, msg).await?;
             self.pending.push_back(d);
         }
         Ok(())
@@ -471,11 +565,16 @@ impl SeatRt {
         if let Some(profile) = self.cfg.binding.get("profile") {
             body["profile"] = profile.clone();
         }
-        let status = if self.running.is_some() {
-            body["turn"] = record.value["turn"].clone();
-            // Retry receipts are private to the relay.
+        let status = if let Some(run) = &self.running {
+            body["turn"] = match &run.topic {
+                Some(topic) => bound::turn_event(&topic.lock().await.value["turn"]),
+                None => record.value["turn"].clone(),
+            };
+            // Retry receipts are private to the relay, and the asks that the
+            // turn's note ended to recovery.
             if let Some(turn) = body["turn"].as_object_mut() {
                 turn.remove("question_receipts");
+                turn.remove("answers");
             }
             "busy"
         } else if self.retiring {
@@ -493,10 +592,7 @@ impl SeatRt {
         }) {
             body["held"] = json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":self.pending.len()});
             "held"
-        } else if record.value["asks"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(waiting))
-        {
+        } else if waits_on(&record.value, &self.topics).await {
             "waiting"
         } else {
             "idle"
@@ -514,19 +610,18 @@ impl SeatRt {
         opts: &Options,
         turns: &mut Turns,
     ) -> Result<()> {
-        if self.retiring || self.running.is_some() || self.pending.is_empty() {
+        if self.retiring || self.running.is_some() {
+            return Ok(());
+        }
+        if self.close_again(bus, state, opts, turns).await? {
+            return Ok(());
+        }
+        if self.pending.is_empty() {
             return Ok(());
         }
         let mut doc = bus.record(&self.doc).await?;
-        let journal = if doc.value["events"]
-            .as_array()
-            .is_some_and(|events| !events.is_empty())
-        {
-            recovery::read(bus, &doc.name).await?
-        } else {
-            recovery::Journal::default()
-        };
-        let asks = doc.value["asks"].as_array().map_or(&[][..], Vec::as_slice);
+        let seat_journal = journal(bus, &doc.name, &doc.value).await?;
+        let mut own = doc.value.clone();
         // Leave moved notes in place. Scan each delivery at most once so
         // it cannot block another task in the same admission pass.
         let mut i = 0;
@@ -536,10 +631,22 @@ impl SeatRt {
             };
             let msg = d.message.as_ref().unwrap();
             if state.holding(&self.cfg, &task(msg)).is_some()
-                || waits(asks, msg)
-                || publishing(&doc.value, &journal, msg)
+                || waits(&own, msg)
+                || publishing(&own, &seat_journal, msg)
             {
                 i += 1;
+                continue;
+            }
+            if let Some(topic) = topics::name(&self.cfg.name, msg)? {
+                // The topic's writes take this record in their turn.
+                drop(doc);
+                match self.on_topic(bus, state, opts, turns, i, &topic).await? {
+                    topics::Taken::Started => return Ok(()),
+                    topics::Taken::Waits => i += 1,
+                    topics::Taken::Over => {}
+                }
+                doc = bus.record(&self.doc).await?;
+                own = doc.value.clone();
                 continue;
             }
             let key = note_key(&msg.env.id);
@@ -562,13 +669,14 @@ impl SeatRt {
                 continue;
             }
             // A moved note can return to this seat while still queued.
-            completion::taken(bus, &self.cfg, msg).await?;
+            completion::taken(bus, &self.cfg.name, msg).await?;
             break (key, Some(old.revision), old.value);
         };
         let d = self.pending.remove(i).unwrap();
         let msg = d.message.as_ref().unwrap();
         let job = Job::new(
             &self.cfg,
+            &doc.value["topics"],
             state.revision,
             msg,
             d.delivered,
@@ -577,6 +685,7 @@ impl SeatRt {
         let before = doc.value.clone();
         let mut next = before.clone();
         next["turn"] = job.turn.clone();
+        next["turn"]["answers"] = settled(&before, msg);
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         // A rule changed during admission. Process it in watch order.
@@ -609,12 +718,14 @@ impl SeatRt {
             bus.clone(),
             self.cfg.clone(),
             self.doc.clone(),
-            job.id.clone(),
+            (job.id.clone(), job.id.clone()),
             warning.clone(),
         );
         self.running = Some(RunningTurn {
             id: job.id.clone(),
-            delivery: d,
+            job: job.id.clone(),
+            delivery: Some(d),
+            topic: None,
             decision,
             warning,
             ending: false,
@@ -638,6 +749,26 @@ pub async fn current(bus: &Bus, revision: u64) -> Result<bool> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_topic_filter_matches_its_topics_encoded_subject() {
+        for name in ["desk", "a_b"] {
+            let topic = kit::hub::Seat::Topic {
+                name: name.into(),
+                repo: "hgl.ai".into(),
+                issue: 12,
+            };
+            let subject = format!("note.{}", topic.key().unwrap());
+            assert!(kit::hub::matches(&topic_filter(name).unwrap(), &subject));
+        }
+        let other = kit::hub::Seat::Topic {
+            name: "a_5fb".into(),
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let subject = format!("note.{}", other.key().unwrap());
+        assert!(!kit::hub::matches(&topic_filter("a_b").unwrap(), &subject));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stale_retirement_state_cannot_displace_a_legacy_holder() {
         let dir = tempfile::tempdir().unwrap();
@@ -647,6 +778,9 @@ mod tests {
             data_dir: dir.path().into(),
             contracts: "../../contracts".into(),
             models: Default::default(),
+            adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
         };
         let p = kit::testing::player::Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let old = p.connect("bridge.first");
@@ -655,6 +789,7 @@ mod tests {
             hub: p.connect("bridge.third"),
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let mut cfg = SeatConfig {
             name: "desk".into(),
@@ -688,7 +823,7 @@ mod tests {
             .await
             .unwrap();
         let note = legacy.fetch("work").await.unwrap().unwrap();
-        let job = Job::new(&cfg, 1, &note, 1, legacy.clock().now());
+        let job = Job::new(&cfg, &Value::Null, 1, &note, 1, legacy.clock().now());
         claimed["turn"] = job.turn;
         let running = legacy
             .doc_update(key, claimed.clone(), claim)
@@ -717,10 +852,10 @@ mod tests {
     #[test]
     fn answering_a_question_does_not_bypass_a_build() {
         let task = json!({"repo":"demo","issue":1});
-        let asks = [
-            json!({"id":"question","kind":"question","task":task}),
-            json!({"id":"build","kind":"build","task":task}),
-        ];
+        let value = json!({"asks":[
+            {"id":"question","kind":"question","task":task},
+            {"id":"build","kind":"build","task":task},
+        ]});
         let (env, body) = Draft::new("note.answer", json!({}))
             .about(kit::About {
                 ask: Some("question".into()),
@@ -734,8 +869,43 @@ mod tests {
             body,
             place: kit::Place::new("notes", 1),
         };
-        assert!(answers(&asks[0], &msg));
-        assert!(waits(&asks, &msg));
+        assert!(answers(&value["asks"][0], &msg));
+        assert!(waits(&value, &msg));
+    }
+
+    /// The contract's rows name no task: a worker's asks are of its own.
+    #[test]
+    fn a_workers_ask_without_a_task_is_of_the_workers_task() {
+        let note = |kind: &str, issue: Option<u64>| {
+            let about = kit::About {
+                repo: issue.map(|_| "demo".into()),
+                issue,
+                ..Default::default()
+            };
+            let (env, body) = Draft::new(kind, json!({}))
+                .about(about)
+                .stamp("coordinator", &kit::ScriptedClock::at_epoch());
+            Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 1),
+            }
+        };
+        let ask = json!({"id":"build","kind":"build","turn":"before"});
+        let mut worker = json!({"asks":[ask],
+            "seat":{"kind":"worker","role":"impl","repo":"demo","issue":12}});
+        assert!(releases(&worker, &note("note.landed", Some(12))));
+        assert!(!releases(&worker, &note("note.landed", Some(13))));
+        clear_answers(&mut worker, &note("note.landed", Some(12)));
+        assert_eq!(worker["asks"], json!([]));
+        // Every note of a worker waits behind its build, one of no task too.
+        worker["asks"] = json!([ask]);
+        assert!(waits(&worker, &note("note.assign", None)));
+        worker["asks"][0]["task"] = json!({"repo":"demo","issue":12});
+        assert!(waits(&worker, &note("note.assign", None)));
+        // A control seat has no task of its own.
+        let desk = json!({"asks":[ask],"seat":{"kind":"control","name":"desk"}});
+        assert!(!releases(&desk, &note("note.landed", Some(12))));
     }
 
     #[test]

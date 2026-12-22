@@ -12,7 +12,7 @@ pub(super) struct SeatConfig {
 
 impl SeatConfig {
     pub fn seat(&self) -> Value {
-        json!({"kind":"control","name":self.name})
+        json!(seat::parts(&self.name).expect("a checked seat name"))
     }
 
     pub fn stamp_binding(&self, event: &mut Value) {
@@ -26,6 +26,7 @@ impl SeatConfig {
     fn resolve(row: &Value, rules: &Value, opts: &Options) -> Result<Option<Self>> {
         let host = opts.host.as_str();
         let name = row["name"].as_str().context("no name")?;
+        ensure!(kit::hub::is_seat(name), "invalid seat name");
         let role = row["role"].as_str().context("no role")?;
         if !matches!(
             role,
@@ -50,7 +51,11 @@ impl SeatConfig {
             }
             (row["profile"].as_str().unwrap_or(name), &row["runtime"])
         };
-        let family = row["family"].as_str().unwrap_or(match runtime.as_str() {
+        // The rules' models alone say whose a model is. A runtime only picks
+        // the local model of a legacy row that names none; that model, too,
+        // is the rules' or the row takes no work.
+        let known = |model: &str| rules["models"][model]["family"].as_str();
+        let local = row["family"].as_str().unwrap_or(match runtime.as_str() {
             Some("codex") => "gpt",
             Some("agy") => "gemini",
             Some("claude") => "claude",
@@ -61,12 +66,15 @@ impl SeatConfig {
             .as_str()
             .or_else(|| {
                 opts.models
-                    .get(family)?
+                    .get(local)?
                     .get(row["tier"].as_str()?)
                     .map(String::as_str)
             })
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .context("unresolved model")?;
+        let Some(family) = known(model) else {
+            return Ok(None);
+        };
         let mut binding = json!({"index":0,"host":host,"runtime":runtime,"family":family,"model":model,"account":account});
         for key in ["effort", "profile"] {
             if let Some(v) = row.get(key) {
@@ -109,13 +117,20 @@ impl Hold {
                 Some("fleet") => true,
                 Some("host") => scope["host"] == *host,
                 Some("account") => scope["account"] == seat.binding["account"],
-                Some("role") => scope["role"] == seat.role,
+                // A worker's role in the rules is the one in its name.
+                Some("role") => {
+                    let parts = seat.seat();
+                    scope["role"]
+                        == if parts["kind"] == "worker" {
+                            parts["role"].clone()
+                        } else {
+                            json!(seat.role)
+                        }
+                }
                 Some("task") => {
                     scope["task"]["repo"] == task["repo"] && scope["task"]["issue"] == task["issue"]
                 }
-                Some("seat") => {
-                    scope["seat"]["kind"] == "control" && scope["seat"]["name"] == seat.name
-                }
+                Some("seat") => scope["seat"] == seat.seat(),
                 _ => true,
             };
         }
@@ -164,6 +179,7 @@ impl Bridge {
             return Ok(());
         };
         self.state.invalid = false;
+        self.state.rules = doc.value;
         self.state.holds = holds;
         for seat in self.seats.values_mut() {
             seat.retiring = true;
@@ -191,5 +207,57 @@ impl Bridge {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_control_row_takes_only_a_model_the_rules_give_a_family() {
+        let opts = Options {
+            host: "one".into(),
+            roles: "roles".into(),
+            data_dir: "data".into(),
+            contracts: "contracts".into(),
+            models: [("gpt".into(), [("high".into(), "model-b".into())].into())].into(),
+            adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
+        };
+        let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
+            "models":{"model-a":{"family":"claude"}}});
+        let row = |extra: Value| {
+            let mut row = json!({"name":"desk","role":"designer","account":"login"});
+            row.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            row
+        };
+        // The rules' family, never the runtime's.
+        let cfg = SeatConfig::resolve(&row(json!({"model":"model-a"})), &rules, &opts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.binding["family"], "claude");
+        // An unmapped model takes no work, named or picked locally.
+        let named = row(json!({"model":"model-b"}));
+        assert!(
+            SeatConfig::resolve(&named, &rules, &opts)
+                .unwrap()
+                .is_none()
+        );
+        let picked = row(json!({"tier":"high"}));
+        assert!(
+            SeatConfig::resolve(&picked, &rules, &opts)
+                .unwrap()
+                .is_none()
+        );
+        let mut mapped = rules.clone();
+        mapped["models"]["model-b"] = json!({"family":"gpt"});
+        let cfg = SeatConfig::resolve(&picked, &mapped, &opts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.binding["model"], "model-b");
     }
 }

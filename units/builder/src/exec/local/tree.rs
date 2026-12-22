@@ -1,5 +1,5 @@
 //! A tree checkout can share its refs and object store with other places.
-//! Only the fetch of main gets write access to that store.
+//! Only the fetch of main gets write access to that store. A step or a query reads it.
 use super::Local;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -32,9 +32,9 @@ struct LinkedTree {
 
 // Match tree's worktrees/<name> registration in both directions. In
 // particular, never grant an arbitrary directory named by a .git file.
-fn linked_tree(src: &Path, repo: &str) -> Result<Option<LinkedTree>> {
+fn linked_tree(src: &Path, repo: Option<&str>) -> Result<Option<LinkedTree>> {
     ensure!(
-        src.canonicalize()? == src && hgl_ai_kit::hub::is_repo(repo),
+        src.canonicalize()? == src && repo.is_none_or(hgl_ai_kit::hub::is_repo),
         "invalid tree checkout"
     );
     let link = src.join(".git");
@@ -56,6 +56,10 @@ fn linked_tree(src: &Path, repo: &str) -> Result<Option<LinkedTree>> {
         .parent()
         .and_then(Path::parent)
         .context("missing tree root")?;
+    let name = common.file_name().and_then(|name| name.to_str());
+    let repo = repo
+        .or(name.filter(|name| hgl_ai_kit::hub::is_repo(name)))
+        .context("missing shared clone")?;
     ensure!(
         src.starts_with(root)
             && !src.starts_with(root.join("clones"))
@@ -72,6 +76,16 @@ fn linked_tree(src: &Path, repo: &str) -> Result<Option<LinkedTree>> {
         common: common.to_owned(),
         gitdir,
     }))
+}
+
+/// What a command that reads the checkout `src` needs: it, and the shared clone with its
+/// Git directory and objects. A checkout with any other Git pointer gets only itself.
+pub(super) fn checkout_reads(src: &Path) -> io::Result<Vec<PathBuf>> {
+    let src = src.canonicalize()?;
+    let clone = linked_tree(&src, None).ok().flatten();
+    Ok(std::iter::once(src)
+        .chain(clone.map(|tree| tree.common))
+        .collect())
 }
 
 // When tree has a clone lock, coordinate with its own Git commands too.
@@ -119,8 +133,9 @@ impl Local {
         args: &[&str],
     ) -> Result<std::process::Output> {
         let mut cmd = self.git_command(src, args);
-        let Some(linked) = linked_tree(src, repo)? else {
-            return Ok(self.capture_git(&cmd)?);
+        let Some(linked) = linked_tree(src, Some(repo))? else {
+            // write-tree locks the index in the checkout's own .git.
+            return Ok(self.launcher.start("git", &[src], &[])?.capture(&cmd)?);
         };
         // merge-tree starts an object transaction even for a fast-forward.
         // write-tree may recreate loose trees when the cache-tree is stale.
@@ -149,20 +164,30 @@ impl Local {
             }
             cmd.env("GIT_INDEX_FILE", index);
         }
-        Ok(self.launcher.start("git", &[&scratch])?.capture(&cmd)?)
+        Ok(self
+            .launcher
+            .start("git", &[&scratch], &[src, &linked.common])?
+            .capture(&cmd)?)
     }
 
     pub(super) fn fetch_tree_main(&self, src: &Path, repo: &str) -> Result<()> {
-        let clone = linked_tree(src, repo)?.map(|tree| tree.common);
+        let clone = linked_tree(src, Some(repo))?.map(|tree| tree.common);
         let _held = clone
             .as_deref()
             .map(|path| tree_lock(path, repo))
             .transpose()?;
-        let cmd = self.git_command(src, super::super::FETCH_MAIN);
-        // The common directory contains the linked gitdir as well. Record
-        // the grant before launch, separately from recipe step permissions.
-        let roots = clone.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-        let result = self.launcher.start("fetch", &roots)?.capture(&cmd)?;
+        // Run in the shared clone, which has the remote and the ref. Then the fetch
+        // needs no grant of the checkout, whose .git a macOS fetch cannot read. A
+        // standalone repository lies inside its checkout. Record the grant before
+        // launch, separately from recipe step permissions. The account's conditional
+        // settings still hold for the checkout and its branch.
+        let dir = clone.as_deref().unwrap_or(src);
+        let cmd = self.git_command(dir, super::super::FETCH_MAIN);
+        let result = self
+            .launcher
+            .start("fetch", &[dir], &[])?
+            .git_config_from(src)
+            .capture(&cmd)?;
         ensure!(result.status.success(), "cannot fetch origin/main");
         Ok(())
     }
