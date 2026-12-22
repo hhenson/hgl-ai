@@ -197,7 +197,7 @@
         },
         "closing": {
           "type": "object",
-          "description": "Every issue that landing the pull request closes, in any repository (v2's closing_issues). A mention that closes nothing is not here.",
+          "description": "Every issue that the title, the description and the comments of the pull request close when it lands, in any repository (v2's closing_issues), by the forge's own record. A mention that closes nothing is not here. Nor is an issue that a commit's message closes: the forge has no record of that before the commit is on the default branch. The lander reads the commits and refuses such a keyword (hgl-ai#3446).",
           "properties": {
             "state": {
               "enum": [
