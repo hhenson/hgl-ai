@@ -1,0 +1,37 @@
+{
+  "env": {
+    "id": "test-20261218-172200-cd0016",
+    "kind": "note.test",
+    "v": 1,
+    "time": "20261218T172400Z",
+    "sender": "tester",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3",
+      "ask": "ask-reused-input"
+    },
+    "to_parts": {"kind": "topic", "name": "designer", "repo": "hgl-ai", "issue": 2420}
+  },
+  "body": {
+    "v": 1,
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "log_dir": "",
+    "status": "pass",
+    "steps": [{"name": "unit", "status": "pass"}],
+    "id": "20261218-172200-cd0016",
+    "host": "test-a",
+    "started_at": "20261218T172200Z",
+    "build": "20261218-172000-ab0015",
+    "builder": "lab1",
+    "unit": "builder",
+    "notify_parts": {"kind": "topic", "name": "designer", "repo": "hgl-ai", "issue": 2420},
+    "kind": "custom",
+    "purpose": "iterate",
+    "tests": {"passed": 1, "failed": 0, "skipped": 0}
+  }
+}

@@ -301,6 +301,10 @@
                   "body"
                 ],
                 "description": "The note itself, as the hub holds it."
+              },
+              "matched": {
+                "$ref": "../bridge/doc.bridge.seat.v2.schema.json#/properties/asks/items",
+                "description": "From doc.bridge.seat turn.matched[note.env.id]. Copy only id, kind, ref, ref_kind, turn, head, purpose, platform and arch as recorded. Never expose a retry draft or token. Other deliveries need no match. Before admission and on replay verify the authenticated sender, task and id equal to note.env.about.ask regardless of spelling. Match the original stamped recipient: seat_parts requires identical to_parts, seat requires the same to. A pre-topic control ask may wake only that control's topic for the same task. Keep env.to on the note and the actual topic in request.topic.seat, including on replay. Never substitute one address form for the other. For a build compare the verified active ref to the builder's note.build body.id or the tester's note.test body.build. For a direct test compare ref to the tester's note.test body.id. Check the requested head, purpose and expected reply kind (note.test.v1) before retiring the wait. Only the bridge checks the private plan and source records. Roles checks the supplied note and match against the turn request without hub access. Each requested platform and arch must be present and equal in the summary. An omitted arch imposes no CPU restriction. For note.report verify the helper, body.of equal to kind and body.ask equal to the original evt.roles.asked id. Require exactly the original reference field (debug uses ref_kind, tests uses build) with value ref. Helper completion alone answers nothing."
               }
             },
             "required": [
@@ -308,7 +312,7 @@
               "delivery",
               "note"
             ],
-            "description": "v2 Job.notes: (seq, delivery count, note)."
+            "description": "v2 Job.notes with optional matched. A valid terminal pass or failure retires only the matched id. A mismatch leaves the wait outstanding. Automatic Ready requires a matched build for purpose ready with the requested full head and build ref. Apply the release pass checks in note.test.v1."
           },
           "description": "The notes the turn delivers."
         },
@@ -983,7 +987,7 @@
                     "description": "The message's kind: a role event, a note, or a request that the role may send."
                   },
                   "body": {
-                    "description": "The body, by that kind's contract."
+                    "description": "Check the body against the contract selected by kind before publishing. Only evt.roles.ready selects ready-draft.v1. In landed-distil, note.distil ignores an extra body.branch even when empty."
                   },
                   "about": {
                     "type": "object"
@@ -1007,7 +1011,7 @@
             },
             "handoff": {
               "$ref": "handoff.v1.schema.json",
-              "description": "Added (#2445): the handoff record that the role hands the bridge at the round end, which the bridge writes (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."
+              "description": "Added (#2445): the handoff draft at round end. The bridge completes role.asked and writes the record (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."
             },
             "round_end": {
               "type": "object",

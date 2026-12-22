@@ -1,0 +1,25 @@
+{
+  "seat": {"kind": "topic", "name": "designer", "repo": "demo", "issue": 7},
+  "repo": "demo",
+  "issue": 7,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5",
+      "session": "claude-opus-5-5-[designer-demo#7]"
+    }
+  ],
+  "asks": [
+    {
+      "id": "ask-iterate-topic",
+      "kind": "build",
+      "ref": "20261220-060100-ab0004",
+      "turn": "20261220T055000Z-host-a-designer-demo-7-1-1",
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "purpose": "iterate"
+    }
+  ],
+  "handoff": {"revision": 1, "turn": "20261220T055000Z-host-a-designer-demo-7-1-1"}
+}
