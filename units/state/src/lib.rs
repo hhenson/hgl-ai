@@ -1292,7 +1292,7 @@ pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Run
         .map_err(start_error)?;
     Service::new("state", env!("CARGO_PKG_VERSION"), hub)
         .consume(&schema::events())
-        .ways(&["rebuild"])
+        .ways(command::WAYS)
         .start(Projector(Mutex::new(Some(picture))))
         .await
 }

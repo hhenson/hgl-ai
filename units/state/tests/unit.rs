@@ -6252,3 +6252,135 @@ async fn a_binding_waits_for_what_its_role_does() {
         assert_eq!(state["detail"], detail, "{role}");
     }
 }
+
+fn args(line: &[&str]) -> Vec<String> {
+    line.iter().map(|&arg| arg.into()).collect()
+}
+
+#[tokio::test]
+async fn structured_output_keeps_each_string_whole_and_masks_secrets() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let long = "line \"one\" \\ 'two'\n\t\u{202e}\u{1f600}".repeat(400);
+    let raw = format!("{long}{secret}");
+    let kept = format!("{long}[redacted]");
+    let mut comment = example("evt.forge.comment.v1", "created-with-text");
+    comment["body"]["body"] = json!(raw);
+    apply(&p, &c, comment, 1).await;
+    let mut progress = example("evt.builder.progress.v1", "step-starts");
+    progress["body"]["fields"][1]["value"] = json!(raw);
+    apply(&p, &c, progress, 2).await;
+
+    let shown = command::run(c.hub.as_ref(), &args(&["state", "get", "thread.demo.17"]))
+        .await
+        .unwrap();
+    assert!(shown.value["value"]["comments"][0]["body"] == kept);
+    // The text is the same JSON, with nothing that a terminal would act on.
+    let printed: Value = serde_json::from_str(&shown.text).unwrap();
+    assert!(printed == shown.value["value"]);
+    assert!(!shown.text.contains('\u{202e}') && !shown.text.contains(&secret));
+
+    let status = command::run(c.hub.as_ref(), &args(&["status"]))
+        .await
+        .unwrap();
+    let tasks = status.value["tasks"].as_array().unwrap();
+    assert!(
+        tasks
+            .iter()
+            .any(|task| task["progress"][0]["fields"][1]["value"] == kept)
+    );
+    assert!(!status.text.contains('\u{202e}') && !status.text.contains(&secret));
+}
+
+#[tokio::test]
+async fn an_override_asks_the_service_and_reports_its_one_answer() {
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_USAGE, exit_code_for};
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.override", &["operator"]);
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    apply(
+        &Projector::default(),
+        &c,
+        example("evt.forge.pr.v1", "read"),
+        1,
+    )
+    .await;
+    let operator = bus.connect("operator");
+    let rebuild = [
+        "state",
+        "override",
+        "rebuild",
+        "pr.hgl-ai.2410",
+        "--reason",
+        "a bad row",
+    ];
+    // Without an answer the outcome is unknown, and the id asks again.
+    let line = args(&rebuild);
+    let (lost, ()) = tokio::join!(command::run(&operator, &line), async {
+        clock.advance(chrono::Duration::minutes(5));
+    });
+    let lost = lost.unwrap_err();
+    assert_eq!(exit_code_for(&lost), EXIT_FAIL);
+    let (why, id) = lost
+        .to_string()
+        .split_once("--id ")
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .unwrap();
+    assert!(why.contains("unknown"), "{why}");
+    assert!(hgl_ai_kit::hub::is_id(&id), "{id}");
+
+    let service = hgl_ai_state::start(Arc::new(bus.connect("state")))
+        .await
+        .unwrap();
+    let key = "doc.state.pr.hgl-ai.2410";
+    let row = c.hub.doc_get(key).await.unwrap().unwrap();
+    c.hub
+        .doc_update(key, json!({"corrupt":true}), row.revision)
+        .await
+        .unwrap();
+    let mut again = args(&rebuild);
+    again.extend(args(&["--thread", "owner-1", "--id", "rebuild-1"]));
+    for repeated in [false, true] {
+        let done = command::run(&operator, &again).await.unwrap();
+        assert_eq!(done.value["id"], "rebuild-1");
+        assert_eq!(done.value["state"], "done");
+        assert_eq!(done.value["repeated"] == true, repeated);
+        assert_eq!(get(&c, "pr.hgl-ai.2410").await, row.value);
+    }
+    let missing = ["override", "rebuild", "task.none.1", "--reason", "x"];
+    let refused = command::run(&operator, &args(&missing)).await.unwrap_err();
+    assert_eq!(exit_code_for(&refused), EXIT_FAIL);
+    assert!(refused.to_string().contains("no events for that key"));
+    service.stop().await.unwrap();
+
+    // Nothing below is sent.
+    for (line, code) in [
+        (&["state", "override", "rebuild", "pr.a.1"][..], EXIT_USAGE),
+        (
+            &["state", "override", "merge", "x", "--reason", "y"],
+            EXIT_USAGE,
+        ),
+        (&["state", "override", "skip", "x", "--reason"], EXIT_USAGE),
+        (
+            &[
+                "state",
+                "override",
+                "rebuild",
+                "thread.a.1",
+                "--reason",
+                "y",
+            ],
+            EXIT_FAIL,
+        ),
+    ] {
+        let err = command::run(&operator, &args(line)).await.unwrap_err();
+        assert_eq!(exit_code_for(&err), code, "{line:?}: {err}");
+    }
+    let ways = command::ways(&args(&["state", "override"])).unwrap();
+    assert_eq!(ways.value, json!(["rebuild", "skip", "unskip"]));
+    assert!(command::ways(&again).is_none());
+}

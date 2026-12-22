@@ -1,12 +1,19 @@
 //! v2 hgl-ai/cmd/state.rs Get, hosts and bridge_status. Fleet and task
 //! views read the published documents, so they agree with other readers.
 use super::*;
-use crate::redact::single_line;
+use crate::redact::{escape_json, redact, single_line};
 use anyhow::bail;
 use hgl_ai_kit::{
+    Answer, Draft, Reply, State,
     clock::parse_stamp,
-    command::{Done, Usage},
+    command::{Done, Usage, WithValue},
+    way::{SKIP, UNSKIP},
 };
+
+/// State's own ways. The kit adds its two to every service.
+pub(crate) const WAYS: &[&str] = &["rebuild"];
+const USAGE: &str = "status [REPO#N] | state get KEY | \
+    state override [WAY ITEM --reason REASON [--thread ID] [--id ID]]";
 
 pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<i64>> {
     let Some(doc) = hub.doc_get(name).await? else {
@@ -129,17 +136,106 @@ async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
     Ok(values)
 }
 
+/// `state override` alone lists the ways.
+pub fn ways(args: &[String]) -> Option<Done> {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    matches!(args.as_slice(), ["state", "override"] | ["override"]).then(|| {
+        let ways = [WAYS, &[SKIP, UNSKIP]].concat();
+        Done::new(json!(ways), ways.join("\n"))
+    })
+}
+
+// A way names one document by its key or one message by its id. The key may
+// omit `doc.state.`, as for `state get`.
+fn override_request(args: &[&str]) -> Result<Draft> {
+    let usage = || Usage(USAGE.into());
+    let [way, item, options @ ..] = args else {
+        return Err(usage().into());
+    };
+    if !WAYS.contains(way) && ![SKIP, UNSKIP].contains(way) {
+        return Err(Usage(format!("no way {way:?}; `state override` lists them")).into());
+    }
+    let id = match *way {
+        "rebuild" if !item.starts_with("doc.") => format!("doc.state.{item}"),
+        _ => (*item).to_owned(),
+    };
+    let mut body = json!({"way":way,"item":{"id":id}});
+    let mut request = None;
+    let (options, rest) = options.as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err(usage().into());
+    }
+    for [option, value] in options {
+        let field = match *option {
+            "--reason" => "reason",
+            "--thread" => "thread",
+            "--id" if request.is_none() && hgl_ai_kit::hub::is_id(value) => {
+                request = Some(*value);
+                continue;
+            }
+            _ => return Err(usage().into()),
+        };
+        if body.get(field).is_some() {
+            return Err(usage().into());
+        }
+        body[field] = json!(value);
+    }
+    if text(&body["reason"]).trim().is_empty() {
+        return Err(Usage("an override needs --reason REASON".into()).into());
+    }
+    let ov: Override = serde_json::from_value(body.clone())?;
+    ov.check().map_err(anyhow::Error::msg)?;
+    ensure!(
+        !WAYS.contains(way) || schema::accepts("override.state.v1", &body),
+        "{} is no document that state can rebuild",
+        single_line(&id, 256)
+    );
+    let draft = Draft::new("req.state.override", body);
+    Ok(match request {
+        Some(id) => draft.id(id),
+        None => draft,
+    })
+}
+
+// The hub takes this request from the operator's identity alone.
+async fn send_override(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
+    let until = hub.clock().now() + chrono::Duration::minutes(5);
+    let reply = match hub.request(override_request(args)?, until).await? {
+        Answer::Reply(m) => m.body,
+        // State may still act. Only the same id asks about the same request.
+        Answer::NoAnswer { id } => {
+            return Err(WithValue::new(
+                anyhow::anyhow!("no answer, so the outcome is unknown; ask again with --id {id}"),
+                json!({"id":id}),
+            )
+            .into());
+        }
+    };
+    let (id, answer) = Reply::of(&reply).context("invalid reply")?;
+    if answer.state == State::Refused {
+        let reason = answer.with_reason().reason.unwrap_or_default();
+        let why = format!("refused {id}: {}", single_line(&reason, 1024));
+        return Err(WithValue::new(anyhow::Error::msg(why), reply).into());
+    }
+    let again = if answer.repeated { " before" } else { "" };
+    Ok(Done::new(reply, format!("done{again} {id}")))
+}
+
 pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["state", "get", key] | ["get", key] => {
             let d = get(hub, key).await?;
             let mut shown = d.value.clone();
-            sanitize(&mut shown);
+            mask(&mut shown);
+            let text = escape_json(&serde_json::to_string_pretty(&shown)?);
             Ok(Done::new(
                 json!({"key":key,"revision":d.revision,"value":shown}),
-                serde_json::to_string_pretty(&shown)?,
+                text,
             ))
+        }
+        ["state", "override", rest @ ..] | ["override", rest @ ..] => {
+            send_override(hub, rest).await
         }
         ["status", task] => {
             let (repo, issue) = task.rsplit_once('#').context("expected REPO#N")?;
@@ -225,8 +321,9 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                     );
                     summary["unit"] = unit["unit"].clone();
                     summary["item"] = pick(&record["item"], &["id", "repo", "pr", "head", "at"]);
-                    sanitize(&mut summary);
-                    summary["reason"] = json!(single_line(text(&record["reason"]), 200));
+                    let reason = redact(text(&record["reason"]));
+                    summary["reason"] = json!(reason.chars().take(200).collect::<String>());
+                    mask(&mut summary);
                     overrides.push(summary);
                 }
                 for item in rows(&unit["aside"]) {
@@ -247,25 +344,26 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                 }
             }
             let mut result = json!({"tasks":tasks,"hosts":hosts,"seats":seats,"aside":aside});
-            sanitize(&mut result);
+            mask(&mut result);
             overrides.sort_by_key(|v| v["place"]["seq"].as_u64());
             for r in &overrides {
+                let show = |field: &str| single_line(text(&r[field]), 200);
                 writeln!(
                     lines,
                     "{} override {} {} {} by {} at EVT/{} {}",
-                    text(&r["unit"]),
-                    text(&r["request"]),
-                    text(&r["way"]),
-                    text(&r["outcome"]),
-                    text(&r["by"]),
+                    show("unit"),
+                    show("request"),
+                    show("way"),
+                    show("outcome"),
+                    show("by"),
                     r["place"]["seq"],
-                    text(&r["reason"])
+                    show("reason")
                 )?;
             }
             result["overrides"] = Value::Array(overrides);
             Ok(Done::new(result, lines))
         }
-        _ => Err(Usage("status [REPO#N] | state get KEY".into()).into()),
+        _ => Err(Usage(USAGE.into()).into()),
     }
 }
 // gh/state.rs current_trees and current_implementor. The row already
@@ -280,19 +378,21 @@ fn current_implementor(trees: &[Value]) -> Option<&str> {
         && current.all(|tree| tree["seat"] == first))
     .then_some(first)
 }
-fn sanitize(v: &mut Value) {
+// Structured output keeps each value whole. Only secrets are masked, and
+// JSON has its own escapes. The text for a person goes through single_line.
+fn mask(v: &mut Value) {
     match v {
         Value::Object(m) => {
             for field in m.values_mut() {
-                sanitize(field)
+                mask(field)
             }
         }
         Value::Array(a) => {
             for field in a {
-                sanitize(field)
+                mask(field)
             }
         }
-        Value::String(s) => *s = single_line(s, 4096),
+        Value::String(s) => *s = redact(s),
         _ => {}
     }
 }

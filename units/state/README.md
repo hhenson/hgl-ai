@@ -6,6 +6,12 @@ settings. Read the fleet with `hgl-ai status`, a timeline with
 `hgl-ai status REPO#N`, or a document with `hgl-ai state get KEY`.
 The key may omit `doc.state.`. Use `--json` for structured output.
 Status lists set-aside message IDs and places without their bodies.
+JSON output masks secrets and otherwise keeps every value whole.
+
+`hgl-ai state override rebuild KEY --reason "..." [--thread ID] [--id ID]`
+folds one document again. `skip` and `unskip` take a message ID. Without
+arguments it lists the ways. The hub takes the request from the operator's
+identity alone. If no answer comes, ask again with the printed ID.
 
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.
