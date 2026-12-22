@@ -21,6 +21,8 @@ pub(crate) struct Event {
     pub close_id: Option<u64>,
     /// Only a checked Ready snapshot carries the task and its comparison.
     pub binding: Option<Binding>,
+    /// The issue of the verified binding, on a read of the pull request.
+    pub task: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +85,34 @@ pub enum ReviewVerdict {
     Approved,
     ChangesRequested,
     Commented,
+}
+
+/// The review bot's state at a head (v2's BotState).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Bot {
+    Clean,
+    Findings,
+    Running,
+    Requested,
+    None,
+    Limit,
+}
+
+/// The hosted checks at a head together (v2's Checks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Checks {
+    Pass,
+    Fail,
+    Pending,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckCounts {
+    pub passed: u64,
+    pub total: u64,
 }
 
 /// The identifiers and revisions of a normalized provider observation. Edit text
@@ -152,6 +182,15 @@ pub enum ForgeFact {
     PullRequestClosed {
         closed_at: String,
     },
+    /// The open pull request as it was at its head, whole.
+    PullRequestRead {
+        draft: bool,
+        bot: Bot,
+        unresolved: u64,
+        checks: Checks,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counts: Option<CheckCounts>,
+    },
 }
 
 impl ForgeFact {
@@ -171,6 +210,7 @@ impl ForgeFact {
             push_blocking: None,
             close_id: None,
             binding: None,
+            task: None,
         };
         event.forge.check_event(&event)?;
         Ok(event)
@@ -192,6 +232,7 @@ impl ForgeFact {
             | Self::PullRequestEdited { .. }
             | Self::PullRequestSynchronized { .. }
             | Self::PullRequestMerged { .. }
+            | Self::PullRequestRead { .. }
             | Self::PullRequestClosed { .. } => "pr",
         }
     }
@@ -295,6 +336,11 @@ impl ForgeFact {
             }
             Self::PullRequestClosed { closed_at } => {
                 event.pr.is_some() && canonical_timestamp(closed_at)
+            }
+            Self::PullRequestRead { counts, .. } => {
+                event.pr.is_some()
+                    && event.commit.is_some()
+                    && counts.is_none_or(|c| c.passed <= c.total)
             }
         };
         if !valid {

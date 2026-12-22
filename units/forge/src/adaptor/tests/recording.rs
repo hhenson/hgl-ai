@@ -9,6 +9,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
     let repos = BTreeMap::from([(repo.full(&repo.repo).to_ascii_lowercase(), repo)]);
     Arc::new(Ingress {
         risk: risk::Risk::new(&repos, Figures::default(), None),
+        pulls: pulls::Pulls::new(ReadFigures::default(), None),
         ready: vec![],
         path: "/hook".into(),
         key: Hmac::new_from_slice(b"fixture").unwrap(),

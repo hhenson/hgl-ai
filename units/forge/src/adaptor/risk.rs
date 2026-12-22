@@ -2,7 +2,7 @@
 //! (contracts/forge/doc.forge.risk.v1). One worker makes every attempt: it
 //! writes `refreshing`, reads the forge, and commits what it read at that
 //! revision. The document is current only after that second write.
-use super::{ForgejoForge, Ingress, read::backoff, read::transient_lookup, ready};
+use super::{ForgejoForge, Ingress, figures::Source, read::backoff, read::transient_lookup, ready};
 use crate::{MAX_JSON, invalid};
 use chrono::SecondsFormat;
 use evidence::{Evidence, IssueRef, Seen, Visit};
@@ -198,7 +198,7 @@ impl Drop for Fence<'_> {
 pub(super) struct Risk {
     /// The full name of each configured repository.
     full: BTreeMap<String, String>,
-    figures: figures::Source,
+    figures: Source<Figures>,
     state: Mutex<State>,
     wake: Notify,
     #[cfg(test)]
@@ -248,7 +248,7 @@ impl Risk {
                 .iter()
                 .map(|(full, r)| (r.repo.clone(), full.clone()))
                 .collect(),
-            figures: figures::Source::new(figures, file),
+            figures: Source::new(figures, file, |cfg| cfg.risk.valid()),
             state: Mutex::default(),
             wake: Notify::new(),
             #[cfg(test)]
@@ -256,6 +256,13 @@ impl Risk {
             #[cfg(test)]
             waits: Default::default(),
         }
+    }
+
+    /// The issue of the pull request's binding, which can still be on its way
+    /// to the hub.
+    pub fn task(&self, repo: &str, pr: u64) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        state.bound.get(&(repo.to_owned(), pr)).copied()
     }
 
     fn wake(&self) {

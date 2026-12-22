@@ -14,6 +14,9 @@ Webhook, Ready and review thread slices of #2392. Copied from v2 at
   `crates/gh/src/forge/tests/forgejo.rs` and `gate.rs`
 - `forgejo.rs` closing references, `tier_issue`, `issue_labels` and
   `label_history`, and the owner rule of `crates/gh/src/tier.rs`
+- `forgejo.rs` commit statuses and their summary, `crates/gh/src/bot.rs`
+  and the owner's request of `bot_request.rs`, as `table.rs::pr_info`
+  puts them together
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
@@ -197,6 +200,38 @@ Ready to supply the comparison. The verified sync survives restart
 and later pushes can revisit earlier SHAs normally.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
+
+## Read of the pull request
+
+`pull-request-read` is the only event that says a pull request is no draft
+(#3378). The adaptor publishes it for each open PR at the head that it published
+last, with the issue once the binding is verified:
+- after every opening, push and edit, also if no field changed: a reader drops
+  its read at each of these. So a new or returning head has its own.
+- after any other delivery about the PR, a Ready, the scan at the start and
+  every `every_s`, if a field changed. Forgejo sends no webhook for a commit
+  status, so a change of the hosted checks shows only after that time.
+- once for each explicit `read`.
+
+One worker makes the reads, so the read comes shortly after the event that led to
+it. The reviews, threads, comments and commit statuses are read first. Then,
+under the PR's lock, the PR is read again: if its state, draft flag, head, base
+branch or commit, or revision moved, nothing is published and the read is made
+again. Nothing is guessed. While a part is missing, or the live head has no event
+yet, there is no read. The health check `read` names the PR and the reason, and
+the read is made again after `retry_s`. It is published like the other events, so
+a stop at any point publishes it once.
+
+`unresolved` counts every conversation, also one that does not block. `bot` is by
+the configured login, as in v2. The read begins no attempt at the risk evidence.
+
+```toml
+[forge.read]
+retry_s = 30   # the wait after a read that found no answer
+every_s = 300  # an open PR is read again after this
+```
+
+Both work like those of `[forge.risk]` below. The health check `read` shows them.
 
 ## Risk evidence
 
