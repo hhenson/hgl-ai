@@ -724,7 +724,10 @@ impl Work {
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
                         self.waiting
                             .entry(Wait::Bound(note_address(&b["seat"])))
-                            .or_insert_with(|| ("turn".into(), "assign".into()));
+                            .or_insert_with(|| {
+                                let (on, kind) = first_note(b, self.fixing);
+                                (on.into(), kind.into())
+                            });
                     }
                     "held" => {
                         self.holds.insert(seat);
@@ -1126,7 +1129,11 @@ impl Work {
         if prev["name"] != name || text(&prev["for"]) != on || text(&prev["detail"]) != detail {
             let from = prev["name"].as_str().unwrap_or("QUEUED");
             let mut state = json!({"name":name,"since":e.at,"place":e.msg.place.seq});
-            if name != from || text(&prev["for"]) != on {
+            if prev["name"] == name && text(&prev["for"]) == on {
+                // Only the detail differs: the same wait goes on, and the
+                // timeline has no change to point at.
+                extend(&mut state, pick(prev, &["since", "place"]));
+            } else if name != from || text(&prev["for"]) != on {
                 row["change"] = json!({"from":from,"to":name});
                 if !on.is_empty() {
                     row["change"]["for"] = json!(on);
@@ -1138,7 +1145,7 @@ impl Work {
             if !detail.is_empty() {
                 state["detail"] = json!(detail);
             }
-            let wait = json!({"on":on,"since":e.at});
+            let wait = json!({"on":on,"since":state["since"]});
             if name == "WAITING" {
                 self.row["waits"] = wait;
                 extend(&mut self.row["waits"], pick(&state, &["detail"]));
@@ -1182,6 +1189,21 @@ impl Work {
             out.insert(format!("{key}.{}", self.part + 1), tail);
         }
         out.insert(key, self.first.clone());
+    }
+}
+
+// A binding can arrive before the decision that names its note. The role
+// tells which wait it starts. The decision corrects the detail if it differs.
+fn first_note(b: &Value, fixing: bool) -> (&'static str, &'static str) {
+    match b["seat"]["role"].as_str().unwrap_or(text(&b["role"])) {
+        "review" | "reviewer" => ("review", "review"),
+        s if s.starts_with("review-") => ("review", "review"),
+        "architect" => ("signoff", "signoff"),
+        "debug" | "debugger" => ("turn", "debug"),
+        "test" | "test-writer" => ("turn", "write-tests"),
+        "pin" | "pin-updater" => ("turn", "pin"),
+        _ if fixing => ("turn", "sendback"),
+        _ => ("turn", "assign"),
     }
 }
 

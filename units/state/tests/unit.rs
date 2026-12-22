@@ -6173,3 +6173,82 @@ async fn a_stamped_seat_must_be_the_seat_that_admits_the_note() {
     apply(&p, &c, stamped(turn, seat), 1).await;
     assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
 }
+
+fn bound(role: &str, name: &str) -> Value {
+    let mut v = example("evt.bridge.seat.v1", "bound");
+    v["body"]["seat"]["role"] = json!(role);
+    v["body"]["role"] = json!(name);
+    v
+}
+
+#[tokio::test]
+async fn a_new_detail_keeps_the_start_of_the_same_wait() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let seat = bound("impl", "implementor");
+    apply(&p, &c, seat.clone(), 1).await;
+    let first = get(&c, key).await;
+    assert_eq!(first["state"]["detail"], "assign");
+    // The decision that bound the worker comes later and names its action.
+    let mut sendback = example("evt.coordinator.decision.v2", "v3-assign-binds-a-worker");
+    sendback["env"]["about"] = json!({"repo":"demo","issue":12});
+    sendback["body"]["action"] = json!("sendback");
+    for k in ["number", "host", "account", "model"] {
+        sendback["body"]["binding"][k] = seat["body"]["binding"][k].clone();
+    }
+    sendback["body"]["binding"]["worker"] = seat["body"]["seat"].clone();
+    clock.advance(chrono::Duration::minutes(5));
+    apply(&p, &c, sendback, 2).await;
+    let next = get(&c, key).await;
+    for wait in [&next["state"], &next["waits"]] {
+        assert_eq!(wait["detail"], "sendback");
+        assert_eq!(wait["since"], first["state"]["since"]);
+    }
+    assert_eq!(next["state"]["place"], 1);
+    let rows = get(&c, "timeline.demo.12").await["rows"].clone();
+    assert_eq!(rows[0]["change"]["for"], "turn");
+    assert!(rows[1].get("change").is_none());
+    // Another reason is another wait, from its own event.
+    clock.advance(chrono::Duration::minutes(5));
+    let mut held = example("evt.bridge.seat.v1", "held");
+    held["body"]["seat"] = seat["body"]["seat"].clone();
+    held["body"]["host"] = seat["body"]["host"].clone();
+    apply(&p, &c, held, 3).await;
+    let held = get(&c, key).await;
+    assert_eq!(held["state"]["for"], "hold");
+    assert_eq!(held["state"]["place"], 3);
+    assert_ne!(held["state"]["since"], first["state"]["since"]);
+    assert_eq!(held["waits"]["since"], held["state"]["since"]);
+}
+
+#[tokio::test]
+async fn a_binding_waits_for_what_its_role_does() {
+    for (role, name, on, detail) in [
+        ("impl", "implementor", "turn", "assign"),
+        ("review", "reviewer", "review", "review"),
+        ("review-final", "reviewer", "review", "review"),
+        ("debug", "debugger", "turn", "debug"),
+        ("test", "test-writer", "turn", "write-tests"),
+        ("pin", "pin-updater", "turn", "pin"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut seat = bound(role, name);
+        if role == "pin" {
+            // The pin updater runs no model.
+            for v in ["/body", "/body/binding"] {
+                let fields = seat.pointer_mut(v).unwrap().as_object_mut().unwrap();
+                fields.retain(|k, _| !matches!(k.as_str(), "account" | "model" | "family"));
+            }
+        }
+        apply(&p, &c, seat, 1).await;
+        let state = get(&c, "task.demo.12").await["state"].clone();
+        assert_eq!(state["for"], on, "{role}");
+        assert_eq!(state["detail"], detail, "{role}");
+    }
+}
