@@ -408,7 +408,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   so development builds sharing a version can advertise different readers. For older
   heartbeats the version determines the schema. Unreported versions use the
   2026.12.8 schema. The `flakes` table and step fields `parallel_safe`, `memory_per_job_mib`
-  and `job_budget_mib` first ship in 2026.12.9. Builders parse even default values and
+  and `job_budget_mib` first ship in 2026.12.9. `min_jobs` needs reader schema 9. Builders parse even default values and
   steps for other platforms. Upgrade the named
   builders first. A refused edit prints the saved draft path for correction or import.
   `--allow-old-readers` overrides only this check and prints a warning.
@@ -915,6 +915,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     limits `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
     `RUST_TEST_THREADS` to what fits in free memory and the step limit.
     Set `job_budget_mib` below the limit to leave room for linkers and tests.
+    A grant is fixed at launch and does not grow when other steps end. A step's
+    `min_jobs` replaces the floor of two, so a long step launched on a busy host
+    does not finish alone with two jobs (hgl-ai#3076). The operating system
+    shares the cores while steps compete. Free memory and the job budget still
+    bound the grant, which can then be lower. It needs `memory_per_job_mib` and
+    must fit the job budget. A macOS lane without step profiles keeps its fixed
+    share of the cores. The value is recipe data: change it by recipe revision.
     Smaller explicit environment settings still apply. Unpooled local runs
     honor explicit job budgets. Remote Cargo and libtest keep their defaults,
     with a concrete CMake budget for SDK scripts. The hgl-ai workspace runner

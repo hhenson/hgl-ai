@@ -2910,12 +2910,42 @@ mod tests {
         assert_eq!(next.admit(1, "demo", &step, 1).unwrap().unwrap().jobs, 8);
     }
 
+    /// The reservation follows the granted jobs, and never passes free memory.
+    #[test]
+    fn min_jobs_reserves_what_it_grants_and_stays_inside_free_memory() {
+        let step = step("memory_per_job_mib=512\njob_budget_mib=6144\nmin_jobs=8");
+        for (gib, jobs, reserved) in [(64, 8, 4 << 30), (3, 6, 3 << 30)] {
+            let pool = Host::with_ledger(
+                64 << 30,
+                move || {
+                    Ok(Capacity {
+                        idle_measured: true,
+                        since: None,
+                        bytes: gib << 30,
+                        cores: 0,
+                    })
+                },
+                true,
+                None,
+            );
+            let grant = pool
+                .build()
+                .client(|| {})
+                .admit(0, "demo", &step, 8)
+                .unwrap()
+                .unwrap();
+            assert_eq!(grant.jobs, jobs);
+            assert_eq!(pool.state.lock().unwrap().reserved, reserved);
+        }
+    }
+
     #[test]
     fn profiled_macos_admits_all_eight_compiler_groups_together() {
         use hgl_ai_proto::build::Platform;
         let recipe = crate::driver::compiler_recipe();
         // Hold the largest reservation in each group, including clippy
-        // after fmt. A session charges the whole cap even at three jobs.
+        // after fmt. A session charges the whole cap whatever the job count,
+        // so `min_jobs` cannot push a sibling out of the pool.
         let mut groups = BTreeMap::new();
         for step in recipe.plan(Platform::Macos, None).unwrap() {
             let largest = groups
@@ -2948,7 +2978,9 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap_or_else(|| panic!("{} blocked by sibling reservations", step.name));
-            assert_eq!(permit.jobs, 3, "{}", step.name);
+            // `test` holds eight, so the short steps start with the floor of two.
+            let jobs = step.min_jobs.map_or(2, |n| n as usize);
+            assert_eq!(permit.jobs, jobs, "{}", step.name);
             permits.push(permit);
         }
         assert_eq!(host.state.lock().unwrap().reserved, 152 << 30);

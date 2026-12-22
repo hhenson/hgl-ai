@@ -76,6 +76,36 @@ fn compiler_job_budgets_follow_the_platform() {
     }
 }
 
+/// hgl-ai#3076: the longest step keeps eight jobs on a busy host, and the long
+/// ones beside it four.
+#[test]
+fn the_long_compiler_steps_ask_for_a_fewest_job_count() {
+    let r = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let asked: Vec<_> = r
+        .steps
+        .iter()
+        .filter_map(|s| s.min_jobs.map(|n| (s.name.as_str(), n)))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("test", 8),
+            ("test-full", 8),
+            ("sdk-plain", 4),
+            ("sdk-full", 8),
+            ("sdk-sanitize", 4),
+            ("sdk-sanitize-full", 8),
+            ("core-cases", 4),
+            ("macos-sdk-plain", 4),
+            ("macos-sdk-full", 8),
+            ("macos-core-cases", 4),
+            ("macos-sdk-sanitize", 4),
+            ("macos-sdk-sanitize-full", 8),
+            ("macos-core-cases-sanitize", 4),
+        ]
+    );
+}
+
 fn hgraph() -> Recipe {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgraph.toml");
     Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
