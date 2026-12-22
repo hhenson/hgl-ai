@@ -13,6 +13,7 @@ macro_rules! report {
 }
 
 mod client;
+mod components;
 mod conf;
 mod doctor;
 mod files;
@@ -27,7 +28,6 @@ mod places;
 mod plan;
 mod reader;
 mod requests;
-mod starts;
 pub mod sys;
 mod tty;
 

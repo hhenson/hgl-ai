@@ -2,7 +2,7 @@
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
     client::{Host, Policy, Settings, digest},
-    hub, plan, requests, starts,
+    components, hub, plan, requests,
     sys::{Cmd, RealSystem, System},
 };
 use anyhow::{Context, Result, ensure};
@@ -180,7 +180,7 @@ async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
     let req = js.get_stream("REQ").await?;
     // A disconnected process can leave a pull behind until its expiry.
     let active = |unit: &str| {
-        let cmd = starts::manager(host)
+        let cmd = components::manager(host)
             .arg("is-active")
             .arg(format!("hgl-v3-{unit}.service"))
             .bounded_output(4096);
@@ -188,7 +188,7 @@ async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
             .run(&cmd)
             .is_ok_and(|o| o.ok() && o.stdout.trim() == "active")
     };
-    let mut checks = starts::records(&js, s, active).await?;
+    let mut checks = components::records(&js, s, active).await?;
     checks.extend(service_checks(&req, &client, &layout, &hosts, s, active).await?);
     Ok(checks)
 }
@@ -292,7 +292,7 @@ pub(crate) async fn service_checks(
             let mut result =
                 match service(client, &u.unit, u.per_host.then_some(target.as_str())).await {
                     Ok(mut checks) => {
-                        starts::evidence(&u.unit, &mut checks);
+                        components::evidence(&u.unit, &mut checks);
                         checks
                     }
                     Err(e) if crate::offline(&e) => return Err(e),
@@ -408,7 +408,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         ));
     }
     if !cfg!(target_os = "macos") {
-        checks.extend(starts::components(host, &s));
+        checks.extend(components::components(host, &s));
         match hub_checks(host, &s).await {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {

@@ -191,7 +191,7 @@ async fn first_starts_are_judged_by_the_hubs_own_records() -> Result<()> {
     let (_, js) = plan.keys.admin(&manager.url()).await?;
     let mut s = crate::client::Settings::default();
     let row = async |s: &crate::client::Settings, name: &str, lander: bool| -> Result<_> {
-        let rows = crate::starts::records(&js, s, |unit| lander && unit == "lander").await?;
+        let rows = crate::components::records(&js, s, |unit| lander && unit == "lander").await?;
         Ok(rows
             .into_iter()
             .find(|c| c.name == format!("{name} first start")))

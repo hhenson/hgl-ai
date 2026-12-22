@@ -668,7 +668,7 @@ impl Host {
                     &self.home,
                 )?;
             }
-            crate::starts::admit(&mut settings, name, &input.includes)?;
+            crate::components::admit(&mut settings, name, &input.includes)?;
             if service {
                 ensure!(
                     crate::hub::APPLICATIONS.contains(&name),
