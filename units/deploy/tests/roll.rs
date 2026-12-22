@@ -4018,6 +4018,15 @@ async fn request_signed_roll(
 ) -> hgl_ai_deploy::proto::SignedOrder {
     use hgl_ai_deploy::proto::{Operation, Order};
     let hub = f.hub("deploy");
+    // An order for a landing that deploy has not read yet is refused.
+    hub.doc_watch(SET)
+        .await
+        .unwrap()
+        .filter(|d| std::future::ready(!d.as_ref().unwrap().value["landed"][unit][MAIN].is_null()))
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
     let signed = Order {
         id: "signed-roll".into(),
         operation: Operation {

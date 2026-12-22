@@ -123,8 +123,15 @@ impl Deploy {
         Ok(())
     }
 
-    async fn queue(&self, h: &dyn Hub, m: &Message, roll: Roll) -> Result<()> {
-        let (mut p, rev) = Plan::load(h).await?;
+    // Save the plan that admitted the roll. One read again could have lost
+    // the landing or the build to a prune of another process.
+    async fn queue(
+        &self,
+        h: &dyn Hub,
+        m: &Message,
+        (mut p, rev): (Plan, Revision),
+        roll: Roll,
+    ) -> Result<()> {
         if p.take_request(&m.env.id, utc_stamp(m.env.time), roll)? {
             p.save(h, rev).await?;
         }
@@ -144,8 +151,7 @@ impl Deploy {
             prior: b["prior"].as_str().map(String::from),
             ..Default::default()
         };
-        let (plan, _) = Plan::load(h).await?;
-        let landed = plan.landed.get(&roll.unit).cloned();
+        let (plan, rev) = Plan::load(h).await?;
         if b.get("host").is_some() {
             ensure!(m.env.sender == "deploy", "agent orders require deploy");
             let signed = SignedOrder {
@@ -159,7 +165,7 @@ impl Deploy {
             signed
                 .verify(string(&b["host"]), &self.options.keys)
                 .map_err(anyhow::Error::msg)?;
-            if let Some(f) = plan.flight.filter(|f| f.id() == m.env.id) {
+            if let Some(f) = plan.flight.as_ref().filter(|f| f.id() == m.env.id) {
                 ensure!(
                     f.signed.order == signed.order && f.signed.signature == signed.signature,
                     "wrong order"
@@ -184,12 +190,14 @@ impl Deploy {
         }
         // It would wait for a landing that is not coming.
         ensure!(
-            landed.is_none_or(|versions| versions.contains_key(&roll.version)),
+            plan.landed
+                .get(&roll.unit)
+                .is_some_and(|versions| versions.contains_key(&roll.version)),
             "{} {} has not landed or is no longer kept",
             roll.unit,
             roll.version
         );
-        self.queue(h, m, roll).await
+        self.queue(h, m, (plan, rev), roll).await
     }
 
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
@@ -217,7 +225,7 @@ impl Deploy {
         p.last_round = stamp(h);
         let mut hosts = Map::new();
         let mut unreadable = Vec::new();
-        for (host, record) in proof.hosts(p).await? {
+        for (host, record) in proof.hosts().await? {
             let record = record.ok();
             p.health
                 .observe(&host, record.as_ref(), &p.main, &p.wanted, h.clock().now());
@@ -228,6 +236,8 @@ impl Deploy {
                 None => unreadable.push(host),
             }
         }
+        p.health
+            .retain(|name| hosts.contains_key(name) || unreadable.iter().any(|u| u == name));
         ensure!(
             unreadable.is_empty(),
             "unreadable host reports for {}",
@@ -850,7 +860,7 @@ impl Unit for Deploy {
                         "{bytes} bytes, the hub refuses more than twice {}",
                         prune::WARN_BYTES
                     ),
-                    "repair unreadable host reports, then see Limits in units/deploy/README.md",
+                    "repair unreadable host reports or delete those of retired hosts, then see Limits in units/deploy/README.md",
                 ));
             }
         }
@@ -916,7 +926,7 @@ impl Unit for Deploy {
                 .transpose()?
                 .unwrap_or_default();
             let h = ctx.hub.as_ref();
-            let (p, _) = Plan::load(h).await?;
+            let (p, rev) = Plan::load(h).await?;
             let platforms = p
                 .landed
                 .get(unit)
@@ -962,6 +972,7 @@ impl Unit for Deploy {
             self.queue(
                 h,
                 m,
+                (p, rev),
                 Roll {
                     unit: unit.into(),
                     version: version.into(),

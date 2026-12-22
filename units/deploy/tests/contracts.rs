@@ -149,6 +149,16 @@ async fn every_contract_of_the_service() {
                     body,
                     place: Place::new("EVT", seq),
                 };
+                if id == "req.deploy.roll.v1"
+                    && let (Some(unit), Some(version)) =
+                        (m.body["unit"].as_str(), m.body["version"].as_str())
+                {
+                    let (mut plan, rev) =
+                        hgl_ai_deploy::Plan::load(ctx.hub.as_ref()).await.unwrap();
+                    let landed = plan.landed.entry(unit.into()).or_default();
+                    landed.insert(version.into(), vec!["linux-x86_64".into()]);
+                    plan.save(ctx.hub.as_ref(), rev).await.unwrap();
+                }
                 let accepted = if id == "req.deploy.roll.v1" {
                     deploy.request(&ctx, &m).await.state == State::Accepted
                 } else if id.starts_with("evt.deploy.") || id == "override.deploy.v1" {

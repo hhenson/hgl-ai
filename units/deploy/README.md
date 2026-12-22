@@ -66,20 +66,23 @@ the service, drops from `doc.deploy.set` what no version in use needs. In use
 are the wanted version and the latest landed one, each host's installed and
 prior versions, the target of a waiting roll or the flight, and every version
 that a package in use packs. Those keep their builds, runs, reuse and retry
-links. Beside them the set keeps 8 attempts per version and platform and 8
-displaced runs per build. A roll to any other version is refused.
+links. Beside them the set keeps, per version and platform, the newest 8
+attempts and the newest 8 that passed, and 8 displaced runs per build. A roll
+to any other version, or of a unit with no landing in the set, is refused.
 
 Dropped results leave a fence: a build or run that is unknown and no newer
 than one dropped at its place is ignored. Deploy's own orders carry a
 sequence number, and are valid only as the flight. The agent refuses a
 sequence that it has passed. It keeps a short digest of each finished order
 that has none. A signed order from elsewhere has no age, so its ID stays:
-after 1024 of them use `hgl-ai deploy override roll`. Its ID must not look
-like one of deploy's, a SHA-256 in hex. 64 rolls can wait, and 64 overrides
-more.
+after 1024 of them use `hgl-ai deploy override roll`. Request IDs from before
+this limit also stay, but do not count. A signed order's ID must not look like
+one of deploy's, a SHA-256 in hex. 64 rolls can wait, and 64 overrides more.
 
 Nothing is dropped while a host report is unreadable, as its versions are
-unknown. Health warns with `set-size` or `HOST-size` at half the limit.
+unknown. To retire a host, stop its agent, let its order finish and delete its
+`doc.deploy.host.HOST`. Its versions and health conditions then go too.
+Health warns with `set-size` or `HOST-size` at half the limit.
 
 ## Host boundary
 

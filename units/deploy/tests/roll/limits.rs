@@ -199,10 +199,16 @@ async fn the_kept_prior_version_and_a_packed_input_outlive_their_successors() {
     assert_eq!(report["units"]["tester"]["prior"], NEXT);
 
     // A version that is gone is refused. It must not hold up the others.
-    let gone = json!({"unit":"tester","version":format!("{:040x}", 7)});
+    refuse_roll(&f, "tester", &format!("{:040x}", 7)).await;
+    assert!(f.tick().await.asks.is_empty());
+    running.stop().await.unwrap();
+}
+
+async fn refuse_roll(f: &Fleet, unit: &str, version: &str) {
+    let hub = f.hub("deploy");
     let answer = hub
         .request(
-            Draft::new("req.deploy.roll", gone),
+            Draft::new("req.deploy.roll", json!({"unit":unit,"version":version})),
             hub.clock().now() + chrono::Duration::seconds(30),
         )
         .await
@@ -213,7 +219,43 @@ async fn the_kept_prior_version_and_a_packed_input_outlive_their_successors() {
     let reply = Reply::of(&reply.body).unwrap().1;
     assert_eq!(reply.state, hgl_ai_kit::State::Refused);
     assert!(reply.reason.unwrap().contains("no longer kept"));
-    assert!(f.tick().await.asks.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_roll_of_a_unit_that_never_landed_does_not_hold_up_the_others() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    refuse_roll(&f, "bulider", MAIN).await;
+    let p = f.tick().await;
+    assert!(p.asks.is_empty());
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_whose_report_was_deleted_no_longer_blocks_the_prune() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    f.pin(&["builder"]).await;
+    let hub = f.hub("deploy");
+    let mut other = f.report().await;
+    other["units"]["builder"]["installed"] = json!(NEXT);
+    let rev = hub
+        .doc_create("doc.deploy.host.retired", other)
+        .await
+        .unwrap();
+    let mut history = History::new();
+    history.run(&f, "scheduler", 600).await;
+    assert!(f.tick().await.health.active.contains_key("retired"));
+    history.run(&f, "scheduler", 600).await;
+    hub.doc_delete("doc.deploy.host.retired", rev)
+        .await
+        .unwrap();
+    f.pin(&[]).await;
+    let p = f.tick().await;
+    assert!(size(&set(&f).await) < 16 * 1024);
+    assert_eq!(p.health.active.keys().collect::<Vec<_>>(), ["demo"]);
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
     running.stop().await.unwrap();
 }
 

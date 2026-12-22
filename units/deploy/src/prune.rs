@@ -33,6 +33,9 @@ pub struct Fences {
     // Request ID to its time, and the time of the newest one dropped.
     requests: Map<String, String>,
     requests_before: String,
+    // Requests of every kind that an older service left in `seen`. They stay
+    // there, as nothing tells the signed ones apart, but use up no room.
+    legacy: usize,
 }
 
 fn raise(fences: &mut Map<String, String>, key: &str, id: &str) {
@@ -94,6 +97,9 @@ impl Plan {
                 raise(&mut fences.runs, build, newest);
             }
         }
+        // `own_order` refuses these.
+        self.seen.retain(|id| !own_order(id));
+        fences.legacy = self.seen.len();
         self.fences = Some(fences);
     }
 
@@ -152,7 +158,7 @@ impl Plan {
         ensure!(self.asks.len() < room, "too many rolls are waiting");
         if roll.signed.is_some() {
             ensure!(
-                self.seen.len() < SIGNED,
+                self.seen.len() < SIGNED + fences.legacy,
                 "signed order history is full, use deploy override roll"
             );
             self.seen.insert(id.into());
@@ -352,7 +358,6 @@ impl Proof<'_> {
         }
         p.release_inputs
             .retain(|version, _| live.contains(&("release".into(), version.clone())));
-        p.seen.retain(|id| !own_order(id));
         p.drop_drains(hosts);
         Ok(())
     }
@@ -401,11 +406,10 @@ impl Proof<'_> {
         Ok(())
     }
 
-    pub(crate) async fn hosts(&self, p: &Plan) -> Result<Map<String, Result<Host>>> {
-        let mut names: Set<_> = p.health.active.keys().map(|h| host_key(h)).collect();
-        names.extend(self.hub.doc_keys("doc.deploy.host.").await?);
+    /// Every host with a report. Deleting its report retires a host.
+    pub(crate) async fn hosts(&self) -> Result<Map<String, Result<Host>>> {
         let mut hosts = Map::new();
-        for key in names {
+        for key in self.hub.doc_keys("doc.deploy.host.").await? {
             let host = key
                 .strip_prefix("doc.deploy.host.")
                 .context("invalid host key")?;
@@ -417,7 +421,7 @@ impl Proof<'_> {
     /// Between ticks: at the start, and once the set is large.
     pub(crate) async fn reduce(&self, p: &mut Plan) -> Result<()> {
         let hosts = self
-            .hosts(p)
+            .hosts()
             .await?
             .into_iter()
             .map(|(name, host)| {
@@ -552,6 +556,44 @@ mod tests {
             !p.take_request("r6", time(6), roll()).unwrap() && p.asks.is_empty(),
             "a request in the history is taken once"
         );
+    }
+
+    #[test]
+    fn requests_of_an_older_service_leave_room_for_signed_orders() {
+        let order = SignedOrder {
+            order: proto::Order {
+                id: "signed".into(),
+                operation: Operation {
+                    host: "demo".into(),
+                    unit: "builder".into(),
+                    prior: "1".repeat(40),
+                    version: "2".repeat(40),
+                    build: "20261218-161000-2b3c4d".into(),
+                },
+            },
+            signer: String::new(),
+            signature: String::new(),
+        };
+        let signed = || Roll {
+            signed: Some(order.clone()),
+            ..roll()
+        };
+        let time = || "20261218T000001Z".to_owned();
+        let mut p = Plan {
+            seen: (0..SIGNED + 5).map(|n| format!("old{n}")).collect(),
+            ..Default::default()
+        };
+        p.seen.insert(digest("an order of its own"));
+        p.fence_legacy();
+        assert_eq!(p.seen.len(), SIGNED + 5);
+        let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
+        for n in 0..SIGNED {
+            assert!(p.take_request(&format!("s{n}"), time(), signed()).unwrap());
+            p.asks.clear();
+        }
+        assert!(p.take_request("more", time(), signed()).is_err());
+        assert!(!p.take_request("old0", time(), roll()).unwrap());
+        assert!(!p.take_request("s0", time(), signed()).unwrap());
     }
 
     #[test]
