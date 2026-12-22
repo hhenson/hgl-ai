@@ -13,6 +13,7 @@
 # The compiler step caches the built hgl binary, HGRAPH_TAG, and
 # unsupported_cases.toml by pinned SHA under $XDG_CACHE_HOME/hgl-ai/hgl_core
 # (with flock) and verifies the matching SDK under $HGL_SDK_HGRAPH_SDKS.
+# Cold builds and macOS builds keep it in the build directory instead (#715).
 # Doc-only changes to spec/ run rule-heads and conformance-map. Root README or
 # explanations/ skip all steps.
 repo = "hgl_core"
@@ -139,7 +140,9 @@ git_local() {
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always "$@"
 }
 PIN=$(git_local --git-dir="$HGL_AI_GIT_COMPILER" rev-parse HEAD)
-if [ "${HGL_AI_BUILD_COLD:-0}" = 1 ]; then
+# macOS Seatbelt gives each step its own HOME and removes it when the step
+# ends, so there the later steps can only read hgl from the build directory.
+if [ "${HGL_AI_BUILD_COLD:-0}" = 1 ] || [ "$(uname -s)" = Darwin ]; then
   cache="$HGL_AI_BUILD_DIR/compiler-cache"
 else
   cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core"
@@ -217,7 +220,7 @@ env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
 [ -f "$env_file" ] || { echo "core-bodies: $env_file missing" >&2; exit 1; }
 hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
 [ -x "$hgl" ] || { echo "core-bodies: missing hgl at $hgl" >&2; exit 1; }
-python3 -B scripts/check_core_bodies.py --hgl "$hgl"
+python3 -B scripts/check_core_bodies.py --hgl "$hgl" --check-switch-eq
 '''
 platforms = ["linux"]
 paths = ["hgl/**", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
