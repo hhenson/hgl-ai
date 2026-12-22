@@ -99,3 +99,39 @@ async fn a_newer_unknown_run_is_retried_instead_of_an_older_dispatch() {
     assert_eq!(p.runs[BUILD], next);
     running.stop().await.unwrap();
 }
+
+/// hgl-ai#3507: a builder that starts after the upgrade replaces the passes from
+/// before the commit stamp. A roll that has already chosen one gives it up.
+#[tokio::test(start_paused = true)]
+async fn a_pending_roll_leaves_a_build_that_the_upgraded_builder_replaced() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    let (mut build, run) = fresh_pair(&f).await;
+    let key = format!("doc.builder.build.{BUILD}");
+    let builder = f.hub("builder");
+    let mut old = builder.doc_get(&key).await.unwrap().unwrap();
+    // No override asked for it.
+    old.value["replaced"] = json!({"by":FRESH_BUILD});
+    f.check("doc.builder.build.v2", &old.value);
+    builder
+        .doc_update(&key, old.value, old.revision)
+        .await
+        .unwrap();
+    let local = Fake::new(false);
+    f.apply(&p, &local).await.unwrap();
+    assert!(!local.calls.lock().unwrap().contains(&"install"));
+    assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+    assert!(f.tick().await.flight.is_none());
+
+    // The new build is the one that the builder started by itself.
+    build["stamp"] = json!(MAIN);
+    f.result(build).await;
+    f.result(run).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().build, FRESH_BUILD);
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], FRESH_BUILD);
+    running.stop().await.unwrap();
+}
