@@ -26,6 +26,8 @@ mod hand_over;
 mod inputs;
 #[path = "roll/limits.rs"]
 mod limits;
+#[path = "roll/platforms.rs"]
+mod platforms;
 #[path = "roll/replay.rs"]
 mod replay;
 #[path = "roll/requests.rs"]

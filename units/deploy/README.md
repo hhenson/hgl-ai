@@ -75,9 +75,11 @@ never changes a signed order's build. A replacement needs its own proof.
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
-marked artifact, give `--build BUILD` for each platform. An override can
+marked artifact, give `--build BUILD` for each platform on which a host runs
+the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
-and the version's installation manifest.
+and the version's installation manifest. An override ends when a host joins
+on a platform that it has no build for.
 
 ## Limits
 

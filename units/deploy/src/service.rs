@@ -488,7 +488,7 @@ impl Deploy {
                 }
                 let target = builds
                     .get(&host.platform)
-                    .context("missing platform build")?;
+                    .with_context(|| format!("no build named for {}", host.platform))?;
                 let (build, a) = p.artifact(&unit, &version, &host.platform, Some(target))?;
                 if r.build == build && r.installed.as_ref() == Some(&version) {
                     continue;
@@ -967,28 +967,48 @@ impl Unit for Deploy {
             if unit == "release" {
                 proof.recover_inputs(&mut p, version).await?;
             }
-            let platforms = p
+            let landed = p
                 .landed
                 .get(unit)
                 .and_then(|m| m.get(version))
                 .context("not landed")?;
-            ensure!(
-                builds.is_empty()
-                    || builds.keys().collect::<Set<_>>() == platforms.iter().collect(),
-                "name one build for each platform"
-            );
+            // The gate can prove platforms where no host runs the unit. Only
+            // the hosts' own platforms need a build.
+            let mut targets = Set::new();
+            for key in h.doc_keys("doc.deploy.host.").await? {
+                let host = proof.host(&key).await?;
+                if host.units.contains_key(unit) {
+                    proof.target_manifest(&p, unit, version, &host.platform)?;
+                    targets.insert(host.platform);
+                }
+            }
+            ensure!(!targets.is_empty(), "no host runs {unit}");
+            if !builds.is_empty() {
+                let unnamed: Vec<_> = targets
+                    .iter()
+                    .filter(|platform| !builds.contains_key(*platform))
+                    .cloned()
+                    .collect();
+                ensure!(
+                    unnamed.is_empty(),
+                    "name a build for {}",
+                    unnamed.join(", ")
+                );
+                // A build named for another platform is checked, too.
+                for platform in builds.keys() {
+                    ensure!(
+                        landed.contains(platform),
+                        "{unit} {version} not landed on {platform}"
+                    );
+                    targets.insert(platform.clone());
+                }
+            }
             let mut selected = Map::new();
             let mut skipped = vec![
                 "contract order".to_string(),
                 "pin and previous failure checks".into(),
             ];
-            for key in h.doc_keys("doc.deploy.host.").await? {
-                let host = proof.host(&key).await?;
-                if host.units.contains_key(unit) {
-                    proof.target_manifest(&p, unit, version, &host.platform)?;
-                }
-            }
-            for platform in platforms {
+            for platform in &targets {
                 let (id, a) = p.artifact(unit, version, platform, builds.get(platform))?;
                 proof
                     .build(

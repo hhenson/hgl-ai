@@ -248,6 +248,16 @@ impl Plan {
                 .is_some_and(|versions| versions.contains_key(&r.version));
             if !landed {
                 ended.push((id.clone(), format!("{} has not landed", r.version)));
+            } else if r.force.is_some()
+                && let Some(host) = hosts.values().find(|host| {
+                    host.units.contains_key(&r.unit) && !r.builds.contains_key(&host.platform)
+                })
+            {
+                // The host came after the operator chose the builds.
+                ended.push((
+                    id.clone(),
+                    format!("it names no build for the host on {}", host.platform),
+                ));
             } else if let Some(since) = hgl_ai_kit::clock::parse_stamp(&r.since) {
                 if limit.is_some_and(|limit| now - since > limit) {
                     let stalled = self.stalled.get(&r.unit).or(self.blocked.as_ref());
