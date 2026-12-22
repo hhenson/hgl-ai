@@ -298,6 +298,7 @@ admin_token = "/srv/forge/admin.token" # an administrator's, 0600, the forge use
 adaptor = "v3-forge"                # the default: the adaptor's user
 
 [program.lander]                    # as for `install stage`
+includes = ["hgl-ai#2410/evt-made"] # once verified, see "First start beside v2"
 path = "/reviewed/hgl-ai-lander"
 sha256 = "..."
 manifest = "/reviewed/lander/unit.toml"
@@ -335,8 +336,9 @@ service = "forgejo.service"         # the default
   of that list expects its lander alone and reports the difference, and its
   `forge provision` takes the name away again.
 - **Limits.** Forgejo on SQLite only. The lander is not started if the hub no longer
-  holds its first event (14 days, #2426). The lander records when `EVT` was made;
-  this command cannot check that yet (#3270).
+  holds its first event (14 days, #2426). That the
+  lander records when `EVT` was made is stated in `includes`, not checked. Step 4
+  refuses a lander without it.
 
 ## Host changes
 
