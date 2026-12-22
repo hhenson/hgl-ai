@@ -187,6 +187,10 @@ pub struct Roll {
     // An order of this request has moved a host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
+    // The place of a signed order's build that was unknown, and that no
+    // fence refused, when the order was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaits: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Closed {

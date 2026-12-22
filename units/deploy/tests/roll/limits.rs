@@ -108,6 +108,16 @@ async fn more_builds(f: &Fleet, count: usize) {
     }
 }
 
+async fn ask_roll(f: &Fleet) -> Reply {
+    let hub = f.hub("deploy");
+    let draft = Draft::new("req.deploy.roll", json!({"unit":"builder","version":MAIN}));
+    let until = hub.clock().now() + chrono::Duration::seconds(30);
+    let hgl_ai_kit::Answer::Reply(reply) = hub.request(draft, until).await.unwrap() else {
+        panic!()
+    };
+    Reply::of(&reply.body).unwrap().1
+}
+
 async fn checks(f: &Fleet) -> Vec<hgl_ai_kit::Check> {
     let key = Credential::generate("signer").unwrap();
     let mut keys = f.opts.keys.clone();
@@ -654,22 +664,61 @@ async fn a_start_keeps_a_pending_attempt_that_only_an_older_set_names() {
     }
 }
 
+async fn remove_report(f: &Fleet) -> Value {
+    let hub = f.hub("deploy");
+    let report = hub.doc_get(HOST).await.unwrap().unwrap();
+    hub.doc_delete(HOST, report.revision).await.unwrap();
+    report.value
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_signed_order_for_a_dropped_build_does_not_hold_up_the_others() {
+    for reported in [true, false] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        f.seed().await;
+        f.pin(&["builder", "deploy"]).await;
+        let old = f.work("builder", "build", BUILD).await;
+        more_builds(&f, 8).await;
+        let p = f.tick().await;
+        assert!(p.builds.len() == 9 && !p.builds.contains_key(BUILD));
+        let report = match reported {
+            true => None,
+            false => Some(remove_report(&f).await),
+        };
+        let (_, reply) = signed_roll(&f, &key, "builder", BUILD).await;
+        assert_eq!(reply.state, hgl_ai_kit::State::Refused);
+        let why = reply.reason.unwrap();
+        assert!(
+            why.contains(BUILD) && why.contains("no longer kept"),
+            "{why}"
+        );
+        if let Some(report) = report {
+            f.hub("deploy").doc_create(HOST, report).await.unwrap();
+        }
+        let mut old = old;
+        old.as_object_mut().unwrap().remove("asked");
+        f.publish("builder", "built", old).await;
+        f.pin(&["builder"]).await;
+        let p = f.tick().await;
+        assert!(p.asks.is_empty() && !p.builds.contains_key(BUILD));
+        assert_eq!(p.flight.as_ref().unwrap().op().build, DEPLOY_BUILD);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_without_a_place_goes_once_a_fence_covers_its_build() {
     let key = Credential::generate("signer").unwrap();
     let (f, running) = signed_memory(&key).await;
     f.seed().await;
     f.pin(&["builder", "deploy"]).await;
-    more_builds(&f, 8).await;
-    let p = f.tick().await;
-    assert!(p.builds.len() == 9 && !p.builds.contains_key(BUILD));
-    let (_, reply) = signed_roll(&f, &key, "builder", BUILD).await;
-    assert_eq!(reply.state, hgl_ai_kit::State::Refused);
-    let why = reply.reason.unwrap();
-    assert!(
-        why.contains(BUILD) && why.contains("no longer kept"),
-        "{why}"
-    );
+    f.tick().await;
+    let report = remove_report(&f).await;
+    request_signed_roll(&f, &key, "builder", "20261218-175900-abcdef").await;
+    more_builds(&f, 12).await;
+    assert_eq!(f.tick().await.asks.len(), 1);
+    f.hub("deploy").doc_create(HOST, report).await.unwrap();
     f.pin(&["builder"]).await;
     let p = f.tick().await;
     assert!(p.asks.is_empty());
@@ -717,17 +766,8 @@ async fn a_running_service_takes_new_limits_and_keeps_the_last_good_ones() {
     write_limits(&f, "attempts = 3\nasks = 1\noverrides = 1");
     assert_eq!(f.tick().await.builds.len(), 3);
     assert!(shown(hgl_ai_kit::Level::Ok).await.contains("attempts 3"));
-    let hub = f.hub("deploy");
-    let ask = async || {
-        let draft = Draft::new("req.deploy.roll", json!({"unit":"builder","version":MAIN}));
-        let until = hub.clock().now() + chrono::Duration::seconds(30);
-        let hgl_ai_kit::Answer::Reply(reply) = hub.request(draft, until).await.unwrap() else {
-            panic!()
-        };
-        Reply::of(&reply.body).unwrap().1
-    };
-    assert_eq!(ask().await.state, hgl_ai_kit::State::Accepted);
-    let why = ask().await.reason.unwrap();
+    assert_eq!(ask_roll(&f).await.state, hgl_ai_kit::State::Accepted);
+    let why = ask_roll(&f).await.reason.unwrap();
     assert!(why.contains("limit asks is 1"), "{why}");
 
     // Each figure is fine, but not beside the others.
@@ -746,6 +786,53 @@ async fn a_running_service_takes_new_limits_and_keeps_the_last_good_ones() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refused_request_keeps_the_limit_that_refused_it() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    f.pin(&["builder"]).await;
+    f.tick().await;
+    assert_eq!(ask_roll(&f).await.state, hgl_ai_kit::State::Accepted);
+    let asks = set(&f).await["asks"].clone();
+    // No event comes between these requests.
+    write_limits(&f, "asks = 1");
+    let why = ask_roll(&f).await.reason.unwrap();
+    assert!(why.contains("limit asks is 1"), "{why}");
+    assert_eq!(set(&f).await["limits"]["asks"], 1);
+    write_limits(&f, "asks = 0");
+    let why = ask_roll(&f).await.reason.unwrap();
+    assert!(why.contains("limit asks is 1"), "{why}");
+    let now = set(&f).await;
+    assert_eq!(now["limits"]["asks"], 1);
+    let refused = now["limits"]["refused"].as_str().unwrap();
+    assert!(refused.contains("asks must be at least 1"), "{refused}");
+    assert_eq!(now["asks"], asks);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_keeps_changed_limits_also_when_it_cannot_prune() {
+    for readable in [true, false] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        f.seed_builder().await;
+        f.pin(&["builder"]).await;
+        f.tick().await;
+        running.stop().await.unwrap();
+        if !readable {
+            let hub = f.hub("deploy");
+            let report = hub.doc_get(HOST).await.unwrap().unwrap();
+            hub.doc_update(HOST, json!({"units":1}), report.revision)
+                .await
+                .unwrap();
+        }
+        write_limits(&f, "attempts = 5");
+        let running = start(&f, &key).await;
+        assert_eq!(set(&f).await["limits"]["attempts"], 5, "{readable}");
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_changed_limit_retires_finished_orders_of_a_small_report() {
     let (f, running) = memory().await;
     write_limits(&f, "retire = 0.0002\nrest = 0.0001");
@@ -754,7 +841,10 @@ async fn a_changed_limit_retires_finished_orders_of_a_small_report() {
     let journal = &report["units"]["builder"]["journal"];
     let old = first.flight.as_ref().unwrap();
     assert!(journal["results"].get(old.id()).is_none(), "{journal}");
+    // This order fails before the agent saves its report.
+    write_limits(&f, "restarts = 5");
     refuse_copy(&f, &first).await;
+    assert_eq!(f.report().await["limits"]["restarts"], 5);
     running.stop().await.unwrap();
 }
 

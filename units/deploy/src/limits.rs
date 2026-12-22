@@ -156,8 +156,11 @@ impl std::ops::Deref for InForce {
     }
 }
 impl InForce {
-    /// Take the file's figures, or keep the last good ones.
-    pub(crate) fn refresh(&mut self, file: Option<&Path>) {
+    /// Take the file's figures, or keep the last good ones. True means that
+    /// the document no longer shows what is in force.
+    #[must_use]
+    pub(crate) fn refresh(&mut self, file: Option<&Path>) -> bool {
+        let before = self.clone();
         match file.map_or_else(|| Ok(Limits::default()), Limits::read) {
             Ok(values) => {
                 if values != self.values {
@@ -180,6 +183,7 @@ impl InForce {
                 self.refused = Some(why);
             }
         }
+        *self != before
     }
 }
 
@@ -238,7 +242,7 @@ mod tests {
         let write = |text: &str| std::fs::write(&path, text).unwrap();
         let mut limits = InForce::default();
         write("[deploy]\nhost = 'demo'\nlimits = { asks = 3 }\n");
-        limits.refresh(Some(&path));
+        assert!(limits.refresh(Some(&path)) && !limits.refresh(Some(&path)));
         assert_eq!((limits.asks, &limits.refused), (3, &None));
         for (text, why) in [
             ("", "missing field `host`"),
@@ -251,20 +255,20 @@ mod tests {
             write(text);
             // As after a restart: only the document is left.
             limits = serde_json::from_value(json!(limits)).unwrap();
-            limits.refresh(Some(&path));
+            assert!(limits.refresh(Some(&path)) && !limits.refresh(Some(&path)));
             assert_eq!(limits.asks, 3);
             let refused = limits.refused.as_ref().unwrap();
             assert!(refused.contains(why), "{refused}");
             assert!(!refused.contains("secret") && !refused.contains("host.toml"));
         }
         std::fs::remove_file(&path).unwrap();
-        limits.refresh(Some(&path));
+        assert!(limits.refresh(Some(&path)));
         assert!(limits.refused.as_ref().unwrap().contains("cannot read"));
         limits.values.asks = 0;
-        limits.refresh(Some(&path));
+        assert!(limits.refresh(Some(&path)));
         assert_eq!(limits.values, Limits::default());
         write("[deploy]\nhost = 'demo'\n");
-        limits.refresh(Some(&path));
+        assert!(limits.refresh(Some(&path)));
         assert_eq!(limits, InForce::default());
     }
 }

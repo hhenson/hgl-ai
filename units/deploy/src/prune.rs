@@ -128,36 +128,90 @@ impl Plan {
     }
 
     /// The newest build dropped at a place, if an unknown one is no newer.
-    pub(crate) fn build_fence(
-        &self,
-        id: &str,
-        unit: &str,
-        version: &str,
-        platform: &str,
-    ) -> Option<&str> {
-        if self.builds.contains_key(id)
-            || self.unbuilt.contains_key(id)
-            || self.build_dispatches.contains_key(id)
-        {
+    fn build_fence(&self, id: &str, place: &str) -> Option<&str> {
+        if self.known_build(id) {
             return None;
         }
-        let fences = &self.fences.as_ref()?.builds;
-        let fence = fences.get(&place(unit, version, platform))?;
+        let fence = self.fences.as_ref()?.builds.get(place)?;
         (id <= fence.as_str()).then_some(fence)
+    }
+
+    fn known_build(&self, id: &str) -> bool {
+        self.builds.contains_key(id)
+            || self.unbuilt.contains_key(id)
+            || self.build_dispatches.contains_key(id)
+    }
+
+    /// The place where a signed order awaits its build, or None if the build
+    /// is known or the target has no report. Refuse a build that a fence
+    /// covers. Without a report, that is a fence of any platform.
+    pub(crate) fn awaits(&self, op: &Operation, target: Option<&Host>) -> Result<Option<String>> {
+        if self.known_build(&op.build) {
+            return Ok(None);
+        }
+        let at = target
+            .filter(|host| !host.platform.is_empty())
+            .map(|host| place(&op.unit, &op.version, &host.platform));
+        let fence = match &at {
+            Some(at) => self.build_fence(&op.build, at),
+            None => {
+                let version = place(&op.unit, &op.version, "");
+                let fences = self.fences.iter().flat_map(|f| f.builds.keys());
+                fences
+                    .filter(|at| at.starts_with(&version))
+                    .find_map(|at| self.build_fence(&op.build, at))
+            }
+        };
+        if let Some(fence) = fence {
+            bail!(
+                "build {} is no longer kept, {fence} was dropped after it",
+                op.build
+            );
+        }
+        Ok(at)
+    }
+
+    // A target can report only after its order was taken. Fix the place of
+    // the build before a fence can pass it. If one has, the build is ignored
+    // when it comes, and the order would hold up every other roll.
+    fn settle_pins(&mut self, hosts: &Map<String, Host>, at: &str) {
+        let mut settled = Vec::new();
+        for (id, roll) in &self.asks {
+            if let Some(signed) = &roll.signed
+                && roll.awaits.is_none()
+                && let Some(host) = hosts.get(&signed.order.operation.host)
+            {
+                settled.push((id.clone(), self.awaits(&signed.order.operation, Some(host))));
+            }
+        }
+        for (id, place) in settled {
+            match place {
+                Ok(place) => {
+                    if let Some(roll) = self.asks.get_mut(&id) {
+                        roll.awaits = place;
+                    }
+                }
+                Err(e) => self.close(&id, &e.to_string(), at),
+            }
+        }
     }
 
     /// An unknown build that is no newer than one dropped at its place. Its
     /// event is ignored, so say why: the unit only shows that it waits.
     pub(crate) fn late_build(&self, id: &str, b: &Value) -> bool {
-        // The order that pins it was taken before the fence passed it.
-        if self.pinned_build(id) {
-            return false;
-        }
-        let a = Artifact::from_summary(b, 0);
-        let Some(fence) = self.build_fence(id, &a.unit, &a.version, &a.platform) else {
+        let place = place_of(&Artifact::from_summary(b, 0));
+        let Some(fence) = self.build_fence(id, &place) else {
             return false;
         };
-        let place = place(&a.unit, &a.version, &a.platform);
+        // An order awaits it here since before the fence passed it.
+        if self.asks.values().any(|r| {
+            r.awaits.as_ref() == Some(&place)
+                && r.signed
+                    .as_ref()
+                    .is_some_and(|s| s.order.operation.build == id)
+        }) {
+            return false;
+        }
         tracing::warn!(build = %id, %fence, %place, "ignored a build no newer than a dropped one");
         true
     }
@@ -527,6 +581,7 @@ impl Proof<'_> {
     /// Drop landings and results that no version in use needs. The caller
     /// has read every host: a version is in use while any host reports it.
     pub(crate) async fn prune(&self, p: &mut Plan, hosts: &Map<String, Host>) -> Result<()> {
+        p.settle_pins(hosts, &stamp(self.hub));
         let mut live = p.live_versions(hosts);
         let packages = p.builds.iter().filter(|(_, a)| {
             a.unit == "release" && live.contains(&(a.unit.clone(), a.version.clone()))
@@ -1052,6 +1107,59 @@ mod tests {
             .insert(pinned.into(), "20261218-161001-2b3c4d".into());
         assert!(p.take_request("more", time(), time(), roll()).unwrap());
         assert!(!p.asks.contains_key("r0"));
+    }
+
+    #[test]
+    fn an_awaited_build_passes_a_fence_only_at_the_place_that_was_checked() {
+        let version = "2".repeat(40);
+        let id = |n: u32| format!("20261218-1610{n:02}-2b3c4d");
+        let at = |platform: &str| place("builder", &version, platform);
+        let op = |n: u32| Operation {
+            host: "demo".into(),
+            unit: "builder".into(),
+            prior: "1".repeat(40),
+            version: version.clone(),
+            build: id(n),
+        };
+        let host = |platform: &str| Host {
+            platform: platform.into(),
+            ..Default::default()
+        };
+        let mut p = plan();
+        let fence = |p: &mut Plan, platform: &str, n: u32| {
+            raise(
+                &mut p.fences.as_mut().unwrap().builds,
+                &at(platform),
+                &id(n),
+            );
+        };
+        fence(&mut p, "macos-arm64", 5);
+        let linux = host("linux-x86_64");
+        assert_eq!(
+            p.awaits(&op(3), Some(&linux)).unwrap(),
+            Some(at("linux-x86_64"))
+        );
+        // Any place may be the build's while the target has no platform.
+        for target in [None, Some(&host(""))] {
+            assert!(p.awaits(&op(3), target).is_err());
+            assert_eq!(p.awaits(&op(6), target).unwrap(), None);
+        }
+        let mut waiting = roll();
+        waiting.awaits = p.awaits(&op(3), Some(&linux)).unwrap();
+        waiting.signed = Some(SignedOrder {
+            order: Order {
+                id: "signed".into(),
+                operation: op(3),
+            },
+            signer: String::new(),
+            signature: String::new(),
+        });
+        p.asks.insert("signed".into(), waiting);
+        fence(&mut p, "linux-x86_64", 9);
+        let event = |platform: &str, arch: &str| json!({"unit":"builder","version":version,"platform":platform,"arch":arch});
+        assert!(!p.late_build(&id(3), &event("linux", "x86_64")));
+        assert!(p.late_build(&id(3), &event("macos", "aarch64")));
+        assert!(p.late_build(&id(4), &event("linux", "x86_64")));
     }
 
     #[test]

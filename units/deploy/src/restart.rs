@@ -109,7 +109,6 @@ pub async fn step(
     p: &Plan,
     options: &Options,
 ) -> Result<Option<PathBuf>> {
-    host.limits.refresh(options.file.as_deref());
     let rules = h.doc_get(RULES).await?.context("missing rules")?;
     let ids = holds(&rules.value, &options.host)?;
     let answers = p.drains.get(&options.host);
