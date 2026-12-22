@@ -4,7 +4,11 @@ use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
 use axum::http::StatusCode;
 use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Reply, Unit, WayOutcome};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::Notify;
 
 pub(super) struct Reader(pub(super) Arc<Ingress>);
 
@@ -77,7 +81,64 @@ pub(super) async fn backoff(hub: &dyn Hub) {
         .await;
 }
 
+/// Items to read again, each at most once. An entry stays from the time
+/// it is asked for until its read begins, so a change on the forge after
+/// that always leaves another. The value tells whether a refresh has it.
+#[derive(Default)]
+pub(super) struct Deferred {
+    items: Mutex<BTreeMap<(String, u64), bool>>,
+    wake: Notify,
+}
+
+impl Deferred {
+    pub(super) fn items(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, u64), bool>> {
+        self.items
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn take(&self) -> Option<(String, u64)> {
+        let mut items = self.items();
+        let (item, taken) = items.iter_mut().find(|(_, taken)| !**taken)?;
+        *taken = true;
+        Some(item.clone())
+    }
+
+    async fn next(&self) -> (String, u64) {
+        loop {
+            if let Some(item) = self.take() {
+                return item;
+            }
+            self.wake.notified().await;
+        }
+    }
+}
+
 impl Ingress {
+    pub(super) fn defer(&self, repo: &ForgejoForge, number: u64) {
+        self.deferred
+            .items()
+            .entry((repo.repo.clone(), number))
+            .or_insert(false);
+        self.deferred.wake.notify_one();
+    }
+
+    /// Refresh each deferred item, independently of the others.
+    pub(super) async fn refreshes(&self) {
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let mut running = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                (name, number) = self.deferred.next() => {
+                    if let Some(repo) = self.repos.values().find(|r| r.repo == name) {
+                        running.push(self.refresh(repo, number));
+                    }
+                }
+                Some(()) = running.next() => (),
+            }
+        }
+    }
+
     // Use the caller's hub (fenced for unskip) for every attempt.
     // Only hold the shared PR stripe while inspecting or advancing the
     // batch. A concurrent webhook must be able to see the locked cursor.
@@ -101,6 +162,7 @@ impl Ingress {
 
     pub(super) async fn reconcile(&self) -> Result<Vec<(&ForgejoForge, u64)>> {
         let mut deferred = Vec::new();
+        let mut gone = BTreeSet::new();
         let hub = self.hub.as_ref();
         for key in hub
             .doc_keys(record::PENDING)
@@ -115,6 +177,9 @@ impl Ingress {
                 Err(_) => return Err(invalid("could not replay pending forge records")),
             }
         }
+        let tracked = record::tracked(hub)
+            .await
+            .map_err(|_| invalid("could not list tracked forge records"))?;
         for repo in self.repos.values() {
             let api = repo.repo_api(&repo.repo)?;
             // The issue endpoint includes pulls. Only take numbers from the list.
@@ -132,13 +197,40 @@ impl Ingress {
                     result => break result?,
                 }
             };
-            for item in rows {
-                let number = item["number"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| invalid("invalid open issue number"))?;
-                if item["pull_request"].is_object() {
+            let listed = rows
+                .iter()
+                .map(|item| item["number"].as_u64().filter(|n| *n > 0))
+                .collect::<Option<BTreeSet<_>>>()
+                .ok_or_else(|| invalid("invalid open issue number"))?;
+            for item in &rows {
+                if item["pull_request"].is_object()
+                    && let Some(number) = item["number"].as_u64()
+                {
                     self.risk.found_open(&repo.repo, number);
+                }
+            }
+            let mut missed = tracked
+                .iter()
+                .filter(|(name, _)| *name == repo.repo)
+                .map(|(_, number)| *number)
+                .collect::<BTreeSet<_>>();
+            missed.extend(self.unpublished_bindings(hub, repo).await?);
+            missed.retain(|number| !listed.contains(number));
+            for number in &missed {
+                // A deleted item has no event in v1. Never retry it.
+                let path = format!("{api}/issues/{number}");
+                if let Ok(None) = repo.get_opt("tracked item", &path, MAX_JSON).await {
+                    tracing::warn!(repo=%repo.repo, number, "tracked forge item is gone");
+                    let _guard = self.lock(&record::key(&repo.repo, *number)).await;
+                    record::untrack(hub, &repo.repo, *number)
+                        .await
+                        .map_err(|_| invalid("could not drop a tracked forge record"))?;
+                    gone.insert((&repo.repo, *number));
+                }
+            }
+            for number in listed.into_iter().chain(missed) {
+                if gone.contains(&(&repo.repo, number)) {
+                    continue;
                 }
                 match self.read(hub, repo, number, None).await {
                     Ok(()) => (),
@@ -153,11 +245,28 @@ impl Ingress {
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit")
                     }
-                    Err(_) => return Err(invalid("could not reconcile an open forge record")),
+                    Err(_) => return Err(invalid("could not reconcile a forge record")),
                 }
             }
         }
         Ok(deferred)
+    }
+
+    // The create claim can name a PR that closed before any of its facts
+    // were published. Nothing else on the hub then knows its number.
+    async fn unpublished_bindings(&self, hub: &dyn Hub, repo: &ForgejoForge) -> Result<Vec<u64>> {
+        let mut found = Vec::new();
+        for row in &self.ready {
+            let unreadable = || invalid("could not read a forge binding");
+            if let Some(pr) = row.bound(hub, repo).await.map_err(|_| unreadable())?
+                && !record::closed(hub, &repo.repo, pr)
+                    .await
+                    .map_err(|_| unreadable())?
+            {
+                found.push(pr);
+            }
+        }
+        Ok(found)
     }
 
     // Only the identity is deferred. The startup snapshot can itself
@@ -165,16 +274,27 @@ impl Ingress {
     pub(super) async fn refresh(&self, repo: &ForgejoForge, number: u64) {
         let hub = self.hub.as_ref();
         let key = record::key(&repo.repo, number);
+        let item = (repo.repo.clone(), number);
         loop {
             if record::wait_for_unskip(hub, &key).await.is_ok() {
-                match self.read(hub, repo, number, None).await {
+                self.deferred.items().remove(&item);
+                let result = self.read(hub, repo, number, None).await;
+                match result {
                     Ok(()) => return,
-                    Err(StatusCode::LOCKED) => continue,
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit");
                         return;
                     }
                     Err(_) => (),
+                }
+                // A delivery refused since this read began has its own
+                // refresh, which supersedes a retry of this one.
+                match self.deferred.items().entry(item.clone()) {
+                    std::collections::btree_map::Entry::Occupied(_) => return,
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(true),
+                };
+                if result == Err(StatusCode::LOCKED) {
+                    continue;
                 }
             }
             backoff(hub).await;

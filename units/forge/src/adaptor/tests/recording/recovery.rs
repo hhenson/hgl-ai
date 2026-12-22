@@ -1,6 +1,7 @@
 use super::*;
 use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
 
+mod downtime;
 mod ordering;
 mod threads;
 

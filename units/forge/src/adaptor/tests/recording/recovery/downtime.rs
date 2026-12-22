@@ -1,0 +1,178 @@
+//! What a delivery or an event stream missed comes back from a read.
+use super::*;
+use futures::StreamExt;
+
+const TIMELINE: &str = "repos/Owner/alpha/issues/40/timeline?page=0";
+const UNSKIP: &str = "unskip:blocked";
+
+fn lifecycle(bus: &MemoryHub) -> Vec<Value> {
+    bus.stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap().body["kind"].clone())
+        .filter(|kind| {
+            ["opened", "closed", "merged"]
+                .iter()
+                .any(|end| kind.as_str().unwrap().ends_with(end))
+        })
+        .collect()
+}
+
+fn closed_pr(merged: bool) -> Value {
+    let mut row = pr();
+    row["state"] = json!("closed");
+    row["merged"] = json!(merged);
+    row["closed_at"] = json!(DATE);
+    row["base"] = json!({"ref":"main","sha":HEAD,"repo":{"full_name":"Owner/alpha"}});
+    if merged {
+        row["merged_at"] = json!(DATE);
+        row["merge_commit_sha"] = json!("b".repeat(40));
+    }
+    row
+}
+
+/// The adaptor saw issue 12 and PR 40 open, then stopped.
+async fn seen_open(bus: &MemoryHub) {
+    let ingress = scripted(
+        bus,
+        Scripted::new(API)
+            .page(OPEN, r#"[{"number":12},{"number":40}]"#, 2, None)
+            .ok(ISSUE, &issue(12).to_string())
+            .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#)
+            .ok(PR, &pr().to_string()),
+    );
+    assert!(ingress.reconcile().await.unwrap().is_empty());
+    assert_eq!(lifecycle(bus), ["issue-opened", "pull-request-opened"]);
+}
+
+fn closed_while_down(merged: bool) -> Scripted {
+    let mut done = issue(12);
+    done["state"] = json!("closed");
+    done["closed_at"] = json!(DATE);
+    Scripted::new(API)
+        .page(OPEN, "[]", 0, None)
+        .ok(ISSUE, &done.to_string())
+        .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#)
+        .ok(PR, &closed_pr(merged).to_string())
+        .ok(
+            TIMELINE,
+            &json!([{"id":80,"type":"close","created_at":DATE}]).to_string(),
+        )
+        .ok(PULL_REF, &stored_head(HEAD))
+}
+
+#[tokio::test(start_paused = true)]
+async fn items_closed_or_merged_while_down_are_published_once_on_restart() {
+    for (merged, kind) in [
+        (false, "pull-request-closed"),
+        (true, "pull-request-merged"),
+    ] {
+        let (bus, _) = MemoryHub::scripted();
+        seen_open(&bus).await;
+        let before = bus.stored().len();
+        let ingress = scripted(&bus, closed_while_down(merged));
+        assert!(ingress.reconcile().await.unwrap().is_empty());
+        assert_eq!(lifecycle(&bus)[2..], ["issue-closed", kind]);
+        assert_eq!(bus.stored().len(), before + 2);
+        // Neither is read again: only the open list is.
+        let script = Arc::new(Scripted::new(API).page(OPEN, "[]", 0, None));
+        let ingress = fixture(Arc::new(bus.connect(ROLE)), provider(script.clone()));
+        ingress.reconcile().await.unwrap();
+        assert_eq!(script.calls(), [OPEN]);
+        assert_eq!(bus.stored().len(), before + 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_before_the_closure_is_settled_reads_the_item_again() {
+    let (control, _) = MemoryHub::scripted();
+    seen_open(&control).await;
+    let open = control
+        .connect(ROLE)
+        .doc_keys("doc.forge.open.")
+        .await
+        .unwrap();
+    assert_eq!(open.len(), 2);
+    // The closure is published. Its entry's removal and its cursor are cut.
+    for cut in [open[0].clone(), open[1].clone(), "evt.forge.pr".into()] {
+        let (bus, _) = MemoryHub::scripted();
+        seen_open(&bus).await;
+        bus.cut(&cut, 0);
+        let stopped = scripted(&bus, closed_while_down(false));
+        assert!(stopped.reconcile().await.is_err(), "{cut}");
+        let restarted = scripted(&bus, closed_while_down(false));
+        restarted.reconcile().await.unwrap();
+        assert_eq!(
+            lifecycle(&bus)[2..],
+            ["issue-closed", "pull-request-closed"],
+            "{cut}"
+        );
+        let left = restarted.hub.doc_keys("doc.forge.open.").await.unwrap();
+        assert!(left.is_empty(), "{cut}: {left:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deleted_item_is_dropped_without_an_event_or_a_retry() {
+    let (bus, _) = MemoryHub::scripted();
+    seen_open(&bus).await;
+    let before = bus.stored().len();
+    let ingress = scripted(
+        &bus,
+        Scripted::new(API)
+            .page(OPEN, "[]", 0, None)
+            .status(ISSUE, 404)
+            .status(PR_ISSUE, 503),
+    );
+    // A missing item is dropped. An unreadable one is tried again.
+    let deferred = ingress.reconcile().await.unwrap();
+    assert_eq!(deferred.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [40]);
+    assert_eq!(bus.stored().len(), before);
+    let left = ingress.hub.doc_keys("doc.forge.open.").await.unwrap();
+    assert_eq!(left.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn deliveries_refused_during_an_unskip_are_read_once_after_it() {
+    let (bus, _) = MemoryHub::scripted();
+    seen_open(&bus).await;
+    let before = bus.stored().len();
+    let script = Arc::new(closed_while_down(false));
+    let ingress = fixture(Arc::new(bus.connect(ROLE)), provider(script.clone()));
+    let hub = ingress.hub.clone();
+    let key = record::key("alpha", 40);
+    let at = hub.doc_get(&key).await.unwrap().unwrap().revision;
+    hub.doc_update(&key, json!({"request":UNSKIP}), at)
+        .await
+        .unwrap();
+    for action in ["edited", "closed"] {
+        let hook = signed(
+            "pull_request",
+            json!({"action":action,"number":40,"pull_request":closed_pr(false)}),
+        );
+        assert_eq!(delivery(&ingress, hook).await, Err(StatusCode::LOCKED));
+    }
+    assert!(script.calls().is_empty());
+    assert_eq!(ingress.deferred.items().len(), 1);
+    let receipt = format!("doc.forge.read.{}", crate::fact::digest(&UNSKIP));
+    let waiting = bus.gate(&format!("get:{key}"));
+    let mut cursor = hub.doc_watch(&key).await.unwrap();
+    cursor.next().await;
+    let story = async {
+        waiting.reached().await;
+        waiting.open();
+        // The unskip finishes. Forgejo sends neither delivery again.
+        hub.doc_create(&receipt, json!(key)).await.unwrap();
+        bus.until(|b| b.stored().len() > before).await;
+        // Its cursor is clear once the closure has drained.
+        while !cursor.next().await.unwrap().unwrap().value.is_null() || bus.stored().len() == before
+        {
+        }
+    };
+    tokio::select! {
+        () = ingress.refreshes() => panic!("refresh stopped"),
+        () = story => (),
+    }
+    assert_eq!(lifecycle(&bus)[2..], ["pull-request-closed"]);
+    let reads = script.calls().iter().filter(|c| *c == PR_ISSUE).count();
+    assert_eq!(reads, 1);
+}

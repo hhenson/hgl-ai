@@ -197,6 +197,12 @@ impl World {
                 return list(&reviews.map(row).collect::<Vec<_>>());
             }
             "pulls/40/reviews/1/comments" => return list(&self.reviews[0]),
+            "git/refs/pull/40/head" => {
+                let head = &self.pull["head"]["sha"];
+                let row =
+                    json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":head}}]);
+                return Reply::new(200, row.to_string());
+            }
             "issues/comments/9" => return Reply::new(200, self.comments[0].to_string()),
             "issues/40/comments?limit=50" => return list(&self.comments),
             "activities/feeds?page=1&limit=50" => {

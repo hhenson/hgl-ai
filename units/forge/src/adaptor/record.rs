@@ -357,6 +357,62 @@ pub(super) fn key(repo: &str, number: u64) -> String {
     format!("{PENDING}{}", digest(&(repo, number)))
 }
 
+// The items last seen open, by name. Every other key is a digest, and a
+// closed item is absent from the forge's open list, so a restart needs
+// these to find what closed while the adaptor was down.
+const OPEN: &str = "doc.forge.open.";
+
+fn open_key(repo: &str, number: u64) -> String {
+    format!("{OPEN}{}", digest(&(repo, number)))
+}
+
+async fn track(hub: &dyn Hub, repo: &str, number: u64) -> Outcome<()> {
+    let key = open_key(repo, number);
+    if hub.doc_get(&key).await.map_err(lookup_error)?.is_none() {
+        put(hub, &key, json!({"repo":repo,"number":number}), None).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn untrack(hub: &dyn Hub, repo: &str, number: u64) -> Outcome<()> {
+    let key = open_key(repo, number);
+    if let Some(doc) = hub.doc_get(&key).await.map_err(lookup_error)? {
+        hub.doc_delete(&key, doc.revision)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn tracked(hub: &dyn Hub) -> Outcome<Vec<(String, u64)>> {
+    let mut items = Vec::new();
+    for key in hub.doc_keys(OPEN).await.map_err(lookup_error)? {
+        let Some(doc) = hub.doc_get(&key).await.map_err(lookup_error)? else {
+            continue;
+        };
+        let (Some(repo), Some(number)) = (doc.value["repo"].as_str(), doc.value["number"].as_u64())
+        else {
+            return Err(BAD);
+        };
+        items.push((repo.to_owned(), number));
+    }
+    Ok(items)
+}
+
+// Whether the last lifecycle fact published for this PR is its closure.
+pub(super) async fn closed(hub: &dyn Hub, repo: &str, pr: u64) -> Outcome<bool> {
+    let about = About {
+        repo: Some(repo.into()),
+        pr: Some(pr),
+        ..Default::default()
+    };
+    let last = hub
+        .doc_get(&state_key(&about, "open"))
+        .await
+        .map_err(lookup_error)?;
+    Ok(last.is_some_and(|doc| doc.value.get("closed_head").is_some()))
+}
+
 fn read_key(id: &str) -> String {
     format!("doc.forge.read.{}", digest(id))
 }
@@ -841,8 +897,20 @@ pub(super) async fn publish(
         .pr
         .or_else(|| payload["issue"]["number"].as_u64())
         .ok_or(BAD)?;
-    let key = key(&first.repo, number);
+    let name = first.repo.clone();
+    let key = key(&name, number);
     let revision = resume(hub, risk, &key).await?;
+    // Track before the batch commits and stop only after it drains. A
+    // crash between leaves an entry that the next startup read clears.
+    let open = events.iter().rev().find_map(|event| match event.forge {
+        ForgeFact::IssueOpened { .. }
+        | ForgeFact::PullRequestOpened
+        | ForgeFact::PullRequestSynchronized { .. } => Some(true),
+        ForgeFact::IssueClosed { .. }
+        | ForgeFact::PullRequestClosed { .. }
+        | ForgeFact::PullRequestMerged { .. } => Some(false),
+        _ => None,
+    });
     let mut batch = Vec::new();
     let mut staged = BTreeMap::new();
     for event in events {
@@ -886,6 +954,9 @@ pub(super) async fn publish(
         }
         batch.push(record);
     }
+    if open == Some(true) {
+        track(hub, &name, number).await?;
+    }
     let mut next = None;
     for (index, record) in batch.into_iter().enumerate().rev() {
         let value = json!(Pending {
@@ -906,6 +977,9 @@ pub(super) async fn publish(
             let at = put(hub, &name, value, previous).await?;
             next = Some((name, at));
         }
+    }
+    if open == Some(false) {
+        untrack(hub, &name, number).await?;
     }
     Ok(())
 }

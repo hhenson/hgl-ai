@@ -102,6 +102,9 @@ either a commit or deferral, send a fresh Ready.
 The adaptor retries transient lookup failures and reports unreadable
 documents to the kit. Publication retries release the PR
 lock during backoff so other deliveries for that PR can receive HTTP 423.
+The adaptor reads the item of such a delivery again once the unskip has
+finished, once for any number of them. The read supplies the item's
+state, not a comment or a push ID that the delivery carried.
 During startup, an unfinished unskip or a provider read failure for an
 individual open item defers that item while the workers start. The
 adaptor waits for any required completion receipt and rereads current
@@ -434,7 +437,11 @@ Limits:
 
 The listener serves during recovery and the open issue and PR scan.
 The scan uses numbered pages at the configured API base and restarts
-from page one if the listing changes. Webhooks read current fields even
+from page one if the listing changes. `doc.forge.open.*` names each issue
+and PR that was last published open. The scan also reads those absent from
+the open list, so a close or merge during downtime is published once. It
+does the same for a PR that only a create claim names. An item that the
+forge no longer has is dropped with a warning. Webhooks read current fields even
 on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.
 Comment edits supersede creation and a delete receipt
