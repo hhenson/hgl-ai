@@ -2,7 +2,7 @@
 //! The vendor file layout and handover levels await #2450 on the real CLI.
 mod transaction;
 
-use super::auth;
+use super::{auth, kept};
 use hgl_ai_kit::adaptor::{
     binding::{Binding, model_ok},
     login::{self, private_dir},
@@ -26,7 +26,7 @@ const SAVED: &str = ".hgl-saved.json";
 /// The forgotten record as `where` found it, for a confined turn, which cannot
 /// read the record itself. A turn can change it, and so only its own refusals.
 const CARRIED: &str = ".hgl-forgotten";
-const MAX_TAG: u64 = 4096;
+pub(super) const MAX_TAG: u64 = 4096;
 /// Maximum size of the id and opaque conversation bytes.
 pub const MAX_BUNDLE: u64 = 256 << 20;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,7 +526,7 @@ fn open_session_file(file: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn read(file: &Path, max: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read(file: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     open_session_file(file)?
         .take(max + 1)
@@ -619,10 +619,16 @@ fn hold_session(login: &Path, b: &Binding, session: &str) -> Result<(Held, Tag),
     }
 }
 
-/// Whether the record names `session`. Cap keeps a confined turn from the
-/// record: it reads what `where` carried into the binding, less what a turn
-/// has saved since.
+/// Whether the record names `session`, less what a turn saved since and could
+/// not clear there. Cap keeps a confined turn from the record: it reads what
+/// `where` carried into the binding.
 fn is_forgotten(login: &Path, b: &Binding, dir: Option<&Held>, session: &str) -> bool {
+    if dir
+        .and_then(|dir| read_tag(&dir.join(SAVED), b))
+        .is_some_and(|tag| tag.name == session || tag.id == session)
+    {
+        return false;
+    }
     let record = binding_path(login, login::forgotten_mark(login, b)).and_then(fs::File::open);
     match (record, dir) {
         (Ok(record), _) => has_line(record, session).unwrap_or(false),
@@ -630,8 +636,6 @@ fn is_forgotten(login: &Path, b: &Binding, dir: Option<&Held>, session: &str) ->
             open_session_file(&dir.join(CARRIED))
                 .and_then(|copy| has_line(copy, session))
                 .unwrap_or(false)
-                && read_tag(&dir.join(SAVED), b)
-                    .is_none_or(|tag| tag.name != session && tag.id != session)
         }
         _ => false,
     }
@@ -678,6 +682,16 @@ pub fn carry_forgotten(login: &Path, b: &Binding, dir: &Held) {
         });
     if let Err(e) = carried {
         tracing::warn!("carrying the forgotten record: {e}");
+    }
+}
+
+/// Carry the good settings into the held binding, for the same turn.
+pub fn carry_settings(dir: &Held, good: &kept::Good) {
+    let carried = serde_json::to_vec(good)
+        .map_err(io::Error::from)
+        .and_then(|bytes| dir.write_over(kept::FILE, &bytes));
+    if let Err(e) = carried {
+        tracing::warn!("carrying the settings: {e}");
     }
 }
 
@@ -1169,6 +1183,41 @@ mod tests {
         let before = moved.read_dir().unwrap().count();
         assert!(write_at(&held.lock.0, "taken", b"x").is_err());
         assert_eq!(moved.read_dir().unwrap().count(), before);
+    }
+
+    /// The record can be read and not replaced: what a turn saved meanwhile is
+    /// not forgotten, although its entry is still there.
+    #[test]
+    fn a_saved_session_is_not_forgotten_in_a_record_that_cannot_change() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        import_as(login, b"C0\ndata").unwrap();
+        assert!(forget(login, &b).unwrap());
+        let tag = import_as(login, b"C1\noriginal").unwrap();
+        assert!(forget(login, &b).unwrap());
+        let held = prepare(login, &b).unwrap();
+        let mark = binding_path(login, login::forgotten_mark(login, &b)).unwrap();
+        let records = mark.parent().unwrap();
+        let mode = |mode| fs::set_permissions(records, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o500);
+        save(login, &b, &held, &tag).unwrap();
+        // The session is lost before the record can change.
+        fs::remove_file(held.join(TAG)).unwrap();
+        drop(held);
+        let code = |session: &str| {
+            let out = login.join("bundle");
+            export(login, &b, session, &out).err().unwrap().code
+        };
+        let found = ["C0", "C1", &tag.name].map(code);
+        mode(0o700);
+        assert_eq!(
+            found,
+            [Some("forgotten"), Some("no-session"), Some("no-session")]
+        );
+        // Then the entry goes, and the note with it.
+        assert_eq!(code("C1"), Some("no-session"));
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "C0\n");
     }
 
     /// The lock is kept while the record is read for a binding with no

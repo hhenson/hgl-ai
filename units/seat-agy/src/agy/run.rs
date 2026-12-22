@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::command::{TurnInput, command};
+use super::kept::{self, Kept};
 use super::parser::{Parser, limit_line};
 use super::session::{self, Tag};
 use super::{Config, SECRET_KEYS, UNATTENDED, auth};
@@ -89,6 +90,8 @@ pub struct Ready {
     pub login: PathBuf,
     pinned: Option<&'static str>,
     version: Option<String>,
+    /// The settings in force, with what `where` left in the binding.
+    pub kept: Kept,
     pub binding: Binding,
     pub cwd: PathBuf,
     pub model: String,
@@ -155,6 +158,12 @@ async fn check_with_policy(
     // Held for the reads and the probe here, also before its directory is made.
     // The turn holds it anew and checks the login again.
     let _held = session::claim(&login, &binding).map_err(|e| e.to_string())?;
+    // Where cap keeps the last good settings from this run, where left a copy.
+    let mut cfg = cfg.clone();
+    if let Ok(last) = kept::read(&dir.join(kept::FILE)) {
+        cfg.kept.fall_back(last);
+    }
+    let cfg = &cfg;
     let pinned = if seatbelt {
         session::prepared_login(&native, &dir).map_err(|e| e.to_string())?
     } else {
@@ -180,6 +189,7 @@ async fn check_with_policy(
         login,
         pinned,
         version,
+        kept: cfg.kept.clone(),
         binding,
         cwd,
         model: model.into(),
@@ -252,6 +262,10 @@ pub async fn run(
     prompt: &[u8],
     mut out: impl FnMut(&Value),
 ) -> (bool, Value) {
+    let cfg = &Config {
+        kept: r.kept.clone(),
+        ..cfg.clone()
+    };
     // A refused `--resume` is refused before the binding's directory is made.
     let (held, resume) = match &r.resume {
         Some(s) => match session::resume(&r.login, &r.binding, s, &r.model) {
@@ -305,7 +319,7 @@ pub async fn run(
         env: &spec.env,
         dir: &dir.join(super::auth::NATIVE),
         timeout: cfg.usage_timeout,
-        cleanup: cfg.cleanup,
+        cleanup: cfg.cleanup(),
     };
     if let Err(e) = super::usage::probe(&src).await {
         return (false, cannot_start(&e.why));

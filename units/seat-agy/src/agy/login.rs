@@ -144,7 +144,7 @@ pub async fn login(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut cli = Cli::spawn(cmd, cfg.cleanup).map_err(|e| {
+    let mut cli = Cli::spawn(cmd, cfg.cleanup()).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             failed("not-available", "the CLI is not installed")
         } else {
@@ -169,7 +169,7 @@ pub async fn login(
                 // It may have shown the address just before its exit.
                 status = cli.wait() => {
                     status.map_err(waiting)?;
-                    tokio::time::timeout(cfg.cleanup.drain, search).await.unwrap_or(Ok(None))?
+                    tokio::time::timeout(cfg.cleanup().drain, search).await.unwrap_or(Ok(None))?
                 }
             }
         };

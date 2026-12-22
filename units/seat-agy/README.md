@@ -34,7 +34,10 @@ file is allowed. A missing or blank active token leaves the binding signed out
 even if the other file still holds an old token. `where` then unlinks the
 binding’s login and refuses with `no-login` (#2806). The exit of the CLI ends
 `login`, `usage` and the version check, with whatever is left of its process
-group (#2804). `health` shows the times in force.
+group (#2804). `health` shows the times in force. A bad `cleanup_timeout` or
+`drain_timeout` stops no command: the last good one stays in force, kept in
+`.hgl-settings.json` in the binding root, and `health` warns. `where` copies it
+into the binding for a confined run.
 
 `where` prepares `<logins>/<account>/sessions/<binding>`. Keys with uppercase
 letters use `case-` plus the key’s lowercase SHA-256 digest so case-insensitive

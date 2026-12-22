@@ -588,6 +588,7 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
         .map_err(|e| refuse(None, format!("binding login: {e}")))?;
     session::settle(&login, &b, &dir);
     session::carry_forgotten(&login, &b, &dir);
+    session::carry_settings(&dir, cfg.kept.good());
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
@@ -613,13 +614,25 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             )];
         }
     };
-    let mut out = vec![Check::ok(
-        "settings",
-        format!(
-            "[{UNIT}] reads: usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}",
-            cfg.usage_timeout, cfg.cleanup.gone, cfg.cleanup.drain
-        ),
-    )];
+    let cleanup = cfg.cleanup();
+    let in_force = format!(
+        "usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}",
+        cfg.usage_timeout, cleanup.gone, cleanup.drain
+    );
+    let bad: Vec<_> = cfg
+        .kept
+        .bad()
+        .map(|(name, why)| format!("{name}: {why}"))
+        .collect();
+    let mut out = vec![if bad.is_empty() {
+        Check::ok("settings", format!("[{UNIT}] reads: {in_force}"))
+    } else {
+        Check::warn(
+            "settings",
+            format!("{}. In force: {in_force}", bad.join(", ")),
+            format!("correct [{UNIT}] of the host file"),
+        )
+    }];
     let spec = proc::CmdSpec {
         program: cfg.program.clone(),
         args: Vec::new(),

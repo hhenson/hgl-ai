@@ -4,6 +4,7 @@ pub mod auth;
 pub mod capture;
 pub mod child;
 pub mod command;
+pub mod kept;
 pub mod login;
 pub mod parser;
 pub mod run;
@@ -100,9 +101,10 @@ pub struct Settings {
     /// How long one usage probe may take (`2m`).
     pub usage_timeout: Option<String>,
     /// How long the CLI's killed process group may take to go (`5s`).
-    pub cleanup_timeout: Option<String>,
-    /// How long output may stay open after the CLI's exit (`2s`).
-    pub drain_timeout: Option<String>,
+    pub cleanup_timeout: Option<serde_json::Value>,
+    /// How long output may stay open after the CLI's exit (`2s`). Any value of
+    /// these two reads: a bad one leaves the last good one in force.
+    pub drain_timeout: Option<serde_json::Value>,
 }
 
 /// The settings, resolved.
@@ -119,10 +121,23 @@ pub struct Config {
     pub host: String,
     pub limits: Limits,
     pub usage_timeout: Duration,
-    pub cleanup: child::Cleanup,
+    /// The settings that keep their last good value.
+    pub kept: kept::Kept,
 }
 
+const CLEANUP: &str = "cleanup_timeout";
+const DRAIN: &str = "drain_timeout";
+
 impl Config {
+    /// The waits in force after a CLI's exit.
+    pub fn cleanup(&self) -> child::Cleanup {
+        let default = child::Cleanup::default();
+        child::Cleanup {
+            gone: self.kept.get(CLEANUP, default.gone),
+            drain: self.kept.get(DRAIN, default.drain),
+        }
+    }
+
     pub fn native(&self, account: &str) -> Result<PathBuf, LoginError> {
         if self.account.as_deref() != Some(account) {
             return Err(LoginError::Missing(self.logins.dir(account)));
@@ -190,16 +205,10 @@ impl Config {
             Some(p) => expand(p)?,
             None => expand("~")?.join(".config/hgl-ai/seat-agy/logins"),
         };
-        let duration = |name, set: &Option<String>, default| match set {
+        let usage_timeout = match &s.usage_timeout {
             Some(t) => hgl_ai_kit::settings::parse_duration(t)
-                .ok_or_else(|| anyhow::anyhow!("[{UNIT}] {name}: not a duration: {t}")),
-            None => Ok(default),
-        };
-        let usage_timeout = duration("usage_timeout", &s.usage_timeout, Duration::from_secs(120))?;
-        let cleanup = child::Cleanup::default();
-        let cleanup = child::Cleanup {
-            gone: duration("cleanup_timeout", &s.cleanup_timeout, cleanup.gone)?,
-            drain: duration("drain_timeout", &s.drain_timeout, cleanup.drain)?,
+                .ok_or_else(|| anyhow::anyhow!("[{UNIT}] usage_timeout: not a duration: {t}"))?,
+            None => Duration::from_secs(120),
         };
         let mut limits = Limits::default();
         if let Some(n) = s.max_line {
@@ -243,8 +252,16 @@ impl Config {
             },
             limits,
             usage_timeout,
-            cleanup,
+            kept: Self::resolve_kept(s),
         })
+    }
+
+    fn resolve_kept(s: &Settings) -> kept::Kept {
+        let default = child::Cleanup::default();
+        let mut kept = kept::Kept::default();
+        kept.set(CLEANUP, s.cleanup_timeout.as_ref(), default.gone);
+        kept.set(DRAIN, s.drain_timeout.as_ref(), default.drain);
+        kept
     }
 
     /// `[seat-agy]` of `path`; a host file that is not there is an empty table.
@@ -254,7 +271,10 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
         };
-        Self::resolve(&settings, ctx)
+        let mut cfg = Self::resolve(&settings, ctx)?;
+        let defaults = Self::resolve_kept(&Settings::default());
+        cfg.kept.keep(&cfg.logins.root, defaults.good());
+        Ok(cfg)
     }
 }
 
@@ -284,7 +304,7 @@ pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
     let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
     cmd.arg("--version").stderr(std::process::Stdio::null());
-    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout, cfg.cleanup)
+    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout, cfg.cleanup())
         .await
         .map_err(|e| match e {
             Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
@@ -382,11 +402,8 @@ mod tests {
         assert_eq!(c.logins.root, PathBuf::from("/l"));
         assert_eq!(c.host, "h");
         assert_eq!(c.usage_timeout, Duration::from_secs(30));
-        assert_eq!(c.cleanup.gone, Duration::from_secs(9));
-        assert_eq!(c.cleanup.drain, Duration::from_secs(2), "the default");
-        std::fs::write(&host, "[seat-agy]\ndrain_timeout = \"soon\"\n").unwrap();
-        let bad = Config::load(&host, &ctx).err().unwrap().to_string();
-        assert!(bad.contains("drain_timeout: not a duration"), "{bad}");
+        assert_eq!(c.cleanup().gone, Duration::from_secs(9));
+        assert_eq!(c.cleanup().drain, Duration::from_secs(2), "the default");
         std::fs::write(&host, "[seat-agy]\nlogin = \"/l\"\n").unwrap();
         assert!(Config::load(&host, &ctx).is_err());
         std::fs::write(&host, "[seat-agy]\nhost = \"\"\n").unwrap();
@@ -404,6 +421,61 @@ mod tests {
             c.logins.native.unwrap().as_os_str(),
             "/u/v/.gemini/antigravity-cli"
         );
+    }
+
+    /// A bad edit of a wait stops no command: the last good one stays in force.
+    #[test]
+    fn a_bad_cleanup_setting_keeps_the_last_good_one() {
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("host.toml");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), d.path().into());
+        let root = d.path().join("logins");
+        // The waits in force, and how many of the file's values are bad.
+        let load = |settings: &str| {
+            let text = format!("[seat-agy]\nlogins = \"{}\"\n{settings}\n", root.display());
+            std::fs::write(&host, text).unwrap();
+            let c = Config::load(&host, &ctx).unwrap();
+            let cleanup = c.cleanup();
+            (
+                cleanup.gone.as_secs(),
+                cleanup.drain.as_secs(),
+                c.kept.bad().count(),
+            )
+        };
+        assert_eq!(load("cleanup_timeout = \"soon\""), (5, 2, 1), "none before");
+        assert_eq!(load(""), (5, 2, 0));
+        assert!(!root.exists(), "the defaults need no file");
+        assert_eq!(load("cleanup_timeout = \"9s\""), (9, 2, 0));
+        for bad in [
+            "\"soon\"",
+            "true",
+            "-1",
+            "\"\"",
+            "\"99999999999999999999s\"",
+            "[1]",
+        ] {
+            assert_eq!(
+                load(&format!("cleanup_timeout = {bad}")),
+                (9, 2, 1),
+                "{bad}"
+            );
+        }
+        // No wait ends after this one, though it is a duration.
+        let endless = format!("cleanup_timeout = \"{}s\"", u64::MAX);
+        assert_eq!(load(&endless), (9, 2, 1));
+        // A good value beside a bad one is kept too.
+        let both = |drain: &str| format!("cleanup_timeout = \"soon\"\ndrain_timeout = {drain}");
+        assert_eq!(load(&both("3")), (9, 3, 1));
+        assert_eq!(load(&both("\"late\"")), (9, 3, 2));
+        // Without the settings the defaults are the good values again.
+        assert_eq!(load(""), (5, 2, 0));
+        assert_eq!(load(&both("\"late\"")), (5, 2, 2));
+        // A damaged file of last values stops nothing and is replaced.
+        std::fs::write(root.join(kept::FILE), "x").unwrap();
+        assert_eq!(load(&both("\"late\"")), (5, 2, 2));
+        assert_eq!(load("drain_timeout = \"4s\""), (5, 4, 0));
+        assert_eq!(load("drain_timeout = \"late\""), (5, 4, 1));
     }
 
     /// #2802: the host's Cargo binaries, but not its Cargo state.

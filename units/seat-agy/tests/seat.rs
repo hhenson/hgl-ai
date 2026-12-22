@@ -653,6 +653,41 @@ fn a_session_saved_without_the_record_is_cleared_by_the_next_command() {
     }
 }
 
+/// A run that cannot read the last good settings, as under cap, has the copy
+/// that where left in its binding, and health shows what is in force.
+#[tokio::test]
+async fn a_bad_wait_leaves_the_last_good_one_in_force_also_in_a_confined_run() {
+    use hgl_ai_seat_agy::agy::kept;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let text = fs::read_to_string(&h.host_file).unwrap();
+    let set = |value: &str| {
+        fs::write(
+            &h.host_file,
+            format!("{text}cleanup_timeout = \"{value}\"\n"),
+        )
+        .unwrap();
+    };
+    set("9s");
+    h.where_("agy-a", 1);
+    set("soon");
+    h.where_("agy-a", 1);
+    let health = h.call(&["health", "--json"], b"");
+    assert!(
+        health.stdout.contains("not a duration") && health.stdout.contains("cleanup_timeout 9s"),
+        "{}",
+        health.stdout
+    );
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    // Out of reach, the kept file gives nothing; the binding's copy does.
+    fs::remove_file(h.root.join("logins").join(kept::FILE)).unwrap();
+    let (cfg, ready) = turn(&h).await;
+    assert_eq!(cfg.cleanup().gone.as_secs(), 5);
+    let kept = ready.kept;
+    let confined = hgl_ai_seat_agy::agy::Config { kept, ..cfg };
+    assert_eq!(confined.cleanup().gone.as_secs(), 9);
+}
+
 /// #2803: a confined turn cannot read the record. It has what where carried
 /// into its binding, and so gives the refusal that export gives.
 #[test]

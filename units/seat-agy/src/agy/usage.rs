@@ -308,7 +308,7 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
         env: &cfg.env,
         dir: &cfg.home.join(super::auth::NATIVE),
         timeout: cfg.usage_timeout,
-        cleanup: cfg.cleanup,
+        cleanup: cfg.cleanup(),
     };
     probe(src).await?;
     let (success, bytes) = cli_output(src, &AGY_USAGE_ARGS, src.timeout).await?;
