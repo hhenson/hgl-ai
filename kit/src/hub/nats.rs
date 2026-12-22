@@ -1410,6 +1410,10 @@ impl Hub for NatsHub {
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
         check_message_stream(place)?;
         let (stream, seq) = (place.stream.as_str(), place.seq);
+        // JetStream numbers from one, and refuses a read of zero as a bad request.
+        if seq == 0 {
+            return Ok(None);
+        }
         let raw = match self.conn.stream(stream).await?.get_raw_message(seq).await {
             Ok(raw) => raw,
             Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {

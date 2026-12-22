@@ -1057,9 +1057,10 @@ pub trait Hub: Send + Sync {
     /// The event or note with the id `id`.
     async fn fetch(&self, id: &str) -> Result<Option<Message>>;
 
-    /// The event or note stored at `place`, if its stream still holds it. A
-    /// copy published again under an earlier id has its own place. Any other stream,
-    /// that of the requests included, is [`HubError::Invalid`].
+    /// The event or note stored at `place`. A copy published again under an earlier
+    /// id has its own place. `None`: the stream holds no record there, as at sequence
+    /// zero, which no record has, or holds one that the kit cannot read. Any other
+    /// stream, that of the requests included, is [`HubError::Invalid`].
     async fn read_at(&self, _place: &Place) -> Result<Option<Message>> {
         Err(HubError::Invalid("reading by place is unsupported".into()))
     }

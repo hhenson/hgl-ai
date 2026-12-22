@@ -25,6 +25,8 @@ pub trait Fixture: Send + Sync {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub>;
     /// Store a note under its id without the sender's address checks.
     async fn inject_note(&self, subject: &str, note: &Message);
+    /// Store `bytes` as they are, under no id that the hub knows a repeat by.
+    async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place;
     /// Check the first delivery against the hub before advancing the clock.
     async fn check_request_time(&self, message: &Message);
     /// The clock that the hub's connections wait on.
@@ -63,6 +65,10 @@ impl Fixture for Memory {
 
     async fn inject_note(&self, subject: &str, note: &Message) {
         self.hub.inject(subject, note.encode());
+    }
+
+    async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
+        self.hub.inject(subject, bytes)
     }
 
     async fn check_request_time(&self, message: &Message) {
@@ -1029,9 +1035,30 @@ pub async fn reads_a_message_at_its_place(f: &dyn Fixture) {
             assert_eq!(got.accepted_at(), stored.accepted_at());
         }
     }
-    let mut missing = two.place.clone();
-    missing.seq += 1000;
-    assert_eq!(hub.read_at(&missing).await.unwrap(), None);
+    // A copy under the first one's id, with another body: each is read at its own place.
+    let first = hub.read_at(&one.place).await.unwrap().unwrap();
+    let mut copy = first.clone();
+    copy.body["n"] = json!(10);
+    let again = f.inject("evt.fetch.x", copy.encode()).await;
+    assert!(again.seq > two.place.seq);
+    let got = hub.read_at(&again).await.unwrap().unwrap();
+    assert_eq!((&got.place, &got.env), (&again, &first.env));
+    assert_eq!(got.body, copy.body);
+    assert_eq!(hub.read_at(&one.place).await.unwrap().unwrap(), first);
+    let note = Draft::new("note.assign", json!({ "n": 11 })).id("at-note");
+    let sent = f.connect("noter").await.send_note("s1", note).await;
+    let sent = sent.unwrap().place;
+    let seat = f.connect("seat-host").await;
+    let got = seat.read_at(&sent).await.unwrap().unwrap();
+    assert_eq!((&got.place, got.env.id.as_str()), (&sent, "at-note"));
+    assert_eq!(got.body, json!({ "n": 11 }));
+    // Nothing to read: a record that is no message, a place past the last, and zero.
+    let unreadable = f.inject("evt.fetch.x", b"not a message".to_vec()).await;
+    let missing = Place::new(&unreadable.stream, unreadable.seq + 1000);
+    let zero = Place::new(&unreadable.stream, 0);
+    for place in [unreadable, missing, zero] {
+        assert_eq!(hub.read_at(&place).await.unwrap(), None, "{place:?}");
+    }
     let other = Place::new("OTHER", 1);
     let refused = hub.read_at(&other).await;
     assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
