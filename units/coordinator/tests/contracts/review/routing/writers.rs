@@ -547,7 +547,7 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
         ("start-same-body", true),
         ("done-exact", true),
     ] {
-        for archive in [false, true] {
+        for (archive, grow) in [(false, false), (true, false), (false, true), (true, true)] {
             let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
             let answering = p.answer_requests(&unit).await;
             let mut turns = replayed_writer(case);
@@ -559,11 +559,31 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
                 play(&ctx, m).await;
             }
             slice_two(&p, &ctx, archive).await;
-            turn_timeline(&p, &turns.iter().collect::<Vec<_>>()).await;
+            let all: Vec<_> = turns.iter().collect();
+            if grow {
+                // Save a recovery from a timeline behind the old row, then
+                // let the timeline catch up without any redelivery.
+                turn_timeline(&p, &all[..all.len() - 1]).await;
+                labels(&p, &ctx, 25, "demo", 12, "sensitive").await;
+                let last = all.last().unwrap();
+                revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
+                    doc["rows"].as_array_mut().unwrap().push(
+                        json!({"place":last.place.seq,"id":last.env.id,"kind":last.env.kind}),
+                    );
+                    doc["folded"] = json!({"id":last.env.id,"place":last.place.seq});
+                })
+                .await;
+            } else {
+                turn_timeline(&p, &all).await;
+            }
             play(&ctx, &ready(30, HEAD, Some(40))).await;
             let choice = one(&ctx).await.choice;
-            assert_eq!(choice.is_ok(), valid, "{case} {archive}: {choice:?}");
-            assert_eq!(asks(&p).len(), usize::from(valid), "{case} {archive}");
+            assert_eq!(choice.is_ok(), valid, "{case} {archive} {grow}: {choice:?}");
+            assert_eq!(
+                asks(&p).len(),
+                usize::from(valid),
+                "{case} {archive} {grow}"
+            );
             assert!(answering.findings().is_empty());
         }
     }

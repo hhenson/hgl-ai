@@ -16,7 +16,17 @@ pub(crate) struct Writers {
     done: BTreeMap<String, Link>,
     #[serde(default)]
     originals: Originals,
+    // Slice 2 keys stay legacy for good. A timeline behind the row can
+    // later expose another candidate the old row already acknowledged.
+    #[serde(default)]
+    legacy: Legacy,
     conflict: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Legacy {
+    starts: BTreeSet<String>,
+    done: BTreeSet<String>,
 }
 
 // The projected links omit notes, actions and envelope fields. Remember
@@ -194,21 +204,28 @@ impl Writers {
                 self.conflict |= !end.restore(&m)? || !self.originals.record(&m)?;
             }
         }
-        let starts: BTreeSet<_> = self
-            .starts
-            .iter()
-            .filter(|(id, start)| {
-                !self.originals.starts.contains_key(*id)
-                    || (self.first_worker.is_none() && start.seat["kind"] == "worker")
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        let owed: BTreeSet<_> = self
-            .done
-            .keys()
-            .filter(|id| !self.originals.completions.contains_key(*id))
-            .cloned()
-            .collect();
+        // New folds record each original with its link, so a link without
+        // one came from slice 2 or is a delivery waiting for recovery.
+        for id in self.starts.keys() {
+            if !self.originals.starts.contains_key(id) {
+                self.legacy.starts.insert(id.clone());
+            }
+        }
+        for id in self.done.keys() {
+            if !self.originals.completions.contains_key(id) {
+                self.legacy.done.insert(id.clone());
+            }
+        }
+        let mut starts = self.legacy.starts.clone();
+        if self.first_worker.is_none() {
+            starts.extend(
+                self.starts
+                    .iter()
+                    .filter(|(_, start)| start.seat["kind"] == "worker")
+                    .map(|(id, _)| id.clone()),
+            );
+        }
+        let owed = self.legacy.done.clone();
         if starts.is_empty() && owed.is_empty() {
             return Ok(());
         }
