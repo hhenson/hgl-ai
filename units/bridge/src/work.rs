@@ -1350,9 +1350,16 @@ pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
                 part["body"]["seat"] == doc.value["seat"] && part["body"]["binding"].is_u64(),
                 "foreign turn"
             );
-            let id = part["id"].as_str().context("no end id")?;
-            bus.publish_once("evt.bridge.turn", 2, id, &part["body"])
-                .await?;
+            // The round end of a turn that states no writing is of its own
+            // probe branch, not task writer evidence: it is settled here and
+            // stated to nobody (#2489 comment 105895).
+            let probe =
+                part["body"]["phase"] == "round-end-done" && turn["body"]["can_write"] != true;
+            if !probe {
+                let id = part["id"].as_str().context("no end id")?;
+                bus.publish_once("evt.bridge.turn", 2, id, &part["body"])
+                    .await?;
+            }
             stated.push(part["id"].clone());
         }
     }

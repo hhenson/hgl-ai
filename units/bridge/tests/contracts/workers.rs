@@ -1887,6 +1887,17 @@ async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
 
 #[tokio::test(start_paused = true)]
 async fn a_bind_after_the_note_is_written_settles_its_answers_and_nothing_runs() {
+    bind_after_the_note_write(false).await;
+}
+
+/// The displacing end's first publication fails: the old host acknowledges
+/// the note only once that end is out (review 12329 item 11).
+#[tokio::test(start_paused = true)]
+async fn a_bind_after_the_note_write_holds_the_note_until_its_end_is_out() {
+    bind_after_the_note_write(true).await;
+}
+
+async fn bind_after_the_note_write(cut_end: bool) {
     let mut w = W::new().await;
     let running = w.start().await;
     let (second, theirs) = w.second().await;
@@ -1924,12 +1935,26 @@ async fn a_bind_after_the_note_is_written_settles_its_answers_and_nothing_runs()
         w.h.doc("doc.bridge.note.built").await["end"]["turn"],
         lost["id"]
     );
+    if cut_end {
+        // The bind states the lost turn's start, then fails on the end.
+        w.h.p.hub.cut("evt.bridge.turn", 1);
+    }
     let mut over = there("impl", 2);
     over["over"] = json!(true);
     let reply = w.ask(over).await;
     assert_eq!(reply["state"], "done", "{reply}");
     settle.open();
+    if cut_end {
+        // The old host has moved off, and the end is not out: the note waits.
+        let moved = w.until(DOC, |d| d["bindings"][0]["released"] == true).await;
+        assert_ne!(moved["turns"][0]["published"], true);
+        assert!(w.turns("ended").is_empty());
+        assert!(!w.h.p.hub.events(&place).contains(&Ev::Ack));
+        // At a beat the end goes out; then the note is acknowledged.
+        w.beats(1).await;
+    }
     w.h.ack(&place).await;
+    assert_eq!(w.turns("ended").len(), 1);
     let doc = w.h.doc(DOC).await;
     assert_eq!(doc["asks"], json!([]), "{doc:#}");
     assert_eq!(doc["turns"][0]["id"], lost["end_id"]);
@@ -2972,4 +2997,45 @@ async fn a_close_whose_command_gives_no_result_runs_again() {
     assert!(doc.get("closing").is_none());
     running.stop().await.unwrap();
     w.check();
+}
+
+/// A debug or test turn cut by a restart has its probe branch's round end
+/// run alone; that is no task writer evidence, so a later Ready's chain holds
+/// (review 12329, probe debt).
+#[tokio::test(start_paused = true)]
+async fn a_probes_round_end_after_a_restart_is_no_writer_evidence() {
+    for role in ["debug", "test"] {
+        let mut w = W::new().await;
+        let running = w.start().await;
+        w.bind(role, 1).await;
+        w.roles.hold(1);
+        let probe = w
+            .note(role, "probe", "note.assign", json!({"text":"probe"}))
+            .await;
+        w.h.p
+            .hub
+            .until(|hub| !messages(hub, "evt.bridge.turn").is_empty())
+            .await;
+        running.stop().await.unwrap();
+        std::fs::remove_file(w.roles.0.join("hold.1")).unwrap();
+        w.roles
+            .answers(json!({"outcome":"clean","messages":[],"owed_end":paid(H1, true)}));
+        let running = w.start().await;
+        w.h.ack(&probe).await;
+        let name = format!("doc.bridge.seat.worker.{role}.demo.12");
+        let doc = w
+            .until(&name, |d| {
+                d["turns"][0]["owed"]["done"]["published"] == true
+            })
+            .await;
+        assert_eq!(doc["turns"][0]["body"]["can_write"], false, "{role}");
+        assert!(w.turns("round-end-done").is_empty(), "{role}");
+        // The implementor's Ready chain is the task's alone.
+        w.bind("impl", 1).await;
+        w.roles.answers(wrote(H1));
+        let first = w.assign("first").await;
+        w.h.ack(&first).await;
+        running.stop().await.unwrap();
+        w.check();
+    }
 }

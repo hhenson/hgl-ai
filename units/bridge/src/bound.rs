@@ -96,13 +96,13 @@ pub(super) async fn state_once(
     Ok(())
 }
 
-/// Whether the turn `id` is still the document's, or its end is not yet
-/// published.
+/// Whether the end of turn `id` is not yet shown published: only an end in
+/// the document, marked published, lets its note go. A snapshot from before
+/// the turn's admission shows neither, so it holds the note too.
 fn unsettled(value: &Value, id: &Value) -> bool {
-    value["turn"]["id"] == *id
-        || list(value, "turns")
-            .iter()
-            .any(|t| t["body"]["id"] == *id && t["published"] != true)
+    !list(value, "turns")
+        .iter()
+        .any(|t| t["body"]["id"] == *id && t["published"] == true)
 }
 
 /// Whether a turn could run under the worker's binding in force. A pin
@@ -282,6 +282,8 @@ impl Bound {
         match note.as_ref().and_then(|n| n.value.get("end")) {
             Some(end) if end["kind"] == "turn" => {
                 self.settling.push((end["turn"].clone(), d));
+                // A fresh read: the snapshot may predate the admission.
+                self.look(bus).await?;
                 self.ack_settled().await
             }
             _ => Ok(d.ack().await?),
