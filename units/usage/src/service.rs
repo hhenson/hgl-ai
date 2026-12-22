@@ -21,8 +21,7 @@ use crate::fold::{
 use crate::record::{UsageBucket, UsageRecord, rewrite_doc_name, usage_doc_name};
 use crate::schema;
 use crate::store;
-
-const REWRITE_WAY: &str = "rewrite";
+use crate::way::REWRITE as REWRITE_WAY;
 
 /// Idempotency and crash-recovery journal for a `rewrite` override (`doc.usage.rewrite.<id>`).
 #[derive(Debug, Clone, Serialize, Deserialize)]

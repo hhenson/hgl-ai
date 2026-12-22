@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::record::{
-    UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name, label_doc_name,
+    Runtime, UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name,
+    label_doc_name, usage_doc_name,
 };
 
 const ACCOUNT_PREFIX: &str = "doc.usage.account.";
@@ -140,6 +141,15 @@ pub async fn write_label(hub: &dyn Hub, account: &str, label: Option<&str>) -> R
         .await?;
     }
     Ok(())
+}
+
+/// The runtimes that have a `doc.usage.account.<runtime>.<account>`, forgotten or not.
+pub(crate) async fn runtimes_of(hub: &dyn Hub, account: &str) -> Result<Vec<Runtime>> {
+    let keys = hub.doc_keys(ACCOUNT_PREFIX).await?;
+    Ok(Runtime::ALL
+        .into_iter()
+        .filter(|runtime| keys.contains(&usage_doc_name(*runtime, account)))
+        .collect())
 }
 
 /// All forgotten-key markers, keyed by account fingerprint.

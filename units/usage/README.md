@@ -8,7 +8,32 @@ row read by `coordinator/src/rotation.rs`.
 - Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1` (and its own
   `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
-  `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors).
+  `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors), and
+  `override` (below).
+
+## Ways out
+
+```
+hgl-ai usage override                     lists the ways
+hgl-ai usage override rewrite [RUNTIME.]ACCOUNT \
+    --bucket SCOPE WINDOW USED_PCT RESETS_AT [--bucket ...] \
+    --reason REASON [--thread ID] [--id ID]
+hgl-ai usage override skip|unskip MESSAGE --reason REASON [--thread ID] [--id ID]
+```
+
+An account that shows as spent and is not:
+
+```
+hgl-ai usage override rewrite claude.5e1f0c2a9b77 \
+    --bucket all 5h 0 20261218T190000Z --reason "the probe read a stale page"
+```
+
+Each `--bucket` is one window as `usage show --json` names it, with the percent used
+and its UTC reset time, until which the figure holds. The runtime can be left out where
+one account alone has the fingerprint. The hub takes an override from the operator only,
+so this command connects with `[hub]` of the host file, the caller's own settings, and
+every other one with `[usage.hub]`. A refusal exits 1 with its reason. With no answer in
+five minutes the outcome is not known: ask again with the `--id` it prints.
 
 ## Source in v2
 

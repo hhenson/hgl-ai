@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use futures::StreamExt;
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::{Draft, Hub, Message, Place, ScriptedClock, Unit, command::exit_code_for};
@@ -2452,4 +2453,213 @@ async fn a_rewrite_after_forget_does_not_bring_back_an_account_its_login_left() 
         Some(current.account.as_str())
     );
     assert_eq!(stored(&hub, &current).await.replaced_by, None);
+}
+
+fn words(line: &str) -> Vec<String> {
+    line.split_whitespace().map(str::to_owned).collect()
+}
+
+/// hgl-ai#2986: `override` alone lists the ways, and an order that is wrong is a usage
+/// error before anything is sent: this hub has no usage service, and would not answer.
+#[tokio::test]
+async fn override_is_checked_before_it_is_sent() {
+    let (bus, _hub, _svc, _ctx) = fixture();
+    let op = bus.connect("operator");
+    let run = async |line: &str| command::run(&op, &words(line)).await;
+    let listed = run("usage override").await.unwrap();
+    assert_eq!(listed.value, json!(["rewrite", "skip", "unskip"]));
+    assert_eq!(listed.text, "rewrite\nskip\nunskip\n");
+
+    let rewrite = "override rewrite codex.0a1b2c3d4e5f";
+    let five = "--bucket all 5h 0 20261218T200000Z";
+    let long = "x".repeat(129);
+    for (line, why) in [
+        ("override rewrite".to_owned(), "needs a way and an item"),
+        (
+            "override end 0a1b2c3d4e5f --reason r".into(),
+            "is not a way of usage",
+        ),
+        (format!("{rewrite} {five}"), "needs --reason"),
+        (
+            format!("{rewrite} {five} --reason"),
+            "--reason needs a value",
+        ),
+        (
+            format!("{rewrite} {five} --reason a --reason b"),
+            "given twice",
+        ),
+        (format!("{rewrite} --reason r"), "needs --bucket"),
+        (
+            format!("{rewrite} --reason r --bucket all 5h 0"),
+            "needs SCOPE WINDOW",
+        ),
+        (
+            format!("{rewrite} --reason r --bucket all 5h 101 20261218T200000Z"),
+            "from 0 to 100",
+        ),
+        (
+            format!("{rewrite} --reason r --bucket all 5h NaN 20261218T200000Z"),
+            "from 0 to 100",
+        ),
+        (
+            format!("{rewrite} --reason r --bucket all 5h 0 20:00"),
+            "invalid UTC stamp",
+        ),
+        (
+            format!("{rewrite} --reason r --bucket all 5h 0 20261399T000000Z"),
+            "invalid UTC stamp",
+        ),
+        (
+            format!("{rewrite} --reason r {five} {five}"),
+            "all 5h is given twice",
+        ),
+        (
+            format!("{rewrite} --reason r {five} --id no.id"),
+            "is not a request id",
+        ),
+        (
+            format!("{rewrite} --reason r {five} --thread {long}"),
+            "1 to 128 characters",
+        ),
+        (
+            format!("{rewrite} --reason r {five} --force"),
+            "unexpected argument",
+        ),
+        (
+            format!("override rewrite gpt.0a1b2c3d4e5f --reason r {five}"),
+            "unknown runtime",
+        ),
+        (
+            format!("override rewrite codex.XYZ --reason r {five}"),
+            "invalid account",
+        ),
+        ("override skip evt-1".into(), "needs --reason"),
+        (
+            "override skip evt.1 --reason r".into(),
+            "is not a message id",
+        ),
+        (
+            format!("override skip evt-1 --reason r {five}"),
+            "unexpected argument",
+        ),
+    ] {
+        let err = run(&line).await.unwrap_err();
+        assert_eq!(exit_code_for(&err), 2, "{line}: {err:#}");
+        assert!(format!("{err:#}").contains(why), "{line}: {err:#}");
+    }
+    // A reason of spaces is none.
+    let mut blank = words(&format!("{rewrite} {five} --reason"));
+    blank.push("  ".into());
+    assert_eq!(
+        exit_code_for(&command::run(&op, &blank).await.unwrap_err()),
+        2
+    );
+}
+
+/// hgl-ai#2986: the ways through the running service, sent as the operator.
+#[tokio::test]
+async fn override_reaches_the_service_and_says_what_it_did() {
+    let (bus, hub, svc, ctx) = fixture();
+    bus.only("req.usage.override", &["operator"]);
+    let op = bus.connect("operator");
+    let run = async |line: &str| command::run(&op, &words(line)).await;
+    let r = reading("host-1", "cli-way", "20261218T160000Z");
+    let account = r.account.clone();
+    give(&bus, &svc, &ctx, &r, "cli-way-1").await;
+    let running = hgl_ai_usage::start(Arc::new(hub.clone())).await.unwrap();
+
+    // By its fingerprint alone, with the thread and the id passed on.
+    let done = run(&format!(
+        "override rewrite {account} --bucket all 5h 7.5 20261218T200000Z \
+         --bucket all week 40 20261221T000000Z --reason stale --thread th-9 --id ov-cli"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        done.text,
+        format!("rewrite codex.{account} done (ov-cli)\n")
+    );
+    assert_eq!(done.value["state"], "done");
+    let held = stored(&hub, &r).await;
+    let used: Vec<_> = held.buckets.iter().map(|b| b.used_pct).collect();
+    assert_eq!(used, [7.5, 40.0]);
+    let record = hub
+        .doc_get("doc.usage.override.ov-cli")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.value["thread"], "th-9");
+    assert_eq!(record.value["reason"], "stale");
+    assert_eq!(record.value["by"], "operator");
+
+    // The service's refusal, and an account that no record or more than one has.
+    let five = "--bucket all 5h 0 20261218T200000Z --reason r";
+    let refused = run(&format!(
+        "override rewrite kimi.{account} {five} --id ov-no"
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(exit_code_for(&refused), 1);
+    let why = format!("{refused:#}");
+    assert!(why.contains("no usage record for kimi."), "{why}");
+    let none = run(&format!("override rewrite 0a1b2c3d4e5f {five}"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{none:#}").contains("no usage record of"),
+        "{none:#}"
+    );
+    let mut twin = r.clone();
+    twin.runtime = Runtime::Claude;
+    let twin = record_from(&twin, 1);
+    hub.doc_create(&twin.doc_name(), serde_json::to_value(&twin).unwrap())
+        .await
+        .unwrap();
+    let two = run(&format!("override rewrite {account} {five}"))
+        .await
+        .unwrap_err();
+    let why = format!("{two:#}");
+    assert!(
+        why.contains(&format!("claude.{account}, codex.{account}")),
+        "{why}"
+    );
+
+    // A message that the unit cannot get past is set aside, and given again once mended.
+    let stuck = reading("host-1", "cli-stuck", "20261218T160000Z");
+    let name = usage_doc_name(stuck.runtime, &stuck.account);
+    let junk = hub
+        .doc_create(&name, json!({"not": "a record"}))
+        .await
+        .unwrap();
+    let mut holds = hub.doc_watch("doc.usage.stuck.evt-stuck").await.unwrap();
+    let mut d = reading_draft(&stuck);
+    d.body = strip_nulls(d.body);
+    bus.connect("bridge.host-1")
+        .publish(d.id("evt-stuck"))
+        .await
+        .unwrap();
+    while holds.next().await.unwrap().unwrap().value["hold"] != "stuck" {}
+    let skipped = run("override skip evt-stuck --reason junk").await.unwrap();
+    assert!(
+        skipped.text.starts_with("skip evt-stuck done ("),
+        "{}",
+        skipped.text
+    );
+    hub.doc_update(
+        &name,
+        serde_json::to_value(record_from(&stuck, 1)).unwrap(),
+        junk,
+    )
+    .await
+    .unwrap();
+    let given = run("override unskip evt-stuck --reason mended")
+        .await
+        .unwrap();
+    assert!(
+        given.text.starts_with("unskip evt-stuck done ("),
+        "{}",
+        given.text
+    );
+    assert!(stored(&hub, &stuck).await.place > 1);
+    running.stop().await.unwrap();
 }
