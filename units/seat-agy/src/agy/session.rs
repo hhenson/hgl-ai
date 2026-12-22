@@ -11,7 +11,7 @@ use hgl_ai_kit::adaptor::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     ops::Deref,
     os::{
         fd::{AsFd, OwnedFd},
@@ -26,7 +26,6 @@ const SAVED: &str = ".hgl-saved.json";
 /// The forgotten record as `where` found it, for a confined turn, which cannot
 /// read the record itself. A turn can change it, and so only its own refusals.
 const CARRIED: &str = ".hgl-forgotten";
-const MAX_CARRIED: u64 = 1 << 20;
 const MAX_TAG: u64 = 4096;
 /// Maximum size of the id and opaque conversation bytes.
 pub const MAX_BUNDLE: u64 = 256 << 20;
@@ -151,6 +150,20 @@ impl Held {
         self.check()?;
         write_at(&self.lock.0, name, bytes)?;
         self.check()
+    }
+
+    /// `write`, also where a turn left a directory at `name`. That stays in the
+    /// turn's home under another name: to remove what it has by path could
+    /// reach a successor.
+    fn write_over(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        match self.write(name, bytes) {
+            Err(e) if e.kind() == io::ErrorKind::IsADirectory => {
+                let aside = format!("{name}.{}", uuid::Uuid::new_v4());
+                rustix::fs::renameat(&self.lock.0, name, &self.lock.0, aside)?;
+                self.write(name, bytes)
+            }
+            written => written,
+        }
     }
 
     /// Keep a run's capture, as `captures/<uuid>.json`, in the same way.
@@ -501,21 +514,23 @@ fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::R
     Ok(())
 }
 
-fn open_session_file(file: &Path, max: u64) -> io::Result<io::Take<fs::File>> {
+fn open_session_file(file: &Path) -> io::Result<fs::File> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(file)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.len() > max {
+    if !meta.is_file() || meta.nlink() != 1 {
         return Err(io::Error::other("invalid session file"));
     }
-    Ok(file.take(max + 1))
+    Ok(file)
 }
 
 fn read(file: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_session_file(file, max)?.read_to_end(&mut bytes)?;
+    open_session_file(file)?
+        .take(max + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(io::Error::other("session too large"));
     }
@@ -590,7 +605,10 @@ fn hold_session(login: &Path, b: &Binding, session: &str) -> Result<(Held, Tag),
             e
         }
     };
-    let Some(dir) = hold(login, b).map_err(|e| Refusal::io("binding", e))? else {
+    // Without a directory the claim keeps its lock until the record is read:
+    // an import meanwhile would take the session out of it.
+    let mut claim = claim(login, b).map_err(|e| Refusal::io("binding", e))?;
+    let Some(dir) = claim.held.take() else {
         let none = Refusal::new("no-session", "not a session of this binding");
         return Err(refused(None, none));
     };
@@ -605,16 +623,43 @@ fn hold_session(login: &Path, b: &Binding, session: &str) -> Result<(Held, Tag),
 /// record: it reads what `where` carried into the binding, less what a turn
 /// has saved since.
 fn is_forgotten(login: &Path, b: &Binding, dir: Option<&Held>, session: &str) -> bool {
-    let named = |text: &str| text.lines().any(|s| s == session);
-    match (read_record(login, b), dir) {
-        (Ok(text), _) => named(&text),
+    let record = binding_path(login, login::forgotten_mark(login, b)).and_then(fs::File::open);
+    match (record, dir) {
+        (Ok(record), _) => has_line(record, session).unwrap_or(false),
         (Err(e), Some(dir)) if e.kind() == io::ErrorKind::PermissionDenied => {
-            read(&dir.join(CARRIED), MAX_CARRIED)
-                .is_ok_and(|text| named(&String::from_utf8_lossy(&text)))
+            open_session_file(&dir.join(CARRIED))
+                .and_then(|copy| has_line(copy, session))
+                .unwrap_or(false)
                 && read_tag(&dir.join(SAVED), b)
                     .is_none_or(|tag| tag.name != session && tag.id != session)
         }
         _ => false,
+    }
+}
+
+/// Whether a line of `text` is `wanted`, in the memory of one buffer: a record
+/// has no largest size, and a turn may have written its copy.
+fn has_line(text: impl Read, wanted: &str) -> io::Result<bool> {
+    let wanted = wanted.as_bytes();
+    let mut text = io::BufReader::new(text);
+    // How much of `wanted` this line has so far; `None`: it is another line.
+    let mut same = Some(0);
+    loop {
+        let bytes = text.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(same == Some(wanted.len()));
+        }
+        for byte in bytes {
+            if *byte != b'\n' {
+                same = same.filter(|n| wanted.get(*n) == Some(byte)).map(|n| n + 1);
+            } else if same == Some(wanted.len()) {
+                return Ok(true);
+            } else {
+                same = Some(0);
+            }
+        }
+        let read = bytes.len();
+        text.consume(read);
     }
 }
 
@@ -760,13 +805,14 @@ pub fn import(
 pub fn save(login: &Path, b: &Binding, dir: &Held, tag: &Tag) -> io::Result<()> {
     let encoded = encode_tag(tag)?;
     dir.write(TAG, &encoded)?;
-    let noted = match clear_forgotten(login, b, tag) {
-        // Cap keeps a confined turn from the record.
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => dir.write(SAVED, &encoded),
-        cleared => cleared,
-    };
-    if let Err(e) = noted {
-        tracing::warn!("clearing the forgotten mark: {e}");
+    if let Err(e) = clear_forgotten(login, b, tag) {
+        // Cap keeps a confined turn from the record. Leave the entry to the
+        // next command, or fail: the session would still count as forgotten.
+        if e.kind() != io::ErrorKind::PermissionDenied {
+            tracing::warn!("clearing the forgotten mark: {e}");
+        }
+        dir.write_over(SAVED, &encoded)
+            .map_err(|e| io::Error::other(format!("noting that it is not forgotten: {e}")))?;
     }
     Ok(())
 }
@@ -1123,6 +1169,75 @@ mod tests {
         let before = moved.read_dir().unwrap().count();
         assert!(write_at(&held.lock.0, "taken", b"x").is_err());
         assert_eq!(moved.read_dir().unwrap().count(), before);
+    }
+
+    /// The lock is kept while the record is read for a binding with no
+    /// directory: a FIFO in the record's place stops the export there.
+    #[test]
+    fn a_refusal_without_a_directory_holds_the_binding_to_its_end() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        let mark = binding_path(login, login::forgotten_mark(login, &b)).unwrap();
+        private_dir(mark.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(mark.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::thread::scope(|s| {
+            let refused = s.spawn(|| export(login, &b, "C1", &login.join("out")).err().unwrap());
+            // Opens once the export has opened it to read.
+            let mut record = fs::OpenOptions::new().write(true).open(&mark).unwrap();
+            let other = claim(login, &b).err().map(|e| e.to_string());
+            record.write_all(b"C1\n").unwrap();
+            drop(record);
+            assert_eq!(refused.join().unwrap().code, Some("forgotten"));
+            assert!(other.unwrap().contains("in use by another command"));
+        });
+    }
+
+    #[test]
+    fn a_line_is_found_whole_in_a_record_of_any_size() {
+        let long = "x".repeat(1 << 21);
+        let text = format!("C10\n{long}C1\nxC1\n\nC2\nC\nC3");
+        for (wanted, expected) in [
+            ("C10", true),
+            ("C2", true),
+            ("C3", true),
+            ("C1", false),
+            ("x", false),
+            ("C30", false),
+        ] {
+            assert_eq!(
+                has_line(text.as_bytes(), wanted).unwrap(),
+                expected,
+                "{wanted}"
+            );
+        }
+    }
+
+    /// A save that cannot clear the record notes that, whatever has the name.
+    #[test]
+    fn a_save_leaves_its_note_also_over_a_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = worker();
+        let tag = import_as(login, b"C1\noriginal").unwrap();
+        let held = prepare(login, &b).unwrap();
+        // A directory in the record's place fails its read.
+        let mark = binding_path(login, login::forgotten_mark(login, &b)).unwrap();
+        private_dir(&mark).unwrap();
+        save(login, &b, &held, &tag).unwrap();
+        assert_eq!(read_tag(&held.join(SAVED), &b).unwrap(), tag);
+        // One in the note's place moves aside, with what it has.
+        fs::remove_file(held.join(SAVED)).unwrap();
+        private_dir(&held.join(SAVED).join("inner")).unwrap();
+        save(login, &b, &held, &tag).unwrap();
+        assert_eq!(read_tag(&held.join(SAVED), &b).unwrap(), tag);
+        let aside = |entry: io::Result<fs::DirEntry>| {
+            let path = entry.unwrap().path();
+            path.join("inner").is_dir().then_some(path)
+        };
+        assert_eq!(held.read_dir().unwrap().filter_map(aside).count(), 1);
     }
 
     /// The lock beside the bindings outlives a directory that a turn moved.

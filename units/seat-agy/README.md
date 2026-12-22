@@ -13,26 +13,28 @@ adaptor refuses the login. Separate login directories are unavailable (#2453).
 on both platforms. `usage` checks `models` before the structured `/usage` call.
 
 Optional settings are `program` (default `agy` on PATH), `host` (hostname),
-`max_line` (16 MiB), `usage_timeout` (2m), `home` (the user’s absolute
-home, default `$HOME`) and `logins` (the binding root, the home’s
-`.config/hgl-ai/seat-agy/logins`). The native login stays under the home’s
-`.gemini/antigravity-cli`. `~/`, Cargo’s path and the default `RUSTUP_HOME`
-follow the home (an inherited absolute `CARGO_HOME` or `RUSTUP_HOME` wins). `login`, `usage` and the version
-check run with it as `HOME`; a turn and its `models` preflight use the
-binding’s directory, and the turn’s version probe an empty one. Set `home`
-where a confined launch replaces `HOME` with a scratch directory, as macOS
-Seatbelt does (#2793), so `where` and a confined command agree on the login.
-Cap already restores the service `HOME` for `run` only. Write `home` as
-cap’s service `HOME` is spelled: the adaptor refuses `.`, `..` and repeated
-or trailing `/`, and cap compares login link targets byte for byte, so a
-symlinked alias grants no token read. The adaptor checks ownership, file type and
-write permissions. Even with a single file, the CLI version selects the legacy
-token before 1.6 and unified from 1.6 onward. Only the #2458 migration link
-from the legacy name to the same directory’s checked unified file is allowed.
-A missing or blank active token leaves the binding signed out even if the other file
-still holds an old token. `where` then unlinks the binding’s login and refuses
-with `no-login` (#2806). The exit of the CLI ends `login`, `usage` and the
-version check, with whatever is left of its process group (#2804).
+`max_line` (16 MiB), `usage_timeout` (2m), `cleanup_timeout` (5s, for the CLI’s
+killed process group to go), `drain_timeout` (2s, for output still open after the
+CLI’s exit), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
+binding root, the home’s `.config/hgl-ai/seat-agy/logins`). The native login
+stays under the home’s `.gemini/antigravity-cli`. `~/`, Cargo’s path and the
+default `RUSTUP_HOME` follow the home (an inherited absolute `CARGO_HOME` or
+`RUSTUP_HOME` wins). `login`, `usage` and the version check run with it as
+`HOME`; a turn and its `models` preflight use the binding’s directory, and the
+turn’s version probe an empty one. Set `home` where a confined launch replaces
+`HOME` with a scratch directory, as macOS Seatbelt does (#2793), so `where` and a
+confined command agree on the login. Cap already restores the service `HOME` for
+`run` only. Write `home` as cap’s service `HOME` is spelled: the adaptor refuses
+`.`, `..` and repeated or trailing `/`, and cap compares login link targets byte
+for byte, so a symlinked alias grants no token read. The adaptor checks
+ownership, file type and write permissions. Even with a single file, the CLI
+version selects the legacy token before 1.6 and unified from 1.6 onward. Only the
+#2458 migration link from the legacy name to the same directory’s checked unified
+file is allowed. A missing or blank active token leaves the binding signed out
+even if the other file still holds an old token. `where` then unlinks the
+binding’s login and refuses with `no-login` (#2806). The exit of the CLI ends
+`login`, `usage` and the version check, with whatever is left of its process
+group (#2804). `health` shows the times in force.
 
 `where` prepares `<logins>/<account>/sessions/<binding>`. Keys with uppercase
 letters use `case-` plus the key’s lowercase SHA-256 digest so case-insensitive
@@ -89,11 +91,11 @@ whatever has the tag’s or conversation’s name is replaced, and permissions t
 owner lost on the directories are given back. Forget removes the directory in any
 state. A redirected or blocked conversation directory still refuses an import.
 
-A turn that saves its session clears it from the forgotten record. A confined
-one cannot reach the record and leaves `.hgl-saved.json` in the binding for the
-next `where`, `export` or `forget` (#2803). `where` copies the record to
-`.hgl-forgotten` in the binding, so that a confined `run --resume` can tell a
-forgotten session from an unknown one.
+A turn that saves its session clears it from the forgotten record. A confined one
+cannot reach the record and leaves `.hgl-saved.json` in the binding for the next
+`where`, `export` or `forget` (#2803); a turn that can do neither fails. `where`
+copies the record to `.hgl-forgotten` in the binding, so that a confined `run
+--resume` can tell a forgotten session from an unknown one.
 
 The `limit` line of a run comes at its end, just before the result: the CLI can
 recover from an error event and from an error result (#2805).

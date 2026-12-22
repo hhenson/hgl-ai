@@ -9,20 +9,34 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
-/// How long to wait for a killed group to be gone.
-const GONE: Duration = Duration::from_secs(5);
-/// How long output may stay open after the exit, as in the kit's `proc::run`.
-/// Only a helper that left the group can still hold it.
-pub(super) const DRAIN: Duration = Duration::from_secs(2);
+/// How long the cleanup after a CLI's exit may take, by `[seat-agy]`.
+#[derive(Debug, Clone, Copy)]
+pub struct Cleanup {
+    /// `cleanup_timeout`: for a killed group to be gone.
+    pub gone: Duration,
+    /// `drain_timeout`: for output that stays open after the exit, as in the
+    /// kit's `proc::run`. Only a helper that left the group can still hold it.
+    pub drain: Duration,
+}
+
+impl Default for Cleanup {
+    fn default() -> Self {
+        Cleanup {
+            gone: Duration::from_secs(5),
+            drain: Duration::from_secs(2),
+        }
+    }
+}
 
 /// A CLI from `unattended::command`, which leads its own session and group.
 pub(super) struct Cli {
     pub child: tokio::process::Child,
     group: Option<i32>,
+    gone: Duration,
 }
 
 impl Cli {
-    pub fn spawn(cmd: Command) -> io::Result<Self> {
+    pub fn spawn(cmd: Command, cleanup: Cleanup) -> io::Result<Self> {
         let child = tokio::process::Command::from(cmd)
             .kill_on_drop(true)
             .spawn()?;
@@ -30,7 +44,11 @@ impl Cli {
             .id()
             .and_then(|p| i32::try_from(p).ok())
             .filter(|g| *g > 1);
-        Ok(Cli { child, group })
+        Ok(Cli {
+            child,
+            group,
+            gone: cleanup.gone,
+        })
     }
 
     /// Wait for the exit and leave the CLI to be waited for: until then its
@@ -85,7 +103,7 @@ impl Cli {
                 marker: None,
                 pgid: self.group,
             };
-            proc::reap(&tree, Duration::ZERO, GONE).await;
+            proc::reap(&tree, Duration::ZERO, self.gone).await;
         }
     }
 }
@@ -106,13 +124,14 @@ pub(super) enum Failure {
 }
 
 /// Run `cmd` to its exit within `timeout`: whether it succeeded, and at most
-/// `limit` bytes of stdout. The cleanup after the exit has its own bounds.
+/// `limit` bytes of stdout. The cleanup after the exit is bounded by `cleanup`.
 pub(super) async fn output(
     cmd: Command,
     limit: usize,
     timeout: Duration,
+    cleanup: Cleanup,
 ) -> Result<(bool, Vec<u8>), Failure> {
-    let mut cli = Cli::spawn(cmd).map_err(Failure::Start)?;
+    let mut cli = Cli::spawn(cmd, cleanup).map_err(Failure::Start)?;
     let mut stdout = cli.child.stdout.take().expect("piped");
     let mut bytes = Vec::new();
     let exited = tokio::time::timeout(timeout, async {
@@ -133,7 +152,9 @@ pub(super) async fn output(
     }
     let status = cli.wait().await.map_err(Failure::Wait)?;
     // What the CLI wrote before its exit is still in the pipe.
-    if let Ok(read) = tokio::time::timeout(DRAIN, read(&mut stdout, &mut bytes, limit)).await {
+    if let Ok(read) =
+        tokio::time::timeout(cleanup.drain, read(&mut stdout, &mut bytes, limit)).await
+    {
         read?;
     }
     Ok((status.success(), bytes))

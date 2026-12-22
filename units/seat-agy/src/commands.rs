@@ -613,7 +613,13 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             )];
         }
     };
-    let mut out = vec![Check::ok("settings", format!("[{UNIT}] reads"))];
+    let mut out = vec![Check::ok(
+        "settings",
+        format!(
+            "[{UNIT}] reads: usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}",
+            cfg.usage_timeout, cfg.cleanup.gone, cfg.cleanup.drain
+        ),
+    )];
     let spec = proc::CmdSpec {
         program: cfg.program.clone(),
         args: Vec::new(),

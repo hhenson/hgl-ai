@@ -663,8 +663,12 @@ fn a_resume_that_cannot_read_the_record_still_says_forgotten() {
     assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
     let req = json!({"account":"agy-a","binding":binding(1)});
     assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    let record = h.root.join("logins/agy-a/sessions/.forgotten");
+    // A record of any size is carried and read whole.
+    let mark = record.join("worker.impl.demo.12.1");
+    let entries = fs::read_to_string(&mark).unwrap();
+    fs::write(&mark, "C0\n".repeat(1 << 19) + &entries).unwrap();
     let dir = h.where_("agy-a", 1);
-    let record = dir.parent().unwrap().join(".forgotten");
     let confined = |resume: Option<&str>| {
         fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
         let out = h.run("agy-a", 1, NEON, resume, "go");
@@ -684,7 +688,9 @@ fn a_resume_that_cannot_read_the_record_still_says_forgotten() {
         let why = why(session);
         assert!(why.contains(expected), "{session}: {why}");
     }
-    // A confined turn saves the session anew: lost again, it is not forgotten.
+    // A confined turn saves the session anew: lost again, it is not forgotten,
+    // also where a directory had the name of the note that says so.
+    private_dir(&dir.join(".hgl-saved.json/inner")).unwrap();
     assert_eq!(confined(None).code, 0);
     fs::remove_file(dir.join(hgl_ai_seat_agy::agy::session::TAG)).unwrap();
     for prepared in [false, true] {

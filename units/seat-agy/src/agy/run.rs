@@ -305,6 +305,7 @@ pub async fn run(
         env: &spec.env,
         dir: &dir.join(super::auth::NATIVE),
         timeout: cfg.usage_timeout,
+        cleanup: cfg.cleanup,
     };
     if let Err(e) = super::usage::probe(&src).await {
         return (false, cannot_start(&e.why));

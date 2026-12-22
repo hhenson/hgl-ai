@@ -2,7 +2,7 @@
 
 pub mod auth;
 pub mod capture;
-mod child;
+pub mod child;
 pub mod command;
 pub mod login;
 pub mod parser;
@@ -99,6 +99,10 @@ pub struct Settings {
     pub max_line: Option<usize>,
     /// How long one usage probe may take (`2m`).
     pub usage_timeout: Option<String>,
+    /// How long the CLI's killed process group may take to go (`5s`).
+    pub cleanup_timeout: Option<String>,
+    /// How long output may stay open after the CLI's exit (`2s`).
+    pub drain_timeout: Option<String>,
 }
 
 /// The settings, resolved.
@@ -115,6 +119,7 @@ pub struct Config {
     pub host: String,
     pub limits: Limits,
     pub usage_timeout: Duration,
+    pub cleanup: child::Cleanup,
 }
 
 impl Config {
@@ -185,10 +190,16 @@ impl Config {
             Some(p) => expand(p)?,
             None => expand("~")?.join(".config/hgl-ai/seat-agy/logins"),
         };
-        let usage_timeout = match &s.usage_timeout {
+        let duration = |name, set: &Option<String>, default| match set {
             Some(t) => hgl_ai_kit::settings::parse_duration(t)
-                .ok_or_else(|| anyhow::anyhow!("[{UNIT}] usage_timeout: not a duration: {t}"))?,
-            None => Duration::from_secs(120),
+                .ok_or_else(|| anyhow::anyhow!("[{UNIT}] {name}: not a duration: {t}")),
+            None => Ok(default),
+        };
+        let usage_timeout = duration("usage_timeout", &s.usage_timeout, Duration::from_secs(120))?;
+        let cleanup = child::Cleanup::default();
+        let cleanup = child::Cleanup {
+            gone: duration("cleanup_timeout", &s.cleanup_timeout, cleanup.gone)?,
+            drain: duration("drain_timeout", &s.drain_timeout, cleanup.drain)?,
         };
         let mut limits = Limits::default();
         if let Some(n) = s.max_line {
@@ -232,6 +243,7 @@ impl Config {
             },
             limits,
             usage_timeout,
+            cleanup,
         })
     }
 
@@ -272,7 +284,7 @@ pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
     let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
     cmd.arg("--version").stderr(std::process::Stdio::null());
-    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout)
+    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout, cfg.cleanup)
         .await
         .map_err(|e| match e {
             Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
@@ -363,13 +375,18 @@ mod tests {
         );
         std::fs::write(
             &host,
-            "[seat-agy]\nlogins = \"/l\"\nprogram = \"/bin/agy\"\nhost = \"h\"\nusage_timeout = \"30s\"\n",
+            "[seat-agy]\nlogins = \"/l\"\nprogram = \"/bin/agy\"\nhost = \"h\"\nusage_timeout = \"30s\"\ncleanup_timeout = \"9s\"\n",
         )
         .unwrap();
         let c = Config::load(&host, &ctx).unwrap();
         assert_eq!(c.logins.root, PathBuf::from("/l"));
         assert_eq!(c.host, "h");
         assert_eq!(c.usage_timeout, Duration::from_secs(30));
+        assert_eq!(c.cleanup.gone, Duration::from_secs(9));
+        assert_eq!(c.cleanup.drain, Duration::from_secs(2), "the default");
+        std::fs::write(&host, "[seat-agy]\ndrain_timeout = \"soon\"\n").unwrap();
+        let bad = Config::load(&host, &ctx).err().unwrap().to_string();
+        assert!(bad.contains("drain_timeout: not a duration"), "{bad}");
         std::fs::write(&host, "[seat-agy]\nlogin = \"/l\"\n").unwrap();
         assert!(Config::load(&host, &ctx).is_err());
         std::fs::write(&host, "[seat-agy]\nhost = \"\"\n").unwrap();

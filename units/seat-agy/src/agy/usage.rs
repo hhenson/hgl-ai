@@ -285,6 +285,7 @@ pub struct Sources<'a> {
     pub agy: &'a Path,
     pub dir: &'a Path,
     pub timeout: Duration,
+    pub cleanup: super::child::Cleanup,
 }
 
 /// Resolve the active layout before asking for models or usage.
@@ -307,6 +308,7 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
         env: &cfg.env,
         dir: &cfg.home.join(super::auth::NATIVE),
         timeout: cfg.usage_timeout,
+        cleanup: cfg.cleanup,
     };
     probe(src).await?;
     let (success, bytes) = cli_output(src, &AGY_USAGE_ARGS, src.timeout).await?;
@@ -372,7 +374,7 @@ async fn cli_output(
     {
         cmd.current_dir(h);
     }
-    output(cmd, LIMIT, timeout).await.map_err(|e| {
+    output(cmd, LIMIT, timeout, src.cleanup).await.map_err(|e| {
         Skipped::new(match e {
             Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => "CLI is not installed",
             Failure::Start(_) => "could not start CLI",
