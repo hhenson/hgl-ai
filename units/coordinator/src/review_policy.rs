@@ -6,6 +6,8 @@ use hgl_ai_kit::{Doc, Hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::Tuning;
+
 pub use crate::review_facts::{Carry, Proof};
 
 /// Longest document text.
@@ -227,7 +229,64 @@ pub struct Policy {
     pub rule: Vec<Rule>,
 }
 
-pub(crate) fn check_id(what: &str, id: &str) -> Result<(), String> {
+/// Why review rows are refused. What it quotes from them stays whole and is cut
+/// only when shown, by the bounds in force then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    before: String,
+    quoted: Option<Quoted>,
+    after: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Quoted {
+    /// A rule, path, stage or reviewer-group id.
+    Id(String),
+    /// The decoder's error, which can hold any text of the rows.
+    Error(String),
+}
+
+impl Fault {
+    fn new(before: String, quoted: Quoted, after: impl Into<String>) -> Self {
+        Self {
+            before,
+            quoted: Some(quoted),
+            after: after.into(),
+        }
+    }
+
+    fn within(mut self, before: &str) -> Self {
+        self.before.insert_str(0, before);
+        self
+    }
+
+    pub fn text(&self, t: &Tuning) -> String {
+        let quoted = match &self.quoted {
+            None => String::new(),
+            Some(Quoted::Id(id)) => crate::redact::single_line(id, t.policy_id_bytes),
+            Some(Quoted::Error(e)) => crate::redact::single_line(e, t.policy_error_bytes),
+        };
+        format!("{}{quoted}{}", self.before, self.after)
+    }
+}
+
+impl From<String> for Fault {
+    fn from(before: String) -> Self {
+        Self {
+            before,
+            quoted: None,
+            after: String::new(),
+        }
+    }
+}
+
+impl From<&str> for Fault {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+pub(crate) fn check_id(what: &str, id: &str) -> Result<(), Fault> {
     let ok = !id.is_empty()
         && id.len() <= MAX_ID
         && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
@@ -237,9 +296,10 @@ pub(crate) fn check_id(what: &str, id: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
-        Err(format!(
-            "{what} id `{}` is not 1 to {MAX_ID} of [A-Za-z0-9._-], starting alphanumeric",
-            crate::redact::single_line(id, 80)
+        Err(Fault::new(
+            format!("{what} id `"),
+            Quoted::Id(id.into()),
+            format!("` is not 1 to {MAX_ID} of [A-Za-z0-9._-], starting alphanumeric"),
         ))
     }
 }
@@ -258,6 +318,10 @@ fn check_globs(at: &str, key: &str, globs: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn undecoded(e: &dyn std::error::Error) -> Fault {
+    Fault::new("review policy: ".into(), Quoted::Error(e.to_string()), "")
+}
+
 impl Policy {
     /// Parse `text` and validate it: refuses TOML that does not parse, an unknown key, a
     /// reference to an unknown reviewer group or a stage that is not earlier in its path,
@@ -273,24 +337,20 @@ impl Policy {
         {
             return Err("review policy: text has control characters".into());
         }
-        let bad = |e: String| format!("review policy: {}", crate::redact::single_line(&e, 512));
-        let table: toml::Table = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
-        Self::decode(&serde_json::to_value(table).map_err(|e| bad(e.to_string()))?)
+        let shown = |f: Fault| f.text(&Tuning::default());
+        let table: toml::Table = toml::from_str(text).map_err(|e| shown(undecoded(&e)))?;
+        let raw = serde_json::to_value(table).map_err(|e| shown(undecoded(&e)))?;
+        Self::decode(&raw).map_err(shown)
     }
 
-    fn decode(raw: &Value) -> Result<Self, String> {
-        check_shape(raw).map_err(|e| format!("review policy: {e}"))?;
-        let p = Self::deserialize(raw).map_err(|e| {
-            format!(
-                "review policy: {}",
-                crate::redact::single_line(&e.to_string(), 512)
-            )
-        })?;
-        p.validate().map_err(|e| format!("review policy: {e}"))?;
+    fn decode(raw: &Value) -> Result<Self, Fault> {
+        check_shape(raw).map_err(|f| f.within("review policy: "))?;
+        let p = Self::deserialize(raw).map_err(|e| undecoded(&e))?;
+        p.validate().map_err(|f| f.within("review policy: "))?;
         Ok(p)
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Fault> {
         for (name, r) in &self.reviewers {
             check_id("reviewer group", name)?;
             for (k, globs) in r.keys() {
@@ -298,29 +358,29 @@ impl Policy {
             }
         }
         if self.rule.is_empty() || self.rule.len() > MAX_RULES {
-            return Err(format!("the policy has 1 to {MAX_RULES} rules"));
+            return Err(format!("the policy has 1 to {MAX_RULES} rules").into());
         }
         let mut rules = BTreeSet::new();
         for rule in &self.rule {
             check_id("rule", &rule.id)?;
             if !rules.insert(rule.id.as_str()) {
-                return Err(format!("rule {} appears twice", rule.id));
+                return Err(format!("rule {} appears twice", rule.id).into());
             }
             for (k, globs) in rule.when.keys() {
                 check_globs(&format!("rule {}: when", rule.id), k, globs)?;
             }
             if rule.path.is_empty() || rule.path.len() > MAX_PATHS {
-                return Err(format!("rule {} has 1 to {MAX_PATHS} paths", rule.id));
+                return Err(format!("rule {} has 1 to {MAX_PATHS} paths", rule.id).into());
             }
             let mut paths = BTreeSet::new();
             for path in &rule.path {
                 let at = format!("rule {}, path {}", rule.id, path.id);
                 check_id("path", &path.id)?;
                 if !paths.insert(path.id.as_str()) {
-                    return Err(format!("{at} appears twice"));
+                    return Err(format!("{at} appears twice").into());
                 }
                 if path.stage.is_empty() || path.stage.len() > MAX_STAGES {
-                    return Err(format!("{at} has 1 to {MAX_STAGES} stages"));
+                    return Err(format!("{at} has 1 to {MAX_STAGES} stages").into());
                 }
                 self.check_stages(&at, &path.stage)?;
             }
@@ -328,21 +388,22 @@ impl Policy {
         Ok(())
     }
 
-    fn check_stages(&self, at: &str, stages: &[Stage]) -> Result<(), String> {
+    fn check_stages(&self, at: &str, stages: &[Stage]) -> Result<(), Fault> {
         let mut earlier: BTreeSet<&str> = BTreeSet::new();
         for s in stages {
             check_id("stage", &s.id)?;
             let at = format!("{at}, stage {}", s.id);
             if earlier.contains(s.id.as_str()) {
-                return Err(format!("{at} appears twice"));
+                return Err(format!("{at} appears twice").into());
             }
             match &s.reviewer {
                 None => {}
                 Some(ReviewerRef::Named(n)) if self.reviewers.contains_key(n) => {}
                 Some(ReviewerRef::Named(n)) => {
-                    return Err(format!(
-                        "{at}: no reviewer group `{}`",
-                        crate::redact::single_line(n, 80)
+                    return Err(Fault::new(
+                        format!("{at}: no reviewer group `"),
+                        Quoted::Id(n.clone()),
+                        "`",
                     ));
                 }
                 Some(ReviewerRef::Inline(r)) => {
@@ -354,7 +415,8 @@ impl Policy {
             if s.proof.is_empty() {
                 return Err(format!(
                     "{at}: proof lists at least one of sender, key, bridge, stamp"
-                ));
+                )
+                .into());
             }
             // Authors and signers are families: no seat is recorded for them.
             if let Some(e) = s
@@ -362,9 +424,9 @@ impl Policy {
                 .iter()
                 .find(|e| matches!(e, Exclusion::Authors | Exclusion::Signers))
             {
-                return Err(format!(
-                    "{at}: seat_not_in names contributors or stage:<id>, not {e}"
-                ));
+                return Err(
+                    format!("{at}: seat_not_in names contributors or stage:<id>, not {e}").into(),
+                );
             }
             let refs = s.after.iter().map(String::as_str).chain(
                 s.family_not_in
@@ -377,9 +439,10 @@ impl Policy {
             );
             for r in refs {
                 if !earlier.contains(r) {
-                    return Err(format!(
-                        "{at}: `{}` is not an earlier stage of its path",
-                        crate::redact::single_line(r, 80)
+                    return Err(Fault::new(
+                        format!("{at}: `"),
+                        Quoted::Id(r.into()),
+                        "` is not an earlier stage of its path",
                     ));
                 }
             }
@@ -399,7 +462,7 @@ impl Policy {
 
 /// Every place the schema has a table holds a table: `reviewers` and each group, each
 /// `rule`, `when`, `path` and `stage`, and an inline `reviewer`.
-fn check_shape(top: &Value) -> Result<(), String> {
+fn check_shape(top: &Value) -> Result<(), Fault> {
     // Serde can decode structs positionally and null as an absent Option.
     // Reject either before a malformed selector becomes unrestricted.
     fn selectors(v: &Value) -> Result<(), String> {
@@ -429,9 +492,10 @@ fn check_shape(top: &Value) -> Result<(), String> {
         let groups = r.as_object().ok_or("reviewers is not a table")?;
         for (name, g) in groups {
             if !g.is_object() {
-                return Err(format!(
-                    "reviewers.{} is not a table",
-                    crate::redact::single_line(name, 80)
+                return Err(Fault::new(
+                    "reviewers.".into(),
+                    Quoted::Id(name.clone()),
+                    " is not a table",
                 ));
             }
             selectors(g)?;
@@ -472,7 +536,7 @@ fn check_shape(top: &Value) -> Result<(), String> {
                             .as_array()
                             .is_some_and(|a| a.iter().all(Value::is_string))
                     {
-                        return Err(format!("{key} must be a string list"));
+                        return Err(format!("{key} must be a string list").into());
                     }
                 }
             }
@@ -725,7 +789,7 @@ mod tests {
 #[derive(Debug)]
 pub struct PolicyDoc {
     revision: u64,
-    rows: Result<Policy, String>,
+    rows: Result<Policy, Fault>,
 }
 
 impl PolicyDoc {
@@ -767,15 +831,15 @@ impl PolicyDoc {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-    pub fn rows(&self) -> Result<&Policy, &str> {
-        self.rows.as_ref().map_err(String::as_str)
+    pub fn rows(&self) -> Result<&Policy, &Fault> {
+        self.rows.as_ref()
     }
 
     #[cfg(test)]
     pub(crate) fn fixture(text: &str, revision: u64) -> Self {
         Self {
             revision,
-            rows: Policy::parse(text),
+            rows: Policy::parse(text).map_err(Fault::from),
         }
     }
 }

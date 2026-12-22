@@ -52,7 +52,8 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
     };
     let defaults = "history_reads 64 (default 64), review_search_limit 100000 (default 100000), \
                     round_evidence_bytes 1200 (default 1200), escalation_bytes 1024 (default 1024), \
-                    review_value_bytes 128 (default 128), review_reason_bytes 256 (default 256)";
+                    review_value_bytes 128 (default 128), review_reason_bytes 256 (default 256), \
+                    policy_id_bytes 80 (default 80), policy_error_bytes 512 (default 512)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 
@@ -284,4 +285,51 @@ async fn a_new_judge_text_bound_shows_more_without_repeating_the_decision() {
     done(&d, &ctx, &changed(43)).await;
     assert_eq!(shown(&second), [false, true]);
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn new_policy_text_bounds_show_more_without_repeating_the_decision() {
+    // A group name that is too long, and a member the decoder refuses.
+    for (key, member) in [("policy_id_bytes", false), ("policy_error_bytes", true)] {
+        let file = HostFile::new(key);
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let broken = async |name: String| {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["review"] = policy(19);
+                if member {
+                    r["review"]["reviewers"]["first"][name] = json!(["x"]);
+                } else {
+                    r["review"]["reviewers"][name] = json!({"model":["x"]});
+                }
+            })
+            .await;
+        };
+        let shown = |name: &str| -> Vec<bool> {
+            let bodies = decisions(&p, "escalate");
+            let whole = |m: &Message| m.body["reason"].as_str().unwrap().contains(name);
+            bodies.iter().map(whole).collect()
+        };
+        let (first, second) = ("a".repeat(600), "b".repeat(600));
+        broken(first.clone()).await;
+        file.set("review_reason_bytes = 2000\nescalation_bytes = 3000");
+        let d = file.start(played(false));
+        done(&d, &ctx, &m).await;
+        assert_eq!(shown(&first), [false], "{key}");
+        let reason = &decisions(&p, "escalate")[0].body["reason"];
+        assert!(reason.as_str().unwrap().contains("aaa"), "{reason}");
+
+        let raised = format!("review_reason_bytes = 2000\nescalation_bytes = 3000\n{key} = 1000");
+        file.set(&raised);
+        done(&d, &ctx, &changed(42)).await;
+        assert_eq!(shown(&first), [false], "{key}");
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+
+        // A bad value keeps the raised bound for the next reason.
+        file.set(&raised.replace("1000", "15"));
+        broken(second.clone()).await;
+        done(&d, &ctx, &changed(43)).await;
+        assert_eq!(shown(&second), [false, true], "{key}");
+        assert!(answering.findings().is_empty());
+    }
 }

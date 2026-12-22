@@ -66,9 +66,13 @@ in the last slice.
 | `escalation_bytes` | 1024 | 64 to 16384 | Reason in an escalation's decision and note |
 | `review_value_bytes` | 128 | 16 to 16384 | A seat, model or other value, or a list of them, in the judge's text |
 | `review_reason_bytes` | 256 | 16 to 16384 | One reason in the judge's text, such as a refused proof or a path's miss |
+| `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
+| `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 
-An escalation can quote the judge's text, so its detail is cut by the last
-two before `escalation_bytes`. Raise all three to see more of it.
+An escalation can quote the judge's text, so its detail is cut by the two
+`review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
+`policy_*_bytes` key cuts before `review_reason_bytes`. Raise each of them to
+see more.
 
 The coordinator reads the file again for each message and health check, so
 a change needs no restart. A waiting review uses a new search limit at its

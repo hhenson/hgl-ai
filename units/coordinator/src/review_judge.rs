@@ -186,9 +186,7 @@ pub fn judge(
     let revision = Some(doc.revision());
     let parsed = match doc.rows() {
         Ok(p) => p,
-        Err(why) => {
-            return judged(revision, Outcome::Unreadable(why.to_owned()));
-        }
+        Err(why) => return judged(revision, Outcome::Unreadable(why.text(tuning))),
     };
     if doc.revision() == 0 || parsed.validate().is_err() {
         return judged(
@@ -810,7 +808,7 @@ pub(crate) fn alternatives_for<T>(
         return Err(judgement.to_string());
     };
     let tuning = &judgement.tuning;
-    let policy = doc.rows()?;
+    let policy = doc.rows().map_err(|f| f.text(tuning))?;
     let rule = policy
         .rule
         .iter()
