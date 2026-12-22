@@ -73,7 +73,7 @@
         "role": {
           "turn": "20261220T112000Z-host-a-designer-1-1",
           "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-          "asked": ["legacy-control-test"]
+          "asked": ["legacy-control-test", "typed-topic-test"]
         }
       }
     }
@@ -85,7 +85,7 @@
       "role": {
         "turn": "20261220T113100Z-host-a-designer-demo-7-1-2",
         "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-        "asked": []
+        "asked": ["typed-topic-test"]
       }
     }
   }

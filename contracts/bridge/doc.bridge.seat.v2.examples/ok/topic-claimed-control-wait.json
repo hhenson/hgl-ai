@@ -11,7 +11,15 @@
       "session": "claude-opus-5-5-[designer-demo#7]"
     }
   ],
-  "asks": [],
+  "asks": [
+    {
+      "id": "typed-topic-test",
+      "kind": "test",
+      "ref": "20261220-112100-cd0014",
+      "turn": "20261220T111900Z-host-a-designer-demo-7-1-1"
+    }
+  ],
+  "handoff": {"revision": 1, "turn": "20261220T112000Z-host-a-designer-1-1"},
   "turn": {
     "id": "20261220T113100Z-host-a-designer-demo-7-1-2",
     "started_at": "20261220T113100Z",

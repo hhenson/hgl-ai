@@ -1,0 +1,124 @@
+{
+  "args": ["--request", "turn.json", "--json"],
+  "exit": 1,
+  "request": {
+    "turn_id": "20261218T172600Z-host-a-designer-hgl-ai-2420-1-3",
+    "notes_stream": 1734500000000000000,
+    "seat": {"kind": "control", "name": "designer"},
+    "role": "designer",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {"kind": "inbox"},
+    "notes": [
+      {
+        "seq": 115801,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "build-20261218-172000-ab0015",
+            "kind": "note.build",
+            "v": 1,
+            "time": "20261218T172030Z",
+            "sender": "builder",
+            "about": {
+              "repo": "hgl-ai",
+              "issue": 2420,
+              "head": "081758b904176822cd468d609fe391b124fd07d3",
+              "ask": "ask-reused-iterate"
+            },
+            "to_parts": {"kind": "topic", "name": "designer", "repo": "hgl-ai", "issue": 2420}
+          },
+          "body": {
+            "v": 1,
+            "id": "20261218-172000-ab0015",
+            "repo": "hgl-ai",
+            "head": "081758b904176822cd468d609fe391b124fd07d3",
+            "host": "lab1",
+            "platform": "linux",
+            "arch": "x86_64",
+            "executor": "local",
+            "started_at": "20261218T172000Z",
+            "log_dir": "",
+            "status": "pass",
+            "unit": "builder",
+            "recipe_rev": 41,
+            "reused": {"from": "20261127-083000-3fa9c1", "host": "lab1", "how": "pass"},
+            "steps": [
+              {
+                "name": "fmt",
+                "status": "pass",
+                "wall_ms": 900
+              },
+              {
+                "name": "clippy",
+                "status": "pass",
+                "wall_ms": 61000
+              },
+              {
+                "name": "compile",
+                "status": "pass",
+                "wall_ms": 142000,
+                "time_limit_secs": 3600,
+                "log": "compile.log",
+                "log_bytes": 81920,
+                "errors": 0,
+                "warnings": 0,
+                "flaky": false,
+                "first_attempt": {
+                  "exit": null,
+                  "reason": "host out of memory",
+                  "wall_ms": 50400,
+                  "log_bytes": 40960,
+                  "errors": 0,
+                  "warnings": 0,
+                  "artifacts": []
+                }
+              },
+              {
+                "name": "pack",
+                "status": "pass",
+                "wall_ms": 4000,
+                "artifacts": [
+                  "artifacts/pack/bin/hgl-ai-builder",
+                  "artifacts/pack/tests/contract"
+                ]
+              }
+            ],
+            "purpose": "iterate"
+          }
+        },
+        "matched": {
+          "id": "ask-reused-iterate",
+          "kind": "build",
+          "ref": "20261218-172000-ab0015",
+          "turn": "20261218T171900Z-host-a-designer-hgl-ai-2420-1-2",
+          "head": "081758b904176822cd468d609fe391b124fd07d3",
+          "purpose": "iterate"
+        }
+      }
+    ],
+    "topic": {
+      "seat": {"kind": "topic", "name": "designer", "repo": "hgl-ai", "issue": 2420},
+      "session": "claude-opus-5-5-[designer-hgl-ai#2420]"
+    },
+    "topics": [{"kind": "topic", "name": "designer", "repo": "hgl-ai", "issue": 2420}],
+    "handoff": {
+      "revision": 2,
+      "record": {
+        "role": {
+          "turn": "20261218T171900Z-host-a-designer-hgl-ai-2420-1-2",
+          "head": "081758b904176822cd468d609fe391b124fd07d3",
+          "asked": ["ask-reused-iterate"]
+        }
+      }
+    }
+  },
+  "result": {"code": "request", "error": "The source build 20261127-083000-3fa9c1 was replaced by 20261218-172500-9d8e7f. Keep the ask pending."}
+}
