@@ -275,6 +275,7 @@ attempt() {
   shift
   "$@")
 }
+one_by_one() { (HGL_AI_V3_AT_ONCE=1 && export HGL_AI_V3_AT_ONCE && gate "$@"); }
 ran() { grep -qx "$1" "$LOG"; }
 skipped() { grep -F "$1: passed in an earlier attempt" "$work/out"; }
 attempt b1 reject 'FAIL units/other: recipe.toml'
@@ -301,18 +302,60 @@ echo '# fixture' >>ci/v3-hub-units.txt
 commit
 attempt b2 gate >"$work/out"
 ran first && ran other
-# No pass is kept of a target that left the checkout changed.
+# No pass is kept of a target that left the checkout changed, or of one that ends after it.
 rm "$LOG.fixed"
 sed 's/^run = .test -f.*/run = "echo stray >stray"/' units/other/recipe.toml >"$work/stray"
 cp "$work/stray" units/other/recipe.toml
 echo '# fixture' >>ci/v3-hub-units.txt
 commit
-attempt b3 gate >"$work/out"
+attempt b3 one_by_one >"$work/out"
 rm units/other/stray
 attempt b3 gate >"$work/out"
 skipped units/first
 ran other
 rm units/other/stray
+
+# Two units run side by side: each waits for the other, so one by one they never end.
+git restore --source="$good" --staged --worktree .
+mkfifo "$work/one" "$work/two"
+export ONE="$work/one" TWO="$work/two"
+meet() {
+  cat >>"units/$1/recipe.toml" <<TOML
+[[step]]
+name = "meet"
+run = '''$2'''
+TOML
+}
+meet first 'echo "threads $RUST_TEST_THREADS"; echo go >"$ONE" && read -r x <"$TWO"'
+meet other 'read -r x <"$ONE" && echo go >"$TWO"; echo "failed late"; exit 1'
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+base=$(git rev-parse HEAD^)
+(HGL_AI_STRUCTURE_BASE=$base HGL_AI_V3_AT_ONCE=2 RUST_TEST_THREADS=5
+export HGL_AI_STRUCTURE_BASE HGL_AI_V3_AT_ONCE RUST_TEST_THREADS
+reject '  units/other: recipe.toml')
+# The overlapped tests share the threads. One unit's failure keeps the other's result.
+grep -x 'threads 3' "$work/out"
+grep -x 'v3-gate: units/first: ends' "$work/out"
+if grep -x 'v3-gate: units/other: ends' "$work/out"; then exit 1; fi
+# Each target's output is whole: no line of another one is inside it.
+sed -n '/^v3-gate: units\/other: recipe.toml$/,/^failed late$/p' "$work/out" >"$work/block"
+if grep units/first "$work/block"; then exit 1; fi
+# A bad figure gives the default, and says so.
+git restore --source="$good" "$recipe"
+for bad in 0 x 100 ''; do
+  (HGL_AI_V3_AT_ONCE=$bad && export HGL_AI_V3_AT_ONCE && gate first) >"$work/out"
+  grep -x 'v3-gate: runs 4 at once (HGL_AI_V3_AT_ONCE)' "$work/out"
+done
+# A recipe step sees nothing of the runner's own package.
+cat >"$recipe" <<TOML
+$repo_line
+unit = "first"
+[[step]]
+name = "clean"
+run = "! env | grep -E '^CARGO(_PKG_.*|_MANIFEST_.*)?='"
+TOML
+gate first
 
 # Repeated invocations share one Cargo manifest path.
 sort -u "$LOG.runner" >"$work/manifests"
