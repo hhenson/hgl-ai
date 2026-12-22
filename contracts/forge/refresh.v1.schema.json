@@ -24,7 +24,7 @@
           "start"
         ]
       },
-      "description": "Why it was made: the task was bound to the pull request, a forge event, a request in `asks`, a reconciliation, the adaptor's start. Each at most once."
+      "description": "Why it was made: the task was bound to the pull request, a forge event or a webhook that publishes none, a request in `asks`, a reconciliation, the adaptor's start. Each at most once."
     },
     "asks": {
       "type": "array",
