@@ -143,17 +143,12 @@ fn an_end_while_tree_frees_the_place_keeps_the_push_facts() {
 #[test]
 fn an_end_while_ready_or_a_review_reads_the_forge_publishes_nothing() {
     let f = Fixture::new();
-    let mut j = assign();
-    let first = f.turn(&j);
-    let mut pass = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
-    pass["body"]["head"] = json!(f.head());
-    pass["env"]["about"]["head"] = json!(f.head());
-    pass["body"]["build"] = find(&first, "req.builder.run").unwrap()["body"]["id"].clone();
-    j["handoff"] = json!({"revision":1,"record":first["handoff"]});
-    j["notes"][0]["note"] = pass;
+    let first = f.turn(&assign());
+    let build = &find(&first, "req.builder.run").unwrap()["body"]["id"];
+    let j = f.ready_pass(&first["handoff"], build);
     let r = f.ended_at(&j, "ls-remote");
     assert!(find(&r, "evt.roles.ready").is_none());
-    assert_eq!(r["handoff"]["role"], first["handoff"]["role"]);
+    assert_eq!(r["handoff"]["role"], j["handoff"]["record"]["role"]);
 
     let f = Fixture::reviewer();
     let r = f.ended_at(&f.review("review", "clean"), "ls-remote");

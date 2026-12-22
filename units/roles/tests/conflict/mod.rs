@@ -4,7 +4,7 @@ use super::*;
 impl Fixture {
     /// A task whose branch conflicts with main in `both`, and in `gone`, which it deleted.
     /// The checkout is a linked worktree. Returns main.
-    fn conflicting(&self) -> String {
+    pub fn conflicting(&self) -> String {
         let shared = self.root.join("clone");
         fs::rename(&self.src, &shared).unwrap();
         let clone = |args: &[&str]| self.git.run(&shared, args).unwrap();
@@ -36,7 +36,7 @@ impl Fixture {
     }
 
     /// The model's part: `edit` in the checkout, and no other change.
-    fn model(&self, edit: &str) {
+    pub fn model(&self, edit: &str) {
         script(
             &self.root.join("bin/seat-claude"),
             &format!(
@@ -49,7 +49,7 @@ impl Fixture {
         self.git.run(&self.src, ["show", what]).unwrap()
     }
 
-    fn rev(&self, rev: &str) -> Option<String> {
+    pub fn rev(&self, rev: &str) -> Option<String> {
         let args = ["rev-parse", "--verify", "--quiet", rev];
         let out = self.git.run(&self.src, args).ok()?;
         Some(out.trim().to_owned())
@@ -60,7 +60,7 @@ impl Fixture {
     }
 }
 
-fn sent_back(base: &str) -> Value {
+pub fn sent_back(base: &str) -> Value {
     let mut j = assign();
     let note = &mut j["notes"][0]["note"];
     note["env"]["kind"] = json!("note.sendback");

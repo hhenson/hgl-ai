@@ -3,7 +3,8 @@
 use crate::{
     Trees,
     endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
-    job::{Job, build_id, matches},
+    job::{Job, build_id},
+    target::Choice,
     utc_now_stamp,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -23,6 +24,7 @@ pub struct Draft {
     run: Option<String>,
     times: Option<u64>,
     unit: Option<String>,
+    platform: Option<String>,
 }
 
 struct TurnSend<'a> {
@@ -54,9 +56,15 @@ pub async fn send_in_turn(
     let draft = parse(args, input)?;
     let sent = endpoint::submit(turn.endpoint, turn.token, draft).await?;
     let text = if sent["deferred"] == true {
-        "Ready build requested at round end"
+        let part = |key: &str| sent["build"][key].as_str().unwrap_or("any");
+        format!(
+            "Ready build of {} ({}, {}) deferred to the round end, after the push. This is no result.",
+            part("unit"),
+            part("platform"),
+            part("arch")
+        )
     } else {
-        "message accepted for this turn"
+        "message accepted for this turn".to_owned()
     };
     Ok(Done::new(sent, text))
 }
@@ -77,7 +85,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
             // A task turn always drops these claims.
             "--repo" | "--issue" | "--head" | "--from" => continue,
             "--kind" | "--to" | "--body" | "--body-file" | "--priority" | "--build" | "--run"
-            | "--times" | "--unit" => {}
+            | "--times" | "--unit" | "--platform" => {}
             _ => bail!("unsupported note option"),
         }
         ensure!(
@@ -104,6 +112,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
         run: opts.remove("--run"),
         times: opts.remove("--times").map(|s| s.parse()).transpose()?,
         unit: opts.remove("--unit"),
+        platform: opts.remove("--platform"),
     })
 }
 
@@ -115,6 +124,10 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
     ensure!(
         !d.body.trim().is_empty() && d.body.len() <= MAX_REQUEST_BYTES,
         "empty or oversized body"
+    );
+    ensure!(
+        d.kind == "ready" || (d.unit.is_none() && d.platform.is_none()),
+        "--unit and --platform are for a Ready alone"
     );
     if let Some(review) = review {
         let (kinds, expected): (&[&str], _) = if review.signoff {
@@ -133,14 +146,12 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
                 && matches!(d.to.as_deref(), None | Some("controller" | "coordinator"))
                 && d.build.is_none()
                 && d.run.is_none()
-                && d.times.is_none()
-                && d.unit.is_none(),
+                && d.times.is_none(),
             "{expected}"
         );
     } else if matches!(d.kind.as_str(), "debug" | "write-tests") {
         ensure!(
             d.to.is_none()
-                && d.unit.is_none()
                 && d.build.is_some() != d.run.is_some()
                 && d.build.iter().chain(&d.run).all(|s| build_id(s)),
             "name a build or run and no seat"
@@ -159,8 +170,7 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
                 && matches!(d.to.as_deref(), None | Some("controller" | "coordinator"))
                 && d.build.is_none()
                 && d.run.is_none()
-                && d.times.is_none()
-                && (d.unit.is_none() || d.kind == "ready"),
+                && d.times.is_none(),
             "invalid implementor message or target"
         );
     }
@@ -170,7 +180,7 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
 #[derive(Default)]
 pub struct Outbox {
     pub messages: Vec<Value>,
-    pub ready_unit: Option<String>,
+    pub ready: Option<Choice>,
 }
 
 pub struct TurnHandler<'a> {
@@ -199,6 +209,7 @@ impl TurnHandler<'_> {
         let mut out = self.out.borrow_mut();
         let deferred = d.kind == "ready";
         let mut body = json!({"text":d.body});
+        let mut build = Value::Null;
         if let Some(review) = &j.review {
             let scope = self.scope.context("no review checkout")?;
             ensure!(out.messages.is_empty(), "already answered the request");
@@ -225,13 +236,10 @@ impl TurnHandler<'_> {
                 "evt.roles.asked"
             }
             "ready" => {
-                let unit = d.unit.unwrap_or_else(|| j.repo().to_string());
-                ensure!(
-                    matches(&unit, r"^[a-z][a-z0-9-]{0,31}$"),
-                    "name the build unit with --unit"
-                );
-                ensure!(out.ready_unit.is_none(), "already requested a Ready build");
-                out.ready_unit = Some(unit);
+                ensure!(out.ready.is_none(), "already requested a Ready build");
+                let choice = Choice::new(d.unit, d.platform, j.repo())?;
+                build = choice.check(self.trees, j.repo())?;
+                out.ready = Some(choice);
                 "evt.roles.ready"
             }
             "blocked" => "evt.roles.blocked",
@@ -251,12 +259,13 @@ impl TurnHandler<'_> {
         Ok(
             json!({"seq":0,"duplicate":false,"note":{"env":env,"body":body},"repo":j.repo(),
             "issue":j.issue(),"head":head,"main":self.scope.map(|s| &s.main),"family":b.family,"model":b.model,"runtime":b.runtime,
-            "comment_head":null,"deferred":deferred}),
+            "comment_head":null,"deferred":deferred,"build":build}),
         )
     }
 }
 
-pub fn ready_build(job: &Job, head: &str, unit: &str) -> Value {
+/// `build` names the unit and its platform at `head`.
+pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
     let now = utc_now_stamp();
     let id = format!(
         "{}-{}-{}",
@@ -268,30 +277,36 @@ pub fn ready_build(job: &Job, head: &str, unit: &str) -> Value {
     about["head"] = json!(head);
     let mut body = about.clone();
     body["id"] = json!(id);
-    body["unit"] = json!(unit);
+    for (key, value) in build.as_object().unwrap() {
+        body[key] = value.clone();
+    }
     body["purpose"] = json!("ready");
     body["test"] = json!({"release":true});
     json!({"kind":"req.builder.run","about":about,"body":body})
 }
 
-pub fn stamp_ready(job: &Job, head: &str) -> Value {
-    let note = job.pass().unwrap();
+/// `branch` is the remote branch that has `head`. A first Ready has no pull request.
+pub fn stamp_ready(job: &Job, note: &Value, branch: &str, head: &str) -> Value {
     let mut about = job.task();
     about["head"] = json!(head);
     if let Some(pr) = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0) {
         about["pr"] = json!(pr);
     }
     let b = &job.binding;
+    let (ready, number) = match about["pr"].as_u64() {
+        Some(pr) => ("Ready:", pr),
+        None => ("Ready for task", job.issue()),
+    };
     let text = format!(
-        "[{}] Ready: {}#{} at {head}\n\nFamily {}, model {}. Release tests passed on build {}.",
+        "[{}] {ready} {}#{} at {head}\n\nFamily {}, model {}. Release tests passed on build {}.",
         b.runtime,
         job.repo(),
-        about["pr"].as_u64().unwrap_or(job.issue()),
+        number,
         b.family,
         b.model,
         note["body"]["build"].as_str().unwrap()
     );
-    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text}})
+    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text,"branch":branch}})
 }
 
 #[cfg(test)]
@@ -335,6 +350,10 @@ mod tests {
             "--kind signoff",
             "--kind debug --run x",
             "--kind write-tests --run 20261218-170500-9c2e41",
+            "--kind write-tests --build 20261218-170500-9c2e41 --platform linux",
+            "--kind debug --build 20261218-170500-9c2e41 --unit demo",
+            "--kind blocked --platform linux",
+            "--kind done --unit demo",
         ] {
             let args = format!("{draft} --body x")
                 .split_whitespace()
@@ -344,6 +363,32 @@ mod tests {
                 check_target(&parse(&args, &mut std::io::empty()).unwrap(), None).is_err(),
                 "{draft}"
             );
+        }
+    }
+    #[test]
+    fn each_selector_is_given_once_and_with_its_value() {
+        let parsed = |text: &str| {
+            let args = format!("--kind ready --body x {text}")
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            parse(&args, &mut std::io::empty())
+        };
+        let d = parsed("--unit coordinator --platform=linux").unwrap();
+        check_target(&d, None).unwrap();
+        assert_eq!(
+            (d.unit.as_deref(), d.platform.as_deref()),
+            (Some("coordinator"), Some("linux"))
+        );
+        for bad in [
+            "--unit a --unit b",
+            "--platform linux --platform=linux",
+            "--platform",
+            "--arch x86_64",
+            "--host linux",
+            "--branch topic",
+        ] {
+            assert!(parsed(bad).is_err(), "{bad}");
         }
     }
     #[tokio::test]

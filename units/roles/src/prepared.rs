@@ -1,0 +1,270 @@
+//! `cmd.bridge.prepared.v1`: tell the bridge what a turn may write and where it starts,
+//! and act only on its `accepted` (hgl-ai#2965). The bridge's endpoint and token stay in
+//! this process: a run gets the role's own.
+use crate::{
+    Env,
+    endpoint::{ENDPOINT_ENV, TOKEN_ENV},
+    job::id,
+    limits::{BRIDGE_ANSWER, Limits},
+    redact::single_line,
+};
+use anyhow::{Context as _, Result, ensure};
+use serde_json::{Value, json};
+use std::{ffi::OsStr, io, net::SocketAddr};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
+    net::TcpStream,
+    time::timeout,
+};
+
+pub const FLAG: &str = "--prepared-v1";
+const MAX_REPLY: u64 = 64 * 1024;
+const CODES: [&str; 4] = ["not-running", "displaced", "binding", "shape"];
+
+/// What the reply lets the turn do.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    Accepted,
+    /// The bridge kept nothing of the turn.
+    Refused(String),
+    /// Neither leave to act nor proof of a refusal.
+    Unknown(String),
+}
+
+impl Answer {
+    /// Why the turn does not act.
+    pub fn denied(self) -> Option<String> {
+        match self {
+            Self::Accepted => None,
+            Self::Refused(why) => Some(format!("the bridge refused the turn: {why}")),
+            Self::Unknown(why) => Some(format!(
+                "nothing ran, as no answer of the bridge to `prepared` counts: {why}"
+            )),
+        }
+    }
+}
+
+/// The turn's private endpoint of the bridge.
+pub struct Bridge {
+    address: SocketAddr,
+    token: String,
+    env: Env,
+}
+
+impl Bridge {
+    pub fn new(env: &Env) -> Result<Self> {
+        let get = |key: &str| env.get(OsStr::new(key)).and_then(|v| v.to_str());
+        let address: SocketAddr = get(ENDPOINT_ENV)
+            .and_then(|a| a.parse().ok())
+            .with_context(|| format!("{FLAG} needs the bridge's endpoint"))?;
+        let token = get(TOKEN_ENV).unwrap_or_default();
+        ensure!(
+            address.ip().is_loopback(),
+            "the bridge's endpoint is not loopback"
+        );
+        ensure!(!token.is_empty(), "{FLAG} needs the turn's token");
+        Ok(Self {
+            address,
+            token: token.into(),
+            env: env.clone(),
+        })
+    }
+
+    /// One request, and never a second one: what became of a lost one is not known.
+    pub async fn ask(&self, prepared: &Value) -> Answer {
+        let limits = Limits::read(&self.env);
+        let exchange = async {
+            let stream = TcpStream::connect(self.address).await?;
+            exchange(stream, &self.token, prepared).await
+        };
+        match timeout(limits.get(&BRIDGE_ANSWER), exchange).await {
+            Ok(Ok(line)) => answer(prepared, &line),
+            Ok(Err(e)) => Answer::Unknown(single_line(&e.to_string(), 200)),
+            Err(_) => Answer::Unknown(format!("none came: {}", limits.shown(&BRIDGE_ANSWER))),
+        }
+    }
+}
+
+async fn exchange(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    token: &str,
+    prepared: &Value,
+) -> io::Result<Vec<u8>> {
+    let mut stream = tokio::io::BufReader::new(stream);
+    let request = json!({"token":token,"prepared":prepared});
+    stream.write_all(format!("{request}\n").as_bytes()).await?;
+    stream.flush().await?;
+    let mut line = Vec::new();
+    stream.take(MAX_REPLY).read_until(b'\n', &mut line).await?;
+    Ok(line)
+}
+
+/// What one turn says of itself; a recovered debt adds its `checkpoint`.
+pub fn request(
+    (turn_id, binding): (&str, u64),
+    writes: bool,
+    start_head: Option<&str>,
+    session: &str,
+) -> Value {
+    json!({"turn_id":turn_id,"binding":binding,"writes":writes,
+        "start_head":start_head,"session":session})
+}
+
+fn answer(asked: &Value, line: &[u8]) -> Answer {
+    let unknown = |why: &str| Answer::Unknown(why.into());
+    if line.is_empty() {
+        return unknown("the endpoint closed without one");
+    }
+    let Some(reply) = line
+        .strip_suffix(b"\n")
+        .and_then(|line| serde_json::from_slice::<Value>(line).ok())
+    else {
+        return unknown("it is not one JSON line");
+    };
+    let mut kinds = ["accepted", "refused", "error"]
+        .into_iter()
+        .filter(|key| reply.get(key).is_some());
+    let (Some(kind), None) = (kinds.next(), kinds.next()) else {
+        return unknown("it is not exactly one of accepted, refused and error");
+    };
+    let body = &reply[kind];
+    let echoes = |keys: &[&str]| keys.iter().all(|k| body.get(k) == asked.get(k));
+    let text = |key: &str| body[key].as_str().unwrap_or_default();
+    match kind {
+        "accepted"
+            if echoes(&["turn_id", "binding", "writes", "start_head", "session"])
+                && id(text("start"))
+                && body["repeat"].is_boolean() =>
+        {
+            Answer::Accepted
+        }
+        "refused"
+            if echoes(&["turn_id", "binding"])
+                && body["recorded"] == false
+                && CODES.contains(&text("code"))
+                && (1..=256).contains(&text("reason").chars().count()) =>
+        {
+            Answer::Refused(single_line(
+                &format!("{}: {}", text("code"), text("reason")),
+                300,
+            ))
+        }
+        "error" => Answer::Unknown(single_line(body.as_str().unwrap_or("error"), 300)),
+        _ => unknown(&format!("its `{kind}` is not for this request")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contract(part: &str) -> Vec<(String, Value)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/bridge/cmd.bridge.prepared.v1.examples")
+            .join(part);
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+                (
+                    name,
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn read(asked: &Value, reply: &Value) -> Answer {
+        answer(asked, format!("{reply}\n").as_bytes())
+    }
+
+    #[test]
+    fn every_example_reply_is_read_as_its_contract_says() {
+        for (name, v) in contract("ok") {
+            let got = read(&v["request"]["prepared"], &v["reply"]);
+            let fits = match &got {
+                Answer::Accepted => v["reply"]["accepted"].is_object(),
+                Answer::Refused(_) => v["reply"]["refused"].is_object(),
+                Answer::Unknown(_) => v["reply"]["error"].is_string(),
+            };
+            assert!(fits, "{name}: {got:?}");
+        }
+        for (name, v) in contract("bad") {
+            // The others are bad requests, with a reply that fits.
+            if !["accepted-", "refused-", "empty-"]
+                .iter()
+                .any(|p| name.starts_with(p))
+            {
+                continue;
+            }
+            let got = read(&v["request"]["prepared"], &v["reply"]);
+            assert!(matches!(got, Answer::Unknown(_)), "{name}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_reply_to_another_request_or_a_broken_one_is_neither_yes_nor_no() {
+        let all = contract("ok");
+        let of = |name: &str| all.iter().find(|(n, _)| n == name).unwrap().1.clone();
+        for (name, part, keys) in [
+            (
+                "implementor-resume",
+                "accepted",
+                &["turn_id", "binding", "writes", "start_head", "session"][..],
+            ),
+            (
+                "refused-displaced-before-save",
+                "refused",
+                &["turn_id", "binding"],
+            ),
+        ] {
+            let v = of(name);
+            let asked = &v["request"]["prepared"];
+            for key in keys {
+                let mut reply = v["reply"].clone();
+                reply[part][key] = json!("other");
+                let got = read(asked, &reply);
+                assert!(matches!(got, Answer::Unknown(_)), "{key}: {got:?}");
+            }
+            let mut mixed = v["reply"].clone();
+            mixed["error"] = Value::Null;
+            assert!(matches!(read(asked, &mixed), Answer::Unknown(_)));
+            let whole = v["reply"].to_string();
+            for line in ["", "\n", "[]\n", "null\n", &whole, &whole[..40]] {
+                let got = answer(asked, line.as_bytes());
+                assert!(matches!(got, Answer::Unknown(_)), "{line}: {got:?}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_line_goes_out_and_the_wait_for_the_reply_can_end() {
+        let (mut bridge, ours) = tokio::io::duplex(4096);
+        let asked = json!({"turn_id":"t"});
+        let wait = std::time::Duration::from_secs(60);
+        let sent = timeout(wait, exchange(ours, "secret", &asked)).await;
+        assert!(sent.is_err());
+        let mut line = String::new();
+        bridge.read_to_string(&mut line).await.unwrap();
+        assert_eq!(
+            line,
+            format!("{}\n", json!({"token":"secret","prepared":asked}))
+        );
+    }
+
+    #[test]
+    fn the_flag_needs_a_loopback_endpoint_and_a_token() {
+        let env = |address: &str, token: &str| {
+            Env::from([
+                (ENDPOINT_ENV.into(), address.into()),
+                (TOKEN_ENV.into(), token.into()),
+            ])
+        };
+        assert!(Bridge::new(&env("127.0.0.1:9", "t")).is_ok());
+        for (address, token) in [("127.0.0.1:9", ""), ("192.0.2.1:9", "t"), ("", "t")] {
+            assert!(Bridge::new(&env(address, token)).is_err(), "{address}");
+        }
+        assert!(Bridge::new(&Env::new()).is_err());
+    }
+}

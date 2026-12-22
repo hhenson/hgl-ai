@@ -57,6 +57,15 @@ pub struct WorkRecord {
     /// Original writer and starting head, durable before launch through push.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<(String, String)>,
+    /// The last `active` whose round end was pushed. The bridge may not have heard of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrote: Option<(String, String)>,
+    /// A writer whose `prepared` the bridge may have saved, until it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<Successor>,
+    /// The commit that settled the last owed round end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
     /// The running or last turn's seat and model, written by the bridge at turn start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<Stamp>,
@@ -85,6 +94,33 @@ pub struct WorkRecord {
     /// When `held` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_at: Option<String>,
+}
+
+impl WorkRecord {
+    pub fn activate(&mut self, next: Successor) {
+        self.stamp = Some(next.stamp);
+        self.active = Some((next.turn, next.start));
+    }
+}
+
+/// The writer that a `prepared` names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Successor {
+    pub turn: String,
+    pub start: String,
+    pub stamp: Stamp,
+}
+
+/// An owed round end with a commit of its own. No later step adds to it: what the tree
+/// holds past `committed` is the next writer's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// The bridge's id of the owing end.
+    pub end: String,
+    /// The turn that owed it.
+    pub writer: String,
+    pub start: String,
+    pub committed: String,
 }
 
 /// A merge that the role began and the model settles by editing files alone (hgl-ai#2991).
@@ -834,6 +870,79 @@ impl Trees {
         }
     }
 
+    /// Push the commit that an owed round end already has, and commit nothing: what else
+    /// the tree holds is the next writer's.
+    pub(crate) async fn push_checkpoint(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        head: &str,
+    ) -> Result<std::result::Result<bool, Refused>> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        let out = self.push_committed(dir, file, head, &mut rec).await;
+        let why = match &out {
+            Ok(Ok(_)) if self.changed(&self.checkout)?.is_empty() => None,
+            // The next writer still has to hear what the round end refused.
+            Ok(Ok(_)) => return out,
+            Ok(Err(why)) => Some(why.to_string()),
+            Err(e) => Some(format!("push failed: {e}")),
+        };
+        rec.held_at = why.as_ref().map(|_| crate::utc_now_stamp());
+        rec.held = why.map(|why| single_line(&why, 2048));
+        write_work(dir, &rec)?;
+        out
+    }
+
+    async fn push_committed(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        head: &str,
+        rec: &mut WorkRecord,
+    ) -> Result<std::result::Result<bool, Refused>> {
+        let (Some(branch), Some(local)) = (file.branch.as_deref(), file.local()) else {
+            return Err(TreeError::Invalid("not an implementor tree".into()));
+        };
+        let src = &self.checkout;
+        let at = self.rev(src, "HEAD")?;
+        let why = match self.off_branch(src, local)? {
+            Some(why) => Some(why),
+            None if at != head => Some(format!(
+                "HEAD is {at}, not {head}, which was committed for the owed round end"
+            )),
+            None if rec.committing.is_some() => Some("a commit is not finished".into()),
+            None if rec.branch.as_deref() != Some(branch) => {
+                Some("the journal is of another branch".into())
+            }
+            None => self.lacks_recorded(src, head, rec)?,
+        };
+        if let Some(why) = why {
+            return Ok(Err(Refused::Blocked(why)));
+        }
+        let out = self.push_owed(dir, src, file, branch, head, rec).await?;
+        if out.is_ok() {
+            self.keep(src, local, None)?;
+        }
+        Ok(out)
+    }
+
+    /// `git status --porcelain -z` of every file.
+    fn changed(&self, src: &Path) -> Result<Vec<u8>> {
+        self.git.run_bytes_env(
+            src,
+            args(&[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ]),
+            &[],
+        )
+    }
+
     /// Why `head` cannot carry the record: it lacks the commit on origin or the one owed.
     fn lacks_recorded(&self, src: &Path, head: &str, rec: &WorkRecord) -> Result<Option<String>> {
         for (what, at) in [("owed to origin", &rec.pending), ("on origin", &rec.pushed)] {
@@ -1274,7 +1383,7 @@ impl Trees {
 
     /// Whether `head` holds `commit` (is it or descends from it).
     /// A lookup that fails is an error, never "not held": what is owed is kept.
-    fn holds(&self, src: &Path, head: &str, commit: &str) -> Result<bool> {
+    pub(crate) fn holds(&self, src: &Path, head: &str, commit: &str) -> Result<bool> {
         if head == commit {
             return Ok(true);
         }
@@ -1793,18 +1902,7 @@ impl Trees {
             .origin_head(file, branch)
             .await
             .map_err(|e| single_line(&e.to_string(), 300));
-        let status = self.git.run_bytes_env(
-            &src,
-            args(&[
-                "--no-optional-locks",
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--no-renames",
-            ]),
-            &[],
-        )?;
+        let status = self.changed(&src)?;
         let mut changed = Named::default();
         for e in crate::nul_paths(&status).filter(|p| !p.is_empty()) {
             changed.push(&String::from_utf8_lossy(e));

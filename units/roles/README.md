@@ -28,6 +28,7 @@ in force, and the message of what a wait ended names the value.
 | `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge |
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
+| `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -49,6 +50,42 @@ Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.
 
+## Prepared turns
+
+With `--prepared-v1` a turn asks the bridge before it acts (#2965). It sends
+one `cmd.bridge.prepared.v1` line to the bridge's private endpoint and waits
+up to `bridge_answer`. The flag needs a bound worker and that endpoint, or
+the command fails before any effect. The run and the Git commands never get
+the bridge's endpoint or token. Without the flag nothing is asked.
+
+| Turn | `writes` | `start_head` | `session` |
+| --- | --- | --- | --- |
+| implementor | true | the locked HEAD after any recovery | `new` or `resume` |
+| review, sign-off | false | the head reviewed | `new` in a first round, else as saved |
+| Ready pass | false | the head checked | `none` |
+| close | false | null | `none` |
+
+Only an `accepted` that repeats the request lets the turn go on. Then come
+the merge of `main`, the launch and the round end. A close sends its lines
+and removes the place only then. `refused` proves that the bridge kept
+nothing. Any other reply, or none, is unknown. Both give `prep-failed` with
+no message and no round end of the turn's own. A recovery that ran first is
+still returned. An end from the controller does not cut the exchange short.
+An accepted writer that was ended launches nothing and makes its round end.
+
+The recovery of an owed round end comes first and is not asked for. Its
+first commit is its checkpoint: a later turn pushes that commit and never
+adds to it, and what else the tree holds is the next writer's. A checkout
+that is not at the checkpoint starts no writer. The preparation carries the
+checkpoint with the handoff of the turn that owed it. A round end alone, or
+one with no checkpoint, asks nothing.
+
+The journal names the writer before the request goes out. After an unknown
+answer the next request decides: a debt with another ID than the recovered
+one is that writer's, and otherwise the bridge kept nothing of it.
+
+## Checkout and merges
+
 The model has no Git: the checkout's Git directory is in the shared clone,
 which cap does not grant. For a conflict that a `note.sendback` names in
 `conflict.base`, the role checks that the commit is on origin's `main` and
@@ -60,12 +97,60 @@ Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. The role
 does not merge where a submodule conflicts, and the prompt says so.
 
-Inside the turn, `note send --kind ready --body-file FILE [--unit UNIT]`
-requests a release build at the pushed head. The unit defaults to the
-repository name. A local acknowledgement has sequence zero. The role
-records the requested build ID in `asked` and checks the tester's `build`.
-The bridge assigns the envelope ID separately (#2565). Only a matching
-tester pass on a clean, pushed head yields Ready, without running a model.
+## Asking for a Ready build
+
+Inside the turn, `note send --kind ready [--unit UNIT] [--platform
+linux|macos|windows] --body-file FILE` asks for a release build at the head
+that the round end pushes (#2676). The answer has sequence zero and
+`deferred`: it is no result. A push that fails sends no build.
+
+The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
+nothing of a recipe. `--platform` limits the list to one OS. Of what is
+left it takes the platform of this host, else the first one listed, and
+sets `unit`, `platform` and `arch` (`arm64` is `aarch64`). So a Mac that
+changes a unit of the hub host gets a Linux build without a flag. A
+platform that the unit does not list, or a unit that is not there, is
+refused.
+
+It looks twice: in the checkout when the model asks, so that a wrong choice
+can be corrected, and at the pushed commit, which decides. The unit
+defaults to the repository's own name. Without a `unit.toml` of that name,
+the request names a platform only where `--platform` does, and no `arch`.
+
+`--unit` and `--platform` are for a Ready alone, each at most once. The
+choice is of a build. It names no host, and the lander's gates stay as
+they are.
+
+## Instructions
+
+The implementor's prompt says how to ask for a Ready build, for tests and
+for debugging, how the answers come, and what is not available. The text is
+in `skills/`, compiled into the program: no home is read or written, and
+v2's skill is not needed. Where the branch has changed one unit since
+`main`, the prompt has the whole command with that unit and its platform.
+The prompts of a review and a sign-off have none of this.
+
+## Replies
+
+The handoff's `asked` holds envelope IDs that the bridge supplied, less
+those that a delivery of this turn answered. The role never lists the ID of
+a build, or one for a message that is not published yet (#2666): the bridge
+adds the turn's own asks. A turn that did not act, or whose release failed,
+returns the list as it came.
+
+A reply ends a wait only with `notes[].matched`, the row that the bridge
+proved. The role checks that row against the note before the turn starts:
+the ask, the recipient, the reference, the requested head, purpose,
+platform and arch, and the kind of test. A mismatch refuses the request. A
+build or test note must also come from the builder or the tester, by the
+identities in `contracts/{builder,tester}/hub.toml` that were compiled in.
+Where those are per host, the sender's host must be the one the note
+states. A note without a match is news and ends nothing.
+
+Ready needs the matched release pass of a Ready build at the clean pushed
+head of the last round end, with nothing owed. It runs no model. It names
+the remote branch that was checked, and a pull request only where the
+tester's note has one. A failure ends its wait and goes to the model.
 
 ## Review
 
@@ -196,6 +281,17 @@ restart and replay order, duplicate assigns and v2 legacy records
 retrying a failed removal is a case here. The other 13 test bridge
 cursors, the hub tree registry and the host report. `service.rs` and
 `cleanup.rs` have no inline tests.
+
+For #2666 the clean and pushed checks stay as moved for #2487. Matched
+replies and the envelope IDs of the handoff have no v2 source at
+`564092aba6cbcb1e934fbae7079941e4eb86914e`, so no v2 test was moved or left
+out. The cases are the matched and refused examples of `cmd.roles.turn.v2`.
+
+For #2676 the platform names come from `Target::from_str` and
+`RunArgs.platform` in `crates/hgl-ai/src/cmd/build.rs` at the same commit.
+`auto` is left out: that is what no flag means here. The instructions
+replace the build, reply and turn-end parts of `skill/SKILL.md`. v2 does not
+choose a platform after the turn, and has no test or debug skill.
 
 Run `sh ci/v3-gate.sh roles` from the repository root. Integration tests
 run the built command against real Git and a bare remote with the kit

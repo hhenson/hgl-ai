@@ -14,6 +14,8 @@ hgl_ai_kit::command_player_test!();
 mod close;
 mod conflict;
 mod ended;
+mod platform;
+mod prepared;
 mod review;
 
 fn roots() -> [PathBuf; 1] {
@@ -193,6 +195,9 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HGL_AI_HUB_CREDENTIAL", "must-not-be-inherited")
+            // Never the endpoint of a bridge whose turn runs these tests.
+            .env_remove("HGL_AI_NOTE_ENDPOINT")
+            .env_remove("HGL_AI_NOTE_TOKEN")
             .env(
                 "PATH",
                 format!(
@@ -205,6 +210,10 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
     }
     fn turn(&self, req: &Value) -> Value {
         let output = self.command(req).output().unwrap();
+        self.checked(req, &["--request", "request", "--json"], output)
+    }
+    /// The result of a finished command, checked with its messages.
+    fn checked(&self, req: &Value, args: &[&str], output: std::process::Output) -> Value {
         assert!(output.status.success(), "{output:?}");
         let mut lines = String::from_utf8(output.stdout)
             .unwrap()
@@ -212,8 +221,7 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
             .map(|s| serde_json::from_str::<Value>(s).unwrap())
             .collect::<Vec<_>>();
         let result = lines.pop().unwrap();
-        let mut record =
-            json!({"args":["--request","request","--json"],"request":req,"result":result,"exit":0});
+        let mut record = json!({"args":args,"request":req,"result":result,"exit":0});
         if !lines.is_empty() {
             record["control"] = json!({"out":lines,"in":[]});
         }
@@ -264,6 +272,31 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+/// An outstanding ask whose id looks like a build's.
+const OTHER_ASK: &str = "20261218-120000-aa0001";
+
+impl Fixture {
+    /// The turn that brings the release pass of the Ready `build` at HEAD, as the bridge
+    /// matched it to the id that it gave the request.
+    fn ready_pass(&self, handoff: &Value, build: &Value) -> Value {
+        let mut j = assign();
+        j["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+        let mut note = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
+        note["body"]["head"] = json!(self.head());
+        note["body"]["build"] = build.clone();
+        let env = note["env"].as_object_mut().unwrap();
+        env.remove("to");
+        env.insert("to_parts".into(), j["seat"].clone());
+        env["about"] = json!({"repo":"demo","issue":12,"head":self.head(),"ask":"evt-ready"});
+        j["notes"][0]["note"] = note;
+        j["notes"][0]["matched"] = json!({"id":"evt-ready","kind":"build","ref":build,
+            "head":self.head(),"purpose":"ready","platform":"linux"});
+        j["handoff"] = json!({"revision":1,"record":handoff});
+        j["handoff"]["record"]["role"]["asked"] = json!([OTHER_ASK, "evt-ready"]);
+        j
     }
 }
 
@@ -394,7 +427,8 @@ fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
     assert_eq!(build["body"]["purpose"], "ready");
     assert_eq!(build["body"]["head"], f.head());
     assert!(build.get("id").is_none());
-    assert_eq!(r["handoff"]["role"]["asked"], json!([build["body"]["id"]]));
+    // Only the bridge knows the id of the ask.
+    assert_eq!(r["handoff"]["role"]["asked"], json!([]));
     let usage = find(&r, "evt.roles.run").unwrap();
     assert_eq!(usage["body"]["seat"], req["seat"]);
     assert_eq!(usage["body"]["binding"], 1);
@@ -532,6 +566,10 @@ impl Fixture {
     /// Kill the role of `j` while its run goes on, and leave that run a last edit to make
     /// when it is told to end.
     fn orphan(&self, j: &Value) {
+        self.orphaned(self.command(j));
+    }
+
+    fn orphaned(&self, mut role: Command) {
         for name in ["started", "never"] {
             self.fifo(name);
         }
@@ -542,8 +580,7 @@ exec 2>/dev/null
 echo up >started
 cat never || :"#,
         );
-        let mut role = self
-            .command(j)
+        let mut role = role
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
@@ -589,41 +626,46 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
     let f = Fixture::new();
     let mut j = assign();
     let first = f.turn(&j);
-    let mut pass = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
-    pass["body"]["head"] = json!(f.head());
-    pass["env"]["about"]["head"] = json!(f.head());
-    // Keep the independent bridge envelope id from the tester example.
-    let build = find(&first, "req.builder.run").unwrap();
-    pass["body"]["build"] = build["body"]["id"].clone();
-    assert_ne!(pass["body"]["build"], pass["env"]["about"]["ask"]);
-    j["turn_id"] = "20261219T093000Z-impl-demo-12-2".into();
-    j["handoff"] = json!({"revision":1,"record":first["handoff"]});
-    j["notes"][0]["note"] = pass;
+    let build = &find(&first, "req.builder.run").unwrap()["body"]["id"];
+    j = f.ready_pass(&first["handoff"], build);
     let mut mixed = j.clone();
     mixed["notes"]
         .as_array_mut()
         .unwrap()
         .push(assign()["notes"][0].clone());
-    let output = f.command(&mixed).output().unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    assert_eq!(f.run.runs().len(), 1);
-    let mut wrong = j.clone();
-    wrong["notes"][0]["note"]["body"]["build"] = "20261218-170500-9c2e41".into();
-    let rejected = f.turn(&wrong);
-    assert!(find(&rejected, "evt.roles.ready").is_none());
-    assert_eq!(
-        rejected["handoff"]["role"]["asked"],
-        first["handoff"]["role"]["asked"]
-    );
-    j["handoff"]["record"] = rejected["handoff"].clone();
-    let ready = f.turn(&j);
-    assert_eq!(ready["handoff"]["role"]["asked"], json!([]));
-    assert_eq!(ready["outcome"], "clean", "{ready}");
-    assert_eq!(
-        find(&ready, "evt.roles.ready").unwrap()["about"]["head"],
-        f.head()
-    );
-    assert!(ready.get("run").is_none());
+    let mut wrong_build = j.clone();
+    wrong_build["notes"][0]["note"]["body"]["build"] = "20261218-170500-9c2e41".into();
+    let mut wrong_ask = j.clone();
+    wrong_ask["notes"][0]["note"]["env"]["about"]["ask"] = OTHER_ASK.into();
+    let mut retired = j.clone();
+    retired["handoff"]["record"]["role"]["asked"] = json!([OTHER_ASK, build]);
+    for refused in [mixed, wrong_build, wrong_ask, retired] {
+        let output = f.command(&refused).output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+    }
+    assert_eq!((f.run.runs().len(), f.tree.runs().len()), (1, 1));
+    // The pull request is stated only where the tester's note has one.
+    for pr in [None, Some(40)] {
+        if let Some(pr) = pr {
+            j["notes"][0]["note"]["env"]["about"]["pr"] = json!(pr);
+        }
+        let ready = f.turn(&j);
+        assert_eq!(ready["outcome"], "clean", "{ready}");
+        assert_eq!(ready["handoff"]["role"]["asked"], json!([OTHER_ASK]));
+        let sent = find(&ready, "evt.roles.ready").unwrap();
+        let mut about = json!({"repo":"demo","issue":12,"head":f.head()});
+        if let Some(pr) = pr {
+            about["pr"] = json!(pr);
+        }
+        assert_eq!(
+            (&sent["about"], &sent["body"]["branch"]),
+            (&about, &json!("q12-fix"))
+        );
+        let text = sent["body"]["text"].as_str().unwrap();
+        let named = pr.map_or("Ready for task demo#12 at", |_| "Ready: demo#40 at");
+        assert!(text.contains(named), "{text}");
+        assert!(ready.get("run").is_none());
+    }
     assert_eq!(f.run.runs().len(), 1);
 
     let head = f.head();
@@ -677,6 +719,31 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
     no_recovery(&f.turn(&j));
     assert_eq!(f.head(), head);
     assert_eq!(f.run.runs().len(), 1);
+}
+
+/// Without its match a pass is only news, and a failure ends its wait and goes to the model.
+#[test]
+fn an_unmatched_pass_and_a_matched_failure_reach_the_model_and_make_no_ready() {
+    for matched in [false, true] {
+        let f = Fixture::new();
+        let first = f.turn(&assign());
+        let build = &find(&first, "req.builder.run").unwrap()["body"]["id"];
+        let mut j = f.ready_pass(&first["handoff"], build);
+        let item = j["notes"][0].as_object_mut().unwrap();
+        let left = if matched {
+            item["note"]["body"]["status"] = json!("fail");
+            item["note"]["body"]["tests"]["failed"] = json!(1);
+            json!([OTHER_ASK])
+        } else {
+            item.remove("matched");
+            json!([OTHER_ASK, "evt-ready"])
+        };
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        assert!(find(&r, "evt.roles.ready").is_none());
+        assert_eq!(r["handoff"]["role"]["asked"], left);
+        assert_eq!(f.run.runs().len(), 2);
+    }
 }
 
 #[test]
@@ -1536,25 +1603,20 @@ fn a_failed_free_does_not_retire_the_ready_wait() {
     let f = Fixture::new();
     let mut j = assign();
     let first = f.turn(&j);
-    let mut pass = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
-    pass["body"]["head"] = json!(f.head());
-    pass["env"]["about"]["head"] = json!(f.head());
-    pass["body"]["build"] = find(&first, "req.builder.run").unwrap()["body"]["id"].clone();
-    j["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
-    j["notes"][0]["note"] = pass;
-    j["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    let build = &find(&first, "req.builder.run").unwrap()["body"]["id"];
+    j = f.ready_pass(&first["handoff"], build);
     f.free.answer("read-error.json").unwrap();
     let failed = f.turn(&j);
     assert_eq!(failed["outcome"], "failed");
     assert!(find(&failed, "evt.roles.ready").is_none());
     assert_eq!(
         failed["handoff"]["role"]["asked"],
-        first["handoff"]["role"]["asked"]
+        j["handoff"]["record"]["role"]["asked"]
     );
     f.pushed(&failed);
     f.free.answer("gate-builder.json").unwrap();
     j["handoff"]["record"] = failed["handoff"].clone();
     let retry = f.turn(&j);
     assert!(find(&retry, "evt.roles.ready").is_some());
-    assert_eq!(retry["handoff"]["role"]["asked"], json!([]));
+    assert_eq!(retry["handoff"]["role"]["asked"], json!([OTHER_ASK]));
 }

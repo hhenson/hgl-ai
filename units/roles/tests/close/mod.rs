@@ -6,7 +6,7 @@ fn example() -> Value {
 }
 
 /// The example's request, at the host whose place tree's examples name.
-fn landed() -> Value {
+pub fn landed() -> Value {
     let mut req = example()["request"].take();
     req["binding"]["host"] = json!("host-a");
     req["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
@@ -39,7 +39,7 @@ impl Fixture {
     }
 
     /// Each removal's command line.
-    fn removals(&self) -> Vec<String> {
+    pub fn removals(&self) -> Vec<String> {
         fs::read_to_string(self.root.join("removals"))
             .unwrap_or_default()
             .lines()

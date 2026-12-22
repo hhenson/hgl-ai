@@ -1,5 +1,5 @@
 use super::*;
-mod signoff;
+pub mod signoff;
 
 impl Fixture {
     pub fn reviewer() -> Self {
@@ -43,7 +43,7 @@ exec run/program "$@"
         f
     }
 
-    fn change(&self, text: &str) {
+    pub fn change(&self, text: &str) {
         fs::write(self.src.join("file"), text).unwrap();
         self.git.run(&self.src, ["add", "file"]).unwrap();
         self.git.run(&self.src, ["commit", "-qm", text]).unwrap();
@@ -206,6 +206,10 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     let result = f.review_run(&first, "findings", 0);
     assert!(prompt().contains("Read the whole diff") && prompt().contains("Fix drain"));
     assert!(prompt().contains("+first"));
+    // A reviewer asks for no build, test or debugger.
+    for kind in ["ready", "write-tests", "debug"] {
+        assert!(!prompt().contains(&format!("--kind {kind}")), "{kind}");
+    }
     let main = &find(&result, "evt.roles.receipt").unwrap()["body"]["main"];
     let earlier = f.head();
     f.change("corrected");
