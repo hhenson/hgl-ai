@@ -19,18 +19,35 @@ async fn a_visit_keeps_its_first_place_and_a_return_gets_a_new_one() -> Result<(
     let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
     let mut visits = Visits::load(lander.clone(), "demo").await?;
     event(&hub, 12, "pull-request-opened").await?;
-    assert!(!visits.knows(12, 1));
+    let evt = visits.evt().await?;
+    assert!(!visits.knows(12, 1, &evt));
     assert_eq!(visits.note(12, "a", 1).await?, 1);
     event(&hub, 12, "pull-request-edited").await?;
     // The same visit, told of again and after a restart.
     assert_eq!(visits.note(12, "a", 2).await?, 1);
     let mut visits = Visits::load(lander.clone(), "demo").await?;
-    assert!(visits.knows(12, 2) && !visits.knows(12, 3));
+    assert!(visits.knows(12, 2, &evt) && !visits.knows(12, 3, &evt));
     assert_eq!(visits.note(12, "a", 0).await?, 1);
     // Another visit counts from where EVT is now.
     assert_eq!(visits.note(12, "b", 2).await?, 2);
     visits.forget(|pr| pr == 12).await?;
-    assert!(!Visits::load(lander, "demo").await?.knows(12, 0));
+    assert!(!Visits::load(lander, "demo").await?.knows(12, 0, &evt));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_place_means_nothing_once_evt_was_made_again() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let mut visits = Visits::load(Arc::new(hub.connect("lander")), "demo").await?;
+    for _ in 0..3 {
+        event(&hub, 12, "pull-request-edited").await?;
+    }
+    assert_eq!(visits.note(12, "a", 3).await?, 3);
+    hub.remake_stream("EVT");
+    event(&hub, 12, "pull-request-read").await?;
+    assert!(!visits.knows(12, 1, &visits.evt().await?));
+    assert_eq!(visits.note(12, "a", 1).await?, 1);
+    assert!(visits.knows(12, 1, &visits.evt().await?));
     Ok(())
 }
 

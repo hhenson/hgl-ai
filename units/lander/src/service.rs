@@ -559,10 +559,11 @@ impl Lander {
             *seen = None;
             return Err(e);
         }
+        let evt = known.evt().await?;
         let mut unseen = Ok(());
         let open = pulls.into_iter().filter_map(|(pr, told)| Some((pr, told?)));
         for (pr, told) in open {
-            if self.visits(seen, repo).await?.knows(pr, told) {
+            if self.visits(seen, repo).await?.knows(pr, told, &evt) {
                 continue;
             }
             if let Err(e) = self.asked(seen, repo, remotes, (pr, &[]), told).await {

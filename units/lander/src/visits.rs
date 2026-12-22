@@ -4,17 +4,21 @@
 //! a visit only if the hub stored it after that place.
 use crate::queue;
 use anyhow::{Context, Result};
-use hgl_ai_kit::{Hub, HubError, Message, Revision};
+use hgl_ai_kit::{Hub, HubError, Message, Revision, Time, hub::StreamState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+const PULLS: &str = "evt.forge.pr";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Seen {
     visit: String,
     /// The EVT tail, read after the receiver named the visit.
     after: u64,
+    /// When the hub made that EVT. In another one the places mean nothing.
+    made: Time,
     /// The newest place that told of the head when the receiver was asked.
     told: u64,
 }
@@ -45,25 +49,36 @@ impl Visits {
         })
     }
 
-    /// Whether the receiver was asked since this place told of the head.
-    pub fn knows(&self, pr: u64, told: u64) -> bool {
-        self.seen.get(&pr).is_some_and(|s| s.told >= told)
+    /// The EVT of now: when it was made, and its last place.
+    pub async fn evt(&self) -> Result<StreamState> {
+        Ok(self.hub.stream_state(PULLS).await?)
+    }
+
+    /// Whether the receiver was asked since this place of `evt` told of the
+    /// head.
+    pub fn knows(&self, pr: u64, told: u64, evt: &StreamState) -> bool {
+        let seen = self.seen.get(&pr);
+        seen.is_some_and(|s| s.told >= told && s.made == evt.created)
     }
 
     /// The place after which evidence counts for `visit`, which the receiver
     /// has just named. It is saved before it is used.
     pub async fn note(&mut self, pr: u64, visit: &str, told: u64) -> Result<u64> {
-        let old = self.seen.get(&pr).filter(|s| s.visit == visit);
+        let evt = self.evt().await?;
+        let old = self.seen.get(&pr);
+        let old = old.filter(|s| s.visit == visit && s.made == evt.created);
         if let Some(old) = old.filter(|s| s.told >= told) {
             return Ok(old.after);
         }
-        let after = match old {
-            Some(old) => old.after,
-            None => self.hub.events_tail().await?.seq,
-        };
+        let after = old.map_or(evt.last, |old| old.after);
         let mut seen = self.seen.clone();
-        let visit = visit.to_owned();
-        seen.insert(pr, Seen { visit, after, told });
+        let new = Seen {
+            visit: visit.to_owned(),
+            after,
+            made: evt.created,
+            told,
+        };
+        seen.insert(pr, new);
         self.save(seen).await?;
         Ok(after)
     }
@@ -100,7 +115,7 @@ pub fn pulls<'a>(
     let mut pulls = BTreeMap::new();
     for m in facts {
         let Some(a) = &m.env.about else { continue };
-        let (Some(pr), "forge", "evt.forge.pr") = (a.pr, &*m.env.sender, &*m.env.kind) else {
+        let (Some(pr), "forge", PULLS) = (a.pr, &*m.env.sender, &*m.env.kind) else {
             continue;
         };
         if a.repo.as_deref() != Some(repo) {

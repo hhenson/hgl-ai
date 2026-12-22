@@ -61,8 +61,8 @@ refused until #2962.
   stream was made before the reads that count. `after` is a document's revision,
   the set's last sequence from that answer, or how far EVT was read.
 - **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
-  tail read after the receiver first named it. Evidence counts only after that
-  place. So a branch that left a head and came back needs its evidence again, also
+  tail read after the receiver first named it, with the time that EVT was made: in
+  an EVT made again the place is taken anew. Evidence counts only after that place. So a branch that left a head and came back needs its evidence again, also
   if no event told of it.
 - **Issues.** The bound task only, until #3274.
 - **Count.** The first attempts of each repository are kept by outcome: landed,

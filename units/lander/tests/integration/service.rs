@@ -189,8 +189,11 @@ impl Fleet {
             .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
             .await?;
         // As the lander saves it when it first sees each head.
-        let seen = |pr| json!({"visit":visit_of(&rig.visit, pr),"after":0,"told":u64::MAX});
-        connect("lander")
+        let lander = connect("lander");
+        let made = lander.stream_state("evt.forge.pr").await?.created;
+        let seen =
+            |pr| json!({"visit":visit_of(&rig.visit, pr),"after":0,"made":made,"told":u64::MAX});
+        lander
             .doc_create(VISITS, json!({"seen":{"34":seen(34),"35":seen(35)}}))
             .await?;
         let gates = Arc::new(Mutex::new(Vec::new()));
