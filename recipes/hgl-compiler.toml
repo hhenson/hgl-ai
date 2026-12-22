@@ -139,18 +139,11 @@ needs = ["tool:git", "tool:cargo"]
 # which these tests do not need (ci.yml's macOS test job runs them without
 # it): that stays a difference, recorded here.
 
-# A grant is fixed at launch, and a gate starts its groups together, so on a
-# busy host each got two jobs and this step then ran alone with two. `min_jobs`
-# asks for more (hgl-ai#3076): the system divides the cores while steps compete,
-# and the last ones use what the others leave. Memory still bounds every grant.
-# The longest step of a build asks for 8 and the long ones beside it for 4.
-# With 8 for all, three gates at once on a 24-core Mac lose the gain again.
 [[step]]
 name = "test"
 on = ["main", "pull-request", "workflow-dispatch"]
 run.default = "cargo test --workspace --locked --message-format=json"
 run.macos = "cargo test --workspace --locked --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
-min_jobs = 8
 parallel_safe = true
 memory_per_job_mib = 512
 job_budget_mib = 6144
@@ -176,7 +169,6 @@ set --
 if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
 cargo test --workspace --locked "$@" --config "profile.dev.package.'*'.opt-level=3" --message-format=json
 '''
-min_jobs = 8
 parallel_safe = true
 memory_per_job_mib = 512
 job_budget_mib = 6144
@@ -303,7 +295,6 @@ script=scripts/check-hgraph-sdk.sh
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "" }
 cargo_group = "sdk"
-min_jobs = 4
 parallel_safe = true
 memory_per_job_mib = 1024
 job_budget_mib = 20480
@@ -330,7 +321,6 @@ if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --full; fi
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "" }
 cargo_group = "sdk"
-min_jobs = 8
 parallel_safe = true
 memory_per_job_mib = 1024
 job_budget_mib = 20480
@@ -397,7 +387,6 @@ fi
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
 cargo_group = "sdk-sanitize"
-min_jobs = 4
 parallel_safe = true
 memory_per_job_mib = 1536
 job_budget_mib = 30720
@@ -425,7 +414,6 @@ if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --full; fi
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
 cargo_group = "sdk-sanitize"
-min_jobs = 8
 parallel_safe = true
 memory_per_job_mib = 1536
 job_budget_mib = 30720
@@ -456,7 +444,6 @@ run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TA
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "core"
-min_jobs = 4
 parallel_safe = true
 memory_per_job_mib = 1280
 job_budget_mib = 12288
@@ -625,7 +612,6 @@ script=scripts/check-hgraph-sdk.sh
 platforms = ["macos"]
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sdk" }
 cargo_group = "sdk"
-min_jobs = 4
 parallel_safe = true
 memory_per_job_mib = 1280
 job_budget_mib = 15360
@@ -652,7 +638,6 @@ if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --full; fi
 platforms = ["macos"]
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sdk" }
 cargo_group = "sdk"
-min_jobs = 8
 parallel_safe = true
 memory_per_job_mib = 1280
 job_budget_mib = 15360
@@ -674,7 +659,6 @@ cargo run --locked --quiet -p hgl_build_tool -- check-core "${CARGO_TARGET_DIR:-
 platforms = ["macos"]
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-core" }
 cargo_group = "core"
-min_jobs = 4
 parallel_safe = true
 memory_per_job_mib = 1024
 job_budget_mib = 12288
@@ -736,7 +720,6 @@ fi
 platforms = ["macos"]
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
 cargo_group = "sdk-sanitize"
-min_jobs = 4
 parallel_safe = true
 memory_per_job_mib = 2816
 job_budget_mib = 28160
@@ -764,7 +747,6 @@ if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --full; fi
 platforms = ["macos"]
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
 cargo_group = "sdk-sanitize"
-min_jobs = 8
 parallel_safe = true
 memory_per_job_mib = 2816
 job_budget_mib = 28160
@@ -803,7 +785,6 @@ platforms = ["macos"]
 address_limit = false
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-core-sanitize" }
 cargo_group = "core-sanitize"
-min_jobs = 4
 parallel_safe = true
 memory_per_job_mib = 2816
 job_budget_mib = 28160

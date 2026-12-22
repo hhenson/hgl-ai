@@ -2944,8 +2944,7 @@ mod tests {
         use hgl_ai_proto::build::Platform;
         let recipe = crate::driver::compiler_recipe();
         // Hold the largest reservation in each group, including clippy
-        // after fmt. A session charges the whole cap whatever the job count,
-        // so `min_jobs` cannot push a sibling out of the pool.
+        // after fmt. A session charges the whole cap even at three jobs.
         let mut groups = BTreeMap::new();
         for step in recipe.plan(Platform::Macos, None).unwrap() {
             let largest = groups
@@ -2978,9 +2977,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap_or_else(|| panic!("{} blocked by sibling reservations", step.name));
-            // `test` holds eight, so the short steps start with the floor of two.
-            let jobs = step.min_jobs.map_or(2, |n| n as usize);
-            assert_eq!(permit.jobs, jobs, "{}", step.name);
+            assert_eq!(permit.jobs, 3, "{}", step.name);
             permits.push(permit);
         }
         assert_eq!(host.state.lock().unwrap().reserved, 152 << 30);
