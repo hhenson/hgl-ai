@@ -59,7 +59,7 @@
           "platforms"
         ]
       },
-      "description": "Added (the card): each unit the change touches, with its gate's platforms."
+      "description": "Added (the card): each unit the change touches, with its gate's platforms. Empty when the gate was the reserved unit repository (contracts/README.md): nothing is deployed from it."
     },
     "mark": {
       "type": "string",

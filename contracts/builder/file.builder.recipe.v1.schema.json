@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "file.builder.recipe.v1: `units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). v2's `Recipe` (crates/build-client/src/recipe.rs), each step `step.v1`; v2's recipes (`recipes/*.toml`) read as it. Added: `unit`, `left_out`. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v1`).",
+  "description": "file.builder.recipe.v1: `units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). v2's `Recipe` (crates/build-client/src/recipe.rs), each step `step.v1`; v2's recipes (`recipes/*.toml`) read as it. Added: `unit`, `left_out`. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v1`). The reserved unit `repository` (contracts/README.md) has its file at the root, `recipe.toml`, which names `unit = \"repository\"`.",
   "type": "object",
   "properties": {
     "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"},
     "unit": {
-      "description": "Added: the unit (its directory names it too).",
+      "description": "Added: the unit (its directory names it too, but for `repository`, whose directory is the root).",
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },

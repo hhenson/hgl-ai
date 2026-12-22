@@ -59,6 +59,21 @@ A contract's first version takes its fields from v2's type where there is one, a
 its `description` names that type, the fields added and the fields left out. A
 pattern is v2's check of that field.
 
+## Reserved unit names
+
+No directory under `units/` has one of these names. Where a contract holds a unit,
+each stands for a part of a repository that is not under `units/`:
+
+| Name | What it is |
+| --- | --- |
+| `kit` | `kit/` |
+| `contracts` | `contracts/` |
+| `repository` | A repository without `units/`, whole. In one with `units/`, the paths outside `units/`, `kit/` and `contracts/` that the owner's landing settings give it (`file.lander.landing.v1`, `paths`). |
+
+The unit `repository` has its `recipe.toml` and `tests.toml` at the root, and both name
+`unit = "repository"`. It has no `unit.toml` and nothing is deployed from it. Every
+repository may have one, so its name says which unit only together with the repository's.
+
 ## What a schema describes, and what an example is
 
 - **A message on the hub** is `{"env": ..., "body": ...}`. `env` is `envelope.v1`. A

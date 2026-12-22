@@ -216,13 +216,21 @@
                         "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
                       },
                       "description": "The platforms of its gate that the settings leave out (the row of 5-build-and-change.md)."
+                    },
+                    "paths": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "description": "Added (hgl-ai#3535): only the row repository has it. The path prefixes that its gate covers. No prefix is empty. Absent: every path that no other target owns. A path under units/<unit>/, kit/ or contracts/ is never the row's in a repository with units, whatever is listed."
                     }
                   },
                   "required": [
                     "verdicts"
                   ]
                 },
-                "description": "Added (the card): by unit, the platforms of its gate and those the settings leave out."
+                "description": "Added (the card): by unit, the platforms of its gate and those the settings leave out. The row repository is the reserved unit of that name (contracts/README.md): alone, it is the gate of a repository without units/; beside units, that of the paths outside them. The owner's settings choose the gate of a path, so a change cannot choose its own."
               }
             }
           },

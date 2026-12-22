@@ -1,0 +1,37 @@
+{
+  "github": {
+    "gate": {
+      "hgl-ai": {
+        "review_receipt": true,
+        "units": {
+          "builder": {
+            "verdicts": [
+              "linux-x86_64",
+              "macos-arm64"
+            ]
+          },
+          "lander": {
+            "verdicts": [
+              "linux-x86_64",
+              "macos-arm64"
+            ]
+          },
+          "repository": {
+            "verdicts": [
+              "linux-x86_64"
+            ],
+            "paths": [
+              "integration/",
+              ""
+            ]
+          }
+        }
+      }
+    }
+  },
+  "landing": {
+    "overriders": [
+      "operator"
+    ]
+  }
+}
