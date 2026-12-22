@@ -468,6 +468,7 @@ fn make_cap_slice(id: &str, spec: &CapSpec) -> Option<String> {
 /// The anonymous bytes in the slice of each of these admitted caps, any user's; `None`
 /// where there is no slice or it cannot be read. The ids are found by name, since the
 /// process that made a slice may be gone.
+#[cfg(target_os = "linux")]
 fn cap_slices_anon(ids: &[String]) -> Vec<Option<u64>> {
     let ends: Vec<String> = ids
         .iter()
