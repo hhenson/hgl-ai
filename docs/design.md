@@ -171,6 +171,10 @@ reclaim = "dry-run"                    # the daily reclaim pass of build output 
 target_budget_gb = 50                  # decimal GB before a task tree's build dir is named in disk alerts
 # turn_cpus = 4                        # cores of one agent turn's tree on Linux (its slice); default no limit
 # cap_reserve_gib = 46                 # GiB `hgl-ai cap` leaves free on Linux (ROLE-17); default a quarter of RAM
+# cap_recheck = "2s"                   # a waiting cap checks again, and rereads these settings, this often
+# cap_report_every = "1m"              # it says what it waits for this often
+# cap_patience = "5m"                  # later caps that fit may pass it this long
+# cap_slice_wait = "1s"                # the last processes of an ended cap have this long before its slice is left to them
 
 # [bridge]
 # work = "agent"                       # who commits and pushes a task branch (PROTO-28): agent, assist, bridge

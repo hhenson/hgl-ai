@@ -1,6 +1,10 @@
 //! `hgl-ai cap`: run a command tree under a memory and time cap (docs/roles.md ROLE-17).
 
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -8,8 +12,10 @@ use hgl_ai_cap::CapSpec;
 #[cfg(target_os = "linux")]
 use hgl_ai_cap::{
     PREFIX, SHARE_ENV, SLICE_ENV,
-    admission::{Host, Inside, Nested, Share},
+    admission::{Host, Inside, Nested, Settings, Share},
 };
+#[cfg(target_os = "linux")]
+use hgl_ai_config::{Config, Limits, parse_duration};
 
 use super::Ctx;
 use super::note::duration;
@@ -54,12 +60,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     };
     let argv = args.command;
     #[cfg(target_os = "linux")]
-    let reserve = reserve(ctx);
+    let read = settings(ctx.config_path().ok());
     #[cfg(not(target_os = "linux"))]
     let _ = ctx;
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "linux")]
-        let _inside = match admit(spec.mem_bytes, reserve) {
+        let _inside = match admit(spec.mem_bytes, read) {
             Ok(Admission::Exempt) => None,
             Ok(Admission::Inside(inside)) => Some(inside),
             Ok(Admission::Share(share)) => {
@@ -77,19 +83,47 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     .context("running the command")
 }
 
-/// `limits.cap_reserve_gib`, in bytes. A host without a configuration has the default,
-/// and so has one whose configuration cannot be read: caps work without the rest of it.
+/// Reads the settings for caps in `[limits]`. A host without a configuration has the
+/// defaults. One that cannot be read gives none, and says so once: caps work without the
+/// rest of it.
 #[cfg(target_os = "linux")]
-fn reserve(ctx: &Ctx) -> Option<u64> {
-    if !ctx.config_path().ok()?.exists() {
-        return None;
-    }
-    match ctx.load_config() {
-        Ok(c) => c.limits.cap_reserve_gib.map(|gib| u64::from(gib) << 30),
-        Err(e) => {
-            eprintln!("{PREFIX}: {e:#}; the default memory reserve holds");
-            None
+fn settings(path: Option<PathBuf>) -> impl Fn() -> Option<Settings> {
+    let told = Cell::new(false);
+    move || {
+        let Some(path) = path.as_ref().filter(|p| p.exists()) else {
+            return Some(Settings::default());
+        };
+        match Config::load(path) {
+            Ok(c) => {
+                told.set(false);
+                Some(limits(&c.limits))
+            }
+            Err(e) => {
+                if !told.replace(true) {
+                    eprintln!(
+                        "{PREFIX}: {}: {e}; the last good settings for caps hold, else the defaults",
+                        path.display()
+                    );
+                }
+                None
+            }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn limits(limits: &Limits) -> Settings {
+    let or = |set: &Option<String>, default| {
+        let set = set.as_deref().and_then(parse_duration);
+        set.unwrap_or(default)
+    };
+    let default = Settings::default();
+    Settings {
+        reserve: limits.cap_reserve_gib.map(|gib| u64::from(gib) << 30),
+        recheck: or(&limits.cap_recheck, default.recheck),
+        report_every: or(&limits.cap_report_every, default.report_every),
+        patience: or(&limits.cap_patience, default.patience),
+        slice_wait: or(&limits.cap_slice_wait, default.slice_wait),
     }
 }
 
@@ -106,17 +140,47 @@ enum Admission {
 /// one's slice, or inside a step the builder's pool admitted: each is held to that one's
 /// limit.
 #[cfg(target_os = "linux")]
-fn admit(bytes: u64, reserve: Option<u64>) -> std::io::Result<Admission> {
+fn admit(bytes: u64, read: impl Fn() -> Option<Settings> + 'static) -> std::io::Result<Admission> {
     let var = |name| std::env::var(name).ok();
     if var(hgl_ai_build::driver::POOLED_ENV).is_some() {
         return Ok(Admission::Exempt);
     }
-    let host = Host::native(reserve)?;
+    let host = Host::native(read)?;
     let say = |line| eprintln!("{PREFIX}: {line}");
     let (share, slice) = (var(SHARE_ENV), var(SLICE_ENV));
     match host.join(share.as_deref(), slice.as_deref(), say)? {
         Nested::Inside(inside) => Ok(Admission::Inside(inside)),
         Nested::Loose => host.admit_now(bytes, say).map(Admission::Share),
         Nested::Outside => host.admit(bytes, say).map(Admission::Share),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_are_read_again_and_a_bad_file_gives_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let read = settings(Some(path.clone()));
+        assert_eq!(read(), Some(Settings::default()));
+        let mut config = Config::new("h");
+        config.limits.cap_reserve_gib = Some(48);
+        config.limits.cap_recheck = Some("3s".into());
+        config.limits.cap_report_every = Some("4m".into());
+        config.limits.cap_patience = Some("5h".into());
+        config.limits.cap_slice_wait = Some("0s".into());
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let set = Settings {
+            reserve: Some(48 << 30),
+            recheck: Duration::from_secs(3),
+            report_every: Duration::from_secs(240),
+            patience: Duration::from_secs(5 * 3600),
+            slice_wait: Duration::ZERO,
+        };
+        assert_eq!(read(), Some(set));
+        std::fs::write(&path, "[limits]\ncap_recheck = 1\n").unwrap();
+        assert_eq!(read(), None);
     }
 }

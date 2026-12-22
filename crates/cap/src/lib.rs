@@ -73,9 +73,6 @@ const SAMPLE: Duration = Duration::from_millis(250);
 const SAMPLE: Duration = Duration::from_millis(500);
 /// How long the scope's inner shell may outlive the KILL of its command, to write its report.
 const SHELL_GRACE: Duration = Duration::from_secs(2);
-/// How long the last processes of an ended cap may take to exit before its slice is left
-/// to them.
-const LINGER: Duration = Duration::from_millis(500);
 const REPORT_ENV: &str = "HGL_AI_CAP_REPORT";
 /// Names the turn slice a nested cap puts its scope in ([`CapCommand::slice`]).
 pub const SLICE_ENV: &str = "HGL_AI_SLICE";
@@ -465,47 +462,9 @@ fn make_cap_slice(id: &str, spec: &CapSpec) -> Option<String> {
     made.then_some(name)
 }
 
-/// The cgroup of the slice of each of these admitted caps, any user's; `None` where there
-/// is none. They are found by name, since the process that made a slice may be gone.
-#[cfg(target_os = "linux")]
-fn cap_slices(ids: &[String]) -> Vec<Option<PathBuf>> {
-    let ends: Vec<String> = ids
-        .iter()
-        .map(|id| format!("-{}.slice", cap_level(id)))
-        .collect();
-    let mut found = vec![None; ids.len()];
-    let mut left = ids.len();
-    let mut stack = vec![PathBuf::from("/sys/fs/cgroup/user.slice")];
-    while let Some(dir) = stack.pop() {
-        if left == 0 {
-            break;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            // user-UID.slice, user@UID.service, then slices.
-            if !name.ends_with(".slice") && !name.starts_with("user@") {
-                continue;
-            }
-            if let Some(at) = ends.iter().position(|end| name.ends_with(end)) {
-                if found[at].is_none() {
-                    found[at] = Some(entry.path());
-                    left = left.saturating_sub(1);
-                }
-            } else {
-                stack.push(entry.path());
-            }
-        }
-    }
-    found
-}
-
 /// Stop the slice of a cap that ended, once it is known to be empty. Processes the command
 /// left behind keep running, as after any cap, and the slice with its limit stays with them.
-fn release_cap_slice(name: &str) {
+fn release_cap_slice(name: &str, wait: Duration) {
     let group = Command::new("systemctl")
         .args(["--user", "show", "--property=ControlGroup", "--value", name])
         .env("XDG_RUNTIME_DIR", runtime_dir())
@@ -519,8 +478,13 @@ fn release_cap_slice(name: &str) {
     let group = String::from_utf8_lossy(&group.stdout);
     // A slice without a cgroup holds nothing.
     let group = group.trim();
-    if group.is_empty() || empties(Path::new(&format!("/sys/fs/cgroup{group}")), LINGER) {
+    if group.is_empty() || empties(Path::new(&format!("/sys/fs/cgroup{group}")), wait) {
         systemctl(&["stop", name]);
+    } else {
+        eprintln!(
+            "{PREFIX}: processes of the command may still run after {} (limits.cap_slice_wait); its slice and limit stay with them",
+            format_duration(wait)
+        );
     }
 }
 
@@ -644,8 +608,8 @@ pub struct CapCommand {
     stderr: Option<Stdio>,
     slice: Option<String>,
     slice_cpus: Option<u32>,
-    /// The slice of an admitted cap ([`run_admitted`]).
-    cap_slice: Option<String>,
+    /// The slice of an admitted cap ([`run_admitted`]), and [`Admitted::slice_wait`].
+    cap_slice: Option<(String, Duration)>,
     /// The slice is the command's recorded container ([`container`]): `systemd-run`
     /// makes it, and the recorder empties and stops it.
     container_slice: bool,
@@ -785,7 +749,7 @@ impl CapCommand {
                     .prefix("hgl-ai-cap-")
                     .tempfile_in(report_dir(&self.envs))?;
                 let join_slice = match &self.slice {
-                    _ if self.cap_slice.is_some() => self.cap_slice.clone(),
+                    _ if self.cap_slice.is_some() => self.cap_slice.clone().map(|(s, _)| s),
                     // A recorded command's container: it runs there or not at all.
                     Some(s) if self.container_slice => {
                         if !valid_slice(s) {
@@ -852,7 +816,7 @@ impl CapCommand {
                 None => cmd.env_remove(k),
             };
         }
-        if let Some(s) = &self.cap_slice {
+        if let Some((s, _)) = &self.cap_slice {
             cmd.env(SLICE_ENV, s);
         } else if let Some(s) = &own_slice {
             // The tree's own caps join the turn's slice.
@@ -964,8 +928,8 @@ pub struct CapChild {
     stop: Arc<AtomicBool>,
     /// The turn slice this run made, stopped when it ends.
     slice: Option<String>,
-    /// The slice of an admitted cap.
-    cap_slice: Option<String>,
+    /// The slice of an admitted cap, and [`Admitted::slice_wait`].
+    cap_slice: Option<(String, Duration)>,
     pgid: Option<u32>,
     /// It leads a session that is a recorded command's container: what is left in it is
     /// signalled when it exits, before it is reaped.
@@ -1435,7 +1399,11 @@ impl CapChild {
             let now = Instant::now();
             if self.method == Method::Scope && scope_cg.is_none() {
                 scope_cg = scope_cgroup(me).map(|cg| {
-                    match self.slice.as_ref().or(self.cap_slice.as_ref()) {
+                    match self
+                        .slice
+                        .as_ref()
+                        .or(self.cap_slice.as_ref().map(|(s, _)| s))
+                    {
                         Some(s) => slice_of(&cg, s).unwrap_or(cg),
                         None => cg,
                     }
@@ -1530,8 +1498,8 @@ impl CapChild {
         if let Some(s) = &self.slice {
             remove_slice(s);
         }
-        if let Some(name) = &self.cap_slice {
-            release_cap_slice(name);
+        if let Some((name, wait)) = &self.cap_slice {
+            release_cap_slice(name, *wait);
         }
         outcome.status = final_status(&outcome);
         Ok(outcome)
@@ -1906,11 +1874,13 @@ pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result
 pub struct Admitted {
     pub share: String,
     pub id: String,
+    /// How long the last processes may take to exit before the slice is left to them.
+    pub slice_wait: Duration,
 }
 
 /// [`run`] for a cap the host has admitted. The caps inside it take no share of their own,
 /// so their sum must stay within its size: they join a slice of this cap that has its
-/// limit. Without a slice each of them needs a share too ([`admission::Nested::Loose`]).
+/// limit. Without a slice each of them needs a share too (`admission::Nested::Loose`).
 pub fn run_admitted(spec: &CapSpec, argv: &[OsString], share: &Admitted) -> io::Result<i32> {
     run_in(spec, Method::detect(), argv, Some(share))
 }
@@ -1940,7 +1910,7 @@ fn run_in(
             eprintln!("{PREFIX}: could not make a slice for this cap; retrying without it");
             return run_in(spec, Method::Rlimit, argv, share);
         };
-        cap_slice = Some(name);
+        cap_slice = Some((name, s.slice_wait));
     }
     if let Some(w) = method.warning(spec) {
         eprintln!("{w}");
@@ -1958,8 +1928,8 @@ fn run_in(
     let child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
-            if let Some(name) = &cap_slice {
-                release_cap_slice(name);
+            if let Some((name, wait)) = &cap_slice {
+                release_cap_slice(name, *wait);
             }
             let (msg, code) = match e.kind() {
                 io::ErrorKind::NotFound => ("command not found".to_string(), 127),

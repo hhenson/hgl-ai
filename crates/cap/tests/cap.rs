@@ -108,32 +108,13 @@ fn helper() {
             let code = hgl_ai_cap::run_admitted(&spec, &argv, &share.admitted()).unwrap();
             std::process::exit(code);
         }
-        // Inside an admitted cap: a larger cap's cgroup, then the credit for 600M that two
-        // processes share.
+        // Inside an admitted cap: a larger cap's cgroup.
         #[cfg(target_os = "linux")]
         ["within"] => {
             let argv = ["sh", "-c", WHERE].map(Into::into);
             hgl_ai_cap::run(&CapSpec::new(2048 * MIB), &argv).unwrap();
-            let v = std::hint::black_box(vec![1u8; 600 << 20]);
             let share = std::env::var(hgl_ai_cap::SHARE_ENV).unwrap();
             assert!(share.ends_with("/slice"), "no slice was made: {share}");
-            // The child ends when this process closes the pipe, also by a panic.
-            let (mut reader, writer) = std::io::pipe().unwrap();
-            // SAFETY: the child only reads, closes and exits.
-            let child = unsafe { libc::fork() };
-            assert!(child >= 0, "{}", std::io::Error::last_os_error());
-            if child == 0 {
-                drop(writer);
-                let _ = reader.read(&mut [0]);
-                // SAFETY: ends the child without the harness's exit handlers.
-                unsafe { libc::_exit(0) };
-            }
-            let credit = hgl_ai_cap::admission::credit(&share).expect("its slice is found");
-            eprintln!("credit {credit}");
-            drop(writer);
-            // SAFETY: the child is this process's own and not reaped yet.
-            unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
-            drop(v);
             std::process::exit(0);
         }
         // Inside an admitted cap: leaves this many caps running behind it.
@@ -749,7 +730,7 @@ fn a_dead_bridges_turn_slice_is_removed() {
 }
 
 /// hgl-ai#3051: an admitted cap's slice has its limit and holds the caps inside it, larger
-/// ones too; memory two processes share is credited once; the slice goes with the cap.
+/// ones too; the slice goes with the cap.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_admitted_cap_holds_the_caps_inside_it() {
@@ -769,10 +750,6 @@ fn an_admitted_cap_holds_the_caps_inside_it() {
     let name = slice.file_name().unwrap().to_str().unwrap();
     assert!(name.contains("-hgl_ai_cap_"), "{text}");
     assert!(text.contains(&format!("limit {}", 1024 * MIB)), "{text}");
-    let credit = text.lines().find_map(|l| l.strip_prefix("credit "));
-    let credit: u64 = credit.unwrap().parse().unwrap();
-    // Two copies would be 1200M.
-    assert!((600 * MIB..750 * MIB).contains(&credit), "{text}");
     let dir = format!("/sys/fs/cgroup{}", slice.display());
     assert!(!std::path::Path::new(&dir).exists(), "{dir}");
 }
