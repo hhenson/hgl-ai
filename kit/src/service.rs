@@ -139,7 +139,9 @@ pub trait Unit: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// One request of the unit's own, `req.<unit>.<name>`. It may come twice.
+    /// One request of the unit's own, `req.<unit>.<name>`. It may come twice, and again
+    /// after its `until` where it was first given in time: key the work by its id, and
+    /// answer what was done.
     /// [`Message::accepted_at`] gives the REQ record's original hub time.
     /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
@@ -859,11 +861,12 @@ impl<U: Unit> Runner<U> {
                     return d.nak(wait).await;
                 }
             },
-            _ if late => Reply::refused(LATE),
+            "health" if late => Reply::refused(LATE),
             "health" => {
                 let checks = self.checks().await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
+            _ if !self.may_begin(&m, late).await? => Reply::refused(LATE),
             _ => self.unit.request(&self.ctx, &m).await,
         }
         .with_reason();
@@ -889,6 +892,30 @@ impl<U: Unit> Runner<U> {
             s.settled.push(m.place.clone());
         });
         d.ack().await
+    }
+
+    /// Whether the unit has this request of its own: one in time, claimed before the unit
+    /// is asked, or one that an earlier delivery of it claimed in time. That one may have
+    /// done the work and stopped before the hub had its answer, so the unit finishes it or
+    /// repeats what it did, however late it comes again. The unit was never asked of any
+    /// other late one.
+    async fn may_begin(&self, m: &Message, late: bool) -> Result<bool> {
+        // One with no `until` is never late, so nothing asks for its claim.
+        if m.env.until.is_none() {
+            return Ok(true);
+        }
+        let name = format!(
+            "doc.{}.request-claim.{}.{}",
+            self.ctx.unit, m.env.kind, m.env.id
+        );
+        if late {
+            return Ok(self.ctx.hub.doc_get(&name).await?.is_some());
+        }
+        let claim = serde_json::json!({ "by": m.env.sender });
+        match self.ctx.hub.doc_create(&name, claim).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => Ok(true),
+            Err(e) => Err(e),
+        }
     }
 
     async fn checks(&self) -> Vec<Check> {

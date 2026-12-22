@@ -105,6 +105,7 @@ pub async fn run(f: &dyn Fixture) {
     answers_a_request(f).await;
     Box::pin(keeps_request_intake(f)).await;
     Box::pin(requests_by_host(f)).await;
+    Box::pin(answers_what_it_did_when_given_again_late(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
     fetches_a_message_by_id(f).await;
     reads_a_message_at_its_place(f).await;
@@ -738,6 +739,100 @@ pub async fn keeps_request_intake(f: &dyn Fixture) {
     }
     let status = service.wait(|s| s.settled.len() == first.len()).await;
     assert_eq!(status.answered, ["intake-c", "intake-b", "intake-a"]);
+    service.stop().await.unwrap();
+}
+
+/// Sets a document once for a request's id, and repeats what it did. The first time, it
+/// stops where the request says, its work done, and says that it has. It counts what it
+/// is asked.
+struct Setter {
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    stopped: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+const BEFORE_ITS_ANSWER: &str = "before";
+const AFTER_ITS_ANSWER: &str = "after";
+
+#[async_trait]
+impl Unit for Setter {
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let name = format!("doc.answerer.set.{}", m.env.id);
+        let reply = Reply::value(json!("set"));
+        match ctx.hub.doc_create(&name, json!(1)).await {
+            Ok(_) => {}
+            Err(HubError::Conflict { .. }) => return reply.repeated(),
+            Err(e) => panic!("{e}"),
+        }
+        if m.body["stop"] == AFTER_ITS_ANSWER {
+            ctx.hub.answer(m, reply.body(&m.env.id)).await.unwrap();
+        }
+        self.stopped.send(()).unwrap();
+        std::future::pending().await
+    }
+}
+
+/// A unit that did a request and stopped before the hub had its answer, or had it
+/// acknowledged, is given it again after its `until`: it is asked, and repeats what it
+/// did. One first taken after its `until` is refused, and the unit is not asked.
+///
+/// Each service but the last stops with a request in hand, so that none leaves a pull at
+/// the hub that the next request could go to.
+pub async fn answers_what_it_did_when_given_again_late(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let clock = f.clock();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let start = async || {
+        Service::new("answerer", "v1", f.connect("answerer").await)
+            .boot(clock.now(), None)
+            .started(clock.now())
+            .start(Setter {
+                asked: asked.clone(),
+                stopped: tx.clone(),
+            })
+            .await
+            .unwrap()
+    };
+    let count = || asked.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let late = chrono::Duration::seconds(31);
+    let until = || clock.now() + chrono::Duration::seconds(30);
+    let mut service = start().await;
+    for stop in [BEFORE_ITS_ANSWER, AFTER_ITS_ANSWER] {
+        let id = format!("stopped-{stop}");
+        let set = || Draft::new("req.answerer.add", json!({ "stop": stop })).id(&id);
+        let (first, ()) = tokio::join!(asker.request(set(), until()), async {
+            stopped.recv().await.unwrap();
+            if stop == BEFORE_ITS_ANSWER {
+                clock.advance(late);
+            }
+        });
+        match stop {
+            AFTER_ITS_ANSWER => assert_eq!(reply(first).body["value"], "set"),
+            _ => assert_eq!(first.unwrap(), Answer::NoAnswer { id: id.clone() }),
+        }
+        // Another, whose time passes before the unit has it.
+        let other = format!("late-{stop}");
+        let ask = Draft::new("req.answerer.add", json!({})).id(&other);
+        let (none, ()) = tokio::join!(asker.request(ask, until()), async { clock.advance(late) });
+        assert_eq!(none.unwrap(), Answer::NoAnswer { id: other.clone() });
+        // Its delivery is dropped, unacknowledged, and comes again.
+        assert!(service.stop_unless(async {}).await.is_none());
+        let name = format!("doc.answerer.set.{id}");
+        let before = asker.doc_get(&name).await.unwrap().unwrap();
+        service = start().await;
+        let mut answered = service.wait(|s| s.settled.len() == 2).await.answered;
+        answered.sort();
+        assert_eq!((answered, count()), (vec![other, id.clone()], 2));
+        // The operator asks again under the id, and reads what was done.
+        let answer = reply(asker.request(set(), until()).await);
+        assert_eq!(
+            answer.body,
+            json!({ "id": id, "state": "done", "value": "set", "repeated": true })
+        );
+        assert_eq!(asker.doc_get(&name).await.unwrap().unwrap(), before);
+        count();
+    }
     service.stop().await.unwrap();
 }
 
