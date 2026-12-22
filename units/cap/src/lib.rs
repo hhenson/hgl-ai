@@ -46,6 +46,8 @@ pub mod nofile;
 pub mod procs;
 pub mod sandbox;
 pub mod seatbelt;
+#[cfg(any(target_os = "macos", test))]
+mod settings;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -1041,11 +1043,14 @@ impl CapChild {
 
     /// Reap just this step, including the children it waited for. The
     /// daemon-wide RUSAGE_CHILDREN would count concurrently reaped peers.
+    /// `limit` is the longest a running step may go without a complete census,
+    /// read again while it has none; `None` never stops it for that.
     /// On lost visibility, pause admission and keep supervising until empty.
     /// Retry retirement after reaping until the caller removes the record.
     #[cfg(target_os = "macos")]
     pub fn wait_profile(
         self,
+        limit: impl FnMut() -> Option<Duration>,
         mut pause: impl FnMut(&procs::macos::IncompleteCensus),
         retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
@@ -1055,6 +1060,7 @@ impl CapChild {
             None,
             |now| time.is_some_and(|t| now - started >= t),
             procs::macos::StepTree::sample,
+            limit,
             Some(&mut pause),
             retire,
         )
@@ -1066,6 +1072,7 @@ impl CapChild {
         signals: Option<&AtomicU32>,
         mut expired: impl FnMut(Instant) -> bool,
         mut sweep: impl FnMut(&procs::macos::StepTree, u32) -> procs::macos::Sample,
+        mut limit: impl FnMut() -> Option<Duration>,
         mut pause: Option<&mut dyn FnMut(&procs::macos::IncompleteCensus)>,
         mut retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
@@ -1143,9 +1150,13 @@ impl CapChild {
             if !exited && term.is_none() && !self.stop.load(Ordering::SeqCst) {
                 self.soft.observe(now - self.started, out.peak_bytes);
             }
-            let overdue = kill.overdue(self.started.elapsed());
+            let elapsed = self.started.elapsed();
+            let overdue = kill.overdue(elapsed);
             let cleaning_up = lost.is_some();
-            if let Some(gap) = census.observe(&sample, overdue, !exited)? {
+            let stopping = exited || term.is_some();
+            if let Some(gap) =
+                census.observe(&sample, overdue, !exited, stopping, elapsed, &mut limit)?
+            {
                 let Some(pause) = &mut pause else {
                     // Startup probes have no job or reservation to retain.
                     return Err(io::Error::other(gap));
@@ -1157,13 +1168,13 @@ impl CapChild {
                 // and the outgoing builder no longer has a heartbeat.
                 pause(lost.as_ref().expect("observed census loss"));
             }
-            if sample.complete() {
-                next = now + SAMPLE;
+            // Retry a fork/exit race on the next poll. A tree that keeps racing
+            // gets the ordinary interval, so its counts do not load a busy host.
+            next = if sample.complete() || census.persistent() {
+                now + SAMPLE
             } else {
-                // Retry a fork/exit race on the next poll. Never keep
-                // running indefinitely on a lower bound.
-                next = now;
-            }
+                now
+            };
             let now = Instant::now();
             // A cleanup delay cannot create a new timeout or erase a
             // limit already observed while the step was running.
@@ -1310,15 +1321,24 @@ impl CapChild {
     ) -> io::Result<CapOutcome> {
         #[cfg(target_os = "macos")]
         if self.step_tree.is_some() {
+            let file = hgl_ai_kit::settings::default_path().ok();
+            let mut limit = settings::CensusLimit::new(file);
             return self
                 .supervise_profile(
                     signals,
                     expired,
                     procs::macos::StepTree::sample,
+                    || limit.read(),
                     None,
                     || true,
                 )
-                .map(|(out, _)| out);
+                .map(|(out, _)| out)
+                .map_err(|e| match e.get_ref().and_then(|e| e.downcast_ref()) {
+                    Some(gap @ procs::macos::IncompleteCensus { .. }) if gap.limited() => {
+                        io::Error::other(format!("{e}; {}", limit.text()))
+                    }
+                    _ => e,
+                });
         }
         let me = self.child.id();
         let mut phase = Phase::Running;
