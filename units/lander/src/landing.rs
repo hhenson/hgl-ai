@@ -231,9 +231,15 @@ impl Remotes {
 
     /// The authoritative primary's own identity, which a copy of its refs
     /// does not share. Only the receiver can supply it (#2962).
+    /// Every recovery read and write uses `forge`, so bind the identity to
+    /// that endpoint rather than only to the simulator.
     pub(crate) fn primary_id(&self) -> Result<&str> {
         #[cfg(feature = "integration")]
         if let Some(sim) = &self.receiver {
+            ensure!(
+                self.forge.url == sim.primary.path().to_str().context("primary path")?,
+                "endpoint is not bound to this primary"
+            );
             return Ok(sim.primary.repository_id());
         }
         anyhow::bail!("forge lacks atomic PR head verification")

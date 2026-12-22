@@ -503,15 +503,23 @@ async fn a_final_tail_read_that_outlives_the_lease_cannot_submit() -> Result<()>
 
 // At the last tail read the settings file becomes a FIFO, so the final
 // comparison is its only reader. The writer lets the lease expire, then
-// supplies the same bytes.
+// supplies the same bytes. If dispatch stops before that read, the test
+// cancels the writer and opens the FIFO itself to release it.
 #[tokio::test]
 async fn unchanged_settings_that_arrive_after_expiry_cannot_submit() -> Result<()> {
+    #[derive(Default)]
+    struct Rendezvous {
+        opened: bool,
+        cancelled: bool,
+    }
+    type Writer = std::thread::JoinHandle<std::io::Result<()>>;
     let (hub, clock) = MemoryHub::scripted();
     let r = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &r).await?;
     let path = peers.settings.path().to_owned();
     let bytes = std::fs::read(&path)?;
-    let writer = std::cell::RefCell::new(None);
+    let state = Arc::new(std::sync::Mutex::new(Rendezvous::default()));
+    let writer: std::cell::RefCell<Option<Writer>> = std::cell::RefCell::new(None);
     let calls = std::cell::Cell::new(0);
     let position = async || {
         calls.set(calls.get() + 1);
@@ -519,17 +527,25 @@ async fn unchanged_settings_that_arrive_after_expiry_cannot_submit() -> Result<(
             std::fs::remove_file(&path)?;
             let made = std::process::Command::new("mkfifo").arg(&path).status()?;
             assert!(made.success());
-            let (path, bytes, clock) = (path.clone(), bytes.clone(), clock.clone());
-            *writer.borrow_mut() = Some(std::thread::spawn(move || -> std::io::Result<()> {
-                // Opening blocks until the lander opens the file to read.
+            let (path, bytes, clock, state) =
+                (path.clone(), bytes.clone(), clock.clone(), state.clone());
+            *writer.borrow_mut() = Some(std::thread::spawn(move || {
+                // Opening blocks until some reader opens the file.
                 let mut f = std::fs::OpenOptions::new().write(true).open(&path)?;
+                {
+                    let mut state = state.lock().unwrap();
+                    if state.cancelled {
+                        return Ok(());
+                    }
+                    state.opened = true;
+                }
                 clock.advance(TTL);
                 std::io::Write::write_all(&mut f, &bytes)
             }));
         }
         Ok(peers.events.len() as u64)
     };
-    let err = journal
+    let result = journal
         .dispatch(
             &r.remote,
             r.staged.clone(),
@@ -537,10 +553,27 @@ async fn unchanged_settings_that_arrive_after_expiry_cannot_submit() -> Result<(
             &peers.gate(),
             position,
         )
-        .await
-        .unwrap_err();
+        .await;
+    // Never wait on a writer that no reader has met.
+    let read = match writer.take() {
+        None => false,
+        Some(writer) => {
+            let unopened = {
+                let mut state = state.lock().unwrap();
+                state.cancelled = !state.opened;
+                state.cancelled
+            };
+            if unopened {
+                drop(std::fs::read(&path)?);
+            }
+            writer.join().unwrap()?;
+            !unopened
+        }
+    };
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("lost dispatch lease"), "{err}");
+    assert!(read, "dispatch stopped before the final settings read");
     assert_eq!(calls.get(), 3);
-    writer.take().unwrap().join().unwrap()?;
     expire_and_take_over(&hub, &mut journal, &r, err).await
 }
 

@@ -211,6 +211,13 @@ async fn stale_copy(r: &Rig) -> Result<Remotes> {
     Remotes::simulated(copy, r.remote.mirror.clone(), 34, r.visit.clone()).await
 }
 
+// A's own simulator, whose public forge endpoint now names the copy.
+async fn redirect(a: &Rig, stale: &Remotes) -> Result<Remotes> {
+    let mut remote = a.restart().await?;
+    remote.forge = stale.forge.clone();
+    Ok(remote)
+}
+
 async fn copy_refs(remote: &Remotes) -> Result<[Option<String>; 2]> {
     Ok([
         remote.ws.remote_ref(&remote.forge, MAIN).await?,
@@ -269,26 +276,31 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
     missed(&mut journal, &a).await?;
     // The copy shares the chain, including the mark recovery advanced.
     let stale = stale_copy(&a).await?;
+    let redirected = redirect(&a, &stale).await?;
     let shown = copy_refs(&stale).await?;
     let mark = shown[1].clone().unwrap();
-    let staged = stale
-        .stage(34, &a.staged.main, &a.staged.head, Time::UNIX_EPOCH)
-        .await?;
     let h = hub.connect("lander");
     let before = h.doc_get(KEY).await?.unwrap();
     let record = journal.record().unwrap().clone();
-    for _ in 0..2 {
-        let err = journal
-            .dispatch(&stale, staged.clone(), mark.clone(), &gate, position)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("not bound to this primary"),
-            "{err}"
-        );
-        assert_eq!(h.doc_get(KEY).await?.unwrap(), before);
-        assert_eq!(journal.record(), Some(&record));
-        assert_eq!(copy_refs(&stale).await?, shown);
+    let on_a = copy_refs(&a.remote).await?;
+    for remote in [&stale, &redirected] {
+        let staged = remote
+            .stage(34, &a.staged.main, &a.staged.head, Time::UNIX_EPOCH)
+            .await?;
+        for _ in 0..2 {
+            let err = journal
+                .dispatch(remote, staged.clone(), mark.clone(), &gate, position)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("not bound to this primary"),
+                "{err}"
+            );
+            assert_eq!(h.doc_get(KEY).await?.unwrap(), before);
+            assert_eq!(journal.record(), Some(&record));
+            assert_eq!(copy_refs(&stale).await?, shown);
+            assert_eq!(copy_refs(&a.remote).await?, on_a);
+        }
     }
     let correct = a.restart().await?;
     let staged = correct
@@ -299,5 +311,40 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
         .await?;
     assert_eq!(a.primary.resolve_commit(MAIN).await?, a.staged.merge);
     assert_eq!(copy_refs(&stale).await?, shown);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_primary_simulator_redirected_to_a_copy_cannot_settle_a_lost_success() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let a = Rig::new().await?;
+    let (mut journal, peers) = ready(&hub, &a).await?;
+    let stale = stale_copy(&a).await?;
+    journal
+        .dispatch(
+            &a.remote,
+            a.staged.clone(),
+            a.mark.clone(),
+            &peers.gate(),
+            async || Ok(peers.events.len() as u64),
+        )
+        .await?;
+    let id = journal.record().unwrap().landed_id();
+    let redirected = redirect(&a, &stale).await?;
+    let shown = copy_refs(&stale).await?;
+    let on_a = copy_refs(&a.remote).await?;
+    assert_eq!(on_a[0].as_ref(), Some(&a.staged.merge));
+    for _ in 0..2 {
+        refuse_recovery(&mut journal, &hub, &redirected).await?;
+        assert_eq!(copy_refs(&stale).await?, shown);
+        assert_eq!(copy_refs(&a.remote).await?, on_a);
+    }
+    let correct = a.restart().await?;
+    assert!(journal.recover(&correct).await?.is_some());
+    refuse_recovery(&mut journal, &hub, &redirected).await?;
+    assert!(journal.finish(&redirected).await.is_err());
+    assert_eq!(copy_refs(&stale).await?, shown);
+    journal.finish(&correct).await?;
+    assert!(hub.connect("lander").fetch(&id).await?.is_some());
     Ok(())
 }
