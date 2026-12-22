@@ -155,7 +155,13 @@ the command line.
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
    (#2684).
-6. For an existing further user, `install root BRIDGE USER` **prints** the
+6. The first hosts need no further user: every login there runs under the
+   bridge's own. A login of another user is reported and takes no turn yet
+   (#2684), so give no worker or control seat to one. It would be needed for a
+   second account of a runtime whose CLI keeps one login per user: AGY, and
+   Claude on macOS.
+
+   For an existing further user, `install root BRIDGE USER` **prints** the
    owner script. Both dedicated logins must already belong to
    `hgl-v3-places`. Review the script and run it as root with the same
    reviewed installer binary as its only argument. It verifies the digest,
@@ -220,7 +226,7 @@ unverified and does not ask it: check it there.
 | tester | #3193 has landed and the build holds it. To start one earlier, ask the architect first. | `hgl-ai#3193` |
 | lander | #3299 has landed and the build holds it: it saves when `EVT` was made in `doc.lander.evidence`, and compares it at each start and before each judgement (#2410 comment 122886, item 1). | `hgl-ai#2410/evt-made` |
 | builder, tester, deploy | The contract tree of the build is in `.local/share/hgl-v3/contracts`, directories 0700 and files 0600. | |
-| coordinator | The rules are set, see below. Until then its `pool` row fails. | |
+| coordinator | The first rules are set, see "First rules". Until then its `pool` row fails. | |
 | forge | The forge answers at `api_base`. | |
 
 The installer cannot see what a build holds. Check it in a clone, with
@@ -266,8 +272,89 @@ forge again with the row and `replace = true`, then restart it. If its token was
 made without rows, it cannot write: see "Rights" below.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
-their own, with doctor, the operator's commands and a later row. It joins units,
-so no suite runs it. Run it before a first start from a new release set.
+their own, with doctor, the operator's commands, the first rules below and a later
+row. It joins units, so no suite runs it. Run it before a first start from a new
+release set.
+
+## First rules
+
+The rules take an account only once the bridge has reported its login as
+signed in. So start rules, state, usage and the bridge, sign the logins in
+(step 5), and set the rules before the coordinator starts. Host, user, names,
+models and figures here are examples:
+
+```json
+{
+  "models": {
+    "model-a": { "family": "gpt" },
+    "model-b": { "family": "gemini" }
+  },
+  "accounts": {
+    "codex-a": { "host": "host-a", "user": "hgl-v3", "runtime": "codex", "workers": 1 },
+    "agy-a": { "host": "host-a", "user": "hgl-v3", "runtime": "agy", "workers": 1 }
+  },
+  "usage_dispatch": {
+    "guards": {
+      "codex-a": {
+        "runtime": "codex",
+        "profile": "codex-a",
+        "model": "model-a",
+        "account": "7a3c9e1b2d44",
+        "max_age_s": 1800,
+        "limits": [
+          { "scope": "all", "window": "5h", "stop_at_pct": 90 },
+          { "scope": "all", "window": "week", "stop_at_pct": 90 }
+        ]
+      },
+      "agy-a": {
+        "runtime": "agy",
+        "profile": "agy-a",
+        "model": "model-b",
+        "account": "5e1f0c2a9b77",
+        "max_age_s": 1800,
+        "limits": [
+          { "scope": "gemini", "window": "5h", "stop_at_pct": 90 },
+          { "scope": "gemini", "window": "week", "stop_at_pct": 90 }
+        ]
+      }
+    },
+    "reservations": []
+  },
+  "mix": [
+    { "role": "impl", "class": "standard", "models": [{ "model": "model-a", "accounts": ["codex-a"] }] },
+    { "role": "review-final", "class": "standard", "models": [{ "model": "model-b", "accounts": ["agy-a"] }] }
+  ],
+  "tasks_in_hand": 1
+}
+```
+
+**Every login has a guard.** Only a guard names the vendor account behind a
+login. Without one, a login that was signed in as another account is not
+noticed.
+
+- `profile` is the login's name. The guard's own key is free.
+- `account` is the fingerprint that `hgl-ai usage show` has under ACCOUNT once
+  the bridge has reported the login. Check first that it is the account you
+  want: the guard fixes what is there.
+- `limits` name only windows that `usage show` lists for the login. One that
+  is missing there stops the login. AGY's scope is `gemini`, not `all`.
+- A guard's stops and age count for its `model` alone, so a login that runs two
+  models has two guards.
+- After a change of account the login takes no turn until its guard has the new
+  fingerprint.
+
+The mix needs a row for each class and role that the first task takes. Set the
+keys in this order, since each is checked against those before it:
+
+```sh
+for key in $(jq -r 'keys_unsorted[]' first-rules.json); do
+  HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set "$key" \
+    "$(jq -c --arg key "$key" '.[$key]' first-rules.json)" --reason 'first rules' || break
+done
+```
+
+The coordinator binds no worker on an AGY login before its build has the fix of
+#3458.
 
 ## Health
 

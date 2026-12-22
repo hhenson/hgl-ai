@@ -5,7 +5,9 @@ use crate::{
     client::{Host, INTERRUPT, Stage, digest},
     doctor::ANY_OWNER,
 };
+use futures::StreamExt;
 use hgl_ai_kit::Level;
+use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
@@ -334,6 +336,64 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     ] {
         front(words)?;
     }
+    // The runbook's first rules, once the bridge has reported their logins.
+    let text = include_str!("../../README.md")
+        .split_once("## First rules")
+        .and_then(|(_, text)| text.split_once("```json\n"))
+        .and_then(|(_, text)| text.split_once("```"))
+        .context("the README's first rules")?
+        .0
+        .replace("\"host-a\"", "\"one\"");
+    let first: serde_json::Value = serde_json::from_str(&text)?;
+    let guards = first["usage_dispatch"]["guards"].as_object();
+    let guards = guards.context("guards")?;
+    let key = f.base.join("nats/credentials/bridge.one.cred");
+    let key = Credential::load("bridge.one", &key)?;
+    let bridge = NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?;
+    for (name, row) in first["accounts"].as_object().context("accounts")? {
+        let own = guards.values().find(|g| g["profile"] == *name);
+        let own = own.with_context(|| format!("no guard for {name}"))?;
+        assert_eq!(own["runtime"], row["runtime"]);
+        let now = hgl_ai_kit::clock::utc_stamp(bridge.clock().now());
+        let windows = own["limits"].as_array().context("limits")?.iter();
+        let buckets: Vec<_> = windows
+            .map(|l| json!({"scope": l["scope"], "window": l["window"], "used_pct": 1}))
+            .collect();
+        let report = json!({
+            "login": name, "user": row["user"], "host": row["host"], "runtime": row["runtime"],
+            "signed_in": true, "account": own["account"], "observed_at": now,
+            "collected_at": now, "source_age_s": 0, "buckets": buckets,
+            "adaptor": {"runtime": row["runtime"], "login_dir": {"available": false}, "proven": []},
+        });
+        bridge
+            .publish(Draft::new("evt.bridge.account", report))
+            .await?;
+        let account = own["account"].as_str().context("account")?;
+        let runtime = row["runtime"].as_str().context("runtime")?;
+        for doc in [
+            format!("doc.rules.login.one.{name}"),
+            format!("doc.usage.account.{runtime}.{account}"),
+        ] {
+            let mut seen = operator.doc_watch(&doc).await?;
+            let taken = tokio::time::timeout(guard, seen.next()).await?;
+            taken.context(doc)??;
+        }
+        assert!(front(&["usage", "show"])?.contains(account));
+    }
+    // In the order of the text, as the runbook says.
+    let mut keys: Vec<_> = first.as_object().context("rules")?.iter().collect();
+    keys.sort_by_key(|(key, _)| text.find(&format!("\n  \"{key}\"")));
+    for (key, value) in keys {
+        let value = value.to_string();
+        front(&["rules", "set", key, &value, "--reason", "first rules"])?;
+    }
+    let checks = crate::doctor::service_within(&operator, "coordinator", None, guard).await?;
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.name == "coordinator pool" && c.level == Level::Ok)
+    );
+
     // Not through the front, which passes its group word on.
     let lander =
         f.p.home
