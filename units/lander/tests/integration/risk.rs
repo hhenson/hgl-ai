@@ -109,6 +109,26 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
     Ok(())
 }
 
+/// `through` is the tail when the forge was read. Other work published since
+/// the lander's own read puts it past that, and the attempt goes on.
+#[tokio::test]
+async fn evidence_read_after_events_of_other_work_still_lands() -> Result<()> {
+    let r = Rig::new().await?;
+    let (hub, _) = MemoryHub::scripted();
+    let (mut journal, peers) = queued(&hub, &r).await?;
+    peers
+        .adaptor
+        .on_result(|doc| doc["read"]["refresh"]["through"] = json!(50));
+    let gate = peers.gate();
+    let position = async || Ok(9);
+    journal
+        .dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+        .await?;
+    let landed = journal.record().unwrap().staged.merge.clone();
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, landed);
+    Ok(())
+}
+
 /// The adaptor writes again after the attempt is saved, with the same labels
 /// and no event: once during the second check, once during the last tail read.
 #[tokio::test]

@@ -100,7 +100,8 @@ pub(super) fn document(repo: &str, pr: u64, head: &str, events: &[Message]) -> V
         subjects.push(labels(n, sets(events.collect())));
     }
     let complete = |s: &Value| s["transitions"]["state"] == "known";
-    let through = forge.iter().map(|m| m.place.seq).max().unwrap_or(0);
+    // The tail of the whole stream, whoever published there.
+    let through = events.iter().map(|m| m.place.seq).max().unwrap_or(0);
     json!({"repo":repo,"pr":pr,"state":"read","read":{
         "refresh":{"id":"rf-0","through":through,"causes":["event"]},
         "complete":task.is_some() && subjects.iter().all(complete),

@@ -286,7 +286,6 @@ impl Gate<'_> {
         let after = seen.after;
         let read = risk::Read {
             events: self.events,
-            through: crate::tier::covered(self.events, self.passed).unwrap_or(0),
             issues: self.issues,
             seen: &seen,
         };

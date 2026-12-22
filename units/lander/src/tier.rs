@@ -252,7 +252,6 @@ impl Remotes {
         let seen = facts::seen(t, events)?;
         let read = risk::Read {
             events,
-            through: covered(events, &[]).context("no EVT history")?,
             issues: &risk::Issues::new(),
             seen: &seen,
         };

@@ -130,8 +130,6 @@ pub(crate) async fn issues(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Issues>
 /// The events read so far, against which a document is current or not.
 pub(crate) struct Read<'a> {
     pub events: &'a [Message],
-    /// The last place covered.
-    pub through: u64,
     /// The issues whose events are among them.
     pub issues: &'a Issues,
     pub seen: &'a Seen,
@@ -210,11 +208,11 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
         read["head"] == t.head && read["visit"] == now.seen.stay.json(),
         "risk evidence of another stay at the head"
     );
-    let through = read["refresh"]["through"].as_u64().unwrap_or(u64::MAX);
-    ensure!(
-        through <= now.through,
-        "risk evidence is ahead of the events read"
-    );
+    // The tail when the forge was read, so it can lie past the events here.
+    // The caller's own read of the tail covers those between.
+    let through = read["refresh"]["through"]
+        .as_u64()
+        .context("invalid risk evidence")?;
 
     let own = (full.to_owned(), t.pr);
     let mut named = BTreeSet::from([own.clone()]);
@@ -267,13 +265,19 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
         anyhow::bail!("risk evidence is older than EVT {}", m.place.seq);
     }
 
+    let memory = &doc["seen"];
     let mut found = BTreeMap::new();
     for (id, s) in &subjects {
-        let kept = doc["kept"]["subjects"].as_array().into_iter().flatten();
-        let seen = now.seen.high.contains(&own_events(id))
-            || kept
-                .filter(|k| identity(k).is_ok_and(|k| k == *id))
-                .any(|k| names(k).is_some_and(|n| has_label(&n, HIGH)) || row(k, HIGH).is_some());
+        let rows = memory["labels"].as_array().into_iter().flatten();
+        let mut rows = rows.filter(|r| identity(r).is_ok_and(|r| r == *id));
+        // An unknown part leaves the floor up, whatever is remembered.
+        ensure!(
+            !(known(&s["labels"]) && known(&s["transitions"])) || rows.next().is_none(),
+            "a label seen on {}#{} is not accounted for",
+            id.0,
+            id.1
+        );
+        let seen = memory["whole"] == false || now.seen.high.contains(&own_events(id));
         found.insert(id.clone(), subject(s, seen)?);
     }
     let pr = found[&own].clone();
@@ -309,6 +313,10 @@ fn begins(m: &Message, t: Target<'_>, subjects: &Issues) -> bool {
     }
 }
 
+fn known(part: &Value) -> bool {
+    part["state"] == "known"
+}
+
 fn names(s: &Value) -> Option<Vec<String>> {
     serde_json::from_value(s["labels"]["names"].clone()).ok()
 }
@@ -321,12 +329,12 @@ fn row<'a>(s: &'a Value, label: &str) -> Option<&'a Value> {
     })
 }
 
-/// v2's `risk_high_with_forge`. An unknown history clears nothing, so it
+/// v2's `risk_high_with_forge`. `seen`: an event or the document's memory may
+/// have shown risk-high here, so an empty history does not clear it. An unknown history clears nothing, so it
 /// leaves the floor up. Unknown labels can also hide an owner question.
 fn subject(s: &Value, seen: bool) -> Result<LabelHistory> {
     let id = || format!("{}#{}", s["full_repo"].as_str().unwrap_or("?"), s["number"]);
     let current = names(s).with_context(|| format!("labels of {} unknown", id()))?;
-    let known = s["transitions"]["state"] == "known";
     let mut once = BTreeSet::new();
     for r in s["transitions"]["latest"].as_array().into_iter().flatten() {
         let label = r["label"].as_str().unwrap_or_default();
@@ -337,7 +345,7 @@ fn subject(s: &Value, seen: bool) -> Result<LabelHistory> {
             id()
         );
     }
-    let cleared = known
+    let cleared = known(&s["transitions"])
         && match row(s, HIGH) {
             Some(r) => r["action"] == "removed" && r["actor"]["owner"] == true,
             None => !seen,

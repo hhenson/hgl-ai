@@ -39,7 +39,6 @@ fn judged(doc: &Value, stay: Stay, high: &[(&str, u64)], events: &[Message]) -> 
     }
     let now = Read {
         events,
-        through: 9_000,
         issues: &issues,
         seen: &seen,
     };
@@ -100,7 +99,10 @@ fn each_contract_example_is_read_or_gives_no_credit() {
             "first-attempt",
             "history-not-read-refreshing",
             "linked-issue-changed-refreshing",
+            "linked-issue-high-by-a-webhook",
             "no-task-bound",
+            "risk-seen-then-no-trace-restarted",
+            "seen-label-did-not-fit",
             "visit-not-known",
         ]
     );
@@ -178,16 +180,34 @@ fn only_the_owner_can_clear_risk_high_on_a_pr_or_issue() {
     assert_eq!(why, "labels of acme/demo#41 unknown");
 }
 
+/// The review's sequence on #3276: a partial read saw it, then no trace.
 #[test]
-fn the_last_complete_result_only_shows_what_was_seen() {
-    let mut doc = example("seen-risk-gone-without-a-record");
-    assert!(any_high(&plain(&doc).unwrap()));
-    // Even if the later read forgets it.
-    for s in doc["read"]["subjects"].as_array_mut().unwrap() {
-        s["transitions"] = json!({"state":"known","latest":[]});
-        s["labels"]["names"] = json!([]);
+fn an_empty_history_does_not_clear_a_remembered_label() {
+    for name in [
+        "risk-seen-history-not-read",
+        "risk-seen-then-no-trace",
+        "risk-seen-then-no-trace-restarted",
+        "risk-seen-then-no-trace-after-a-restart",
+        "seen-risk-gone-without-a-record",
+    ] {
+        let doc = example(name);
+        if doc["state"] == "read" {
+            assert!(any_high(&plain(&doc).unwrap()), "{name}");
+        } else {
+            assert!(plain(&doc).is_err(), "{name}");
+        }
     }
-    assert!(any_high(&plain(&doc).unwrap()));
+    // A row that did not fit can be of any subject and label.
+    let mut doc = example("closes-nothing");
+    assert!(!any_high(&plain(&doc).unwrap()));
+    doc["seen"] = json!({"labels":[],"whole":false});
+    let labels = plain(&doc).unwrap();
+    assert!(labels.pr.high && labels.issue.high);
+    // The owner's removal clears it all the same.
+    let mut doc = example("asked-for-a-landing");
+    doc["seen"] = json!({"labels":[],"whole":false});
+    let labels = plain(&doc).unwrap();
+    assert!(labels.pr.high && !labels.closing[0].high);
 }
 
 #[test]
@@ -210,8 +230,9 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
         ("risk evidence of another stay at the head", |d| {
             d["read"]["visit"] = json!({"by":"push","push":70})
         }),
-        ("risk evidence is ahead of the events read", |d| {
-            d["read"]["refresh"]["through"] = json!(9_001)
+        ("a label seen on acme/demo#41 is not accounted for", |d| {
+            let row = json!({"full_repo":"acme/demo","number":41,"label":"bug"});
+            d["seen"] = json!({"labels":[row],"whole":true});
         }),
         ("risk evidence without the task", |d| {
             d["read"]["task"]["named"]["number"] = json!(13)
@@ -253,7 +274,6 @@ fn a_document_that_fails_a_readers_check_gives_no_credit() {
     };
     let unread = Read {
         events: &[],
-        through: 9_000,
         issues: &Issues::new(),
         seen: &seen,
     };
@@ -360,7 +380,6 @@ async fn a_document_of_another_refresh_or_revision_is_no_proof() -> Result<()> {
     let issues = all_issues();
     let read = Read {
         events: &[],
-        through: 9_000,
         issues: &issues,
         seen: &seen,
     };
