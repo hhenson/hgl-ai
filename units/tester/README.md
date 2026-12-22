@@ -2,7 +2,12 @@
 
 Runs the packed programs of a passing unit build. A release run reads
 the whole platform recipe in `artifacts/pack/tests.toml`. Nightly ticks
-select the night-only suites on the newest artifact of each unit.
+select the suites whose `on` names `nightly` on the newest artifact of
+each unit. An artifact built with an omission is passed over, and a unit
+whose packed `tests.toml` has no such suite gets no run. A recipe that
+cannot be read in time, or that names another repository or unit, does not
+cancel the night: the run ends with that reason. A host that cannot read
+the builder's contract plans nothing, and the tick is tried again.
 Before queuing any run, the tester saves the tick's selections and run
 IDs in a private hub document. Redelivery uses that plan even if newer
 artifacts have arrived.
@@ -11,6 +16,7 @@ Named runs can repeat a test. Only release runs produce verdicts.
 Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
 The shared run path uses the landed #2406 port of v2
 `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`. See #2405 for the split.
+A step's `min_jobs` is v2's too (#3076, PR #3099).
 
 | v2 source | Tester |
 | --- | --- |
@@ -28,6 +34,21 @@ retries transient reads on the hub clock and checks the saved ask.
 The worker claims the run by ID on its own connection. Restart
 or redelivery picks up a queued run if the handoff was interrupted.
 The admission document points at the run that did the work.
+
+A run for a role answers one seat and one ask, both frozen in `asked`.
+`asker` reads them there and refuses a record whose own target, ask or
+scope (build, purpose, kind and the rest) says otherwise. A build's record
+must hold that role's request with the bridge's stamp. A control seat is known by its name (`notify`),
+a worker or topic by its parts (`notify_parts`), never by a rendered name.
+Gate, release, artifact and night runs have no asker. A build event is
+read by the version it carries and must restate its build's request: the
+seat, the ask, the task, the named tests, how often they run and the build
+under test (`for`). One that does not, that names a test twice or none, or
+whose build record is missing or invalid, is refused: it starts no run and
+holds up no later event. The start event names the asker. A completed run sends `note.test` once, as
+`test-RUN` with the original ask in `about.ask`, also after reuse,
+`again`, `fresh` or a restart. A run that did not run sends no note.
+
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock
@@ -69,6 +90,12 @@ answer renewals and reject collisions. For an absent row, point reads
 continue on the hub clock while a watch opens and waits. The tester
 also rechecks the row when setup finishes, even on denial. A visible
 row or the writer releasing its permit ends the wait.
+
+Progress is sent beside the run, in order and under fixed IDs. While the
+program runs, an event the hub did not take is retried on the hub clock.
+At the program's end each one left gets one attempt, all of them within
+`progress_wait_seconds`, and is then dropped. None of this can change the
+outcome or stop the program.
 
 Each run saves its outcome before releasing its workspace. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending
@@ -128,7 +155,17 @@ Pass the published source unchanged to `hgl-ai test log --step`.
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
 section with `host`, `root` and `contracts`.
-`resources` and `sdk` are optional. `HGL_AI_CAP` selects the cap program.
+`resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
+default 300) is how long the builder may take to answer one read of an
+artifact or a recipe. `progress_wait_seconds` (0 to 600, default 5) is
+how long an ended run waits for its last progress events. The running
+service reads both again before each use, so a change needs no restart. A
+value out of range, or a file that does not load, keeps the last good ones.
+The service's own `health` shows the values in force, and the log has each
+change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
+of a step whose recipe sets no `min_jobs`, while memory allows. The tester
+logs the value at its start, and a restart applies a change. `HGL_AI_CAP`
+selects the cap program.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index

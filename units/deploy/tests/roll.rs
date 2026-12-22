@@ -18,14 +18,28 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/evidence.rs"]
+mod evidence;
 #[path = "roll/hand_over.rs"]
 mod hand_over;
+#[path = "roll/inputs.rs"]
+mod inputs;
 #[path = "roll/limits.rs"]
 mod limits;
+#[path = "roll/platforms.rs"]
+mod platforms;
+#[path = "roll/providers.rs"]
+mod providers;
+#[path = "roll/replay.rs"]
+mod replay;
+#[path = "roll/requests.rs"]
+mod requests;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
+// The event that asked for each artifact, by the builder's example.
+const LANDED: &str = "01JFH000000000000000000120";
 const BUILD: &str = "20261218-161000-2b3c4d";
 const DEPLOY_BUILD: &str = "20261218-161010-aaaaaa";
 const PACKAGE: &str = "20261218-161020-123456";
@@ -208,6 +222,7 @@ impl Fleet {
         self.hub("lander")
             .publish(
                 Draft::new("evt.lander.landed", landed["body"].clone())
+                    .id(LANDED)
                     .about(serde_json::from_value(landed["env"]["about"].clone()).unwrap()),
             )
             .await
@@ -1504,13 +1519,13 @@ async fn explicit_override_still_requires_a_landing_and_build() {
     let local = Fake::new(false);
     f.apply(&p, &local).await.unwrap();
     assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
-    assert!(f.tick().await.asks.is_empty());
+    // The override ends, and the round goes on to the tests.
     let (p, retry) = tokio::join!(
         f.tick(),
         f.answer("tester", "req.tester.again", json!({"id":RUN}))
     );
     assert_eq!(retry.body["id"], RUN);
-    assert!(p.retries.is_empty() && p.asks.is_empty());
+    assert!(p.retries.is_empty() && p.asks.is_empty() && p.closed.is_empty());
     running.stop().await.unwrap();
 }
 
@@ -2230,7 +2245,9 @@ async fn removing_the_declared_count_cannot_repair_an_incomplete_event() {
 #[tokio::test(start_paused = true)]
 async fn a_pass_requires_complete_final_steps_in_both_records() {
     for builder in [true, false] {
-        for status in ["running", "fail", "not-run", "stopped", "short", "skipped"] {
+        for status in [
+            "running", "fail", "not-run", "stopped", "short", "skipped", "left-out",
+        ] {
             let (f, running) = memory().await;
             f.seed_builder().await;
             let (mut build, mut run) = fresh_pair(&f).await;
@@ -2240,19 +2257,24 @@ async fn a_pass_requires_complete_final_steps_in_both_records() {
             doc["total_steps"] = json!(n);
             if status == "short" {
                 doc["steps"] = json!([]);
+            } else if status == "left-out" {
+                doc["steps"][n - 1]["status"] = json!("skipped");
+                doc["steps"][n - 1]["trigger_skip"] = json!("release-only");
             } else {
                 doc["steps"][n - 1]["status"] = json!(status);
             }
             f.result(build).await;
             f.result(run).await;
             let p = f.tick().await;
+            // Only a build has a row for a step that its trigger leaves out.
+            let whole = builder && status == "left-out";
             assert_eq!(
                 p.flight.is_some(),
-                status == "skipped",
+                whole,
                 "builder={builder} {status} {:?}",
                 p.blocked
             );
-            if status != "skipped" {
+            if !whole {
                 assert!(p.blocked.unwrap().contains("incomplete work"));
             }
             running.stop().await.unwrap();
@@ -2317,6 +2339,12 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
         gate["head"] = json!(OLD);
         gate["base_sha"] = json!("3333333333333333333333333333333333333333");
         gate.as_object_mut().unwrap().remove("version");
+        if !shared {
+            // A gate is whole without the steps for `main`.
+            let last = gate["steps"].as_array_mut().unwrap().last_mut().unwrap();
+            last["status"] = json!("skipped");
+            last["trigger_skip"] = json!("main-only");
+        }
         let mut source = f.work("tester", "run", RUN).await;
         let mut run = source.clone();
         gate["tree"] = source["tree"].clone();
@@ -3321,16 +3349,16 @@ async fn check_signed_repack(response: Reply) {
     let flight = p.flight.as_ref().unwrap();
     assert_eq!(flight.op().build, next);
     assert!(flight.request.is_none());
-    assert_eq!(
-        p.asks["signed-roll"]
-            .signed
-            .as_ref()
-            .unwrap()
-            .order
-            .operation
-            .build,
-        PACKAGE
-    );
+    // The order still names the old package. Once that has a successor, the
+    // order has ended.
+    if accepted {
+        assert!(p.asks.is_empty());
+        assert_eq!(p.closed[0].id, "signed-roll");
+        assert!(p.closed[0].reason.contains(PACKAGE));
+    } else {
+        let signed = p.asks["signed-roll"].signed.as_ref().unwrap();
+        assert_eq!(signed.order.operation.build, PACKAGE);
+    }
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["release"]["build"], BASE);
     running.stop().await.unwrap();
@@ -3485,10 +3513,12 @@ async fn hold_historical_package(f: &Fleet, missing_verdict: &str) -> (Value, Va
     assert!(p.blocked.unwrap().contains("wrong packed input"));
     let hub = f.hub("deploy");
     let (mut p, rev) = Plan::load(hub).await.unwrap();
-    p.release_inputs
-        .get_mut(MAIN)
-        .unwrap()
-        .insert("tester".into(), OLD.into());
+    // MAIN of the unit landed only after the release.
+    let mut set = json!(p);
+    let landings = &mut set["places"]["landings"];
+    let release = landings["release"][MAIN].as_u64().unwrap();
+    landings["tester"] = json!({OLD:release,MAIN:release + 1});
+    p = serde_json::from_value(set).unwrap();
     p.landed
         .get_mut("tester")
         .unwrap()

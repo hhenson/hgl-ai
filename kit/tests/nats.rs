@@ -6,10 +6,11 @@
 
 #![cfg(feature = "integration")]
 
+#[path = "../src/testing/data.rs"]
+mod data;
 #[path = "sample_unit/sample.rs"]
 mod sample;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -69,6 +70,7 @@ impl Nats {
             "stranger",
             "unread",
             "bounds",
+            "streams",
         ]
         .iter()
         .map(|u| unit(u, ""))
@@ -109,6 +111,7 @@ impl Nats {
             "stranger",
             "unread",
             "bounds",
+            "streams",
             "noter",
             "answerer",
             "intake",
@@ -154,6 +157,14 @@ impl Fixture for Nats {
     async fn remove(&self, place: &Place) {
         let stream = self.hub.admin().get_stream(&place.stream).await.unwrap();
         assert!(stream.delete_message(place.seq).await.unwrap());
+    }
+
+    async fn remake(&self, stream: &str) {
+        let js = self.hub.admin();
+        let old = js.get_stream(stream).await.unwrap();
+        js.delete_stream(stream).await.unwrap();
+        let config = old.cached_info().config.clone();
+        js.create_stream(config).await.unwrap();
     }
 
     async fn check_request_time(&self, message: &Message) {
@@ -210,6 +221,41 @@ async fn a_bounded_read_makes_no_consumer() {
         .unwrap();
     assert_eq!(step.place(), Some(&through));
     assert_eq!(state().await, before);
+}
+
+/// The hub's own text of the time, to the nanosecond, and never what a kept handle of
+/// the bucket says: a bucket that is gone is an error at once.
+#[tokio::test]
+async fn a_stream_state_is_the_hubs_at_each_call() {
+    let f = Nats::start().await;
+    let hub = f.connect("streams").await;
+    let name = "doc.streams.a";
+    hub.doc_create(name, json!(1)).await.unwrap();
+    for (of, stream) in [("evt.>", "EVT"), (name, "KV_doc_streams")] {
+        let subject = format!("STREAM.INFO.{stream}");
+        let info: serde_json::Value = f.hub.admin().request(subject, &()).await.unwrap();
+        let created = info["created"].as_str().unwrap();
+        let state = hub.stream_state(of).await.unwrap();
+        assert_eq!(state.created, created.parse::<hgl_ai_kit::Time>().unwrap());
+        assert_eq!(state.last, info["state"]["last_seq"]);
+    }
+    f.hub.admin().delete_stream("KV_doc_streams").await.unwrap();
+    let gone = hub.stream_state(name).await;
+    assert!(matches!(gone, Err(HubError::Invalid(_))), "{gone:?}");
+}
+
+/// A hub that has stopped gives no state, and no earlier one.
+#[tokio::test]
+async fn a_stream_state_needs_the_hub() {
+    let f = Nats::start().await;
+    let hub = f.connect("streams").await;
+    hub.stream_state("evt.>").await.unwrap();
+    drop(f);
+    let away = hub.stream_state("evt.>").await;
+    assert!(
+        matches!(away, Err(HubError::Unreachable { .. })),
+        "{away:?}"
+    );
 }
 
 // The old bridge interpolated the raw control name in both subjects.
@@ -495,8 +541,7 @@ async fn deliveries_and_replies_as_the_hub_in_memory_has_them() {
 /// and the hub refuses what the layout does not grant.
 #[tokio::test]
 async fn a_publish_that_the_layout_does_not_grant_is_refused() {
-    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts");
-    let layout = Layout::read(&contracts).expect("the tree's layout");
+    let layout = Layout::read(&data::contracts()).expect("the tree's layout");
     let mut ids: Vec<String> = layout
         .units
         .iter()

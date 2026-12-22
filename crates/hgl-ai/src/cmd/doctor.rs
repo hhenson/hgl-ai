@@ -1,7 +1,7 @@
 //! `hgl-ai doctor`: check configuration, hub, agent CLIs, skills, services and disk.
 
 use hgl_ai_config::Config;
-use hgl_ai_gh::exec::GhLaunch;
+use hgl_ai_gh::exec::{Gh as _, GhLaunch};
 use hgl_ai_gh::forge::{self, Forge};
 use hgl_ai_install::{BusHub, System, doctor};
 
@@ -66,6 +66,7 @@ pub async fn run(
         checks.extend(builder_tool_preflight(ctx, local).await);
         if !local {
             checks.extend(release_preflight(ctx).await);
+            checks.extend(Box::pin(fetch_preflight(ctx)).await);
         }
     }
     if ctx.json {
@@ -203,6 +204,60 @@ fn host_memory_warning(count: usize) -> Option<doctor::Check> {
             "inspect affected build summaries and adjust the builder reserve or job estimates",
         )
     })
+}
+
+/// Whether this account can fetch each repository it holds a read token for, asked as
+/// the coordinator's pre-check asks (hgl-ai#3233). A seat holds no forge token.
+async fn fetch_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
+    use hgl_ai_gh::Settings;
+
+    let mut checks = Vec::new();
+    let Ok(cfg) = ctx.load_config() else {
+        return checks;
+    };
+    let Ok(settings) = Settings::from_config(&cfg) else {
+        return checks;
+    };
+    for repo in &cfg.github.repos {
+        let github = settings.github_serves(repo);
+        let file = settings.role_credential_for(repo).token_file.or_else(|| {
+            let fleet = cfg.github.token_file.as_ref().filter(|_| github)?;
+            hgl_ai_config::expand(fleet).ok()
+        });
+        if !file.is_some_and(|file| file.exists()) {
+            continue;
+        }
+        let gh = match github {
+            true => super::gh::repo_gh(&cfg, &settings, repo, GhLaunch::Unattended).map(Some),
+            false => Ok(None),
+        };
+        let fetched = match &gh {
+            Ok(gh) => {
+                let token = gh.as_ref().and_then(|gh| gh.git_read_token());
+                hgl_ai_gh::precheck::check_fetch(&settings, repo, token)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        checks.push(fetch_check(repo, fetched));
+    }
+    checks
+}
+
+fn fetch_check(repo: &str, fetched: Result<(), String>) -> doctor::Check {
+    let name = format!("git fetch {repo}");
+    match fetched {
+        Ok(()) => doctor::Check::ok(name, "the configured forge token can fetch"),
+        Err(why) => doctor::Check::fail(
+            name,
+            format!(
+                "this account cannot fetch: {}",
+                hgl_ai_gh::precheck::redact(&why)
+            ),
+            "give the repository's token file a token with read access (docs/install.md#credentials)",
+        ),
+    }
 }
 
 /// Release preflight (hgl-ai#1198): for every configured GitHub repository whose

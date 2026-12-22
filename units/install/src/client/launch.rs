@@ -843,6 +843,7 @@ pub(crate) mod fixtures {
                 name,
                 name,
                 &Program {
+                    includes: vec![],
                     path,
                     manifest: "unit.toml".into(),
                     sha256: digest(script.as_bytes()),
@@ -928,6 +929,7 @@ pub(crate) mod fixtures {
         fs::write(&path, code)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let p = Program {
+            includes: vec![],
             path,
             manifest: "unit.toml".into(),
             sha256: digest(code.as_bytes()),
@@ -1064,6 +1066,7 @@ pub(crate) mod fixtures {
                 )]),
             )]);
             let program = Program {
+                includes: vec![],
                 path: write("entry", code)?,
                 manifest: "unit.toml".into(),
                 sha256: digest(code.as_bytes()),
@@ -1156,6 +1159,7 @@ pub(crate) mod fixtures {
         let entry = input("played-agent", code)?;
         let agent = |settings: &str| -> Result<Program> {
             Ok(Program {
+                includes: vec![],
                 path: entry.path.clone(),
                 manifest: "unit.toml".into(),
                 sha256: entry.sha256.clone(),
@@ -1343,6 +1347,7 @@ pub(crate) mod fixtures {
             fs::write(&path, code)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             Ok(Program {
+                includes: vec![],
                 path,
                 manifest: "unit.toml".into(),
                 sha256: digest(code.as_bytes()),

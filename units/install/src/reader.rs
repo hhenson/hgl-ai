@@ -11,6 +11,9 @@ pub fn accepts(id: &str, value: &Value) -> bool {
             include_str!("../../../contracts/release/file.release.release.v1.schema.json")
         }
         "cmd.cli.help.v1" => include_str!("../../../contracts/cli/cmd.cli.help.v1.schema.json"),
+        "file.lander.landing.v1" => {
+            include_str!("../../../contracts/lander/file.lander.landing.v1.schema.json")
+        }
         "health.v1" => include_str!("../../../contracts/common/health.v1.schema.json"),
         "cmd.seat.describe.v1" => {
             include_str!("../../../contracts/seat/cmd.seat.describe.v1.schema.json")
@@ -59,6 +62,16 @@ fn matches(s: &Value, v: &Value) -> bool {
             .unwrap()
             .iter()
             .all(|(k, sub)| v.get(k).is_none_or(|field| matches(sub, field))),
+        // A schema for the names that `properties` leaves out.
+        "additionalProperties" => {
+            let known = words.get("properties");
+            v.as_object().is_none_or(|fields| {
+                fields.iter().all(|(k, field)| {
+                    known.is_some_and(|p| p.get(k).is_some())
+                        || rule.as_bool().unwrap_or_else(|| matches(rule, field))
+                })
+            })
+        }
         "items" => v
             .as_array()
             .is_some_and(|items| items.iter().all(|item| matches(rule, item))),
@@ -81,8 +94,20 @@ fn matches(s: &Value, v: &Value) -> bool {
         "maxLength" => v
             .as_str()
             .is_some_and(|t| t.chars().count() as u64 <= rule.as_u64().unwrap()),
-        "minimum" => v.as_f64().is_some_and(|n| n >= rule.as_f64().unwrap()),
-        "maximum" => v.as_f64().is_some_and(|n| n <= rule.as_f64().unwrap()),
+        "minimum" => compare(v, rule).is_some_and(|o| o.is_ge()),
+        "maximum" => compare(v, rule).is_some_and(|o| o.is_le()),
         _ => false,
     })
+}
+
+/// Exact for integers, which a float would round above 2^53.
+fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    let whole = |v: &Value| {
+        let signed = v.as_i64().map(i128::from);
+        signed.or_else(|| v.as_u64().map(i128::from))
+    };
+    match (whole(a), whole(b)) {
+        (Some(a), Some(b)) => Some(a.cmp(&b)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
 }

@@ -106,7 +106,14 @@ impl<G: Gh> Service<'_, G> {
     pub(super) async fn current_member(&self, member: &Member) -> Result<gate::Pr> {
         let pr = self.member_pr(&member.at).await?;
         let trees = self.bus.trees().await?;
-        if state::pr_task(&trees, self.repo, &pr.branch, member.pr) != member.task {
+        if state::pr_task(
+            &trees,
+            self.repo,
+            &pr.branch,
+            member.pr,
+            &self.settings.branch_prefix,
+        ) != member.task
+        {
             return Err(invalid(format!("#{} changed its task binding", member.pr)));
         }
         Ok(pr)
@@ -121,7 +128,13 @@ impl<G: Gh> Service<'_, G> {
         let mut members = Vec::new();
         for at in requested {
             let pr = self.member_pr(at).await?;
-            let task = state::pr_task(trees, self.repo, &pr.branch, at.pr);
+            let task = state::pr_task(
+                trees,
+                self.repo,
+                &pr.branch,
+                at.pr,
+                &self.settings.branch_prefix,
+            );
             self.check_member(main, &pr, task, true).await?;
             members.push(Member {
                 at: at.clone(),
@@ -144,7 +157,14 @@ impl<G: Gh> Service<'_, G> {
         super::eligible_families(&trees, self.repo, members)?;
         for member in members {
             let pr = self.member_pr(&member.at).await?;
-            if state::pr_task(&trees, self.repo, &pr.branch, member.pr) != member.task {
+            if state::pr_task(
+                &trees,
+                self.repo,
+                &pr.branch,
+                member.pr,
+                &self.settings.branch_prefix,
+            ) != member.task
+            {
                 return Err(invalid(format!("#{} changed its task binding", member.pr)));
             }
             self.check_member(main, &pr, member.task, clean).await?;
@@ -153,7 +173,13 @@ impl<G: Gh> Service<'_, G> {
         for member in members {
             let pr = self.member_pr(&member.at).await?;
             if pr.review_tier != Some(2)
-                || state::pr_task(&trees, self.repo, &pr.branch, member.pr) != member.task
+                || state::pr_task(
+                    &trees,
+                    self.repo,
+                    &pr.branch,
+                    member.pr,
+                    &self.settings.branch_prefix,
+                ) != member.task
             {
                 return Err(invalid(format!(
                     "#{} changed tier or task during the batch operation",
@@ -393,9 +419,13 @@ impl<G: Gh> Service<'_, G> {
         }
         let trees = self.bus.trees().await?;
         let implementor = state::current_implementor(&trees, self.repo, member.task);
-        Ok(
-            state::pr_task(&trees, self.repo, &pr.branch, member.pr) == member.task
-                && implementor.is_some_and(|tree| tree.seat == note.recipient),
-        )
+        Ok(state::pr_task(
+            &trees,
+            self.repo,
+            &pr.branch,
+            member.pr,
+            &self.settings.branch_prefix,
+        ) == member.task
+            && implementor.is_some_and(|tree| tree.seat == note.recipient))
     }
 }

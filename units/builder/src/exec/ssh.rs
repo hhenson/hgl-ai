@@ -542,13 +542,15 @@ fn bootstrap_failure(status: Option<i32>) -> String {
 }
 
 /// Run a program with a timeout, collecting stdout and stderr; `None` status when it
-/// was killed for the timeout. A PowerShell stdin envelope also has a startup deadline.
+/// was killed for the timeout, or once `ended`. A PowerShell stdin envelope also has a
+/// startup deadline.
 fn run_with_timeout(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
     output_limit: u64,
     powershell_stdin: bool,
+    ended: impl Fn() -> bool,
 ) -> std::io::Result<Captured> {
     let started = Instant::now();
     cmd.stdin(if stdin.is_some() {
@@ -589,7 +591,7 @@ fn run_with_timeout(
         }
         let now = Instant::now();
         startup_timed_out = now >= startup_deadline && waiting_for_bootstrap(ack.as_deref());
-        if startup_timed_out || now >= deadline {
+        if startup_timed_out || now >= deadline || ended() {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -904,6 +906,7 @@ impl Conn {
         cmdline: &str,
         stdin: Option<&[u8]>,
         timeout: Duration,
+        ended: impl Fn() -> bool,
     ) -> std::io::Result<Captured> {
         let powershell_stdin = self.dialect == Dialect::PowerShell && stdin.is_some();
         let mut c = if powershell_stdin {
@@ -912,7 +915,7 @@ impl Conn {
             self.command(false)
         };
         c.arg(cmdline);
-        run_with_timeout(c, stdin, timeout, u64::MAX, powershell_stdin)
+        run_with_timeout(c, stdin, timeout, u64::MAX, powershell_stdin, ended)
     }
 
     fn control(&self, op: &str) -> bool {
@@ -922,7 +925,7 @@ impl Conn {
             .args(["-O", op])
             .arg(&self.alias);
         matches!(
-            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX, false),
+            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX, false, || false),
             Ok(Captured {
                 status: Some(0),
                 ..
@@ -933,7 +936,7 @@ impl Conn {
     /// The remote answers a no-op through the master.
     pub fn answers(&self) -> bool {
         matches!(
-            self.run(self.dialect.noop(), None, Duration::from_secs(20)),
+            self.run(self.dialect.noop(), None, Duration::from_secs(20), || false),
             Ok(Captured {
                 status: Some(0),
                 ..
@@ -947,7 +950,7 @@ impl Conn {
         let command = self.dialect.command(self.dialect.boot_probe()).ok()?;
         let mut child = self.command(false);
         child.arg(command);
-        match run_with_timeout(child, None, Duration::from_secs(5), 4096, false) {
+        match run_with_timeout(child, None, Duration::from_secs(5), 4096, false, || false) {
             Ok(Captured {
                 status: Some(0),
                 out,
@@ -1433,12 +1436,80 @@ pub async fn supervise(
     let _ = tokio::task::spawn_blocking(move || c.close()).await;
 }
 
-/// A remote step left behind after a dropped connection or unreachable kill.
+/// A remote command whose end is not proven: it may still run and write.
+#[derive(Clone, PartialEq)]
 enum Orphan {
     /// Unrecorded `Ssh` (existing behavior): a remote shell PID.
     Pid(u32),
-    /// Recorded `Ssh` (BUILD-19): a recorded command's nonce, killed via guarded command.
-    Recorded(String),
+    /// Recorded `Ssh` (BUILD-19): killed via guarded command.
+    Recorded {
+        owner: OwnerMarker,
+        nonce: String,
+        /// What it may write; `None` for a tree command, which picks its checkout itself.
+        roots: Option<Vec<String>>,
+    },
+}
+
+impl Orphan {
+    /// Whether it may write outside each of the directories `others`.
+    fn leaves(&self, others: &[String]) -> bool {
+        let Self::Recorded {
+            roots: Some(roots), ..
+        } = self
+        else {
+            return true;
+        };
+        let within = |root: &String| others.iter().any(|o| Path::new(root).starts_with(o));
+        !roots.iter().all(within)
+    }
+
+    /// Whether it may write in `dir`, or in any checkout for `None`.
+    fn touches(&self, dir: Option<&str>) -> bool {
+        let (
+            Self::Recorded {
+                roots: Some(roots), ..
+            },
+            Some(dir),
+        ) = (self, dir)
+        else {
+            return true;
+        };
+        roots
+            .iter()
+            .any(|root| Path::new(root).starts_with(dir) || Path::new(dir).starts_with(root))
+    }
+}
+
+/// A recorded command that was started. Unless [`Tracked::ended`] is called it becomes
+/// an [`Orphan`]: only proof drops it.
+struct Tracked<'a> {
+    orphans: &'a Mutex<Vec<Orphan>>,
+    orphan: Option<Orphan>,
+}
+
+impl Tracked<'_> {
+    fn ended(&mut self) {
+        self.orphan = None;
+    }
+
+    /// The wrapper answered with the command's own status, after emptying its session.
+    /// From 128 on, the wrapper itself may have been killed, or the session lost.
+    fn answered(&mut self, code: Option<i32>) {
+        if code.is_some_and(|c| c < 128) {
+            self.ended();
+        }
+    }
+}
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        if let Some(orphan) = self.orphan.take() {
+            self.orphans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(orphan);
+        }
+    }
 }
 
 /// The binary a POSIX remote runs as its helper ([`remote_helper`], hgl-ai#1445): this
@@ -1508,13 +1579,16 @@ pub struct ShellExecutor {
     work_dir: String,
     sdk: BTreeMap<String, String>,
     kick: Arc<tokio::sync::Notify>,
-    /// Remote step shells whose session dropped: killed at the next cleanup.
+    /// Commands not proven gone: killed by [`Executor::settle`], and kept until then.
     orphans: Mutex<Vec<Orphan>>,
+    /// Each remote command is over its time limit (tests).
+    expired: AtomicBool,
     /// Bytes of artifacts one step may bring back.
     artifact_limit: u64,
     /// `Some` for a builder service lane (BUILD-19); `None` for `build shell` (BUILD-14)
     /// and unrecorded callers.
     recorded: Option<RemoteOwnership>,
+    waits: crate::waits::Live,
     cap: String,
     checks: Option<String>,
 }
@@ -1553,8 +1627,10 @@ impl ShellExecutor {
             target: Target::Ssh(conn),
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
+            expired: Default::default(),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
+            waits: Default::default(),
             cap: "cap".into(),
             checks: None,
         }
@@ -1603,12 +1679,27 @@ impl ShellExecutor {
         self
     }
 
+    /// While `over`, each remote command is over its time limit, one that runs too (tests).
+    #[doc(hidden)]
+    pub fn expire_commands(&self, over: bool) {
+        self.expired.store(over, Ordering::SeqCst);
+    }
+
     pub(crate) fn with_checks(mut self, checks: &str) -> Self {
         self.checks = Some(checks.into());
         self
     }
 
-    pub(crate) fn with_cap(mut self, cap: &str) -> Self {
+    pub(crate) fn with_waits(mut self, waits: crate::waits::Live) -> Self {
+        self.waits = waits;
+        self
+    }
+
+    fn grace_secs(&self) -> u64 {
+        self.waits.get().remote_grace.as_secs()
+    }
+
+    pub fn with_cap(mut self, cap: &str) -> Self {
         self.cap = cap.into();
         self
     }
@@ -1630,8 +1721,10 @@ impl ShellExecutor {
             target: Target::Container { digest },
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
+            expired: Default::default(),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
+            waits: Default::default(),
             cap: "cap".into(),
             checks: None,
         }
@@ -1666,11 +1759,17 @@ impl ShellExecutor {
     }
 
     fn exec_line(&self, cmdline: &str, timeout: Duration) -> Result<Out, HostError> {
-        self.exec_raw(cmdline, None, timeout, None)
+        self.exec_raw(cmdline, None, timeout, None, &Cancel::default())
     }
 
     fn exec_guarded(&self, cmd: &RemoteCmd, timeout: Duration) -> Result<Out, HostError> {
-        Self::check_guarded(self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), timeout, None)?)
+        Self::check_guarded(self.exec_raw(
+            &cmd.cmdline,
+            cmd.stdin.as_deref(),
+            timeout,
+            None,
+            &Cancel::default(),
+        )?)
     }
 
     fn check_guarded(out: Out) -> Result<Out, HostError> {
@@ -1723,6 +1822,19 @@ impl ShellExecutor {
         script: &str,
         timeout: Duration,
     ) -> Result<Out, HostError> {
+        self.exec_until(what, roots, script, timeout, &Cancel::default())
+    }
+
+    /// [`Self::exec_recorded`], which a cancel ends. The remote command may still run then:
+    /// [`Executor::settle`] ends it.
+    fn exec_until(
+        &self,
+        what: &str,
+        roots: &[String],
+        script: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> Result<Out, HostError> {
         if self.recorded.is_none() {
             return self.exec(script, timeout);
         }
@@ -1740,14 +1852,33 @@ impl ShellExecutor {
             what,
             roots,
             script,
+            self.grace_secs(),
         )
         .map_err(HostError::Failed)?;
-        Self::check_guarded(self.exec_raw(
+        let roots = (what != "tree").then(|| roots.to_vec());
+        let mut tracked = self.track(owner, &nonce, roots);
+        let out = self.exec_raw(
             &cmd.cmdline,
             cmd.stdin.as_deref(),
             timeout,
             Some((owner, &nonce)),
-        )?)
+            cancel,
+        )?;
+        tracked.answered(out.code);
+        Self::check_guarded(out)
+    }
+
+    /// Track a recorded command from its start. A PowerShell start has its own list,
+    /// [`RemoteOwnership::cancelled_starts`].
+    fn track(&self, owner: OwnerMarker, nonce: &str, roots: Option<Vec<String>>) -> Tracked<'_> {
+        Tracked {
+            orphans: &self.orphans,
+            orphan: (self.dialect == Dialect::Posix).then(|| Orphan::Recorded {
+                owner,
+                nonce: nonce.into(),
+                roots,
+            }),
+        }
     }
 
     /// The staged remote helper of a recorded POSIX lane, staged or checked once per
@@ -1828,7 +1959,13 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             len = bytes.len(),
         );
         let cmdline = d.command(&script).map_err(HostError::Failed)?;
-        let out = self.exec_raw(&cmdline, Some(&bytes), HELPER_STAGE_TIMEOUT, None)?;
+        let out = self.exec_raw(
+            &cmdline,
+            Some(&bytes),
+            HELPER_STAGE_TIMEOUT,
+            None,
+            &Cancel::default(),
+        )?;
         if !out.ok {
             return Err(HostError::Failed(format!(
                 "copying the helper to the remote: {}",
@@ -1859,11 +1996,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         }
     }
 
-    /// Guarded kill of our own recorded command identified by `nonce`: returns `Ok(true)`
-    /// once its record was seen and drained, `Ok(false)` when its record does not exist
-    /// yet (still starting), or `Err` on unreachable / fenced.
-    fn kill_recorded_nonce(&self, nonce: &str) -> Result<bool, HostError> {
-        let (_, owner) = self.require_owner()?;
+    /// Guarded kill of our own recorded command identified by `nonce`. `Ok` is proof that
+    /// it does not run: its container is empty, it has no record and can no longer start,
+    /// or a higher owner fenced it, whose takeover empties the container.
+    fn kill_recorded_nonce(&self, owner: OwnerMarker, nonce: &str) -> Result<(), HostError> {
         let helper = self.helper()?;
         let cmd = remote_owner::guarded_kill_own_record(
             self.dialect,
@@ -1871,17 +2007,27 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             owner,
             helper.as_deref(),
             nonce,
-            remote_owner::GRACE_SECS,
+            self.grace_secs(),
         )
         .map_err(HostError::Failed)?;
-        let out = self.exec_guarded(&cmd, SHORT)?;
-        if !out.ok {
-            return Err(HostError::Failed(format!(
-                "killing recorded remote command {nonce}: {}",
-                failure(&out)
-            )));
+        let out = self.exec_raw(
+            &cmd.cmdline,
+            cmd.stdin.as_deref(),
+            SHORT,
+            None,
+            &Cancel::default(),
+        )?;
+        if remote_owner::superseded(owner, out.code, &out.stderr) {
+            return Ok(());
         }
-        Ok(remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1))
+        let says = |key| remote_owner::parse_kv_usize(&out.stdout, key);
+        if out.ok && (says("missing") == Some(1) || says("empty") == Some(1)) {
+            return Ok(());
+        }
+        Err(HostError::Failed(match says("left").filter(|_| out.ok) {
+            Some(left) => format!("remote command {nonce} still has {left} processes"),
+            None => format!("killing recorded remote command {nonce}: {}", failure(&out)),
+        }))
     }
 
     fn fence_windows_starts(&self, start: Option<(OwnerMarker, &str)>) -> Result<(), HostError> {
@@ -1899,8 +2045,13 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             pending.push((owner, nonce.into()));
         }
         while let Some((owner, nonce)) = pending.last() {
-            let cmd = remote_owner::cancel_windows_start(&self.work_dir, *owner, nonce)
-                .map_err(HostError::Failed)?;
+            let cmd = remote_owner::cancel_windows_start(
+                &self.work_dir,
+                *owner,
+                nonce,
+                self.grace_secs(),
+            )
+            .map_err(HostError::Failed)?;
             let out = self.exec_guarded(&cmd, SHORT)?;
             if !out.ok
                 || (remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1)
@@ -1932,13 +2083,15 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         stdin: Option<&[u8]>,
         timeout: Duration,
         start: Option<(OwnerMarker, &str)>,
+        cancel: &Cancel,
     ) -> Result<Out, HostError> {
+        let ended = || cancel.is_cancelled() || self.expired.load(Ordering::SeqCst);
         let Target::Ssh(conn) = &self.target else {
             let mut cmd = self.command(false);
             cmd.arg(cmdline);
             let Captured {
                 status, out, err, ..
-            } = run_with_timeout(cmd, stdin, timeout, 4 << 20, false)
+            } = run_with_timeout(cmd, stdin, timeout, 4 << 20, false, ended)
                 .map_err(|e| HostError::Failed(format!("starting container command: {e}")))?;
             let code =
                 status.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
@@ -1962,7 +2115,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             err,
             startup_missing,
         } = conn
-            .run(cmdline, stdin, timeout)
+            .run(cmdline, stdin, timeout, ended)
             .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
         if startup_missing {
             return Err(HostError::Failed(
@@ -1977,6 +2130,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             self.fence_windows_starts(Some(start))?;
         }
         match status {
+            None if cancel.is_cancelled() => Err(HostError::Failed("stopped".into())),
             // A command that never ended: the connection, unless the remote answers.
             None if !conn.answers() => {
                 let why = format!("no answer within {timeout:?}");
@@ -2023,8 +2177,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             .arg(local)
             .arg(format!("{}:{remote}", conn.alias()));
         let Captured { status, err, .. } =
-            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false)
-                .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
+            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false, || {
+                self.expired.load(Ordering::SeqCst)
+            })
+            .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
         if status == Some(0) {
             return Ok(());
         }
@@ -2064,28 +2220,37 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         })
     }
 
-    fn kill_orphans(&self) -> Result<(), HostError> {
-        let orphans = std::mem::take(&mut *self.orphans.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut iter = orphans.into_iter();
-        while let Some(orphan) = iter.next() {
-            let res = match &orphan {
-                Orphan::Pid(pid) => self
-                    .exec_line(&self.dialect.kill_tree(*pid), SHORT)
-                    .map(|_| ()),
-                Orphan::Recorded(nonce) => self.kill_recorded_nonce(nonce).map(|_| ()),
-            };
-            if let Err(e) = res {
-                // Re-queue only when the remote is unreachable; a fenced/failed error
-                // means ownership moved and retrying would keep hitting the marker check.
-                if matches!(e, HostError::Unreachable(_)) {
-                    let mut guard = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.push(orphan);
-                    guard.extend(iter);
+    /// End the orphans that `pick` takes. `Ok` is proof that they have ended.
+    fn settle_those(&self, pick: impl Fn(&Orphan) -> bool) -> Result<(), HostError> {
+        self.fence_windows_starts(None)?;
+        let mut unproven = None;
+        // They stay listed while they are killed: a second caller must not read an
+        // empty list. A command still running here is not among them.
+        let mut orphans = self.orphans().clone();
+        orphans.retain(pick);
+        for orphan in orphans {
+            match self.kill_orphan(&orphan) {
+                Ok(()) => self.orphans().retain(|o| *o != orphan),
+                Err(e) => {
+                    unproven.get_or_insert(e);
                 }
-                return Err(e);
             }
         }
-        Ok(())
+        unproven.map_or(Ok(()), Err)
+    }
+
+    fn orphans(&self) -> std::sync::MutexGuard<'_, Vec<Orphan>> {
+        self.orphans.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn kill_orphan(&self, orphan: &Orphan) -> Result<(), HostError> {
+        self.reachable()?;
+        match orphan {
+            Orphan::Pid(pid) => self
+                .exec_line(&self.dialect.kill_tree(*pid), SHORT)
+                .map(|_| ()),
+            Orphan::Recorded { owner, nonce, .. } => self.kill_recorded_nonce(*owner, nonce),
+        }
     }
 
     /// Stream remote file `from` into local `to`, at most `budget` bytes: a file that
@@ -2288,6 +2453,22 @@ impl Executor for Ssh {
         self.exec_recorded("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
     }
 
+    fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
+        let roots = [src.to_owned()];
+        let script = self.dialect.git(src, super::FETCH_MAIN);
+        let limit = self.waits.get().fetch_main;
+        let fetched = self.exec_until("git", &roots, &script, limit, cancel);
+        if cancel.is_cancelled() {
+            // The caller holds the lock of the fetch until this returns.
+            self.settle(Some(src))?;
+        }
+        if fetched?.ok {
+            Ok(())
+        } else {
+            Err(HostError::Failed("cannot fetch origin/main".into()))
+        }
+    }
+
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
         Err(Prep::NotRun("tree owns remote checkouts".into()))
     }
@@ -2371,6 +2552,7 @@ impl Executor for Ssh {
             r.error = Some(e);
             return r;
         }
+        let mut step_roots = Vec::new();
         let (recorded, cmdline, stdin_bytes) = if self.recorded.is_some() {
             let owner = match self.require_owner() {
                 Ok((_, owner)) => owner,
@@ -2414,8 +2596,12 @@ impl Executor for Ssh {
                 "step",
                 &roots,
                 &payload,
+                self.grace_secs(),
             ) {
-                Ok(cmd) => (Some((owner, nonce)), cmd.cmdline, cmd.stdin),
+                Ok(cmd) => {
+                    step_roots = roots;
+                    (Some((owner, nonce)), cmd.cmdline, cmd.stdin)
+                }
                 Err(e) => {
                     r.error = Some(e);
                     return r;
@@ -2440,7 +2626,6 @@ impl Executor for Ssh {
                 return r;
             }
         };
-        let recorded_nonce = recorded.as_ref().map(|(_, nonce)| nonce);
         let ack = (self.dialect == Dialect::PowerShell && stdin_bytes.is_some())
             .then(|| Arc::new(OnceLock::new()));
         let mut c = if ack.is_some() {
@@ -2473,6 +2658,9 @@ impl Executor for Ssh {
                 return r;
             }
         };
+        let mut tracked = recorded
+            .as_ref()
+            .map(|(owner, nonce)| self.track(*owner, nonce, Some(step_roots)));
         let transport_started = Instant::now();
         if let (Some(data), Some(mut w)) = (stdin_bytes, child.stdin.take()) {
             std::thread::spawn(move || {
@@ -2484,7 +2672,7 @@ impl Executor for Ssh {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         if let Some(out) = child.stdout.take() {
             let (file, pid, done) = (file.clone(), pid.clone(), done_tx.clone());
-            let strip_pid = recorded_nonce.is_none();
+            let strip_pid = recorded.is_none();
             std::thread::spawn(move || {
                 if strip_pid {
                     let mut rd = BufReader::new(out);
@@ -2564,33 +2752,21 @@ impl Executor for Ssh {
                 }
             }
             if killing.is_some() && !remote_killed {
-                if let Some(nonce) = recorded_nonce {
-                    match self.kill_recorded_nonce(nonce) {
-                        Ok(true) => remote_killed = true,
-                        // Still starting: wait for the record to appear.
-                        Ok(false) => {}
-                        Err(HostError::Unreachable(_)) => {
-                            self.orphans
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(Orphan::Recorded(nonce.clone()));
-                            remote_killed = true;
-                        }
-                        Err(HostError::Failed(why)) => {
-                            // Ownership lost (fenced) or failed: do not retry unguarded.
+                if let (Some((owner, nonce)), Some(tracked)) = (&recorded, &mut tracked) {
+                    match self.kill_recorded_nonce(*owner, nonce) {
+                        Ok(()) => tracked.ended(),
+                        // It stays tracked: the checkout is not freed before it is gone.
+                        Err(HostError::Failed(why) | HostError::Unreachable(why)) => {
                             tracing::warn!(nonce = %nonce, "guarded remote kill failed: {why}");
-                            remote_killed = true;
                         }
                     }
+                    remote_killed = true;
                 } else {
                     let p = pid.load(Ordering::SeqCst);
                     if p > 0 {
                         if self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
                             // Not reachable now: the next cleanup kills it.
-                            self.orphans
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(Orphan::Pid(p));
+                            self.orphans().push(Orphan::Pid(p));
                         }
                         remote_killed = true;
                     }
@@ -2603,27 +2779,16 @@ impl Executor for Ssh {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        r.ended = Some(chrono::Utc::now());
         if ack.is_none() && killing.is_some() && !remote_killed {
-            if let Some(nonce) = recorded_nonce {
-                if matches!(
-                    self.kill_recorded_nonce(nonce),
-                    Err(HostError::Unreachable(_))
-                ) {
-                    self.orphans
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(Orphan::Recorded(nonce.clone()));
-                }
-            } else {
-                // The pid came with the last output, after the session ended.
-                let p = pid.load(Ordering::SeqCst);
-                if p > 0 && self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
-                    self.orphans
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(Orphan::Pid(p));
-                }
+            // The pid came with the last output, after the session ended.
+            let p = pid.load(Ordering::SeqCst);
+            if p > 0 && self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
+                self.orphans().push(Orphan::Pid(p));
             }
+        }
+        if let Some(tracked) = &mut tracked {
+            tracked.answered(status);
         }
         // Ask at once whether the session dropped, before the remote can come back.
         let dropped =
@@ -2679,19 +2844,9 @@ impl Executor for Ssh {
             r.exit = Some(if r.limit.is_some() { 124 } else { 143 });
         } else if dropped {
             r.unreachable = true;
-            if let Some(nonce) = recorded_nonce.filter(|_| ack.is_none()) {
-                self.orphans
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(Orphan::Recorded(nonce.clone()));
-            } else {
-                let p = pid.load(Ordering::SeqCst);
-                if p > 0 {
-                    self.orphans
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(Orphan::Pid(p));
-                }
+            let p = pid.load(Ordering::SeqCst);
+            if p > 0 {
+                self.orphans().push(Orphan::Pid(p));
             }
         } else if let Some(why) = remote_owner::parse_fenced(status, &tail) {
             r.error = Some(format!("remote ownership lost: {why}"));
@@ -2725,7 +2880,7 @@ impl Executor for Ssh {
     ) -> Vec<PathBuf> {
         let dest = target.dir;
         let mut out = Vec::new();
-        let mut total = 0u64;
+        let mut total = target.kept_bytes();
         for p in patterns {
             let p = expand_vars(p, env).replace('\\', "/");
             let full = if self.is_absolute(&p) {
@@ -2780,7 +2935,11 @@ impl Executor for Ssh {
                 if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
                     continue;
                 }
-                if out.len() >= ARTIFACT_FILES || total >= self.artifact_limit {
+                let count = out.len() + target.kept.len();
+                if count >= ARTIFACT_FILES
+                    || total >= self.artifact_limit
+                    || target.keeps(&dest.join(name))
+                {
                     continue;
                 }
                 let budget = self.artifact_limit - total;
@@ -2824,8 +2983,7 @@ impl Executor for Ssh {
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
-        self.fence_windows_starts(None)?;
-        self.kill_orphans()?;
+        self.settle(ws.job.as_deref())?;
         if let Some(dir) = &ws.job {
             if ws.tmp.starts_with(&format!("{dir}/tmp/")) {
                 self.remove(&ws.tmp)?;
@@ -2837,6 +2995,18 @@ impl Executor for Ssh {
             }
         }
         Ok(())
+    }
+
+    fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
+        self.settle_those(|orphan| orphan.touches(dir))
+    }
+
+    fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
+        self.settle_those(|orphan| orphan.leaves(others))
+    }
+
+    fn unsettled(&self) -> bool {
+        !self.orphans().is_empty()
     }
 
     fn set_owner(&self, locks: i128, generation: u64) -> Result<(), HostError> {
@@ -2965,18 +3135,31 @@ impl Executor for Ssh {
                 )
                 .ok()
                 .filter(|r| r.nonce == stem && crate::container::valid_nonce(&r.nonce));
-                let Some(record) = parsed else {
-                    return Err(HostError::Failed(
-                        "cannot drain malformed remote record".into(),
-                    ));
+                // A power loss can leave a record empty or cut off. Its name still has the
+                // nonce, which names its Job Object or the processes that carry it.
+                let torn = parsed.is_none();
+                let container = match parsed {
+                    Some(record) => record.container,
+                    None if !crate::container::valid_nonce(stem) => {
+                        return Err(HostError::Failed(format!(
+                            "cannot drain malformed remote record {rec_path}"
+                        )));
+                    }
+                    None if self.dialect == Dialect::PowerShell => RemoteContainer::JobObject {
+                        name: format!("{}{stem}", remote_owner::JOB_OBJECT_PREFIX),
+                    },
+                    None => RemoteContainer::Session {
+                        sid: 0,
+                        leader: None,
+                    },
                 };
-                match record.container {
+                match container {
                     RemoteContainer::JobObject { name } if self.dialect == Dialect::PowerShell => {
                         let kill_cmd = remote_owner::guarded_kill_job_object(
                             &self.work_dir,
                             owner,
                             &name,
-                            remote_owner::GRACE_SECS,
+                            self.grace_secs(),
                         );
                         let kill_out = run("draining remote Windows Job Object", kill_cmd, SHORT)?;
                         let killed =
@@ -2993,27 +3176,42 @@ impl Executor for Ssh {
                             );
                             let _ = run("removing drained remote record", rm, SHORT)?;
                         } else {
-                            return Err(HostError::Failed(
-                                "former remote job did not empty".into(),
-                            ));
+                            return Err(HostError::Failed(format!(
+                                "the former remote job of {rec_path} did not empty"
+                            )));
                         }
                     }
                     RemoteContainer::Session { sid, leader } if self.dialect == Dialect::Posix => {
-                        let kill_cmd = remote_owner::guarded_kill_session(
-                            &self.work_dir,
-                            owner,
-                            helper.as_deref().unwrap_or(""),
-                            sid,
-                            leader.as_deref(),
-                            &record.nonce,
-                            remote_owner::GRACE_SECS,
-                        );
+                        let program = helper.as_deref().unwrap_or("");
+                        let kill_cmd = if torn {
+                            remote_owner::guarded_kill_nonce(&self.work_dir, owner, program, stem)
+                        } else {
+                            remote_owner::guarded_kill_session(
+                                &self.work_dir,
+                                owner,
+                                program,
+                                sid,
+                                leader.as_deref(),
+                                stem,
+                                self.grace_secs(),
+                            )
+                        };
                         let kill_out = run("draining remote POSIX session", kill_cmd, SHORT)?;
                         if !kill_out.ok {
                             return Err(HostError::Failed(format!(
-                                "draining a former holder's remote session: {}",
+                                "draining the former remote session of {rec_path}: {}",
                                 failure(&kill_out)
                             )));
+                        }
+                        match remote_owner::parse_kv_usize(&kill_out.stdout, "left") {
+                            Some(0) => {}
+                            left => {
+                                return Err(HostError::Failed(format!(
+                                    "the former remote session of {rec_path} did not empty \
+                                     ({} processes left)",
+                                    left.map_or("unknown".into(), |n| n.to_string())
+                                )));
+                            }
                         }
                         total_killed +=
                             remote_owner::parse_kv_usize(&kill_out.stdout, "killed").unwrap_or(0);
@@ -3026,7 +3224,9 @@ impl Executor for Ssh {
                         let _ = run("removing remote session record", rm, SHORT)?;
                     }
                     _ => {
-                        return Err(HostError::Failed("unknown remote container".into()));
+                        return Err(HostError::Failed(format!(
+                            "unknown remote container in {rec_path}"
+                        )));
                     }
                 }
             }
@@ -3082,8 +3282,7 @@ impl Executor for Ssh {
 
     fn clean_all(&self, _: &BTreeSet<String>) -> Result<(), HostError> {
         self.reachable()?;
-        self.fence_windows_starts(None)?;
-        self.kill_orphans()?;
+        self.settle(None)?;
         if self.recorded.is_some() {
             self.verify_owner()?;
         }

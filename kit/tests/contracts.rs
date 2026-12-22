@@ -3,14 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use hgl_ai_kit::testing::contract;
+use hgl_ai_kit::testing::hub_process::OwnedDir;
 
-fn manifest() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
+#[path = "../src/testing/data.rs"]
+mod data;
 
 #[test]
 fn every_example_under_contracts() {
-    contract::examples(&[manifest().join("../contracts")]).assert_clean();
+    contract::examples(&[data::contracts()]).assert_clean();
 }
 
 /// The gate fails where its contract tree is absent, and where the tree holds no contract.
@@ -32,11 +32,104 @@ fn a_missing_contract_tree_fails_the_gate() {
 
 #[test]
 fn every_example_of_the_kit_fixtures() {
-    contract::examples(&[
-        contract::common(),
-        manifest().join("tests/fixtures/contracts"),
-    ])
-    .assert_clean();
+    contract::examples(&data::sample_contracts()).assert_clean();
+}
+
+/// The files of a pack in a directory of its own, without its programs.
+fn pack() -> OwnedDir {
+    let pack = OwnedDir::new("kit-pack").unwrap();
+    for dir in ["contracts", "kit/tests/fixtures", "kit/tests/sample_unit"] {
+        let from = match dir.strip_prefix("kit/") {
+            Some(dir) => data::kit().join(dir),
+            None => data::contracts(),
+        };
+        copy(&from, &pack.path().join(dir));
+    }
+    pack
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let (path, to) = {
+            let entry = entry.unwrap();
+            (entry.path(), to.join(entry.file_name()))
+        };
+        match path.is_dir() {
+            true => copy(&path, &to),
+            // Not its mode: the files of a pack are read-only.
+            false => std::fs::write(&to, std::fs::read(&path).unwrap()).unwrap(),
+        }
+    }
+}
+
+const SCHEMA: &str = "contracts/common/envelope.v1.schema.json";
+
+/// Change a file of the pack, add one and remove some: how each is told.
+fn spoil(pack: &Path) -> [&'static str; 3] {
+    std::fs::write(pack.join(SCHEMA), "{}").unwrap();
+    std::fs::write(pack.join("contracts/common/later.v1.schema.json"), "{}").unwrap();
+    std::fs::remove_dir_all(pack.join("kit/tests/fixtures/contracts/echo")).unwrap();
+    [
+        "changed: contracts/common/envelope.v1.schema.json",
+        "not of this build: contracts/common/later.v1.schema.json",
+        "missing: kit/tests/fixtures/contracts/echo/",
+    ]
+}
+
+/// A pack is taken whole, and one whose data is not of this build is told by the names of
+/// its files (hgl-ai#2687).
+#[test]
+fn a_pack_that_is_not_of_this_build_is_told_by_its_files() {
+    let pack = pack();
+    assert_eq!(data::differences(pack.path()), [""; 0]);
+    let wrong = spoil(pack.path());
+    let found = data::differences(pack.path());
+    for (i, wrong) in wrong.iter().enumerate() {
+        assert!(found.iter().any(|f| f.starts_with(wrong)), "{i}: {found:?}");
+    }
+    std::fs::remove_dir_all(pack.path().join("contracts")).unwrap();
+    let found = data::differences(pack.path());
+    assert!(found.contains(&format!("missing: {SCHEMA}")), "{found:?}");
+}
+
+/// The same by this program, run from the pack: a real process.
+#[cfg(feature = "integration")]
+#[test]
+fn a_program_in_a_pack_reads_the_pack_whole_or_refuses_it() {
+    let pack = pack();
+    let program = std::env::current_exe().unwrap();
+    let packed = pack.path().join("tests/contracts");
+    std::fs::create_dir(packed.parent().unwrap()).unwrap();
+    // A link where it can be: the program is large.
+    if std::fs::hard_link(&program, &packed).is_err() {
+        std::fs::copy(&program, &packed).unwrap();
+    }
+    // Whether its test of the kit's fixtures passes, and what it printed.
+    let run = || {
+        let out = std::process::Command::new(&packed)
+            .args(["--exact", "every_example_of_the_kit_fixtures"])
+            .current_dir(pack.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("running 1 test"), "{text}");
+        (out.status.success(), text)
+    };
+    let (passed, text) = run();
+    assert!(passed, "{text}");
+    let wrong = spoil(pack.path());
+    let (passed, text) = run();
+    assert!(!passed, "{text}");
+    for wrong in wrong {
+        assert!(text.contains(wrong), "{wrong}: {text}");
+    }
+    std::fs::remove_dir_all(pack.path().join("contracts")).unwrap();
+    let (passed, text) = run();
+    assert!(
+        !passed && text.contains(&format!("missing: {SCHEMA}")),
+        "{text}"
+    );
 }
 
 #[test]

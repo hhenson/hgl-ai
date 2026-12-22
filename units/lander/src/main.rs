@@ -1,9 +1,11 @@
-//! Land pending and operator requests. The landing service is separate.
+//! The landing service (`serve`), and the land pending and override commands.
 use anyhow::{Result, bail, ensure};
 use hgl_ai_kit::{UtcClock, command, hub, hub::nats::NatsHub, settings};
 use hgl_ai_lander::{
     overrides,
     queue::{PendingLandAsk, read_pending},
+    service::{Hosts, Lander},
+    settings::Live,
 };
 use std::sync::Arc;
 
@@ -24,7 +26,10 @@ impl command::Command for Land {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        let serve =
+            matches!(ctx.args.as_slice(), [] if ctx.request.is_none()) || ctx.args == ["serve"];
         let (repo, request) = match ctx.args.as_slice() {
+            _ if serve => (None, None),
             [cmd, args @ ..] if cmd == "override" => {
                 if args.is_empty() && ctx.request.is_none() {
                     return Ok(command::Done::new(
@@ -43,7 +48,7 @@ impl command::Command for Land {
                 };
                 (repo, None)
             }
-            _ => bail!("expected land pending or override"),
+            _ => bail!("expected land pending, override or serve"),
         };
         let cfg: Settings = settings::load_from(&ctx.host_file()?, self.unit())?;
         tokio::runtime::Builder::new_current_thread()
@@ -56,6 +61,12 @@ impl command::Command for Land {
                     Arc::new(UtcClock),
                 )
                 .await?;
+                if serve {
+                    let live = Live::open(&ctx.host_file()?)?;
+                    let lander = Lander::open(Arc::new(hub), Box::new(Hosts), live).await?;
+                    lander.run(self.version()).await?;
+                    return Ok(command::Done::new(serde_json::Value::Null, ""));
+                }
                 if let Some(draft) = request {
                     return overrides::send(&hub, draft).await;
                 }

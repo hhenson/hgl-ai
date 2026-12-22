@@ -48,6 +48,8 @@ pub(super) struct Bound {
     _lock: Option<FileLock>,
     activity: Activity,
     pending: VecDeque<Delivery>,
+    /// The waits that a note taken here ends, as last judged.
+    ended: Vec<Value>,
     /// Notes held until what became of them is known and out: each with the
     /// turn that admitted it, or none while its document is not read yet. A
     /// failed read or acknowledgement leaves it here.
@@ -264,6 +266,7 @@ impl Bound {
             activity: Activity::load(path, bus.hub.clock().now()),
             pending: VecDeque::new(),
             settling: Vec::new(),
+            ended: Vec::new(),
             running: None,
             done: None,
             replays: requests::Replays::new(),
@@ -684,6 +687,7 @@ impl Bound {
         // another build or test run of it is awaited. Once the answer of each
         // or the task's closure is here the waits are over. An ask stays
         // until its note's admission, so every other note waits behind it.
+        self.judge(bus).await;
         if self.awaits() {
             return Ok(());
         }
@@ -741,12 +745,12 @@ impl Bound {
                 again: false,
                 rules,
             };
-            let job = order.job(bus).await?.context("no job")?;
+            let mut job = order.job(bus).await?.context("no job")?;
             let Some(_held) = admission.hold(bus).await else {
                 return Ok(());
             };
             if matches!(
-                work::begin(bus, &self.doc, &job, None, rules).await?,
+                work::begin(bus, &self.doc, &mut job, None, rules, None).await?,
                 work::Begun::Started
             ) {
                 let (doc, name) = (self.doc.clone(), self.name.clone());
@@ -769,14 +773,14 @@ impl Bound {
                 again: true,
                 rules,
             };
-            let Some(job) = order.job(bus).await? else {
+            let Some(mut job) = order.job(bus).await? else {
                 return Ok(());
             };
             let Some(_held) = admission.hold(bus).await else {
                 return Ok(());
             };
             if matches!(
-                work::begin(bus, &self.doc, &job, None, rules).await?,
+                work::begin(bus, &self.doc, &mut job, None, rules, None).await?,
                 work::Begun::Started
             ) {
                 let (doc, name) = (self.doc.clone(), self.name.clone());
@@ -790,7 +794,9 @@ impl Bound {
         let mut i = 0;
         while let Some(d) = self.pending.get(i) {
             let msg = d.message.as_ref().unwrap();
-            if dispatch::waits(&self.seen, msg) || dispatch::publishing(&self.seen, &journal, msg) {
+            if dispatch::waits(&bus.senders, &self.seen, msg)
+                || dispatch::publishing(&bus.senders, &self.seen, &journal, msg)
+            {
                 i += 1;
                 continue;
             }
@@ -808,7 +814,7 @@ impl Bound {
                 again: false,
                 rules,
             };
-            let Some(job) = order.job(bus).await? else {
+            let Some(mut job) = order.job(bus).await? else {
                 tracing::warn!("{} waits for the inputs of its turn", self.name);
                 return Ok(());
             };
@@ -817,7 +823,7 @@ impl Bound {
             let Some(held) = admission.hold(bus).await else {
                 return Ok(());
             };
-            let begun = work::begin(bus, &self.doc, &job, Some(msg), rules).await;
+            let begun = work::begin(bus, &self.doc, &mut job, Some(msg), rules, None).await;
             drop(held);
             let begun = match begun {
                 Ok(begun) => begun,
@@ -854,24 +860,42 @@ impl Bound {
         Ok(())
     }
 
+    /// Note the waits that a note taken here ends: one that closes its task,
+    /// or a reply that the records of its work prove. A record that cannot be
+    /// read proves nothing.
+    async fn judge(&mut self, bus: &Bus) {
+        let value = &self.seen;
+        let mut ended = Vec::new();
+        for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
+            for msg in self.pending.iter().filter_map(|d| d.message.as_ref().ok()) {
+                let proven = match replies::prove(bus, value, ask, msg).await {
+                    Ok(found) => found.is_some(),
+                    Err(error) => {
+                        tracing::warn!("a reply to {} is not proven: {error:#}", self.name);
+                        false
+                    }
+                };
+                if proven || dispatch::closes(value, ask, msg) {
+                    ended.push(ask["id"].clone());
+                    break;
+                }
+            }
+        }
+        self.ended = ended;
+    }
+
     /// Whether a build or a test run of the worker is still awaited: for one
-    /// of them no note taken here answers it or closes its task, and its task
-    /// is not over.
+    /// of them no note taken here ends it ([`Self::judge`]), and its task is
+    /// not over.
     fn awaits(&self) -> bool {
         let value = &self.seen;
         let over = value.get("ended").is_some()
             || value.get("closing").is_some()
             || value["turn"].get("ends_task").is_some();
-        let ended = |ask: &Value| {
-            self.pending
-                .iter()
-                .filter_map(|d| d.message.as_ref().ok())
-                .any(|msg| dispatch::settles(value, ask, msg))
-        };
         !over
             && list(value, "asks")
                 .iter()
-                .any(|a| dispatch::waiting(a) && !ended(a))
+                .any(|a| dispatch::waiting(a) && !self.ended.contains(&a["id"]))
     }
 
     /// Published on a change, and with the bridge's own beat.
@@ -1281,6 +1305,9 @@ impl Bridge {
         }
         self.bound
             .retain(|name, b| b.kept(&host) || listed.contains(name));
+        for bound in self.bound.values_mut() {
+            bound.judge(&self.bus).await;
+        }
         let mut trees = self.trees();
         let names: Vec<_> = self.bound.keys().cloned().collect();
         for name in names {
@@ -1387,9 +1414,8 @@ impl Bridge {
                         Some(work::Cut::Admitted(turn)) => {
                             // The note ran: what it answered is settled here,
                             // and not what its turn asked since.
-                            let answers = turn["answers"].clone();
                             value["turn"] = turn;
-                            dispatch::clear(value, &answers);
+                            replies::commit(&seat::document(&name), value);
                         }
                         Some(work::Cut::Not) => admitted = false,
                         None => {}
@@ -1398,7 +1424,7 @@ impl Bridge {
                 match bindings::bind(old.as_ref(), body, &msg.env.id, host, admitted, now)? {
                     bindings::Bind::Done => break,
                     bindings::Bind::Refused(why) => return Ok(Reply::refused(why)),
-                    bindings::Bind::Write(next) => {
+                    bindings::Bind::Write(mut next) => {
                         if !void {
                             if self.state.invalid || self.state.rules.is_null() {
                                 return Ok(Reply::refused("the rules could not be read"));
@@ -1406,6 +1432,13 @@ impl Bridge {
                             if let Err(why) = bindings::fits(&self.state.rules, body, host) {
                                 return Ok(Reply::refused(why));
                             }
+                        }
+                        if displaces
+                            && admitted
+                            && let Some(value) = &old
+                            && let Some(revision) = work::relisted(&self.bus, &doc, value).await?
+                        {
+                            next["handoff"]["revision"] = json!(revision.0);
                         }
                         if doc.save_if_current(&self.bus, next).await? {
                             break;
@@ -1461,6 +1494,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let name = "worker.impl.demo.12";
         let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
@@ -1526,6 +1560,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let host = bus.host().unwrap().to_owned();
         let seat = Seat::Worker {

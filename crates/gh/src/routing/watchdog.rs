@@ -14,6 +14,8 @@ struct Waiting<'a> {
     issue: u64,
     alert_id: String,
     source: Option<u64>,
+    /// A Ready note at this head reached a review inbox, whatever task it names.
+    noted: bool,
     handoff: Option<ReadyHandoff>,
 }
 
@@ -42,6 +44,7 @@ impl<'a> Waiting<'a> {
             issue: row.number,
             alert_id,
             source: None,
+            noted: false,
             handoff: None,
         })
     }
@@ -67,21 +70,30 @@ impl<'a> Waiting<'a> {
         if let Some(route) = &self.handoff {
             return route.detail();
         }
-        if let Some(seq) = self.source {
-            if c.waiting.contains_key(&seq) {
-                return "pre-check pending".into();
+        // The Ready comment was read (it started the clock): say where its note stopped.
+        let Some(seq) = self.source else {
+            return if self.noted {
+                "its Ready note names another task"
+            } else {
+                "no Ready note for this head on the hub (a pull request comment alone is not routed)"
             }
-            if c.merge_wait.contains_key(&seq) {
-                return "merge review pending".into();
-            }
-            if c.sets
-                .get(repo)
-                .is_some_and(|set| set.members.iter().any(|m| m.seq == seq))
-            {
-                return "review set pending".into();
-            }
+            .into();
+        };
+        if c.waiting.contains_key(&seq) {
+            "pre-check pending".into()
+        } else if c.merge_wait.contains_key(&seq) {
+            "merge review pending".into()
+        } else if c
+            .sets
+            .get(repo)
+            .is_some_and(|set| set.members.iter().any(|m| m.seq == seq))
+        {
+            "review set pending".into()
+        } else if seq > c.after {
+            format!("routing has not reached its Ready note {seq}")
+        } else {
+            format!("its Ready note {seq} led to no review request")
         }
-        "not read as Ready".into()
     }
 
     fn resolved_by(&mut self, note: &StreamNote, id: Option<&str>, s: &Settings) -> bool {
@@ -94,9 +106,12 @@ impl<'a> Waiting<'a> {
                     if let Some(route) = ReadyHandoff::from_header(item, row.number) {
                         self.handoff = Some(route);
                     }
-                } else if [row.number, self.issue].contains(&item.issue) {
-                    self.source = Some(note.seq);
-                    self.handoff = None;
+                } else {
+                    self.noted = true;
+                    if [row.number, self.issue].contains(&item.issue) {
+                        self.source = Some(note.seq);
+                        self.handoff = None;
+                    }
                 }
                 false
             }
@@ -149,7 +164,13 @@ pub(super) async fn alert(
         .flatten()
     {
         let pr = w.pr;
-        w.issue = state::pr_task(&trees, &pr.row.repo, &pr.branch, pr.row.number);
+        w.issue = state::pr_task(
+            &trees,
+            &pr.row.repo,
+            &pr.branch,
+            pr.row.number,
+            &s.branch_prefix,
+        );
     }
     let mut from = 1;
     while let (notes, Some(last)) = bus

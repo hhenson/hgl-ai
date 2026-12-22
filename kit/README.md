@@ -40,6 +40,13 @@ one `Passed` by the filters, or a `Gap` that names the places whose events the s
 longer holds, as past its 14 days. A read that met a gap does not cover its range. Each
 step is one call to the hub.
 
+`Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
+its name, `of` as that stream stores it, when the hub made it and its last sequence. `of`
+is an event filter, a document or a filter over one unit's documents, so no unit builds a
+NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>`. A
+stream that was deleted and made again has another `created`, whatever its sequence. In a
+test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
+
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
 Serialized places still contain only `stream` and `seq`. A bare place has no
@@ -83,6 +90,23 @@ before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to na
 the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step. The player runs a named or passed example
 under the destination identity and checks its reply.
+
+## Tests from a pack
+
+The kit's test programs run from a pack with no checkout, which may be read-only:
+
+| In the pack | |
+| --- | --- |
+| `tests/<program>` | `hgl_ai_kit`, `contracts`, `harness`, `sample_unit`; with the feature `integration` also `nats` and `proc`, and more tests in `hgl_ai_kit`. The contracts alone need `contracts`. |
+| `contracts/` | The tree's, whole. |
+| `kit/tests/fixtures/`, `kit/tests/sample_unit/unit.toml` | At those paths, for each program but `proc`, which reads none of the data. |
+
+A program in a directory `tests` reads the pack around it, and never the checkout that
+built it. It refuses a pack in which a JSON or TOML file of these is missing, changed since
+the build or not of it, by name. `build.rs` lists them for the test programs; no unit has
+the list. Of the host the tests need `nats-server` on `PATH` for the feature
+`integration`, `sh` and the common tools (`setsid` on Linux), and a temporary directory
+(`TMPDIR`) to write to.
 
 ## Leases
 
@@ -146,6 +170,22 @@ one document under its own name, or a fixed key) and `Fixtures::key_of` (a key t
 value holds, such as `<repo>.<n>`) give the key of a contract's examples, and a name that
 is not a document's is a finding. A service has one value for each name: a contract's good
 fixtures in place of its examples.
+
+A unit that names `envelope.v1` in its `consumes`, and has no static filter of notes,
+takes notes of any kind by inboxes that it opens as it runs, and reads their envelopes
+alone. The player waits for the first inbox, so `prepare` gives what opens it, and gives
+each inbox that is open, one opened meanwhile too, a note of a kind that no contract names,
+and the first that has taken its own the `ok` examples of the notes in `consumes`. Each open
+inbox has its note at once, so the unit may read them in any order. An inbox is to take each
+and not terminate it; it may hold it. A wildcard is given the note of a seat that it reads,
+made up by the player, and may terminate it, for itself alone; the examples go to an inbox
+that names its seat, where one is open.
+The player ends once the unit, all notes taken, has answered its health. A task of the
+unit's own that opens inboxes is not waited for by that: where a note has it open one, the
+unit's `checks` wait until it is open, or it may not be played. The
+`bad` examples are in `not_run`: it reads no body. A `consumes` with neither `envelope.v1`
+nor a note grants no inbox. An event that a unit also provides, and has no filter for, is
+its own, which it fetches by its id: no example is given.
 
 A file that a unit reads is given by its own start, which knows its path and form:
 `contract::files` gives each consumed `file.` example to the unit's reader, as the value

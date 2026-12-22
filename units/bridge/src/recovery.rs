@@ -252,6 +252,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(Contracts::open(&contracts).unwrap())),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let key = "doc.bridge.seat.control.desk";
         let value = json!({"seat":{"kind":"control","name":"desk"},

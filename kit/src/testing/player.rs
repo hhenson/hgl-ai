@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::clock::{parse_stamp, utc_stamp};
 use crate::hub::memory::MemoryHub;
-use crate::hub::{Hub, Message, Place, check_name, host_subject, is_host, unit_of};
+use crate::hub::{Hub, Message, Place, Seat, check_name, host_subject, is_host, matches, unit_of};
 use crate::testing::schema::Schemas;
 use crate::way::Reply;
 use crate::{Clock, ScriptedClock, Time};
@@ -26,6 +26,10 @@ pub const PLAYED_SEAT: &str = "played-to";
 
 /// The host that the player runs a unit on, where the unit runs on each.
 pub const PLAYED_HOST: &str = "played-host";
+
+/// In a unit's `consumes`: it takes notes of any kind and reads their envelopes alone, by
+/// inboxes that it may open as it runs, one for each seat it serves.
+pub const ENVELOPE: &str = "envelope.v1";
 
 /// The field that the player adds to an `ok` example: one a reader does not know.
 pub const UNKNOWN: &str = "x-kit-unknown";
@@ -432,7 +436,8 @@ pub struct DocCase {
 }
 
 /// What a `unit.toml`'s `consumes` lets the unit read, as the memory hub reads a filter:
-/// an event by its subject, a document by its contract's name and `.>`, and any note.
+/// an event by its subject, a document by its contract's name and `.>`, and any note, where
+/// it names a note or [`ENVELOPE`].
 pub fn reads_of(unit: &UnitToml) -> Vec<String> {
     let mut reads = Vec::new();
     for id in &unit.consumes {
@@ -446,6 +451,8 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
         reads.extend(match stem {
             "up" => Some("evt.*.up".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
+            // The envelope alone: notes, whose bodies it leaves to another.
+            _ if id == ENVELOPE => Some("note.>".to_owned()),
             s if s.starts_with("evt.") => Some(s.to_owned()),
             s if s.starts_with("doc.") => Some(format!("{s}.>")),
             s if s.starts_with("note.") => Some("note.>".to_owned()),
@@ -502,12 +509,68 @@ fn reply_to(replies: &BTreeMap<String, Reply>, request: &Message) -> Reply {
     replies.get(&id).cloned().unwrap_or_else(Reply::accepted)
 }
 
+/// The seat that `seat` names: a control seat by its name alone, or any by its key.
+fn seat_of(seat: &str) -> Result<Seat, String> {
+    match seat.contains('.') {
+        true => Seat::from_key(seat),
+        false => {
+            let name = seat.to_owned();
+            let seat = Seat::Control { name };
+            seat.check().map(|()| seat)
+        }
+    }
+}
+
+/// Send the note of `env` to `seat`, whatever it was to: a control seat by its name, any
+/// other by its parts, as `envelope.v1` has them.
+fn address(seat: &str, env: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    env.remove("to");
+    env.remove("to_parts");
+    match seat_of(seat)? {
+        Seat::Control { name } => env.insert("to".into(), name.into()),
+        parts => env.insert("to_parts".into(), json!(parts)),
+    };
+    Ok(())
+}
+
+/// A seat, as [`Player::seat`] names one, whose notes `filters` read: `own` where they
+/// read it, else one of any kind with the parts that a filter fixes. `None`: they read
+/// the notes of no seat.
+pub(super) fn seat_read(filters: &[String], own: &str) -> Option<String> {
+    if filters.iter().any(|f| matches(f, &format!("note.{own}"))) {
+        return Some(own.to_owned());
+    }
+    let models = [
+        PLAYED_SEAT,
+        "control.played-to",
+        "topic.played-to.played.1",
+        "worker.impl.played.1",
+    ];
+    let fill = |filter: &str, model: &str| {
+        let (mut seat, mut model) = (Vec::new(), model.split('.'));
+        for t in filter.split('.') {
+            match (t, model.next()?) {
+                (">", m) => {
+                    seat.push(m);
+                    seat.extend(model.by_ref());
+                }
+                ("*", m) => seat.push(m),
+                (t, _) => seat.push(t),
+            }
+        }
+        let seat = model.next().is_none().then(|| seat.join("."))?;
+        seat_of(&seat).is_ok().then_some(seat)
+    };
+    let mut notes = filters.iter().filter_map(|f| f.strip_prefix("note."));
+    notes.find_map(|f| models.iter().find_map(|model| fill(f, model)))
+}
+
 /// The hub in memory with the contracts at hand.
 pub struct Player {
     pub hub: MemoryHub,
     pub clock: ScriptedClock,
     pub contracts: Contracts,
-    /// The seat a note is given to.
+    /// The seat a note is given to: a control seat's name, or a seat's key.
     pub seat: String,
     /// The documents and the replies that the unit's dependencies are given.
     pub fixtures: Fixtures,
@@ -586,7 +649,7 @@ impl Player {
         env.insert("id".into(), id.clone().into());
         let subject = match kind.split('.').next() {
             Some("note") => {
-                env.insert("to".into(), self.seat.clone().into());
+                address(&self.seat, env)?;
                 format!("note.{}", self.seat)
             }
             Some("req") => {
@@ -653,7 +716,7 @@ impl Player {
             env.insert("id".into(), fresh.clone().into());
             env.insert(UNKNOWN.into(), json!({ "later": true }));
             if subject.starts_with("note.") {
-                env.insert("to".into(), self.seat.clone().into());
+                address(&self.seat, env)?;
             }
             if request {
                 env.insert("until".into(), utc_stamp(self.until()).into());
@@ -1127,8 +1190,7 @@ mod tests {
     fn a_units_ways_out_are_its_override_request() {
         let kind = KindOf::Exact("req.marker.override".into());
         assert_eq!(message_of("override.marker.v1"), Some((kind, 1)));
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
-        let roots = [crate::testing::contract::common(), PathBuf::from(fixtures)];
+        let roots = crate::testing::data::sample_contracts();
         let mut player = Player::new(&roots).unwrap();
         assert_eq!(
             player.subject_of("override.marker.v1").unwrap(),
@@ -1159,8 +1221,7 @@ mod tests {
     /// two requests, and neither is late.
     #[test]
     fn a_bad_request_is_given_fresh_where_its_id_and_until_are_not_what_it_breaks() {
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
-        let roots = [crate::testing::contract::common(), PathBuf::from(fixtures)];
+        let roots = crate::testing::data::sample_contracts();
         let mut player = Player::new(&roots).unwrap();
         let (_, bad) = player.contracts.examples("override.marker.v1").unwrap();
         let shared: Vec<&Example> = bad

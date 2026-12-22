@@ -54,6 +54,9 @@ pub struct Position {
     pub head: String,
     pub base: String,
     pub tree: String,
+    /// Root tree of `base` (hgl-ai#2932). Absent from a position saved before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_tree: Option<String>,
     #[serde(skip)]
     pub states: Vec<VerdictResult>,
     parts: Vec<String>,
@@ -76,6 +79,7 @@ impl Position {
             (self.head.clone(), self.base.clone()),
             Some(self.tree.clone()),
         );
+        trees.remember_base(&self.base, self.base_tree.clone());
         if let Some(cut) = &self.release {
             trees.seed_cut(&self.head, &self.base, cut.clone());
         }

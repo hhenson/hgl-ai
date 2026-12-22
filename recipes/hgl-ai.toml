@@ -42,7 +42,7 @@ needs = ["tool:cargo"]
 [[step]]
 name = "test-schedule"
 on = ["nightly", "release"]
-env = { HGL_AI_REQUIRES_BASE = "fallback" }
+env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_BASE_COMPARISON = "tree" }
 # Start with the independent groups and warm the default group for the
 # fixture and release-profile commands. Skip only on a verified older base.
 run = """
@@ -168,7 +168,9 @@ needs = ["tool:cargo", "tool:git"]
 name = "structure"
 # Bind reuse to the prepared base. "fallback" keeps the script's own
 # merge-base lookup on unbased iterations, including the v3 steps below.
-env = { HGL_AI_REQUIRES_BASE = "fallback" }
+# "tree": audited to read the base's files only, so a pass follows the base's
+# tree across commits (docs/build.md BUILD-15, hgl-ai#2932).
+env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_BASE_COMPARISON = "tree" }
 # The structure ratchet (docs/design.md §13, CRATE-5, CRATE-6): judged against the
 # baseline at the merge base with HGL_AI_STRUCTURE_BASE if set (only that ref), else
 # origin/main, then main; the checkout must hold it. Skip the Rust check when both
@@ -203,6 +205,8 @@ needs = ["tool:cargo", "tool:git"]
 # read that fails, fails the step.
 [[step]]
 name = "v3"
+# No HGL_AI_BASE_COMPARISON = "tree" here or in v3-hub: `units/checks change` finds a
+# batch's members by commit ancestry, so a pass holds for its base commit only (hgl-ai#2932).
 env = { HGL_AI_REQUIRES_BASE = "fallback" }
 # The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
 on = ["pull-request"]

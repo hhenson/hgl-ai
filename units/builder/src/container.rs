@@ -9,9 +9,72 @@ pub fn valid_nonce(nonce: &str) -> bool {
 }
 use crate::procs::{self, Process};
 use std::time::{Duration, Instant};
+use std::{io, path::Path};
+/// Names the slice that a cap, and each cap that its command starts, puts its scope in.
+pub const SLICE_ENV: &str = "HGL_AI_SLICE";
+
+/// Where the kernel shows its cgroups (version 2).
+pub(crate) const CGROUPS: &str = "/sys/fs/cgroup";
+
+/// The cgroups below `root` whose name `pick` takes. A name of ours is there once at most.
+/// Not one directory is left out: an error says that the look was not complete.
+fn cgroups(root: &Path, pick: impl Fn(&str) -> bool) -> io::Result<Vec<std::path::PathBuf>> {
+    // Another hierarchy shows no processes of ours, which would prove nothing.
+    root.join("cgroup.controllers").metadata()?;
+    let mut found = Vec::new();
+    let mut open = vec![root.to_owned()];
+    while let Some(dir) = open.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            // Only an empty cgroup can be removed.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && dir != root => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            match entry.file_name().to_str() {
+                Some(name) if pick(name) => found.push(entry.path()),
+                _ => open.push(entry.path()),
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the kernel says that no process is in this cgroup nor below it.
+fn unpopulated(cgroup: &Path) -> io::Result<bool> {
+    match std::fs::read_to_string(cgroup.join("cgroup.events")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(!cgroup.try_exists()?),
+        events => Ok(events?.lines().any(|line| line == "populated 0")),
+    }
+}
+
+/// Whether no process is left in `slice`. A slice that is not there has none.
+pub(crate) fn slice_is_empty(root: &Path, slice: &str) -> io::Result<bool> {
+    for cgroup in cgroups(root, |name| name == slice)? {
+        if !unpopulated(&cgroup)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The slices named `prefix...` that have no process.
+pub(crate) fn empty_slices(root: &Path, prefix: &str) -> io::Result<Vec<String>> {
+    let mut found = cgroups(root, |name| {
+        name.starts_with(prefix) && name.ends_with(".slice")
+    })?;
+    found.retain(|cgroup| unpopulated(cgroup).unwrap_or(false));
+    let name = |cgroup: &std::path::PathBuf| Some(cgroup.file_name()?.to_str()?.to_owned());
+    Ok(found.iter().filter_map(name).collect())
+}
+
 /// The processes that carry the recorded command's nonce in their environment: its,
 /// wherever they are (the nonce is random and only its descendants have it). None on
-/// macOS, which shows no other process's environment.
+/// macOS, which shows no other process's environment. That none is found proves nothing:
+/// a descendant can start with another environment, and one may not be readable.
 pub fn nonce_carriers(nonce: &str) -> Vec<Process> {
     if !valid_nonce(nonce) {
         return Vec::new();
@@ -31,19 +94,32 @@ pub fn nonce_carriers(nonce: &str) -> Vec<Process> {
 /// F3).
 pub fn kill_carriers(nonce: &str) -> usize {
     let mut signalled = std::collections::BTreeSet::new();
-    let end = Instant::now() + crate::SHELL_GRACE;
+    kill_found(&mut signalled, crate::SHELL_GRACE, || nonce_carriers(nonce));
+    signalled.len()
+}
+
+/// KILL to all that `find` finds, until it finds none or `grace` is over. What the first
+/// look finds gets its KILL in any case: on a busy host one look can take longer.
+fn kill_found(
+    signalled: &mut std::collections::BTreeSet<u32>,
+    grace: Duration,
+    find: impl Fn() -> Vec<Process>,
+) {
+    let end = Instant::now() + grace;
     loop {
-        let left = nonce_carriers(nonce);
-        if left.is_empty() || Instant::now() >= end {
+        let left = find();
+        if left.is_empty() {
             break;
         }
         for p in &left {
             signalled.insert(p.pid());
             let _ = p.signal(libc::SIGKILL);
         }
+        if Instant::now() >= end {
+            break;
+        }
         std::thread::sleep(crate::POLL);
     }
-    signalled.len()
 }
 
 /// The session a recorded command leads: its id (the leader's pid), the leader's
@@ -93,6 +169,33 @@ pub fn session_members(session: &Session) -> Vec<Process> {
     session.members(session.leader_lives())
 }
 
+/// TERM to the session's recorded leader. Whether it ran and got it.
+pub(crate) fn stop_leader(session: &Session) -> bool {
+    // The token is read through the handle that gets the signal, so another process that
+    // took the pid meanwhile does not.
+    leads(session)
+        && Process::open(session.sid).is_ok_and(|p| {
+            p.start_token().is_ok_and(|t| session.leader == Some(t))
+                && p.signal(libc::SIGTERM).is_ok()
+        })
+}
+
+/// Wait until the recorded leader exits, or until `end`.
+pub(crate) fn await_leader(session: &Session, end: Instant) {
+    while leads(session) && Instant::now() < end {
+        std::thread::sleep(crate::POLL);
+    }
+}
+
+/// A zombie has exited: nobody has reaped it yet.
+fn leads(session: &Session) -> bool {
+    session.sid > 1
+        && session.leader_lives()
+        && procs::list()
+            .iter()
+            .any(|p| p.pid == session.sid && !p.zombie)
+}
+
 /// TERM to [`session_members`], KILL to those still there after `grace`. How many
 /// processes were signalled. It proves nothing about a process that left the session.
 pub fn empty_session(session: &Session, grace: Duration) -> usize {
@@ -124,17 +227,30 @@ fn drain_session(session: &Session, grace: Duration, ours: bool) -> usize {
     while Instant::now() < end && !session.members(ours).is_empty() {
         std::thread::sleep(crate::POLL);
     }
-    let end = Instant::now() + crate::SHELL_GRACE;
-    loop {
-        let left = session.members(ours);
-        if left.is_empty() || Instant::now() >= end {
-            break;
-        }
-        for p in &left {
-            signalled.insert(p.pid());
-            let _ = p.signal(libc::SIGKILL);
-        }
-        std::thread::sleep(crate::POLL);
-    }
+    kill_found(&mut signalled, crate::SHELL_GRACE, || session.members(ours));
     signalled.len()
+}
+
+// A real process gets the signal.
+#[cfg(all(test, feature = "integration"))]
+mod tests {
+    use super::*;
+
+    /// hgl-ai#3007: on a busy host one look at the processes can outlast the grace.
+    #[test]
+    fn a_look_longer_than_the_grace_still_kills_what_it_found() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut signalled = Default::default();
+        kill_found(&mut signalled, Duration::ZERO, || {
+            vec![Process::open(child.id()).unwrap()]
+        });
+        assert!(signalled.contains(&child.id()));
+        // Without the kill it ends by itself here, as its input closes.
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
 }

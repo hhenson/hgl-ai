@@ -131,8 +131,14 @@ impl Capacity {
         self.cores = self.cores.saturating_sub(jobs);
     }
 
-    pub fn jobs(self, step: &Step, starting: usize) -> usize {
-        let cores = (self.cores / starting).max(2);
+    /// The idle cores at dispatch, shared by the groups `starting` together.
+    /// The grant is fixed for the step's life, so `min_jobs` keeps a long step
+    /// from holding the busy moment's share after its siblings end
+    /// (hgl-ai#3076), and `least` does so for a step without it. Memory still
+    /// bounds it.
+    pub fn jobs(self, step: &Step, starting: usize, least: usize) -> usize {
+        let floor = step.min_jobs.map_or(least, |n| n as usize).max(1);
+        let cores = (self.cores / starting).max(floor);
         if step.memory_per_job_mib.is_none() {
             return cores;
         }
@@ -234,6 +240,49 @@ mod tests {
             0
         );
         assert!(Capacity::linux(8, 0, "MemFree: 99 kB").is_err());
+    }
+
+    /// hgl-ai#3076: a gate starting eight groups on a busy host gave each two
+    /// jobs, and the longest then ran alone with two.
+    #[test]
+    fn a_step_keeps_its_fewest_jobs_on_a_busy_host_while_memory_allows() {
+        let step = |fields: &str| {
+            crate::recipe::Recipe::parse(&format!(
+                "repo='demo'\n[[step]]\nname='test'\nrun='true'\nmemcap_gb=8\n{fields}"
+            ))
+            .unwrap()
+            .steps
+            .remove(0)
+        };
+        let granted = |step: &Step, cores, gib: u64, starting, least| {
+            let free = Capacity {
+                bytes: gib << 30,
+                cores,
+                since: None,
+            };
+            free.jobs(step, starting, least)
+        };
+        let jobs = |step: &Step, cores, gib, starting| granted(step, cores, gib, starting, 2);
+        let plain = step("memory_per_job_mib=512\njob_budget_mib=6144");
+        let long = step("memory_per_job_mib=512\njob_budget_mib=6144\nmin_jobs=8");
+        for (cores, starting, before, after) in [
+            (17, 8, 2, 8),    // the measured mac192 gate
+            (0, 1, 2, 8),     // no idle core at all
+            (80, 8, 10, 10),  // the idle share is already larger
+            (128, 1, 12, 12), // the job budget still bounds it
+        ] {
+            assert_eq!(jobs(&plain, cores, 64, starting), before, "{cores}");
+            assert_eq!(jobs(&long, cores, 64, starting), after, "{cores}");
+        }
+        // The host's setting is the floor of a step that names none.
+        for (least, floor) in [(0, 1), (1, 1), (4, 4), (1024, 12)] {
+            assert_eq!(granted(&plain, 0, 64, 8, least), floor, "{least}");
+            assert_eq!(granted(&long, 0, 64, 8, least), 8, "{least}");
+        }
+        // Free memory wins over the setting, down to the one job admission needs.
+        for (gib, granted) in [(4, 8), (3, 6), (1, 2), (0, 1)] {
+            assert_eq!(jobs(&long, 0, gib, 8), granted, "{gib} GiB");
+        }
     }
 
     #[test]

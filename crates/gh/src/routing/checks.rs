@@ -504,7 +504,13 @@ impl<G: Gh> Job<'_, G> {
             return Ok(None);
         }
         let trees = self.bus.trees().await?;
-        let issue = state::pr_task(&trees, self.repo, &pull.branch, self.pr);
+        let issue = state::pr_task(
+            &trees,
+            self.repo,
+            &pull.branch,
+            self.pr,
+            &self.s.branch_prefix,
+        );
         let owner = state::current_implementor(&trees, self.repo, issue);
         Ok(owner
             .filter(|t| {
@@ -698,11 +704,21 @@ impl<G: Gh> Job<'_, G> {
             ready_digest: stamp.clone(),
             seq,
         };
-        let Some(assessment) = self
+        let assessment = match self
             .assess(rules.as_ref(), &request, evaluator, book.rounds.len() >= 2)
-            .await?
-        else {
-            return Ok(false);
+            .await
+        {
+            Ok(Some(assessment)) => assessment,
+            Ok(None) => return Ok(false),
+            Err(e) if stop_round(&e) => return Err(e),
+            // This Ready stays parked for the next pass; the others go on (hgl-ai#3233).
+            Err(e) => {
+                tracing::warn!(
+                    "{full}#{pr} at {head}: the pre-check could not be made, its Ready stays parked: {}",
+                    precheck::redact(&e.to_string())
+                );
+                return Ok(false);
+            }
         };
         let mut observation =
             Observation::new(&request, &item.note.created_at, assessment.fired.clone());
@@ -1272,6 +1288,11 @@ pub(super) async fn drain(
                 Ok(false) => continue,
                 Err(e) if stop_round(&e) => return Err(e),
                 Err(e) => {
+                    tracing::warn!(
+                        "{}#{pr} at {head}: pre-check routing failed: {}",
+                        s.full(repo),
+                        precheck::redact(&e.to_string())
+                    );
                     failed_prs.insert((repo.to_owned(), pr));
                     error = Some(e);
                     continue;

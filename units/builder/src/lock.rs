@@ -114,6 +114,12 @@ impl FileLock {
         }
     }
 
+    /// [`FileLock::lock`] for a file that others remove when nobody holds it: `path` names
+    /// the locked file at the return.
+    pub fn lock_file(path: &Path) -> std::io::Result<FileLock> {
+        lock_named(path, Self::lock)
+    }
+
     /// Wait for it.
     pub fn lock(path: &Path) -> std::io::Result<FileLock> {
         let f = open(path)?;
@@ -130,9 +136,42 @@ impl FileLock {
     }
 }
 
+/// Take the lock on `path` with `lock` until `path` names the locked file: another process
+/// can have locked and removed the file between its creation and the lock.
+fn lock_named(
+    path: &Path,
+    mut lock: impl FnMut(&Path) -> std::io::Result<FileLock>,
+) -> std::io::Result<FileLock> {
+    loop {
+        let held = lock(path)?;
+        if held.is_at(path) {
+            return Ok(held);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#3179: a sweep removes the file before its maker has the lock.
+    #[test]
+    fn a_file_that_was_removed_before_the_lock_is_made_again() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("marker");
+        let mut tries = 0;
+        let held = lock_named(&p, |path| {
+            let held = FileLock::lock(path)?;
+            tries += 1;
+            if tries == 1 {
+                std::fs::remove_file(path)?;
+            }
+            Ok(held)
+        });
+        assert_eq!(tries, 2);
+        assert!(held.unwrap().is_at(&p));
+        assert!(FileLock::lock_file(&p).unwrap().is_at(&p));
+    }
 
     #[test]
     fn exclusive() {

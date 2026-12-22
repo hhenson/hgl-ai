@@ -181,6 +181,9 @@ pub struct ForgeWebhook {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ForgeProtection {
+    /// Forge users who may push `main` beside the lander. They get no right to merge.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub push_users: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub merge_users: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -426,6 +429,7 @@ impl ForgeProtection {
         statuses: &[String],
         teams: &BTreeMap<String, ForgeTeam>,
     ) -> std::result::Result<(), String> {
+        validate_names(&format!("{field}.push_users"), &self.push_users)?;
         validate_names(&format!("{field}.merge_users"), &self.merge_users)?;
         validate_names(&format!("{field}.merge_teams"), &self.merge_teams)?;
         validate_names(
@@ -864,6 +868,7 @@ teams = ["maintainers"]
 labels = ["ready"]
 webhooks = ["adaptor"]
 [forge.repositories.demo.protection]
+push_users = ["second-lander"]
 merge_users = ["lander"]
 merge_teams = ["maintainers"]
 required_statuses = ["linux", "gate"]
@@ -915,6 +920,7 @@ required_approvals = 1
         let repository = &loopback.forge.as_ref().unwrap().repositories["demo"];
         assert!(repository.make && !repository.adopt);
         assert_eq!(repository.protection.required_statuses, ["linux", "gate"]);
+        assert_eq!(repository.protection.push_users, ["second-lander"]);
         let saved = loopback.to_toml().unwrap();
         let reloaded: Config = toml::from_str(&saved).unwrap();
         reloaded.validate().unwrap();
@@ -938,6 +944,22 @@ required_approvals = 1
             "{error}"
         );
         assert!(error.contains("unknown status \"missing\""), "{error}");
+    }
+
+    #[test]
+    fn push_users_are_empty_by_default_and_refuse_a_repeated_or_blank_name() {
+        assert!(ForgeProtection::default().push_users.is_empty());
+        for names in [["extra", "extra"], ["extra", ""]] {
+            let mut cfg: Config = toml::from_str(LOOPBACK).unwrap();
+            let forge = cfg.forge.as_mut().unwrap();
+            let demo = forge.repositories.get_mut("demo").unwrap();
+            demo.protection.push_users = names.map(String::from).to_vec();
+            let error = cfg.validate().unwrap_err().to_string();
+            assert!(
+                error.contains("forge.repositories.demo.protection.push_users"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
