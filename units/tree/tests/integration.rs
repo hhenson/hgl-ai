@@ -594,6 +594,85 @@ fn closed_task_can_retire_after_branch_deletion() {
     assert!(!worker.exists());
 }
 
+/// hgl-ai#2634: the pull request closed, and its branch went, before the user gave the
+/// tree back. The free could no longer prove a head that `make` or `copy` had proved.
+#[test]
+fn a_tree_freed_after_its_pull_request_closed_can_retire() {
+    let replay = |f: &Fixture| {
+        json!({"purpose":"debug","task":task(),"user":turn("debug"),
+            "merge":f.merge(),"from_build":ID})
+    };
+    for role in ["review", "review-final", "test", "debug", "replay"] {
+        let f = Fixture::new();
+        let (tree, key, user) = match role {
+            "review" | "review-final" => {
+                let req = json!({"task":task(),"user":turn(role),"at":f.head});
+                (f.ok(&["make"], req), KEY.to_owned(), turn(role))
+            }
+            "replay" => (
+                f.ok(&["copy"], replay(&f)),
+                format!("{KEY}=debug"),
+                turn("debug"),
+            ),
+            _ => (
+                f.ok(&["copy"], copy(role, &f.head)),
+                format!("{KEY}={role}"),
+                turn(role),
+            ),
+        };
+        f.delete_topic();
+        f.err(&["remove", KEY], Value::Null, "in-use");
+        assert_eq!(f.free(&key, user), true);
+        let removed = f.ok(&["remove", KEY], Value::Null);
+        assert_eq!(removed["salvage"], Value::Null, "{role}");
+        assert!(!dir(&tree).exists(), "{role}");
+    }
+}
+
+#[test]
+fn a_review_of_the_working_tree_keeps_its_proof_past_the_close() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    f.disconnect();
+    f.free(KEY, turn("impl"));
+    fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
+    let review = json!({"task":task(),"user":turn("review"),"at":f.head});
+    assert_eq!(dir(&f.ok(&["make"], review)), worker);
+    f.delete_topic();
+    f.free(KEY, turn("review"));
+    f.ok(&["remove", KEY], Value::Null);
+    assert!(!worker.exists());
+}
+
+#[test]
+fn a_reviewers_own_work_holds_the_place_after_the_close() {
+    for work in ["commit", "edit", "branch"] {
+        let f = Fixture::new();
+        // The implementor's tree has a local branch, which a review can move alone.
+        if work == "branch" {
+            f.topic();
+            f.free(KEY, turn("impl"));
+        }
+        let review = json!({"task":task(),"user":turn("review"),"at":f.head});
+        let tree = dir(&f.ok(&["make"], review));
+        let src = tree.join("src");
+        if work == "edit" {
+            fs::write(src.join("draft"), "keep").unwrap();
+        } else {
+            commit(&f.git, &src, "draft", "keep", "private");
+        }
+        if work == "branch" {
+            f.git.run(&src, ["checkout", "--detach", &f.head]).unwrap();
+        }
+        f.delete_topic();
+        f.free(KEY, turn("review"));
+        f.err(&["remove", KEY], Value::Null, "not-on-forge");
+        assert!(src.is_dir(), "{work}");
+        let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+        assert!(saved["salvage"].is_string(), "{work}: {saved}");
+    }
+}
+
 #[test]
 fn gate_merge_and_replays_can_retire_after_branch_deletion() {
     let f = Fixture::new();

@@ -532,6 +532,7 @@ impl Trees {
                         format!("the working tree stands at {current}"),
                     ));
                 }
+                p.keep_head(&current)?;
                 return Ok(f);
             }
             if p.suffix == Some("gate") {
@@ -590,6 +591,11 @@ impl Trees {
                 f.sessions = old.sessions;
             }
             write_task(dir, &f)?;
+            // The commits were proved above. Their branch can go before the
+            // user frees the tree, when its pull request closes (hgl-ai#2634).
+            if p.suffix != Some("gate") {
+                p.keep_head(&f.start)?;
+            }
             Ok(f)
         };
         let result = prepare();

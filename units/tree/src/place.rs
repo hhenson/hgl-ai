@@ -275,6 +275,12 @@ impl Place {
                 "unpushed commit in checkout or local branch".into(),
             ));
         }
+        self.keep_head(&head)
+    }
+
+    /// Record a head that the caller proved on the forge. It covers that exact
+    /// commit alone, never an edit, a later commit or another local tip.
+    pub fn keep_head(&self, head: &str) -> Result<()> {
         clean::write_fresh(&self.dir, PUSHED_HEAD, &head)
     }
 
