@@ -46,6 +46,8 @@ mod requests;
 mod restarts;
 #[path = "roll/restores.rs"]
 mod restores;
+#[path = "roll/versions.rs"]
+mod versions;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
@@ -2493,7 +2495,7 @@ async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool, late: Option
         source.as_object_mut().unwrap().remove("base_sha");
         source["notify"] = gate["notify"].clone();
         source["asked"]["event"]["notify"] = gate["notify"].clone();
-        source["asked"]["event"]["ask"] = json!("01JFHC00000000000000000020");
+        source["asked"]["event"]["ask"] = gate["asked"]["request"]["env"]["id"].clone();
     }
     for (key, value) in [("build", side), ("purpose", purpose)] {
         source[key] = json!(value);

@@ -980,16 +980,20 @@ impl Unit for Deploy {
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         let kind = &m.env.kind;
-        let (contract, v) = if kind.ends_with(".up") {
-            ("up".to_owned(), 1)
-        } else {
-            (kind.clone(), if kind == "evt.bridge.drain" { 2 } else { 1 })
+        let (contract, versions) = match kind.as_str() {
+            "evt.bridge.drain" => (kind.as_str(), 2..=2),
+            "evt.builder.built" => (kind.as_str(), 1..=2),
+            up if up.ends_with(".up") => ("up", 1..=1),
+            _ => (kind.as_str(), 1..=1),
         };
-        if m.env.v != v
+        if !versions.contains(&m.env.v)
             || self
                 .schemas
-                .check(&format!("{contract}.v{v}"), &m.body)
+                .check(&format!("{contract}.v{}", m.env.v), &m.body)
                 .is_err()
+            || (kind == "evt.builder.built"
+                && (proof::check_asker(&m.body).is_err()
+                    || (m.env.v == 1 && !m.body["notify_parts"].is_null())))
             || (kind == "evt.lander.landed"
                 && m.env
                     .about

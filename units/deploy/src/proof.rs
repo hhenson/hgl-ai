@@ -1197,7 +1197,10 @@ impl Proof<'_> {
         let (prefix, schema) = if kind == "builder" {
             ("doc.builder.build", "doc.builder.build.v2")
         } else {
-            ("doc.tester.run", "doc.tester.run.v1")
+            // The record does not say its version. The second accepts each
+            // well-formed record of the first and refuses a wrong asker,
+            // which the first takes for an unknown field.
+            ("doc.tester.run", "doc.tester.run.v2")
         };
         let mut current = id.to_owned();
         let mut first: Option<Value> = None;
@@ -1232,8 +1235,14 @@ impl Proof<'_> {
                 d["dirty"] != true && d["worktree"] != true && complete(kind, artifact, &d),
                 "incomplete work at {current}"
             );
+            check_asker(&d)?;
             if kind == "tester" {
                 let ask = &d["asked"]["event"];
+                check_asker(ask)?;
+                ensure!(
+                    asker(&d).is_none_or(|seat| asker(ask) == Some(seat)),
+                    "conflicting asker of {current}"
+                );
                 ensure!(
                     d["full"] == true
                         && ask["worktree_trigger"] == "full"
@@ -1873,7 +1882,45 @@ fn complete(kind: &str, artifact: bool, d: &Value) -> bool {
     })
 }
 
+// The seat that asked, by name or by parts.
+fn asker(d: &Value) -> Option<(&Value, &Value)> {
+    let seat = (&d["notify"], &d["notify_parts"]);
+    (!seat.0.is_null() || !seat.1.is_null()).then_some(seat)
+}
+
+// Only a role's work has an asker, and never two.
+pub(crate) fn check_asker(d: &Value) -> Result<()> {
+    if let Some((name, parts)) = asker(d) {
+        ensure!(
+            matches!(string(&d["purpose"]), "ready" | "iterate" | "custom")
+                && (name.is_null() || parts.is_null()),
+            "wrong asker of {}",
+            string(&d["id"])
+        );
+    }
+    Ok(())
+}
+
+// Release tests of a Ready build answer the ask that started the build.
+fn check_ask(run: &Value, build: &Value) -> Result<()> {
+    let event = &run["asked"]["event"];
+    if run["purpose"] != "ready" {
+        return Ok(());
+    }
+    let request = &build["asked"]["request"]["env"];
+    let asked = Some((&request["seat"], &request["seat_parts"]));
+    ensure!(
+        asker(event) == asker(build)
+            && (build.get("asked").is_none()
+                || (event["ask"] == request["id"] && asker(event) == asked)),
+        "tests {} answer another ask",
+        string(&run["id"])
+    );
+    Ok(())
+}
+
 fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
+    check_ask(run, build)?;
     ensure!(
         run["kind"] == "release"
             && run["build"] == build["id"]
@@ -1936,14 +1983,18 @@ impl Replaced {
 }
 
 fn side_key(b: &Value) -> String {
-    digest((
+    let key = digest((
         platform(b),
         &b["purpose"],
         &b["unit"],
         &b["head"],
         &b["status"],
         counted_key(b, build_key(b)),
-    ))
+    ));
+    match &b["notify_parts"] {
+        Value::Null => key,
+        parts => digest((key, parts)),
+    }
 }
 
 // Include the event's planned count whenever present. Removing or

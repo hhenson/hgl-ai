@@ -65,6 +65,10 @@ The host report journals each transition
 and the event still owed. The service waits for completion before signing
 the next order. Rollback pins the prior build.
 
+Deploy reads both versions of the builder's event and of the tester's record,
+also in one reuse chain. A Ready run must answer the ask and the seat of its
+own build. Gate and artifact work names no seat.
+
 Deploy retries a replaced packed input or the build behind a reused test
 before it can use dependent evidence. A new input cannot repair an old
 package or verdict. When the parent is still in force, deploy waits for a
