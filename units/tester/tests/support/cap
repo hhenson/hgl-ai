@@ -3,6 +3,8 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
   case "$1" in
     --profile) [ "$2" = test ] || exit 2 ;;
     --writable) [ -d "$2" ] || { echo 'cap: expected a writable directory' >&2; exit 1; } ;;
+    # Tell the test which directory its step was given for sockets.
+    --sockets) : >"$2/sockets" ;;
   esac
   shift
 done
