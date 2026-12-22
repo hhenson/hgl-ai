@@ -24,6 +24,16 @@ fn candidate(m: &Message, t: &Target<'_>) -> bool {
         || matches!(m.env.from_seat(), Some(Seat::Worker { repo, issue, .. } | Seat::Topic {repo,issue,..}) if repo == t.repo && issue == t.issue)
 }
 
+fn stamps_match(m: &Message, turn: &serde_json::Value) -> bool {
+    [
+        ("role", &m.env.role),
+        ("account", &m.env.account),
+        ("model", &m.env.model),
+    ]
+    .into_iter()
+    .all(|(key, stamp)| stamp.as_ref().is_none_or(|s| turn[key] == *s))
+}
+
 fn valid_turn(m: &Message, t: &Target<'_>) -> bool {
     let b = &m.body;
     // A pin runs on the host alone. Check every phase, including the
@@ -37,7 +47,10 @@ fn valid_turn(m: &Message, t: &Target<'_>) -> bool {
     {
         return false;
     }
-    b["task"]["repo"] == t.repo
+    // A recovered round end omits these fields. Compare its envelope
+    // with the originating turn when the two records are joined.
+    (b["phase"] == "round-end-done" || stamps_match(m, b))
+        && b["task"]["repo"] == t.repo
         && b["task"]["issue"] == t.issue
         && ["start_head", "end_head", "carried"]
             .iter()
@@ -249,7 +262,8 @@ impl Writers {
                         .remove(m.env.id.as_str())
                         .ok_or(reported.unwrap_or(t.head))?;
                     let d = &done.body;
-                    if d["forge_has"] != true
+                    if !stamps_match(done, b)
+                        || d["forge_has"] != true
                         || ["id", "host", "seat", "task", "binding", "family"]
                             .iter()
                             .any(|k| b[k] != d[k])

@@ -22,6 +22,7 @@ fn turns() -> (Message, Message, Message) {
 fn pin_handoff_keeps_the_contributor_and_refuses_contradictory_stamps() {
     let (mut start, mut pin, mut next) = turns();
     for m in [&mut start, &mut pin] {
+        m.env.role = Some("pin-updater".into());
         m.body["seat"]["role"] = json!("pin");
         m.body["role"] = json!("pin-updater");
         m.body["family"] = json!(null);
@@ -157,6 +158,33 @@ fn conflicting_implementor_stamps_fail_in_either_delivery_order() {
         }
     };
     check_orders(vec![start.clone(), end.clone()], true);
+    let check_envelope = |events: Vec<Message>| {
+        for i in 0..events.len() {
+            let mut stamped = events.clone();
+            let m = &mut stamped[i];
+            m.env.seat_parts = Some(serde_json::from_value(m.body["seat"].clone()).unwrap());
+            m.env.role = Some("implementor".into());
+            m.env.account = Some("codex-a".into());
+            m.env.model = Some("model-a".into());
+            m.env.check().unwrap();
+            check_orders(stamped.clone(), true);
+            for change in [
+                |m: &mut Message| m.env.role = Some("reviewer".into()),
+                |m: &mut Message| m.env.account = Some("codex-b".into()),
+                |m: &mut Message| m.env.model = Some("model-b".into()),
+                |m: &mut Message| {
+                    m.env.account = Some("codex-b".into());
+                    m.env.model = Some("model-b".into());
+                },
+            ] {
+                let mut bad = stamped.clone();
+                change(&mut bad[i]);
+                bad[i].env.check().unwrap();
+                check_orders(bad, false);
+            }
+        }
+    };
+    check_envelope(vec![start.clone(), end.clone()]);
     for mutate in [
         |m: &mut Message| m.body["account"] = json!("codex-b"),
         |m: &mut Message| {
@@ -198,6 +226,7 @@ fn conflicting_implementor_stamps_fail_in_either_delivery_order() {
         done.body[key] = end.body[key].clone();
     }
     check_orders(vec![start.clone(), end.clone(), done.clone()], true);
+    check_envelope(vec![start.clone(), end.clone(), done.clone()]);
     let mut other = done.clone();
     other.env.id = "second-completion".into();
     other.place.seq = 4;
