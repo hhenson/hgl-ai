@@ -193,14 +193,15 @@ async fn a_closing_issue_raised_after_the_save_holds_the_landing_until_the_owner
         hub.until(saved).await;
         *names.lock().unwrap() = (vec!["risk-high"], json!([]));
         let raised = labelled("raised", "tools", 7, &["risk-high"]);
+        // The event alone stops it: the document still stands as it was.
         fleet.publish(&[raised]).await?;
+        let over = |hub: &MemoryHub| {
+            let missed = |w: &Value| w["attempt"]["state"] == "Missed";
+            hub.writes().iter().any(|w| missed(&w.value)) || !stated(hub, LANDED).is_empty()
+        };
+        hub.until(over).await;
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
         fleet.adaptor.refresh(34, &head, None).await?;
-        hub.until(|hub| {
-            hub.writes()
-                .iter()
-                .any(|w| w.value["attempt"]["state"] == "Missed")
-        })
-        .await;
         wake(&fleet, "read-1").await?;
         hub.until(|hub| line_one(hub, "below minimum 3")).await;
         assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
