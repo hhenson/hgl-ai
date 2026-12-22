@@ -440,6 +440,7 @@ async fn displaced_through_each_lost_read(name: &str, runs: bool) {
 /// The order that hung (#3342): the other host ends the turn and takes its
 /// copy first, and only then does the old host's look fail. The old host's
 /// next beat looks again, and its copy is acknowledged.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_look_that_fails_after_the_other_host_ended_the_turn_is_taken_again_at_a_beat() {
     let mut w = W::new().await;
@@ -470,6 +471,7 @@ async fn a_look_that_fails_after_the_other_host_ended_the_turn_is_taken_again_at
 /// A hub fault after a chore is that seat's alone. The loop of them all goes
 /// on, and the chore comes again after a beat (#3342). Here the cleared
 /// topic's removal from its seat's list fails.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_fault_after_a_chore_leaves_the_loop_running_and_is_made_good_at_a_beat() {
     let mut w = W::new().await;
