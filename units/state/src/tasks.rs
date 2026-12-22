@@ -613,7 +613,6 @@ impl Work {
                 self.holds.remove(&seat);
                 self.waiting.remove(&Wait::Bound(seat.clone()));
                 self.waiting.remove(&Wait::Allowance(seat.clone()));
-                self.waiting.remove(&Wait::Allowance(String::new()));
                 let role = b["role"].as_str().unwrap_or(text(&b["seat"]["role"]));
                 let name = match role {
                     "reviewer" | "review" => "REVIEWING",
@@ -775,7 +774,9 @@ impl Work {
                     self.wait(Wait::Report(seat, env.id.clone()), "turn", "report");
                 }
             }
-            "evt.roles.limit" => self.wait(Wait::Allowance(String::new()), "allowance", ""),
+            // A soft limit warns and the run goes on. A seat that spent its
+            // allowance says so in its turn's end or as `limited`.
+            "evt.roles.limit" => {}
             "evt.roles.receipt" | "evt.roles.signoff" => {
                 let kind = if e.kind == "evt.roles.receipt" {
                     "review"

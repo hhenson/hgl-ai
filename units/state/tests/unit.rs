@@ -6016,3 +6016,61 @@ async fn explicit_work_on_another_pr_keeps_builder_progress_until_completion() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_soft_limit_warning_never_waits_for_allowance() {
+    let key = "task.demo.12";
+    let seat = |state: &str| {
+        let mut v = example("evt.bridge.seat.v1", "bound");
+        v["body"]["state"] = json!(state);
+        v["body"]["host"] = json!("host-a");
+        v["body"]["binding"]["host"] = json!("host-a");
+        v["body"]["binding"]["number"] = json!(1);
+        v["body"]["pending"] = json!([]);
+        v
+    };
+    for warning in ["warning", "note-from-a-worker"] {
+        let warning = example("evt.roles.limit.v2", warning);
+        // The turn goes on, ends clean and reports Ready.
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut ready = ready(18, &"a".repeat(40));
+        ready["env"]["about"]["issue"] = json!(12);
+        ready["body"]["ready_authors"]["task"]["issue"] = json!(12);
+        let events = [
+            example("evt.bridge.turn.v2", "started"),
+            warning.clone(),
+            ready,
+            example("evt.bridge.turn.v2", "ended"),
+        ];
+        for (event, seq) in events.into_iter().zip(1..) {
+            apply(&p, &c, event, seq).await;
+            if seq == 2 {
+                assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+            }
+        }
+        assert_eq!(get(&c, key).await["state"]["for"], "review");
+        assert_eq!(
+            get(&c, "timeline.demo.12").await["rows"][1]["kind"],
+            "evt.roles.limit"
+        );
+
+        // No later seat notice has a wait of the warning's to clear.
+        for (state, name) in [("cleared", "QUEUED"), ("bound", "WAITING")] {
+            let (_, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, warning.clone(), 1).await;
+            apply(&p, &c, seat(state), 2).await;
+            let task = get(&c, key).await;
+            assert_eq!(task["state"]["name"], name);
+            assert_ne!(task["state"]["for"], "allowance");
+        }
+    }
+    // A spent allowance still waits, until the same seat is bound again.
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, seat("limited"), 1).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "allowance");
+    apply(&p, &c, seat("bound"), 2).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "turn");
+}
