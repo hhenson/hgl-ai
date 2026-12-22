@@ -87,7 +87,7 @@ impl Gate<'_> {
         prove_ancestors(
             remote,
             target.main,
-            reviews.iter().filter_map(Review::base),
+            reviews.eligible.iter().filter_map(Review::base),
             &mut on_main,
         )
         .await?;
@@ -156,6 +156,11 @@ impl Gate<'_> {
                 current_evt,
             )
             .await?;
+        if tier.bar == Some(crate::tier::Bar::Architect)
+            && let Some(why) = facts.missing_signoff_reason()
+        {
+            anyhow::bail!(why);
+        }
         ensure!(tier.bar.is_none(), "separate signoff required");
         ensure!(
             remote.verify_target(target, mark).await? == staged.merge,

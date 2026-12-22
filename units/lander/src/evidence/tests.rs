@@ -38,6 +38,7 @@ fn writer() -> Message {
 }
 
 mod replay;
+mod revocation;
 
 fn review(seq: u64, final_stage: bool, main: &str) -> Message {
     let mut m = evt!("roles/evt.roles.receipt.v2.examples/ok/findings", seq);
@@ -448,6 +449,7 @@ fn only_eligible_originals_supply_review_and_signoff_bases() {
         })
         .unwrap();
         let bases: Vec<_> = eligible
+            .eligible
             .iter()
             .filter_map(|r| r.base().map(|_| r.event.place.seq))
             .collect();

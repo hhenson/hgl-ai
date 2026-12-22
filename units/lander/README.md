@@ -39,6 +39,10 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   applies to every policy stage. A missing review due to a writer-family
   receipt carries the writer list for `evt.lander.status.v1` in `review.wrote`.
   A checkout answer keeps its first EVT place across new event IDs.
+  For sign-offs and unverified findings with no trusted checkout, an exact
+  copy of the fixed envelope (apart from its ID) and body keeps the first
+  place too. Revocation excludes that original before Git checks. A missing
+  stage or sign-off reports the excluded sender and place.
   Conflicting answers block dispatch. Findings on the target from an
   unrevoked bridge still set the cutoff when a review cannot earn credit.
   The hub authenticates the bridge. Match the envelope role and seat parts,

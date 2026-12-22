@@ -6,7 +6,7 @@ pub use writers::Writers;
 
 use crate::git::full_head;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
-use crate::review_judge::{Judgement, Outcome};
+use crate::review_judge::{Judgement, Outcome, Refusal};
 use hgl_ai_kit::{
     Message,
     hub::{self, Seat},
@@ -128,6 +128,21 @@ pub struct Checked<'a> {
     pub change: Change,
     pub receipts: Vec<Receipt>,
     writer_conflict: bool,
+    excluded: Excluded,
+}
+
+// Keep one bounded diagnostic per kind outside the facts used for judging.
+// Neither a revoked finding nor its checkout can establish a review stage.
+#[derive(Default)]
+struct Excluded {
+    receipt: Option<Refusal>,
+    signoff: Option<Refusal>,
+}
+
+#[derive(Default)]
+pub(crate) struct Reviews<'a> {
+    pub eligible: Vec<Review<'a>>,
+    excluded: Excluded,
 }
 
 /// Serializes as evt.lander.status.v1 body.review. The judgement supplies
@@ -236,14 +251,14 @@ pub(crate) fn reviews<'a>(
     originals: &[&'a Message],
     writers: &Writers,
     revoked: impl Fn(&str, u64) -> bool,
-) -> Result<Vec<Review<'a>>, String> {
+) -> Result<Reviews<'a>, String> {
     if !full_head(t.head) || !full_head(t.main) {
         return Err("invalid review target".into());
     }
-    let mut reviews = Vec::new();
+    let mut reviews = Reviews::default();
     let mut answers = BTreeMap::<u64, &Message>::new();
     let mut revoked_answers = BTreeSet::new();
-    let mut unverified_findings = HashSet::new();
+    let mut without_checkout = HashSet::new();
     for &m in originals {
         let signoff = bridge(m, "evt.roles.signoff");
         if !(signoff || bridge(m, "evt.roles.receipt")) {
@@ -264,13 +279,13 @@ pub(crate) fn reviews<'a>(
         }
         let seat = identity(m, t, signoff).and_then(|s| s.key().map_err(|_| "bad seat"));
         let revoked = revoked(&m.env.sender, m.place.seq);
-        // A bad reviewer stamp cannot identify a checkout. Only an exact
-        // copy of the bridge's finding keeps the earlier place, including
-        // when that place was revoked.
-        if !signoff && seat.is_err() && m.body["verdict"] == "findings" {
+        // Sign-offs have no checkout key. An unverified reviewer cannot
+        // authenticate one either. Keep the original place of exact copies
+        // even if the bridge publishes them again after the cutoff.
+        if signoff || (seat.is_err() && m.body["verdict"] == "findings") {
             let mut stamp = m.env.fixed();
             stamp["id"] = serde_json::Value::Null;
-            if !unverified_findings.insert((stamp, &m.body)) {
+            if !without_checkout.insert((stamp, &m.body)) {
                 continue;
             }
         }
@@ -281,26 +296,40 @@ pub(crate) fn reviews<'a>(
             && let Some(request) = m.body["receipt_checkout"]["request"].as_u64()
         {
             let key = (&m.env.sender, request);
-            if revoked {
-                revoked_answers.insert(key);
-            }
             if revoked_answers.contains(&key) {
                 continue;
             }
-            if let Some(first) = answers.get(&request) {
+            if revoked {
+                revoked_answers.insert(key);
+            } else if let Some(first) = answers.get(&request) {
                 let mut fixed = m.env.fixed();
                 fixed["id"] = json!(first.env.id);
                 if first.body != m.body || first.env.fixed() != fixed {
                     return Err(format!("conflicting review answers for checkout {request}"));
                 }
                 continue;
+            } else {
+                answers.insert(request, m);
             }
-            answers.insert(request, m);
-        }
-        if revoked {
-            continue;
         }
         if signoff && seat.as_ref().is_ok_and(|key| writers.seats.contains(key)) {
+            continue;
+        }
+        if revoked {
+            if let Ok(seat) = seat
+                && m.body["verdict"] == "clean"
+            {
+                let slot = if signoff {
+                    &mut reviews.excluded.signoff
+                } else {
+                    &mut reviews.excluded.receipt
+                };
+                *slot = Some(Refusal {
+                    seq: m.place.seq,
+                    seat,
+                    why: format!("revoked bridge identity {}", m.env.sender),
+                });
+            }
             continue;
         }
         // The lander requires independence even when a policy stage omits
@@ -309,7 +338,7 @@ pub(crate) fn reviews<'a>(
             && m.body["family"]
                 .as_str()
                 .is_some_and(|f| writers.families.contains(f));
-        reviews.push(Review {
+        reviews.eligible.push(Review {
             event: m,
             signoff,
             seat,
@@ -320,7 +349,21 @@ pub(crate) fn reviews<'a>(
 }
 
 impl<'a> Checked<'a> {
-    pub(crate) fn require_review(&self, review: Judgement) -> anyhow::Result<Judgement> {
+    pub(crate) fn missing_signoff_reason(&self) -> Option<String> {
+        let r = self.excluded.signoff.as_ref()?;
+        self.change
+            .signers
+            .known()
+            .is_ok_and(Vec::is_empty)
+            .then(|| format!("missing architect signoff at EVT {} ({})", r.seq, r.why))
+    }
+
+    pub(crate) fn require_review(&self, mut review: Judgement) -> anyhow::Result<Judgement> {
+        if let Outcome::Stage { refused, .. } = &mut review.outcome
+            && let Some(reason) = &self.excluded.receipt
+        {
+            refused.push(reason.clone());
+        }
         if self.writer_conflict
             && matches!(review.outcome, Outcome::Stage { .. })
             && let Fact::Known(authors) = &self.change.authors
@@ -356,7 +399,7 @@ impl<'a> Checked<'a> {
         t: Target<'a>,
         events: &[&Message],
         writers: Writers,
-        reviews: Vec<Review<'_>>,
+        reviews: Reviews<'_>,
         on_main: impl Fn(&str) -> bool,
         main_fact: impl Fn(&str) -> MainFact,
     ) -> Self {
@@ -377,6 +420,7 @@ impl<'a> Checked<'a> {
         // A finding at the head sets the cutoff independently of whether
         // the reviewer can supply proof for a clean stage.
         let last_finding = reviews
+            .eligible
             .iter()
             .filter(|r| !r.signoff && r.event.body["verdict"] == "findings")
             .map(|r| r.event.place.seq)
@@ -384,7 +428,7 @@ impl<'a> Checked<'a> {
         let mut signers = BTreeSet::new();
         let mut receipts = Vec::new();
         let mut writer_conflict = false;
-        for review in reviews {
+        for review in reviews.eligible {
             let m = review.event;
             let b = &m.body;
             let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
@@ -456,6 +500,7 @@ impl<'a> Checked<'a> {
             change,
             receipts,
             writer_conflict,
+            excluded: reviews.excluded,
         }
     }
 }

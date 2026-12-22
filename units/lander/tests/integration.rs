@@ -621,7 +621,14 @@ mod tier;
 
 #[tokio::test]
 async fn changed_evidence_after_save_requires_reconciliation_without_a_push() -> Result<()> {
-    for change in ["tail", "work", "rules", "settings", "takeover"] {
+    for change in [
+        "tail",
+        "work",
+        "rules",
+        "settings",
+        "takeover",
+        "revocation",
+    ] {
         let (hub, clock) = MemoryHub::scripted();
         let r = Rig::new().await?;
         let (msg, _, peers) = dispatch_inputs(&r, &hub).await?;
@@ -633,6 +640,13 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
         let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
         journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
         let first = std::cell::Cell::new(true);
+        let mut gate = peers.gate();
+        // Simulate a changed exclusion on the second check, after saving
+        // the attempt. The protected settings reader awaits #2645.
+        let revoked = |sender: &str, seq| {
+            change == "revocation" && !first.get() && sender == "bridge.host-a" && seq <= 6
+        };
+        gate.revoked = &revoked;
         let position = async || {
             if !first.replace(false) {
                 match change {
@@ -644,6 +658,7 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
                     }
                     "settings" => std::fs::write(peers.settings.path(), "")?,
                     "takeover" => clock.advance(TTL),
+                    "revocation" => panic!("revoked review passed the second check"),
                     _ => {
                         let key = "doc.builder.build.20261220-070100-ab0005";
                         let builder = hub.connect("builder");
@@ -656,15 +671,18 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
             Ok(9)
         };
         let result = journal
-            .dispatch(
-                &r.remote,
-                r.staged.clone(),
-                r.mark.clone(),
-                &peers.gate(),
-                position,
-            )
+            .dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
             .await;
         let refusal = result.unwrap_err().to_string();
+        if change == "revocation" {
+            for detail in [
+                "first missing",
+                "seq 6",
+                "revoked bridge identity bridge.host-a",
+            ] {
+                assert!(refusal.contains(detail), "{refusal}");
+            }
+        }
         if change == "rules" {
             let updated = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
             assert!(
@@ -831,6 +849,7 @@ async fn only_independent_signoffs_can_request_git_reads_at_dispatch() -> Result
         )
         .unwrap();
         signoff.env.seat = Some("architect".into());
+        signoff.env.sender = "bridge.host-b".into();
         let about = signoff.env.about.as_mut().unwrap();
         about.head = Some(r.staged.head.clone());
         about.pr = Some(34);
@@ -860,8 +879,39 @@ async fn only_independent_signoffs_can_request_git_reads_at_dispatch() -> Result
                 err.to_string().contains("could not verify Git commit"),
                 "{err}"
             );
+            // With a required architect bar, neither the excluded original
+            // nor its new-ID copy may trigger ancestry checks or supply credit.
+            let file = peers.settings.path();
+            let settings = std::fs::read_to_string(file)?;
+            std::fs::write(
+                file,
+                settings.replace("tier3_paths=[]", "tier3_paths=[]\nowner_bar=true"),
+            )?;
+            let mut copy = peers.events.last().unwrap().clone();
+            copy.env.id = "copied-signoff".into();
+            copy.place.seq = 11;
+            peers.events.push(copy);
+            let mut gate = peers.gate();
+            gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 10;
+            let err = journal
+                .dispatch(
+                    &r.remote,
+                    r.staged.clone(),
+                    r.mark.clone(),
+                    &gate,
+                    async || Ok(11),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("missing architect signoff at EVT 10"), "{err}");
+            assert!(
+                err.contains("revoked bridge identity bridge.host-b"),
+                "{err}"
+            );
             assert!(journal.record().is_none());
             assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+            assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
         }
     }
     Ok(())
