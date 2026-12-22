@@ -281,6 +281,32 @@ async fn an_outage_longer_than_the_lease_ends_the_service() {
     h.check();
 }
 
+/// The program ends with the loop, in the hub's own failure: its exit code
+/// says that the hub was away.
+#[tokio::test(start_paused = true)]
+async fn an_outage_longer_than_the_lease_ends_a_served_bridge() {
+    let h = H::new(json!([hold()])).await;
+    let hub = Away::new(&h, false);
+    let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(Bridge::serve(
+        Arc::new(hub.clone()),
+        h.opts.clone(),
+        h.p.clock.now(),
+        async { stopped.await.unwrap() },
+    ));
+    h.state("held", Some(0)).await;
+    hub.at(|point, value| point == SEAT && value.is_object());
+    h.beat();
+    hub.stays(&h, 58).await;
+    h.p.clock.advance(chrono::Duration::seconds(2));
+    let ended = served.await.unwrap().unwrap_err();
+    assert!(
+        format!("{ended:#}").contains("seat loop stopped"),
+        "{ended:#}"
+    );
+    assert_eq!(hgl_ai_kit::command::exit_code_for(&ended), 10, "{ended:#}");
+}
+
 /// The hub comes back with the seat at another host.
 #[tokio::test(start_paused = true)]
 async fn a_lease_lost_in_an_outage_still_stops_the_seat() {
