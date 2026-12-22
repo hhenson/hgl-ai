@@ -157,7 +157,7 @@ async fn a_timeline_that_does_not_fit_makes_the_memory_not_whole() {
 
 /// A signed hook with this label on what it is about, which the forge does not
 /// show any more.
-async fn late(
+pub(super) async fn late(
     rig: &Rig,
     kind: &str,
     action: &str,
@@ -256,11 +256,22 @@ async fn a_retry_that_is_due_under_a_fence_does_not_keep_the_worker_awake() {
     assert_eq!(risk.sleeps(hub.clock().now()), Some(None));
     let mut waits = risk.waits.subscribe();
     waits.mark_unchanged();
-    let _work = AbortOnDrop(tokio::spawn(risk::work(rig.ingress.clone())));
+    let work = AbortOnDrop(tokio::spawn(risk::work(rig.ingress.clone())));
     waits.changed().await.unwrap();
+    // One turn, and no other for as long as the fence is there.
+    let turns = *waits.borrow_and_update();
+    rig.clock.advance(chrono::Duration::hours(10));
+    tokio::task::yield_now().await;
+    assert_eq!(*waits.borrow(), turns);
+    assert!(!work.0.is_finished());
     rig.world(|w| w.down.clear());
     drop(fence);
     rig.current().await;
+    rig.idle().await;
+    tokio::task::yield_now().await;
+    // The end of the fence woke it. After the attempt it sleeps, and the wake
+    // that the attempt itself left gives one more turn.
+    assert_eq!(*waits.borrow(), turns + 2);
 }
 
 struct AbortOnDrop(JoinHandle<()>);

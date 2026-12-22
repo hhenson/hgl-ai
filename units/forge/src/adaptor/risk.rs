@@ -203,9 +203,9 @@ pub(super) struct Risk {
     wake: Notify,
     #[cfg(test)]
     moved: tokio::sync::watch::Sender<()>,
-    /// The worker found nothing that it can do now.
+    /// How often the worker found nothing that it can do now.
     #[cfg(test)]
-    pub waits: tokio::sync::watch::Sender<()>,
+    pub waits: tokio::sync::watch::Sender<usize>,
 }
 
 /// What one attempt is for, and the task that it reads.
@@ -674,10 +674,12 @@ pub(super) async fn work(ingress: Arc<Ingress>) {
     let clock = ingress.hub.clock();
     let risk = &ingress.risk;
     loop {
-        let next = risk.next(clock.now());
+        let now = clock.now();
+        let next = risk.next(now);
         #[cfg(test)]
-        if matches!(next, Next::Wait(_)) {
-            risk.waits.send_replace(());
+        if let Next::Wait(until) = &next {
+            risk.waits.send_modify(|turns| *turns += 1);
+            assert!(until.is_none_or(|at| at > now), "it would not sleep");
         }
         match next {
             Next::Run(target) => run(&ingress, &target).await,
