@@ -38,32 +38,51 @@ fn a_bad_file_keeps_the_last_good_settings() {
         );
         std::fs::write(&place.file, text).unwrap();
     };
+    // Git's own check of the name is in the integration tier.
+    let config = || {
+        place.config_if(|name| {
+            ensure!(!name.contains(' '), "not a branch");
+            Ok(())
+        })
+    };
     write("never");
-    assert!(place.config().is_err());
+    assert!(config().is_err());
+    assert_eq!(place.known(), None);
     for (text, in_force) in [("7s", "7s"), ("never", "7s"), ("8s", "8s")] {
         write(text);
-        assert_eq!(place.config().unwrap().check_limit, in_force);
+        assert_eq!(config().unwrap().check_limit, in_force);
+        assert_eq!(place.known().unwrap(), "refs/heads/main");
     }
     // Not a branch in Git, so the real main would be unguarded.
     let text = std::fs::read_to_string(&place.file).unwrap() + "main = \"main branch\"\n";
     std::fs::write(&place.file, text).unwrap();
-    assert_eq!(place.config().unwrap().main, "main");
+    assert_eq!(config().unwrap().main, "main");
     // A second run waits, and reads the file only when its turn comes.
     let first = place.lock("receiver.lock").unwrap();
     std::thread::scope(|scope| {
-        let second = scope.spawn(|| place.config().unwrap());
+        let second = scope.spawn(|| config().unwrap());
         write("9s");
         drop(first);
         assert_eq!(second.join().unwrap().check_limit, "9s");
     });
     write("never");
-    assert_eq!(place.config().unwrap().check_limit, "9s");
+    assert_eq!(config().unwrap().check_limit, "9s");
+    // Another branch is guarded from the first good file that names it.
+    write("9s");
+    let text = std::fs::read_to_string(&place.file).unwrap() + "main = \"release\"\n";
+    std::fs::write(&place.file, text).unwrap();
+    assert_eq!(config().unwrap().main, "release");
+    for file in [&place.file, &place.good()] {
+        std::fs::remove_file(file).unwrap();
+    }
+    assert!(config().is_err());
+    assert_eq!(place.known().unwrap(), "refs/heads/release");
 }
 
 #[test]
 fn only_main_or_the_mark_needs_the_settings() {
     let one = |name: &str| updates(&format!("{} {} {name}\n", "a".repeat(40), "b".repeat(40)));
-    let known = || vec!["refs/heads/main".to_owned()];
+    let known = || Some("refs/heads/main".to_owned());
     let guarded = |name: &str| {
         concerns(&one(name), || config(""), known)
             .unwrap()
@@ -71,7 +90,7 @@ fn only_main_or_the_mark_needs_the_settings() {
     };
     assert!(guarded(MARK) && guarded("refs/heads/main"));
     assert!(!guarded("refs/heads/task") && !guarded("refs/pull/3/head"));
-    let unread = |name: &str, known: Vec<String>| {
+    let unread = |name: &str, known: Option<String>| {
         concerns(&one(name), || bail!("unreadable"), || known).map(|cfg| cfg.is_some())
     };
     for name in [MARK, "refs/heads/main"] {
@@ -80,10 +99,7 @@ fn only_main_or_the_mark_needs_the_settings() {
     for name in ["refs/heads/task", "refs/pull/3/head"] {
         assert!(!unread(name, known()).unwrap(), "{name}");
     }
-    assert!(
-        unread("refs/heads/task", vec![]).is_err(),
-        "any may be main"
-    );
+    assert!(unread("refs/heads/task", None).is_err(), "any may be main");
 }
 
 #[test]

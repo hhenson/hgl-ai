@@ -238,7 +238,11 @@ comes first and refuses both refs, or follows both.
   they are elsewhere, a backup was put back in place or someone moved them
   outside the forge. Every question and every push to them is then refused until
   the operator has checked the repository and run `renew N`. That gives it
-  another identity, so older attempts stay refused.
+  another identity, so older attempts stay refused. While a push has not
+  recorded how it ended, a ref that has not moved is refused too: the push may
+  have landed and a backup come back. A killed landing is recorded by the process
+  that keeps its locks. If that was killed too, or the host stopped, only
+  `renew N` goes on. Other pushes to these refs have no such process.
 - **Mark:** only the lander can move it, always forward from the last one.
 - **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
   the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its
@@ -257,8 +261,9 @@ schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
 hub_wait = "2s"
-check_limit = "10s"                 # for the whole check under the locks
-answer_wait = "2s"                  # for each lock to say that it was kept
+check_limit = "10s"                 # for the whole `prepared` hook, from its start
+answer_wait = "2s"                  # for each lock to say that it was kept; the
+                                    # hook waits three times that for both
 landing_settings = "/etc/example/landing.toml" # no default
 
 [receiver.hub]                      # the receiver's own identity
@@ -275,8 +280,9 @@ exec hgl-ai-forge receive --config FILE --state STATE --push $PPID pre-receive
 ```
 
 The file is read once for each hook that Git runs. A bad one keeps the last good
-settings, and `show` prints those in force. With neither, only pushes to `main`
-and the mark are refused. The reason for a refusal reaches the lander from `pre-receive`. If a
+settings, and `show` prints those in force. With neither, only pushes to the mark
+and to the branch in `STATE/receiver.main` are refused. `init` and each new good
+file write that name. If it is gone too, every push to a branch is refused. The reason for a refusal reaches the lander from `pre-receive`. If a
 change comes after that check, only the forge's log has the reason.
 
 Limits:
@@ -295,9 +301,8 @@ Limits:
   ending the push then could move only one.
 - If the state directory is restored with the repository, as with a whole host,
   the record shows nothing. Run `renew N` after every such restore.
-- If the host stops after a check and before Git's hook has recorded how the push
-  ended, the record allows both ends until the next push. A backup from just
-  before that push then passes.
+- A question or a fence is also refused while another push to `main` or the mark
+  has passed its check and not ended. The lander asks again.
 - The source's file system must say when a file was made.
 - It reads Forgejo's own tables. After an upgrade that changes their version it
   refuses landings until `schema` allows the new one.

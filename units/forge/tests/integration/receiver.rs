@@ -422,13 +422,16 @@ impl<'a> Repo<'a> {
         write(&self.state().join("receiver.toml"), &text, 0o600);
     }
 
-    /// `init` or `renew`, as the operator runs it.
+    /// `init` or `renew`, as the operator runs it, or a hook without Git.
     fn receive(&self, what: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-forge"));
         cmd.args(["receive", "--config"]);
         cmd.arg(self.state().join("receiver.toml"));
         cmd.arg("--state").arg(self.state());
-        cmd.args(["--push", "1", what, &self.id.to_string()]);
+        cmd.args(["--push", "1", what]);
+        if what != "pre-receive" {
+            cmd.arg(self.id.to_string());
+        }
         cmd
     }
 
@@ -468,8 +471,10 @@ impl<'a> Repo<'a> {
             &format!(
                 "#!/bin/sh\nPATH={s}/bin:$PATH\nin=$(cat)\n\
                  stop() {{ [ -p {s}/$1 ] || return 0; echo $PPID $$ > {s}/$1.at; read x < {s}/$1; }}\n\
-                 case \"$1 $in\" in prepared*{MAIN}*) stop before;; esac\n\
-                 printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals || exit 1\n\
+                 case \"$1 $in\" in prepared*{MAIN}*) stop before;; committed*{MAIN}*) stop after;; esac\n\
+                 printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals; rc=$?\n\
+                 case \"$1 $in\" in committed*{MAIN}*) stop done;; esac\n\
+                 [ $rc = 0 ] || exit 1\n\
                  case \"$1 $in\" in prepared*{MAIN}*) stop held;; esac\n\
                  [ $1 != committed ] || printf '%s\\n' \"$in\" >> {s}/committed\n\
                  exit 0\n",
@@ -618,6 +623,33 @@ impl<'a> Repo<'a> {
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(path.with_extension("at")).unwrap();
         gate.write_all(b"\n").unwrap();
+    }
+
+    /// Without a script at the barrier.
+    fn disarm(&self, barrier: &str) {
+        for name in [barrier.to_owned(), format!("{barrier}.at")] {
+            std::fs::remove_file(self.state().join(name)).unwrap();
+        }
+    }
+
+    fn back_up(&self) {
+        let bare = self.bare("owner");
+        let backup = bare.with_extension("backup");
+        ok(Command::new("cp").arg("-a").arg(bare).arg(backup));
+    }
+
+    /// Put the refs of the backup back into the same directory.
+    fn restore(&self) {
+        let bare = self.bare("owner");
+        let backup = bare.with_extension("backup");
+        for part in ["refs", "logs", "packed-refs"] {
+            let (from, to) = (backup.join(part), bare.join(part));
+            ok(Command::new("rm").arg("-rf").arg(&to));
+            if from.exists() {
+                ok(Command::new("cp").arg("-a").arg(from).arg(to));
+            }
+        }
+        self.assert_unmoved("restored");
     }
 
     fn spawn(cmd: &mut Command) -> Child {
@@ -972,13 +1004,32 @@ async fn every_forge_fact_changes_the_digest() {
     let r = Repo::new(&forge, "facts", false).await;
     let sql = |text: &str| {
         let mut db = Command::new("sqlite3");
-        db.args(["-batch", "-bail", "-init", "/dev/null", "-cmd"]);
-        db.args([".timeout 2000000000"]).arg(forge.path("forge.db"));
-        ok(db.arg(text))
+        db.args(["-batch", "-bail", "-init", "/dev/null"]);
+        ok(db.arg(forge.path("forge.db")).arg(text))
     };
     let review = json!({"event": "COMMENT", "commit_id": r.head, "body": "P2: slow"});
     let path = "repos/owner/facts/pulls/1/reviews";
     let review = forge.api("writer", "POST", path, review).await["id"].to_string();
+    // From here on nothing else uses the database, and Git's part is played.
+    end(forge.server.id(), libc::SIGTERM);
+    let facts = || {
+        let mut hook = r.receive("pre-receive");
+        hook.env("GIT_DIR", r.bare("owner"));
+        hook.env("GITEA_REPO_ID", r.id.to_string());
+        hook.env("GITEA_PUSHER_ID", "2");
+        hook.env("GIT_PUSH_OPTION_COUNT", "1");
+        hook.env("GIT_PUSH_OPTION_0", "hgl-pr=1");
+        hook.stdin(Stdio::piped());
+        let mut hook = Repo::spawn(&mut hook);
+        let question = format!("{NONE} {} refs/lander/probe/x\n", r.base);
+        let mut stdin = hook.stdin.take().unwrap();
+        stdin.write_all(question.as_bytes()).unwrap();
+        drop(stdin);
+        let said = text(&hook.wait_with_output().unwrap());
+        let answer = said.lines().find_map(|l| l.strip_prefix("hgl-receiver "));
+        let answer: Answer = serde_json::from_str(answer.expect(&said)).unwrap();
+        answer.source.unwrap().facts
+    };
     // The commits here have no files, so the forge itself takes no code comment.
     let comment = sql(&format!(
         "INSERT INTO comment (type, poster_id, original_author, original_author_id, issue_id, \
@@ -991,7 +1042,6 @@ async fn every_forge_fact_changes_the_digest() {
         "SELECT reviewer_id FROM review WHERE id = {review};"
     ));
     let pull = sql(&format!("SELECT issue_id FROM review WHERE id = {review};"));
-    let facts = || r.probe(Some("")).source.unwrap().facts;
     let mut last = facts();
     assert_eq!(facts(), last);
     for (table, id, change) in [
@@ -1086,11 +1136,14 @@ async fn a_killed_push_lets_go_without_landing() {
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
     let mut push = Repo::spawn(&mut r.landing(&mark));
-    end(r.reached("held", &mut push), libc::SIGTERM);
+    let server = r.reached("held", &mut push);
+    let holder = pidfd(lockers(server)[0]).unwrap();
+    end(server, libc::SIGTERM);
     r.open("held");
     assert!(!push.wait_with_output().unwrap().status.success());
     r.assert_unmoved("killed");
-    // No hook said how that push ended. The next one still goes on.
+    // No hook said how that push ended, but its holder did.
+    ended(&holder);
     ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
     let next = r.commit("writer", &[&r.head]);
@@ -1117,7 +1170,8 @@ async fn a_check_that_takes_too_long_moves_nothing() {
         .spawn()
         .unwrap();
     let mut ask = writer.stdin.take().unwrap();
-    writeln!(ask, ".timeout 30000\nBEGIN IMMEDIATE;\n.print held").unwrap();
+    // It ends at once if anything else has the lock.
+    writeln!(ask, "BEGIN IMMEDIATE;\n.print held").unwrap();
     let mut said = [0; 5];
     writer
         .stdout
@@ -1132,6 +1186,33 @@ async fn a_check_that_takes_too_long_moves_nothing() {
     drop(ask);
     assert!(writer.wait().unwrap().success());
     r.settings("");
+    ok(&mut r.landing(&mark));
+    r.assert_landed(&mark);
+}
+
+/// The time counts from the hook's start, also for its own two file locks.
+#[tokio::test]
+async fn a_check_that_waits_for_a_file_lock_moves_nothing() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "queue", false).await;
+    for name in ["receiver.lock".to_owned(), format!("{}.lock", r.id)] {
+        r.settings("check_limit = \"1s\"\n");
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
+        r.arm("before");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        r.reached("before", &mut push);
+        let other = std::fs::File::open(r.state().join(&name)).unwrap();
+        other.lock().unwrap();
+        // Changed settings need the first lock.
+        r.settings("check_limit = \"1s\"\nschema = [305, 306]\n");
+        r.open("before");
+        assert!(!push.wait_with_output().unwrap().status.success());
+        r.assert_unmoved(&name);
+        assert!(r.refusals().contains("took too long"), "{}", r.refusals());
+        std::fs::remove_file(r.state().join("refusals")).unwrap();
+    }
+    r.settings("");
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
 }
@@ -1263,7 +1344,7 @@ async fn a_landing_that_lost_a_lock_is_reported() {
 async fn a_lock_that_gives_no_answer_is_reported_and_released() {
     let forge = Forge::start().await;
     let r = Repo::new(&forge, "silent", false).await;
-    r.settings("answer_wait = \"100ms\"\n");
+    r.settings("answer_wait = \"1s\"\n");
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
     let mut push = Repo::spawn(&mut r.landing(&mark));
@@ -1279,6 +1360,52 @@ async fn a_lock_that_gives_no_answer_is_reported_and_released() {
     ended(&holder);
     let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+}
+
+/// The hook waits as long as the holder may take for both locks, by the figure
+/// that the push was admitted with.
+#[tokio::test]
+async fn the_hook_and_the_holder_wait_by_the_same_figure() {
+    let forge = Forge::start().await;
+    for (name, later) in [("both", "1s"), ("holder", "1h")] {
+        let r = Repo::new(&forge, name, false).await;
+        r.settings("answer_wait = \"1s\"\n");
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
+        r.arm("held");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let server = r.past_the_hook(&mut push);
+        let [holder, database, source] = lockers(server);
+        let gone = pidfd(holder).unwrap();
+        r.settings(&format!("answer_wait = \"{later}\"\n"));
+        let stopped = if name == "both" {
+            vec![database, source]
+        } else {
+            vec![holder]
+        };
+        for pid in &stopped {
+            signal(*pid, libc::SIGSTOP);
+        }
+        // The forge's own work after the push needs the database again.
+        r.arm("done");
+        signal(server, libc::SIGCONT);
+        r.reached("done", &mut push);
+        r.assert_landed(&mark);
+        let said = r.refusals();
+        assert!(said.contains("gave no answer"), "{said}");
+        assert!(!said.contains("settings refused"), "{said}");
+        let socket = r.state().join(format!("{server}.sock"));
+        if name == "both" {
+            // The hook did not go before the holder was done with both.
+            assert!(!socket.exists());
+        } else {
+            signal(holder, libc::SIGCONT);
+        }
+        ended(&gone);
+        assert!(!socket.exists() && !socket.with_extension("wait").exists());
+        r.open("done");
+        let out = push.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
 }
 
 /// The hook has no answer yet, so Git can still abort both refs.
@@ -1332,20 +1459,11 @@ async fn a_source_repository_renamed_under_its_lock_keeps_no_lock() {
 async fn a_backup_put_back_in_place_is_refused_until_renewed() {
     let forge = Forge::start().await;
     let mut r = Repo::new(&forge, "restored", false).await;
-    let bare = r.bare("owner");
-    let backup = bare.with_extension("backup");
-    ok(Command::new("cp").arg("-a").arg(&bare).arg(&backup));
+    r.back_up();
     let landed = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&landed));
     r.assert_landed(&landed);
-    for part in ["refs", "logs", "packed-refs"] {
-        let (from, to) = (backup.join(part), bare.join(part));
-        ok(Command::new("rm").arg("-rf").arg(&to));
-        if from.exists() {
-            ok(Command::new("cp").arg("-a").arg(from).arg(to));
-        }
-    }
-    r.assert_unmoved("restored");
+    r.restore();
     let fence = format!("{}:{MARK}", r.mark_after(&r.mark, None));
     let probe = format!("{}:refs/lander/probe/x", r.base);
     let main = format!("{}:{MAIN}", r.merge);
@@ -1373,6 +1491,80 @@ async fn a_backup_put_back_in_place_is_refused_until_renewed() {
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
+}
+
+/// Both refs are committed, and the forge dies before its hook records that.
+/// A backup from before the landing then looks like a push that never landed.
+#[tokio::test]
+async fn a_backup_from_before_an_unrecorded_landing_is_refused() {
+    let forge = Forge::start().await;
+    for (name, holder_dies, why) in [
+        ("told", false, "not where this receiver left it"),
+        ("untold", true, "is not recorded"),
+    ] {
+        let mut r = Repo::new(&forge, name, false).await;
+        r.back_up();
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
+        r.arm("after");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let [server, hook] = r.stands("after", &mut push);
+        r.assert_landed(&mark);
+        end(hook, libc::SIGKILL);
+        let holder = lockers(server)[0];
+        let gone = pidfd(holder).unwrap();
+        if holder_dies {
+            end(holder, libc::SIGKILL);
+        }
+        end(server, libc::SIGKILL);
+        ended(&gone);
+        push.wait_with_output().unwrap();
+        r.disarm("after");
+        // Where the push put them the refs prove the landing.
+        assert_eq!(r.probe(None).receiver, r.receiver);
+        r.restore();
+        let object = r.commit("lander", &[]);
+        let fence = r.mark_after(&r.mark, None);
+        for spec in [
+            format!("{object}:refs/lander/probe/x"),
+            format!("{fence}:{MARK}"),
+        ] {
+            let out = r.push("lander", "owner", &spec).output().unwrap();
+            assert!(!out.status.success(), "{name}: {spec}");
+            assert!(text(&out).contains(why), "{name}: {}", text(&out));
+            r.assert_unmoved(name);
+        }
+        ok(&mut r.receive("renew"));
+        r.receiver = r.probe(None).receiver;
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
+        ok(&mut r.landing(&mark));
+        r.assert_landed(&mark);
+    }
+}
+
+/// The branch in the settings is not the repository's own main branch, and no
+/// push has moved it yet.
+#[tokio::test]
+async fn a_configured_branch_stays_guarded_without_the_settings() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "target", false).await;
+    let push = |name: &str| {
+        let next = r.commit("owner", &[&r.base]);
+        let spec = format!("{next}:refs/heads/{name}");
+        r.push("lander", "owner", &spec).output().unwrap()
+    };
+    r.settings("main = \"release\"\n");
+    assert!(push("side").status.success());
+    r.settings("main = \"not a branch\"\n");
+    assert!(text(&push("release")).contains("only with its mark"));
+    for name in ["receiver.toml", "receiver.good.toml"] {
+        std::fs::remove_file(r.state().join(name)).unwrap();
+    }
+    assert!(text(&push("release")).contains("no last good settings"));
+    assert!(push("other").status.success());
+    // Nothing says which branch it is now.
+    std::fs::remove_file(r.state().join("receiver.main")).unwrap();
+    assert!(text(&push("third")).contains("no last good settings"));
+    assert_eq!(r.at("refs/heads/release"), "");
 }
 
 #[tokio::test]
