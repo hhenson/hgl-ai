@@ -10,6 +10,13 @@ use crate::exec::{
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
 
+const INCOMPLETE_XML: &str = "incomplete XML reports for verdict";
+
+fn uses_xml(step: &Step) -> bool {
+    use crate::ParserKind::{Catch2, Junit};
+    matches!(step.parser, Junit | Catch2)
+}
+
 pub(super) struct StepContext<'a> {
     pub started: std::time::Instant,
     pub exec: &'a dyn Executor,
@@ -71,6 +78,16 @@ impl StepSummary {
 }
 
 impl Completion {
+    /// The XML reports it gave: the files, and what its log held inline.
+    fn xml_reports(&self, step: &Step) -> usize {
+        if !uses_xml(step) {
+            return 0;
+        }
+        let saved = self.summary.artifacts.iter();
+        let inline = self.parsed.tests.iter().any(|t| t.source.is_none());
+        saved.filter(|p| p.ends_with(".xml")).count() + usize::from(inline)
+    }
+
     fn take_first_attempt(&mut self) -> Box<FailedAttempt> {
         Box::new(FailedAttempt {
             exit: self.summary.exit,
@@ -353,6 +370,7 @@ impl StepContext<'_> {
         // failures visible even when a later repetition passes.
         if self.opts.times > 1 {
             let logs = self.log(step);
+            let reports = first.xml_reports(step);
             let mut repeat = || -> std::io::Result<()> {
                 let mut joined = tempfile::NamedTempFile::new_in(&self.opts.log_dir)?;
                 for n in 1..=self.opts.times {
@@ -383,6 +401,14 @@ impl StepContext<'_> {
                         attempt.artifacts = vec![];
                         let mut next =
                             self.finish(step, &at, attempt, cancel, &mut versions, run, n);
+                        // Less evidence than the first repetition gave is not
+                        // a pass: this one did not write a report.
+                        if next.summary.status == StepStatus::Pass
+                            && next.xml_reports(step) < reports
+                        {
+                            next.summary.status = StepStatus::NotRun;
+                            next.summary.reason = Some(INCOMPLETE_XML.into());
+                        }
                         let offset = first.summary.log_bytes;
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
@@ -539,10 +565,7 @@ impl StepContext<'_> {
         let result = &mut done.summary;
         // A successful process exit alone cannot overturn a reported failure.
         // Only fresh artifacts or this invocation's inline XML reach the parser.
-        let uses_xml = matches!(
-            step.parser,
-            crate::ParserKind::Junit | crate::ParserKind::Catch2
-        );
+        let uses_xml = uses_xml(step);
         if uses_xml
             && result.status == StepStatus::Pass
             && !first.parsed.xml_failures_covered_by(&done.parsed)
@@ -626,10 +649,7 @@ impl StepContext<'_> {
             _ => None,
         };
         // Artifacts, then the parse (which may read XML reports among them).
-        let uses_xml = matches!(
-            step.parser,
-            crate::ParserKind::Junit | crate::ParserKind::Catch2
-        );
+        let uses_xml = uses_xml(step);
         let mut reports_incomplete = false;
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if !step.artifacts.is_empty() {
@@ -685,7 +705,7 @@ impl StepContext<'_> {
             st.reason = Some("test report contains failures".into());
         } else if st.status == StepStatus::Pass && uses_xml && parsed.incomplete_xml {
             st.status = StepStatus::NotRun;
-            st.reason = Some("incomplete XML reports for verdict".into());
+            st.reason = Some(INCOMPLETE_XML.into());
         } else if st.status == StepStatus::Pass && output_incomplete {
             // Exit zero alone cannot clear an earlier failure or judge a
             // repetition when the parser only saw a prefix of its output.
@@ -706,6 +726,9 @@ impl StepContext<'_> {
         }
     }
 }
+
+#[cfg(all(test, feature = "integration"))]
+mod repeats;
 
 fn read_report(path: &std::path::Path, expected: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;

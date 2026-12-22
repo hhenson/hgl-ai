@@ -1,0 +1,50 @@
+//! Each requested repetition is judged by the reports it wrote itself.
+use super::*;
+
+fn recipe(parser: &str) -> Recipe {
+    Recipe::parse(&format!(
+        "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['report.xml']"
+    ))
+    .unwrap()
+}
+
+const XML: &str = r#"<testsuite><testcase name="case"/></testsuite>"#;
+
+fn run(parser: &str, script: &str) -> (tempfile::TempDir, Completion) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let budget = crate::exec::launch::PIPED_LOG_BYTES;
+    let done = packed_completion(root, &recipe(parser), script, 3, budget);
+    (dir, done)
+}
+
+/// The fixed time stands in for repetitions that end within one clock tick.
+#[test]
+fn identical_reports_of_fast_repetitions_each_count() {
+    for parser in ["junit", "catch2"] {
+        let script =
+            format!("#!/bin/sh\necho '{XML}' >report.xml\ntouch -t 200001010000 report.xml\n");
+        let (dir, done) = run(parser, &script);
+        assert_eq!(done.summary.status, StepStatus::Pass, "{parser}");
+        assert_eq!(done.parsed.tests.len(), 3, "{parser}");
+        assert_eq!(done.summary.artifacts.len(), 3);
+        for path in &done.summary.artifacts {
+            let copy = std::fs::read_to_string(dir.path().join(path)).unwrap();
+            assert_eq!(copy.trim(), XML);
+        }
+    }
+}
+
+#[test]
+fn a_repetition_without_a_report_is_not_a_pass() {
+    for parser in ["junit", "catch2"] {
+        let script = format!("#!/bin/sh\nmkdir $MARK || exit 0\necho '{XML}' >report.xml\n");
+        let (_dir, done) = run(parser, &script);
+        assert_eq!(done.summary.status, StepStatus::NotRun, "{parser}");
+        assert_eq!(
+            done.summary.reason.as_deref(),
+            Some("incomplete XML reports for verdict")
+        );
+        assert_eq!(done.parsed.tests.len(), 1);
+    }
+}
