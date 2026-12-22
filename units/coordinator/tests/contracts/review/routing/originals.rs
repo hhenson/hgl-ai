@@ -134,7 +134,8 @@ async fn foreign_revoked_and_other_target_findings_leave_the_first_review_intact
 #[tokio::test]
 async fn carried_families_belong_to_the_first_worker_binding_even_when_main_reaches_the_root() {
     for (binding, earlier) in [(1, false), (2, false), (1, true)] {
-        let (p, _, ctx, _) = setup().await;
+        let (p, unit, ctx, _) = setup().await;
+        let _a = p.answer_requests(&unit).await;
         revise(&p, "rules", "doc.rules.rules", |r| {
             r["models"]["model-a"] = json!({"family":"one"});
             r["models"]["model-b"] = json!({"family":"two"});

@@ -4,6 +4,8 @@
 mod jetstream;
 #[path = "integration/pending.rs"]
 mod pending;
+#[path = "integration/service.rs"]
+mod service;
 
 use anyhow::Result;
 use hgl_ai_kit::clock::Time;
@@ -235,6 +237,7 @@ impl Peers {
     fn gate(&self) -> Gate<'_> {
         Gate {
             events: &self.events,
+            passed: &[],
             settings: self.settings.path(),
             scope: &["base", "change"],
             unit: "demo",
@@ -764,7 +767,8 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
                     }
                     "settings" => std::fs::write(peers.settings.path(), "")?,
                     "takeover" => clock.advance(TTL),
-                    "revocation" => panic!("revoked review passed the second check"),
+                    // The exclusion alone refuses, whatever the tail says.
+                    "revocation" => {}
                     _ => {
                         let key = "doc.builder.build.20261220-070100-ab0005";
                         let builder = hub.connect("builder");

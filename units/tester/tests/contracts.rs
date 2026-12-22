@@ -10,17 +10,76 @@ use hgl_ai_tester::{
     service::{Tester, Worker},
     store,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, path::Path};
 #[path = "support/examples.rs"]
 mod examples;
 
-async fn seed(h: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
+fn lane(root: &Path, contracts: &Path) -> Lane {
     let cfg = serde_json::from_value(
-        json!({"host":"test-a","root":root,"tree":"unused","contracts":"unused"}),
+        json!({"host":"test-a","root":root,"tree":"unused","contracts":contracts}),
     )
     .unwrap();
-    let lane = Lane::with_method(cfg, hgl_ai_tester::cap::Method::Rlimit).unwrap();
+    Lane::with_method(cfg, hgl_ai_tester::cap::Method::Rlimit).unwrap()
+}
+fn builds_by_id() -> Fixtures {
+    Fixtures::new().key_of("doc.builder.build.v2", |v| {
+        v["id"].as_str().unwrap_or("bad").into()
+    })
+}
+/// The builder's records, with one for each event that answers a role. The
+/// builder writes a build's record first, and the event only restates it.
+fn asked_builds(c: &mut Contracts) -> Fixtures {
+    let build = "doc.builder.build.v2";
+    let mut all = builds_by_id();
+    let (records, _) = c.examples(build).unwrap();
+    let ready = records
+        .iter()
+        .find(|e| e.file.ends_with("ready-worker.json"));
+    let asked = ready.unwrap().value["asked"].clone();
+    for e in &records {
+        all = all.doc(build, e.value["id"].as_str().unwrap(), e.value.clone());
+    }
+    for id in ["evt.builder.built.v1", "evt.builder.built.v2"] {
+        for e in c.examples(id).unwrap().0 {
+            let (env, body) = (&e.value["env"], &e.value["body"]);
+            // No tests follow without `test`, and no seat asked without `ask`.
+            if env["about"]["ask"].is_null() || body["test"].is_null() {
+                continue;
+            }
+            let mut doc = body.clone();
+            doc["asked"] = asked.clone();
+            let request = &mut doc["asked"]["request"];
+            request["env"]["id"] = env["about"]["ask"].clone();
+            for k in ["repo", "issue", "head"] {
+                match &env["about"][k] {
+                    Value::Null => drop(request["env"]["about"].as_object_mut().unwrap().remove(k)),
+                    v => request["env"]["about"][k] = v.clone(),
+                }
+            }
+            if body["notify_parts"].is_null() {
+                let stamp = request["env"].as_object_mut().unwrap();
+                stamp.remove("seat_parts");
+                stamp.insert("seat".into(), body["notify"].clone());
+            } else {
+                request["env"]["seat_parts"] = body["notify_parts"].clone();
+            }
+            for k in [
+                "id", "repo", "head", "purpose", "unit", "platform", "arch", "test",
+            ] {
+                request["body"][k] = body[k].clone();
+            }
+            request["body"]["issue"] = env["about"]["issue"].clone();
+            if !body["for"].is_null() {
+                request["body"]["for"] = body["for"].clone();
+            }
+            all = all.doc(build, body["id"].as_str().unwrap(), doc);
+        }
+    }
+    all
+}
+async fn seed(h: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
+    let lane = lane(root, &c.roots()[0]);
     let (docs, _) = c.examples("doc.tester.run.v1").unwrap();
     let gate = docs
         .iter()
@@ -62,17 +121,36 @@ async fn service() {
     contract::service_with(
         &e.roots(),
         &e.manifest(),
-        |p| {
-            p.fixtures = Fixtures::new().key_of("doc.builder.build.v2", |v| {
-                v["id"].as_str().unwrap_or("bad").into()
-            });
-        },
+        |p| p.fixtures = asked_builds(&mut p.contracts),
         |hub| async move {
             let contracts = Contracts::open(&roots).unwrap();
             let worker = seed(hub.as_ref(), root, &contracts).await;
             Tester::service(hub)
                 .start(Tester::new(contracts, worker))
                 .await
+        },
+    )
+    .await
+    .assert_clean();
+}
+/// The builder's documents reach a run through one reader, whichever way they
+/// are found.
+#[tokio::test(start_paused = true)]
+async fn build_documents() {
+    let e = examples::Examples::new();
+    let dir = tempfile::tempdir().unwrap();
+    let lane = std::sync::Arc::new(lane(dir.path(), &e.roots()[0]));
+    contract::documents_with(
+        &e.roots(),
+        &e.manifest(),
+        |p| p.fixtures = builds_by_id(),
+        |hub, name| {
+            let lane = lane.clone();
+            async move {
+                let doc = hub.doc_get(&name).await.unwrap().unwrap();
+                lane.check_build(&name, &doc.value)
+                    .map_err(|e| e.to_string())
+            }
         },
     )
     .await

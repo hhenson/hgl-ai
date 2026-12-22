@@ -242,6 +242,10 @@ impl Remote {
     fn set(&self, name: &str, text: &str) {
         fs::write(self.root.join(name), text).unwrap();
     }
+    fn has(&self, name: &str) -> bool {
+        self.root.join(name).exists()
+    }
+
     fn unset(&self, name: &str) {
         fs::remove_file(self.root.join(name)).unwrap();
     }
@@ -456,6 +460,28 @@ fn a_recorded_command_over_its_time_limit_is_ended() {
     assert!(!runs(&nonce));
 }
 
+/// hgl-ai#3017
+#[test]
+fn a_cancel_ends_the_remote_fetch_of_main() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let src = remote.place.join("src");
+    git(&src, &["init", "--quiet", "-b", "main"]);
+    git(&src, &["remote", "add", "origin", "."]);
+    remote.block_fetch(&src);
+    let cancel = Cancel::default();
+    // A fetch that the cancel does not reach ends at `fetch_main`, with another reason.
+    let (nonce, fetched) = remote.during(
+        || ssh.fetch_main(src.to_str().unwrap(), "demo", &cancel),
+        |_, _| cancel.cancel(),
+    );
+    let stopped = matches!(&fetched, Err(HostError::Failed(why)) if why == "stopped");
+    assert!(stopped && !runs(&nonce), "{fetched:?}");
+    // Nothing is left for the next cleanup, and the connection still serves.
+    ssh.settle(None).unwrap();
+    assert!(ssh.git(src.to_str().unwrap(), &["status"]).unwrap().ok);
+}
+
 #[test]
 fn a_newer_owner_ends_the_tracking_and_the_command() {
     let remote = Remote::new();
@@ -562,7 +588,7 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
 
     // The fetch of main outlives a failed `take`, before a workspace exists.
     remote.block_fetch(&src);
-    let take = || lane.take(&record).map(|_| ());
+    let take = || lane.take(&record, &Cancel::default()).map(|_| ());
     let (nonce, taken) = remote.during(take, |_, pid| kill_waiting_helper(pid));
     taken.unwrap_err();
     remote.set("kill-fails", "all\n");
@@ -578,10 +604,19 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
 
     // The build gets its answer at once; the checkout stays its own until the step is
     // gone, also after a restart.
-    lane.take(&record).unwrap();
+    lane.take(&record, &Cancel::default()).unwrap();
     let exec = lane.exec.clone();
     remote.set("kill-fails", "all\n");
     let (nonce, _) = remote.step(&*exec, |_, _, cancel| cancel.cancel());
+    remote.unset("make.json");
+    let why = lane
+        .take(&record, &Cancel::default())
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(why.starts_with("the checkout is not free"), "{why}");
+    // tree was not asked to move it.
+    assert!(!remote.has("make.json"));
     remote.kills();
     assert!(!lane.free(KEY, ID).unwrap());
     assert_eq!(remote.kills(), 1);
@@ -615,7 +650,7 @@ async fn a_checkout_is_cleaned_once_before_the_next_build_has_it() {
     let lane = remote.lane().await;
     lane.exec.set_owner(1, 1).unwrap();
     lane.exec.take_over(&Cancel::default()).unwrap();
-    lane.take(&build(&head)).unwrap();
+    lane.take(&build(&head), &Cancel::default()).unwrap();
     let held = remote.root.join("cleanup-hangs");
     mkfifo(&held);
     // It keeps the cleanup waiting.
@@ -740,7 +775,10 @@ fn a_start_drains_a_record_that_is_empty_or_cut_off() {
     let dir = remote.root.join("records/1.1");
     fs::create_dir_all(&dir).unwrap();
     let empty = "0123456789abcdef0123456789abcdef";
-    let cut = "f123456789abcdef0123456789abcdef";
+    // Of this run alone: the kill looks at every process of the host.
+    let cut = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+    let cut = cut.trim().replace('-', "");
+    let cut = cut.as_str();
     let record = |nonce: &str| dir.join(format!("{nonce}.json"));
     fs::write(record(empty), "").unwrap();
     fs::write(record(cut), "{\"nonce\":\"f123").unwrap();

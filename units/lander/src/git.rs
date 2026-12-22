@@ -98,6 +98,7 @@ impl GitEndpoint {
 pub struct GitWorkspace {
     dir: tempfile::TempDir,
     disable_authenticated_redirects: bool,
+    timeout: Duration,
     // The played forge assigns a distinct identity to each disposable
     // repository. Copying its refs and objects does not copy that identity.
     #[cfg(feature = "integration")]
@@ -112,6 +113,7 @@ impl GitWorkspace {
         let ws = Self {
             dir,
             disable_authenticated_redirects: false,
+            timeout: GIT_TIMEOUT,
             #[cfg(feature = "integration")]
             repository_id: hgl_ai_kit::hub::new_id(),
         };
@@ -126,6 +128,11 @@ impl GitWorkspace {
         let mut ws = Self::new().await?;
         ws.disable_authenticated_redirects = true;
         Ok(ws)
+    }
+
+    /// How long each command has from now on.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
     }
 
     pub fn path(&self) -> &Path {
@@ -337,7 +344,7 @@ impl GitWorkspace {
         args.push(&refspec);
         let mut cmd = self.base_command(Some(endpoint))?;
         cmd.env("LC_ALL", "C").args(args);
-        let out = exec_with_timeout(cmd, None, "push").await?;
+        let out = exec_with_timeout(cmd, None, "push", self.timeout).await?;
         if out.status.success() {
             Ok(PushStatus::Pushed)
         } else if out.status.code() == Some(1) && rejected(&out.stdout, &refspec) {
@@ -453,7 +460,8 @@ impl GitWorkspace {
     ) -> Result<Output> {
         let mut cmd = self.base_command(endpoint)?;
         cmd.args(args);
-        exec_with_timeout(cmd, stdin, args.first().copied().unwrap_or("command")).await
+        let name = args.first().copied().unwrap_or("command");
+        exec_with_timeout(cmd, stdin, name, self.timeout).await
     }
 
     pub(crate) async fn run_commit_tree(
@@ -471,7 +479,8 @@ impl GitWorkspace {
             .env("GIT_AUTHOR_DATE", stamp)
             .env("GIT_COMMITTER_DATE", stamp)
             .args(args);
-        let out = exec_with_timeout(cmd, Some(message.as_bytes()), "commit-tree").await?;
+        let out =
+            exec_with_timeout(cmd, Some(message.as_bytes()), "commit-tree", self.timeout).await?;
         if !out.status.success() {
             return Err(invalid("git commit-tree failed"));
         }
@@ -541,6 +550,7 @@ async fn communicate<T>(
     input: &[u8],
     wait: impl Future<Output = std::io::Result<T>>,
     subcmd: &str,
+    timeout: Duration,
 ) -> Result<T> {
     let write = async move {
         pipe.write_all(input)
@@ -551,7 +561,7 @@ async fn communicate<T>(
         wait.await
             .map_err(|_| invalid(format!("git {subcmd} failed")))
     };
-    tokio::time::timeout(GIT_TIMEOUT, async { tokio::try_join!(write, read) })
+    tokio::time::timeout(timeout, async { tokio::try_join!(write, read) })
         .await
         .map_err(|_| invalid(format!("git {subcmd} timed out")))?
         .map(|((), output)| output)
@@ -561,7 +571,7 @@ async fn communicate<T>(
 #[tokio::test(start_paused = true)]
 async fn stalled_patch_input_is_bounded_by_the_git_deadline() {
     let (pipe, _unread) = tokio::io::duplex(1);
-    let err = communicate(pipe, b"patch", async { Ok(()) }, "patch-id")
+    let err = communicate(pipe, b"patch", async { Ok(()) }, "patch-id", GIT_TIMEOUT)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("git patch-id timed out"));
@@ -574,14 +584,16 @@ fn exec_with_timeout<'a>(
     cmd: tokio::process::Command,
     stdin: Option<&'a [u8]>,
     subcmd: &'a str,
+    timeout: Duration,
 ) -> std::pin::Pin<Box<impl Future<Output = Result<Output>> + 'a>> {
-    Box::pin(exec_unboxed(cmd, stdin, subcmd))
+    Box::pin(exec_unboxed(cmd, stdin, subcmd, timeout))
 }
 
 async fn exec_unboxed(
     mut cmd: tokio::process::Command,
     stdin: Option<&[u8]>,
     subcmd: &str,
+    timeout: Duration,
 ) -> Result<Output> {
     if let Some(input) = stdin {
         cmd.stdin(Stdio::piped());
@@ -589,10 +601,10 @@ async fn exec_unboxed(
             .spawn()
             .map_err(|_| invalid(format!("could not run git {subcmd}")))?;
         let pipe = child.stdin.take().expect("stdin configured as piped");
-        communicate(pipe, input, child.wait_with_output(), subcmd).await
+        communicate(pipe, input, child.wait_with_output(), subcmd, timeout).await
     } else {
         cmd.stdin(Stdio::null());
-        tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        tokio::time::timeout(timeout, cmd.output())
             .await
             .map_err(|_| invalid(format!("git {subcmd} timed out")))?
             .map_err(|_| invalid(format!("could not run git {subcmd}")))
