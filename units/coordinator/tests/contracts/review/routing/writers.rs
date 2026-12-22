@@ -1094,6 +1094,40 @@ async fn a_slice_two_end_without_its_start_needs_its_retained_original() {
 }
 
 #[tokio::test]
+async fn a_parked_row_reads_a_signoffs_history_before_it_can_expire() {
+    for archive in [false, true] {
+        let (p, unit, ctx, m) = setup_route(19, true, true).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut before = changed(0);
+        before.env.id = "before-the-first-turn".into();
+        inject(&p, &mut before);
+        let mut end = writer(3);
+        end.body["family"] = json!("gpt");
+        inject(&p, &mut end);
+        slice_two(&p, &ctx, archive).await;
+        turn_timeline(&p, &[&end], end.place.seq).await;
+        let mut signoff = arch(0, HEAD);
+        inject(&p, &mut signoff);
+        let d = || originals::revoke("bridge.host-a", signoff.place.seq - 1);
+        for e in [&m, &signoff] {
+            assert_eq!(d().handle(&ctx, e).await, Handled::Done);
+        }
+        // The row still waits for state, so nothing is asked yet.
+        assert!(asks(&p).is_empty(), "{archive}");
+        assert!(all(&p, "note.signoff").is_empty(), "{archive}");
+        let ctx = expire(&ctx, [before.place.seq]);
+        caught_up(&p, 0).await;
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        assert_eq!(wakes(&p).len(), 1);
+        assert_eq!(d().handle(&ctx, &wakes(&p)[0]).await, Handled::Done);
+        assert_eq!(asks(&p).len(), 1, "{archive}");
+        assert!(all(&p, "note.signoff").is_empty(), "{archive}");
+        assert!(originals::unproved(&p).is_empty(), "{archive}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn an_indexed_reading_turn_cannot_become_a_writer_under_its_id() {
     for (case, valid) in [("writer", false), ("exact", true)] {
         let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;

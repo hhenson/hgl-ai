@@ -364,15 +364,6 @@ impl Dispatch {
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let (mut j, rev) = Journal::load(hub, task, None).await?;
         let mut rev = rev.context("missing task pool")?;
-        // Persist what the row waits for before this delivery is done.
-        let wait = (j.row.review.step.is_some() && !j.row.work.ended)
-            .then(|| j.row.review.writers.waiting_for())
-            .flatten();
-        crate::wake::set(hub, task, wait).await?;
-        // A parked row keeps its orders untouched until the wake.
-        if wait.is_some() || j.row.review.step.is_none() {
-            return Ok(());
-        }
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
         // would choose a different reviewer, or the PR has moved on.
@@ -390,9 +381,19 @@ impl Dispatch {
             order.sent = true;
             rev = j.save(hub, Some(rev)).await?;
         }
-        // The recovered request bounds the history its answer needs.
+        // The recovered request bounds the history its answer needs. Read it
+        // before parking, since EVT can expire those places before the wake.
         if self.prove(hub, task, &mut j).await? {
             rev = j.save(hub, Some(rev)).await?;
+        }
+        // Persist what the row waits for before this delivery is done.
+        let wait = (j.row.review.step.is_some() && !j.row.work.ended)
+            .then(|| j.row.review.writers.waiting_for())
+            .flatten();
+        crate::wake::set(hub, task, wait).await?;
+        // A parked row makes no new order until the wake.
+        if wait.is_some() || j.row.review.step.is_none() {
+            return Ok(());
         }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
