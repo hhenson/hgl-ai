@@ -54,6 +54,38 @@ pub struct Stage {
     tree: Option<Tree>,
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
+    limits: Option<Limits>,
+}
+/// Figures of the host that the owner can stage. Each command reads those in force.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// How long an adaptor's `describe` or `usage` may run. The adaptor must end its CLI itself:
+    /// a CLI outlives an adaptor that is killed first, and keeps the account's login.
+    pub adaptor_seconds: u32,
+}
+/// What a seat adaptor allows itself at most, by its own defaults: two probes of its CLI, each of
+/// 120 s, then 5 s for the CLI to go and 2 s for its output. A staged adaptor has no other
+/// settings, so a lower limit could only cut one short.
+const ADAPTOR_SECONDS_LEAST: u32 = 2 * (120 + 5 + 2);
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            adaptor_seconds: 300,
+        }
+    }
+}
+impl Limits {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.adaptor_seconds >= ADAPTOR_SECONDS_LEAST,
+            "limits.adaptor_seconds must be at least {ADAPTOR_SECONDS_LEAST}, the adaptors' own limits together"
+        );
+        Ok(())
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +120,8 @@ pub struct Settings {
     pub landing: Option<Policy>,
     #[serde(default)]
     pub logins: BTreeMap<String, Login>,
+    #[serde(default, skip_serializing_if = "Limits::is_default")]
+    pub limits: Limits,
     files: BTreeMap<String, launch::Pin>,
 }
 
@@ -555,8 +589,8 @@ impl Host {
             "invalid hub endpoint"
         );
         ensure!(
-            !s.program.is_empty() || !s.manifests.is_empty(),
-            "no reviewed programs or manifests"
+            !s.program.is_empty() || !s.manifests.is_empty() || s.limits.is_some(),
+            "no reviewed programs, manifests or limits"
         );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
@@ -589,6 +623,10 @@ impl Host {
             crate::doctor::policy_schema(self)?;
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
+        }
+        if let Some(limits) = s.limits {
+            limits.validate()?;
+            settings.limits = limits;
         }
         self.managed.destination(&self.base.join("bin"))?;
         let layout = crate::hub::contracts()?;

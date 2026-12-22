@@ -489,7 +489,7 @@ impl Owner<'_> {
             .args(["--json", "install"])
             .args(words.iter().copied())
             .secret(input)
-            .limit(limit);
+            .time_limit(Some(limit));
         let out = self.sys.run(&cmd)?;
         let what = words.join(" ");
         ensure!(!out.timed_out, "`install {what}` took too long");
@@ -775,7 +775,7 @@ impl Owner<'_> {
                 .arg(text(out)?)
                 .args(from.argv())
                 .cwd("/")
-                .limit(s.limit);
+                .time_limit(Some(s.limit));
             self.run(cmd, what).map(drop)
         };
         let private = |name: &str, bytes: &[u8]| -> Result<()> {
@@ -946,7 +946,7 @@ impl Owner<'_> {
     ) -> Result<()> {
         let restart = Cmd::new("systemctl").args(["restart", "--"]);
         self.finish(
-            restart.arg(&forge.service).limit(limit),
+            restart.arg(&forge.service).time_limit(Some(limit)),
             "restarting the forge",
         )?;
         let pid = shown_field(&self.service(&forge.service)?, "MainPID");

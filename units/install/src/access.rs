@@ -351,7 +351,7 @@ impl Request {
             .args(["--retry", &wait, "--retry-delay", "1"])
             .args(["--retry-connrefused", "--retry-max-time", &wait])
             .args(["--max-time", "30", "--output", "/dev/null", "--url", &url])
-            .limit(std::time::Duration::from_secs(self.wait + 60));
+            .time_limit(Some(std::time::Duration::from_secs(self.wait + 60)));
         ensure!(
             sys.run(&cmd)?.ok(),
             "the forge does not answer at {}",
