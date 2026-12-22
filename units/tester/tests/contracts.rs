@@ -61,20 +61,48 @@ async fn seed(h: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     }
     Worker::new(lane)
 }
+/// The builder's records of the set in the example of a rehearsal.
+async fn seed_set(h: &dyn Hub, c: &Contracts) {
+    let find = |id: &str, name: &str| {
+        let (ok, _) = c.examples(id).unwrap();
+        let found = ok.into_iter().find(|e| e.file.ends_with(name));
+        found.unwrap().value
+    };
+    let mut doc = find("doc.builder.build.v2", "gate-pass-replaced.json");
+    doc.as_object_mut().unwrap().remove("replaced");
+    let request = find("req.tester.run.v1", "rehearsal.json");
+    for u in request["body"]["set"]["units"].as_array().unwrap() {
+        let b = &u["builds"][0];
+        for (k, v) in [
+            ("id", &b["build"]),
+            ("unit", &u["unit"]),
+            ("version", &u["version"]),
+            ("platform", &b["platform"]),
+            ("arch", &b["arch"]),
+        ] {
+            doc[k] = v.clone();
+        }
+        let name = format!("doc.builder.build.{}", b["build"].as_str().unwrap());
+        h.doc_create(&name, doc.clone()).await.unwrap();
+    }
+}
 #[tokio::test(start_paused = true)]
 async fn service() {
     let e = examples::Examples::new();
     let roots = e.roots();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    let builder = std::sync::OnceLock::new();
     contract::service_with(
         &e.roots(),
         &e.manifest(),
         |p| {
             p.fixtures = builds_by_id();
+            let _ = builder.set(p.connect("builder"));
         },
-        |hub| async move {
+        |hub| async {
             let contracts = Contracts::open(&roots).unwrap();
+            seed_set(builder.get().unwrap().as_ref(), &contracts).await;
             let worker = seed(hub.as_ref(), root, &contracts).await;
             Tester::service(hub)
                 .start(Tester::new(contracts, worker))

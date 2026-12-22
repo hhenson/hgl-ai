@@ -5,6 +5,8 @@ use hgl_ai_kit::{Hub, Message, clock::utc_stamp, hub::Seat};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod rehearsal;
+
 pub fn selectors(r: &Value) -> Result<Option<Vec<String>>> {
     let ask = &r["asked"];
     let body = ask.get("event").unwrap_or(&ask["request"]["body"]);
@@ -109,6 +111,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
         // Keep the legacy request answerable during the contract transition.
         // It is never executed and cannot contribute a verdict.
         ensure!(m.env.sender == "deploy", "unsupported test kind");
+        rehearsal::check(h, lane, &body["set"]).await?;
         return Ok(
             json!({"v":1,"id":id,"kind":kind,"repo":m.env.about.as_ref().and_then(|a|a.repo.as_deref()).unwrap_or(&m.env.sender),"set":body["set"],"asked":asked,
             "host":host,"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"executor":"local",

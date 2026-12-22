@@ -11,6 +11,7 @@ mod errors;
 mod lineage;
 mod overrides;
 mod progress;
+mod rehearsals;
 mod replay;
 mod requests;
 mod unskip;
