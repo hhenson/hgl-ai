@@ -2,6 +2,27 @@ use hgl_ai_kit::{Message, Place, clock::parse_stamp};
 use hgl_ai_lander::queue::{Queue, Settlement, Withdrawal, read_document};
 use serde_json::{Value, json};
 
+#[test]
+fn release_suites_use_packed_cargo_targets_and_stable_libtest() {
+    let recipe: Value = toml::from_str(include_str!("../tests.toml")).unwrap();
+    let steps = recipe["step"].as_array().unwrap();
+    let expected = [
+        ("unit", "tests/hgl_ai_lander", &[][..]),
+        ("contracts", "tests/contracts", &["step:unit"]),
+        (
+            "integration",
+            "tests/integration",
+            &["step:contracts", "tool:git", "tool:nats-server"],
+        ),
+    ];
+    assert_eq!(steps.len(), expected.len());
+    for (step, (name, run, needs)) in steps.iter().zip(expected) {
+        assert_eq!(step["name"], name);
+        assert_eq!(step["run"], run, "{name}");
+        assert_eq!(step["needs"].as_array().cloned().unwrap_or_default(), needs);
+    }
+}
+
 fn request() -> Message {
     Message::decode(
         include_bytes!("../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator.json"),

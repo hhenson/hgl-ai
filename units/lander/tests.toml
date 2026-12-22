@@ -3,20 +3,20 @@ unit = "lander"
 
 [[step]]
 name = "unit"
-run = "tests/unit --format=json"
+run = "tests/hgl_ai_lander"
 parser = "cargo"
 time = "10m"
 
 [[step]]
 name = "contracts"
-run = "tests/contracts --format=json"
+run = "tests/contracts"
 parser = "cargo"
 needs = ["step:unit"]
 time = "10m"
 
 [[step]]
 name = "integration"
-run = "tests/integration --format=json"
+run = "tests/integration"
 parser = "cargo"
 needs = ["step:contracts", "tool:git", "tool:nats-server"]
 time = "10m"
