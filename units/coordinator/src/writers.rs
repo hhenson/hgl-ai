@@ -33,6 +33,8 @@ pub(crate) struct Writers {
 struct Legacy {
     starts: BTreeSet<String>,
     done: BTreeSet<String>,
+    #[serde(default)]
+    ends: BTreeSet<String>,
     // The newest legacy copy held for recovery.
     #[serde(default)]
     through: Option<u64>,
@@ -289,7 +291,12 @@ impl Writers {
         if self.conflict {
             return Ok(());
         }
+        // New folds record each original with its link, so a link without
+        // one came from slice 2 or is a delivery waiting for recovery.
         for (id, end) in &mut self.ends {
+            if !self.originals.events.contains_key(id) {
+                self.legacy.ends.insert(id.clone());
+            }
             if !self.originals.events.contains_key(id)
                 && let Some(m) = hub.fetch(id).await?
                 && m.place.stream == hub::EVENTS
@@ -301,8 +308,6 @@ impl Writers {
                 self.conflict |= !end.restore(&m)? || !self.originals.record(&m)?;
             }
         }
-        // New folds record each original with its link, so a link without
-        // one came from slice 2 or is a delivery waiting for recovery.
         for id in self.starts.keys() {
             if !self.originals.starts.contains_key(id) {
                 self.legacy.starts.insert(id.clone());
@@ -323,11 +328,12 @@ impl Writers {
             );
         }
         let owed = self.legacy.done.clone();
-        let legacy = !self.legacy.starts.is_empty() || !owed.is_empty();
+        let legacy =
+            !self.legacy.starts.is_empty() || !owed.is_empty() || !self.legacy.ends.is_empty();
         if legacy && self.legacy.park.is_none() {
             self.legacy.park = Some(park(hub, task, trigger.unwrap_or(0)).await?);
         }
-        if starts.is_empty() && owed.is_empty() {
+        if starts.is_empty() && !legacy {
             return Ok(());
         }
         let mut first = self.first_worker.clone();

@@ -1033,13 +1033,27 @@ async fn slice_two_rows_judge_early_deliveries_only_with_the_timeline() {
 
 #[tokio::test]
 async fn a_slice_two_end_without_its_start_needs_its_retained_original() {
-    for (case, available) in [
-        ("direct", true),
-        ("direct", false),
-        ("envelope", true),
-        ("envelope", false),
+    for (case, available, want) in [
+        ("direct", true, Ok(())),
+        ("direct", false, Err("unverified retained writer evidence")),
+        ("envelope", true, Err("conflicting turn evidence")),
+        (
+            "envelope",
+            false,
+            Err("unverified retained writer evidence"),
+        ),
+        // Slice 2 refused a later end under the same ID. State has no row
+        // for it.
+        ("repeated", true, Ok(())),
+        ("duration", true, Err("conflicting turn evidence")),
+        (
+            "duration-expired",
+            true,
+            Err("retained writer history unavailable"),
+        ),
     ] {
         for archive in [false, true] {
+            let name = format!("{case} {available} {archive}");
             let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
             let answering = p.answer_requests(&unit).await;
             let mut turns = pin_handoff("direct", false);
@@ -1048,22 +1062,32 @@ async fn a_slice_two_end_without_its_start_needs_its_retained_original() {
                 play(&ctx, m).await;
             }
             slice_two(&p, &ctx, archive).await;
-            let mut retained = pin_handoff(case, false);
+            let mut retained = pin_handoff(if case == "envelope" { case } else { "direct" }, false);
             retained.remove(0);
             for (i, m) in retained.iter_mut().enumerate() {
                 if available || i > 0 {
                     inject(&p, m);
                 }
             }
+            let mut lost = None;
+            if case == "repeated" || case.starts_with("duration") {
+                let mut copy = retained[0].clone();
+                if case != "repeated" {
+                    copy.body["duration_ms"] = json!(1234);
+                }
+                inject(&p, &mut copy);
+                lost = (case == "duration-expired").then_some(copy.place.seq);
+            }
+            let ctx = expire(&ctx, lost);
+            let rows: Vec<_> = retained[usize::from(!available)..].iter().collect();
+            turn_timeline(&p, &rows, 30).await;
             play(&ctx, &ready(30, HEAD, Some(40))).await;
-            let valid = case == "direct" && available;
-            let choice = one(&ctx).await.choice;
-            assert_eq!(
-                choice.is_ok(),
-                valid,
-                "{case} {available} {archive}: {choice:?}"
-            );
-            assert_eq!(asks(&p).len(), usize::from(valid), "{case} {available}");
+            assert!(asks(&p).is_empty(), "{name}");
+            caught_up(&p, 30).await;
+            wake(&p, &ctx).await;
+            let choice = one(&ctx).await.choice.map(|_| ());
+            assert_eq!(choice, want.map_err(String::from), "{name}");
+            assert_eq!(asks(&p).len(), usize::from(want.is_ok()), "{name}");
             assert!(answering.findings().is_empty());
         }
     }

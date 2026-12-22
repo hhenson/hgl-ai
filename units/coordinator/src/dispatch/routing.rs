@@ -364,9 +364,6 @@ impl Dispatch {
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let (mut j, rev) = Journal::load(hub, task, None).await?;
         let mut rev = rev.context("missing task pool")?;
-        if self.prove(hub, task, &mut j).await? {
-            rev = j.save(hub, Some(rev)).await?;
-        }
         // Persist what the row waits for before this delivery is done.
         let wait = (j.row.review.step.is_some() && !j.row.work.ended)
             .then(|| j.row.review.writers.waiting_for())
@@ -391,6 +388,10 @@ impl Dispatch {
                 .proofs
                 .sent(seq, order.trigger, &order.intent.head, order.visit, w, b);
             order.sent = true;
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        // The recovered request bounds the history its answer needs.
+        if self.prove(hub, task, &mut j).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;

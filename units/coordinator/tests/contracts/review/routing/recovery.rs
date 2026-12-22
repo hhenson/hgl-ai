@@ -264,18 +264,19 @@ async fn only_a_change_to_the_current_binding_invalidates_corroborated_effort() 
     }
 }
 
+// The review NOTE is stored, but its acknowledgement never comes back.
+struct LostReviewAck;
+#[async_trait::async_trait]
+impl Notes for LostReviewAck {
+    async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+        assert_eq!(note.kind, "note.review");
+        Inbox.send(hub, seat, note).await?;
+        anyhow::bail!("lost review acknowledgement")
+    }
+}
+
 #[tokio::test]
 async fn a_delivered_review_survives_supersession_before_the_pool_save() {
-    struct LostReviewAck;
-    #[async_trait::async_trait]
-    impl Notes for LostReviewAck {
-        async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
-            assert_eq!(note.kind, "note.review");
-            Inbox.send(hub, seat, note).await?;
-            anyhow::bail!("lost review acknowledgement")
-        }
-    }
-
     let (p, unit, ctx, m) = setup_route(19, true, false).await;
     let answering = p.answer_requests(&unit).await;
     let d = Dispatch {
@@ -295,6 +296,37 @@ async fn a_delivered_review_survives_supersession_before_the_pool_save() {
     revise(&p, "rules", "doc.rules.rules", |r| r["review"] = policy(19)).await;
     play(&ctx, &changed(11)).await;
     play(&ctx, &m).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_review_ack_still_bounds_the_history_its_answer_needs() {
+    let (p, unit, ctx, mut m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    inject(&p, &mut m);
+    let d = Dispatch {
+        notes: Arc::new(LostReviewAck),
+        ..service()
+    };
+    assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    let order = &pool.unwrap().value["row"]["routing"]["review"];
+    assert_eq!(order["sent"], false);
+    // The cutoff falls between the request and its answer. EVT still holds
+    // that window, and has lost everything before the request.
+    let mut cutoff = changed(0);
+    cutoff.env.id = "cutoff".into();
+    inject(&p, &mut cutoff);
+    let mut answer = receipt(&asks(&p)[0], 41, NEON, "clean");
+    inject(&p, &mut answer);
+    let ctx = expire(&ctx, 1..m.place.seq);
+    let d = originals::revoke("bridge.host-b", cutoff.place.seq);
+    // The answer is the first event to reach the saved order.
+    assert_eq!(d.handle(&ctx, &answer).await, Handled::Done);
+    assert!(originals::unproved(&p).is_empty());
     assert_eq!(asks(&p).len(), 2);
     assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);
     assert!(answering.findings().is_empty());

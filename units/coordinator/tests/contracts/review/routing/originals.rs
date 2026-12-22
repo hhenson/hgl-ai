@@ -191,7 +191,7 @@ async fn carried_families_belong_to_the_first_worker_binding_even_when_main_reac
     }
 }
 
-fn revoke(sender: &str, through: u64) -> Dispatch {
+pub(super) fn revoke(sender: &str, through: u64) -> Dispatch {
     let mut d = service();
     d.landing = serde_json::from_value(json!({
         "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[],
@@ -202,7 +202,7 @@ fn revoke(sender: &str, through: u64) -> Dispatch {
     d
 }
 
-fn unproved(p: &Player) -> Vec<Message> {
+pub(super) fn unproved(p: &Player) -> Vec<Message> {
     let mut found = all(p, "evt.coordinator.decision");
     found.retain(|m| m.body["rule"] == "proof-history");
     found
