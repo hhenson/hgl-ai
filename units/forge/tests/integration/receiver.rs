@@ -44,13 +44,15 @@ fn write(path: &Path, text: &str, mode: u32) {
 
 const RULES: &str = "doc.rules.rules";
 const BUILD: &str = "doc.builder.build.20261222-120000-ab0001";
-/// The receiver's own identity. Its contract file is a change of its own.
+/// The receiver's own identity, for a tree without its contract file.
 const RIGHTS: &str = "unit = \"receiver\"\nidentity = \"receiver\"\n";
 
 async fn start_hub() -> LaidOut {
     let made: &[(String, String)] = include!(concat!(env!("OUT_DIR"), "/layout.rs"));
     let mut files = made.to_vec();
-    files.push(("receiver/hub.toml".into(), RIGHTS.into()));
+    if !files.iter().any(|(name, _)| name == "receiver/hub.toml") {
+        files.push(("receiver/hub.toml".into(), RIGHTS.into()));
+    }
     let layout = Layout::from_files(&files).unwrap();
     let hub = LaidOut::start(
         &layout,
