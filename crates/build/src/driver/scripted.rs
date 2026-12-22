@@ -1626,6 +1626,64 @@ fn a_waiting_step_shows_what_holds_it_until_it_starts() {
     assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
 }
 
+/// hgl-ai#3066 (owner, 22 December 2026): "critical so we can fix manually when
+/// something is not working as expected". A file that cannot be used changes nothing;
+/// the next good one starts the waiting step in the same process.
+#[test]
+fn a_step_held_by_a_figure_starts_once_the_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    let write = |backfill, growth| {
+        let mut cfg = hgl_ai_config::Config::new("lab1");
+        cfg.builder.step_memory_gib = Some(12);
+        cfg.builder.step_reserve_gib = Some(0);
+        cfg.builder.step_backfill_seconds = Some(backfill);
+        let text = toml::to_string(&cfg).unwrap();
+        let text = text.replace(
+            "[builder]",
+            &format!("[builder]\nstep_growth_percent = {growth}"),
+        );
+        std::fs::write(&file, text).unwrap();
+    };
+    write(120, 25);
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let time = host.script_clock();
+    host.follow(&file);
+    let peer = host.build().client(|| {});
+    let running = peer.take(6 << 30, false).unwrap();
+    assert!(peer.take(8 << 30, true).is_none());
+    time(120);
+    // It fits beside the running step, but the older request holds it back.
+    let build = pooled_build(&host, &[("held", 4, None)]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let mut seen = Vec::new();
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        let Some(wait) = &s.admission else { return };
+        assert_eq!(wait.reason, hgl_ai_proto::build::AdmissionBlock::Backfill);
+        seen.push(wait.figures.clone().unwrap());
+        match seen.len() {
+            1 => write(0, 101),
+            _ => write(0, 25),
+        }
+    });
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].contains("step_backfill_seconds=120 "), "{seen:?}");
+    assert!(seen[1].contains("step_backfill_seconds=120 "), "{seen:?}");
+    let why = "builder.step_growth_percent must be from 0 to 100";
+    assert!(
+        seen[1].contains("configuration file refused ") && seen[1].contains(why),
+        "{seen:?}"
+    );
+    let now = host.figures();
+    assert!(
+        now.contains("step_backfill_seconds=0 ") && now.contains("(changed "),
+        "{now}"
+    );
+    assert!(!now.contains("refused"), "{now}");
+    drop(running);
+}
+
 #[test]
 fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;

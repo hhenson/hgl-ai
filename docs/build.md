@@ -761,8 +761,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     (default 24 GiB). On macOS the pool is at most physical memory less
     `step_reserve_gib` (default an eighth of it), so a build-only Mac can set a
     small reserve. Before launch the builder reserves the larger of
-    the job count times `memory_per_job_mib` and the highest of the last ten
-    passing peaks for this repository and step on the lane plus
+    the job count times `memory_per_job_mib` and the highest of the last
+    `step_peak_runs` (default 10) passing peaks for this repository and step on the lane plus
     `step_peak_margin_percent` (default 10%). The history term stops at the
     enforced step cap. On Linux the lane's builder processes on a host share
     these peaks in `.peaks`, beside the pool's ledger, so a running builder uses
@@ -774,15 +774,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     up to the whole reservation, since a step past one peak can reach another
     while a competing grant runs or a retry relaunches. On Linux the pool and
     `MemAvailable` each hold back `step_growth_percent` (0 to 100, default 25,
-    rounded up) of that growth summed over the running steps, and at least the
-    largest growth of one step (hgl-ai#3066). An RSS rise seen since the
+    rounded up) of that growth summed over the running steps, and at least
+    `step_growth_largest_percent` (default 100) of the largest growth of one
+    step (hgl-ai#3066). An RSS rise seen since the
     `MemAvailable` sample is already in use and counts whole. Peaks are short and rarely
     coincide: on a full builder the steps together grew by 8% of the sum at the
-    median and 21% at p90. 100 holds all of it, 0 only the largest. The builder
-    logs the value at startup and `builder list` shows it. A changed value applies at the next builder
-    handover (`hgl-ai builder handover`), which cuts no running build. A
-    step without both RSS reads around the `MemAvailable` sample (no slice
-    yet, or a failed read) gets no RSS credit and no peak discount: both pay
+    median and 21% at p90. 100 holds all of it, 0 only the largest. Every figure here is a
+    setting that the running builder reads again
+    ([Admission figures](#admission-figures)). A step without both RSS reads
+    around the `MemAvailable` sample (no slice yet, or a failed read) gets no RSS credit and no peak discount: both pay
     the larger of its reservation, the most it was seen to hold and any read
     that succeeded, which also counts toward that most. Admission
     reads local and peer RSS before and after `MemAvailable`.
@@ -1475,6 +1475,43 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   is one commit and one identity. The builder sweep removes records and results 48 hours
   after their last write, except a record whose leader may still run. BUILD-15's
   limitation on a shared builder credential applies to these records too.
+
+### Admission figures
+
+Every figure of the step pool's admission rules is a setting under `[builder]`, a whole
+number or `"off"`, which is 0 (hgl-ai#3066). All need `step_memory_gib`.
+
+| Setting | Default | Range | What it sets | 0 or `"off"` |
+| --- | --- | --- | --- | --- |
+| `step_memory_gib` | unset: no pool | from 1 | Pool size, at most physical memory less the reserve | refused |
+| `step_reserve_gib` | Linux 24, macOS an eighth of memory | from 0 | Memory kept for the host | no reserve |
+| `step_peak_margin_percent` | 10 | 0-1000 | Headroom over a step's highest recent peak | none |
+| `step_peak_runs` | 10 | 0-50 | Newest passing runs whose peaks count | peaks unused: a step asks its cap |
+| `step_backfill_seconds` | 120 | 0-86400 | Wait before a request blocks later steps | it never blocks one that fits |
+| `step_growth_percent` | 25 | 0-100 | Share of the summed expected growth held back | only the next row counts |
+| `step_growth_largest_percent` | 100 | 0-100 | Least held back, as a share of the largest growth of one step | only the row above counts |
+| `step_min_jobs` | 2 | 0-1024 | Fewest jobs of a step whose recipe has no `min_jobs` | one job |
+| `step_sdk_jobs` | 4 | 0-1024 | Most jobs of an SDK preparation | the build's share of the cores |
+| `step_max_parallel` | 8 | 0-1024 | Most steps of one build at a time | no limit |
+| `step_cpu_sample_ms` | Linux 2000, macOS 1000 | 100-60000 | Shortest interval of the average idle-core reading | refused |
+| `step_cpu_burst_ms` | 250 | 10-60000 | Dispatches this close share one idle-core reading | refused |
+| `step_poll_ms` | 1000 | 100-60000 | How often a waiting build looks again | refused |
+| `step_reprobe_heartbeats` | 32 | 0-1024 | macOS: longest wait between probes of a serial pool | no probe |
+
+- The running builder checks the configuration file it was started with at each admission
+  check and each heartbeat (30 s). A changed figure applies to waiting steps at once, with
+  no restart or handover. Running steps keep what they were granted. During a handover each
+  builder reads its own file.
+- A pool made smaller than a waiting step's request ends that step `not-run`, as at start.
+- Only these settings are read again. The rest of the file, and adding or removing the
+  pool, needs a handover.
+- Each changed figure is one log line with the old and the new value.
+- A file that does not load, or a value out of range, changes nothing: the last good
+  figures stay. The log and `builder list` say so until the file is usable.
+- `builder list` and the `figures:` line under a waiting build's `waiting:` line in
+  `build status` show the figures in force and when they last changed.
+- An older `hgl-ai` refuses a file with a setting it does not know. Add a new one only when
+  every `hgl-ai` that reads the file has it.
 
 ## 2a. Proxy builders
 

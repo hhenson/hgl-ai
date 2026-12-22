@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::figures::{Figures, figure};
 use hgl_ai_proto::build::{Platform, RestartWindow, builder_inbox};
 use hgl_ai_proto::timer::Cron;
 use serde::{Deserialize, Serialize};
@@ -31,18 +32,59 @@ pub struct Builder {
     pub step_memory_gib: Option<u32>,
     /// Leave this much memory for the host: of MemAvailable on Linux (default
     /// 24 GiB), of physical memory on macOS (default an eighth of it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub step_reserve_gib: Option<u32>,
-    /// Headroom above the largest of the last ten passing step peaks (default 10%).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Headroom above the largest recent passing peak of a step (default 10%).
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub step_peak_margin_percent: Option<u32>,
     /// After this wait, newer requests stop passing a blocked step (default 120 s).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 0: they always may.
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub step_backfill_seconds: Option<u32>,
     /// Share of the running steps' summed growth held back on Linux, 0 to 100
-    /// (default 25), and at least the largest growth of one step. 100 holds all.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// (default 25). 100 holds all.
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub step_growth_percent: Option<u32>,
+    /// The newest passing runs whose peaks count (default 10). 0: ask the step's cap.
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_peak_runs: Option<u32>,
+    /// Hold back at least this share of the largest growth of one step (default 100).
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_growth_largest_percent: Option<u32>,
+    /// The fewest jobs of a step whose recipe names none (default 2).
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_min_jobs: Option<u32>,
+    /// The most jobs of an SDK preparation (default 4). 0: the build's share of the cores.
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_sdk_jobs: Option<u32>,
+    /// The most steps of one build at a time (default 8). 0: no limit.
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_max_parallel: Option<u32>,
+    /// The shortest interval of the average idle-core reading (default 2000, macOS 1000).
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_cpu_sample_ms: Option<u32>,
+    /// Dispatches this close share one idle-core reading (default 250).
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_cpu_burst_ms: Option<u32>,
+    /// How often a waiting build looks again (default 1000).
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_poll_ms: Option<u32>,
+    /// macOS: the longest wait between two probes of a serial pool (default 32). 0: none.
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_reprobe_heartbeats: Option<u32>,
     /// Accepted for older deployments. Recipes now declare safety per step.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parallel_revisions: BTreeMap<String, u64>,
@@ -119,6 +161,15 @@ impl Default for Builder {
             step_peak_margin_percent: None,
             step_backfill_seconds: None,
             step_growth_percent: None,
+            step_peak_runs: None,
+            step_growth_largest_percent: None,
+            step_min_jobs: None,
+            step_sdk_jobs: None,
+            step_max_parallel: None,
+            step_cpu_sample_ms: None,
+            step_cpu_burst_ms: None,
+            step_poll_ms: None,
+            step_reprobe_heartbeats: None,
             parallel_revisions: BTreeMap::new(),
             worktree: false,
             snapshot_dir: None,
@@ -495,19 +546,10 @@ pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
             "builder.step_memory_gib requires a positive budget on a native local lane".into(),
         );
     }
-    if (b.step_reserve_gib.is_some()
-        || b.step_peak_margin_percent.is_some()
-        || b.step_backfill_seconds.is_some()
-        || b.step_growth_percent.is_some())
-        && b.step_memory_gib.is_none()
-    {
-        return Err(
-            "step reserve, peak margin, backfill and growth require builder.step_memory_gib".into(),
-        );
+    if (b.step_reserve_gib.is_some() || Figures::any_set(b)) && b.step_memory_gib.is_none() {
+        return Err("the builder.step_* figures require builder.step_memory_gib".into());
     }
-    if b.step_growth_percent.is_some_and(|n| n > 100) {
-        return Err("builder.step_growth_percent must be from 0 to 100".into());
-    }
+    Figures::new(b)?;
     if !b.parallel_revisions.is_empty() && b.step_memory_gib.is_none() {
         return Err("builder.parallel_revisions requires builder.step_memory_gib".into());
     }
@@ -778,6 +820,22 @@ duration = "30m"
             assert_eq!(b.step_growth_percent, Some(percent));
             assert_eq!(validate(&b, "host").is_ok(), valid, "{percent}");
         }
+    }
+
+    #[test]
+    fn a_figure_is_a_number_in_its_range_or_off() {
+        let read = |s: &str| toml::from_str::<Builder>(&format!("step_memory_gib = 48\n{s}"));
+        let off = read("step_backfill_seconds = \"off\"").unwrap();
+        assert_eq!(off.step_backfill_seconds, Some(0));
+        assert!(validate(&off, "host").is_ok());
+        assert!(read("step_backfill_seconds = \"none\"").is_err());
+        assert!(read("step_backfill_seconds = -1").is_err());
+        // A sampling time has no off.
+        let poll = validate(&read("step_poll_ms = \"off\"").unwrap(), "host");
+        assert_eq!(
+            poll,
+            Err("builder.step_poll_ms must be from 100 to 60000".into())
+        );
     }
 
     #[test]

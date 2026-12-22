@@ -12,6 +12,7 @@ pub use account_paths::AccountPaths;
 pub mod artifact;
 pub mod builder;
 pub mod console;
+pub mod figures;
 pub mod fleet;
 pub mod forge;
 pub mod forge_install;

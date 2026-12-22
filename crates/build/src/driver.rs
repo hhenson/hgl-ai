@@ -19,6 +19,7 @@ mod capacity;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
 mod peaks;
+mod rules;
 mod schedule;
 mod step;
 use step::StepContext;

@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Mutex, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hgl_ai_proto::build::{AdmissionWait, BuildStatus, HOST_OOM, StepStatus, StepSummary, Summary};
 use hgl_ai_proto::utc_now_stamp;
@@ -12,9 +12,6 @@ use super::admission::{BuildAdmission, Client, Permit};
 use super::step::{Completion, StepContext};
 use crate::exec::{Cancel, HostError, StepSpec};
 
-/// How often a build waiting on a step pool shared with another builder process looks
-/// again for the bytes that process released.
-pub(super) const LEDGER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// How far a waiting step's pool figures move before its build record shows them again.
 const WAIT_REPORT_BYTES: u64 = 4 << 30;
 const WAIT_CORE_DELTA: u32 = 16;
@@ -308,7 +305,10 @@ impl<'a> Schedule<'a> {
                 Ok(None) => {
                     blocked = true;
                     if self.waiting.is_none() {
-                        self.waiting = client.blocked().map(|b| b.report(&step.name));
+                        self.waiting = client.blocked().map(|b| AdmissionWait {
+                            figures: Some(policy.host.figures()),
+                            ..b.report(&step.name)
+                        });
                     }
                 }
                 Err(HostError::Unreachable(reason)) => {
@@ -362,6 +362,7 @@ impl<'a> Schedule<'a> {
                     || new.request_bytes != old.request_bytes
                     || new.ahead_bytes != old.ahead_bytes
                     || new.unread_steps != old.unread_steps
+                    || new.figures != old.figures
                     || match (new.idle_cores, old.idle_cores) {
                         (Some(a), Some(b)) => a.abs_diff(b) >= WAIT_CORE_DELTA,
                         (a, b) => a.is_some() != b.is_some(),
@@ -499,6 +500,7 @@ pub(super) fn run(
         let _on_stop = external.hook(wake());
         let admission = ctx.opts.admission.as_ref().zip(client.as_ref());
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
+        let poll = || admission.map_or(Duration::MAX, |(policy, _)| policy.host.poll());
         let mut running = 0;
         loop {
             let width = admission.map_or(width, |(policy, _)| policy.width());
@@ -514,8 +516,8 @@ pub(super) fn run(
                         continue;
                     }
                     // Another builder process's release wakes nobody here: a shared
-                    // pool looks again each second (hgl-ai#1530).
-                    Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
+                    // pool looks again each `step_poll_ms` (hgl-ai#1530).
+                    Err(Idle::Wait) if shared => match rx.recv_timeout(poll()) {
                         Ok(event) => (None, event),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if let Some((policy, _)) = admission {
