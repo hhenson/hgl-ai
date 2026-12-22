@@ -126,8 +126,9 @@ Only the selected comparison keeps its paths. If a skipped push makes a
 supplement stale, the coordinator recovers the earlier comparison at its
 original EVT ID and place. If that event is unavailable, the review waits
 for a fresh comparison and the consumer continues.
-The coordinator publishes its candidate or wait as
-`not-acted`. `review_inputs` checks the saved facts against current rules
+The coordinator publishes a wait as `not-acted`. It publishes a candidate as
+`applied` with its `tier`, and again when the tier at the head changes: the
+forge adaptor puts the tier label on the PR by it (#3382). `review_inputs` checks the saved facts against current rules
 and orders candidates by repository priority and Ready place in EVT.
 
 A candidate needs issue and PR labels, a whole comparison, a non-draft

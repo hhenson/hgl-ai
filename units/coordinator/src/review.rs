@@ -460,10 +460,16 @@ impl History {
 
 impl ReviewDecision {
     pub(crate) fn id(&self) -> String {
-        match &self.scope {
-            Some(scope) => format!("inputs-{}-{scope}", self.trigger),
-            None => format!("inputs-{}", self.trigger),
+        let mut id = format!("inputs-{}", self.trigger);
+        if let Some(scope) = &self.scope {
+            id = format!("{id}-{scope}");
         }
+        // Not the ID of the candidate that named no tier (#3382): a saved row
+        // publishes its step again, and the same ID must have the same body.
+        if let Ok(c) = &self.choice {
+            id = format!("{id}-tier-{}", c.assessment.tier);
+        }
+        id
     }
 
     pub(crate) fn decision_event(&self) -> Draft {
@@ -473,7 +479,10 @@ impl ReviewDecision {
         }
         match &self.choice {
             Ok(c) => {
+                // Applied: the forge adaptor puts the tier on the PR.
                 body["action"] = json!("candidate");
+                body["state"] = json!("applied");
+                body["tier"] = json!(c.assessment.tier);
                 body["reason"] = json!(format!(
                     "Ready at {} and verified PR, tier {}",
                     c.ready_at, c.assessment.tier

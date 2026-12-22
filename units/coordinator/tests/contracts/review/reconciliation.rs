@@ -551,7 +551,10 @@ async fn contradictory_snapshot_after_return_requires_another_push() {
                 for stored in p.hub.stored() {
                     let m = stored.decode().unwrap();
                     if on_inputs(&m) {
-                        assert_eq!(m.body["state"], "not-acted");
+                        let candidate = m.body["action"] == "candidate";
+                        let state = if candidate { "applied" } else { "not-acted" };
+                        assert_eq!(m.body["state"], state);
+                        assert_eq!(m.body.get("tier").is_some(), candidate);
                     }
                 }
             }
