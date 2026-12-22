@@ -31,6 +31,8 @@ pub(super) struct Completion {
 struct Attempt {
     ws: Workspace,
     spec: StepSpec,
+    /// It has a workspace of its own. The shared one holds no evidence of it.
+    own: bool,
 }
 
 impl Attempt {
@@ -39,6 +41,7 @@ impl Attempt {
         Self {
             ws: ws.clone(),
             spec: spec.clone(),
+            own: false,
         }
     }
 }
@@ -174,7 +177,11 @@ impl StepContext<'_> {
                 for (_, value) in &mut spec.env {
                     *value = self.ws.rebase(&ws, value);
                 }
-                Ok(Attempt { ws, spec })
+                Ok(Attempt {
+                    ws,
+                    spec,
+                    own: true,
+                })
             }
             Err(e) => {
                 let (why, unreachable) = match e {
@@ -573,7 +580,7 @@ impl StepContext<'_> {
     fn finish(
         &self,
         step: &Step,
-        Attempt { ws, spec }: &Attempt,
+        Attempt { ws, spec, own }: &Attempt,
         mut st: StepSummary,
         cancel: &Cancel,
         versions: &mut ArtifactVersions,
@@ -632,7 +639,7 @@ impl StepContext<'_> {
         );
         let mut reports_incomplete = false;
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
-        if !step.artifacts.is_empty() {
+        if *own && !step.artifacts.is_empty() {
             let mut dest = log_dir.join("artifacts").join(&step.name);
             if self.opts.times > 1 {
                 dest.push(attempt.to_string());
@@ -1674,6 +1681,30 @@ fi
     }
 }
 
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn a_failed_setup_reports_nothing_from_the_shared_pack() {
+    use std::os::unix::fs::PermissionsExt;
+    let recipe = Recipe::parse("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='junit'\nartifacts=['report.xml']").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("pack")).unwrap();
+    let report = "<testsuite><testcase name='packed'><failure/></testcase></testsuite>";
+    std::fs::write(root.join("pack/report.xml"), report).unwrap();
+    // It cannot be copied, so no attempt gets a workspace.
+    let closed = root.join("pack/closed");
+    std::fs::write(&closed, "").unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let done = packed_completion(root.clone(), &recipe, "#!/bin/sh\n", 1, 1 << 20);
+    assert_eq!(done.summary.status, StepStatus::NotRun);
+    let reason = done.summary.reason.unwrap();
+    assert!(reason.contains("workspace"), "{reason}");
+    assert!(done.summary.artifacts.is_empty() && done.parsed.tests.is_empty());
+    // The unpacked files are only read, and nothing half made is left.
+    assert_eq!(closed.metadata().unwrap().permissions().mode() & 0o777, 0);
+    assert!(!root.join("scratch/s0.run").exists());
+}
+
 /// Two steps that run at the same time, one that builds on the first, and one
 /// whose first attempt leaves a file that would fail its retry.
 #[cfg(all(test, feature = "integration"))]
@@ -1731,10 +1762,12 @@ esac
     std::fs::write(root.join("pack/input"), "packed\n").unwrap();
     let mark = path("mark");
     // Held open here, so that neither side waits for the other to open it.
-    let _pipes = ["one", "two"].map(|name| {
+    let mut pipes = ["one", "two"].map(|name| {
         let pipe = root.join("mark").join(name);
-        let status = std::process::Command::new("mkfifo").arg(&pipe).status();
-        assert!(status.unwrap().success());
+        let mut mkfifo = std::process::Command::new("mkfifo");
+        let made =
+            crate::exec::launch::start_child(mkfifo.arg(&pipe)).and_then(|mut child| child.wait());
+        assert!(made.unwrap().success());
         std::fs::File::options()
             .read(true)
             .write(true)
@@ -1779,7 +1812,18 @@ esac
         &Default::default(),
         &opts,
         &Cancel::default(),
-        &mut |_| {},
+        // A side that never reached its script must not leave the other waiting.
+        &mut |summary| {
+            let ended = |s: &StepSummary| {
+                use StepStatus::{Fail, NotRun, Stopped};
+                matches!(s.status, Fail | NotRun | Stopped)
+            };
+            if summary.steps.iter().any(ended) {
+                for pipe in &mut pipes {
+                    std::io::Write::write_all(pipe, b"\n").unwrap();
+                }
+            }
+        },
     );
     let rows: Vec<_> = done
         .summary
