@@ -2,6 +2,7 @@
 use crate::{
     build::check_build_id,
     cap::Method,
+    config::Figures,
     driver,
     exec::{Cancel, Workspace, launch::Launcher, local::Local},
     live::Live,
@@ -9,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use hgl_ai_kit::{Answer, Draft, Hub, Reply, State};
+use hgl_ai_kit::{Answer, Draft, Hub, Reply, State, testing::player::Contracts};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,7 +21,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub(crate) mod cleanup;
@@ -32,17 +33,36 @@ pub struct Settings {
     /// Only needed to release claims and locate output from pre-#2869 runs.
     pub tree: Option<PathBuf>,
     pub contracts: PathBuf,
+    #[serde(flatten)]
+    pub figures: Figures,
+    /// Where the figures are read again. Without it they stay as they are.
+    #[serde(skip)]
+    pub host_file: Option<PathBuf>,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
     pub resources: crate::config::Builder,
+}
+/// The figures last read well, and why the host file was refused since.
+struct InForce {
+    figures: Figures,
+    refused: Option<String>,
 }
 pub struct Lane {
     pub cfg: Settings,
     pub launcher: Launcher,
     pub live: Arc<Live>,
     admission: Option<Arc<driver::admission::Host>>,
+    // Opened at the first build document. The settings name the directory.
+    contracts: Mutex<Option<Contracts>>,
+    figures: Mutex<InForce>,
 }
+
+pub const BUILDS: &str = "doc.builder.build.";
+const TESTS: &str = "artifacts/pack/tests.toml";
+/// The most one artifact reply carries.
+const CHUNK: u64 = 65536;
+const BUILD_CONTRACT: &str = "doc.builder.build.v2";
 
 pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().with_context(|| format!("missing {k}"))
@@ -66,19 +86,6 @@ pub fn task(r: &Value) -> Option<Value> {
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
-pub async fn build(h: &dyn Hub, id: &str) -> Result<Value> {
-    check_build_id(id)?;
-    let record = h
-        .doc_get(&format!("doc.builder.build.{id}"))
-        .await?
-        .context("unknown build")?
-        .value;
-    ensure!(
-        record["id"] == id && record["status"] == "pass",
-        "build did not pass"
-    );
-    Ok(record)
-}
 pub fn compatible(b: &Value) -> bool {
     b["platform"] == std::env::consts::OS && b["arch"] == std::env::consts::ARCH
 }
@@ -90,6 +97,46 @@ pub struct Prepared {
     pub meta: driver::Meta,
 }
 
+/// The size and mode of an artifact, and its bytes from `offset`, one chunk.
+async fn range(
+    h: &dyn Hub,
+    b: &Value,
+    path: &str,
+    offset: u64,
+    wait: chrono::Duration,
+) -> Result<(u64, u64, Vec<u8>)> {
+    let until = h.clock().now() + wait;
+    let bytes = format!("{offset}-{}", offset + CHUNK);
+    let body = json!({"id":b["id"],"step":path,"bytes":bytes});
+    let reply = match h
+        .request(Draft::new("req.builder.artifact", body), until)
+        .await?
+    {
+        Answer::Reply(m) => Reply::of(&m.body).context("invalid artifact reply")?.1,
+        Answer::NoAnswer { .. } => bail!("builder did not answer"),
+    };
+    ensure!(reply.state == State::Done, "artifact unavailable");
+    let v = reply.value.context("missing artifact bytes")?;
+    let size = v["size"].as_u64().context("invalid size")?;
+    let mode = v["mode"].as_u64().context("invalid mode")?;
+    let data = STANDARD.decode(field(&v, "data")?)?;
+    ensure!(
+        size.checked_sub(offset)
+            .is_some_and(|left| data.len() as u64 == left.min(CHUNK)),
+        "incomplete artifact"
+    );
+    Ok((size, mode, data))
+}
+
+/// A recipe decides nothing for a unit that it does not name. `v` is a build or a run.
+fn check_owner(recipe: &Recipe, v: &Value) -> Result<()> {
+    ensure!(
+        v["repo"] == recipe.repo && recipe.unit.as_ref().is_none_or(|u| v["unit"] == **u),
+        "test recipe belongs to another unit"
+    );
+    Ok(())
+}
+
 // req.builder.artifact is a range request, including the mode on every reply.
 // A short read, changing length or changing mode invalidates the whole run.
 async fn fetch(
@@ -98,6 +145,7 @@ async fn fetch(
     dest: &Path,
     inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
     cancel: &Cancel,
+    lane: &Lane,
 ) -> Result<()> {
     ensure!(compatible(b), "no tester on this platform");
     let initial_files = inputs.len();
@@ -127,30 +175,15 @@ async fn fetch(
             let mut hash = Sha256::new();
             loop {
                 ensure!(!cancel.is_cancelled(), "ended");
-                let body =
-                    json!({"id":b["id"],"step":path,"bytes":format!("{offset}-{}",offset+65536)});
-                let draft = Draft::new("req.builder.artifact", body);
-                let reply = tokio::select! {
-                    answer=h.request(draft,h.clock().now()+chrono::Duration::minutes(5))=>match answer?{
-                        Answer::Reply(m)=>Reply::of(&m.body).context("invalid artifact reply")?.1,
-                        Answer::NoAnswer{..}=>bail!("builder did not answer"),
-                    },
-                    _=stop.notified()=>bail!("ended")
+                let (size, mode, data) = tokio::select! {
+                    part = range(h, b, path, offset, lane.artifact_wait()) => part?,
+                    _ = stop.notified() => bail!("ended")
                 };
-                ensure!(reply.state == State::Done, "artifact unavailable");
-                let v = reply.value.context("missing artifact bytes")?;
-                let size = v["size"].as_u64().context("invalid size")?;
-                let mode = v["mode"].as_u64().context("invalid mode")?;
                 ensure!(
                     size <= bytes_left
                         && mode <= 0o777
                         && *expected.get_or_insert((size, mode)) == (size, mode),
                     "inconsistent or oversized artifact"
-                );
-                let data = STANDARD.decode(field(&v, "data")?)?;
-                ensure!(
-                    data.len() as u64 == (size - offset).min(65536),
-                    "incomplete artifact"
                 );
                 file.write_all(&data)?;
                 hash.update(&data);
@@ -174,6 +207,8 @@ impl Lane {
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
+        cfg.figures.check().map_err(anyhow::Error::msg)?;
+        tracing::info!(figures = %cfg.figures, "settings in force");
         fs::create_dir_all(&cfg.root)?;
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
@@ -193,9 +228,154 @@ impl Lane {
         Ok(Self {
             live: Live::new(&logs),
             launcher: Launcher::recorded(records, method),
+            figures: Mutex::new(InForce {
+                figures: cfg.figures.clone(),
+                refused: None,
+            }),
             cfg,
             admission,
+            contracts: Mutex::default(),
         })
+    }
+    /// The figures in force. A host file that cannot be read, or that has a
+    /// figure out of its range, leaves the last good ones.
+    pub fn figures(&self) -> Figures {
+        let mut now = self.figures.lock().unwrap();
+        let Some(path) = &self.cfg.host_file else {
+            return now.figures.clone();
+        };
+        // All settings, so that a file cut short does not pass for defaults.
+        use hgl_ai_kit::settings::{ConfigError, load_from};
+        let read = load_from::<Settings>(path, "tester")
+            .map_err(|e| match e {
+                // The parser goes on to quote the line, whatever it holds.
+                ConfigError::Parse { source, .. } => {
+                    let text = source.to_string();
+                    text.lines().next().unwrap_or_default().to_owned()
+                }
+                e => e.to_string(),
+            })
+            .and_then(|s| s.figures.check().map(|()| s.figures));
+        match read {
+            Ok(figures) => {
+                if figures != now.figures {
+                    tracing::info!(from = %now.figures, to = %figures, "settings changed");
+                    now.figures = figures;
+                }
+                now.refused = None;
+            }
+            Err(e) => {
+                let e = crate::redact::single_line(&e, crate::client::summary::HUB_MESSAGE);
+                if now.refused.as_ref() != Some(&e) {
+                    tracing::warn!(why = %e, in_force = %now.figures, "settings refused");
+                    now.refused = Some(e);
+                }
+            }
+        }
+        now.figures.clone()
+    }
+    /// The figures in force, for those who ask the running service.
+    pub fn figures_check(&self) -> hgl_ai_kit::Check {
+        let figures = self.figures().to_string();
+        match self.figures.lock().unwrap().refused {
+            None => hgl_ai_kit::Check::ok("figures", figures),
+            Some(_) => hgl_ai_kit::Check::warn(
+                "figures",
+                format!("{figures}: the last good ones, the host file is refused"),
+                "correct [tester] in the host file, the tester's log says why",
+            ),
+        }
+    }
+    fn artifact_wait(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
+    }
+    /// What the builder's contract has against `record`. An error is this
+    /// host's own fault and says nothing about the document.
+    fn build_errors(&self, record: &Value) -> Result<Vec<String>> {
+        let mut contracts = self.contracts.lock().unwrap();
+        if let Some(open) = &mut *contracts {
+            let errors = open.check(BUILD_CONTRACT, record);
+            if errors.is_empty() {
+                return Ok(errors);
+            }
+            // The files can be gone since they were opened, and a reader
+            // reports that as an error of the document. Open them again.
+            *contracts = None;
+        }
+        let open = || {
+            let mut open = Contracts::open(std::slice::from_ref(&self.cfg.contracts))?;
+            let schema = open
+                .schema(BUILD_CONTRACT)
+                .ok_or(format!("no contract {BUILD_CONTRACT}"))?
+                .to_owned();
+            // Also every schema that it refers to.
+            match open.schemas.check_words(&schema) {
+                problems if problems.is_empty() => Ok(open),
+                problems => Err(problems.join(", ")),
+            }
+        };
+        let mut open = open().map_err(|e: String| {
+            let why = crate::redact::single_line(&e, 200);
+            anyhow::anyhow!("cannot check build documents: {why}")
+        })?;
+        let errors = open.check(BUILD_CONTRACT, record);
+        *contracts = Some(open);
+        Ok(errors)
+    }
+    /// Another unit wrote this document. Nothing in it selects, names or
+    /// judges a run until the whole of it fits the builder's contract. The
+    /// answer is what is wrong with it. An error is as in `build_errors`.
+    pub fn judge_build(&self, name: &str, record: &Value) -> Result<Option<String>> {
+        let errors = self.build_errors(record)?;
+        if !errors.is_empty() {
+            let why = crate::redact::single_line(&errors.join(", "), 200);
+            return Ok(Some(format!("invalid build document: {why}")));
+        }
+        let named = || {
+            let id = field(record, "id")?;
+            check_build_id(id)?;
+            ensure!(
+                name.strip_prefix(BUILDS) == Some(id),
+                "build document names another build"
+            );
+            Ok(())
+        };
+        Ok(named().err().map(|e| e.to_string()))
+    }
+    pub fn check_build(&self, name: &str, record: &Value) -> Result<()> {
+        match self.judge_build(name, record)? {
+            None => Ok(()),
+            Some(why) => bail!(why),
+        }
+    }
+    /// A build's own test recipe alone, without the pack around it.
+    pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
+        let mut text = Vec::new();
+        let mut expected = None;
+        loop {
+            let at = text.len() as u64;
+            let (size, _, data) = range(h, b, TESTS, at, self.artifact_wait()).await?;
+            ensure!(
+                size <= crate::recipe::MAX_BYTES && *expected.get_or_insert(size) == size,
+                "inconsistent or oversized tests.toml"
+            );
+            text.extend(data);
+            if text.len() as u64 == size {
+                let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
+                check_owner(&recipe, b)?;
+                return Ok(recipe);
+            }
+        }
+    }
+    pub async fn build(&self, h: &dyn Hub, id: &str) -> Result<Value> {
+        check_build_id(id)?;
+        let doc = h
+            .doc_get(&format!("{BUILDS}{id}"))
+            .await?
+            .context("unknown build")?;
+        self.check_build(&doc.name, &doc.value)?;
+        ensure!(doc.value["status"] == "pass", "build did not pass");
+        Ok(doc.value)
     }
     fn task_root(&self, t: &Value) -> Result<PathBuf> {
         let repo = field(t, "repo")?;
@@ -420,7 +600,7 @@ impl Lane {
         cancel: &Cancel,
     ) -> Result<Prepared> {
         let id = field(r, "id")?;
-        let b = build(h, field(r, "build")?).await?;
+        let b = self.build(h, field(r, "build")?).await?;
         ensure!(
             b["unit"] == r["unit"]
                 && b["repo"] == r["repo"]
@@ -431,21 +611,21 @@ impl Lane {
         );
         let root = dir.join("work");
         let mut inputs = BTreeMap::new();
-        fetch(h, &b, &root, &mut inputs, cancel).await?;
+        fetch(h, &b, &root, &mut inputs, cancel, self).await?;
         let pack = root.join("artifacts/pack");
         let mut env = vec![
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
             ("HGL_AI_RUN_ID".into(), id.into()),
         ];
         if let Some(other) = r["for"].as_str() {
-            let source = build(h, other).await?;
+            let source = self.build(h, other).await?;
             ensure!(
                 source["unit"] == r["unit"] && source["repo"] == r["repo"],
                 "wrong artifact under test"
             );
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
-            fetch(h, &source, &under, &mut inputs, cancel).await?;
+            fetch(h, &source, &under, &mut inputs, cancel, self).await?;
             env.push((
                 "HGL_AI_UNDER_TEST".into(),
                 under.join("artifacts").display().to_string(),
@@ -474,10 +654,7 @@ impl Lane {
         let text =
             fs::read_to_string(pack.join("tests.toml")).context("missing packed tests.toml")?;
         let mut recipe = Recipe::parse(&text)?;
-        ensure!(
-            recipe.repo == r["repo"] && recipe.unit.as_ref().is_none_or(|u| u == &r["unit"]),
-            "test recipe belongs to another unit"
-        );
+        check_owner(&recipe, r)?;
         let only = crate::plan::selectors(r)?;
         if let Some(names) = &only {
             for name in names {
