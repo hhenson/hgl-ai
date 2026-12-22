@@ -846,17 +846,7 @@ impl Proof<'_> {
             }
             ensure!(d["status"] == "pass", "{kind} {current} did not pass");
             ensure!(
-                d["dirty"] != true
-                    && d["worktree"] != true
-                    && d["steps"].as_array().is_some_and(|rows| {
-                        d["total_steps"]
-                            .as_u64()
-                            .is_none_or(|n| n == rows.len() as u64)
-                            && rows.iter().all(|row| {
-                                row["changed_paths"].is_null()
-                                    && matches!(string(&row["status"]), "pass" | "skipped")
-                            })
-                    }),
+                d["dirty"] != true && d["worktree"] != true && complete(&d),
                 "incomplete work at {current}"
             );
             if kind == "tester" {
@@ -882,6 +872,12 @@ impl Proof<'_> {
             };
             chain.push((current.clone(), key));
             let from = d["reused"]["from"].as_str().map(str::to_owned);
+            // The builder also marks a restatement whose task ended. Only
+            // the maker's record says that the files themselves are gone.
+            ensure!(
+                from.is_some() || d["removed"] != true,
+                "removed {kind} {current}"
+            );
             if let Some(initial) = &first {
                 ensure!(
                     [
@@ -1507,6 +1503,38 @@ impl Proof<'_> {
         }
         Ok(digest((&build.chain, run.chain, sides)))
     }
+}
+
+// The builder's words for a step its landed recipe leaves out on a target.
+// The step has no other mark (units/builder/src/driver/schedule.rs).
+const LEFT_OUT: &str = "left out by the landed recipe";
+
+/// Every step of the full recipe ran whole, by the builder's own rule
+/// (`Summary::ran_full`). Only its trigger, the landed recipe or the
+/// override that the record names can leave one out.
+fn complete(d: &Value) -> bool {
+    let ran = |row: &Value| {
+        row["status"] == "pass"
+            && row["trigger_skip"].is_null()
+            && (row["selection"].is_null()
+                || matches!(string(&row["selection"]), "full" | "nightly"))
+    };
+    let left_out = |row: &Value| {
+        row["status"] == "skipped"
+            && row["selection"].is_null()
+            && (!row["trigger_skip"].is_null()
+                || row["reason"] == LEFT_OUT
+                || (row["name"].is_string() && row["name"] == d["without"]))
+    };
+    d["steps"].as_array().is_some_and(|rows| {
+        d["total_steps"]
+            .as_u64()
+            .is_none_or(|n| n == rows.len() as u64)
+            && rows.iter().any(ran)
+            && rows
+                .iter()
+                .all(|row| row["changed_paths"].is_null() && (ran(row) || left_out(row)))
+    })
 }
 
 fn check_tested_build(run: &Value, build: &Value) -> Result<()> {

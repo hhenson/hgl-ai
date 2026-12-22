@@ -18,6 +18,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/evidence.rs"]
+mod evidence;
 #[path = "roll/hand_over.rs"]
 mod hand_over;
 #[path = "roll/inputs.rs"]
@@ -2238,7 +2240,9 @@ async fn removing_the_declared_count_cannot_repair_an_incomplete_event() {
 #[tokio::test(start_paused = true)]
 async fn a_pass_requires_complete_final_steps_in_both_records() {
     for builder in [true, false] {
-        for status in ["running", "fail", "not-run", "stopped", "short", "skipped"] {
+        for status in [
+            "running", "fail", "not-run", "stopped", "short", "skipped", "left-out",
+        ] {
             let (f, running) = memory().await;
             f.seed_builder().await;
             let (mut build, mut run) = fresh_pair(&f).await;
@@ -2248,6 +2252,9 @@ async fn a_pass_requires_complete_final_steps_in_both_records() {
             doc["total_steps"] = json!(n);
             if status == "short" {
                 doc["steps"] = json!([]);
+            } else if status == "left-out" {
+                doc["steps"][n - 1]["status"] = json!("skipped");
+                doc["steps"][n - 1]["trigger_skip"] = json!("main-only");
             } else {
                 doc["steps"][n - 1]["status"] = json!(status);
             }
@@ -2256,11 +2263,11 @@ async fn a_pass_requires_complete_final_steps_in_both_records() {
             let p = f.tick().await;
             assert_eq!(
                 p.flight.is_some(),
-                status == "skipped",
+                status == "left-out",
                 "builder={builder} {status} {:?}",
                 p.blocked
             );
-            if status != "skipped" {
+            if status != "left-out" {
                 assert!(p.blocked.unwrap().contains("incomplete work"));
             }
             running.stop().await.unwrap();
