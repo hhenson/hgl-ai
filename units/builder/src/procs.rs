@@ -43,6 +43,15 @@ pub fn is_gone(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
 }
 
+/// The cgroup of a process, from the root of the unified hierarchy, with a `/` at its end.
+/// Linux only.
+pub fn cgroup(pid: u32) -> io::Result<String> {
+    let text = crate::read_limited(format!("/proc/{pid}/cgroup"), crate::SMALL_READ)?;
+    let path = text.lines().find_map(|line| line.strip_prefix("0::"));
+    let path = path.ok_or(io::ErrorKind::InvalidData)?;
+    Ok(format!("{}/", path.trim_end_matches('/')))
+}
+
 /// One process, if it exists and is visible here (a zombie included). Every field comes
 /// from one read of one process.
 pub fn get(pid: u32) -> Option<Proc> {
@@ -252,9 +261,13 @@ mod imp {
             Ok(Handle(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) }))
         }
 
-        /// The process is still there (a zombie counts), so its pid was not reused.
+        /// The process is still there (a zombie counts), so its pid was not reused. One
+        /// that this user may not signal is there too.
         pub fn still(&self, _pid: u32) -> io::Result<()> {
-            self.signal(0)
+            match self.signal(0) {
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(()),
+                sent => sent,
+            }
         }
 
         pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
