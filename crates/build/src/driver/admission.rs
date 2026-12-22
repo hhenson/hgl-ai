@@ -32,6 +32,9 @@ const REPROBE_MAX_HEARTBEATS: u32 = 32;
 #[cfg(test)]
 type Clock = Box<dyn Fn(&Host) -> Duration + Send + Sync>;
 
+/// The default `step_growth_percent` (hgl-ai#3039).
+const GROWTH_PERCENT: u32 = 50;
+
 /// Memory the host keeps outside the step pool: `step_reserve_gib` where set, so a
 /// build-only Mac can give steps nearly all of it (hgl-ai#2364); else 24 GiB on
 /// Linux and an eighth of RAM on macOS.
@@ -85,8 +88,8 @@ pub(super) struct PoolView {
     unmapped_full_hold: bool,
     /// The pool left after the charges.
     pub pool: u64,
-    /// The live sample less the running steps' expected growth: MemAvailable
-    /// less the host reserve on Linux, the pool limit elsewhere.
+    /// The live sample less the held share of the running steps' expected
+    /// growth: MemAvailable less the host reserve on Linux, the pool limit elsewhere.
     pub available: u64,
     pub cores: usize,
     /// What the sample measured: MemAvailable, and idle cores rather than a
@@ -364,6 +367,8 @@ pub(crate) struct Host {
     margin: u32,
     measures: Measures,
     backfill: Duration,
+    /// Share of a running step's remaining growth charged against MemAvailable.
+    growth_percent: u32,
     #[cfg(test)]
     clock: Option<Clock>,
     rss: fn(&str) -> Option<u64>,
@@ -455,6 +460,7 @@ impl Host {
         host.sdk_jobs = share.min(4);
         host.margin = cfg.step_peak_margin_percent.unwrap_or(10);
         host.backfill = Duration::from_secs(cfg.step_backfill_seconds.unwrap_or(120).into());
+        host.growth_percent = cfg.step_growth_percent.unwrap_or(GROWTH_PERCENT);
         if session.is_none() {
             host.state.get_mut().unwrap().peaks = Peaks::load(logs);
         }
@@ -534,6 +540,7 @@ impl Host {
                 mem_available: true,
             },
             backfill: Duration::from_secs(120),
+            growth_percent: GROWTH_PERCENT,
             #[cfg(test)]
             clock: None,
             rss: hgl_ai_cap::container::step_rss,
@@ -575,7 +582,10 @@ impl Host {
     /// The step mode `builder list` and `doctor` show, on one line.
     pub(crate) fn mode(&self) -> String {
         if self.allows_slices {
-            return "parallel steps (step slices)".into();
+            return format!(
+                "parallel steps (step slices; {}% of remaining growth held from MemAvailable)",
+                self.growth_percent
+            );
         }
         let aborts = self.aborts.load(Ordering::SeqCst);
         let aborted = match aborts {
@@ -787,7 +797,9 @@ impl Host {
             }
         })?;
         // Without step details the durable charge gets no RSS credit.
-        free.deduct(&mut pool, Hold::new(peers.unitemized, 0, None, None), 0);
+        let share = self.growth_percent;
+        let unitemized = Hold::new(peers.unitemized, 0, None, None, share);
+        free.deduct(&mut pool, unitemized, 0);
         let mut view = PoolView {
             total: self.total,
             charged: peers.unitemized,
@@ -809,7 +821,7 @@ impl Host {
                 .and_then(|s| state.reached.get(s))
                 .copied()
                 .unwrap_or(0);
-            let hold = Hold::new(r.bytes, most, first, r.rss(self.rss));
+            let hold = Hold::new(r.bytes, most, first, r.rss(self.rss), share);
             if let Some(slice) = &r.slice {
                 reached.insert(slice.clone(), most.max(hold.seen));
             }
@@ -2251,13 +2263,14 @@ mod tests {
 
     /// r5 on #2914: the peak discount must not spend the MemAvailable margin.
     /// A step that fell from 55 of its 60 to 10 can peak again while a competing
-    /// grant runs, so MemAvailable still covers its regrowth to the grant, also
-    /// while a retry relaunches on the same permit.
+    /// grant runs. At 100 percent MemAvailable covers its whole regrowth to the
+    /// grant, also while a retry relaunches on the same permit.
     #[test]
     fn a_second_peak_after_a_competing_grant_stays_above_the_floor() {
         // 90 above the floor while A holds 10: 100 for steps in all.
         let available = Arc::new(Mutex::new(90));
-        let host = measured_pool(100, available.clone());
+        let mut host = measured_pool(100, available.clone());
+        Arc::get_mut(&mut host).unwrap().growth_percent = 100;
         let (a, b, c) = (
             host.build().client(|| {}),
             host.build().client(|| {}),
@@ -2295,6 +2308,54 @@ mod tests {
         let view = c.blocked().unwrap().view.unwrap();
         assert_eq!((view.available, view.charged), (0, 5 + 40));
         drop((first, second));
+    }
+
+    /// hgl-ai#3039: MemAvailable pays the configured share of the growth, the
+    /// pool charge stays, and a step without a reading counts whole.
+    #[test]
+    fn the_growth_percent_sets_what_memavailable_holds_back() {
+        for (percent, lent) in [(None, 65), (Some(0), 90), (Some(50), 65), (Some(100), 40)] {
+            let mut host = measured_pool(100, Arc::new(Mutex::new(90)));
+            if let Some(percent) = percent {
+                Arc::get_mut(&mut host).unwrap().growth_percent = percent;
+            }
+            assert!(
+                host.mode()
+                    .contains(&format!("{}% of remaining growth", percent.unwrap_or(50)))
+            );
+            let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
+            let held = a.take(60, false).unwrap();
+            held.registration()
+                .record_start(Some("share".into()), Duration::ZERO);
+            let view = || {
+                assert!(b.take(100, false).is_none());
+                b.blocked().unwrap().view.unwrap()
+            };
+            // 10 of 60 held: 50 may still come.
+            set_resident("share", 10);
+            let seen = view();
+            assert_eq!((seen.charged, seen.available), (60, lent), "{percent:?}");
+            unread("share");
+            let seen = view();
+            assert_eq!((seen.charged, seen.available), (60, 30), "{percent:?}");
+            drop(held);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_native_pool_loads_the_growth_percent() {
+        for (set, percent) in [(None, 50), (Some(0), 0), (Some(100), 100)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = hgl_ai_config::Builder {
+                step_memory_gib: Some(1),
+                step_reserve_gib: Some(0),
+                step_growth_percent: set,
+                ..Default::default()
+            };
+            let host = Host::native(false, 1, &cfg, dir.path(), dir.path()).unwrap();
+            assert_eq!(host.growth_percent, percent);
+        }
     }
 
     /// r5 on #2914: a failed read after a good sample, on either side of the
@@ -3466,9 +3527,11 @@ mod tests {
         for h in [&a, &b] {
             RSS.store(0, Ordering::SeqCst);
             let c = h.build().client(|| {});
-            assert!(c.take(3, false).is_none());
+            // Half of the 30 it could still grow from the smaller read, not
+            // half of the 10 left after the larger.
+            assert!(c.take(18, false).is_none());
             RSS.store(0, Ordering::SeqCst);
-            assert!(c.take(2, false).is_some());
+            assert!(c.take(17, false).is_some());
         }
     }
 
