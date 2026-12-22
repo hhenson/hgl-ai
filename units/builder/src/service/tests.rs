@@ -17,7 +17,9 @@ fn record(id: &str, status: &str) -> Value {
     "started_at":"20261218T163500Z","log_dir":"","steps":[],"fingerprint":CLAIM})
 }
 fn hub() -> (MemoryHub, Bus) {
-    let (hub, _) = MemoryHub::scripted();
+    on(MemoryHub::scripted().0)
+}
+fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
     hub.rights(&toml::from_str(include_str!("../../../../contracts/builder/hub.toml")).unwrap());
     let client = Arc::new(hub.connect("builder"));
     (hub, client)
@@ -318,12 +320,17 @@ async fn a_failed_listing_of_the_landings_is_tried_again() {
     memory.grant("lane", "doc.builder.>");
     let h: Bus = Arc::new(memory.connect("lane"));
     let root = tempfile::tempdir().unwrap();
+    // Tree works, so only the refused listing needs a retry.
+    let tree = root.path().join("tree");
+    let stand_in = std::fs::canonicalize("tests/support/tree").unwrap();
+    std::os::unix::fs::symlink(stand_in, &tree).unwrap();
+    std::fs::write(root.path().join("list.json"), "[]").unwrap();
     // The retry is the only wait of 30 seconds.
     let file = root.path().join("host.toml");
     let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
     std::fs::write(&file, others).unwrap();
     let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
-        "root":root.path(),"contracts":"unused","tree":"unused","checks":"unused",
+        "root":root.path(),"contracts":"unused","tree":tree,"checks":"unused",
         "toolchain":"example"}))
     .unwrap();
     cfg.waits = crate::waits::Live::of(file);
@@ -335,7 +342,8 @@ async fn a_failed_listing_of_the_landings_is_tried_again() {
     memory.reads("lane", &["doc.builder.owner.>".into()]);
     worker.retry_landing.notify_one();
     let mut armed = async || {
-        while waits.recv().await.unwrap() != chrono::Duration::seconds(30) {}
+        let retry = async { while waits.recv().await.unwrap() != chrono::Duration::seconds(30) {} };
+        serving::soon("the retry", retry).await;
         clock.advance(chrono::Duration::seconds(30));
     };
     armed().await;

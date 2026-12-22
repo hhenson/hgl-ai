@@ -52,7 +52,9 @@ cannot write the record. A build that the former builder still accepts goes
 to the new one, woken by `doc.builder.late.<host>`. The former builder
 accepts it only once that wake is written. The same wake has the new one
 free each checkout that tree still lists for an ended build, as does every
-start.
+start. A successor on another machine cannot see such a checkout, so the
+former builder also tries again every `waits.kept_retry`. Its stop waits for
+that, except where a command may still write there.
 
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
