@@ -27,6 +27,8 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
+/// From the hand-over to a healthy answer.
+const VERIFY: Duration = Duration::from_secs(300);
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -603,22 +605,51 @@ impl Deployer<'_, '_> {
         }
     }
 
-    async fn healthy(&mut self, image: &Image) -> Option<bool> {
+    // The start of the process to verify, not of the one it replaces.
+    fn started<'p>(&self, p: &'p Plan, image: &Image) -> Option<&'p Value> {
+        let op = self.flight.op();
+        p.up.get(&op.host)?.get(&op.unit).filter(|u| {
+            u["boot"] == self.store.host.boot
+                && u["running_commit"] == image.version
+                && u["seq"]
+                    .as_u64()
+                    .is_some_and(|seq| seq > self.record.switch_seq)
+        })
+    }
+
+    // Two processes run until the drain, and either can take the request.
+    // Ask until the one that published this `up` answers. A process that
+    // restarts meanwhile publishes another.
+    async fn ask_started(&self, image: &Image, up: &Value) -> Option<(Value, Value)> {
         let op = self.flight.op();
         let h = self.proof.hub;
+        let spent = self.now().saturating_sub(self.record.since_us).max(0) as u64;
+        let budget = VERIFY.saturating_sub(Duration::from_micros(spent));
+        wait_for_evidence(
+            budget.max(Duration::from_secs(30)),
+            Duration::from_secs(2),
+            || async {
+                let (p, _) = Plan::load(h).await.ok()?;
+                let up = self.started(&p, image).unwrap_or(up);
+                let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
+                let v = ask(h, request.host(&op.host)).await.ok()?;
+                // The helper stopped the other process before a restored one
+                // is asked. So that one can be built on a kit without IDs.
+                let own = if v["id"].is_null() {
+                    self.record.state == State::Restoring
+                } else {
+                    v["id"] == up["id"]
+                };
+                own.then(|| (up.clone(), v))
+            },
+        )
+        .await
+    }
+
+    async fn healthy(&mut self, image: &Image) -> Option<bool> {
+        let op = self.flight.op();
         let service = self.store.host.services.contains(&op.unit);
-        let up = self
-            .plan
-            .up
-            .get(&op.host)
-            .and_then(|u| u.get(&op.unit))
-            .filter(|u| {
-                u["boot"] == self.store.host.boot
-                    && u["running_commit"] == image.version
-                    && u["seq"]
-                        .as_u64()
-                        .is_some_and(|seq| seq > self.record.switch_seq)
-            });
+        let mut up = self.started(self.plan, image).cloned();
         let mut status = Status {
             installed: image.version.clone(),
             previous: self.record.prior.clone(),
@@ -636,24 +667,25 @@ impl Deployer<'_, '_> {
             {
                 return Some(false);
             }
-            if now.saturating_sub(self.record.since_us) >= 300_000_000 {
+            if now.saturating_sub(self.record.since_us) >= VERIFY.as_micros() as i64 {
                 return Some(false);
             }
             return None;
         }
-        let result = if service {
-            ask(
-                h,
-                Draft::new(format!("req.{}.health", op.unit), json!({})).host(&op.host),
-            )
-            .await
+        let result = if let Some(started) = up.as_mut().filter(|_| service) {
+            self.ask_started(image, started).await.map(|(own, v)| {
+                *started = own;
+                v
+            })
         } else {
-            self.local.command_health().await
+            self.local.command_health().await.ok()
         };
-        let healthy = result.is_ok_and(|v| {
+        let healthy = result.is_some_and(|v| {
             self.proof.schemas.check("health.v1", &v).is_ok()
                 && (v["unit"].is_null() || v["unit"] == op.unit)
-                && up.is_none_or(|u| u["running_version"] == v["version"])
+                && up
+                    .as_ref()
+                    .is_none_or(|u| u["running_version"] == v["version"])
                 && v["checks"]
                     .as_array()
                     .is_some_and(|checks| checks.iter().all(|c| c["level"] != "fail"))

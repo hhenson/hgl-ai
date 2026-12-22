@@ -96,7 +96,11 @@ per line. `systemd-pair` expects a protected `labels` file with the two
 notify service names. The service manager must drain on stop. A macOS
 installation needs a native helper implementing the same verbs and receipts.
 The agent checks a fresh up event for the host and boot, then requests
-health from that host. Command checks receive the agent's selected host
+health from that host. During a hand-over the old process can answer too, so
+only an answer with the `id` of that up event counts. The agent asks again
+until 300 seconds after the hand-over, then the roll has failed. A version
+whose kit does not give the `id` cannot be verified as a service: it is rolled
+back. It can still be the version put back, as it then runs alone. Command checks receive the agent's selected host
 file and only the lookup variables `HOME`, `XDG_CONFIG_HOME` and `PATH`.
 
 ## Verification
