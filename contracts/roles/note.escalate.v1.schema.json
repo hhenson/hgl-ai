@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192,
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11). It says what the coordinator could not decide. For a review route that does not fit: the rule, the review stage and the constraint that no candidate meets, where they are known; otherwise the exact fact that could not be read. A longer text is cut by the coordinator and names the record that holds the rest, as v2's forward_ready does. The bound is new."
+    }
+  },
+  "required": [
+    "text"
+  ],
+  "description": "note.escalate: the coordinator's: a pass to the configured controller seat of what no rule decides (design/v3/4-workflows.md, workflow 1), such as a review stage that no route fits. It is information and no assignment: it binds no worker, holds no slot, adds no pending row, ends no wait and carries no class. From v2 kind `note` as crates/gh/src/coord.rs alert_note and crates/gh/src/routing.rs escalation_label and forward_ready send it; the kind is its own here, since in v3 the owner's words (note.said), a worker's reports (note.report) and assignments (note.assign) have other senders or effects. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: Note.body is `text`; created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about. Left out: kind, id and v (the envelope's), class, priority, branch and base (they belong to work). Checks that the schema cannot state. Sender: env.sender is the coordinator, as the hub proved it. Recipient: env.to is the name of the control seat that the rules configure as the controller, never env.to_parts; the bridge can admit it in the controller's topic for the task, and env.to stays as sent. Correlation: env.about.step is the id of the applied evt.coordinator.decision whose action is `escalate`; the two agree on repo and issue, and on pr and head where they have them. The decision is published first (workflow 1), so it names no `note`; doc.state.task's last takes the note's place from evt.bridge.turn. env.about.issue is the task and env.about.pr its pull request, two numbers that differ; pr and head are absent where the task has none, and a head is the exact one that the decision is for. Replay: one decision has one note. The coordinator fixes the note's id from the decision's, so publishing again after a lost acknowledgement or a restart reuses the id and the same text, and a reader that holds the id does nothing more."
+}

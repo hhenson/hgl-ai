@@ -5,7 +5,7 @@ unit = "coordinator"
 identity = "coordinator"
 
 # Exception: its notes to seats (assign, review, signoff, sendback, landed,
-# closed, pin, debug, write-tests).
+# closed, pin, debug, write-tests) and to the controller (escalate).
 [[access]]
 target = { kind = "subjects", subject = "note.>" }
 access = "w"
