@@ -724,8 +724,8 @@ fn a_resume_that_cannot_read_the_record_still_says_forgotten() {
         assert!(why.contains(expected), "{session}: {why}");
     }
     // A confined turn saves the session anew: lost again, it is not forgotten,
-    // also where a directory had the name of the note that says so.
-    private_dir(&dir.join(".hgl-saved.json/inner")).unwrap();
+    // also where a file had the name of the notes that say so.
+    fs::write(dir.join(".hgl-saved"), "").unwrap();
     assert_eq!(confined(None).code, 0);
     fs::remove_file(dir.join(hgl_ai_seat_agy::agy::session::TAG)).unwrap();
     for prepared in [false, true] {

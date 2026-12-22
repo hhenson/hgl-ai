@@ -20,9 +20,9 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const TAG: &str = "hgl-session.json";
-/// The tag of a confined turn's session, until a command that can reach the
-/// forgotten record clears it there.
-const SAVED: &str = ".hgl-saved.json";
+/// What turns saved and could not clear from the forgotten record: an empty
+/// file for each name and id, by its digest, until a command clears them there.
+const SAVED: &str = ".hgl-saved";
 /// The forgotten record as `where` found it, for a confined turn, which cannot
 /// read the record itself. A turn can change it, and so only its own refusals.
 const CARRIED: &str = ".hgl-forgotten";
@@ -36,6 +36,13 @@ pub struct Tag {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_version: Option<String>,
+}
+
+impl Tag {
+    /// Whether a line of the forgotten record is this session's.
+    fn is(&self, entry: &str) -> bool {
+        entry == self.name || entry == self.id
+    }
 }
 
 /// Why a session cannot be used, with the contract's code where one says it; a failure
@@ -158,12 +165,62 @@ impl Held {
     fn write_over(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         match self.write(name, bytes) {
             Err(e) if e.kind() == io::ErrorKind::IsADirectory => {
-                let aside = format!("{name}.{}", uuid::Uuid::new_v4());
-                rustix::fs::renameat(&self.lock.0, name, &self.lock.0, aside)?;
+                self.move_aside(name)?;
                 self.write(name, bytes)
             }
             written => written,
         }
+    }
+
+    fn move_aside(&self, name: &str) -> io::Result<()> {
+        let aside = format!("{name}.{}", uuid::Uuid::new_v4());
+        Ok(rustix::fs::renameat(
+            &self.lock.0,
+            name,
+            &self.lock.0,
+            aside,
+        )?)
+    }
+
+    /// Note that the session of `tag` is saved, beside what is noted already.
+    fn note_saved(&self, tag: &Tag) -> io::Result<()> {
+        use rustix::{
+            fs::{Mode, OFlags, chmodat, fchmod, mkdirat, openat},
+            io::Errno,
+        };
+        let at = &self.lock.0;
+        let open = || match mkdirat(at, SAVED, Mode::RWXU) {
+            Ok(()) | Err(Errno::EXIST) => openat(at, SAVED, DIR, Mode::empty()),
+            Err(e) => Err(e),
+        };
+        self.check()?;
+        let notes = match open() {
+            // The turn took the owner's permissions, or has something else there.
+            Err(Errno::ACCESS) => {
+                chmodat(at, SAVED, Mode::RWXU, rustix::fs::AtFlags::empty())?;
+                open()?
+            }
+            Err(Errno::LOOP | Errno::NOTDIR) => {
+                self.move_aside(SAVED)?;
+                open()?
+            }
+            notes => notes?,
+        };
+        fchmod(&notes, Mode::RWXU)?;
+        let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        for entry in [&tag.name, &tag.id] {
+            match openat(&notes, note(entry), new, Mode::RUSR | Mode::WUSR) {
+                Ok(_) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.check()
+    }
+
+    /// Whether a turn saved the session of this name or id since the record
+    /// was last cleared.
+    fn is_saved(&self, entry: &str) -> bool {
+        local(self, &Path::new(SAVED).join(note(entry))).is_ok_and(|p| p.symlink_metadata().is_ok())
     }
 
     /// Keep a run's capture, as `captures/<uuid>.json`, in the same way.
@@ -184,6 +241,11 @@ impl Held {
         self.check()?;
         Ok(self.dir.join(CAPTURES).join(name))
     }
+}
+
+/// The file name that notes a session's name or id.
+fn note(entry: &str) -> String {
+    sha256_hex(entry.as_bytes())
 }
 
 /// Open a directory, and not through a link.
@@ -623,10 +685,7 @@ fn hold_session(login: &Path, b: &Binding, session: &str) -> Result<(Held, Tag),
 /// not clear there. Cap keeps a confined turn from the record: it reads what
 /// `where` carried into the binding.
 fn is_forgotten(login: &Path, b: &Binding, dir: Option<&Held>, session: &str) -> bool {
-    if dir
-        .and_then(|dir| read_tag(&dir.join(SAVED), b))
-        .is_some_and(|tag| tag.name == session || tag.id == session)
-    {
+    if dir.is_some_and(|dir| dir.is_saved(session)) {
         return false;
     }
     let record = binding_path(login, login::forgotten_mark(login, b)).and_then(fs::File::open);
@@ -805,7 +864,8 @@ pub fn import(
     let dir = claim(login, b).and_then(Claim::make).map_err(saving)?;
     conversations(&dir).map_err(saving)?;
     transaction::recover(&dir).map_err(saving)?;
-    let mark = updated_record(login, b, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let mark = updated_record(login, b, |entry| tag.is(entry))
+        .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let record = mark.as_ref().map_or(&[][..], |(_, text)| text.as_bytes());
     transaction::install(&dir, &tag.id, &data, &encoded, record, |flag| match &mark {
         Some((path, _)) => fs::rename(flag, path),
@@ -819,26 +879,29 @@ pub fn import(
 pub fn save(login: &Path, b: &Binding, dir: &Held, tag: &Tag) -> io::Result<()> {
     let encoded = encode_tag(tag)?;
     dir.write(TAG, &encoded)?;
-    if let Err(e) = clear_forgotten(login, b, tag) {
+    if let Err(e) = clear_forgotten(login, b, |entry| tag.is(entry)) {
         // Cap keeps a confined turn from the record. Leave the entry to the
         // next command, or fail: the session would still count as forgotten.
         if e.kind() != io::ErrorKind::PermissionDenied {
             tracing::warn!("clearing the forgotten mark: {e}");
         }
-        dir.write_over(SAVED, &encoded)
+        dir.note_saved(tag)
             .map_err(|e| io::Error::other(format!("noting that it is not forgotten: {e}")))?;
     }
     Ok(())
 }
 
-/// Clear from the record what a confined turn saved, whether or not the
-/// session is still there. Another confined turn leaves it.
+/// Clear from the record all that turns saved and could not clear, whether or
+/// not the sessions are still there. A confined turn leaves the notes.
 pub fn settle(login: &Path, b: &Binding, dir: &Held) {
-    let file = dir.join(SAVED);
-    let Some(tag) = read_tag(&file, b) else {
+    let notes = dir.join(SAVED);
+    if !notes.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return;
-    };
-    match clear_forgotten(login, b, &tag).and_then(|()| transaction::remove(&file)) {
+    }
+    let settled = usable(&notes)
+        .and_then(|()| clear_forgotten(login, b, |entry| dir.is_saved(entry)))
+        .and_then(|()| transaction::remove(&notes));
+    match settled {
         Err(e) if e.kind() != io::ErrorKind::PermissionDenied => {
             tracing::warn!("clearing the forgotten mark: {e}");
         }
@@ -846,15 +909,19 @@ pub fn settle(login: &Path, b: &Binding, dir: &Held) {
     }
 }
 
-fn clear_forgotten(login: &Path, b: &Binding, tag: &Tag) -> io::Result<()> {
-    match updated_record(login, b, tag)? {
+fn clear_forgotten(login: &Path, b: &Binding, saved: impl Fn(&str) -> bool) -> io::Result<()> {
+    match updated_record(login, b, saved)? {
         Some((mark, text)) => write(&mark, text.as_bytes()),
         None => Ok(()),
     }
 }
 
-// Reimport or a new turn restores this id and name, leaving other entries intact.
-fn updated_record(login: &Path, b: &Binding, tag: &Tag) -> io::Result<Option<(PathBuf, String)>> {
+// Reimport or a new turn restores the saved ids and names, leaving other entries intact.
+fn updated_record(
+    login: &Path,
+    b: &Binding,
+    saved: impl Fn(&str) -> bool,
+) -> io::Result<Option<(PathBuf, String)>> {
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
     let text = match fs::read_to_string(&mark) {
         Ok(text) => text,
@@ -863,7 +930,7 @@ fn updated_record(login: &Path, b: &Binding, tag: &Tag) -> io::Result<Option<(Pa
     };
     let kept: String = text
         .lines()
-        .filter(|l| *l != tag.name && *l != tag.id)
+        .filter(|l| !saved(l))
         .map(|l| format!("{l}\n"))
         .collect();
     if kept == text {
@@ -1192,32 +1259,36 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
         let b = worker();
-        import_as(login, b"C0\ndata").unwrap();
-        assert!(forget(login, &b).unwrap());
-        let tag = import_as(login, b"C1\noriginal").unwrap();
-        assert!(forget(login, &b).unwrap());
+        let [_, first, second] = ["C0", "C1", "C2"].map(|id| {
+            let tag = import_as(login, format!("{id}\ndata").as_bytes()).unwrap();
+            assert!(forget(login, &b).unwrap());
+            tag
+        });
         let held = prepare(login, &b).unwrap();
         let mark = binding_path(login, login::forgotten_mark(login, &b)).unwrap();
         let records = mark.parent().unwrap();
         let mode = |mode| fs::set_permissions(records, fs::Permissions::from_mode(mode)).unwrap();
         mode(0o500);
-        save(login, &b, &held, &tag).unwrap();
-        // The session is lost before the record can change.
+        // A later save keeps the note of an earlier one.
+        for tag in [&first, &second, &first] {
+            save(login, &b, &held, tag).unwrap();
+        }
+        // Both sessions are lost before the record can change.
         fs::remove_file(held.join(TAG)).unwrap();
         drop(held);
         let code = |session: &str| {
             let out = login.join("bundle");
             export(login, &b, session, &out).err().unwrap().code
         };
-        let found = ["C0", "C1", &tag.name].map(code);
+        let sessions = ["C0", "C1", "C2", &first.name];
+        let found = sessions.map(code);
         mode(0o700);
-        assert_eq!(
-            found,
-            [Some("forgotten"), Some("no-session"), Some("no-session")]
-        );
-        // Then the entry goes, and the note with it.
-        assert_eq!(code("C1"), Some("no-session"));
+        let expected = ["forgotten", "no-session", "no-session", "no-session"].map(Some);
+        assert_eq!(found, expected);
+        // Then every noted entry goes, and the notes with them.
+        assert_eq!(sessions.map(code), expected);
         assert_eq!(fs::read_to_string(&mark).unwrap(), "C0\n");
+        assert!(!directory(login, &b).unwrap().join(SAVED).exists());
     }
 
     /// The lock is kept while the record is read for a binding with no
@@ -1266,7 +1337,7 @@ mod tests {
 
     /// A save that cannot clear the record notes that, whatever has the name.
     #[test]
-    fn a_save_leaves_its_note_also_over_a_directory() {
+    fn a_save_leaves_its_note_whatever_has_the_name() {
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
         let b = worker();
@@ -1275,18 +1346,29 @@ mod tests {
         // A directory in the record's place fails its read.
         let mark = binding_path(login, login::forgotten_mark(login, &b)).unwrap();
         private_dir(&mark).unwrap();
-        save(login, &b, &held, &tag).unwrap();
-        assert_eq!(read_tag(&held.join(SAVED), &b).unwrap(), tag);
-        // One in the note's place moves aside, with what it has.
-        fs::remove_file(held.join(SAVED)).unwrap();
-        private_dir(&held.join(SAVED).join("inner")).unwrap();
-        save(login, &b, &held, &tag).unwrap();
-        assert_eq!(read_tag(&held.join(SAVED), &b).unwrap(), tag);
-        let aside = |entry: io::Result<fs::DirEntry>| {
-            let path = entry.unwrap().path();
-            path.join("inner").is_dir().then_some(path)
+        let saved = || {
+            save(login, &b, &held, &tag).unwrap();
+            assert!(held.is_saved("C1") && held.is_saved(&tag.name) && !held.is_saved("C2"));
         };
-        assert_eq!(held.read_dir().unwrap().filter_map(aside).count(), 1);
+        saved();
+        let notes = held.join(SAVED);
+        for mode in [0o000, 0o500] {
+            fs::set_permissions(&notes, fs::Permissions::from_mode(mode)).unwrap();
+            saved();
+        }
+        // Anything but a directory moves aside, and a link is not followed.
+        let outside = tempfile::tempdir().unwrap();
+        fs::remove_dir_all(&notes).unwrap();
+        fs::write(&notes, "kept").unwrap();
+        saved();
+        fs::remove_dir_all(&notes).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &notes).unwrap();
+        assert!(!held.is_saved("C1"));
+        saved();
+        assert_eq!(outside.path().read_dir().unwrap().count(), 0);
+        let aside = |entry: io::Result<fs::DirEntry>| fs::read(entry.unwrap().path()).ok();
+        let kept = held.read_dir().unwrap().filter_map(aside);
+        assert!(kept.into_iter().any(|bytes| bytes == b"kept"));
     }
 
     /// The lock beside the bindings outlives a directory that a turn moved.
@@ -1407,7 +1489,7 @@ mod tests {
             model: "model".into(),
             runtime_version: None,
         };
-        write(&dir.join(SAVED), &encode_tag(&tag).unwrap()).unwrap();
+        dir.note_saved(&tag).unwrap();
         drop(dir);
         for (session, expected) in [
             ("C0", "forgotten"),

@@ -95,10 +95,11 @@ owner lost on the directories are given back. Forget removes the directory in an
 state. A redirected or blocked conversation directory still refuses an import.
 
 A turn that saves its session clears it from the forgotten record. A confined one
-cannot reach the record and leaves `.hgl-saved.json` in the binding for the next
-`where`, `export` or `forget` (#2803); a turn that can do neither fails. `where`
-copies the record to `.hgl-forgotten` in the binding, so that a confined `run
---resume` can tell a forgotten session from an unknown one.
+cannot reach the record and notes each saved name and id in `.hgl-saved` in the
+binding, where the next `where`, `export` or `forget` that can clears them all
+(#2803); a turn that can do neither fails. `where` copies the record to
+`.hgl-forgotten` in the binding, so that a confined `run --resume` can tell a
+forgotten session from an unknown one.
 
 The `limit` line of a run comes at its end, just before the result: the CLI can
 recover from an error event and from an error result (#2805).
