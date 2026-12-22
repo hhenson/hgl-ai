@@ -585,6 +585,30 @@ impl<'a> Repo<'a> {
         assert_eq!(self.at(MARK), self.mark, "{why}");
     }
 
+    /// Nothing says how a push ended, so a question, a fence and a landing are
+    /// all refused, and the reason names the operator's way out.
+    fn assert_unrecorded(&self, landing: &str) {
+        let object = self.commit("lander", &[]);
+        let fence = self.mark_after(&self.mark, None);
+        for mut push in [
+            self.push_many(
+                "lander",
+                "owner",
+                &[&format!("{object}:refs/lander/probe/x")],
+            ),
+            self.fence(&fence),
+            self.landing(landing),
+        ] {
+            let out = push.output().unwrap();
+            assert!(!out.status.success(), "{push:?}");
+            let said = text(&out);
+            assert!(said.contains("is not recorded"), "{said}");
+            assert!(said.contains(&format!("`renew {}`", self.id)), "{said}");
+            assert!(!said.contains("hgl-receiver "), "{said}");
+            self.assert_unmoved("not recorded");
+        }
+    }
+
     fn assert_landed(&self, mark: &str) {
         assert_eq!(self.at(MAIN), self.merge);
         assert_eq!(self.at(MARK), mark);
@@ -1147,9 +1171,9 @@ fn ended(process: &OwnedFd) {
 
 /// The holder ends with the push it serves. An unfinished push leaves no lock.
 #[tokio::test]
-async fn a_killed_push_lets_go_without_landing() {
+async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     let forge = Forge::start().await;
-    let r = Repo::new(&forge, "killed", false).await;
+    let mut r = Repo::new(&forge, "killed", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
     let mut push = Repo::spawn(&mut r.landing(&mark));
@@ -1159,11 +1183,16 @@ async fn a_killed_push_lets_go_without_landing() {
     r.open("held");
     assert!(!push.wait_with_output().unwrap().status.success());
     r.assert_unmoved("killed");
-    // No hook said how that push ended, but its holder did.
     ended(&holder);
+    // Both refs are where they were. A backup put back looks the same.
+    r.assert_unrecorded(&mark);
+    let next = r.commit("writer", &[&r.head]);
+    ok(r.push("writer", "owner", &format!("{next}:refs/heads/other")));
+    ok(&mut r.receive("renew"));
+    r.receiver = r.probe(None).receiver;
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
-    let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
     assert_eq!(r.at(TASK), next);
 }
@@ -1611,14 +1640,12 @@ fn opening(path: &Path) -> OwnedFd {
 
 /// Both refs are committed, and the forge dies before its hook records that.
 /// A backup from before the landing then looks like a push that never landed.
+/// The holder may look before the backup is back, after it, or never.
 #[tokio::test]
 async fn a_backup_from_before_an_unrecorded_landing_is_refused() {
     let forge = Forge::start().await;
-    for (name, holder_dies, why) in [
-        ("told", false, "not where this receiver left it"),
-        ("untold", true, "is not recorded"),
-    ] {
-        let mut r = Repo::new(&forge, name, false).await;
+    for holder_looks in ["first", "last", "never"] {
+        let mut r = Repo::new(&forge, holder_looks, false).await;
         r.back_up();
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("after");
@@ -1628,26 +1655,31 @@ async fn a_backup_from_before_an_unrecorded_landing_is_refused() {
         end(hook, libc::SIGKILL);
         let holder = lockers(server)[0];
         let gone = pidfd(holder).unwrap();
-        if holder_dies {
-            end(holder, libc::SIGKILL);
+        match holder_looks {
+            "last" => signal(holder, libc::SIGSTOP),
+            "never" => end(holder, libc::SIGKILL),
+            _ => {}
         }
         end(server, libc::SIGKILL);
-        ended(&gone);
         push.wait_with_output().unwrap();
         r.disarm("after");
-        // Where the push put them the refs prove the landing.
-        assert_eq!(r.probe(None).receiver, r.receiver);
-        r.restore();
-        let object = r.commit("lander", &[]);
-        let fence = r.mark_after(&r.mark, None);
-        for spec in [
-            format!("{object}:refs/lander/probe/x"),
-            format!("{fence}:{MARK}"),
-        ] {
-            let out = r.push("lander", "owner", &spec).output().unwrap();
-            assert!(!out.status.success(), "{name}: {spec}");
-            assert!(text(&out).contains(why), "{name}: {}", text(&out));
-            r.assert_unmoved(name);
+        if holder_looks == "last" {
+            r.restore();
+            signal(holder, libc::SIGCONT);
+            ended(&gone);
+        } else {
+            ended(&gone);
+            // Where the push put them the refs prove the landing.
+            assert_eq!(r.probe(None).receiver, r.receiver);
+            r.restore();
+        }
+        if holder_looks == "first" {
+            let fence = r.mark_after(&r.mark, None);
+            let out = r.fence(&fence).output().unwrap();
+            assert!(text(&out).contains("not where this receiver left it"));
+            r.assert_unmoved("restored");
+        } else {
+            r.assert_unrecorded(&mark);
         }
         ok(&mut r.receive("renew"));
         r.receiver = r.probe(None).receiver;

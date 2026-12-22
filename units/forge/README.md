@@ -240,9 +240,22 @@ comes first and refuses both refs, or follows both.
   the operator has checked the repository and run `renew N`. That gives it
   another identity, so older attempts stay refused. While a push has not
   recorded how it ended, a ref that has not moved is refused too: the push may
-  have landed and a backup come back. A killed landing is recorded by the process
-  that keeps its locks. If that was killed too, or the host stopped, only
-  `renew N` goes on. Other pushes to these refs have no such process.
+  have landed and a backup come back.
+- **A push with no recorded end:** Git's `committed` or `aborted` hook records the
+  end. If the push was killed first, the process that keeps a landing's locks
+  looks at both refs. It records a landing if both are where the push would put
+  them. If not, or if it was killed too, or the host stopped, nothing can tell a
+  push that never landed from a landing that a backup undid. A fence or the
+  owner's own merge has no such process. The record then stays open, and every
+  question, fence and landing says so. The way out, for the operator:
+  1. See that no push is running, and ask once more.
+  2. `STATE/N.refs` has for each ref where it was (`last`) and where the push
+     would put it (`next`). Compare with `git rev-parse main refs/lander/mark` in
+     the repository, and find out if a backup was put back since. If one was, a
+     landing may be missing: recover it first, or accept its loss.
+  3. If only one of the two refs moved, decide which state of `main` is right.
+  4. Run `renew N`. It takes the refs as they are now, and every older attempt is
+     void. The lander then asks for the new identity.
 - **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
   the hook has not accepted yet is then refused, because it names the old
   identity. One that it has accepted can still commit, and Git cannot be told

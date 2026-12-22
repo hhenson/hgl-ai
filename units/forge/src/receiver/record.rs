@@ -21,6 +21,7 @@ struct Move {
 
 pub(super) struct Record {
     file: PathBuf,
+    repo: u64,
     moves: BTreeMap<String, Move>,
     push: u32,
     _one: File,
@@ -52,6 +53,7 @@ impl Record {
         };
         Ok(Self {
             file,
+            repo,
             moves,
             push: place.push,
             _one,
@@ -77,13 +79,17 @@ impl Record {
         let next = m.next.as_ref().map(|(next, _)| next.as_str());
         ensure!(
             next.is_none() || next == Some(now) || m.last != now,
-            "the end of a push to {name} is not recorded. Try again. If no push is running, \
-             check that {name} was not restored, then `renew` the repository's identity"
+            "the end of a push to {name} is not recorded. Try again. If this stays, that push \
+             was killed: nothing lands until the operator has checked the repository and run \
+             `renew {}` (units/forge/README.md, \"A push with no recorded end\")",
+            self.repo
         );
         ensure!(
             next == Some(now) || m.last == now,
             "{name} is not where this receiver left it: the repository was restored, or \
-             changed outside the forge. After a check, `renew` its identity"
+             changed outside the forge. Nothing lands until the operator has checked it \
+             and run `renew {}`",
+            self.repo
         );
         Ok(())
     }
@@ -131,32 +137,28 @@ impl Record {
         if changed { self.save() } else { Ok(()) }
     }
 
-    /// This push is dead and no hook said how it ended, but its refs do. If
-    /// only some of them moved, the record stays open and refuses the rest.
-    pub fn resolve(&mut self) -> Result<()> {
-        let mut ends = Vec::new();
+    /// This push is dead and no hook said how it ended. If each ref is where the
+    /// push would put it, the push has committed. Any other place proves nothing:
+    /// it may have committed and a backup have come back since. The record then
+    /// stays open and refuses what comes next, until `renew`. True if closed.
+    pub fn resolve(&mut self) -> Result<bool> {
+        let push = self.push;
+        let own = |m: &&mut Move| m.next.as_ref().is_some_and(|(_, by)| *by == push);
         for (name, m) in &self.moves {
-            if let Some((next, push)) = &m.next
-                && *push == self.push
+            if let Some((next, by)) = &m.next
+                && *by == push
+                && at(name)? != *next
             {
-                let now = at(name)?;
-                ends.push((name.clone(), now == *next, now == m.last));
+                return Ok(false);
             }
         }
-        let committed = ends.iter().all(|(_, new, _)| *new);
-        if !committed && !ends.iter().all(|(_, _, old)| *old) {
-            return Ok(());
-        }
-        for (name, ..) in &ends {
-            let Some(m) = self.moves.get_mut(name) else {
-                continue;
-            };
-            let next = m.next.take();
-            if committed && let Some((next, _)) = next {
+        for m in self.moves.values_mut().filter(own) {
+            if let Some((next, _)) = m.next.take() {
                 m.last = next;
             }
         }
-        self.save()
+        self.save()?;
+        Ok(true)
     }
 
     /// A push that has prepared a move and still runs, so Git may yet commit it.
@@ -218,6 +220,13 @@ mod tests {
         other.settle(&moved(MARK, &b), false).unwrap();
         assert!(other.allows(MARK, &b).is_ok());
         drop(other);
+        // Its own hook says that Git has aborted it, so the old place stands.
+        let text = std::fs::read(dir.path().join("7.refs")).unwrap();
+        let mut own = Record::open(&place(1), 7).unwrap();
+        own.settle(&moved(MARK, &b), false).unwrap();
+        assert!(own.allows(MARK, &a).is_ok() && own.allows(MARK, &b).is_err());
+        drop(own);
+        std::fs::write(dir.path().join("7.refs"), text).unwrap();
         let mut own = Record::open(&place(1), 7).unwrap();
         own.settle(&moved(MARK, &b), true).unwrap();
         drop(own);
