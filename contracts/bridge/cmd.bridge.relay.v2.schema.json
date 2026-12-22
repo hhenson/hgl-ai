@@ -229,7 +229,7 @@
       "required": [
         "token"
       ],
-      "description": "One request line: the token and exactly one command (v2 Command).",
+      "description": "One request line: the token and exactly one command (v2 Command). Added (#2964): the endpoint also takes `prepared`, from roles only (cmd.bridge.prepared.v1). Count the presence of `prepared`, `draft`, `resolve_thread`, `review_recipe`, `pr_review`, `send` and `read`, null included: exactly one may be present, checked against its own schema before its first effect. A mixed line is answered `error` with no effect, in either field order. This schema ignores `prepared`, as it ignores any unknown field, so the count belongs to the handler; cmd.bridge.prepared.v1 refuses the relay keys beside it.",
       "oneOf": [
         {
           "required": [

@@ -1,0 +1,14 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "prepared": {
+      "turn_id": "20261220T100000Z-host-a-review-demo-7-1-2",
+      "binding": 1,
+      "writes": false,
+      "session": "new"
+    }
+  },
+  "reply": {
+    "error": "x"
+  }
+}

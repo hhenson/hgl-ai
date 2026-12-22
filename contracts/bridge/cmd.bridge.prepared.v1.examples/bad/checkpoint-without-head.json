@@ -1,0 +1,42 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "prepared": {
+      "turn_id": "20261219T133000Z-host-a-impl-demo-19-2-1",
+      "binding": 2,
+      "writes": true,
+      "start_head": "de0da1dbe7206960a7f3f392e6936e6d4cf68134",
+      "session": "resume",
+      "checkpoint": {
+        "turn": "evt-1911-7c1e",
+        "committed": "de0da1dbe7206960a7f3f392e6936e6d4cf68134",
+        "commits": [
+          "de0da1dbe7206960a7f3f392e6936e6d4cf68134"
+        ],
+        "pushed": true,
+        "handoff": {
+          "model": {
+            "turn": "20261219T120000Z-host-a-impl-demo-19-1-1",
+            "done": "Retry added.",
+            "next": "Test the retry.",
+            "open": "",
+            "found": "",
+            "layer": []
+          },
+          "role": {
+            "turn": "20261219T120000Z-host-a-impl-demo-19-1-1",
+            "head": "de0da1dbe7206960a7f3f392e6936e6d4cf68134",
+            "commits": [
+              "de0da1dbe7206960a7f3f392e6936e6d4cf68134"
+            ],
+            "asked": [],
+            "owed": false
+          }
+        }
+      }
+    }
+  },
+  "reply": {
+    "error": "x"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One cmd.roles.turn.v2 result.messages item before the bridge stamps an evt.roles.ready envelope. An example is the draft itself. The matched-relay-ready turn produces first-issue-branch.",
+  "$ref": "./cmd.roles.turn.v2.schema.json#/oneOf/0/properties/result/properties/messages/items",
+  "properties": {
+    "kind": {
+      "const": "evt.roles.ready"
+    },
+    "body": {
+      "$ref": "./evt.roles.ready.v1.schema.json"
+    }
+  }
+}
