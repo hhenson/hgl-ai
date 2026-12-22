@@ -1,0 +1,212 @@
+//! Order between hub writes and the receiver's last read (criterion 2 of #2962).
+use super::*;
+use hgl_ai_forge::receiver::hub::Reader;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Each change comes after the lander's last read and after the early check.
+/// Only the receiver can still see it. None of the documents has an event.
+#[tokio::test]
+async fn a_hub_change_before_the_receivers_read_refuses_both_refs() {
+    let forge = Forge::start().await;
+    for (n, (what, why)) in [
+        ("freeze", "$KV.doc_rules.rules at"),
+        ("replaced", "$KV.doc_builder.build."),
+        ("thread", "$KV.doc_owner.thread.> at"),
+        ("event", "evt.builder.> at"),
+        ("settings", "the landing settings changed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = Repo::new(&forge, &format!("hub{n}"), false).await;
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
+        r.arm("before");
+        let push = Repo::spawn(&mut r.landing(&mark));
+        r.reached("before");
+        match what {
+            "freeze" => change(&forge.hub, "rules", RULES).await,
+            "replaced" => change(&forge.hub, "builder", BUILD).await,
+            "thread" => {
+                let h = forge.hub.connect("owner", Arc::new(UtcClock)).await;
+                let h = h.unwrap();
+                h.doc_create("doc.owner.thread.q9", json!({}))
+                    .await
+                    .unwrap();
+            }
+            "event" => event(&forge.hub, "builder", "evt.builder.built").await,
+            _ => write(&forge.path("landing.toml"), "tier = 3\n", 0o600),
+        }
+        r.open("before");
+        assert!(!push.wait_with_output().unwrap().status.success(), "{what}");
+        r.assert_unmoved(what);
+        assert!(r.refusals().contains(why), "{what}: {}", r.refusals());
+        // Recovery: fence, then read main. It holds no landing.
+        let fence = r.mark_after(&r.mark, None);
+        ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
+        r.mark = fence;
+        r.assert_unmoved(what);
+        // A new attempt binds what is there now.
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
+        ok(&mut r.landing(&mark));
+        r.assert_landed(&mark);
+    }
+}
+
+/// Defined behaviour: a write that the hub stores after the receiver's read
+/// follows the landing. An attempt that bound the old place is then refused.
+#[tokio::test]
+async fn a_freeze_after_the_receivers_read_follows_the_landing() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "after", false).await;
+    let next = Repo::new(&forge, "next", false).await;
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
+    let late = next.mark_after(&next.mark, Some(next.land().await));
+    r.arm("held");
+    let push = Repo::spawn(&mut r.landing(&mark));
+    r.reached("held");
+    change(&forge.hub, "rules", RULES).await;
+    r.assert_unmoved("stored before the commit");
+    r.open("held");
+    ok_output(push);
+    r.assert_landed(&mark);
+    let out = next.landing(&late).output().unwrap();
+    assert!(!out.status.success());
+    assert!(text(&out).contains("the hub changed"), "{}", text(&out));
+    next.assert_unmoved("bound before the freeze");
+}
+
+fn ok_output(push: Child) {
+    let out = push.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+/// The hub goes away, or a wait runs out, only after the early check passed.
+#[tokio::test]
+async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
+    let forge = Forge::start().await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    // It takes connections and never says a word.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for (n, (what, why)) in [
+        ("away", "the hub cannot be reached"),
+        ("silent", "the hub did not answer in time"),
+        ("late", "the check took too long"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = Repo::new(&forge, &format!("away{n}"), false).await;
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
+        r.arm("before");
+        let push = Repo::spawn(&mut r.landing(&mark));
+        r.reached("before");
+        let mut other = None;
+        let file = r.state().join("receiver.toml");
+        let settings = std::fs::read_to_string(&file).unwrap();
+        let hub = |port| settings.replace(forge.hub.url(), &format!("nats://127.0.0.1:{port}"));
+        match what {
+            "away" => write(&file, &hub(port), 0o600),
+            "silent" => {
+                write(&file, &hub(silent.local_addr().unwrap().port()), 0o600);
+                r.set("hub_wait = \"1s\"");
+            }
+            _ => {
+                // Another writer has the forge's database, longer than the check may take.
+                let mut db = Command::new("sqlite3")
+                    .args(["-batch", "-init", "/dev/null"])
+                    .arg(forge.path("forge.db"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let ask = db.stdin.as_mut().unwrap();
+                ask.write_all(b".timeout 30000\nBEGIN IMMEDIATE;\n.print held\n")
+                    .unwrap();
+                ask.flush().unwrap();
+                db.stdout.as_mut().unwrap().read_exact(&mut [0; 5]).unwrap();
+                r.set("check_limit = \"1s\"\ndatabase_wait = \"60s\"");
+                other = Some(db);
+            }
+        }
+        r.open("before");
+        let done = push.wait_with_output();
+        if let Some(mut db) = other {
+            drop(db.stdin.take());
+            db.wait().unwrap();
+        }
+        assert!(!done.unwrap().status.success(), "{what}");
+        r.assert_unmoved(what);
+        assert!(r.refusals().contains(why), "{what}: {}", r.refusals());
+    }
+}
+
+/// While others write as fast as they can, a write that the hub acknowledged
+/// before the read is seen by it, every time.
+#[tokio::test]
+async fn an_acknowledged_write_is_always_seen_under_load() {
+    let hub = start_hub().await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut load = Vec::new();
+    for n in 0..4 {
+        let h = hub.connect("builder", Arc::new(UtcClock)).await.unwrap();
+        let stop = stop.clone();
+        load.push(tokio::spawn(async move {
+            let doc = format!("doc.builder.build.20261222-130000-ab000{n}");
+            let mut revision = h.doc_create(&doc, json!({"n": 0})).await.unwrap();
+            let mut count = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                revision = h
+                    .doc_update(&doc, json!({"n": count}), revision)
+                    .await
+                    .unwrap();
+                h.publish(Draft::new("evt.builder.started", json!({})))
+                    .await
+                    .unwrap();
+                count += 2;
+            }
+            count
+        }));
+    }
+    let reader = Reader::connect(hub.url(), hub.credential("receiver"))
+        .await
+        .unwrap();
+    let rules = hub.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let bridge = hub
+        .connect("bridge.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let mut revision = rules.doc_get(RULES).await.unwrap().unwrap().revision;
+    let at = |stream: &str, subject: &str, after| Bound {
+        stream: stream.into(),
+        subject: subject.into(),
+        after,
+    };
+    for n in 0..200 {
+        let old = revision;
+        revision = rules.doc_update(RULES, json!({"n": n}), old).await.unwrap();
+        let sent = bridge
+            .publish(Draft::new("evt.bridge.turn", json!({})))
+            .await
+            .unwrap();
+        for (stream, subject, seq) in [
+            ("KV_doc_rules", "$KV.doc_rules.rules", revision.0),
+            ("EVT", "evt.bridge.turn", sent.place.seq),
+        ] {
+            let missed = reader.unchanged(&[at(stream, subject, seq - 1)]).await;
+            let err = missed.expect_err("an acknowledged write was not seen");
+            assert!(err.to_string().contains("the hub changed"), "{err}");
+            reader.unchanged(&[at(stream, subject, seq)]).await.unwrap();
+        }
+    }
+    // A stream that was made again is behind what the attempt read.
+    let err = reader
+        .unchanged(&[at("EVT", "evt.bridge.turn", u64::MAX / 2)])
+        .await;
+    assert!(err.unwrap_err().to_string().contains("is not the one"));
+    stop.store(true, Ordering::Relaxed);
+    for task in load {
+        assert!(task.await.unwrap() > 0);
+    }
+}

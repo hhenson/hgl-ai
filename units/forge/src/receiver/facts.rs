@@ -288,7 +288,7 @@ impl Source {
             "the branch moved since the attempt's visit"
         );
         ensure!(
-            land.facts.as_ref().is_none_or(|f| *f == self.facts),
+            land.rules.as_ref().is_none_or(|r| r.facts == self.facts),
             "reviews, threads or labels changed on the forge"
         );
         Ok(())

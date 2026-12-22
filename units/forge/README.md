@@ -198,26 +198,34 @@ Only this verified snapshot supplies the association.
 
 ## Receiver
 
-`hgl-ai-forge receive` is the forge's side of a landing (#2962). Git runs it as a
-hook of each protected repository. It has no hub and no API token. The lander's
-push stays an ordinary `git push --atomic` of `main` and `refs/lander/mark`, so
-branch protection and writer rights are unchanged.
+`hgl-ai-forge receive` is the forge's side of a landing (#2962). Git runs it as
+a hook of each protected repository. It only reads the hub and has no API token.
+The lander's push stays an ordinary `git push --atomic` of `main` and
+`refs/lander/mark`, so branch protection and writer rights are unchanged.
 
 The new mark commit states the attempt: the receiver's identity and, for a
-landing, the PR, base, head, visit and forge facts. In Git's `prepared` phase
-`main` and the mark are locked. The hook then takes the write lock of Forgejo's
-SQLite database through `sqlite3`, resolves the PR's real source repository and branch from it,
-and prepares a second Git transaction that verifies the source branch. It checks
-the attempt under these locks. A second process keeps them until Git has
-committed or aborted. So a source push, deletion, rename or rebinding, a
-dismissed review or a changed label either comes first and refuses both refs,
-or follows both.
+landing, the PR, base, head and visit. A landing by the rules adds the evidence:
+forge facts, hub places and the settings digest. An override omits the evidence.
+In Git's `prepared` phase `main` and the mark are locked. The hook then takes
+the write lock of Forgejo's SQLite database through `sqlite3`, resolves the PR's
+real source repository and branch from it, and prepares a second Git transaction
+that verifies the source branch. It checks the attempt under these locks. A
+second process keeps them until Git has committed or aborted. So a source push,
+deletion, rename or rebinding, a dismissed review or a changed label either
+comes first and refuses both refs, or follows both.
 
 - **Visit:** a digest of the newest move in the source branch's reflog, which Git
   writes with the ref. A return to the same commit is another visit. If Git has
   expired that entry, the attempt is refused.
 - **Facts:** a digest of the state and labels of the PR and the named issues,
-  the reviews with their dismissal, and resolved threads. An override omits it.
+  the reviews with their dismissal, and resolved threads.
+- **Hub places:** stream, subject and sequence for each document, set of documents
+  and event subject that the lander read. The receiver reads the hub last, under
+  the locks, and refuses if anything is stored there later. It parses nothing. A
+  write that the hub stores after this read follows the landing. A hub that is
+  absent or late refuses.
+- **Settings:** SHA-256 of the landing settings file, compared only where
+  `landing_settings` names it on this host.
 - **Identity:** from a seed in the state directory, the machine, the file system
   and the repository's inode. A copy or a restored backup has another one, and
   refuses every mark that names the original.
@@ -238,7 +246,14 @@ main = "main"                       # the rest are the defaults
 schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
+hub_wait = "2s"
+check_limit = "10s"                 # for the whole check
 hold_limit = "10s"                  # then the push itself is ended
+landing_settings = "/etc/example/landing.toml" # no default
+
+[receiver.hub]                      # the receiver's own identity
+url = "nats://hub.example"
+credential = "/srv/forge/receiver.key"
 ```
 
 ```sh
@@ -250,12 +265,15 @@ exec hgl-ai-forge receive --config FILE --state STATE --push $PPID pre-receive
 ```
 
 The file is read on every run. A bad one keeps the last good settings, and
-`show` prints those in force. The reason for a refusal reaches the lander from `pre-receive`. If a
-change comes after that check, only the forge's log has the reason.
+`show` prints those in force. The reason for a refusal reaches the lander from
+`pre-receive`. If a change comes after that check, only the forge's log has the
+reason.
 
 Limits:
-- It does not compare hub revisions or the landing settings file yet. Live
-  landing stays closed until it does (criterion 2 of #2962).
+- The hub has no `receiver` identity yet. Its contract file is a change of its
+  own, and live landing stays closed until then.
+- Event subjects name no repository. An event of any other task on a bound
+  subject refuses the attempt, and the lander tries again.
 - If the process that holds the locks is killed with SIGKILL between the check
   and Git's commit, the push can commit without them.
 - While the locks are held, every write to the forge waits.

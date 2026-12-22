@@ -1,14 +1,23 @@
 //! The receiver hook in a real Forgejo with a protected main (#2962). The test
 //! plays the lander with plain Git pushes. Named pipes in the hook script are
 //! the barriers: one before the receiver's check, one while it holds its locks.
-use hgl_ai_forge::receiver::{Answer, Attempt, Land, MARK, Source};
+use hgl_ai_forge::receiver::{Answer, Attempt, Evidence, Land, MARK, hub::Bound};
+use hgl_ai_kit::{
+    Draft, Hub, UtcClock,
+    testing::layout::{LaidOut, Layout},
+};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use std::{
     io::{Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixDatagram, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::Arc,
 };
+
+#[path = "receiver/hub.rs"]
+mod hub;
 
 const MAIN: &str = "refs/heads/main";
 const TASK: &str = "refs/heads/task";
@@ -33,7 +42,67 @@ fn write(path: &Path, text: &str, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+const RULES: &str = "doc.rules.rules";
+const BUILD: &str = "doc.builder.build.20261222-120000-ab0001";
+/// The receiver's own identity. Its contract file is a change of its own.
+const RIGHTS: &str = "unit = \"receiver\"\nidentity = \"receiver\"\n";
+
+async fn start_hub() -> LaidOut {
+    let made: &[(String, String)] = include!(concat!(env!("OUT_DIR"), "/layout.rs"));
+    let mut files = made.to_vec();
+    files.push(("receiver/hub.toml".into(), RIGHTS.into()));
+    let layout = Layout::from_files(&files).unwrap();
+    let hub = LaidOut::start(
+        &layout,
+        &["receiver", "rules", "builder", "owner", "bridge.host-a"],
+    )
+    .await;
+    for (who, doc) in [("rules", RULES), ("builder", BUILD)] {
+        let h = hub.connect(who, Arc::new(UtcClock)).await.unwrap();
+        h.doc_create(doc, json!({"n": 1})).await.unwrap();
+    }
+    hub
+}
+
+/// What a lander reads: two documents, the set of owner threads, two kinds of
+/// events. Each is bound at the place where its stream stands now.
+async fn bound(hub: &LaidOut) -> Vec<Bound> {
+    let mut all = Vec::new();
+    for (stream, subject) in [
+        ("KV_doc_rules", "$KV.doc_rules.rules".to_owned()),
+        (
+            "KV_doc_builder",
+            format!("$KV.doc_builder.{}", &BUILD["doc.builder.".len()..]),
+        ),
+        ("KV_doc_owner", "$KV.doc_owner.thread.>".to_owned()),
+        ("EVT", "evt.builder.>".to_owned()),
+        ("EVT", "evt.bridge.turn".to_owned()),
+    ] {
+        let mut at = hub.admin().get_stream(stream).await.unwrap();
+        all.push(Bound {
+            stream: stream.into(),
+            subject,
+            after: at.info().await.unwrap().state.last_sequence,
+        });
+    }
+    all
+}
+
+async fn change(hub: &LaidOut, who: &str, doc: &str) {
+    let h = hub.connect(who, Arc::new(UtcClock)).await.unwrap();
+    let old = h.doc_get(doc).await.unwrap().unwrap();
+    h.doc_update(doc, json!({"n": 2}), old.revision)
+        .await
+        .unwrap();
+}
+
+async fn event(hub: &LaidOut, who: &str, kind: &str) {
+    let h = hub.connect(who, Arc::new(UtcClock)).await.unwrap();
+    h.publish(Draft::new(kind, json!({}))).await.unwrap();
+}
+
 struct Forge {
+    hub: LaidOut,
     dir: tempfile::TempDir,
     server: Child,
     port: u16,
@@ -122,7 +191,12 @@ impl Forge {
                 break;
             }
         }
+        let hub = start_hub().await;
+        let credential = hub.credential("receiver").render();
+        write(&dir.path().join("hub.key"), &credential, 0o600);
+        write(&dir.path().join("landing.toml"), "tier = 2\n", 0o600);
         Self {
+            hub,
             dir,
             server,
             port,
@@ -292,7 +366,10 @@ impl<'a> Repo<'a> {
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = self.forge.dir.path().display();
         let settings = format!(
-            "[receiver]\nlander = 2\nrepositories = \"{root}/repos\"\ndatabase = \"{root}/forge.db\"\n"
+            "[receiver]\nlander = 2\nrepositories = \"{root}/repos\"\ndatabase = \"{root}/forge.db\"\n\
+             landing_settings = \"{root}/landing.toml\"\n\
+             [receiver.hub]\nurl = \"{}\"\ncredential = \"{root}/hub.key\"\n",
+            self.forge.hub.url()
         );
         write(&state.join("receiver.toml"), &settings, 0o600);
         let run = format!(
@@ -327,6 +404,17 @@ impl<'a> Repo<'a> {
         );
     }
 
+    /// Change one setting. The hook reads the file on its next run.
+    fn set(&self, line: &str) {
+        let path = self.state().join("receiver.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        write(
+            &path,
+            &text.replacen("[receiver]", &format!("[receiver]\n{line}"), 1),
+            0o600,
+        );
+    }
+
     fn probe(&self, issues: Option<&str>) -> Answer {
         let object = self.commit("lander", &[]);
         let name = format!("refs/lander/probe/{}", hgl_ai_kit::hub::new_id());
@@ -344,19 +432,25 @@ impl<'a> Repo<'a> {
         serde_json::from_str(line.1.trim()).unwrap()
     }
 
-    fn source(&self) -> Source {
-        self.probe(Some("")).source.unwrap()
+    async fn land(&self) -> Land {
+        self.land_for("").await
     }
 
-    fn land(&self) -> Land {
-        let source = self.source();
+    /// A landing by the rules, with everything as it stands now.
+    async fn land_for(&self, issues: &str) -> Land {
+        let source = self.probe(Some(issues)).source.unwrap();
+        let settings = std::fs::read(self.forge.path("landing.toml")).unwrap();
         Land {
             pr: 1,
             base: self.base.clone(),
             head: self.head.clone(),
             visit: source.visit,
-            issues: vec![],
-            facts: Some(source.facts),
+            rules: Some(Evidence {
+                issues: issues.split(',').filter_map(|i| i.parse().ok()).collect(),
+                facts: source.facts,
+                hub: bound(&self.forge.hub).await,
+                settings: hex::encode(<Sha256 as sha2::Digest>::digest(settings)),
+            }),
         }
     }
 
@@ -473,7 +567,7 @@ async fn a_source_change_that_wins_refuses_both_refs() {
     .enumerate()
     {
         let r = Repo::new(&forge, &format!("first{n}"), change == "fork").await;
-        let mark = r.mark_after(&r.mark, Some(r.land()));
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("before");
         let push = Repo::spawn(&mut r.landing(&mark));
         r.reached("before");
@@ -546,7 +640,7 @@ async fn an_accepted_landing_commits_before_a_competing_change() {
     let forge = Forge::start().await;
     for (name, fork) in [("own", false), ("forked", true)] {
         let r = Repo::new(&forge, name, fork).await;
-        let mark = r.mark_after(&r.mark, Some(r.land()));
+        let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("held");
         let push = Repo::spawn(&mut r.landing(&mark));
         r.reached("held");
@@ -597,7 +691,7 @@ async fn an_accepted_landing_commits_before_a_competing_change() {
 async fn a_wrong_or_missing_guard_moves_nothing() {
     let forge = Forge::start().await;
     let r = Repo::new(&forge, "guard", false).await;
-    let good = r.land();
+    let good = r.land().await;
     let main = format!("{}:{MAIN}", r.merge);
     let refuse = |mut cmd: Command, why: &str| {
         let out = cmd.output().unwrap();
@@ -659,7 +753,10 @@ async fn a_wrong_or_missing_guard_moves_nothing() {
         ),
         (
             Land {
-                facts: Some("0".repeat(64)),
+                rules: good.rules.clone().map(|e| Evidence {
+                    facts: "0".repeat(64),
+                    ..e
+                }),
                 ..good.clone()
             },
             "changed on the forge",
@@ -707,12 +804,7 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
             .api("owner", "POST", &format!("{api}/pulls/1/reviews"), review)
             .await["id"]
             .to_string();
-        let source = r.probe(Some(&issue)).source.unwrap();
-        let land = Land {
-            issues: vec![issue.parse().unwrap()],
-            facts: Some(source.facts),
-            ..r.land()
-        };
+        let land = r.land_for(&issue).await;
         let mark = r.mark_after(&r.mark, Some(land.clone()));
         r.arm("before");
         let push = Repo::spawn(&mut r.landing(&mark));
@@ -743,7 +835,7 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
         let mark = r.mark_after(
             &r.mark,
             Some(Land {
-                facts: None,
+                rules: None,
                 ..land
             }),
         );
@@ -758,7 +850,7 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
 async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
     let forge = Forge::start().await;
     let mut r = Repo::new(&forge, "late", false).await;
-    let mark = r.mark_after(&r.mark, Some(r.land()));
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("late");
     let push = Repo::spawn(&mut r.landing(&mark));
     r.reached("late");
@@ -769,7 +861,7 @@ async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
     assert!(!push.wait_with_output().unwrap().status.success());
     r.assert_unmoved("fenced");
 
-    let mark = r.mark_after(&r.mark, Some(r.land()));
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&mark));
     // The source may move now. Two restarts fence before they read main.
     let next = r.commit("writer", &[&r.head]);
@@ -809,10 +901,8 @@ fn gone(pid: i32) {
 async fn a_killed_push_or_an_overdue_one_lets_go_without_landing() {
     let forge = Forge::start().await;
     let r = Repo::new(&forge, "killed", false).await;
-    let settings = r.state().join("receiver.toml");
-    let text = std::fs::read_to_string(&settings).unwrap();
-    write(&settings, &format!("{text}hold_limit = \"1s\"\n"), 0o600);
-    let mark = r.mark_after(&r.mark, Some(r.land()));
+    r.set("hold_limit = \"1s\"");
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
     let push = Repo::spawn(&mut r.landing(&mark));
     // The holder ends the push at its limit. Only then does the hook go on.
@@ -830,7 +920,7 @@ async fn a_killed_push_or_an_overdue_one_lets_go_without_landing() {
 async fn a_copy_of_the_primary_has_another_identity() {
     let forge = Forge::start().await;
     let r = Repo::new(&forge, "primary", false).await;
-    let mark = r.mark_after(&r.mark, Some(r.land()));
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
     let bare = r.bare("owner");
     let real = bare.with_extension("real");
     std::fs::rename(&bare, &real).unwrap();

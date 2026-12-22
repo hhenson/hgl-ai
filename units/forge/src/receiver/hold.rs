@@ -4,7 +4,7 @@
 //! A hook ends before Git commits, so a second process keeps the locks. The
 //! `committed` or `aborted` hook tells it to let go. It also lets go when the
 //! push is gone: Git can then commit nothing more.
-use super::{Config, Land, Place, facts, wait};
+use super::{Config, Land, Place, facts, hub, wait};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,8 +51,16 @@ pub(super) fn start(place: &Place, ask: &Request) -> Result<()> {
     let mut stdin = child.stdin.take().context("no pipe")?;
     stdin.write_all(serde_json::to_string(ask)?.as_bytes())?;
     drop(stdin);
+    let mut out = child.stdout.take().context("no pipe")?;
+    let limit = wait(&place.config()?.check_limit)?;
+    if ready([out.as_raw_fd()], limit)?.is_none() {
+        // Its own processes let go when their input ends with it.
+        child.kill()?;
+        child.wait()?;
+        bail!("refused: the check took too long");
+    }
     let mut said = String::new();
-    BufReader::new(child.stdout.take().context("no pipe")?).read_line(&mut said)?;
+    BufReader::new(&mut out).read_line(&mut said)?;
     ensure!(said.trim() == HELD, "refused: {}", said.trim());
     Ok(())
 }
@@ -134,16 +142,21 @@ fn signal(push: &OwnedFd, signal: i32) {
     }
 }
 
-/// Which of the two is ready first, or `None` when the time is over.
-fn first(line: &UnixListener, push: &OwnedFd, limit: Duration) -> Result<Option<usize>> {
-    let fd = |fd| libc::pollfd {
+/// Which descriptor is ready first, or `None` when the time is over.
+fn ready<const N: usize>(fds: [i32; N], limit: Duration) -> Result<Option<usize>> {
+    let mut fds = fds.map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
+    });
+    // SAFETY: `fds` holds N valid entries for the length of the call.
+    let n = unsafe {
+        libc::poll(
+            fds.as_mut_ptr(),
+            N as libc::nfds_t,
+            i32::try_from(limit.as_millis())?,
+        )
     };
-    let mut fds = [fd(line.as_raw_fd()), fd(push.as_raw_fd())];
-    // SAFETY: `fds` holds two valid entries for the length of the call.
-    let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, i32::try_from(limit.as_millis())?) };
     ensure!(n >= 0, "poll: {}", std::io::Error::last_os_error());
     Ok(fds.iter().position(|f| f.revents != 0))
 }
@@ -165,12 +178,26 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let cfg = place.config()?;
     let limit = wait(&cfg.hold_limit)?;
     let push = pidfd(place.push)?;
+    let hub_wait = wait(&cfg.hub_wait)?;
+    let runtime = hub::runtime()?;
+    // Connect first: an absent hub then costs the forge no waiting.
+    let reader = match &land.rules {
+        Some(_) => Some(hub::within(&runtime, hub_wait, hub::Reader::open(&cfg))?),
+        None => None,
+    };
     // Every write of the forge waits from here: rebinding, dismissal, labels.
     let mut db = facts::Database::open(&cfg, "BEGIN IMMEDIATE")?;
     let at = facts::bind(&mut db, &cfg, &ask.dir, ask.repo, land.pr)?;
     let source = SourceLock::take(&cfg, &at, &land.head)?;
-    at.source(&mut db, ask.repo, land.pr, &land.issues)?
+    at.source(&mut db, ask.repo, land.pr, land.issues())?
         .require(land)?;
+    // The hub shares no transaction with Git, so it is read last. A write that
+    // it stored before this read refuses the attempt; a later one follows it.
+    if let (Some(rules), Some(reader)) = (&land.rules, reader) {
+        rules.settings_unchanged(&cfg)?;
+        hub::within(&runtime, hub_wait, reader.unchanged(&rules.hub))?;
+    }
+    drop(runtime);
     let path = socket(place);
     // Left by a holder that was killed. The number is free, so its push ended.
     let _ = std::fs::remove_file(&path);
@@ -179,7 +206,7 @@ fn held(place: &Place, text: &str) -> Result<()> {
     std::io::stdout().flush()?;
     let mut end = [libc::SIGTERM, libc::SIGKILL].into_iter();
     let told = loop {
-        match first(&line, &push, limit)? {
+        match ready([line.as_raw_fd(), push.as_raw_fd()], limit)? {
             Some(0) => break Some(line.accept()?),
             Some(_) => break None,
             // Never let go of a push that can still commit. End it first.
