@@ -522,6 +522,7 @@ impl Notes for PlayedController {
 fn played(lose_ack: bool) -> Dispatch {
     Dispatch {
         notes: Arc::new(PlayedController { lose_ack }),
+        consumed: Arc::new(InOrder),
         ..service()
     }
 }

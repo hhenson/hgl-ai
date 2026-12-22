@@ -36,6 +36,7 @@ async fn a_retained_pick_publishes_under_the_revision_that_authorized_it() {
         if published {
             let d = Dispatch {
                 notes: Arc::new(CutDelivery),
+                consumed: Arc::new(InOrder),
                 ..service()
             };
             assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
@@ -280,6 +281,7 @@ async fn a_delivered_review_survives_supersession_before_the_pool_save() {
     let answering = p.answer_requests(&unit).await;
     let d = Dispatch {
         notes: Arc::new(LostReviewAck),
+        consumed: Arc::new(InOrder),
         ..service()
     };
     assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));

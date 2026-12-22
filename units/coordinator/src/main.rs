@@ -17,6 +17,7 @@ async fn main() -> Result<()> {
     let service = Service::new("coordinator", env!("CARGO_PKG_VERSION"), hub.clone());
     let dispatch = Dispatch {
         notes: Arc::new(hgl_ai_coordinator::Inbox),
+        consumed: Arc::new(hgl_ai_coordinator::Floor),
         landing: toml::from_str(&std::fs::read_to_string(config.landing)?)?,
         bind_seconds: config.bind_seconds,
     };

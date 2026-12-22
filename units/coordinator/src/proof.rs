@@ -25,8 +25,8 @@ pub(crate) struct Proofs {
     // and other heads to be judged on their own evidence.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     review_conflicts: BTreeSet<(u64, String)>,
-    // Signoffs after their sender's revocation cutoff whose earlier
-    // retained history was read from a timeline folded through them.
+    // Proofs after their sender's revocation cutoff, once this unit had
+    // consumed every event through the cutoff.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     settled: BTreeSet<String>,
 }
@@ -140,16 +140,16 @@ impl Seen {
         matches!(self.reviewer, Some(Seat::Control { .. }))
     }
 
-    /// A signoff after its sender's revocation cutoff still folds to an
-    /// earlier original at or below it. That original can be delivered
-    /// late, so the task timeline must show it first.
-    pub(crate) fn revoked_before(&self, settings: &LandingSettings) -> Option<u64> {
-        self.signoff()
+    /// A signoff or checkout answer after its sender's revocation cutoff
+    /// still folds to an earlier original at or below it, which can be
+    /// delivered late.
+    fn revoked_before(&self, settings: &LandingSettings) -> Option<u64> {
+        (!self.original.is_empty())
             .then(|| settings.cutoff_below(&self.sender, self.seq))
             .flatten()
     }
 
-    pub(crate) fn same_original(&self, other: &Seen) -> bool {
+    fn same_original(&self, other: &Seen) -> bool {
         !self.original.is_empty() && self.original == other.original && self.seq < other.seq
     }
 
@@ -308,23 +308,16 @@ impl Proofs {
             .filter(|cutoff| !self.settled.contains(id) && !self.has_earlier(s, *cutoff))
     }
 
-    /// Signoffs that cannot count until the task timeline shows whether a
-    /// revoked original preceded them: (id, place, cutoff).
-    pub fn unsettled(&self, settings: &LandingSettings) -> Vec<(String, u64, u64)> {
+    /// Proofs that cannot count until every event through their sender's
+    /// cutoff is known: (id, cutoff).
+    pub fn unsettled(&self, settings: &LandingSettings) -> Vec<(String, u64)> {
         self.seen
             .iter()
             .filter_map(|(id, s)| {
                 self.unsettled_cutoff(id, s, settings)
-                    .map(|cutoff| (id.clone(), s.seq, cutoff))
+                    .map(|cutoff| (id.clone(), cutoff))
             })
             .collect()
-    }
-
-    /// Fold a retained earlier original of the signoff `id` before it.
-    pub fn earlier(&mut self, id: &str, earlier_id: &str, earlier: Seen) {
-        if self.seen.get(id).is_some_and(|s| earlier.same_original(s)) {
-            self.record(earlier_id, earlier);
-        }
     }
 
     pub fn settle(&mut self, id: &str) {

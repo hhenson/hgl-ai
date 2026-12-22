@@ -193,23 +193,35 @@ async fn carried_families_belong_to_the_first_worker_binding_even_when_main_reac
 
 #[tokio::test]
 async fn a_new_id_cannot_move_sol_past_a_sequence_limited_revocation() {
-    let (p, unit, ctx, m) = setup_route(19, false, false).await;
-    let answering = p.answer_requests(&unit).await;
-    play(&ctx, &m).await;
-    let mut d = service();
-    d.landing = serde_json::from_value(json!({
-        "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[]}}},
-        "landing":{"overriders":[],"revoked":[{"identity":"bridge.host-b","through_seq":41}]}
-    }))
-    .unwrap();
-    let mut first = receipt(&asks(&p)[0], 41, SOL, "clean");
-    assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
-    first.place.seq = 60;
-    first.env.id = "new-id-for-revoked-sol".into();
-    assert_eq!(d.handle(&ctx, &first).await, Handled::Done);
-    assert_eq!(asks(&p).len(), 1);
-    assert!(decisions(&p, "escalate").is_empty());
-    assert!(answering.findings().is_empty());
+    for reverse in [false, true] {
+        let (p, unit, ctx, m) = setup_route(19, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let mut d = service();
+        d.landing = serde_json::from_value(json!({
+            "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[]}}},
+            "landing":{"overriders":[],"revoked":[{"identity":"bridge.host-b","through_seq":41}]}
+        }))
+        .unwrap();
+        let first = receipt(&asks(&p)[0], 41, SOL, "clean");
+        let mut copy = first.clone();
+        copy.place.seq = 60;
+        copy.env.id = "new-id-for-revoked-sol".into();
+        let order = if reverse {
+            // 41 is still outstanding here when the identical answer comes
+            // under its new ID. Route sees no credit for it before 41.
+            d.consumed = Arc::new(Behind(41));
+            [&copy, &first]
+        } else {
+            [&first, &copy]
+        };
+        for e in order {
+            assert_eq!(d.handle(&ctx, e).await, Handled::Done);
+            assert_eq!(asks(&p).len(), 1, "{reverse}");
+        }
+        assert!(decisions(&p, "escalate").is_empty());
+        assert!(answering.findings().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -487,7 +499,7 @@ async fn a_new_id_copy_cannot_restore_a_revoked_signoff() {
     for (case, signed) in [
         ("copy", false),
         ("copy-first", false),
-        ("ready-between", false),
+        ("excluded", false),
         ("independent", true),
     ] {
         let (p, unit, ctx, m) = setup_route(19, true, true).await;
@@ -510,44 +522,29 @@ async fn a_new_id_copy_cannot_restore_a_revoked_signoff() {
                 {"identity":original.env.sender,"through_seq":original.place.seq}]}
         }))
         .unwrap();
-        let timeline = || async {
-            let rows: Vec<_> = [&original, &copy]
-                .map(|e| json!({"place":e.place.seq,"id":e.env.id,"kind":e.env.kind}))
-                .into();
-            let doc = json!({"repo":"demo","issue":12,"rows":rows,
-                "folded":{"id":copy.env.id,"place":copy.place.seq}});
-            p.connect("state")
-                .doc_create("doc.state.timeline.demo.12", doc)
-                .await
-                .unwrap();
-        };
-        if case == "ready-between" {
-            // The original is retained but not yet delivered. Until the
-            // timeline shows what precedes the copy, the row parks: the copy
-            // earns no credit and no request goes out.
-            assert_eq!(d.handle(&ctx, &copy).await, Handled::Done);
-            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-            assert!(all(&p, "note.signoff").is_empty());
-            timeline().await;
-            hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
-            let woken = wakes(&p);
-            assert_eq!(woken.len(), 1);
-            assert_eq!(d.handle(&ctx, &woken[0]).await, Handled::Done);
-            assert_eq!(all(&p, "note.signoff").len(), 1);
-            assert_eq!(d.handle(&ctx, &original).await, Handled::Done);
-        } else {
-            if case != "copy" {
-                timeline().await;
-            }
-            let order = if case == "copy" {
-                [&original, &copy]
-            } else {
-                [&copy, &original]
-            };
-            for e in order {
+        if case == "copy" || case == "independent" {
+            for e in [&original, &copy] {
                 assert_eq!(d.handle(&ctx, e).await, Handled::Done, "{case}");
             }
             assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        } else {
+            // The original is retained but this consumer has not settled
+            // it. A state timeline that omits it, as after a set-aside,
+            // proves nothing: the copy earns no credit and Ready asks.
+            d.consumed = Arc::new(Behind(original.place.seq));
+            if case == "excluded" {
+                let rows = [json!({"place":copy.place.seq,"id":copy.env.id,"kind":copy.env.kind})];
+                let doc = json!({"repo":"demo","issue":12,"rows":rows,
+                    "folded":{"id":copy.env.id,"place":copy.place.seq}});
+                p.connect("state")
+                    .doc_create("doc.state.timeline.demo.12", doc)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(d.handle(&ctx, &copy).await, Handled::Done);
+            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+            assert_eq!(all(&p, "note.signoff").len(), 1, "{case}");
+            assert_eq!(d.handle(&ctx, &original).await, Handled::Done);
         }
         assert_eq!(
             all(&p, "note.signoff").len(),

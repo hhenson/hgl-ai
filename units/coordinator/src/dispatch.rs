@@ -56,8 +56,29 @@ impl Notes for Inbox {
     }
 }
 
+/// Whether this unit's EVT consumer has settled every event through a place.
+/// A proof can then rely on the absence of an earlier original: one at or
+/// below that place was either folded or refused here. The state timeline
+/// cannot show this, since state can exclude an event that the coordinator
+/// still folds.
+#[async_trait]
+pub trait Consumed: Send + Sync {
+    async fn through(&self, hub: &dyn Hub, place: u64) -> Result<bool>;
+}
+
+/// The live consumer's acknowledgement floor.
+pub struct Floor;
+#[async_trait]
+impl Consumed for Floor {
+    async fn through(&self, hub: &dyn Hub, place: u64) -> Result<bool> {
+        let place = hgl_ai_kit::Place::new(hgl_ai_kit::hub::EVENTS, place);
+        Ok(hub.settled(hub.identity(), "coordinator", &place).await?)
+    }
+}
+
 pub struct Dispatch {
     pub notes: std::sync::Arc<dyn Notes>,
+    pub consumed: std::sync::Arc<dyn Consumed>,
     pub landing: crate::LandingSettings,
     pub bind_seconds: u32,
 }

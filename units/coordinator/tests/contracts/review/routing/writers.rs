@@ -690,7 +690,13 @@ async fn no_delivered_place_proves_slice_two_coverage() {
         ("start-note", false),
         ("done-exact", true),
     ] {
-        for first in ["start-copy", "end-copy", "ready-below", "saved"] {
+        for first in [
+            "start-copy",
+            "end-copy",
+            "ready-below",
+            "saved",
+            "saved-label",
+        ] {
             for archive in [false, true] {
                 let name = format!("{case} {first} {archive}");
                 let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
@@ -706,11 +712,16 @@ async fn no_delivered_place_proves_slice_two_coverage() {
                 // slice 2 acknowledged without changing its row.
                 let mut gap = changed(0);
                 inject(&p, &mut gap);
+                // A label slice 2 set aside, above the saved Ready.
+                let mut label = changed(0);
+                label.env.id = "set-aside-label".into();
+                inject(&p, &mut label);
                 inject(&p, &mut copy);
                 for m in &turns {
                     play(&ctx, m).await;
                 }
-                if first == "saved" {
+                let saved = first.starts_with("saved");
+                if saved {
                     // Slice 2 folded Ready, and routed it, before the upgrade.
                     play(&ctx, &ready(gap.place.seq, HEAD, Some(40))).await;
                 }
@@ -729,6 +740,14 @@ async fn no_delivered_place_proves_slice_two_coverage() {
                 match first {
                     "ready-below" => play(&ctx, &ready(gap.place.seq, HEAD, Some(40))).await,
                     "saved" => play(&ctx, &changed(gap.place.seq + 100)).await,
+                    "saved-label" => {
+                        // State covers through the label but not the copy.
+                        revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
+                            doc["folded"] = json!({"id":"event-label","place":label.place.seq});
+                        })
+                        .await;
+                        labels(&p, &ctx, label.place.seq, "demo", 12, "sensitive").await;
+                    }
                     _ => play(&ctx, &ready(30, HEAD, Some(40))).await,
                 }
                 assert_eq!(asks(&p).len(), before, "{name}");
@@ -749,11 +768,7 @@ async fn no_delivered_place_proves_slice_two_coverage() {
                 let choice = one(&ctx).await.choice;
                 assert_eq!(choice.is_ok(), valid, "{name}: {choice:?}");
                 // A saved Ready keeps what slice 2 already sent.
-                let sent = if first == "saved" {
-                    before
-                } else {
-                    usize::from(valid)
-                };
+                let sent = if saved { before } else { usize::from(valid) };
                 assert_eq!(asks(&p).len(), sent, "{name}");
                 assert!(answering.findings().is_empty());
             }
