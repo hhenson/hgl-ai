@@ -13,6 +13,7 @@ mod lock;
 mod note_send;
 mod prepared;
 mod recovery;
+mod replies;
 mod requests;
 mod role_service;
 mod routing;
@@ -31,6 +32,7 @@ use hgl_ai_kit::{
     hub::new_id, testing::player::Contracts,
 };
 use lock::FileLock;
+use replies::Senders;
 use role_service::{Job, TurnOut};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,6 +86,7 @@ struct Bus {
     contracts: Arc<Mutex<Contracts>>,
     publications: Arc<events::Publications>,
     bound: Arc<bound::Documents>,
+    senders: Senders,
 }
 
 impl Bus {
@@ -102,16 +105,37 @@ impl Bus {
     // On a restart the acknowledgement can be missing well past the
     // deduplication window. Check the retained event before replaying.
     async fn publish_once(&self, kind: &str, v: u32, id: &str, body: &Value) -> Result<()> {
+        self.publish_about(kind, v, id, body, None).await
+    }
+
+    /// The same for an event of an admitted reply, whose envelope keeps the ask.
+    async fn publish_about(
+        &self,
+        kind: &str,
+        v: u32,
+        id: &str,
+        body: &Value,
+        ask: Option<&str>,
+    ) -> Result<()> {
         self.check(&format!("{kind}.v{v}"), body)?;
         if let Some(stored) = self.hub.fetch(id).await? {
+            let about = stored.env.about.as_ref().and_then(|a| a.ask.as_deref());
             ensure!(
-                stored.env.kind == kind && stored.env.v == v && stored.body == *body,
+                stored.env.kind == kind
+                    && stored.env.v == v
+                    && stored.body == *body
+                    && about == ask,
                 "event id already used"
             );
         } else {
-            self.hub
-                .publish(Draft::new(kind, body.clone()).v(v).id(id))
-                .await?;
+            let mut draft = Draft::new(kind, body.clone()).v(v).id(id);
+            if let Some(ask) = ask {
+                draft = draft.about(kit::About {
+                    ask: Some(ask.into()),
+                    ..Default::default()
+                });
+            }
+            self.hub.publish(draft).await?;
         }
         Ok(())
     }

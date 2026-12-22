@@ -430,11 +430,27 @@ impl W {
             ask: Some(ask.into()),
             ..demo()
         };
-        let note = Draft::new("note.build", json!({"text":"built"}))
-            .id(id)
-            .about(about);
+        let body = self.build_of(to, ask).await;
+        let note = Draft::new("note.build", body).id(id).about(about);
         let hub = self.h.p.connect("builder");
         hub.send_note_to(to, note).await.unwrap().place
+    }
+
+    /// The record of the build that answers `ask`, and its note's body.
+    async fn build_of(&self, to: &Seat, ask: &str) -> Value {
+        let name = match to {
+            Seat::Control { name } => format!("doc.bridge.seat.control.{name}"),
+            _ => format!("doc.bridge.seat.{}", to.key().unwrap()),
+        };
+        let hub = self.h.p.connect(&self.h.p.identity("bridge"));
+        let doc = hub.doc_get(&name).await.unwrap();
+        let row = doc
+            .and_then(|d| {
+                let rows = d.value["asks"].as_array()?;
+                rows.iter().find(|a| a["id"] == ask).cloned()
+            })
+            .unwrap_or_else(|| json!({}));
+        builder_wrote(&self.h.p, &json!(to), ask, &row, "pass").await
     }
 
     /// The implementor's first turn, cut by a stop of the bridge, with the
@@ -1461,9 +1477,14 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     assert!(cut.is_object());
     // Its answer releases the wait without a turn first. Then the round end
     // runs, then the answer's turn, then the reviewer's.
-    let (examples, _) = w.h.p.contracts.examples("note.test.v1").unwrap();
+    let mut pass: Value = serde_json::from_slice(
+        &std::fs::read(contracts().join("roles/note.test.v1.examples/ok/ready-pass.json")).unwrap(),
+    )
+    .unwrap();
+    pass["body"]["head"] = json!(H1);
+    tester_wrote(&w.h.p, &json!(worker("impl")), &sent.env.id, &pass["body"]).await;
     let tester = w.h.p.connect(&w.h.p.identity("tester"));
-    let answer = Draft::new("note.test", examples[0].value["body"].clone())
+    let answer = Draft::new("note.test", pass["body"].clone())
         .id("answer")
         .about(kit::About {
             ask: Some(sent.env.id.clone()),
@@ -1484,6 +1505,39 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     assert_eq!(first(&runs[2]), "answer");
     assert_eq!(first(&runs[3]), "look");
     assert_eq!(w.h.doc(DOC).await["asks"], json!([]));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_handoff_names_every_ask_that_the_seat_still_waits_on() {
+    use futures::StreamExt;
+    let mut w = W::new().await;
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    let mut requests = builder.requests("builder").await.unwrap();
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    // Roles' record names none: the bridge completes it.
+    let mut asks = wrote(H1);
+    asks["messages"] = json!([{"kind":"req.builder.run","body":{"id":"20261219-085000-4c2a19",
+        "repo":"demo","issue":12,"head":H1,"purpose":"ready","unit":"demo",
+        "test":{"release":true}}}]);
+    w.roles.answer(1, asks);
+    w.assign("asks").await;
+    let taken = requests.next().await.unwrap().unwrap();
+    let m = taken.message.as_ref().unwrap();
+    let reply = json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}});
+    builder.answer(m, reply).await.unwrap();
+    taken.ack().await.unwrap();
+    let doc = w
+        .until(DOC, |d| {
+            d.get("turn").is_none() && d["asks"][0].get("request").is_none()
+        })
+        .await;
+    assert_eq!(doc["asks"][0]["expected"], "release");
+    let handoff = w.h.doc(HANDOFF).await;
+    assert_eq!(handoff["role"]["asked"], json!([m.env.id]), "{handoff}");
+    assert_eq!(handoff["role"]["head"], H1);
     running.stop().await.unwrap();
     w.check();
 }
@@ -2245,9 +2299,12 @@ async fn bind_after_the_note_write(cut_end: bool) {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
-    let note = Draft::new("note.build", json!({"text":"built"}))
-        .id("built")
-        .about(about);
+    let note = Draft::new(
+        "note.build",
+        w.build_of(&worker("impl"), "req-0104-7c1e").await,
+    )
+    .id("built")
+    .about(about);
     let builder = w.h.p.connect("builder");
     let place = builder
         .send_note_to(&worker("impl"), note)
@@ -2634,6 +2691,8 @@ async fn writer_starts_and_ends_pair_as_the_coordinator_reads_them() {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
+    let to = json!(worker("impl"));
+    tester_wrote(&w.h.p, &to, "req-0104-7c1e", &pass["body"]).await;
     let note = Draft::new("note.test", pass["body"].clone())
         .id("pass")
         .about(about);
@@ -2761,9 +2820,20 @@ async fn topic_build_wait(after_scan: bool) {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
-    let built = Draft::new("note.build", json!({"text":"built"}))
-        .id("built")
-        .about(about);
+    let built = Draft::new(
+        "note.build",
+        w.build_of(
+            &Seat::Topic {
+                name: "desk".into(),
+                repo: "demo".into(),
+                issue: 12,
+            },
+            "req-0104-7c1e",
+        )
+        .await,
+    )
+    .id("built")
+    .about(about);
     let builder = w.h.p.connect("builder");
     let topic = Seat::Topic {
         name: "desk".into(),
@@ -3025,8 +3095,8 @@ async fn a_restart_while_a_topic_admits_a_note_settles_the_seats_own_ask() {
         .hub
         .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
         .await;
-    // Its answer starts a topic turn; the bridge stops before the seat's
-    // ask is settled.
+    // Its answer starts a topic turn; the bridge stops after the note's claim
+    // and before the seat's ask is retired.
     let settle = w.h.p.hub.gate(&format!("put:{SEAT}"));
     let answer = Draft::new("note.answer", json!({"text":"Yes"}))
         .id("answer")
@@ -3036,18 +3106,18 @@ async fn a_restart_while_a_topic_admits_a_note_settles_the_seats_own_ask() {
         });
     let owner = w.h.p.connect("owner");
     let answer = owner.send_note("desk", answer).await.unwrap().place;
-    // The ask settles before the note's admission.
+    // The topic keeps the claim until the seat's ask is retired.
     settle.reached().await;
-    let hub = w.h.p.connect(&w.h.p.identity("bridge"));
-    assert!(
-        hub.doc_get("doc.bridge.note.answer")
-            .await
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        w.h.doc("doc.bridge.note.answer").await["end"]["kind"],
+        "turn"
     );
+    let topic = w.h.doc(TOPIC).await;
+    assert_eq!(topic["turn"]["claim"]["match"]["id"], "q-0123abcd");
+    assert_eq!(w.h.doc(SEAT).await["asks"][0]["id"], "q-0123abcd");
     running.stop().await.unwrap();
     settle.open();
-    // Delivered again, the note settles the ask and runs.
+    // The restart finishes the claim.
     let running = w.start().await;
     w.until(SEAT, |d| d.get("asks").is_none_or(|a| a == &json!([])))
         .await;
@@ -3079,6 +3149,8 @@ async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
+    let to = json!(worker("impl"));
+    tester_wrote(&w.h.p, &to, "req-0104-7c1e", &pass["body"]).await;
     let note = Draft::new("note.test", pass["body"].clone())
         .id("pass")
         .about(about);
@@ -3243,9 +3315,20 @@ async fn a_topics_build_wait_holds_the_tree_from_a_round_end() {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
-    let built = Draft::new("note.build", json!({"text":"built"}))
-        .id("built")
-        .about(about);
+    let built = Draft::new(
+        "note.build",
+        w.build_of(
+            &Seat::Topic {
+                name: "desk".into(),
+                repo: "demo".into(),
+                issue: 12,
+            },
+            "req-0104-7c1e",
+        )
+        .await,
+    )
+    .id("built")
+    .about(about);
     let builder = w.h.p.connect("builder");
     let topic = Seat::Topic {
         name: "desk".into(),

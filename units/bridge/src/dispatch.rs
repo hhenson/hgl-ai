@@ -225,36 +225,6 @@ pub(super) fn note_key(id: &str) -> String {
     format!("doc.bridge.note.{id}")
 }
 
-pub(super) fn answers(ask: &Value, msg: &Message) -> bool {
-    let Some(id) = msg.env.about.as_ref().and_then(|a| a.ask.as_deref()) else {
-        return false;
-    };
-    if ask["id"] != id || (ask["task"].is_object() && ask["task"] != task(msg)) {
-        return false;
-    }
-    if msg.env.kind == "note.report" {
-        return msg
-            .env
-            .sender
-            .strip_prefix("bridge.")
-            .is_some_and(|host| kit::hub::is_seat(host) && !host.contains('_'))
-            && matches!(
-                (ask["kind"].as_str(), msg.env.role.as_deref()),
-                (Some("debug"), Some("debugger")) | (Some("tests"), Some("test-writer"))
-            );
-    }
-    matches!(
-        (
-            ask["kind"].as_str(),
-            msg.env.kind.as_str(),
-            msg.env.sender.as_str()
-        ),
-        (Some("build"), "note.build", "builder")
-            | (Some("build" | "test"), "note.test", "tester")
-            | (Some("question"), "note.answer", "owner")
-    )
-}
-
 /// The task of an ask in the document `value`: the ask's own, else the one
 /// that a worker or a topic is of. The contract's rows need not name it.
 pub(super) fn ask_task(value: &Value, ask: &Value) -> Value {
@@ -269,7 +239,7 @@ pub(super) fn ask_task(value: &Value, ask: &Value) -> Value {
     }
 }
 
-fn closes(value: &Value, ask: &Value, msg: &Message) -> bool {
+pub(super) fn closes(value: &Value, ask: &Value, msg: &Message) -> bool {
     let of = ask_task(value, ask);
     matches!(msg.env.kind.as_str(), "note.landed" | "note.closed")
         && msg.env.sender == "coordinator"
@@ -277,9 +247,11 @@ fn closes(value: &Value, ask: &Value, msg: &Message) -> bool {
         && of == task(msg)
 }
 
-/// Whether `msg` ends `ask` of the document `value`.
-pub(super) fn settles(value: &Value, ask: &Value, msg: &Message) -> bool {
-    answers(ask, msg) || closes(value, ask, msg)
+/// Whether `msg` may end `ask` of the document `value`: it closes its task, or
+/// it is the reply that the row asks for. The reply's work is proven at the
+/// note's admission ([`replies::prove`]).
+pub(super) fn settles(by: &Senders, value: &Value, ask: &Value, msg: &Message) -> bool {
+    replies::candidate(by, value, ask, msg) || closes(value, ask, msg)
 }
 
 pub(super) fn waiting(ask: &Value) -> bool {
@@ -288,9 +260,9 @@ pub(super) fn waiting(ask: &Value) -> bool {
 
 /// Whether `msg` waits behind a build or a test run that the seat of `value`
 /// awaits. Every note of a worker or a topic is of its one task.
-pub(super) fn waits(value: &Value, msg: &Message) -> bool {
+pub(super) fn waits(by: &Senders, value: &Value, msg: &Message) -> bool {
     let bound = matches!(value["seat"]["kind"].as_str(), Some("worker" | "topic"));
-    !releases(value, msg)
+    !releases(by, value, msg)
         && bindings::list(value, "asks")
             .iter()
             .any(|a| waiting(a) && (bound || a["task"].is_null() || a["task"] == task(msg)))
@@ -298,7 +270,12 @@ pub(super) fn waits(value: &Value, msg: &Message) -> bool {
 
 // Once the sender has permission to publish, defer only the notes that
 // could retire that publication. Replay completion wakes admission.
-pub(super) fn publishing(value: &Value, journal: &recovery::Journal, msg: &Message) -> bool {
+pub(super) fn publishing(
+    by: &Senders,
+    value: &Value,
+    journal: &recovery::Journal,
+    msg: &Message,
+) -> bool {
     value["events"].as_array().into_iter().flatten().any(|e| {
         (e["publishing"] == true
             || e["id"]
@@ -308,7 +285,7 @@ pub(super) fn publishing(value: &Value, journal: &recovery::Journal, msg: &Messa
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|a| a["event_id"] == e["id"] && settles(value, a, msg))
+                .any(|a| a["event_id"] == e["id"] && settles(by, value, a, msg))
     })
 }
 
@@ -334,20 +311,28 @@ pub(super) async fn journal(bus: &Bus, seat: &str, value: &Value) -> Result<reco
     recovery::read(bus, seat).await
 }
 
-/// The ids of the asks of `value` that `msg` ends. A turn keeps them from its
-/// reservation (`answers`): the hub may let the note go before they are
-/// cleared.
-pub(super) fn settled(value: &Value, msg: &Message) -> Value {
+fn ids(value: &Value, of: impl Fn(&Value) -> bool) -> Value {
     bindings::list(value, "asks")
         .iter()
-        .filter(|a| settles(value, a, msg))
+        .filter(|a| of(a))
         .map(|a| a["id"].clone())
         .collect()
 }
 
-pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
-    let ids = settled(value, msg);
-    clear(value, &ids);
+/// The ids of the asks of `value` that the closure `msg` ends.
+pub(super) fn closed(value: &Value, msg: &Message) -> Value {
+    ids(value, |a| closes(value, a, msg))
+}
+
+/// What a turn of a bridge from before `answers` ended: it was admitted under
+/// that bridge's rules, so its note is not judged again.
+pub(super) fn admitted_before(value: &Value, msg: &Message) -> Value {
+    let named = msg.env.about.as_ref().and_then(|a| a.ask.as_deref());
+    ids(value, |a| {
+        closes(value, a, msg)
+            || named.is_some_and(|id| a["id"] == id)
+                && (!a["task"].is_object() || a["task"] == task(msg))
+    })
 }
 
 /// End the asks named in `ids`. None are where a turn saved none.
@@ -379,10 +364,10 @@ pub(super) fn clear(value: &mut Value, ids: &Value) {
 }
 
 /// Whether `msg` answers or closes one of the asks awaited in `value`.
-pub(super) fn releases(value: &Value, msg: &Message) -> bool {
+pub(super) fn releases(by: &Senders, value: &Value, msg: &Message) -> bool {
     bindings::list(value, "asks")
         .iter()
-        .any(|a| waiting(a) && settles(value, a, msg))
+        .any(|a| waiting(a) && settles(by, value, a, msg))
 }
 
 impl SeatRt {
@@ -575,6 +560,7 @@ impl SeatRt {
             if let Some(turn) = body["turn"].as_object_mut() {
                 turn.remove("question_receipts");
                 turn.remove("answers");
+                turn.remove("claim");
             }
             "busy"
         } else if self.retiring {
@@ -625,14 +611,14 @@ impl SeatRt {
         // Leave moved notes in place. Scan each delivery at most once so
         // it cannot block another task in the same admission pass.
         let mut i = 0;
-        let (key, old, mut note) = loop {
+        let (key, old, mut note, found) = loop {
             let Some(d) = self.pending.get(i) else {
                 return Ok(());
             };
             let msg = d.message.as_ref().unwrap();
             if state.holding(&self.cfg, &task(msg)).is_some()
-                || waits(&own, msg)
-                || publishing(&own, &seat_journal, msg)
+                || waits(&bus.senders, &own, msg)
+                || publishing(&bus.senders, &own, &seat_journal, msg)
             {
                 i += 1;
                 continue;
@@ -650,31 +636,39 @@ impl SeatRt {
                 continue;
             }
             let key = note_key(&msg.env.id);
-            let Some(old) = bus.hub.doc_get(&key).await? else {
-                break (
-                    key,
-                    None,
-                    json!({"seat":self.cfg.seat(),"note":msg.env.id,"seq":msg.place.seq}),
-                );
-            };
-            bus.check("doc.bridge.note.v1", &old.value)?;
-            ensure!(old.value["note"] == msg.env.id, "wrong note");
-            if old.value.get("end").is_some() {
-                d.ack().await?;
-                self.pending.remove(i);
-                continue;
+            let old = bus.hub.doc_get(&key).await?;
+            if let Some(old) = &old {
+                bus.check("doc.bridge.note.v1", &old.value)?;
+                ensure!(old.value["note"] == msg.env.id, "wrong note");
+                if old.value.get("end").is_some() {
+                    d.ack().await?;
+                    self.pending.remove(i);
+                    continue;
+                }
+                if old.value["seat"] != self.cfg.seat() {
+                    i += 1;
+                    continue;
+                }
+                // A moved note can return to this seat while still queued.
+                completion::taken(bus, &self.cfg.name, msg).await?;
             }
-            if old.value["seat"] != self.cfg.seat() {
+            // A reply that its work does not prove stays with its wait.
+            let Some(found) = replies::admit(bus, (&doc.name, &doc.value), None, msg).await? else {
                 i += 1;
                 continue;
-            }
-            // A moved note can return to this seat while still queued.
-            completion::taken(bus, &self.cfg.name, msg).await?;
-            break (key, Some(old.revision), old.value);
+            };
+            let (at, note) = match old {
+                Some(old) => (Some(old.revision), old.value),
+                None => (
+                    None,
+                    json!({"seat":self.cfg.seat(),"note":msg.env.id,"seq":msg.place.seq}),
+                ),
+            };
+            break (key, at, note, found);
         };
         let d = self.pending.remove(i).unwrap();
         let msg = d.message.as_ref().unwrap();
-        let job = Job::new(
+        let mut job = Job::new(
             &self.cfg,
             &doc.value["topics"],
             state.revision,
@@ -685,7 +679,10 @@ impl SeatRt {
         let before = doc.value.clone();
         let mut next = before.clone();
         next["turn"] = job.turn.clone();
-        next["turn"]["answers"] = settled(&before, msg);
+        next["turn"]["answers"] = replies::ends(&doc.name, &before, msg, found.as_ref());
+        if let Some(found) = &found {
+            replies::claim(&mut next["turn"], &msg.env.id, old, found);
+        }
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         // A rule changed during admission. Process it in watch order.
@@ -706,10 +703,11 @@ impl SeatRt {
                 other?;
             }
         }
-        clear_answers(&mut next, msg);
+        replies::commit(&doc.name, &mut next);
         if doc.value != next {
             doc.save(bus, next).await?;
         }
+        replies::matched(&mut job, &doc.value["turn"]);
         drop(doc);
         job.publish(bus).await?;
         let (decision, rx) = mpsc::channel(4);
@@ -790,6 +788,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let mut cfg = SeatConfig {
             name: "desk".into(),
@@ -869,8 +868,9 @@ mod tests {
             body,
             place: kit::Place::new("notes", 1),
         };
-        assert!(answers(&value["asks"][0], &msg));
-        assert!(waits(&value, &msg));
+        let by = Senders::default();
+        assert!(settles(&by, &value, &value["asks"][0], &msg));
+        assert!(waits(&by, &value, &msg));
     }
 
     /// The contract's rows name no task: a worker's asks are of its own.
@@ -894,44 +894,58 @@ mod tests {
         let ask = json!({"id":"build","kind":"build","turn":"before"});
         let mut worker = json!({"asks":[ask],
             "seat":{"kind":"worker","role":"impl","repo":"demo","issue":12}});
-        assert!(releases(&worker, &note("note.landed", Some(12))));
-        assert!(!releases(&worker, &note("note.landed", Some(13))));
-        clear_answers(&mut worker, &note("note.landed", Some(12)));
+        let by = Senders::default();
+        assert!(releases(&by, &worker, &note("note.landed", Some(12))));
+        assert!(!releases(&by, &worker, &note("note.landed", Some(13))));
+        let ids = closed(&worker, &note("note.landed", Some(12)));
+        clear(&mut worker, &ids);
         assert_eq!(worker["asks"], json!([]));
         // Every note of a worker waits behind its build, one of no task too.
         worker["asks"] = json!([ask]);
-        assert!(waits(&worker, &note("note.assign", None)));
+        assert!(waits(&by, &worker, &note("note.assign", None)));
         worker["asks"][0]["task"] = json!({"repo":"demo","issue":12});
-        assert!(waits(&worker, &note("note.assign", None)));
+        assert!(waits(&by, &worker, &note("note.assign", None)));
         // A control seat has no task of its own.
         let desk = json!({"asks":[ask],"seat":{"kind":"control","name":"desk"}});
-        assert!(!releases(&desk, &note("note.landed", Some(12))));
+        assert!(!releases(&by, &desk, &note("note.landed", Some(12))));
     }
 
     #[test]
     fn only_the_matching_bridge_role_can_answer_a_report_ask() {
-        let report = |sender: &str, role: &str| {
-            let (env, body) = Draft::new("note.report", json!({}))
-                .from_seat("helper", role)
-                .about(kit::About {
-                    ask: Some("asked".into()),
-                    ..Default::default()
-                })
-                .stamp(sender, &kit::ScriptedClock::at_epoch());
+        let build = "20261218-000000-abcdef";
+        let report = |sender: &str, role: &str, of: &str, to: &str| {
+            let (mut env, body) =
+                Draft::new("note.report", json!({"of":of,"ask":"asked","build":build}))
+                    .from_seat("helper", role)
+                    .about(kit::About {
+                        ask: Some("asked".into()),
+                        ..Default::default()
+                    })
+                    .stamp(sender, &kit::ScriptedClock::at_epoch());
+            env.to = Some(to.into());
             Message {
                 env,
                 body,
                 place: kit::Place::new("notes", 1),
             }
         };
+        let by = Senders::default();
+        let desk = json!({"seat":{"kind":"control","name":"desk"}});
         for (kind, role, other) in [
             ("debug", "debugger", "test-writer"),
             ("tests", "test-writer", "debugger"),
         ] {
-            let ask = json!({"id":"asked","kind":kind});
-            assert!(answers(&ask, &report("bridge.local", role)));
-            assert!(!answers(&ask, &report("coordinator", role)));
-            assert!(!answers(&ask, &report("bridge.local", other)));
+            let ask = json!({"id":"asked","kind":kind,"ref":build,"ref_kind":"build"});
+            let answers = |msg: Message| settles(&by, &desk, &ask, &msg);
+            assert!(answers(report("bridge.local", role, kind, "desk")));
+            assert!(!answers(report("coordinator", role, kind, "desk")));
+            assert!(!answers(report("bridge.local", other, kind, "desk")));
+            assert!(!answers(report("bridge.local", role, "other", "desk")));
+            assert!(!answers(report("bridge.local", role, kind, "helpdesk")));
+            let mut unrelated = ask.clone();
+            unrelated["ref"] = json!("20261218-000000-fedcba");
+            let msg = report("bridge.local", role, kind, "desk");
+            assert!(!settles(&by, &desk, &unrelated, &msg));
         }
     }
 }

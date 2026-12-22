@@ -264,6 +264,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),

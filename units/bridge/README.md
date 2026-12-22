@@ -246,6 +246,23 @@ tracked in #2538 and #2539.
 
 The `integration` feature reserves the later live hub tier.
 
+## Replies to asks
+
+`src/replies.rs` decides which reply ends a build, test or helper wait (#2665).
+A reply is from the builder's or the tester's identity in the contracts' hub
+files (singleton or per host; a host must own the work that it states), is
+addressed to the exact seat, and agrees with the request and with the builder's
+or the tester's record of the work. A reply that the bridge cannot prove stays
+queued and the wait stays.
+
+An ask's row keeps `expected` (`build`, `release` or `custom`), `for` and
+`of_build`; roles does not see them. A successful build that awaits tests keeps
+its wait. A row from before has none of these and is checked against the saved
+request in the record. An admitting turn keeps `claim` until the wait is
+retired, and `matched` by note, which `cmd.roles.turn.v2` states. A topic that
+takes the reply to its control seat's own ask retires that row under the
+parent's lock. `handoff.role.asked` names every outstanding ask.
+
 ## v2 tests
 
 - `ended.rs:158` `ends_persist_and_expire`: ends and clearing persist in the

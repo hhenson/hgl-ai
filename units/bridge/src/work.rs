@@ -391,9 +391,11 @@ async fn withdraw(bus: &Bus, doc: &mut Record, id: &str) -> Result<()> {
 pub(super) async fn begin(
     bus: &Bus,
     doc: &Document,
-    job: &Job,
+    job: &mut Job,
     msg: Option<&Message>,
     rules: u64,
+    // The control seat of a topic, for a wait from before its topics.
+    parent: Option<(&str, &Value)>,
 ) -> Result<Begun> {
     let mut doc = doc.lock().await;
     doc.reload(bus).await?;
@@ -408,11 +410,14 @@ pub(super) async fn begin(
         return Ok(Begun::Not);
     }
     let mut note = None;
+    let mut found = None;
     if let Some(msg) = msg {
         // What admission checked, checked again at the revision that the
         // start replaces: a replay can mark a send in between.
         let journal = dispatch::journal(bus, &doc.name, &doc.value).await?;
-        if dispatch::waits(&doc.value, msg) || dispatch::publishing(&doc.value, &journal, msg) {
+        if dispatch::waits(&bus.senders, &doc.value, msg)
+            || dispatch::publishing(&bus.senders, &doc.value, &journal, msg)
+        {
             return Ok(Begun::Not);
         }
         let key = dispatch::note_key(&msg.env.id);
@@ -432,13 +437,22 @@ pub(super) async fn begin(
         }
         value["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         note = Some((key, value, old.map(|d| d.revision)));
+        let Some(reply) = replies::admit(bus, (&doc.name, &doc.value), parent, msg).await? else {
+            return Ok(Begun::Not);
+        };
+        found = reply;
     }
     let mut next = doc.value.clone();
     next["turn"] = job.turn.clone();
     if let Some(msg) = msg {
         // Whoever finds the turn admitted ends these, though the hub no
         // longer has the note.
-        next["turn"]["answers"] = dispatch::settled(&doc.value, msg);
+        next["turn"]["answers"] = replies::ends(&doc.name, &doc.value, msg, found.as_ref());
+        if let Some(found) = &found {
+            let at = note.as_ref().and_then(|(_, _, at)| *at);
+            replies::claim(&mut next["turn"], &msg.env.id, at, found);
+            relist(bus, &doc.name, &mut next, job, &found.ask).await?;
+        }
     }
     if !doc.save_if_current(bus, next).await? {
         return Ok(Begun::Not);
@@ -475,6 +489,7 @@ pub(super) async fn begin(
     if !settle_answers(bus, &mut doc, &job.id).await? {
         return Ok(Begun::Over);
     }
+    replies::matched(job, &doc.value["turn"]);
     // Its start is stated once it is prepared, or with its end.
     completion::publish_notice(bus, &job.turn).await?;
     doc.reload(bus).await?;
@@ -484,15 +499,54 @@ pub(super) async fn begin(
     Ok(Begun::Started)
 }
 
+/// Before a reply is admitted, a handoff that does not list its ask (a draft
+/// list of build ids) is written again with the journal's ids, and the
+/// reservation names the corrected record.
+async fn relist(bus: &Bus, name: &str, next: &mut Value, job: &mut Job, ask: &Value) -> Result<()> {
+    let Some(at) = next["handoff"]["revision"].as_u64() else {
+        return Ok(());
+    };
+    let key = handoff_doc(seat::name_of(name));
+    let Some(old) = bus.hub.doc_get_at(&key, Revision(at)).await? else {
+        return Ok(());
+    };
+    let mut record = old.value;
+    if !record["role"].is_object() || list(&record["role"], "asked").contains(&ask["id"]) {
+        return Ok(());
+    }
+    let mut asked = replies::outstanding(next);
+    if let Some(ids) = asked.as_array_mut()
+        && !ids.contains(&ask["id"])
+    {
+        ids.push(ask["id"].clone());
+    }
+    record["role"]["asked"] = asked;
+    bus.check("doc.bridge.handoff.v1", &record)?;
+    let revision = loop {
+        let live = bus.hub.doc_get(&key).await?;
+        match bus
+            .put(&key, record.clone(), live.map(|d| d.revision))
+            .await
+        {
+            Err(kit::HubError::Conflict { .. }) => continue,
+            other => break other?,
+        }
+    };
+    next["handoff"]["revision"] = json!(revision.0);
+    job.request["handoff"] = json!({"revision":revision.0,"record":record});
+    Ok(())
+}
+
 /// End the asks that the admitted note answers, as the turn's reservation
 /// saved them. False: the turn is no longer the document's.
 async fn settle_answers(bus: &Bus, doc: &mut Record, id: &str) -> Result<bool> {
+    let name = doc.name.clone();
     doc.amend(bus, &|value: &Value| {
         if value["turn"]["id"] != id {
             return Ok(None);
         }
         let mut next = value.clone();
-        dispatch::clear(&mut next, &value["turn"]["answers"]);
+        replies::commit(&name, &mut next);
         Ok((next != *value).then_some(next))
     })
     .await?;
@@ -536,7 +590,7 @@ pub(super) fn run(
 /// Fence the note of the document's turn, where its end is not written yet:
 /// a write without one moves its revision, so the bridge that started the
 /// turn cannot write that end after. True: the turn ran.
-async fn admitted(bus: &Bus, value: &Value) -> Result<bool> {
+pub(super) async fn admitted(bus: &Bus, value: &Value) -> Result<bool> {
     let turn = &value["turn"];
     let Some(note) = turn["notes"][0].as_str() else {
         return Ok(true);
@@ -683,7 +737,7 @@ pub(super) async fn cut(bus: &Bus, value: &Value, rules: &Value) -> Result<Optio
             turn["notice"] = completion::notice(&json!(msg.env.recipient()), &msg);
         }
         if turn.get("answers").is_none() {
-            turn["answers"] = dispatch::settled(value, &msg);
+            turn["answers"] = dispatch::admitted_before(value, &msg);
         }
     }
     // The start of a turn that prepared nothing goes out with its end: its
@@ -795,23 +849,37 @@ pub(super) async fn finish(bus: &Bus, doc: &Document, id: &str, out: &TurnOut) -
         return Ok(false);
     }
     let key = handoff_doc(seat::name_of(&doc.name));
-    let handoff = match out.result.get("handoff") {
-        Some(record) => match write_handoff(bus, &mut doc, id, record).await? {
-            Some(revision) => Some(revision),
-            None => return Ok(false),
-        },
-        None => None,
-    };
     let now = bus.hub.clock().now();
-    let decided = doc
-        .amend(bus, &|value: &Value| {
-            if value["turn"]["id"] != id {
-                return Ok(None);
-            }
-            Ok(Some(ended(value, out, handoff, now)?))
-        })
-        .await?;
-    if !decided {
+    loop {
+        let handoff = match out.result.get("handoff") {
+            Some(record) => match write_handoff(bus, &mut doc, id, record).await? {
+                Some(revision) => Some(revision),
+                None => return Ok(false),
+            },
+            None => None,
+        };
+        // The record lists these asks. An end that names it is decided only
+        // while the document has the same ones.
+        let listed = replies::outstanding(&doc.value);
+        let stale = std::sync::atomic::AtomicBool::new(false);
+        let decided = doc
+            .amend(bus, &|value: &Value| {
+                if value["turn"]["id"] != id {
+                    return Ok(None);
+                }
+                if handoff.is_some() && replies::outstanding(value) != listed {
+                    stale.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(None);
+                }
+                Ok(Some(ended(value, out, handoff, now)?))
+            })
+            .await?;
+        if decided {
+            break;
+        }
+        if stale.into_inner() {
+            continue;
+        }
         if let Some(ours) = handoff {
             forget_handoff(bus, &doc, &key, ours).await?;
         }
@@ -889,7 +957,6 @@ pub(super) async fn write_handoff(
             record["model"] = model.clone();
         }
     }
-    bus.check("doc.bridge.handoff.v1", &record)?;
     loop {
         // The record's revision is read first: a clearing that deletes it
         // after the turn is seen fails this write, where a later read would
@@ -899,6 +966,14 @@ pub(super) async fn write_handoff(
         if doc.value["turn"]["id"] != id {
             return Ok(None);
         }
+        // What the seat still waits for is the journal's to say, not roles'.
+        let asked = replies::outstanding(&doc.value);
+        if let Some(role) = record.get_mut("role").and_then(Value::as_object_mut)
+            && (role.contains_key("asked") || asked != json!([]))
+        {
+            role.insert("asked".into(), asked);
+        }
+        bus.check("doc.bridge.handoff.v1", &record)?;
         match bus
             .put(&key, record.clone(), live.map(|d| d.revision))
             .await
@@ -1085,8 +1160,11 @@ pub(super) fn row(turn: &Value, body: Value, model_ran: bool) -> Value {
     if accepted(turn) || !list(turn, "notes").is_empty() {
         end["began"] = json!({"id":turn["id"],"binding":turn["binding"],
             "notes":turn["notes"],"start":turn["start"]});
-        if let Some(notice) = turn.get("notice") {
-            end["began"]["notice"] = notice.clone();
+        // The notice states the ask of the reply: the same on every repeat.
+        for key in ["notice", "matched", "claim"] {
+            if let Some(kept) = turn.get(key) {
+                end["began"][key] = kept.clone();
+            }
         }
     }
     if let Some(host) = end["body"].get("owed_host") {
@@ -1611,6 +1689,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         (bus, state)
     }
@@ -1802,6 +1881,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let rules = rules_hub.doc_create(RULES, json!({})).await.unwrap();
         let name = seat::document("worker.impl.demo.12");
@@ -1835,7 +1915,10 @@ mod tests {
         let held = gates.gate(&format!("get:{RULES}"));
         let begun = tokio::spawn({
             let (bus, doc) = (bus.clone(), doc.clone());
-            async move { begin(&bus, &doc, &job, None, rules.0).await }
+            async move {
+                let mut job = job;
+                begin(&bus, &doc, &mut job, None, rules.0, None).await
+            }
         });
         let mut begun = begun;
         tokio::select! {
