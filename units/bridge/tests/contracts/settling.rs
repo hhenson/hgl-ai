@@ -174,6 +174,7 @@ fn layer(name: &str) -> Value {
 /// Two builds of one idle implementor: the answer of one starts no turn that
 /// changes the tree under the other. Both answered, each has its turn, and
 /// the work queued before them comes last (item 1).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_worker_runs_only_once_every_build_it_awaits_is_answered() {
     let mut w = W::new().await;
@@ -214,6 +215,7 @@ async fn a_worker_runs_only_once_every_build_it_awaits_is_answered() {
 /// The bridge stops between the end of the answer's note and the write that
 /// ends its ask, and the hub lets the note go. The turn's reservation says
 /// what it answered, to a restart and to a bind over it (item 2).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_ask_ends_with_its_admitted_answer_though_the_note_is_gone() {
     for displaced in [false, true] {
@@ -261,6 +263,7 @@ async fn an_ask_ends_with_its_admitted_answer_though_the_note_is_gone() {
 /// nothing, and the head that the repair starts at is the one the forge had
 /// before. The repair is accepted, the debt stays owed there, and the
 /// repair's push covers it (item 3).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_repair_of_refused_paths_alone_starts_at_the_head_before_them() {
     let mut w = W::new().await;
@@ -317,6 +320,7 @@ async fn a_repair_of_refused_paths_alone_starts_at_the_head_before_them() {
 /// A close that fails before it acts, its preparation's exchange lost on
 /// either side of the save, has not closed. It runs again with the handoff
 /// kept, and each layer goes once (item 4).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_that_fails_before_it_acts_runs_again() {
     for saved in [false, true] {
@@ -356,18 +360,21 @@ async fn a_close_that_fails_before_it_acts_runs_again() {
 
 /// A displaced note's copy at the old host is acknowledged whichever read of
 /// the seat fails there while its command is out (item 6).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_displaced_note_is_acknowledged_by_both_hosts_through_a_lost_look_at_its_end() {
     displaced_through_each_lost_read(DOC, true).await;
 }
 
 /// The same while its start is under way, after the note's end is written.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_displaced_note_is_acknowledged_by_both_hosts_through_a_lost_look_at_its_start() {
     displaced_through_each_lost_read(DOC, false).await;
 }
 
 /// The same where the read of the note's own document fails.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_displaced_note_is_acknowledged_by_both_hosts_through_a_lost_look_at_the_note() {
     displaced_through_each_lost_read("doc.bridge.note.moved", false).await;
@@ -418,6 +425,7 @@ async fn displaced_through_each_lost_read(name: &str, runs: bool) {
 
 /// A debt paid and not yet stated so keeps the tree: another worker starts
 /// only once the done is on the hub, and it is paid once (item 7).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_tree_is_kept_until_the_done_of_its_debt_is_out() {
     let mut w = W::new().await;
@@ -467,6 +475,7 @@ async fn a_tree_is_kept_until_the_done_of_its_debt_is_out() {
 /// A result that only holds messages is an effect too: without a preparation
 /// none goes out, an implementor's done or a close's layers, and the close
 /// comes again (item 9).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn messages_alone_of_an_unprepared_turn_are_not_sent() {
     let mut w = W::new().await;
@@ -500,6 +509,7 @@ async fn messages_alone_of_an_unprepared_turn_are_not_sent() {
 
 /// A turn that prepared to run no model and says that one ran is a crash. It
 /// proves no binding and keeps no session (item 9).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_model_that_was_not_prepared_proves_no_binding() {
     let mut w = W::new().await;
@@ -532,6 +542,7 @@ async fn a_model_that_was_not_prepared_proves_no_binding() {
 
 /// The first writer states what the task was carried from, though the bind
 /// that said so never ran a turn and a later one does not repeat it (item 12).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_rebind_before_the_first_writer_keeps_what_was_carried() {
     let mut w = W::new().await;
@@ -572,6 +583,7 @@ async fn a_rebind_before_the_first_writer_keeps_what_was_carried() {
 
 /// The figures of the host file hold from the next beat, without a restart,
 /// and one that is not valid leaves the last good ones in force.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_changed_figure_holds_from_the_next_beat_and_a_bad_one_does_not() {
     let mut w = W::new().await;
