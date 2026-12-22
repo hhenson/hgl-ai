@@ -7,6 +7,7 @@
 //! The code is v2's `crates/ci`, moved (see README.md for the commit and the table of
 //! what came from where).
 
+pub mod batch;
 pub mod change;
 pub mod contracts;
 pub mod diff;
