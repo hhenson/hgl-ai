@@ -628,7 +628,7 @@ pub(super) fn run(
     let (decision, rx) = mpsc::channel(4);
     let warning = Arc::new(Mutex::new(None));
     let handler = note_send::Handler::new(
-        bus.clone(),
+        bus.direct(),
         cfg,
         doc,
         (turn.clone(), job.id.clone()),
@@ -1755,6 +1755,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         (bus, state)
     }
@@ -1860,6 +1861,7 @@ mod tests {
                 publications: Default::default(),
                 bound: Default::default(),
                 senders: Default::default(),
+                link: None,
             };
             let (key, handoff) = (seat::document(name), handoff_doc(name));
             let at = bus.hub.doc_create(&handoff, record.clone()).await.unwrap();
@@ -2005,6 +2007,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let rules = rules_hub.doc_create(RULES, json!({})).await.unwrap();
         let name = seat::document("worker.impl.demo.12");

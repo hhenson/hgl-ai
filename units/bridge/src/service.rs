@@ -8,7 +8,7 @@ pub(super) struct RunRequest {
 
 struct Inbox {
     requests: mpsc::Sender<RunRequest>,
-    task: tokio::task::JoinHandle<Result<()>>,
+    task: tokio::task::JoinHandle<()>,
     bus: Bus,
     shown: tuning::Shown,
 }
@@ -106,12 +106,16 @@ pub(super) async fn start(
     }
     let contracts =
         Contracts::open(std::slice::from_ref(&opts.contracts)).map_err(kit::HubError::Invalid)?;
+    let shown = tuning::Shown::default();
+    shown.set(opts.tuning, None);
+    let link = outage::Link::new(hub.clone(), shown.clone());
     let bus = Bus {
         hub: hub.clone(),
         contracts: Arc::new(Mutex::new(contracts)),
         publications: Default::default(),
         bound: Default::default(),
         senders: Senders::read(&opts.contracts).map_err(kit::HubError::Invalid)?,
+        link: Some(link.clone()),
     };
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
@@ -126,8 +130,6 @@ pub(super) async fn start(
         tuning: opts.tuning,
         ..Default::default()
     };
-    let shown = tuning::Shown::default();
-    shown.set(opts.tuning, None);
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
@@ -143,17 +145,19 @@ pub(super) async fn start(
         shown: shown.clone(),
     };
     let replay_bus = bus.clone();
+    let serving = link.serving();
     let task = tokio::spawn(async move {
         let result = tokio::select! {
             result = bridge.serve_inbox(rules, rx) => result,
             result = requests::serve_replays(replay_bus) => result,
         };
-        if let Err(e) = &result {
-            tracing::error!("seat loop stopped: {e}");
+        if let Err(e) = result {
+            tracing::error!("seat loop stopped: {e:#}");
+            serving.failed(e);
         }
-        result
     });
-    Service::new("bridge", env!("CARGO_PKG_VERSION"), hub)
+    // The service ends with the seat loop, in its error: joining it joins both.
+    Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link))
         .boot(boot, Some(&host))
         .started(bus.hub.clock().now())
         .start(Inbox {
@@ -197,21 +201,23 @@ impl Drain {
 
 impl Bridge {
     async fn remember_holds(&mut self) -> Result<()> {
+        let bus = self.bus.waiting();
         let host = &self.opts.host;
         let mut changed = false;
         for hold in self.state.holds.iter().filter(|h| h.restart_for(host)) {
             self.drain.rows.entry(hold.id).or_insert_with(|| {
                 changed = true;
                 json!({"id":new_id(),"body":{"hold":hold.id,"rules":self.state.revision,"host":host,
-                    "draining_since":utc_stamp(self.bus.hub.clock().now()),"boot":self.boot}})
+                    "draining_since":utc_stamp(bus.hub.clock().now()),"boot":self.boot}})
             });
         }
         if changed {
-            self.drain.save(&self.bus).await?;
+            self.drain.save(&bus).await?;
         }
         Ok(())
     }
     async fn drain(&mut self, current: bool) -> Result<()> {
+        let bus = self.bus.waiting();
         let host = &self.opts.host;
         let mut changed = false;
         for (id, row) in &mut self.drain.rows {
@@ -258,33 +264,32 @@ impl Bridge {
             }
         }
         if changed {
-            self.drain.save(&self.bus).await?;
+            self.drain.save(&bus).await?;
         }
         let mut published = false;
         for row in self.drain.rows.values_mut() {
             if row.get("published").is_none() && row["body"].get("outcome").is_some() {
-                self.bus
-                    .publish_once(
-                        "evt.bridge.drain",
-                        2,
-                        row["id"].as_str().context("no drain id")?,
-                        &row["body"],
-                    )
-                    .await?;
+                bus.publish_once(
+                    "evt.bridge.drain",
+                    2,
+                    row["id"].as_str().context("no drain id")?,
+                    &row["body"],
+                )
+                .await?;
                 row["published"] = json!(true);
                 published = true;
             }
         }
         if published {
-            self.drain.save(&self.bus).await?;
+            self.drain.save(&bus).await?;
         }
         Ok(())
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
+        let bus = self.bus.waiting();
         self.remember_holds().await?;
-        let current =
-            !self.state.invalid && dispatch::current(&self.bus, self.state.revision).await?;
+        let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
         let retiring: Vec<_> = self
             .seats
             .values()
@@ -293,7 +298,7 @@ impl Bridge {
             .collect();
         for name in retiring {
             let mut s = self.seats.remove(&name).unwrap();
-            s.beat(&self.bus, &self.state).await?;
+            s.beat(&bus, &self.state).await?;
             self.finish_retirement(s).await?;
         }
         // Advertise the held seats before answering stopped.
@@ -305,7 +310,7 @@ impl Bridge {
             && !self.state.stopped
         {
             for s in self.seats.values_mut() {
-                s.beat(&self.bus, &self.state).await?;
+                s.beat(&bus, &self.state).await?;
             }
             self.advertise_bound().await;
         }
@@ -313,27 +318,28 @@ impl Bridge {
         self.drain(current).await?;
         for seat in self.seats.values_mut() {
             if current && !self.state.stopped {
-                seat.start_next(&self.bus, &self.state, &self.opts, &mut self.turns)
+                seat.start_next(&bus, &self.state, &self.opts, &mut self.turns)
                     .await?;
             }
-            seat.beat(&self.bus, &self.state).await?;
+            seat.beat(&bus, &self.state).await?;
         }
         self.reconcile_bound(current && !self.state.stopped).await;
         Ok(())
     }
 
     async fn finish_retirement(&mut self, mut seat: SeatRt) -> Result<()> {
+        let bus = self.bus.waiting();
         seat.replays.shutdown().await;
         // Cancellation can drop a save between the commit and its reply.
         // Keep the local lock and use the hub's matching value and revision.
         let mut doc = seat.doc.lock().await;
-        let Some(live) = self.bus.hub.doc_get(&doc.name).await? else {
+        let Some(live) = bus.hub.doc_get(&doc.name).await? else {
             return Ok(());
         };
         if live.value["serving"] != self.opts.host {
             return Ok(());
         }
-        self.bus.check("doc.bridge.seat.v2", &live.value)?;
+        bus.check("doc.bridge.seat.v2", &live.value)?;
         ensure!(live.value["seat"] == seat.cfg.seat(), "wrong retired seat");
         doc.value = live.value;
         doc.revision = Some(live.revision);
@@ -514,6 +520,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
         let binding = json!({"number":1,"host":"one","account":"login","model":"model-a",
@@ -586,6 +593,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let key = "doc.bridge.seat.control.desk";
         let journal = "doc.bridge.recovery.desk";
@@ -655,6 +663,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -790,6 +799,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let mut bridge = Bridge {
             shown: Default::default(),
@@ -945,6 +955,7 @@ mod tests {
             bound: Default::default(),
             contracts: bridge.bus.contracts.clone(),
             senders: Default::default(),
+            link: None,
         };
         let live = successor.hub.doc_get(key).await.unwrap().unwrap();
         assert!(
@@ -1036,6 +1047,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let mut bridge = Bridge {
             shown: Default::default(),

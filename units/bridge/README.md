@@ -8,8 +8,8 @@ It names `host`, the `roles` program, `data_dir` for the local seat lock
 and activity, and the `contracts` directory for schema checks. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
 `[bridge.tuning]` sets the slice 2 figures, none of them 0:
-`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10) and
-`late_note_s` (30). The file is read again at each beat of 30 s, so a change
+`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
+`late_note_s` (30) and `hub_retry_s` (2, at most 30). The file is read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
 and why the file's are not taken.
@@ -23,6 +23,21 @@ Only the envelope is inspected. The bridge publishes `taken` as it
 queues a local note. Its id hashes the control seat and note id so a
 restart during a hold preserves the event without exceeding the hub
 id limit.
+
+## A hub that goes away
+
+`outage.rs`: a call that the hub does not answer for a control seat is made
+again every `hub_retry_s`, up to the lease deadline, 90 s after the last beat
+that refreshed the seats. The step waits as a whole, so a finished turn, a
+delivery and an admission are kept. A write whose answer was lost counts as
+done where the document has its value. A lost lease still ends the loop at
+once. A worker's seat, a turn's relay, a chore and a replay do not wait: each
+fails alone and is tried again as before.
+
+When the seat loop ends, for whatever reason, the service ends in its error,
+so `Bridge::start(..).await?.join().await?` returns it. A `main` joins that one
+handle and exits with the error, for its manager to start it again. An outage
+while the bridge still starts ends it in the same way.
 
 ## Workers and topics
 

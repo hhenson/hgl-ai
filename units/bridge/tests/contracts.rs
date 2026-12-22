@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 kit::command_player_test!();
 
+#[path = "contracts/outage.rs"]
+mod outage;
 #[path = "contracts/replies.rs"]
 mod replies;
 #[path = "contracts/workers.rs"]
@@ -1189,7 +1191,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
             config["seat"].as_array_mut().unwrap().push(row);
         }
         h.change(config).await;
-        let mut running = h.start().await;
+        let running = h.start().await;
         h.p.hub
             .until(|hub| messages(hub, "evt.bridge.seat").len() == count)
             .await;
@@ -1197,17 +1199,9 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
         h.p.clock.advance(chrono::Duration::seconds(30));
         gate.reached().await;
         h.p.clock.advance(chrono::Duration::seconds(60));
-        let id =
-            h.p.ask(
-                "bridge",
-                "run",
-                json!({"turn":"gone","decision":{"action":"end"},"reason":"cancel"}),
-            )
-            .unwrap();
-        running.wait(|s| s.answered.contains(&id)).await;
-        assert_eq!(h.p.reply(&id).unwrap().body["state"], "refused");
+        let ended = running.join().await.unwrap_err();
+        assert!(ended.to_string().contains("overdue"), "{ended}");
         assert!(h.roles.runs().is_empty());
-        running.stop().await.unwrap();
         h.check();
     }
 }
@@ -1215,7 +1209,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
 #[tokio::test(start_paused = true)]
 async fn a_lost_seat_lease_stops_the_seat() {
     let mut h = H::new(json!([])).await;
-    let mut running = h.start().await;
+    let running = h.start().await;
     h.state("idle", None).await;
     let old = h.p.connect("bridge.other");
     let gate = h.p.hub.gate(&format!("put:{SEAT}"));
@@ -1226,19 +1220,11 @@ async fn a_lost_seat_lease_stops_the_seat() {
     value["serving"] = json!("other");
     old.doc_update(SEAT, value, doc.revision).await.unwrap();
     gate.open();
-    let id =
-        h.p.ask(
-            "bridge",
-            "run",
-            json!({"turn":"gone","decision":{"action":"end"},"reason":"cancel"}),
-        )
-        .unwrap();
-    running.wait(|s| s.answered.contains(&id)).await;
-    assert_eq!(h.p.reply(&id).unwrap().body["state"], "refused");
+    let ended = running.join().await.unwrap_err();
+    assert!(matches!(ended, kit::HubError::Conflict { .. }), "{ended}");
     assert!(h.p.hub.events(&place).is_empty());
     assert_eq!(h.record().await["serving"], "other");
     assert!(h.roles.runs().is_empty());
-    running.stop().await.unwrap();
     h.check();
 }
 
@@ -1760,6 +1746,8 @@ async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
         .until(|hub| hub.writes().iter().filter(|w| w.name == mailbox).count() >= 2)
         .await;
     assert_eq!(holder.doc_get(SEAT).await.unwrap().unwrap().revision, lease);
+    // Past its beat: a minute on from an earlier one is its lease deadline.
+    h.check_loop(&mut middle).await;
     h.p.clock.advance(chrono::Duration::minutes(1));
 
     let start = |host: &str| {

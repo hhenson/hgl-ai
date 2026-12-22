@@ -1023,6 +1023,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         // The bridge reads none of the builder's records.
         memory.reads("bridge", &["evt.roles.>".to_owned()]);

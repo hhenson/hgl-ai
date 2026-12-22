@@ -673,6 +673,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -707,6 +708,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let host = kit::testing::player::PLAYED_HOST;
         let name = "worker.debug.demo.12";
@@ -1252,6 +1254,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         fill_legacy_seat(&handler).await;
         let mut doc = handler.doc.lock().await;
@@ -1326,6 +1329,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let sender = &handler.bus;
         let mailbox = format!("doc.bridge.replay.{}", sender.hub.host().unwrap());
@@ -1735,6 +1739,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let mut cfg = handler.cfg.clone();
         cfg.binding["host"] = json!(opts.host);

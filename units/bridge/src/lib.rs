@@ -11,6 +11,7 @@ mod dispatch_hold;
 mod events;
 mod lock;
 mod note_send;
+mod outage;
 mod prepared;
 mod recovery;
 mod replies;
@@ -87,6 +88,8 @@ struct Bus {
     publications: Arc<events::Publications>,
     bound: Arc<bound::Documents>,
     senders: Senders,
+    /// The seat loop's hold on the hub, where a loop runs.
+    link: Option<outage::Link>,
 }
 
 impl Bus {
@@ -412,6 +415,11 @@ impl Bridge {
         let filters = kit::hub::SeatKind::Worker.note_filters();
         let mut late = self.bus.hub.consume("late-notes", &filters).await?;
         let mut beat = clock.now() + chrono::Duration::seconds(30);
+        // Each call of a control seat below waits a short outage out, up to
+        // `expiry`. A worker's fail alone, and are made again at a beat.
+        let bus = self.bus.waiting();
+        let link = self.bus.link.clone().context("no link to the hub")?;
+        link.serves();
         loop {
             // A hanging refresh must release the seat before another host
             // may acquire it. The hub revision still fences a late write.
@@ -424,8 +432,8 @@ impl Bridge {
                         self.retune();
                         for seat in self.seats.values_mut() {
                             seat.activity.serving(clock.now());
-                            seat.refresh(&self.bus).await?;
-                            seat.resume_sends(&self.bus).await?;
+                            seat.refresh(&bus).await?;
+                            seat.resume_sends(&bus).await?;
                         }
                         self.beat_bound().await;
                         self.retry_binds().await;
@@ -444,7 +452,7 @@ impl Bridge {
                         if self.bound.contains_key(&name) {
                             self.finish_bound(&name, out).await;
                         } else {
-                            self.seats.get_mut(&name).unwrap().finish(&self.bus, out).await?;
+                            self.seats.get_mut(&name).unwrap().finish(&bus, out).await?;
                         }
                     }
                     Some(done) = self.chores.join_next() => {
@@ -487,7 +495,7 @@ impl Bridge {
                     }
                     (seat, d) = next_delivery(&mut self.seats) => {
                         if let Some(d) = d? {
-                            self.seats.get_mut(&seat).unwrap().on_delivery(&self.bus,d).await?;
+                            self.seats.get_mut(&seat).unwrap().on_delivery(&bus, d).await?;
                         }
                     }
                 }
@@ -496,7 +504,7 @@ impl Bridge {
             };
             tokio::select! {
                 biased;
-                () = clock.until(expiry) => anyhow::bail!("seat lease refresh overdue"),
+                () = clock.until(expiry) => return Err(link.overdue().into()),
                 keep = step => if !keep? {return Ok(())}
             }
         }

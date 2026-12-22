@@ -1495,6 +1495,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let name = "worker.impl.demo.12";
         let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
@@ -1561,6 +1562,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let host = bus.host().unwrap().to_owned();
         let seat = Seat::Worker {
