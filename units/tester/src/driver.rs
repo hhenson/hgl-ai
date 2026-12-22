@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::build::{BUILD_VERSION, BuildStatus, Summary, Tests};
+use crate::build::{BUILD_VERSION, BuildStatus, Platform, Summary, Tests};
 use crate::exec::{Cancel, Executor, HostError, Workspace};
-use crate::recipe::Recipe;
+use crate::recipe::{Recipe, Step};
 use crate::selection;
 use crate::utc_now_stamp;
 pub mod admission;
@@ -117,6 +117,22 @@ pub struct Driven {
     /// retried, not reported as failed.
     pub unreachable: bool,
 }
+/// Why the run's scope leaves out a step, whoever named it.
+fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'static str> {
+    if !step.applies(platform) {
+        return Some("does not run on this platform");
+    }
+    if !step.on_arch(Some(std::env::consts::ARCH)) {
+        return Some("does not run on this processor");
+    }
+    let selected = if opts.release {
+        let night = step.on.as_deref() == Some(&[crate::StepTrigger::Nightly]);
+        night == (opts.trigger == Trigger::Nightly)
+    } else {
+        opts.trigger == Trigger::Manual || step.trigger_skip(&opts.trigger).is_none()
+    };
+    (!selected).then_some("this run's trigger does not select")
+}
 fn read_log(p: &Path) -> Vec<u8> {
     use std::io::Read;
     let mut b = Vec::new();
@@ -162,18 +178,11 @@ fn drive_at_width<const WIDTH: usize>(
         Ok(steps) => steps,
         Err(e) => return failed(s, e.to_string()),
     };
+    let platform = exec.platform();
+    let left_out = |step: &Step| scope_exclusion(step, platform, opts);
     let planned: Vec<_> = steps
         .into_iter()
-        .filter(|step| {
-            if !step.on_arch(Some(std::env::consts::ARCH)) {
-                return false;
-            }
-            if opts.release {
-                let night = step.on.as_deref() == Some(&[crate::StepTrigger::Nightly]);
-                return night == (opts.trigger == Trigger::Nightly);
-            }
-            opts.trigger == Trigger::Manual || step.trigger_skip(&opts.trigger).is_none()
-        })
+        .filter(|step| left_out(step).is_none())
         .map(|step| {
             (
                 step,
@@ -182,6 +191,23 @@ fn drive_at_width<const WIDTH: usize>(
                     ..Default::default()
                 },
             )
+        })
+        .collect();
+    // A named plan drops a prerequisite by not naming it, and an omission
+    // bypasses it. One that the scope removed is still required.
+    let absent = recipe
+        .steps
+        .iter()
+        .filter(|step| {
+            opts.without.as_ref() != Some(&step.name)
+                && opts.only.as_ref().is_none_or(|o| o.contains(&step.name))
+        })
+        .filter_map(|step| {
+            let why = left_out(step)?;
+            Some((
+                step.name.as_str(),
+                format!("needs step {}, which {why}", step.name),
+            ))
         })
         .collect();
     if planned.is_empty()
@@ -228,7 +254,7 @@ fn drive_at_width<const WIDTH: usize>(
         build_env: opts.env.clone(),
         scratch_root,
     };
-    schedule::run(&context, planned, s, started, cancel, progress, WIDTH)
+    schedule::run(&context, planned, absent, s, cancel, progress, WIDTH)
 }
 #[cfg(test)]
 mod scripted;

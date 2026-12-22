@@ -6,6 +6,8 @@ use crate::build::{BuildStatus, Platform, StepStatus, Summary};
 use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace};
 use crate::recipe::Recipe;
 
+mod scope;
+
 pub(super) struct Script<F>(pub(super) F);
 impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Script<F> {
     fn platform(&self) -> Platform {
