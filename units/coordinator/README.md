@@ -122,6 +122,11 @@ coordinator consumes in EVT order to route the row again. State indexes
 an event ID once, so recovery then reads every EVT place from the task's
 first turn through the migration decision. A contradicting copy blocks the
 chain. A missing place withholds it unless an earlier read got past it.
+`landing.revoked` rows are read strictly, from TOML and JSON alike: an
+object with a whole `bridge.<host>` identity and an optional integer cutoff
+in `1..=i64::MAX`. A float, even an integral one, an explicit null, a
+repeated member or a positional row refuses the whole file. Unknown
+members are skipped unread.
 A proof after its sender's revocation cutoff counts once EVT shows no
 earlier copy at or below the cutoff. Read every place in that range: from
 the request's trigger for a checkout answer, from place 1 for a signoff or

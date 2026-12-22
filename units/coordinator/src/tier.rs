@@ -1,7 +1,11 @@
 //! tier::for_routing and the landing requirements at the assessed tier.
 use crate::{Requirement, Risk};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, num::NonZeroU64};
+use hgl_ai_kit::hub::is_host;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error, IgnoredAny, MapAccess, Visitor},
+};
+use std::{collections::BTreeMap, fmt, num::NonZeroU64};
 
 #[derive(Debug, Deserialize)]
 pub struct LandingSettings {
@@ -20,42 +24,57 @@ struct Landing {
 
 /// A row of `landing.revoked`, refused unless it is exact. A row read loosely
 /// would revoke nothing, or all that its host ever sent.
-#[derive(Debug, Deserialize)]
-#[serde(try_from = "BTreeMap<String, toml::Value>")]
+#[derive(Debug)]
 struct Revocation {
     identity: String,
     through_seq: Option<NonZeroU64>,
 }
-impl TryFrom<BTreeMap<String, toml::Value>> for Revocation {
-    type Error = &'static str;
-    fn try_from(row: BTreeMap<String, toml::Value>) -> Result<Self, Self::Error> {
-        let identity = row
-            .get("identity")
-            .and_then(toml::Value::as_str)
-            .filter(|id| id.strip_prefix("bridge.").is_some_and(host_token))
-            .ok_or("revoked identity must be bridge.<host>")?;
-        // A float is refused even when integral: TOML may have rounded it.
-        let through_seq = row
-            .get("through_seq")
-            .map(|n| {
-                n.as_integer()
-                    .and_then(|n| NonZeroU64::new(u64::try_from(n).ok()?))
-                    .ok_or("revoked through_seq must be an integer from 1")
-            })
-            .transpose()?;
-        Ok(Self {
-            identity: identity.into(),
-            through_seq,
-        })
-    }
-}
 
-fn host_token(host: &str) -> bool {
-    (1..=32).contains(&host.len())
-        && !host.starts_with('-')
-        && host
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+// A derived reader also takes a positional row and reads null as an omitted
+// cutoff. Unknown members are skipped unread, whatever they hold.
+impl<'de> Deserialize<'de> for Revocation {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Row;
+        impl<'de> Visitor<'de> for Row {
+            type Value = Revocation;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a revoked row with named members")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut row: A) -> Result<Revocation, A::Error> {
+                let (mut identity, mut through_seq) = (None, None);
+                while let Some(name) = row.next_key::<String>()? {
+                    match name.as_str() {
+                        "identity" if identity.is_none() => {
+                            identity = Some(row.next_value::<String>()?);
+                        }
+                        // Only an omitted cutoff leaves out everything. TOML's
+                        // own integers end at i64::MAX, so JSON's do here too.
+                        "through_seq" if through_seq.is_none() => {
+                            let n = u64::try_from(row.next_value::<i64>()?).ok();
+                            through_seq =
+                                Some(n.and_then(NonZeroU64::new).ok_or_else(|| {
+                                    A::Error::custom("a revoked cutoff is below 1")
+                                })?);
+                        }
+                        "identity" | "through_seq" => {
+                            return Err(A::Error::custom("a revoked row repeats a member"));
+                        }
+                        _ => {
+                            row.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let identity = identity
+                    .filter(|id| id.strip_prefix("bridge.").is_some_and(is_host))
+                    .ok_or_else(|| A::Error::custom("a revoked identity is not bridge.<host>"))?;
+                Ok(Revocation {
+                    identity,
+                    through_seq,
+                })
+            }
+        }
+        input.deserialize_map(Row)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -283,6 +302,150 @@ mod tests {
                 "{paths}"
             );
         }
+    }
+
+    fn revoked(rows: &str) -> Result<LandingSettings, toml::de::Error> {
+        toml::from_str(&format!(
+            "[github.gate.demo]\n[landing]\noverriders = []\n{rows}"
+        ))
+    }
+
+    #[test]
+    fn a_revoked_row_reads_alike_from_toml_and_json() {
+        let long = "h".repeat(33);
+        let max = i64::MAX;
+        for (row, ok) in [
+            ("{}".to_string(), false),
+            (r#"{"identity":"bridge.host-a"}"#.into(), true),
+            (r#"{"identity":"bridge.host-a","later":1.5}"#.into(), true),
+            (format!(r#"{{"identity":"bridge.{}"}}"#, &long[1..]), true),
+            (format!(r#"{{"identity":"bridge.{long}"}}"#), false),
+            (r#"{"identity":"bridge.host_a"}"#.into(), false),
+            (r#"{"identity":"bridge.-host"}"#.into(), false),
+            (r#"{"identity":"bridge-host-a"}"#.into(), false),
+            (r#"{"identity":"bridge."}"#.into(), false),
+            (r#"{"identity":"lander"}"#.into(), false),
+            (r#"{"identity":7}"#.into(), false),
+            (r#"{"through_seq":1}"#.into(), false),
+            (r#"["bridge.host-a",48210]"#.into(), false),
+            (r#""bridge.host-a""#.into(), false),
+        ]
+        .into_iter()
+        .chain(
+            [
+                ("1".to_string(), true),
+                ("9007199254740993".into(), true),
+                (max.to_string(), true),
+                ((max as u64 + 1).to_string(), false),
+                ("0".into(), false),
+                ("-1".into(), false),
+                ("48210.0".into(), false),
+                ("4.821e4".into(), false),
+                ("48210.5".into(), false),
+                ("true".into(), false),
+                (r#""48210""#.into(), false),
+                ("[48210]".into(), false),
+            ]
+            .map(|(n, ok)| {
+                (
+                    format!(r#"{{"identity":"bridge.host-a","through_seq":{n}}}"#),
+                    ok,
+                )
+            }),
+        ) {
+            let json = format!(
+                r#"{{"github":{{"gate":{{}}}},"landing":{{"overriders":[],"revoked":[{row}]}}}}"#
+            );
+            // The typed reader takes both a file's text and a parsed value.
+            assert_eq!(
+                serde_json::from_str::<LandingSettings>(&json).is_ok(),
+                ok,
+                "JSON {row}"
+            );
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                serde_json::from_value::<LandingSettings>(value).is_ok(),
+                ok,
+                "JSON value {row}"
+            );
+            let inline = row.replace("\":", "\" = ");
+            assert_eq!(
+                revoked(&format!("revoked = [{inline}]")).is_ok(),
+                ok,
+                "TOML {inline}"
+            );
+        }
+        // A repeated member and a number out of f64's range exist only in text.
+        let text = |row: &str| {
+            serde_json::from_str::<LandingSettings>(&format!(
+                r#"{{"github":{{"gate":{{}}}},"landing":{{"overriders":[],"revoked":[{row}]}}}}"#
+            ))
+        };
+        for repeated in [
+            r#""through_seq":null,"through_seq":1"#,
+            r#""through_seq":1,"through_seq":null"#,
+            r#""through_seq":1,"through_seq":1"#,
+            r#""identity":"bridge.host-a""#,
+        ] {
+            let row = format!(r#"{{"identity":"bridge.host-a",{repeated}}}"#);
+            assert!(text(&row).is_err(), "{row}");
+        }
+        assert!(text(r#"{"identity":"bridge.host-a","later":1e400}"#).is_ok());
+        assert!(text(r#"{"identity":"bridge.host-a","through_seq":1e400}"#).is_err());
+        // JSON alone has null, and TOML alone has these floats.
+        let null = serde_json::json!({"github":{"gate":{}},"landing":{"overriders":[],
+            "revoked":[{"identity":"bridge.host-a","through_seq":null}]}});
+        assert!(serde_json::from_value::<LandingSettings>(null).is_err());
+        for n in ["nan", "inf", "-inf", "1979-05-27"] {
+            assert!(
+                revoked(&format!(
+                    "revoked = [{{identity = \"bridge.host-a\", through_seq = {n}}}]"
+                ))
+                .is_err(),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn revoked_rows_keep_their_exact_cutoffs_and_order() {
+        let rows = |list: &str| {
+            revoked(list)
+                .unwrap()
+                ._landing
+                .revoked
+                .into_iter()
+                .map(|r| (r.identity, r.through_seq.map(NonZeroU64::get)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(""), []);
+        assert_eq!(rows("revoked = []"), []);
+        // The first is above 2^53, where a float would round it.
+        for n in [9_007_199_254_740_993, i64::MAX as u64] {
+            assert_eq!(
+                rows(&format!(
+                    "revoked = [{{identity = \"bridge.host-a\", through_seq = {n}}}]"
+                )),
+                [("bridge.host-a".to_string(), Some(n))]
+            );
+        }
+        // A repeated identity keeps each of its rows, and an omitted cutoff
+        // stays omitted.
+        assert_eq!(
+            rows(
+                r#"
+                [[landing.revoked]]
+                identity = "bridge.host-a"
+                through_seq = 70
+                [[landing.revoked]]
+                identity = "bridge.host-a"
+                [[landing.revoked]]
+                identity = "bridge.host-a"
+                through_seq = 40
+            "#
+            ),
+            [Some(70), None, Some(40)].map(|n| ("bridge.host-a".to_string(), n))
+        );
     }
 
     #[test]
