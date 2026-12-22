@@ -79,12 +79,22 @@ async fn comment(s: &Setup<'_>, text: &str) -> String {
 #[tokio::test]
 async fn risk_that_changes_after_the_question_refuses_the_landing() {
     let forge = Forge::start().await;
-    for change in ["removed", "closes", "edited", "elsewhere"] {
-        let s = setup(&forge, change).await;
+    for change in [
+        "removed",
+        "closes",
+        "edited",
+        "elsewhere",
+        "event",
+        "event there",
+    ] {
+        let s = setup(&forge, &change.replace(" ", "-")).await;
         let r = &s.r;
         let other = issue(&forge, &s.api).await;
         let there = match change {
-            "elsewhere" => Some(elsewhere(&s, "tools").await),
+            "elsewhere" | "event there" => {
+                let name = change.replace(' ', "-") + "-tools";
+                Some(elsewhere(&s, &name).await)
+            }
             _ => None,
         };
         let said = comment(&s, "nothing yet").await;
@@ -107,6 +117,14 @@ async fn risk_that_changes_after_the_question_refuses_the_landing() {
                 let path = format!("{}/issues/comments/{said}", s.api);
                 let text = json!({"body": closes});
                 forge.api("writer", "PATCH", &path, text).await;
+            }
+            // Nothing that the evidence reads: the rule names no kinds.
+            "event" | "event there" => {
+                let task = (&s.api, &s.task);
+                let (api, issue) = there.as_ref().map_or(task, |(api, n, _)| (api, n));
+                let path = format!("{api}/issues/{issue}");
+                let title = json!({"title": "another title"});
+                forge.api("owner", "PATCH", &path, title).await;
             }
             _ => {
                 let (api, there, label) = there.as_ref().unwrap();
@@ -152,7 +170,7 @@ fn ok_push(push: Child) {
     assert!(out.status.success(), "{}", text(&out));
 }
 
-/// Each input alone. A mention and another pull request's comment are none.
+/// Each input alone. Another issue of the same repository is none.
 #[tokio::test]
 async fn each_input_of_the_risk_evidence_changes_the_digest() {
     let forge = Forge::start().await;

@@ -310,7 +310,9 @@ comes first and refuses both refs, or follows both.
   references that the forge recorded from any of its texts, and the history of
   the labels with who added and removed each. An issue that the PR closes counts
   like a named one, in whichever repository of the forge it is. The question need
-  not name it. So any new comment on the PR refuses an attempt from before it.
+  not name it. Of each of these the length of the timeline and its last record
+  count too. So anything new on one of them, of whatever kind, refuses an attempt
+  from before it, and the lander asks again.
 - **Hub places:** stream, its creation time, subject and sequence for each
   document, set of documents and event subject that the lander read. The receiver
   reads the hub last, under the locks, and refuses if anything is stored there

@@ -259,6 +259,7 @@ impl Binding {
     /// thread, and the opener's name and commit say if and where it blocks. The
     /// risk evidence also rests on what any text of the pull request closes, in
     /// each repository of the forge, and on who added and removed each label.
+    /// Whatever else is new on a subject counts too, of any kind.
     fn digest(&self, db: &mut Database, repo: u64, issues: &[u64]) -> Result<String> {
         let mut ids = vec![self.issue];
         for n in issues {
@@ -305,6 +306,11 @@ impl Binding {
                 format!(
                     "SELECT l.id, l.name FROM issue_label i JOIN label l ON l.id = i.label_id \
                      WHERE i.issue_id = {id} ORDER BY l.id;"
+                ),
+                // The whole timeline: any record since is a new one.
+                format!(
+                    "SELECT count(*) AS records, max(id) AS last FROM comment \
+                     WHERE issue_id = {id};"
                 ),
                 // The history of the labels, which outlives them.
                 format!(
