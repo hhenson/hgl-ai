@@ -16,8 +16,9 @@ fn key(who: &IssueRef, label: &str) -> Key {
     (who.clone(), label.to_ascii_lowercase())
 }
 
-/// `from`: the smallest id of a record that is known to be later than the
-/// sighting. None: the order is not known, so no record is.
+/// `from`: the smallest id of a record of this subject's own timeline that is
+/// known to be later than the sighting. None: the order is not known, so no
+/// record is. It says nothing of another timeline.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
     /// As the forge had it.
@@ -172,6 +173,11 @@ pub(super) struct Memory {
     had: BTreeSet<Key>,
     /// The greatest id that a result of the document has for a subject.
     last: BTreeMap<IssueRef, u64>,
+    /// Where each reference of the result that is replaced led.
+    led: BTreeSet<(IssueRef, IssueRef)>,
+    /// Subjects that a reference leads to since, with no timeline read yet. A
+    /// row that was left out can have come along with it.
+    unplaced: BTreeSet<IssueRef>,
 }
 
 impl Memory {
@@ -183,6 +189,8 @@ impl Memory {
             saw: BTreeSet::new(),
             had: BTreeSet::new(),
             last: BTreeMap::new(),
+            led: led(&doc["read"]).collect(),
+            unplaced: BTreeSet::new(),
         };
         for (named, to) in led(&doc["read"]) {
             memory.rows.name(named, &to);
@@ -256,6 +264,12 @@ impl Memory {
         for (_, row) in self.rows.of.iter_mut().filter(|((of, _), _)| of == who) {
             row.from = row.from.or(Some(last + 1));
         }
+        if self.unplaced.remove(who) {
+            self.whole = match self.whole {
+                Whole::Yes => Whole::Yes,
+                Whole::No(from) => Whole::No(later(from, Some(last + 1))),
+            };
+        }
         last
     }
 
@@ -267,7 +281,8 @@ impl Memory {
 
     /// Where each of these leads now. What was seen on an issue that itself
     /// answers with another identity is that one's. Where only a reference
-    /// leads elsewhere, it was seen on both.
+    /// leads elsewhere, it was seen on both. The order on the old timeline is
+    /// none on the new one, so the next timeline read there gives it.
     pub fn moved(&mut self, now: &[(IssueRef, IssueRef)]) {
         for (old, to) in now.iter().filter(|(old, to)| old != to) {
             self.copy(old, to);
@@ -287,14 +302,24 @@ impl Memory {
                 }
             }
             self.rows.name(named.clone(), to);
+            if !self.led.contains(&(named.clone(), to.clone())) {
+                self.unplaced.insert(to.clone());
+            }
         }
     }
 
     fn copy(&mut self, old: &IssueRef, to: &IssueRef) {
+        // A row here can lose its `from` below. The next one is no smaller.
+        let here = self.rows.of.iter().filter(|((who, _), _)| who == to);
+        if let Some(from) = here.filter_map(|(_, row)| row.from).max() {
+            let last = self.last.entry(to.clone()).or_default();
+            *last = (from - 1).max(*last);
+        }
         let rows = self.rows.of.iter().filter(|((who, _), _)| who == old);
-        let rows = rows.map(|((_, label), row)| (label.clone(), row.clone()));
-        for (label, row) in rows.collect::<Vec<_>>() {
-            self.rows.merge((to.clone(), label), row);
+        let rows = rows.map(|((_, label), row)| (label.clone(), row.label.clone()));
+        for (key, label) in rows.collect::<Vec<_>>() {
+            self.rows
+                .merge((to.clone(), key), Row { label, from: None });
         }
         let had = self.had.iter().filter(|(who, _)| who == old);
         let had = had.map(|(_, label)| (to.clone(), label.clone()));
@@ -341,7 +366,14 @@ impl Memory {
             .collect::<BTreeSet<_>>();
         let mut rows = self.rows.clone();
         rows.of.retain(|(who, _), _| !known.contains(who));
-        rows.write(value, self.whole);
+        let unplaced = list(&value["read"]["subjects"])
+            .filter_map(issue)
+            .any(|who| self.unplaced.contains(&who));
+        let whole = match self.whole {
+            Whole::No(_) if unplaced => Whole::No(None),
+            whole => whole,
+        };
+        rows.write(value, whole);
     }
 
     /// What the attempt saw, for a document that gets no result of it.
