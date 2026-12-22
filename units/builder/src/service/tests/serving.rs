@@ -117,3 +117,44 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     assert_eq!(follower["status"], "pass", "{follower}");
     assert_eq!(follower["reused"]["from"], THIRD);
 }
+
+/// hgl-ai#3025
+#[tokio::test(start_paused = true)]
+async fn a_build_outlives_the_progress_that_the_hub_does_not_take() {
+    let progress = "evt.builder.progress";
+    for all in [false, true] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        if all {
+            (0..64).for_each(|_| site.memory.cut(progress, 0));
+        } else {
+            site.memory.cut(progress, 1);
+        }
+        site.submit(FIRST).await;
+        let row = site.ended(FIRST).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        site.worker.drained().await;
+        let sent = site.memory.stored();
+        assert_eq!(sent.iter().any(|s| s.subject == progress), !all);
+    }
+}
+
+#[tokio::test]
+async fn an_end_still_stops_a_step_that_runs() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='mkfifo never && read x < never'\n").await;
+    site.submit(FIRST).await;
+    let started = |m: &MemoryHub| {
+        m.stored().iter().any(|s| {
+            s.subject == "evt.builder.progress"
+                && s.decode().unwrap().body["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["name"] == "step" && f["value"] == "lint")
+        })
+    };
+    site.memory.until(started).await;
+    let row = site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "ended", "{row}");
+    site.worker.drained().await;
+}
