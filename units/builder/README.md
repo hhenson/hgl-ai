@@ -322,9 +322,8 @@ the same target kind go under `pack/variants/<index>/`.
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
-checks and tree programs are fixtures. On Linux four tests build
-`units/cap` from this tree, in a build directory of its own, and run under it.
-No live JetStream is needed.
+checks and tree programs are fixtures. On Linux two tests build
+`units/cap` from this tree and run under it. No live JetStream is needed.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
 and cleanup. No per-host layout is enabled by these tests.
