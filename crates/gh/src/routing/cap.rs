@@ -494,7 +494,7 @@ impl History {
 
     /// Count again the work of a row published earlier in the round: routing and the train
     /// assign and end work after it. Pull requests stay as the round read them. `None`: a
-    /// hold is active or the notes stream was replaced.
+    /// hold is active or the notes stream was replaced, before the count or during it.
     pub(crate) async fn refresh<F: Forge>(
         &mut self,
         forge_for: &impl Fn(&str) -> Result<F>,
@@ -502,7 +502,7 @@ impl History {
         s: &Settings,
         mut snapshot: Snapshot,
     ) -> Result<Option<(Snapshot, Work)>> {
-        if !capacity_unheld(bus).await? || bus.notes_tail().await?.0 != self.stream {
+        if !self.countable(bus).await? {
             return Ok(None);
         }
         let hosts = bus.hosts().await?;
@@ -519,7 +519,12 @@ impl History {
             }
         }
         snapshot.pending = work.reservations();
-        Ok(Some((snapshot, work)))
+        Ok(self.countable(bus).await?.then_some((snapshot, work)))
+    }
+
+    /// No hold is active and the notes are still those of the published row.
+    async fn countable(&self, bus: &Bus) -> Result<bool> {
+        Ok(capacity_unheld(bus).await? && bus.notes_tail().await?.0 == self.stream)
     }
 
     pub(crate) async fn publish<F: Forge>(

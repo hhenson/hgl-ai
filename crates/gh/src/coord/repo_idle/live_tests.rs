@@ -1,7 +1,7 @@
 use super::*;
-use crate::forge::{IssueRef, intake::UnassignedIssue};
+use crate::forge::{IssueRef, http::Method, intake::UnassignedIssue};
 use crate::live_tests::{bus, hub};
-use crate::testutil::forgejo::Fixture;
+use crate::testutil::forgejo::{Fixture, Hook};
 use hgl_ai_bus::ScriptedClock;
 use hgl_ai_proto::{CAP_VERSION, HostRecord, STREAM_NOTES};
 use serde_json::json;
@@ -320,6 +320,82 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
     bus.send(&note).await.unwrap();
     let (closed, _) = refresh(&fx, &bus, &[]).await.unwrap();
     assert!(closed.repos["demo"].tasks.is_empty());
+}
+
+async fn replace_notes(url: &str) {
+    let js = async_nats::jetstream::new(async_nats::connect(url).await.unwrap());
+    let stream = js.get_stream(STREAM_NOTES).await.unwrap();
+    js.delete_stream(STREAM_NOTES).await.unwrap();
+    js.create_stream(stream.cached_info().config.clone())
+        .await
+        .unwrap();
+}
+
+/// A hold set, or a stream replaced, while the recount reads the forge leaves no count.
+#[tokio::test]
+async fn a_recount_overtaken_by_a_hold_or_a_new_stream_is_dropped() {
+    use crate::forge::{RateLimit, RepoRound, Round};
+    let Some(hub) = hub() else {
+        return;
+    };
+    let bus = bus(&hub).await;
+    let mut settings = crate::testutil::settings();
+    settings.open_pr_caps.insert("demo".into(), 1);
+    let fx = Fixture::with_settings(settings, &["demo"]);
+    fx.api.set(|r| {
+        r.issue(99);
+    });
+    let settings = &fx.s;
+    let forge = crate::forge::by_repo(&fx.gh, settings, &bus);
+    let mut history = crate::cap::History::default();
+    let round = Round {
+        repos: vec![RepoRound {
+            repo: "demo".into(),
+            complete: true,
+            pulls: Some(vec![]),
+            ..Default::default()
+        }],
+        missing: vec![],
+        allowance: RateLimit::unmetered(),
+    };
+    let worker = Seat::new("worker").unwrap();
+    let mut note = Note::new(settings.controller.clone(), worker, Kind::Assign, "work");
+    note.repo = Some("demo".into());
+    note.issue = 99;
+    bus.send(&note).await.unwrap();
+    // Publishing reads the issue once, and each count once more.
+    for (reads, hold) in [(2, Some(true)), (3, None), (4, Some(false))] {
+        if reads == 2 {
+            let publish = history.publish(&forge, &bus, settings, &round, |_| 60);
+            fx.run(publish).await.unwrap().unwrap();
+        }
+        let row = bus.state_get(hgl_ai_proto::capacity::KEY).await.unwrap();
+        let row: Snapshot = serde_json::from_str(&row.unwrap().value).unwrap();
+        if let Some(hold) = hold {
+            let other = Bus::connect_url(&hub.url, None).await.unwrap();
+            let url = hub.url.clone();
+            let change = async move {
+                if hold {
+                    let until = "2100-01-01T00:00:00Z";
+                    other
+                        .state_put(crate::state::KEY_HOLD, until)
+                        .await
+                        .unwrap();
+                } else {
+                    replace_notes(&url).await;
+                }
+            };
+            let hook = Hook::BeforeAsync(Box::pin(change));
+            fx.api.on(Method::Get, "issues/99", reads, hook);
+        }
+        let recount = history.refresh(&forge, &bus, settings, row);
+        let counted = fx.run(recount).await.unwrap();
+        assert_eq!(counted.is_none(), hold.is_some(), "read {reads}");
+        let issue = fx.api.calls();
+        let issue = issue.iter().filter(|c| c.path.ends_with("issues/99"));
+        assert_eq!(issue.count(), reads);
+        bus.state_del(crate::state::KEY_HOLD).await.unwrap();
+    }
 }
 
 #[tokio::test]

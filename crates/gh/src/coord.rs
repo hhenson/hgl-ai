@@ -907,6 +907,8 @@ where
                     .is_some_and(|h| table::hold_active(h, Utc::now()))
             });
             let caps = match published {
+                // Idle intake judges capped repositories only.
+                Some(caps) if s.open_pr_caps.is_empty() => Some(caps),
                 Some((row, _)) => {
                     let forges = crate::forge::by_repo(gh, s, b);
                     match Box::pin(capacity.refresh(&forges, b, s, row)).await {

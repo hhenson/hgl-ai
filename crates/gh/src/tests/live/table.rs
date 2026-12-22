@@ -626,3 +626,38 @@ async fn the_capacity_row_is_published_before_routing_even_when_routing_fails() 
     let row: Snapshot = serde_json::from_str(&row.value).unwrap();
     assert_eq!(row.repos["alpha"].cap, Some(5));
 }
+
+/// Only a capped repository's idle intake reads the count made after the train.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn an_uncapped_round_counts_no_work_after_the_train() {
+    use hgl_ai_proto::capacity::KEY;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    let kv = js.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
+    for capped in [false, true] {
+        let (mut s, gh, opts) = capped_round();
+        if !capped {
+            s.open_pr_caps.clear();
+        }
+        b.state_del(state::KEY_HOLD).await.unwrap();
+        let before = b.state_get(KEY).await.unwrap().map(|row| row.revision);
+        let round = Box::pin(coord::run_with_hook(
+            &gh,
+            &s,
+            Some(&b),
+            &opts,
+            &mut Vec::new(),
+            &(),
+            // A count would fail the one-shot round on this.
+            || async {
+                kv.put(state::KEY_HOLD, vec![0xff].into()).await.unwrap();
+            },
+        ))
+        .await;
+        assert_eq!(round.is_err(), capped, "{round:?}");
+        let row = b.state_get(KEY).await.unwrap().map(|row| row.revision);
+        assert!(row > before, "the row is published either way");
+    }
+}

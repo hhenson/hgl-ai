@@ -10,7 +10,8 @@ pub(super) trait Merges {
     /// The tree of `head` merged onto `base`; `None`: a conflict.
     async fn landing_tree(&self, base: &str, head: &str) -> Result<Option<String>>;
     async fn cut(&self, base: &str, head: &str) -> Result<Cut>;
-    async fn skips(&self, base: &str, head: &str) -> Result<bool>;
+    /// Whether every path is exempt; `None`: not read.
+    async fn skips(&self, base: &str, head: &str) -> Result<Option<bool>>;
     /// The base behind `head`.
     async fn step(&self, base: &str, head: &str) -> Result<Step>;
 }
@@ -52,8 +53,8 @@ impl Merges for Scratch<'_> {
         .await
     }
 
-    async fn skips(&self, base: &str, head: &str) -> Result<bool> {
-        history::skips_paths(self.url()?, base, head, self.patterns).await
+    async fn skips(&self, base: &str, head: &str) -> Result<Option<bool>> {
+        history::skips_paths_read(self.url()?, base, head, self.patterns).await
     }
 
     async fn step(&self, base: &str, head: &str) -> Result<Step> {
@@ -69,8 +70,8 @@ struct Place {
     step: Option<Step>,
 }
 
-/// The places walked in one scratch repository, by base and head. Failed reads and a
-/// release cut that could not be classified are not kept.
+/// The places walked in one scratch repository, by base and head. Failed reads, an unread
+/// path comparison and a release cut that could not be classified are not kept.
 #[derive(Default)]
 pub(crate) struct Walked {
     /// The recipe revision and skip paths the classifications were read under.
@@ -136,7 +137,11 @@ impl Walked {
             let skip = cut == Cut::No
                 && match place.skips {
                     Some(skips) => skips,
-                    None => *place.skips.insert(merges.skips(&base, &head).await?),
+                    // An unread comparison exempts nothing in this walk.
+                    None => {
+                        place.skips = merges.skips(&base, &head).await?;
+                        place.skips == Some(true)
+                    }
                 };
             let pos = Position {
                 pr,
@@ -224,9 +229,9 @@ mod tests {
             self.work("cut").await;
             Ok(Cut::No)
         }
-        async fn skips(&self, _: &str, _: &str) -> Result<bool> {
+        async fn skips(&self, _: &str, _: &str) -> Result<Option<bool>> {
             self.work("skip").await;
-            Ok(false)
+            Ok(Some(false))
         }
         async fn step(&self, base: &str, head: &str) -> Result<Step> {
             self.work("step").await;
@@ -320,8 +325,8 @@ mod tests {
             async fn cut(&self, _: &str, _: &str) -> Result<Cut> {
                 self.0.borrow_mut().pop().unwrap()
             }
-            async fn skips(&self, _: &str, _: &str) -> Result<bool> {
-                Ok(false)
+            async fn skips(&self, _: &str, _: &str) -> Result<Option<bool>> {
+                Ok(Some(false))
             }
             async fn step(&self, _: &str, _: &str) -> Result<Step> {
                 unreachable!("nothing follows the only place")
@@ -351,5 +356,38 @@ mod tests {
                 Some(Cut::Yes)
             ]
         );
+    }
+
+    /// One failed diff of an exempt head must not outlive its walk.
+    #[tokio::test]
+    async fn an_unread_path_comparison_is_asked_again() {
+        struct Diffs(RefCell<Vec<Option<bool>>>);
+        impl Merges for Diffs {
+            async fn landing_tree(&self, _: &str, _: &str) -> Result<Option<String>> {
+                Ok(Some("tree".into()))
+            }
+            async fn cut(&self, _: &str, _: &str) -> Result<Cut> {
+                Ok(Cut::No)
+            }
+            async fn skips(&self, _: &str, _: &str) -> Result<Option<bool>> {
+                Ok(self.0.borrow_mut().pop().unwrap())
+            }
+            async fn step(&self, _: &str, _: &str) -> Result<Step> {
+                unreachable!("nothing follows the only place")
+            }
+        }
+        for read in [true, false] {
+            let git = Diffs(RefCell::new(vec![Some(read), None]));
+            let mut walked = Walked::default();
+            // Unread, then read, then kept.
+            for skip in [false, read, read] {
+                let mut report = Report::default();
+                walked
+                    .walk(&git, "demo", "main", vec![(7, head(7))], &mut report)
+                    .await
+                    .unwrap();
+                assert_eq!(report.positions[0].skip, skip);
+            }
+        }
     }
 }

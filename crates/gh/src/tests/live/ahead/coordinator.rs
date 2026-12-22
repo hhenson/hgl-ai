@@ -4388,3 +4388,64 @@ async fn a_release_recipe_adds_no_fetch_to_a_look() {
     t.same_when_fresh(&joined).await;
     t.r.stop().await;
 }
+
+/// Main moves apart from a reviewed head: its carry is compared once for the whole look, and
+/// not again when the queue changes. Heads, receipts and holds are still read each time.
+#[tokio::test]
+async fn a_disjoint_main_advance_is_compared_once() {
+    let mut t = Rig::start(false).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    let reviewed = t.main.clone();
+    t.main = commit_on(&t.r.seed, "main", &reviewed, "main.txt", "again");
+    let forge = || {
+        let fx = t.queue_forge(false);
+        fx.api.set(|r| {
+            r.commit(&reviewed, &t.r.m1);
+            r.commit(&t.main, &reviewed);
+            r.file(&t.main, "main.txt", "again");
+            for (head, path) in [(&t.r.head, "g.txt"), (&t.b, "b.txt"), (&t.c, "c.txt")] {
+                r.commit(head, &t.r.m1);
+                r.file(head, path, "head");
+            }
+        });
+        fx
+    };
+    // Whether each forge read is a comparison, up to the second read of #7 and after it.
+    let split = |fx: &Fixture| {
+        let calls = fx.api.calls();
+        let compares = |c: &crate::testutil::forgejo::Call| {
+            c.path.ends_with("/commits") || c.path.contains("/git/")
+        };
+        let pulls = calls.iter().enumerate();
+        let pulls: Vec<_> = pulls
+            .filter(|(_, c)| c.path.ends_with("/pulls/7"))
+            .collect();
+        assert!(pulls.len() > 1, "the look confirms its queue");
+        let (first, after) = calls.split_at(pulls[1].0);
+        [first, after].map(|calls| calls.iter().filter(|c| compares(c)).count())
+    };
+    let mut coord = Coordinator::default();
+    let fx = forge();
+    t.look(&mut coord, &fx).await.unwrap();
+    let [compared, again] = split(&fx);
+    assert!(compared > 0, "both receipts name the earlier main");
+    assert_eq!(again, 0, "confirmation repeats no comparison");
+    assert_eq!(t.snapshot().await["targets"].as_array().unwrap().len(), 2);
+
+    // #9 was reviewed on the new main. Its joining compares nothing.
+    t.review(9, &t.c, Verdict::Clean).await;
+    let fx = forge();
+    t.look(&mut coord, &fx).await.unwrap();
+    assert_eq!(split(&fx), [0, 0]);
+    assert_eq!(t.snapshot().await["targets"].as_array().unwrap().len(), 3);
+
+    // A hold set before the confirmation still stops the look.
+    t.review(9, &t.c, Verdict::Findings).await;
+    let fx = forge();
+    fx.api
+        .change_on_read("pulls/8", 2, |r| r.set_labels(8, &["hold"]));
+    let held = t.look(&mut coord, &fx).await;
+    assert!(matches!(held, Err(crate::Error::Locked(_))), "{held:?}");
+    t.r.stop().await;
+}

@@ -2412,7 +2412,7 @@ impl<F: Forge> Gather<'_, F> {
                         policy::VerifiedReviews::check(
                             self.bus,
                             self.s,
-                            self.forge,
+                            (self.forge, &self.kept.compared),
                             repo,
                             pr,
                             (head, main),
@@ -2448,7 +2448,7 @@ impl<F: Forge> Gather<'_, F> {
                 Box::pin(self.phases.time(
                     "carry",
                     carry::landing_merge(
-                        self.forge,
+                        (self.forge, &self.kept.compared),
                         dir,
                         repo,
                         head,
@@ -2629,7 +2629,7 @@ impl<F: Forge> Gather<'_, F> {
                     policy::VerifiedReviews::check(
                         self.bus,
                         self.s,
-                        self.forge,
+                        (self.forge, &self.kept.compared),
                         repo,
                         pr,
                         (source, main),
@@ -3305,6 +3305,7 @@ async fn shared_facts(
 mod candidates;
 mod head_git;
 pub(crate) use candidates::{Candidate, Candidates, WAITING_TO_JOIN};
+pub(crate) use head_git::Compared;
 use head_git::HeadGit;
 mod phases;
 pub(crate) use phases::Phases;

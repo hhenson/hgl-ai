@@ -428,16 +428,26 @@ pub(crate) fn below_compare_limit(count: usize) -> bool {
     count < crate::forge::github::COMPARE_FILE_LIMIT
 }
 
-/// GitHub cannot compare a scratch commit. Check both names of renames and
-/// require every path to match, as for a hosted comparison.
+/// [`skips_paths_read`], where an unread comparison skips nothing.
 pub(crate) async fn skips_paths(
     url: &str,
     base: &str,
     head: &str,
     patterns: &[regex::Regex],
 ) -> Result<bool> {
+    Ok(skips_paths_read(url, base, head, patterns).await? == Some(true))
+}
+
+/// GitHub cannot compare a scratch commit. Check both names of renames and
+/// require every path to match, as for a hosted comparison. `None`: Git gave no comparison.
+pub(crate) async fn skips_paths_read(
+    url: &str,
+    base: &str,
+    head: &str,
+    patterns: &[regex::Regex],
+) -> Result<Option<bool>> {
     if patterns.is_empty() {
-        return Ok(false);
+        return Ok(Some(false));
     }
     let diff = run(
         Path::new(url),
@@ -452,11 +462,50 @@ pub(crate) async fn skips_paths(
         None,
     )
     .await?;
+    if !diff.status.success() {
+        return Ok(None);
+    }
     let paths = diff.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
-    Ok(diff.status.success()
-        && !diff.stdout.is_empty()
-        && below_compare_limit(paths.clone().count())
-        && paths
-            .into_iter()
-            .all(|p| std::str::from_utf8(p).is_ok_and(|p| patterns.iter().any(|r| r.is_match(p)))))
+    Ok(Some(
+        !diff.stdout.is_empty()
+            && below_compare_limit(paths.clone().count())
+            && paths.into_iter().all(|p| {
+                std::str::from_utf8(p).is_ok_and(|p| patterns.iter().any(|r| r.is_match(p)))
+            }),
+    ))
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+mod tests {
+    use super::*;
+    use crate::testutil::forgejo::git::git;
+
+    #[tokio::test]
+    async fn an_unread_path_comparison_is_not_a_nonmatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        let commit = |file: &str| {
+            std::fs::write(repo.join(file), file).unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", file]);
+            git(repo, &["rev-parse", "HEAD"])
+        };
+        let base = commit("a.rs");
+        let head = commit("b.txt");
+        let held = repo.join(".git");
+        let url = held.to_str().unwrap();
+        let absent = "f".repeat(40);
+        for (pattern, head, read) in [
+            (r"\.txt$", &head, Some(true)),
+            (r"\.md$", &head, Some(false)),
+            (r"\.txt$", &absent, None),
+        ] {
+            let patterns = [regex::Regex::new(pattern).unwrap()];
+            let found = skips_paths_read(url, &base, head, &patterns).await.unwrap();
+            assert_eq!(found, read, "{pattern}");
+            let skips = skips_paths(url, &base, head, &patterns).await.unwrap();
+            assert_eq!(skips, read == Some(true), "{pattern}");
+        }
+    }
 }
