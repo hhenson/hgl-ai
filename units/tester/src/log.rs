@@ -115,14 +115,18 @@ fn named_files(s: &Summary) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for row in s.steps.iter().filter(|row| single_component(&row.name)) {
         let first = row.first_attempt.as_ref();
-        // Only a step that never started can have no log. A retry shows the
-        // start of its first attempt, which had one: it ran and failed.
-        let ran = matches!(row.status, Pass | Fail | Running)
+        // Only a step that was stopped or refused before its launch can have
+        // no log: a launch opens the log, and is measured however it ends. A
+        // retry that was refused looks like one that ran, so it counts too.
+        // At worst its output goes with the task, as it did before.
+        let launched = first.is_some()
+            || matches!(row.status, Pass | Fail | Running)
             || row.exit.is_some()
             || row.limit.is_some()
             || row.log_bytes > 0
-            || (first.is_none() && row.start_offset_ms.is_some());
-        if row.log.is_some() && ran {
+            || row.start_offset_ms.is_some()
+            || row.cpu_ms.is_some();
+        if row.log.is_some() && launched {
             files.push(format!("{}.log", row.name).into());
         }
         if row.log.is_some() && first.is_some() {
@@ -499,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_step_that_never_started_can_lack_its_log() {
+    fn only_a_step_that_was_never_launched_can_lack_its_log() {
         let first = |row: &mut StepSummary| {
             row.first_attempt = Some(Box::new(crate::build::FailedAttempt {
                 exit: Some(1),
@@ -513,7 +517,7 @@ mod tests {
             row.start_offset_ms = Some(1);
         };
         type Edit<'a> = &'a dyn Fn(&mut StepSummary);
-        let cases: [(StepStatus, Edit, &[&str]); 7] = [
+        let cases: [(StepStatus, Edit, &[&str]); 8] = [
             (StepStatus::Pass, &|_| {}, &["suite.log"]),
             (StepStatus::NotRun, &|_| {}, &[]),
             (StepStatus::Stopped, &|_| {}, &[]),
@@ -523,13 +527,23 @@ mod tests {
                 &|row| row.start_offset_ms = Some(1),
                 &["suite.log"],
             ),
+            // Stopped with its log open, before it was let start.
+            (
+                StepStatus::Stopped,
+                &|row| row.cpu_ms = Some(0),
+                &["suite.log"],
+            ),
             (
                 StepStatus::NotRun,
                 &|row| row.exit = Some(0),
                 &["suite.log"],
             ),
             (StepStatus::Pass, &first, &["suite.log", "suite@first.log"]),
-            (StepStatus::NotRun, &first, &["suite@first.log"]),
+            (
+                StepStatus::NotRun,
+                &first,
+                &["suite.log", "suite@first.log"],
+            ),
         ];
         for (n, (status, edit, expected)) in cases.into_iter().enumerate() {
             let mut row = StepSummary::new("suite", status);

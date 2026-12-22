@@ -290,6 +290,7 @@ enum Recovery {
     Run,
     Finish(Box<Result<Summary>>),
     Replacement(Value),
+    Closure(Value),
 }
 
 // Set the first deadline before spawning background work. A stop can
@@ -401,6 +402,7 @@ pub struct Worker {
     slots: Arc<tokio::sync::Semaphore>,
     tasks: KeyLocks,
     queues: KeyLocks,
+    closures: KeyLocks,
     // A replacement owns its id from the leader write through creation,
     // including any interval where the write's outcome is unknown.
     // Startup restores these reservations from the leaders before serving.
@@ -424,6 +426,7 @@ impl Worker {
             active: Default::default(),
             tasks: Default::default(),
             queues: Default::default(),
+            closures: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
             discovery: Default::default(),
@@ -466,6 +469,7 @@ impl Worker {
         // able to serve requests while this worker fills gaps in the queue.
         let worker = self.clone();
         *self.discovery.lock().unwrap() = Some(tokio::spawn(async move {
+            worker.restore_closures(&h, &rows).await;
             worker.restore_requests(&h, rows).await;
         }));
         Ok(())
@@ -512,6 +516,7 @@ impl Worker {
                         Recovery::Replacement(run) => {
                             worker.submit(h.as_ref(), run.clone()).await.map(|_| ())
                         }
+                        Recovery::Closure(t) => worker.reclose(h.as_ref(), t).await,
                     }
                     .map(Some)
                 },
@@ -1049,104 +1054,144 @@ impl Worker {
             {
                 let a = m.env.about.as_ref().context("no task")?;
                 let t = json!({"repo":a.repo,"issue":a.issue});
-                let lock = self.intake.lock().await;
-                let mut ids = Vec::new();
-                let mut keep = Vec::new();
-                let mut unknown = None;
-                let was_closed = h.doc_get(&closed(&t)).await?.is_some();
-                for r in records(h).await? {
-                    if r["host"] != self.lane.cfg.host || r["gone"] == true {
-                        continue;
+                if let Some(e) = self.close(h, &t).await? {
+                    // Later events do not wait for output that cannot be read.
+                    tracing::warn!(task=%t,%e,"closure needs recovery");
+                    let serving = self.serving.lock().unwrap().clone();
+                    if let Some(h) = serving {
+                        self.retry(h, t.to_string(), Recovery::Closure(t));
                     }
-                    let id = field(&r, "id")?.to_owned();
-                    if task(&r).as_ref() == Some(&t) {
-                        ids.push(id);
-                    } else if former_task(&r).as_ref() == Some(&t) {
-                        // An older tester put its output with the task's. It
-                        // stays, unless that tester's closure of the task was
-                        // cut short: then this one finishes it. The mark is
-                        // written before the tombstone, so a closure given
-                        // again decides the same.
-                        if was_closed && r["freed"] == true && r["apart"] != true {
-                            match self.lane.output_lost_with(&t, &r) {
-                                Ok(true) => {
-                                    ids.push(id);
-                                    continue;
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    // It stays without the mark. The rest of
-                                    // the closure goes on, and is given again.
-                                    unknown = Some(e.context(format!("kept output of {id}")));
-                                    keep.push(id);
-                                    continue;
-                                }
-                            }
-                        }
-                        if r["apart"] != true {
-                            amend(h, &id, |r| {
-                                r["apart"] = true.into();
-                                Ok(true)
-                            })
-                            .await?;
-                        }
-                        keep.push(id);
-                    }
-                }
-                // Fence every launch before publishing closure. Do not wait
-                // for any child or release while holding intake.
-                let hooks: Vec<_> = {
-                    let active = self.active.lock().unwrap();
-                    ids.iter()
-                        .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
-                        .collect()
-                };
-                let tombstone = h.doc_create(&closed(&t), t.clone()).await;
-                drop(lock);
-                for hook in hooks {
-                    hook();
-                }
-                match tombstone {
-                    Ok(_) | Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e.into()),
-                }
-                let mut legacy = Vec::new();
-                for id in &ids {
-                    let d = self.end(h, id).await?;
-                    if d.value["taking"] == true && d.value["tester_owned"] != true {
-                        legacy.push(id.clone());
-                    }
-                    if d.value["taking"] == true
-                        && d.value["freed"] != true
-                        && d.value["published"] != true
-                    {
-                        self.complete(h, id).await?;
-                    }
-                }
-                if !ids.is_empty() {
-                    ensure!(!self.lane.launcher.fenced(), "cap recovery required");
-                    let lane = self.lane.clone();
-                    let ids = tokio::task::spawn_blocking(move || {
-                        lane.remove(&t, &ids, &legacy, &keep)?;
-                        Ok::<_, anyhow::Error>(ids)
-                    })
-                    .await??;
-                    for id in ids {
-                        amend(h, &id, |r| {
-                            r["gone"] = true.into();
-                            r["kept"] = false.into();
-                            Ok(true)
-                        })
-                        .await?;
-                    }
-                }
-                if let Some(e) = unknown {
-                    return Err(e);
                 }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Remove what the runs of the closed task `t` left. The error returned as
+    /// a value says that the output of a run could not be judged: that run
+    /// stays as it is, and all else is done.
+    async fn close(&self, h: &dyn Hub, t: &Value) -> Result<Option<anyhow::Error>> {
+        let _closure = self.closures.get(t.to_string()).acquire_owned().await?;
+        let lock = self.intake.lock().await;
+        let mut ids = Vec::new();
+        let mut keep = Vec::new();
+        let mut unknown = None;
+        let was_closed = h.doc_get(&closed(t)).await?.is_some();
+        for r in records(h).await? {
+            if r["host"] != self.lane.cfg.host || r["gone"] == true {
+                continue;
+            }
+            let id = field(&r, "id")?.to_owned();
+            if task(&r).as_ref() == Some(t) {
+                ids.push(id);
+            } else if former_task(&r).as_ref() == Some(t) {
+                // An older tester put its output with the task's. It
+                // stays, unless that tester's closure of the task was
+                // cut short: then this one finishes it. The mark is
+                // written before the tombstone, so a closure given
+                // again decides the same.
+                if was_closed && r["freed"] == true && r["apart"] != true {
+                    match self.lane.output_lost_with(t, &r) {
+                        Ok(true) => {
+                            ids.push(id);
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            // It stays without the mark. The rest of
+                            // the closure goes on.
+                            unknown = Some(e.context(format!("kept output of {id}")));
+                            keep.push(id);
+                            continue;
+                        }
+                    }
+                }
+                if r["apart"] != true {
+                    amend(h, &id, |r| {
+                        r["apart"] = true.into();
+                        Ok(true)
+                    })
+                    .await?;
+                }
+                keep.push(id);
+            }
+        }
+        // Fence every launch before publishing closure. Do not wait
+        // for any child or release while holding intake.
+        let hooks: Vec<_> = {
+            let active = self.active.lock().unwrap();
+            ids.iter()
+                .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
+                .collect()
+        };
+        let tombstone = h.doc_create(&closed(t), t.clone()).await;
+        drop(lock);
+        for hook in hooks {
+            hook();
+        }
+        match tombstone {
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut legacy = Vec::new();
+        for id in &ids {
+            let d = self.end(h, id).await?;
+            if d.value["taking"] == true && d.value["tester_owned"] != true {
+                legacy.push(id.clone());
+            }
+            if d.value["taking"] == true && d.value["freed"] != true && d.value["published"] != true
+            {
+                self.complete(h, id).await?;
+            }
+        }
+        if !ids.is_empty() {
+            ensure!(!self.lane.launcher.fenced(), "cap recovery required");
+            let lane = self.lane.clone();
+            let t = t.clone();
+            let ids = tokio::task::spawn_blocking(move || {
+                lane.remove(&t, &ids, &legacy, &keep)?;
+                Ok::<_, anyhow::Error>(ids)
+            })
+            .await??;
+            for id in ids {
+                amend(h, &id, |r| {
+                    r["gone"] = true.into();
+                    r["kept"] = false.into();
+                    Ok(true)
+                })
+                .await?;
+            }
+        }
+        Ok(unknown)
+    }
+    async fn reclose(&self, h: &dyn Hub, t: &Value) -> Result<()> {
+        if h.doc_get(&closed(t)).await?.is_none() {
+            return Ok(());
+        }
+        self.close(h, t).await?.map_or(Ok(()), Err)
+    }
+
+    // A closure can have left a run that it could not judge, and is not given
+    // again. A run that was judged is gone, or has its mark.
+    async fn restore_closures(&self, h: &Bus, rows: &[Value]) {
+        let mut tasks = HashMap::new();
+        for r in rows {
+            if r["host"] == self.lane.cfg.host
+                && r["freed"] == true
+                && r["apart"] != true
+                && r["gone"] != true
+                && task(r).is_none()
+                && let Some(t) = former_task(r)
+            {
+                tasks.insert(closed(&t), t);
+            }
+        }
+        for (name, t) in tasks {
+            if !matches!(h.doc_get(&name).await, Ok(None)) {
+                self.retry(h.clone(), t.to_string(), Recovery::Closure(t));
+            }
+        }
     }
 }
 
