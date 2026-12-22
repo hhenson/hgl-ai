@@ -65,6 +65,13 @@ fn place_retry(r: &Value) -> bool {
             && b["for"].is_null()
             && r["replaces"].is_null())
 }
+// Another attempt at the same landed build.
+fn retry_of(r: &mut Value, old: &Value) {
+    if old["landing"].is_number() {
+        r["landing"] = old["landing"].clone();
+        r["retry_of"] = old.get("retry_of").unwrap_or(&old["id"]).clone();
+    }
+}
 fn work(r: &Value) -> &str {
     r["reused"]["from"]
         .as_str()
@@ -540,6 +547,9 @@ impl Worker {
         if matches!(field(r, "purpose")?, "release" | "artifact") {
             r["version"] = job.version.clone().into();
         }
+        if let Some(stamp) = &job.stamp {
+            r["stamp"] = stamp.clone().into();
+        }
         r["recipe_rev"] = job.meta.recipe_rev.into();
         if let Some(base) = &job.meta.base_sha {
             r["base_sha"] = base.clone().into();
@@ -705,6 +715,7 @@ impl Worker {
         if h.host().is_some() {
             self.share_placements(h.as_ref(), None).await?;
         }
+        let mut stamping = Vec::new();
         for name in h.doc_keys(PREFIX).await? {
             let Some(d) = h.doc_get(&name).await? else {
                 continue;
@@ -729,8 +740,15 @@ impl Worker {
             if d.value["status"] == "queued" {
                 self.dispatch(h.clone(), id.into());
             } else {
+                // Before its result can be published, as deploy acts on that.
+                stamping.extend(self.replace_unstamped(h.as_ref(), id, &stamping).await?);
                 self.recover(h.as_ref(), id, None).await?;
             }
+        }
+        // A release packs the others' new work.
+        stamping.sort_by_key(|r| r["unit"] == "release");
+        for r in stamping {
+            self.submit(h.clone(), r).await?;
         }
         self.free_kept(h.as_ref(), None).await;
         if h.host().is_some() {
@@ -739,6 +757,53 @@ impl Worker {
             owner::replace(h.as_ref(), landing::WAKE, json!({})).await?;
         }
         self.resume_landings(h.as_ref()).await
+    }
+    /// A builder from before the commit stamp left this pass, whose program deploy could
+    /// never verify (hgl-ai#3507). Replace it as `fresh` does, so that deploy refuses it
+    /// from now on. The one write also saves the new build, which a restart then submits.
+    /// No other build in `next` may have its ID.
+    async fn replace_unstamped(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        next: &[Value],
+    ) -> Result<Option<Value>> {
+        loop {
+            let mut d = get(h, id).await?;
+            let old = &d.value;
+            if old["status"] != "pass"
+                || !crate::lane::stamped(field(old, "repo")?, field(old, "purpose")?)
+                || old["stamp"].is_string()
+                || !old["replaced"].is_null()
+            {
+                return Ok(None);
+            }
+            let mut n = 0;
+            let by = loop {
+                let hash = crate::lane::digest(format!("{id}:stamp:{n}").as_bytes());
+                let time = h.clock().now().format("%Y%m%d-%H%M%S");
+                let by = format!("{time}-{:06x}", hash & 0xffffff);
+                if next.iter().all(|r| r["id"] != by) && h.doc_get(&key(&by)).await?.is_none() {
+                    break by;
+                }
+                n += 1;
+            };
+            let mut r = self.initial(h, &by, old["asked"].clone());
+            retry_of(&mut r, old);
+            if !old["without"].is_null() {
+                r["without"] = old["without"].clone();
+            }
+            d.value["replaced"] = json!({"by":by});
+            d.value["replacement"] = r.clone();
+            match h.doc_update(&d.name, d.value, d.revision).await {
+                Ok(_) => {
+                    tracing::info!(%id, %by, "replaced an artifact without a commit stamp");
+                    return Ok(Some(r));
+                }
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
     async fn recover(&self, h: &dyn Hub, id: &str, error: Option<anyhow::Error>) -> Result<()> {
         let mut d = get(h, id).await?;
@@ -1025,6 +1090,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "fingerprint",
         "replaced",
         "replacement",
+        "stamp",
         "removed",
         "gone",
     ] {
@@ -1252,10 +1318,7 @@ impl Worker {
             if old["replaces"].is_string() {
                 r["replaces"] = old["replaces"].clone();
             }
-            if old["landing"].is_number() {
-                r["landing"] = old["landing"].clone();
-                r["retry_of"] = old.get("retry_of").unwrap_or(&old["id"]).clone();
-            }
+            retry_of(&mut r, old);
         }
         match way {
             "fresh" => {
@@ -1293,7 +1356,10 @@ impl Worker {
                 );
             }
             _ => ensure!(
-                !pending(old) && (!judged(old) || leader.value["replaced"].is_object()),
+                !pending(old)
+                    && (!judged(old)
+                        || old["replaced"].is_object()
+                        || leader.value["replaced"].is_object()),
                 "build is still in force"
             ),
         }

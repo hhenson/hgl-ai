@@ -231,7 +231,14 @@ pub struct Prepared {
     pub tree_key: String,
     pub identity: Identity,
     pub version: String,
+    /// The commit compiled into its programs, for work that has one.
+    pub stamp: Option<String>,
     pub packed: Value,
+}
+
+/// Deploy knows a started service only by the version in its `up` (hgl-ai#3467).
+pub(crate) fn stamped(repo: &str, purpose: &str) -> bool {
+    repo == "hgl-ai" && purpose == "artifact"
 }
 
 impl Lane {
@@ -929,11 +936,10 @@ impl Lane {
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":self.checks()?,
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
-        // Deploy knows a started service only by the version in its `up`
-        // (hgl-ai#3467). The stamp is an input too, so that no program
-        // without it, or with another one, answers this build.
-        let stamp = (repo == "hgl-ai" && purpose == "artifact").then_some(&version);
-        if let Some(commit) = stamp {
+        // The stamp is an input too, so that no program without it, or with
+        // another one, answers this build.
+        let stamp = stamped(repo, purpose).then(|| version.clone());
+        if let Some(commit) = &stamp {
             inputs["stamp"] = commit.clone().into();
         }
         // A marked step's result follows its exact comparison inputs, never
@@ -968,7 +974,7 @@ impl Lane {
         fs::create_dir_all(&log_dir)?;
         self.install(&log_dir, "unit", unit.as_bytes())?;
         let mut env = driver::build_env(id, &ws);
-        if let Some(commit) = stamp {
+        if let Some(commit) = &stamp {
             env.push((driver::STAMP_ENV.into(), commit.clone()));
         }
         if cold {
@@ -1061,6 +1067,7 @@ impl Lane {
             opts,
             identity,
             version,
+            stamp,
             packed,
         })
     }

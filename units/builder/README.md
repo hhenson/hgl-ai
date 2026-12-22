@@ -286,6 +286,11 @@ admission identity: a gate's pass does not answer for the artifact, and
 a later request for the same version and tree reuses the stamped work.
 Other repositories have no stamp, so a gate answers for their artifacts.
 
+The build record holds the stamp in `stamp`. At its start a builder replaces
+each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,
+and builds it again, releases last. Deploy refuses a replaced build, also in
+a roll that has already chosen it, and rolls the new one after its tests.
+
 ## Compiler cache
 
 Set `sccache` to the local wrapper executable and run a server outside

@@ -1317,4 +1317,129 @@ mod execution {
             );
         }
     }
+
+    /// hgl-ai#3507: deploy could never verify the program of such a pass.
+    #[tokio::test]
+    async fn a_landed_pass_from_before_the_commit_stamp_is_built_again_once() {
+        let repo = tempfile::tempdir().unwrap();
+        origin(repo.path());
+        let recipe = RECIPE.replace("repo='demo'", "repo='hgl-ai'").replace(
+            "true",
+            "echo $HGL_AI_BUILD_COMMIT >> $HGL_AI_BUILD_DIR/stamps",
+        );
+        fs::write(repo.path().join("units/demo/recipe.toml"), &recipe).unwrap();
+        git(repo.path(), &["commit", "-am", "recipe"]);
+        let version = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["commit", "--allow-empty", "-m", "landed"]);
+        let head = git(repo.path(), &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        fs::write(site.worker.lane.cfg.root.join("placement/demo"), &recipe).unwrap();
+        site.checkout_for(repo.path(), "hgl-ai", false);
+        let h = site.h.as_ref();
+        let mut event = landed(&head);
+        event.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
+        event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+        site.worker.handle(site.h.clone(), &event).await.unwrap();
+        site.worker.drained().await;
+        let rows = records(h).await.unwrap();
+        let [first] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(first["status"], "pass", "{first}");
+        assert_eq!(first["stamp"], version.as_str());
+
+        // Leave it as an older builder did: no stamp in the inputs or the record.
+        let old_id = first["id"].as_str().unwrap().to_owned();
+        let mut old = first.clone();
+        old.as_object_mut().unwrap().remove("stamp");
+        old["fingerprint"] = CLAIM.into();
+        old["work_key"] = "unstamped".into();
+        owner::replace(h, &key(&old_id), old.clone()).await.unwrap();
+        owner::replace(
+            h,
+            first["fingerprint"].as_str().unwrap(),
+            json!({"id":THIRD}),
+        )
+        .await
+        .unwrap();
+        let mut gone = record(THIRD, "not-run");
+        gone["published"] = true.into();
+        h.doc_create(&key(THIRD), gone).await.unwrap();
+        // The landing alone keeps the saved result.
+        site.worker.handle(site.h.clone(), &event).await.unwrap();
+        site.worker.drained().await;
+        assert_eq!(get(h, &old_id).await.unwrap().value, old);
+
+        // The builder stops between the replacement and the new build.
+        let next = site.worker.replace_unstamped(h, &old_id, &[]).await;
+        let by = next.unwrap().unwrap()["id"].as_str().unwrap().to_owned();
+        assert_eq!(get(h, &old_id).await.unwrap().value["replaced"]["by"], by);
+        assert!(h.doc_get(&key(&by)).await.unwrap().is_none());
+        for _ in 0..2 {
+            site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+            site.worker.handle(site.h.clone(), &event).await.unwrap();
+            site.worker.drained().await;
+        }
+        let new = get(h, &by).await.unwrap().value;
+        assert_eq!(new["status"], "pass", "{new}");
+        assert_eq!(new["stamp"], version.as_str());
+        assert_eq!(new["asked"], old["asked"]);
+        assert_eq!(new["retry_of"], old_id.as_str());
+        assert!(new["reused"].is_null(), "{new}");
+        let stamps = || fs::read_to_string(site.root.path().join("build/stamps")).unwrap();
+        assert_eq!(stamps(), format!("{version}\n{version}\n"));
+        assert_eq!(records(h).await.unwrap().len(), 3);
+
+        // Deploy asks for a retry of what it had chosen. It gets the same work.
+        let saved = get(h, &old_id).await.unwrap().value;
+        let again = site.worker.again(site.h.clone(), &event, &saved, "again");
+        let again = again.await.unwrap().value.unwrap();
+        site.worker.drained().await;
+        let again = get(h, again["id"].as_str().unwrap()).await.unwrap().value;
+        assert_eq!(again["reused"]["from"], by, "{again}");
+        assert_eq!(again["stamp"], version.as_str());
+        let built = memory.stored();
+        let built = built.iter().filter(|s| s.subject == "evt.builder.built");
+        let bodies: Vec<_> = built.map(|s| s.decode().unwrap().body).collect();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies.iter().all(|b| b["stamp"].is_null()));
+    }
+
+    /// The gate made it, so its work stays in force for the gate.
+    #[tokio::test]
+    async fn an_unstamped_restatement_of_a_gate_can_be_retried() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let mut gate = record(FIRST, "pass");
+        let mut body = ready(SECOND).body;
+        body["repo"] = "hgl-ai".into();
+        body["purpose"] = "artifact".into();
+        let mut old = record(SECOND, "pass");
+        for r in [&mut gate, &mut old] {
+            r["repo"] = "hgl-ai".into();
+            r["published"] = true.into();
+        }
+        gate["purpose"] = "gate".into();
+        old["purpose"] = "artifact".into();
+        old["reused"] = json!({"from":FIRST,"host":LINUX,"how":"pass"});
+        old["asked"] = json!({"event":{"body":body}});
+        h.doc_create(&key(FIRST), gate.clone()).await.unwrap();
+        h.doc_create(&key(SECOND), old.clone()).await.unwrap();
+        let msg = landed(&"a".repeat(40));
+        let refused = site.worker.again(site.h.clone(), &msg, &old, "again").await;
+        assert!(refused.unwrap_err().to_string().contains("still in force"));
+        for id in [FIRST, SECOND] {
+            let next = site.worker.replace_unstamped(h, id, &[]).await.unwrap();
+            assert_eq!(next.is_some(), id == SECOND);
+        }
+        assert_eq!(get(h, FIRST).await.unwrap().value, gate);
+        let old = get(h, SECOND).await.unwrap().value;
+        let again = site.worker.again(site.h.clone(), &msg, &old, "again").await;
+        again.unwrap();
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
 }
