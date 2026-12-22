@@ -791,9 +791,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `step_backfill_seconds` (default 120). After that only a step asking
     `step_small_mib` (default 1024) or less may, while the request does not fit
     and the steps that passed one this way hold at most `step_small_total_mib`
-    (default 4096) together, both builders' counted (hgl-ai#3150). A builder
-    does not know the size of the other's protected request, so there it only
-    applies the two limits. If a sibling takes its Cargo
+    (default 4096) together, both builders' counted (hgl-ai#3150). The waiting
+    steps of both builders form one line by the time they joined, each sized for
+    the memory and cores free at that check. An earlier step that could start
+    goes first: any step of the same builder, and the other builder's once past
+    its bound. If a sibling takes its Cargo
     group or the build's last worker slot, the step leaves the pool queue.
     It rejoins at the tail when eligible again, retaining time already
     spent waiting toward the backfill bound. Other ready steps keep
@@ -849,6 +851,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     then the supplemental file, then the head pair. Readers wait on a partial
     head. Older builders read only the pair and write it without the marker,
     so a reused path cannot claim a previous writer's supplemental file.
+    `.asks.pool.<pid>.<n>` lists every waiting step with its times and what
+    sizes it (hgl-ai#3150). The writer removes it first and writes it last. When
+    it is missing, partial or of another head, as with an older builder, the size
+    is unknown and a request past its bound pauses the other builder's grants.
     While outgoing steps drain, the ledger wake retries failed queue updates.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
