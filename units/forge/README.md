@@ -237,13 +237,21 @@ is missing, if the labels changed during the read, or if it does not
 account for a label seen before. `seen` keeps each such label across
 partial reads, discarded attempts and restarts:
 
-- Every read that shows a label counts, also of the issue or PR itself,
-  and so does a webhook. An event that shows a label is published only
-  after the documents that name the issue have its row.
+- Every read that shows a label counts, also of the issue or PR itself.
+  An event that shows a label is published only after the documents that
+  name the issue have its row.
+- A signed webhook of any kind counts with the labels it came with. They are
+  written before the forge is read again for it, also if that read shows
+  none, fails, or nothing is published. If the label went in the meantime,
+  it must be added and removed again, as below.
 - `from` is one more than `last`, the greatest ID in a timeline whose read
   began after the label was seen. A removal before `from` clears nothing.
   If a label is removed between the sighting and that read, the history
   stays unknown until the label is added and removed again on the forge.
+- `timelines` has the greatest ID ever read of a timeline that neither
+  `read` nor `kept` states. A later `from` is more than that, so a removal
+  that one read loses and a later one shows again clears nothing newer. If
+  such an entry does not fit, `whole` is false.
 - `names` are the references that led to the subject. If one leads
   elsewhere later, the row follows it, also after the reference was out of
   the set.

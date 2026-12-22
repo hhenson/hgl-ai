@@ -12,6 +12,7 @@ mod labels;
 mod memory;
 mod refresh;
 mod review;
+mod sightings;
 mod size;
 
 const API: &str = "https://forge.example/api/v1";

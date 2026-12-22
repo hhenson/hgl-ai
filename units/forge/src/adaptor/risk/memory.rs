@@ -26,11 +26,13 @@ struct Row {
     from: Option<u64>,
 }
 
-/// The rows, and the references that led to each subject.
+/// The rows, the references that led to each subject, and the greatest id that
+/// was ever read of each one's timeline.
 #[derive(Debug, Clone, Default)]
 struct Rows {
     of: BTreeMap<Key, Row>,
     names: BTreeMap<IssueRef, BTreeSet<IssueRef>>,
+    last: BTreeMap<IssueRef, u64>,
 }
 
 /// Whether every row is there. If not, the greatest `from` of those left out.
@@ -82,9 +84,24 @@ pub(super) fn known(doc: &Value) -> BTreeSet<IssueRef> {
     known
 }
 
+/// The greatest id of each timeline that a result states.
+fn stated(result: &Value) -> impl Iterator<Item = (IssueRef, u64)> {
+    list(&result["subjects"]).filter_map(|subject| {
+        let transitions = &subject["transitions"];
+        let ids = list(&transitions["latest"]).map(|t| &t["id"]);
+        let ids = ids.chain([&transitions["last"]]).filter_map(Value::as_u64);
+        Some((issue(subject)?, ids.max()?))
+    })
+}
+
 impl Rows {
     fn read(seen: &Value) -> Self {
         let mut rows = Self::default();
+        for row in list(&seen["timelines"]) {
+            if let (Some(who), Some(last)) = (issue(row), row["last"].as_u64()) {
+                rows.reached(&who, last);
+            }
+        }
         for row in list(&seen["labels"]) {
             let (Some(who), Some(label)) = (issue(row), row["label"].as_str()) else {
                 continue;
@@ -101,6 +118,12 @@ impl Rows {
         self.names.entry(who.clone()).or_default().insert(name);
     }
 
+    /// The timeline of this subject was read up to here. Never less.
+    fn reached(&mut self, who: &IssueRef, last: u64) {
+        let old = self.last.entry(who.clone()).or_default();
+        *old = last.max(*old);
+    }
+
     fn add(&mut self, who: &IssueRef, label: &str, from: Option<u64>) {
         let row = Row {
             label: label.to_owned(),
@@ -109,7 +132,12 @@ impl Rows {
         self.merge(key(who, label), row);
     }
 
+    // A later sighting with no order takes the `from` of an earlier one. What
+    // that says of the timeline stays.
     fn merge(&mut self, key: Key, row: Row) {
+        if let Some(from) = row.from {
+            self.reached(&key.0, from - 1);
+        }
         self.of
             .entry(key)
             .and_modify(|old| old.from = later(old.from, row.from))
@@ -122,7 +150,7 @@ impl Rows {
         let parts = value.as_object_mut().expect("a document is an object");
         parts.remove("seen");
         let refreshing = parts.remove("refreshing");
-        let bare = json!({"labels":[],"whole":false,"from":u64::MAX});
+        let bare = json!({"labels":[],"timelines":[],"whole":false,"from":u64::MAX});
         let mut size = value.to_string().len() + r#","seen":"#.len() + bare.to_string().len();
         let mut labels = Vec::new();
         for ((who, _), row) in &self.of {
@@ -141,11 +169,31 @@ impl Rows {
             size += more;
             labels.push(one);
         }
+        // What a result beside it states is not repeated.
+        let mut known = BTreeMap::new();
+        for (who, last) in ["read", "kept"].iter().flat_map(|p| stated(&value[p])) {
+            let most = known.entry(who).or_insert(last);
+            *most = last.max(*most);
+        }
+        let mut timelines = Vec::new();
+        for (who, last) in &self.last {
+            if *last <= known.get(who).copied().unwrap_or(0) {
+                continue;
+            }
+            let one = json!({"full_repo":who.full_repo,"number":who.number,"last":last});
+            let more = one.to_string().len() + 1;
+            if size + more > LIMIT {
+                whole = whole.without(Some(last + 1));
+                continue;
+            }
+            size += more;
+            timelines.push(one);
+        }
         if let Some(refreshing) = refreshing {
             value["refreshing"] = refreshing;
         }
         match whole {
-            Whole::Yes if labels.is_empty() => (),
+            Whole::Yes if labels.is_empty() && timelines.is_empty() => return,
             Whole::Yes => value["seen"] = json!({"labels":labels,"whole":true}),
             Whole::No(from) => {
                 value["seen"] = json!({"labels":labels,"whole":false});
@@ -153,6 +201,9 @@ impl Rows {
                     value["seen"]["from"] = json!(from);
                 }
             }
+        }
+        if !timelines.is_empty() {
+            value["seen"]["timelines"] = json!(timelines);
         }
     }
 }
@@ -169,10 +220,10 @@ pub(super) struct Memory {
     whole: Whole,
     /// What this attempt itself saw.
     saw: BTreeSet<Key>,
+    /// The subjects whose timeline this attempt read further than any before.
+    reached: BTreeSet<IssueRef>,
     /// The labels that a result of the document has a transition of.
     had: BTreeSet<Key>,
-    /// The greatest id that a result of the document has for a subject.
-    last: BTreeMap<IssueRef, u64>,
     /// Where each reference of the result that is replaced led.
     led: BTreeSet<(IssueRef, IssueRef)>,
     /// Subjects that a reference leads to since, with no timeline read yet. A
@@ -187,8 +238,8 @@ impl Memory {
             rows: Rows::read(&doc["seen"]),
             whole: whole(&doc["seen"]),
             saw: BTreeSet::new(),
+            reached: BTreeSet::new(),
             had: BTreeSet::new(),
-            last: BTreeMap::new(),
             led: led(&doc["read"]).collect(),
             unplaced: BTreeSet::new(),
         };
@@ -205,16 +256,13 @@ impl Memory {
         for part in ["read", "kept"] {
             for subject in list(&doc[part]["subjects"]) {
                 let Some(who) = issue(subject) else { continue };
-                let transitions = &subject["transitions"];
-                let mut last = transitions["last"].as_u64().unwrap_or(0);
-                for t in list(&transitions["latest"]) {
-                    if let (Some(label), Some(id)) = (t["label"].as_str(), t["id"].as_u64()) {
-                        memory.had.insert(key(&who, label));
-                        last = last.max(id);
-                    }
+                let latest = list(&subject["transitions"]["latest"]);
+                for label in latest.filter_map(|t| t["label"].as_str()) {
+                    memory.had.insert(key(&who, label));
                 }
-                let most = memory.last.entry(who).or_default();
-                *most = last.max(*most);
+            }
+            for (who, last) in stated(&doc[part]) {
+                memory.rows.reached(&who, last);
             }
         }
         for subject in list(&doc["read"]["subjects"]) {
@@ -254,13 +302,14 @@ impl Memory {
 
     /// A timeline of the subject was read whole, up to `last`, and that read
     /// began after all that was seen on it so far. So a later record came after
-    /// that too. This gives the `last` to state: a record that was deleted does
-    /// not make it smaller.
+    /// that too. This gives the `last` to state: a record that was deleted, or
+    /// that this read did not show, does not make it smaller.
     pub fn place(&mut self, who: &IssueRef, last: u64) -> u64 {
-        let rows = || self.rows.of.iter().filter(|((of, _), _)| of == who);
-        let known = rows().filter_map(|(_, row)| row.from).map(|from| from - 1);
-        let known = known.chain(self.last.get(who).copied()).max();
-        let last = last.max(known.unwrap_or(0));
+        if last > self.rows.last.get(who).copied().unwrap_or(0) {
+            self.rows.reached(who, last);
+            self.reached.insert(who.clone());
+        }
+        let last = self.rows.last.get(who).copied().unwrap_or(0);
         for (_, row) in self.rows.of.iter_mut().filter(|((of, _), _)| of == who) {
             row.from = row.from.or(Some(last + 1));
         }
@@ -309,12 +358,6 @@ impl Memory {
     }
 
     fn copy(&mut self, old: &IssueRef, to: &IssueRef) {
-        // A row here can lose its `from` below. The next one is no smaller.
-        let here = self.rows.of.iter().filter(|((who, _), _)| who == to);
-        if let Some(from) = here.filter_map(|(_, row)| row.from).max() {
-            let last = self.last.entry(to.clone()).or_default();
-            *last = (from - 1).max(*last);
-        }
         let rows = self.rows.of.iter().filter(|((who, _), _)| who == old);
         let rows = rows.map(|((_, label), row)| (label.clone(), row.label.clone()));
         for (key, label) in rows.collect::<Vec<_>>() {
@@ -379,11 +422,14 @@ impl Memory {
     /// What the attempt saw, for a document that gets no result of it.
     pub fn unread(mut self) -> Sighting {
         self.rows.of.retain(|key, _| self.saw.contains(key));
+        let read = |who: &IssueRef| self.reached.contains(who);
+        self.rows.last.retain(|who, _| read(who));
         Sighting(self.rows)
     }
 }
 
-/// Labels that were seen, with no result that accounts for them.
+/// Labels that were seen, and how far timelines were read, with no result that
+/// accounts for them.
 pub(super) struct Sighting(Rows);
 
 impl Sighting {
@@ -397,7 +443,7 @@ impl Sighting {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.of.is_empty()
+        self.0.of.is_empty() && self.0.last.is_empty()
     }
 
     pub fn write(&self, value: &mut Value) {
@@ -406,6 +452,9 @@ impl Sighting {
             for name in names {
                 all.name(name.clone(), who);
             }
+        }
+        for (who, last) in &self.0.last {
+            all.reached(who, *last);
         }
         for (key, row) in &self.0.of {
             all.merge(key.clone(), row.clone());

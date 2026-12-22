@@ -13,7 +13,7 @@ fn set(rig: &Rig, number: u64, labels: &[&str]) {
 }
 
 // An attempt that no event began.
-async fn asked(rig: &Rig, id: &str) -> Value {
+pub(super) async fn asked(rig: &Rig, id: &str) -> Value {
     rig.idle().await;
     rig.ingress.risk.read_asked("alpha", 40, id);
     let asks = json!([id]);
