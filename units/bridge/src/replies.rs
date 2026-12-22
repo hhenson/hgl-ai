@@ -5,7 +5,7 @@
 use super::*;
 use bindings::list;
 use kit::testing::layout::Layout;
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
 
 /// The hub identities of the builder and the tester, as their hub.toml files
 /// give them. Without a layout each is its unit's bare name.
@@ -22,13 +22,34 @@ impl Senders {
         Self(Some(Arc::new(layout)))
     }
 
+    /// What a turn's events call the sender of a note from no seat. A string
+    /// there is a seat's name (seat-ref.v1), which holds no dot: an identity
+    /// with one, as a per-host one is, is called by its unit.
+    pub(super) fn written(&self, sender: &str) -> String {
+        let layout = self.0.as_ref().filter(|_| sender.contains('.'));
+        layout
+            .and_then(|layout| layout.account_of(sender))
+            .unwrap_or_else(|| sender.into())
+    }
+
     /// None: `sender` is not the unit's. Some: it is, on the host that a
     /// per-host identity names.
     fn host<'a>(&self, unit: &str, sender: &'a str) -> Option<Option<&'a str>> {
         let Some(layout) = &self.0 else {
             return (sender == unit).then_some(None);
         };
-        (layout.account_of(sender)? == unit).then(|| sender.split_once('.').map(|(_, host)| host))
+        if layout.account_of(sender)? != unit {
+            return None;
+        }
+        // An identity may itself hold a dot: only a per-host one has a suffix
+        // that names the host.
+        let rights = layout.units.iter().find(|u| u.unit == unit)?;
+        Some(match rights.identity.as_deref() {
+            Some(id) if rights.per_host => {
+                sender.strip_prefix(id).and_then(|h| h.strip_prefix('.'))
+            }
+            _ => None,
+        })
     }
 }
 
@@ -147,13 +168,17 @@ fn helper(ask: &Value, msg: &Message) -> bool {
         _ => "test-writer",
     };
     let body = &msg.body;
-    let reference = match (ask["ref"].as_str(), ask["ref_kind"].as_str()) {
-        // An older row: `prove` reads the event that asked.
-        (None, _) => true,
-        (Some(work), _) if ask["kind"] == "tests" => body["build"] == work,
+    // A test writer's work is always a build.
+    let of = match ask["kind"].as_str() {
+        Some("tests") => Some("build"),
+        _ => ask["ref_kind"].as_str(),
+    };
+    // The report states the one work that was asked about, and no other. An
+    // older row names none: `prove` reads the event that asked.
+    let reference = match (ask["ref"].as_str(), of) {
         (Some(work), Some("build")) => body["build"] == work && body.get("run").is_none(),
         (Some(work), Some("run")) => body["run"] == work && body.get("build").is_none(),
-        (Some(_), _) => true,
+        _ => true,
     };
     host && env.role.as_deref() == Some(role)
         && body["of"] == ask["kind"]
@@ -241,7 +266,7 @@ fn same_task(env: &kit::hub::Envelope, ask: &Value) -> bool {
 /// The helper's report against the event that asked for it. An older row has
 /// its reference there only.
 async fn helped(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
-    if bus.check("note.report.v1", &msg.body).is_err() {
+    if msg.env.v != 1 || bus.check("note.report.v1", &msg.body).is_err() {
         return Ok(None);
     }
     let mut row = ask.clone();
@@ -341,27 +366,52 @@ fn without_result(record: &Value) -> bool {
     matches!(record["status"].as_str(), Some("stopped" | "not-run"))
 }
 
-/// Whether `work` is `origin`'s work, or an attempt that `again` or `fresh`
-/// made of the same request after it ended without a result or was replaced.
+/// Whether `work` answers for `origin`: itself, or the one finished attempt at
+/// the same request after `origin` ended without a result or was replaced. A
+/// reused result is replaced where the work that it states is.
 async fn succeeds(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<bool> {
     if work["asked"]["request"] != origin["asked"]["request"] {
         return Ok(false);
     }
-    let mut at = origin.clone();
-    let mut seen = BTreeSet::new();
-    while at["id"] != work["id"] {
-        let Some(by) = at["replaced"]["by"].as_str() else {
-            return Ok(without_result(&at));
+    if work["id"] == origin["id"] {
+        return Ok(true);
+    }
+    Ok(superseded(bus, of, origin).await? && sole(bus, of, work).await?)
+}
+
+/// Whether another attempt may stand for `work`'s request.
+async fn superseded(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
+    if without_result(work) || work.get("replaced").is_some() {
+        return Ok(true);
+    }
+    let Some(from) = work["reused"]["from"].as_str() else {
+        return Ok(false);
+    };
+    Ok(record(bus, of, from)
+        .await?
+        .is_some_and(|from| from.get("replaced").is_some()))
+}
+
+/// Whether no other finished attempt at what `work` was asked is in force with a
+/// result of its own. Two retries of one stopped attempt leave neither current,
+/// whichever note comes first. This reads every record of its kind, so only an
+/// attempt after the first is looked at.
+async fn sole(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
+    let result = |r: &Value| {
+        let id = r["reused"]["from"].as_str().or(r["id"].as_str());
+        id.map(str::to_owned)
+    };
+    for name in bus.hub.doc_keys(of).await? {
+        let Some(other) = bus.hub.doc_get(&name).await? else {
+            continue;
         };
-        if work["id"] == by {
-            break;
-        }
-        if !seen.insert(by.to_owned()) {
+        let other = other.value;
+        if other["asked"] == work["asked"]
+            && matches!(other["status"].as_str(), Some("pass" | "fail"))
+            && result(&other) != result(work)
+            && in_force(bus, of, &other).await?
+        {
             return Ok(false);
-        }
-        match record(bus, of, by).await? {
-            Some(next) if next["asked"]["request"] == origin["asked"]["request"] => at = next,
-            _ => return Ok(false),
         }
     }
     Ok(true)
@@ -383,13 +433,58 @@ async fn in_force(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
 /// What a record and a summary both state is equal.
 fn agrees(record: &Value, body: &Value) -> bool {
     [
-        "id", "head", "host", "platform", "arch", "status", "kind", "build",
+        "id", "repo", "head", "base_sha", "host", "platform", "arch", "status", "kind", "build",
+        "purpose", "unit", "steps", "tests",
     ]
     .iter()
     .all(|key| match (record.get(*key), body.get(*key)) {
         (Some(kept), Some(stated)) => kept == stated,
         _ => true,
     })
+}
+
+/// What a run restates of its build and of the plan that was asked: an
+/// automatic run's frozen one, or a direct run's request.
+fn restates(run: &Value, asked: &Value, build: &Value) -> bool {
+    let of_build = |key: &&str| match (run.get(*key), build.get(*key)) {
+        (Some(ran), Some(built)) => ran == built,
+        _ => true,
+    };
+    ["repo", "head", "base_sha", "platform", "arch", "unit"]
+        .iter()
+        .all(of_build)
+        && run["purpose"] == *asked.get("purpose").unwrap_or(&build["purpose"])
+        && times(run) == times(asked)
+        && trigger(run) == trigger(asked)
+}
+
+fn times(plan: &Value) -> u64 {
+    plan["times"].as_u64().unwrap_or(1)
+}
+
+fn trigger(plan: &Value) -> &str {
+    plan["worktree_trigger"].as_str().unwrap_or("full")
+}
+
+/// Whether an automatic run's frozen plan is the one that the seat's request
+/// made and its build carries.
+fn frozen(event: &Value, request: &Value, build: &Value) -> bool {
+    let test = &build["test"];
+    let planned = match event["purpose"].as_str() {
+        Some("iterate" | "custom") => {
+            request["test"]["steps"] == event["steps"]
+                && times(&request["test"]) == times(event)
+                && event["steps"].is_array()
+        }
+        _ => test["release"] == true && event.get("steps").is_none(),
+    };
+    planned
+        && event["steps"] == test["steps"]
+        && times(event) == times(test)
+        && event["unit"] == build["unit"]
+        && [build, request]
+            .iter()
+            .all(|of| event["purpose"] == of["purpose"])
 }
 
 /// The original record of the work that `ask` waits for: of its reference, or
@@ -419,9 +514,11 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     } else {
         "note.build.v1"
     };
-    if bus.check(contract, body).is_err() {
+    if msg.env.v != 1 || bus.check(contract, body).is_err() {
         return Ok(None);
     }
+    // A release pass is clean in the run's own record too.
+    let release = body["kind"] == "release" && body["status"] == "pass";
     let direct = ask["kind"] == "test";
     let Some(named) = body["id"].as_str() else {
         return Ok(None);
@@ -434,6 +531,7 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
             return Ok(None);
         };
         if !agrees(&run, body)
+            || (release && !clean(&run))
             || run["build"] != build_id
             || !targets(&run, value)
             || !in_force(bus, RUNS, &run).await?
@@ -447,7 +545,8 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     let Some(build) = record(bus, BUILDS, build_id).await? else {
         return Ok(None);
     };
-    if !targets(&build, value)
+    // A direct test may run another seat's build: its wait is for the run.
+    if !(direct || targets(&build, value))
         || !(test || agrees(&build, body))
         || !in_force(bus, BUILDS, &build).await?
     {
@@ -490,10 +589,17 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     // The selector agrees everywhere that names it, absence included.
     let selector = build["asked"]["request"]["body"].get("for");
     if let Some(run) = &run {
+        let event = &run["asked"]["event"];
+        if !restates(run, if direct { &request } else { event }, &build) {
+            return Ok(None);
+        }
         if !direct {
-            let event = &run["asked"]["event"];
+            // A later attempt at an automatic run is the one finished one.
+            let again = run.get("retry_of").is_some() || run.get("replaces").is_some();
             if ask["id"] != event["ask"]
                 || event["build"] != build_id
+                || !frozen(event, &request, &build)
+                || (again && !sole(bus, RUNS, run).await?)
                 || !targets(event, value)
                 || (event.get("notify").is_none() && event.get("notify_parts").is_none())
                 || (body["kind"] == "custom" && event.get("for") != build.get("for"))
@@ -547,16 +653,40 @@ pub(super) async fn admit(
             if !candidate(&bus.senders, value, ask, msg) {
                 continue;
             }
-            if let Some(snapshot) = prove(bus, value, ask, msg).await? {
-                return Ok(Some(Some(Match {
-                    ask: snapshot,
-                    source: name.into(),
-                })));
+            match prove(bus, value, ask, msg).await {
+                Ok(Some(snapshot)) => {
+                    return Ok(Some(Some(Match {
+                        ask: snapshot,
+                        source: name.into(),
+                    })));
+                }
+                Ok(None) => held |= dispatch::waiting(ask),
+                // What cannot be read proves nothing: the reply waits for
+                // another look, and the other seats go on.
+                Err(error) => {
+                    tracing::warn!("a reply to {name} is not proven: {error:#}");
+                    held = true;
+                }
             }
-            held |= dispatch::waiting(ask);
         }
     }
     Ok((!held).then_some(None))
+}
+
+/// Whether `msg` still ends the wait that it was found to end. The records are
+/// the builder's and the tester's: a `fresh` or an `again` can come after the
+/// first look, so this is the last read before the note is claimed. No write of
+/// the hub covers both documents: one that lands between this and the claim is
+/// not seen.
+pub(super) async fn stands(
+    bus: &Bus,
+    of: (&str, &Value),
+    parent: Option<(&str, &Value)>,
+    msg: &Message,
+    found: &Match,
+) -> Result<bool> {
+    let now = admit(bus, of, parent, msg).await?.flatten();
+    Ok(now.is_some_and(|now| now.ask == found.ask && now.source == found.source))
 }
 
 /// The ids of the asks of `value` that the admission of `msg` ends: those that
@@ -808,5 +938,107 @@ mod tests {
         ] {
             assert!(!takes("debugger", body));
         }
+        // A test writer's report states its build and no run beside it.
+        let ask = json!({"id":"ask-a","kind":"tests","ref":"b-1","ref_kind":"build"});
+        let takes = |body: Value| {
+            let env = json!({"id":"n-1","kind":"note.report","v":1,"time":"20261218T000000Z",
+                "sender":"bridge.host-a","role":"test-writer","to":"desk"});
+            let bytes = serde_json::to_vec(&json!({"env":env,"body":body})).unwrap();
+            let msg = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
+            helper(&ask, &msg)
+        };
+        assert!(takes(json!({"of":"tests","ask":"ask-a","build":"b-1"})));
+        assert!(!takes(
+            json!({"of":"tests","ask":"ask-a","build":"b-1","run":"r-1"})
+        ));
+    }
+
+    /// A dot in a configured identity is not the one before a host.
+    #[test]
+    fn a_host_is_the_suffix_after_the_configured_identity() {
+        for per_host in [false, true] {
+            let text =
+                format!("unit = \"builder\"\nidentity = \"farm.builder\"\nper_host = {per_host}\n");
+            let files = [
+                (
+                    "common".to_owned(),
+                    "operator = \"operator\"\nstream = []\n".to_owned(),
+                ),
+                ("builder".to_owned(), text),
+            ];
+            let by = Senders::of(Layout::from_files(&files).unwrap());
+            if per_host {
+                assert_eq!(by.host("builder", "farm.builder.a"), Some(Some("a")));
+                assert_eq!(by.host("builder", "farm.builder"), None);
+            } else {
+                assert_eq!(by.host("builder", "farm.builder"), Some(None));
+                assert_eq!(by.host("builder", "farm.builder.a"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frozen_plan_is_the_one_asked_and_built() {
+        let event = json!({"purpose":"iterate","unit":"demo","steps":["unit"],"times":2});
+        let request = json!({"purpose":"iterate","test":{"steps":["unit"],"times":2}});
+        let build = json!({"purpose":"iterate","unit":"demo",
+            "test":{"steps":["unit"],"times":2}});
+        assert!(frozen(&event, &request, &build));
+        for (key, value) in [
+            ("steps", json!(["lint"])),
+            ("times", json!(1)),
+            ("purpose", json!("custom")),
+            ("unit", json!("other")),
+        ] {
+            let mut other = event.clone();
+            other[key] = value;
+            assert!(!frozen(&other, &request, &build), "{key}");
+        }
+        // The build's plan and the request's each have to agree.
+        for key in ["steps", "times"] {
+            let mut built = build.clone();
+            built["test"][key] = json!(null);
+            assert!(!frozen(&event, &request, &built), "{key}");
+            let mut asked = request.clone();
+            asked["test"][key] = json!(null);
+            assert!(!frozen(&event, &asked, &build), "{key}");
+        }
+    }
+
+    /// A record that cannot be read proves nothing, and fails no admission: the
+    /// reply waits. So does a note of another version than the bridge reads.
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_cannot_be_checked_waits() {
+        let contracts = std::path::PathBuf::from("../../contracts");
+        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
+        let hub = p.connect("bridge.one");
+        let memory = p.hub.clone();
+        let bus = Bus {
+            hub,
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+        };
+        // The bridge reads none of the builder's records.
+        memory.reads("bridge", &["evt.roles.>".to_owned()]);
+        let value = json!({"seat":{"kind":"control","name":"desk"},
+            "asks":[{"id":"ask-a","kind":"build","ref":"20261217-000000-aaaaaa"}]});
+        let note = |v: u32| {
+            let env = json!({"id":"n-1","kind":"note.build","v":v,"time":"20261218T000000Z",
+                "sender":"builder","to":"desk","about":{"ask":"ask-a"}});
+            let body = json!({"v":1,"id":"20261217-000000-aaaaaa","repo":"demo","head":H1,
+                "host":"build-a","platform":"linux","executor":"local","status":"pass",
+                "steps":[],"started_at":"20261217T000000Z","log_dir":""});
+            let bytes = serde_json::to_vec(&json!({"env":env,"body":body})).unwrap();
+            Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap()
+        };
+        for v in [1, 2] {
+            let msg = note(v);
+            let of = ("doc.bridge.seat.control.desk", &value);
+            let found = admit(&bus, of, None, &msg).await.unwrap();
+            assert!(found.is_none(), "{v}");
+        }
+        assert!(!memory.refused_reads().is_empty());
     }
 }

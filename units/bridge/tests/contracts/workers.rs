@@ -1598,6 +1598,75 @@ async fn a_handoff_that_named_a_build_names_the_ask_before_the_reply_runs() {
     w.check();
 }
 
+/// The worker's reply turn is admitted and cut short, so it leaves no handoff:
+/// the bridge is restarted, or another host's bind takes the turn.
+async fn cut_after_a_reply(over: bool) {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.answer(1, wrote(H1));
+    w.roles.answers(quiet());
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    w.until(DOC, |d| d.get("turn").is_none() && d["handoff"].is_object())
+        .await;
+    let row = json!({"kind":"build","id":"ask-a","ref":"20261217-000000-aaaaaa","head":H1,
+        "purpose":"iterate","task":{"repo":"demo","issue":12},"expected":"build"});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let mut record = bridge.doc_get(HANDOFF).await.unwrap().unwrap();
+    record.value["role"]["asked"] = json!(["ask-a"]);
+    let revision = bridge
+        .doc_update(HANDOFF, record.value.clone(), record.revision)
+        .await
+        .unwrap();
+    let mut seat = bridge.doc_get(DOC).await.unwrap().unwrap();
+    seat.value["asks"] = json!([row]);
+    seat.value["handoff"]["revision"] = json!(revision.0);
+    bridge
+        .doc_update(DOC, seat.value, seat.revision)
+        .await
+        .unwrap();
+    let body = builder_wrote(&w.h.p, &json!(worker("impl")), "ask-a", &row, "pass").await;
+    w.roles.hold(2);
+    let note = Draft::new("note.build", body)
+        .id("built")
+        .about(kit::About {
+            ask: Some("ask-a".into()),
+            ..demo()
+        });
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    builder.send_note_to(&worker("impl"), note).await.unwrap();
+    w.until(DOC, |d| d["asks"] == json!([]) && d.get("turn").is_some())
+        .await;
+    running.stop().await.unwrap();
+    std::fs::remove_file(w.roles.0.join("hold.2")).unwrap();
+    let running = if over {
+        let (second, _) = w.second().await;
+        let mut over = there("impl", 2);
+        over["over"] = json!(true);
+        let reply = w.ask(over).await;
+        assert_eq!(reply["state"], "done", "{reply}");
+        second
+    } else {
+        w.start().await
+    };
+    let doc = w.until(DOC, |d| d.get("turn").is_none()).await;
+    let at = kit::Revision(doc["handoff"]["revision"].as_u64().unwrap());
+    let named = bridge.doc_get_at(HANDOFF, at).await.unwrap().unwrap().value;
+    assert_eq!(named["role"]["asked"], json!([]), "{over} {named}");
+    // The rest of the record stays.
+    assert_eq!(named["role"]["head"], record.value["role"]["head"]);
+    assert_eq!(named.get("model"), record.value.get("model"));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_turn_cut_short_leaves_no_retired_ask_in_the_handoff() {
+    cut_after_a_reply(false).await;
+    cut_after_a_reply(true).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     let mut w = W::new().await;

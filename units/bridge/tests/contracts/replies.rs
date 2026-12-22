@@ -69,6 +69,10 @@ pub(super) async fn builder_wrote(
     let mut record = summary.clone();
     record["purpose"] = json!(purpose);
     record["unit"] = json!("demo");
+    // The builder's record carries the plan of the tests that follow.
+    if let Some(test) = body.get("test") {
+        record["test"] = test.clone();
+    }
     address(&mut record, to, "notify", "notify_parts");
     record["asked"] = json!({"request":{"env":env,"body":body}});
     write(p, "builder", &format!("doc.builder.build.{build}"), record).await;
@@ -108,6 +112,9 @@ pub(super) async fn direct_wrote(p: &Player, to: &Value, row: &Value) -> Value {
         "steps":[{"name":"unit","status":"pass","exit":0}],
         "tests":{"passed":1,"failed":0,"skipped":0},"started_at":"20261217T000000Z",
         "log_dir":"","build":build,"kind":"custom","purpose":"custom"});
+    // A run's purpose is its request's, or where that names none its build's.
+    let mut note = note;
+    note["purpose"] = json!(body["purpose"].as_str().unwrap_or("iterate"));
     let mut env = json!({"id":ask,"kind":"req.tester.run","v":1,"time":"20261217T000000Z",
         "sender":p.identity("bridge"),"about":request["about"],"role":"designer",
         "reply":"_INBOX.bridge.host-a.ask","until":"20261217T000500Z"});
@@ -154,6 +161,40 @@ fn question() -> Value {
     json!({"kind":"question","id":"q-0123abcd","task":task()})
 }
 
+/// A build wait that no test answers. It holds every other note of its task in
+/// the queue, so what was refused stays there to be seen.
+fn held() -> Value {
+    build_row("ask-held", "20261217-000000-dddddd", "build")
+}
+
+/// What a unit does to a record that it wrote.
+async fn amend(h: &H, unit: &str, name: &str, change: impl FnOnce(&mut Value)) {
+    let hub = h.p.connect(&h.p.identity(unit));
+    let doc = hub.doc_get(name).await.unwrap().unwrap();
+    let mut next = doc.value;
+    change(&mut next);
+    hub.doc_update(name, next, doc.revision).await.unwrap();
+}
+
+/// `from`'s record again as `id`, changed by `change`.
+async fn copy(h: &H, unit: &str, from: &str, id: &str, change: impl FnOnce(&mut Value)) {
+    let hub = h.p.connect(&h.p.identity(unit));
+    let kind = if unit == "tester" {
+        "doc.tester.run."
+    } else {
+        "doc.builder.build."
+    };
+    let doc = hub.doc_get(&format!("{kind}{from}")).await.unwrap();
+    let mut next = doc.unwrap().value;
+    next["id"] = json!(id);
+    change(&mut next);
+    hub.doc_create(&format!("{kind}{id}"), next).await.unwrap();
+}
+
+fn build_doc(id: &str) -> String {
+    format!("doc.builder.build.{id}")
+}
+
 async fn waiting(h: &H, asks: Value) {
     h.p.connect(&h.p.identity("bridge"))
         .doc_create(SEAT, json!({"seat":desk(),"asks":asks}))
@@ -192,7 +233,7 @@ async fn only_the_proven_reply_of_a_wait_ends_it_once() {
     let mut h = H::new(json!([])).await;
     let a = build_row("ask-a", BUILDS[0], "build");
     let b = build_row("ask-b", BUILDS[1], "build");
-    waiting(&h, json!([a, b, question()])).await;
+    waiting(&h, json!([a, b, held()])).await;
     let first = builder_wrote(&h.p, &desk(), "ask-a", &a, "pass").await;
     let second = builder_wrote(&h.p, &desk(), "ask-b", &b, "pass").await;
     let c = build_row("ask-c", BUILDS[2], "build");
@@ -229,10 +270,10 @@ async fn only_the_proven_reply_of_a_wait_ends_it_once() {
     ];
     let b_note = reply(&h, "builder", "of-b", "note.build", "ask-b", &second).await;
     h.ack(&b_note).await;
-    assert_eq!(ids(&h.record().await), json!(["ask-a", "q-0123abcd"]));
+    assert_eq!(ids(&h.record().await), json!(["ask-a", "ask-held"]));
     let a_note = reply(&h, "builder", "of-a", "note.build", "ask-a", &first).await;
     h.ack(&a_note).await;
-    assert_eq!(ids(&h.record().await), json!(["q-0123abcd"]));
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
     let again = reply(&h, "builder", "of-a-again", "note.build", "ask-a", &first).await;
     h.p.hub.redeliver(&a_note);
     h.ack(&a_note).await;
@@ -261,7 +302,7 @@ async fn only_the_proven_reply_of_a_wait_ends_it_once() {
 async fn a_delayed_note_of_a_replaced_build_leaves_the_wait_for_its_successor() {
     let mut h = H::new(json!([])).await;
     let row = build_row("ask-a", BUILDS[0], "build");
-    waiting(&h, json!([row, question()])).await;
+    waiting(&h, json!([row, held()])).await;
     let old = builder_wrote(&h.p, &desk(), "ask-a", &row, "pass").await;
     // `fresh` replaced build A by build B of the same request.
     let builder = h.p.connect(&h.p.identity("builder"));
@@ -285,7 +326,7 @@ async fn a_delayed_note_of_a_replaced_build_leaves_the_wait_for_its_successor() 
     let place = reply(&h, "builder", "of-b", "note.build", "ask-a", &new).await;
     h.ack(&place).await;
     assert!(!taken(&h, &late));
-    assert_eq!(ids(&h.record().await), json!(["q-0123abcd"]));
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
     let runs = h.roles.runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["request"]["notes"][0]["matched"]["ref"], BUILDS[1]);
@@ -299,7 +340,7 @@ async fn a_build_that_awaits_its_tests_keeps_the_wait_over_a_restart() {
     let mut row = build_row("ask-a", BUILDS[0], "release");
     row["purpose"] = json!("ready");
     row["head"] = json!("0e9d8c7b6a5f4e3d2c1b0a99887766554433221f");
-    waiting(&h, json!([row, question()])).await;
+    waiting(&h, json!([row, held()])).await;
     let passed = builder_wrote(&h.p, &desk(), "ask-a", &row, "pass").await;
     let running = h.start().await;
     h.state("waiting", None).await;
@@ -313,7 +354,7 @@ async fn a_build_that_awaits_its_tests_keeps_the_wait_over_a_restart() {
     let tested = reply(&h, "tester", "tested", "note.test", "ask-a", &pass).await;
     h.ack(&tested).await;
     assert!(!taken(&h, &built));
-    assert_eq!(ids(&h.record().await), json!(["q-0123abcd"]));
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
     assert_eq!(h.roles.runs().len(), 1);
     running.stop().await.unwrap();
     h.check();
@@ -327,7 +368,7 @@ async fn a_tester_record_with_a_target_too_many_proves_nothing() {
     let mut row = build_row("ask-a", BUILDS[0], "release");
     row.as_object_mut().unwrap().remove("purpose");
     row.as_object_mut().unwrap().remove("head");
-    waiting(&h, json!([row, question()])).await;
+    waiting(&h, json!([row, held()])).await;
     let runs = [1, 2, 3, 4].map(|n| format!("20261217-010000-00000{n}"));
     let mut notes = Vec::new();
     for (n, id) in runs.iter().enumerate() {
@@ -369,9 +410,436 @@ async fn a_tester_record_with_a_target_too_many_proves_nothing() {
         assert!(!taken(&h, place), "{place:?}");
     }
     assert_eq!(h.roles.runs().len(), 1);
-    assert_eq!(ids(&h.record().await), json!(["q-0123abcd"]));
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
     running.stop().await.unwrap();
     h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_of_another_plan_or_scope_leaves_the_wait() {
+    let mut h = H::new(json!([])).await;
+    let mut row = build_row("ask-a", BUILDS[0], "release");
+    row["purpose"] = json!("ready");
+    row.as_object_mut().unwrap().remove("head");
+    waiting(&h, json!([row, held()])).await;
+    type Change = fn(&mut Value, &mut Value);
+    let wrong: [(&str, Change); 8] = [
+        ("plan-purpose", |run, _| {
+            run["asked"]["event"]["purpose"] = json!("iterate")
+        }),
+        ("plan-times", |run, _| {
+            run["asked"]["event"]["times"] = json!(3)
+        }),
+        ("run-times", |run, _| run["times"] = json!(3)),
+        ("run-purpose", |run, note| {
+            run["purpose"] = json!("release");
+            note["purpose"] = json!("release");
+        }),
+        ("run-unit", |run, _| run["unit"] = json!("other")),
+        ("run-arch", |run, _| run["arch"] = json!("aarch64")),
+        ("note-steps", |_, note| {
+            note["steps"][0]["name"] = json!("lint")
+        }),
+        ("note-tests", |_, note| note["tests"]["passed"] = json!(1)),
+    ];
+    let mut notes = Vec::new();
+    for n in 0..=wrong.len() {
+        let id = format!("20261217-010000-0000{n:02}");
+        let mut note = ready_pass(&h)["body"].clone();
+        note["build"] = json!(BUILDS[0]);
+        note["id"] = json!(id);
+        tester_wrote(&h.p, &desk(), "ask-a", &note).await;
+        if let Some((name, change)) = wrong.get(n) {
+            let mut said = note.clone();
+            let doc = format!("doc.tester.run.{id}");
+            amend(&h, "tester", &doc, |run| change(run, &mut said)).await;
+            notes.push((*name, said));
+        } else {
+            notes.push(("good", note));
+        }
+    }
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let mut places = Vec::new();
+    for (name, note) in &notes {
+        places.push(reply(&h, "tester", name, "note.test", "ask-a", note).await);
+    }
+    h.ack(places.last().unwrap()).await;
+    for ((name, _), place) in notes.iter().zip(&places).take(wrong.len()) {
+        assert!(!taken(&h, place), "{name}");
+    }
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
+    assert_eq!(h.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_test_of_another_seats_build_ends_its_wait() {
+    let mut h = H::new(json!([])).await;
+    let (run, build) = ("20261217-020000-000001", BUILDS[0]);
+    let row = json!({"kind":"test","id":"ask-t","task":task(),"ref":run,"of_build":build,
+        "expected":"custom",
+        "request":{"about":{"repo":"demo","issue":12,"ask":"ask-t"},
+            "body":{"repo":"demo","id":run,"kind":"custom","build":build,"steps":["unit"]}}});
+    let note = direct_wrote(&h.p, &desk(), &row).await;
+    // Another seat asked for the build.
+    amend(&h, "builder", &build_doc(build), |record| {
+        record["notify"] = json!("other");
+        record["asked"]["request"]["env"]["seat"] = json!("other");
+    })
+    .await;
+    let mut row = row;
+    row.as_object_mut().unwrap().remove("request");
+    waiting(&h, json!([row, held()])).await;
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let place = reply(&h, "tester", "tested", "note.test", "ask-t", &note).await;
+    h.ack(&place).await;
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_build_of_a_reused_result_ends_the_wait_of_the_alias() {
+    let mut h = H::new(json!([])).await;
+    let (alias, source, fresh) = (BUILDS[0], BUILDS[1], BUILDS[2]);
+    let row = build_row("ask-a", alias, "build");
+    waiting(&h, json!([row, held()])).await;
+    let old = builder_wrote(&h.p, &desk(), "ask-a", &row, "pass").await;
+    let other = build_row("ask-other", source, "build");
+    builder_wrote(&h.p, &desk(), "ask-other", &other, "pass").await;
+    let reused = json!({"from":source,"host":"build-a","how":"pass"});
+    amend(&h, "builder", &build_doc(alias), |a| a["reused"] = reused).await;
+    // `fresh` on the alias: its request again, replacing the work it states.
+    copy(&h, "builder", alias, fresh, |n| {
+        n.as_object_mut().unwrap().remove("reused");
+        n["replaces"] = json!(source);
+    })
+    .await;
+    amend(&h, "builder", &build_doc(source), |s| {
+        s["replaced"] = json!({"by":fresh,"override":"override-1"})
+    })
+    .await;
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let late = reply(&h, "builder", "of-alias", "note.build", "ask-a", &old).await;
+    let mut new = old.clone();
+    new["id"] = json!(fresh);
+    let place = reply(&h, "builder", "of-fresh", "note.build", "ask-a", &new).await;
+    h.ack(&place).await;
+    assert!(!taken(&h, &late));
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
+    let runs = h.roles.runs();
+    assert_eq!(runs[0]["request"]["notes"][0]["matched"]["ref"], fresh);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_finished_retries_of_a_stopped_build_leave_neither_current() {
+    let mut h = H::new(json!([])).await;
+    let (stopped, one, two) = (BUILDS[0], BUILDS[1], BUILDS[2]);
+    let row = build_row("ask-a", stopped, "build");
+    let probe = build_row("ask-p", "20261217-000000-eeeeee", "build");
+    waiting(&h, json!([row, probe, held()])).await;
+    let passed = builder_wrote(&h.p, &desk(), "ask-a", &row, "pass").await;
+    for id in [one, two] {
+        copy(&h, "builder", stopped, id, |_| {}).await;
+    }
+    amend(&h, "builder", &build_doc(stopped), |a| {
+        a["status"] = json!("stopped")
+    })
+    .await;
+    let probed = builder_wrote(&h.p, &desk(), "ask-p", &probe, "pass").await;
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let mut notes = Vec::new();
+    for (note, id) in [("of-one", one), ("of-two", two)] {
+        let mut body = passed.clone();
+        body["id"] = json!(id);
+        notes.push((
+            reply(&h, "builder", note, "note.build", "ask-a", &body).await,
+            body,
+        ));
+    }
+    let after = reply(&h, "builder", "probe", "note.build", "ask-p", &probed).await;
+    h.ack(&after).await;
+    assert!(!taken(&h, &notes[0].0) && !taken(&h, &notes[1].0));
+    assert_eq!(ids(&h.record().await), json!(["ask-a", "ask-held"]));
+    // One of the two is replaced: the other is the current attempt.
+    amend(&h, "builder", &build_doc(two), |b| {
+        b["replaced"] = json!({"by":"20261217-000000-ffffff","override":"override-1"})
+    })
+    .await;
+    let again = reply(&h, "builder", "wake", "note.build", "ask-a", &notes[0].1).await;
+    h.ack(&notes[0].0).await;
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
+    assert!(!taken(&h, &notes[1].0) && !taken(&h, &again));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// Replaces the build after the reply is proven and the turn reserved in
+/// `seat`, before the note is claimed. `task` is the reply's, which a note of
+/// the seat's own turn names none of.
+async fn replaced_under_a_proven_reply(seat: &str, task: Value) {
+    let mut h = H::new(json!([])).await;
+    let mut row = build_row("ask-a", BUILDS[0], "build");
+    let mut about = json!({"ask":"ask-a","repo":"demo","issue":12});
+    if task.is_null() {
+        row.as_object_mut().unwrap().remove("task");
+        about = json!({"ask":"ask-a"});
+    }
+    waiting(&h, json!([row])).await;
+    let built = builder_wrote(&h.p, &desk(), "ask-a", &row, "pass").await;
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let point = format!("wrote:{seat}");
+    let mut gate = h.p.hub.gate(&point);
+    let note = Draft::new("note.build", built)
+        .id("of-a")
+        .about(serde_json::from_value(about).unwrap());
+    let builder = h.p.connect(&h.p.identity("builder"));
+    let to = serde_json::from_value(desk()).unwrap();
+    let place = builder.send_note_to(&to, note).await.unwrap().place;
+    let claimed = |h: &H| {
+        let writes = h.p.hub.writes();
+        let last = writes.iter().rev().find(|w| w.name == seat);
+        last.is_some_and(|w| w.value["turn"].get("claim").is_some())
+    };
+    loop {
+        gate.reached().await;
+        if claimed(&h) {
+            break;
+        }
+        let next = h.p.hub.gate(&point);
+        gate.open();
+        gate = next;
+    }
+    amend(&h, "builder", &build_doc(BUILDS[0]), |b| {
+        b["replaced"] = json!({"by":BUILDS[1],"override":"override-1"})
+    })
+    .await;
+    gate.open();
+    h.p.hub
+        .until(|hub| {
+            let writes = hub.writes();
+            let last = writes.iter().rev().find(|w| w.name == seat);
+            last.is_some_and(|w| w.value.get("turn").is_none())
+        })
+        .await;
+    h.state("waiting", None).await;
+    assert!(!taken(&h, &place));
+    assert_eq!(ids(&h.record().await), json!(["ask-a"]));
+    assert!(h.roles.runs().is_empty());
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_replaced_after_the_proof_is_not_claimed() {
+    replaced_under_a_proven_reply(TOPIC, task()).await;
+    replaced_under_a_proven_reply(SEAT, Value::Null).await;
+}
+
+/// The seat's older build wait and its topic's own, for one task: each reply
+/// passes to its wait, whichever comes first.
+async fn both_waits_of_one_task(typed_first: bool) {
+    let mut h = H::new(json!([])).await;
+    let parts = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    let older = build_row("ask-old", BUILDS[0], "build");
+    let typed = build_row("ask-new", BUILDS[1], "build");
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge
+        .doc_create(SEAT, json!({"seat":desk(),"asks":[older],"topics":[parts]}))
+        .await
+        .unwrap();
+    bridge
+        .doc_create(
+            TOPIC,
+            json!({"seat":parts,"repo":"demo","issue":12,"bindings":[],"turns":[],
+                "asks":[typed]}),
+        )
+        .await
+        .unwrap();
+    let first = builder_wrote(&h.p, &desk(), "ask-old", &older, "pass").await;
+    let second = builder_wrote(&h.p, &parts, "ask-new", &typed, "pass").await;
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let mut replies = [
+        (desk(), "of-old", "ask-old", first),
+        (parts.clone(), "of-new", "ask-new", second),
+    ];
+    if typed_first {
+        replies.reverse();
+    }
+    let builder = h.p.connect(&h.p.identity("builder"));
+    for (to, id, ask, body) in replies {
+        let about = json!({"repo":"demo","issue":12,"ask":ask});
+        let note = Draft::new("note.build", body)
+            .id(id)
+            .about(serde_json::from_value(about).unwrap());
+        let to = serde_json::from_value(to).unwrap();
+        let place = builder.send_note_to(&to, note).await.unwrap().place;
+        h.ack(&place).await;
+    }
+    assert_eq!(ids(&h.record().await), json!([]), "{typed_first}");
+    assert_eq!(h.doc(TOPIC).await["asks"], json!([]), "{typed_first}");
+    assert_eq!(h.roles.runs().len(), 2, "{typed_first}");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_wait_and_a_topics_wait_of_one_task_hold_neither_reply() {
+    both_waits_of_one_task(false).await;
+    both_waits_of_one_task(true).await;
+}
+
+/// The contracts as they are once the builder and the tester run on each host,
+/// under `dir`.
+fn cut_over(dir: &Path) -> PathBuf {
+    let to = dir.join("cutover");
+    copy_fixtures(&contracts(), &to);
+    for unit in ["builder", "tester"] {
+        let file = to.join(unit).join("hub.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let identity = format!("identity = \"{unit}\"");
+        assert!(text.contains(&identity) && !text.contains("per_host = true"));
+        let per_host = format!("{identity}\nper_host = true");
+        std::fs::write(&file, text.replace(&identity, &per_host)).unwrap();
+    }
+    to
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
+    for case in ["build", "release", "direct"] {
+        let mut h = H::new(json!([])).await;
+        let run = "20261217-020000-000001";
+        let (from, kind, row, body) = match case {
+            "build" => {
+                let row = build_row("ask-a", BUILDS[0], "build");
+                let body = builder_wrote(&h.p, &desk(), "ask-a", &row, "pass").await;
+                ("builder", "note.build", row, body)
+            }
+            "release" => {
+                let mut row = build_row("ask-a", BUILDS[0], "release");
+                row["purpose"] = json!("ready");
+                row.as_object_mut().unwrap().remove("head");
+                let mut body = ready_pass(&h)["body"].clone();
+                body["build"] = json!(BUILDS[0]);
+                tester_wrote(&h.p, &desk(), "ask-a", &body).await;
+                ("tester", "note.test", row, body)
+            }
+            _ => {
+                let mut row = json!({"kind":"test","id":"ask-a","task":task(),"ref":run,
+                    "of_build":BUILDS[0],"expected":"custom",
+                    "request":{"about":{"repo":"demo","issue":12,"ask":"ask-a"},
+                        "body":{"repo":"demo","id":run,"kind":"custom","build":BUILDS[0],
+                            "steps":["unit"]}}});
+                let body = direct_wrote(&h.p, &desk(), &row).await;
+                row.as_object_mut().unwrap().remove("request");
+                ("tester", "note.test", row, body)
+            }
+        };
+        waiting(&h, json!([row, held()])).await;
+        let running = h.start().await;
+        h.state("waiting", None).await;
+        // The bridge stops with the note claimed and the wait not yet retired:
+        // at the topic's first write after the claim.
+        let point = format!("put:{TOPIC}");
+        let mut gate = h.p.hub.gate(&point);
+        let place = reply(&h, from, "of-a", kind, "ask-a", &body).await;
+        loop {
+            gate.reached().await;
+            if h.p.hub.writes().iter().any(|w| w.name == NOTE) {
+                break;
+            }
+            let next = h.p.hub.gate(&point);
+            gate.open();
+            gate = next;
+        }
+        running.stop().await.unwrap();
+        gate.open();
+        assert_eq!(ids(&h.record().await), json!(["ask-a", "ask-held"]));
+        h.opts.contracts = cut_over(h._dir.path());
+        let running = h.start().await;
+        h.ack(&place).await;
+        h.p.hub
+            .until(|hub| {
+                let writes = hub.writes();
+                let last = writes.iter().rev().find(|w| w.name == SEAT);
+                last.is_some_and(|w| ids(&w.value) == json!(["ask-held"]))
+            })
+            .await;
+        assert_eq!(stated(&h, "of-a"), "ask-a", "{case}");
+        assert!(h.roles.runs().len() <= 1, "{case}");
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// Per host, a reply is from the host of the work that it states.
+#[tokio::test(start_paused = true)]
+async fn a_per_host_reply_is_taken_from_the_host_of_its_work() {
+    for case in ["build", "release", "direct"] {
+        let mut h = H::new(json!([])).await;
+        h.opts.contracts = cut_over(h._dir.path());
+        for unit in ["builder", "tester"] {
+            h.p.hub.unit(unit, unit, true);
+        }
+        let run = "20261217-020000-000001";
+        let (unit, host, kind, row, body) = match case {
+            "build" => {
+                let row = build_row("ask-a", BUILDS[0], "build");
+                let body = builder_wrote(&h.p, &desk(), "ask-a", &row, "pass").await;
+                ("builder", "build-a", "note.build", row, body)
+            }
+            "release" => {
+                let mut row = build_row("ask-a", BUILDS[0], "release");
+                row["purpose"] = json!("ready");
+                row.as_object_mut().unwrap().remove("head");
+                let mut body = ready_pass(&h)["body"].clone();
+                body["build"] = json!(BUILDS[0]);
+                tester_wrote(&h.p, &desk(), "ask-a", &body).await;
+                ("tester", "tester-a", "note.test", row, body)
+            }
+            _ => {
+                let mut row = json!({"kind":"test","id":"ask-a","task":task(),"ref":run,
+                    "of_build":BUILDS[0],"expected":"custom",
+                    "request":{"about":{"repo":"demo","issue":12,"ask":"ask-a"},
+                        "body":{"repo":"demo","id":run,"kind":"custom","build":BUILDS[0],
+                            "steps":["unit"]}}});
+                let body = direct_wrote(&h.p, &desk(), &row).await;
+                row.as_object_mut().unwrap().remove("request");
+                ("tester", "tester-a", "note.test", row, body)
+            }
+        };
+        waiting(&h, json!([row, held()])).await;
+        let running = h.start().await;
+        h.state("waiting", None).await;
+        let about = json!({"repo":"demo","issue":12,"ask":"ask-a"});
+        let mut places = Vec::new();
+        for (id, sender) in [("other-host", "other"), ("of-a", host)] {
+            let note = Draft::new(kind, body.clone())
+                .id(id)
+                .about(serde_json::from_value(about.clone()).unwrap());
+            let hub = h.p.connect(&format!("{unit}.{sender}"));
+            let to = serde_json::from_value(desk()).unwrap();
+            places.push(hub.send_note_to(&to, note).await.unwrap().place);
+        }
+        h.ack(&places[1]).await;
+        assert!(!taken(&h, &places[0]), "{case}");
+        assert_eq!(ids(&h.record().await), json!(["ask-held"]), "{case}");
+        // The turn's events call an identity with a host by its unit.
+        let turns = h.events("evt.bridge.turn");
+        assert_eq!(turns[0].body["notes"][0]["from"], unit, "{case}");
+        running.stop().await.unwrap();
+        h.check();
+    }
 }
 
 const NOTE: &str = "doc.bridge.note.of-a";

@@ -224,12 +224,23 @@ impl SeatRt {
                 doc.value.clone()
             };
             let cut = work::cut(bus, &value, &rules.value).await?;
-            let Some(next) = follow(&value, topic, &cfg, rules.revision.0, cut.as_ref(), now)?
+            let Some(mut next) = follow(&value, topic, &cfg, rules.revision.0, cut.as_ref(), now)?
             else {
                 return Ok(());
             };
             let mut doc = doc.lock().await;
-            if doc.value == value && doc.save_if_current(bus, next).await? {
+            if doc.value != value {
+                continue;
+            }
+            if let Some(work::Cut::Admitted(turn)) = &cut {
+                let mut ran = value.clone();
+                ran["turn"] = turn.clone();
+                replies::commit(&doc.name, &mut ran);
+                if let Some(revision) = work::relisted(bus, &doc, &ran).await? {
+                    next["handoff"]["revision"] = json!(revision.0);
+                }
+            }
+            if doc.save_if_current(bus, next).await? {
                 return work::publish_ends(bus, &mut doc).await;
             }
         }
@@ -383,13 +394,17 @@ impl SeatRt {
             }
         };
         let journal = dispatch::journal(bus, &seat::document(name), &value).await?;
+        let own = bus.record(&self.doc).await?.value.clone();
+        // A reply to the seat's own older ask passes the topic's waits, which
+        // stay.
         if state.holding(&cfg, &seat::task(&topic)).is_some()
-            || dispatch::waits(&bus.senders, &value, &msg)
+            || (dispatch::waits(&bus.senders, &value, &msg)
+                && !dispatch::replies_to(&bus.senders, &own, &msg))
             || dispatch::publishing(&bus.senders, &value, &journal, &msg)
         {
             return Ok(Taken::Waits);
         }
-        let topics = bus.record(&self.doc).await?.value["topics"].clone();
+        let topics = own["topics"].clone();
         let order = work::Order {
             cfg: &cfg,
             value: &value,

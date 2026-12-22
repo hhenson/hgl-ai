@@ -319,20 +319,65 @@ fn ids(value: &Value, of: impl Fn(&Value) -> bool) -> Value {
         .collect()
 }
 
+/// Whether `msg` replies to a wait of its task's own topic of the seat
+/// `control`. Such a wait and an older one of the seat's own, for one task,
+/// would each hold the other's reply.
+async fn for_topic(bus: &Bus, control: &str, msg: &Message) -> Result<bool> {
+    let Some(name) = topics::name(control, msg)? else {
+        return Ok(false);
+    };
+    let topic = bus.hub.doc_get(&seat::document(&name)).await?;
+    Ok(topic.is_some_and(|t| replies_to(&bus.senders, &t.value, msg)))
+}
+
 /// The ids of the asks of `value` that the closure `msg` ends.
 pub(super) fn closed(value: &Value, msg: &Message) -> Value {
     ids(value, |a| closes(value, a, msg))
 }
 
 /// What a turn of a bridge from before `answers` ended: it was admitted under
-/// that bridge's rules, so its note is not judged again.
+/// that bridge's rules, so its note is judged by those alone.
 pub(super) fn admitted_before(value: &Value, msg: &Message) -> Value {
-    let named = msg.env.about.as_ref().and_then(|a| a.ask.as_deref());
-    ids(value, |a| {
-        closes(value, a, msg)
-            || named.is_some_and(|id| a["id"] == id)
-                && (!a["task"].is_object() || a["task"] == task(msg))
-    })
+    ids(value, |a| closes(value, a, msg) || answered_before(a, msg))
+}
+
+/// That bridge's rule: the ask and its task, and the note's sender and kind. A
+/// note that only cites an ask ends none.
+fn answered_before(ask: &Value, msg: &Message) -> bool {
+    let Some(id) = msg.env.about.as_ref().and_then(|a| a.ask.as_deref()) else {
+        return false;
+    };
+    if ask["id"] != id || (ask["task"].is_object() && ask["task"] != task(msg)) {
+        return false;
+    }
+    if msg.env.kind == "note.report" {
+        return msg
+            .env
+            .sender
+            .strip_prefix("bridge.")
+            .is_some_and(|host| kit::hub::is_seat(host) && !host.contains('_'))
+            && matches!(
+                (ask["kind"].as_str(), msg.env.role.as_deref()),
+                (Some("debug"), Some("debugger")) | (Some("tests"), Some("test-writer"))
+            );
+    }
+    matches!(
+        (
+            ask["kind"].as_str(),
+            msg.env.kind.as_str(),
+            msg.env.sender.as_str()
+        ),
+        (Some("build"), "note.build", "builder")
+            | (Some("build" | "test"), "note.test", "tester")
+            | (Some("question"), "note.answer", "owner")
+    )
+}
+
+/// Whether `msg` is, by the row alone, the reply to a wait of `value`.
+pub(super) fn replies_to(by: &Senders, value: &Value, msg: &Message) -> bool {
+    bindings::list(value, "asks")
+        .iter()
+        .any(|a| waiting(a) && replies::candidate(by, value, a, msg))
 }
 
 /// End the asks named in `ids`. None are where a turn saved none.
@@ -617,7 +662,7 @@ impl SeatRt {
             };
             let msg = d.message.as_ref().unwrap();
             if state.holding(&self.cfg, &task(msg)).is_some()
-                || waits(&bus.senders, &own, msg)
+                || (waits(&bus.senders, &own, msg) && !for_topic(bus, &self.cfg.name, msg).await?)
                 || publishing(&bus.senders, &own, &seat_journal, msg)
             {
                 i += 1;
@@ -685,8 +730,16 @@ impl SeatRt {
         }
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
-        // A rule changed during admission. Process it in watch order.
-        if !current(bus, state.revision).await? {
+        // A rule or the reply's work changed during admission. Process it in
+        // watch order.
+        let changed = !current(bus, state.revision).await?
+            || match &found {
+                Some(found) => {
+                    !replies::stands(bus, (&doc.name, &doc.value), None, msg, found).await?
+                }
+                None => false,
+            };
+        if changed {
             doc.save(bus, before).await?;
             self.pending.insert(i, d);
             return Ok(());
@@ -871,6 +924,35 @@ mod tests {
         let by = Senders::default();
         assert!(settles(&by, &value, &value["asks"][0], &msg));
         assert!(waits(&by, &value, &msg));
+    }
+
+    /// A turn from before `answers` is replayed under the rule that admitted
+    /// it, so a note that only cites a question leaves it open.
+    #[test]
+    fn a_replayed_turn_ends_no_question_that_its_note_only_cites() {
+        let value = json!({"seat":{"kind":"control","name":"desk"},
+            "asks":[{"id":"q-0123abcd","kind":"question"}]});
+        let note = |kind: &str, sender: &str| {
+            let (env, body) = Draft::new(kind, json!({}))
+                .about(kit::About {
+                    ask: Some("q-0123abcd".into()),
+                    ..Default::default()
+                })
+                .stamp(sender, &kit::ScriptedClock::at_epoch());
+            Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 1),
+            }
+        };
+        for (kind, sender) in [
+            ("note.assign", "coordinator"),
+            ("note.answer", "coordinator"),
+        ] {
+            assert_eq!(admitted_before(&value, &note(kind, sender)), json!([]));
+        }
+        let answer = note("note.answer", "owner");
+        assert_eq!(admitted_before(&value, &answer), json!(["q-0123abcd"]));
     }
 
     /// The contract's rows name no task: a worker's asks are of its own.

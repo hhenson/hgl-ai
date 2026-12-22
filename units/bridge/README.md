@@ -261,7 +261,19 @@ its wait. A row from before has none of these and is checked against the saved
 request in the record. An admitting turn keeps `claim` until the wait is
 retired, and `matched` by note, which `cmd.roles.turn.v2` states. A topic that
 takes the reply to its control seat's own ask retires that row under the
-parent's lock. `handoff.role.asked` names every outstanding ask.
+parent's lock. Such an older wait and the topic's own for the same task each let
+the other's reply pass. `handoff.role.asked` names every outstanding ask; a turn
+that is cut short after a reply has the list made again.
+
+A retry or a `fresh` answers for the ask only where it is the one finished
+attempt in force at the same request: two finished retries are both held. That
+check reads every build or run record, and is made only for an attempt after the
+first. The bridge looks at the records again just before it claims the note. The
+hub has no write across documents, so a replacement that lands between that read
+and the claim is not seen.
+
+Where a turn's events need a sender's seat name, a note from no seat under an
+identity with a dot (per host) is named by its unit (`seat-ref.v1`).
 
 ## v2 tests
 
