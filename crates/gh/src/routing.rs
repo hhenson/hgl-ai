@@ -25,6 +25,7 @@ use crate::exec::Gh;
 use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
 use crate::gate::policy::{self, Model, stop_round};
 use crate::lock::LandLock;
+use crate::meter::Spans;
 use crate::state::{forwarded_from, review_sequence};
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, redacted_gh_error, short, state, verdict};
@@ -1966,19 +1967,46 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         .await
         {
             Ok(lease) => lease,
-            Err(Error::Locked(_)) => return Ok(false),
+            Err(Error::Locked(_)) => {
+                // Such a round shows no routing time while the other pass does the work.
+                tracing::info!("another review routing pass is running");
+                return Ok(false);
+            }
             Err(e) => return Err(e),
         };
+        let spans = Spans::new("routing", std::time::Duration::ZERO);
         let result = async {
             lease.confirm("recording PR authorship").await?;
-            let trees = bus.trees().await?;
-            crate::authors::record_round(bus, infos, &trees).await?;
-            record_controller_readys(bus, settings, through).await?;
-            Box::pin(crate::authors::record_owner_requests(
-                |repo| forge::for_repo(gh, settings, repo),
-                settings,
-                bus,
-                through,
+            let trees = spans.time("task trees", "-", bus.trees()).await?;
+            spans
+                .time(
+                    "authorship",
+                    "-",
+                    crate::authors::record_round(bus, infos, &trees),
+                )
+                .await?;
+            spans
+                .time(
+                    "controller Readys",
+                    "-",
+                    crate::authors::record_controller_readys(
+                        bus,
+                        &settings.controller,
+                        &trees,
+                        &lease,
+                        through,
+                    ),
+                )
+                .await?;
+            Box::pin(spans.time(
+                "owner requests",
+                "-",
+                crate::authors::record_owner_requests(
+                    |repo| forge::for_repo(gh, settings, repo),
+                    settings,
+                    bus,
+                    through,
+                ),
             ))
             .await?;
             if manual {
@@ -1993,6 +2021,8 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
                     lease: &lease,
                     infos,
                     now,
+                    trees: &trees,
+                    spans: &spans,
                 };
                 Box::pin(run(&route, judgement, through)).await
             }
@@ -2005,7 +2035,13 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         let result = if result.as_ref().is_err_and(stop_round) {
             result
         } else {
-            match Box::pin(watchdog::alert(gh, settings, bus, infos, &lease, now)).await {
+            match Box::pin(spans.time(
+                "stalled Readys",
+                "-",
+                watchdog::alert(gh, settings, bus, infos, &lease, now),
+            ))
+            .await
+            {
                 Err(e) if stop_round(&e) => Err(e),
                 alerts => result.and_then(|retry| alerts.map(|_| retry)),
             }
@@ -2013,9 +2049,13 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         // Scheduled audits take only spare seats after finals, without
         // releasing arbitration to another routing pass between the two.
         let result = match result {
-            Ok(retry) if scheduled => Box::pin(wide::round(bus, settings, infos, &lease, |repo| {
-                forge::for_repo(gh, settings, repo)
-            }))
+            Ok(retry) if scheduled => Box::pin(spans.time(
+                "wide reviews",
+                "-",
+                wide::round(bus, settings, infos, &lease, |repo| {
+                    forge::for_repo(gh, settings, repo)
+                }),
+            ))
             .await
             .map(|()| retry),
             other => other,
@@ -2023,28 +2063,6 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         lease.release().await;
         result
     }
-}
-
-async fn record_controller_readys(bus: &Bus, settings: &Settings, through: u64) -> Result<()> {
-    let mut from = 1;
-    while from <= through {
-        let (notes, last) = bus
-            .read_page(std::slice::from_ref(&settings.controller), from, 256)
-            .await?;
-        for item in notes {
-            if item.seq > through {
-                break;
-            }
-            if item.note.kind == Kind::Ready {
-                crate::authors::record_ready(bus, &item.note).await?;
-            }
-        }
-        match last {
-            Some(seq) => from = seq + 1,
-            None => return Ok(()),
-        }
-    }
-    Ok(())
 }
 
 /// Coordinator forwards retain the author's identity. Their message ID marks
@@ -2109,6 +2127,8 @@ async fn run<G: Gh>(
         bus,
         lease,
         infos,
+        trees,
+        spans,
         ..
     } = *route;
     let (mut c, mut revision) = Checkpoint::load(bus).await?;
@@ -2268,7 +2288,7 @@ async fn run<G: Gh>(
         let direct = n.recipient == settings.controller;
         if !direct {
             lease.confirm("recording Ready authorship").await?;
-            crate::authors::record_ready(bus, n).await?;
+            crate::authors::record_ready(bus, trees, n).await?;
             #[cfg(test)]
             if bus.state_get("test.fault.ready-authors").await?.is_some() {
                 return Err(invalid("stopped after recording Ready authorship"));
@@ -2286,13 +2306,16 @@ async fn run<G: Gh>(
         } else {
             let facts = match &facts {
                 Some(facts) => facts,
-                None => facts.insert(Facts::load(bus, settings, infos).await?),
+                None => {
+                    let load = Facts::load(bus, settings, infos);
+                    facts.insert(spans.time("note history", "-", load).await?)
+                }
             };
             if direct {
                 report_direct_ready(bus, settings, &facts.hosts, lease, &item).await?;
             }
             // Keep both planning sites off the routing pass's stack.
-            Box::pin(facts.plan_item(gh, &item)).await?
+            Box::pin(spans.time("plan", note_repo(n), facts.plan_item(gh, &item))).await?
         };
         if c.delta_retry.remove(&item.seq) {
             if matches!(action, Action::Review { .. } | Action::RetryDelta) {
@@ -2307,14 +2330,18 @@ async fn run<G: Gh>(
             }
         }
         // Boxed: two inline copies of this future overflow a test thread's stack.
-        Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
+        let repo = note_repo(&item.note);
+        let dispatch = route.dispatch(&mut c, &mut revision, &mut facts, &item, action);
+        Box::pin(spans.time("dispatch", repo, dispatch)).await?;
     }
     for parked in [ParkedKind::Draft, ParkedKind::MergeWait] {
-        Box::pin(route.recheck_parked(parked, &mut c, &mut revision, &mut facts)).await?;
+        let recheck = route.recheck_parked(parked, &mut c, &mut revision, &mut facts);
+        Box::pin(spans.time("parked Readys", "-", recheck)).await?;
     }
     // Review sets whose window has ended or that are full, and a send a restart cut short.
     if c.sending.is_some() || !c.sets.is_empty() {
-        Box::pin(route.send_sets(&mut c, &mut revision, &mut facts)).await?;
+        let sets = route.send_sets(&mut c, &mut revision, &mut facts);
+        Box::pin(spans.time("review sets", "-", sets)).await?;
     }
     // Keep the digest ID tied to its routed input when the page ends with
     // controller inbox traffic. A replay can read the earlier digest itself.
@@ -2328,6 +2355,11 @@ async fn run<G: Gh>(
     checks::drain(route, judgement, &mut c, &mut revision).await
 }
 
+/// The repository a note's time is charged to.
+fn note_repo(n: &Note) -> &str {
+    n.repo.as_deref().unwrap_or("-")
+}
+
 struct Route<'r, G> {
     gh: &'r G,
     settings: &'r Settings,
@@ -2336,6 +2368,9 @@ struct Route<'r, G> {
     infos: &'r [PrInfo],
     /// The round's time: review set windows are judged against it.
     now: chrono::DateTime<chrono::Utc>,
+    /// The task trees as read when the pass began.
+    trees: &'r [TreeRecord],
+    spans: &'r Spans,
 }
 
 impl<'r, G: Gh> Route<'r, G> {
@@ -2474,7 +2509,12 @@ impl<'r, G: Gh> Route<'r, G> {
                     Some(loaded) => loaded,
                     None => facts.insert(Facts::load(self.bus, self.settings, self.infos).await?),
                 };
-                loaded.plan_item(self.gh, &item).await?
+                Box::pin(self.spans.time(
+                    "plan parked",
+                    note_repo(&item.note),
+                    loaded.plan_item(self.gh, &item),
+                ))
+                .await?
             };
             if matches!(kind, ParkedKind::MergeWait) {
                 match &action {

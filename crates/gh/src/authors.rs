@@ -3,8 +3,10 @@
 use std::collections::BTreeSet;
 
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_proto::{Family, Note, TreeRecord};
+use hgl_ai_proto::{Family, Kind, Note, Seat, TreeRecord};
+use serde::{Deserialize, Serialize};
 
+use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Result, invalid};
 
@@ -227,8 +229,9 @@ pub(crate) async fn record_round(bus: &Bus, infos: &[PrInfo], trees: &[TreeRecor
     Ok(())
 }
 
-/// Record a stamp where it says, with no pull request or head lookup.
-pub(crate) async fn record_ready(bus: &Bus, note: &Note) -> Result<()> {
+/// Record a stamp where it says, with no pull request or head lookup. `trees` is the pass's
+/// one registry read, made after the note was sent: a listing per note cost minutes (hgl-ai#3047).
+pub(crate) async fn record_ready(bus: &Bus, trees: &[TreeRecord], note: &Note) -> Result<()> {
     let Some(stamp) = &note.ready_authors else {
         return Ok(());
     };
@@ -239,15 +242,74 @@ pub(crate) async fn record_ready(bus: &Bus, note: &Note) -> Result<()> {
     facts.tasks.insert(stamp.task.issue);
     facts.contributor(note.sender.as_str(), stamp.families.iter().copied());
     union(bus, repo, note.issue, &facts).await?;
-    for tree in bus
-        .trees()
-        .await?
-        .iter()
-        .filter(|t| !t.review && t.task == stamp.task)
-    {
+    for tree in trees.iter().filter(|t| !t.review && t.task == stamp.task) {
         facts.tree(tree);
     }
     union(bus, repo, stamp.task.issue, &facts).await
+}
+
+/// `HGL_STATE` key of the controller Readys already recorded. Under the ledgers' prefix, which
+/// only the coordinator may write: moving it would hide a contributor.
+const READYS: &str = "authors.through";
+
+/// The controller's inbox is read once: the ledgers only grow, and [`record_round`] adds
+/// each live tree every pass. Another stream or controller seat starts again.
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Readys {
+    stream: String,
+    inbox: String,
+    through: u64,
+}
+
+/// Record the Readys sent to `controller` up to `through` that no earlier pass recorded.
+/// Returns how many it read. The cursor moves only after its page is recorded, so a pass
+/// cut short records the rest next time.
+pub(crate) async fn record_controller_readys(
+    bus: &Bus,
+    controller: &Seat,
+    trees: &[TreeRecord],
+    lease: &LandLock,
+    through: u64,
+) -> Result<usize> {
+    let (stream, last) = bus.notes_tail().await?;
+    let through = through.min(last);
+    let (mut done, mut revision) = match bus.state_get(READYS).await? {
+        // Only a position: an unreadable one costs a full read, never a Ready.
+        Some(e) => (
+            serde_json::from_str::<Readys>(&e.value).unwrap_or_default(),
+            e.revision,
+        ),
+        None => (Readys::default(), 0),
+    };
+    if done.stream != stream || done.inbox != controller.as_str() {
+        done = Readys {
+            stream,
+            inbox: controller.to_string(),
+            through: 0,
+        };
+    }
+    let mut recorded = 0;
+    while done.through < through {
+        let (notes, last) = bus
+            .read_page(std::slice::from_ref(controller), done.through + 1, 256)
+            .await?;
+        for item in notes.iter().take_while(|item| item.seq <= through) {
+            if item.note.kind == Kind::Ready {
+                record_ready(bus, trees, &item.note).await?;
+                recorded += 1;
+            }
+        }
+        done.through = last.map_or(through, |last| last.min(through));
+        lease.confirm("recording Ready authorship").await?;
+        revision = bus
+            .state_update(
+                READYS,
+                &serde_json::to_string(&done).expect("Ready cursor encodes"),
+                revision,
+            )
+            .await?;
+    }
+    Ok(recorded)
 }
 
 pub(crate) const TASK_UNKNOWN: &str =

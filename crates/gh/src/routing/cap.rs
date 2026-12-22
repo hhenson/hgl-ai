@@ -468,7 +468,7 @@ pub(crate) fn capacity_cadence_secs(
         .min(interval.saturating_add(MAX_ROUND_WORK).as_secs())
 }
 
-async fn capacity_unheld(bus: &Bus) -> hgl_ai_bus::Result<bool> {
+pub(crate) async fn capacity_unheld(bus: &Bus) -> hgl_ai_bus::Result<bool> {
     let hold = bus.state_get(state::KEY_HOLD).await?;
     Ok(!hold.is_some_and(|entry| table::hold_active(&entry.value, chrono::Utc::now())))
 }

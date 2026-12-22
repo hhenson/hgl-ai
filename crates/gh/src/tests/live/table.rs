@@ -32,6 +32,8 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
         &(),
         || async {
             calls.fetch_add(1, Ordering::SeqCst);
+            let row = b.state_get(KEY).await.unwrap();
+            assert!(row.is_some(), "the capacity row waits for no train");
         },
     ))
     .await
@@ -62,10 +64,10 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     .await
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        b.state_get(KEY).await.unwrap().unwrap().revision,
-        caps.revision
-    );
+    // This round's row precedes the hold its train set. None follows under it.
+    let before = caps.revision;
+    let caps = b.state_get(KEY).await.unwrap().unwrap();
+    assert!(caps.revision > before);
 
     Box::pin(coord::run_with_hook(
         &gh,
@@ -108,6 +110,7 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     b.state_del(state::KEY_HOLD).await.unwrap();
     let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
     let kv = js.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
+    let before_train = std::cell::Cell::new(0);
     let result = Box::pin(coord::run_with_hook(
         &gh,
         &s,
@@ -116,6 +119,8 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
         &mut Vec::new(),
         &(),
         || async {
+            let row = b.state_get(KEY).await.unwrap().unwrap();
+            before_train.set(row.revision);
             kv.put(state::KEY_HOLD, vec![0xff].into()).await.unwrap();
         },
     ))
@@ -123,7 +128,7 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     assert!(matches!(result, Err(Error::Bus(_))));
     assert_eq!(
         b.state_get(KEY).await.unwrap().unwrap().revision,
-        caps.revision
+        before_train.get()
     );
 }
 
@@ -593,4 +598,38 @@ async fn tasks_without_a_task_write_nothing() {
         .await
         .unwrap();
     assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
+}
+
+/// hgl-ai#3047: routing took 16 minutes, and a cap change waited for it.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn the_capacity_row_is_published_before_routing_even_when_routing_fails() {
+    use hgl_ai_proto::capacity::{KEY, Snapshot};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    s.open_pr_caps.insert("alpha".into(), 5);
+    let mut batch: serde_json::Value = serde_json::from_str(&fixture("coord-batch.json")).unwrap();
+    batch["data"]["r0"]["pullRequests"]["pageInfo"] = serde_json::json!({"hasNextPage": false});
+    let gh = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", &batch.to_string());
+    let opts = CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: coord::MIN_INTERVAL,
+    };
+    // The routing pass cannot get past this pull request's authors.
+    let ledger = crate::authors::key("alpha", 11);
+    b.state_put(&ledger, "unreadable").await.unwrap();
+    let error = Box::pin(coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(&ledger), "{error}");
+    let row = b.state_get(KEY).await.unwrap().expect("a capacity row");
+    let row: Snapshot = serde_json::from_str(&row.value).unwrap();
+    assert_eq!(row.repos["alpha"].cap, Some(5));
 }

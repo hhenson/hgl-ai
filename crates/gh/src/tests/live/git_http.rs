@@ -1,5 +1,12 @@
 //! Forgejo projection fetches use HTTP. Serve just smart HTTP reads from one local bare repo.
-use std::{path::PathBuf, process::Stdio};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use axum::{
     Router,
@@ -12,6 +19,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 pub(crate) struct GitHttp {
     pub url: String,
+    fetches: Arc<AtomicUsize>,
     _server: AbortOnDropHandle<()>,
 }
 
@@ -22,10 +30,13 @@ impl GitHttp {
             .unwrap();
         let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
         let advertise = bare.clone();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let asked = fetches.clone();
         let routes = Router::new()
             .route(
                 "/repo.git/info/refs",
                 get(move || async move {
+                    asked.fetch_add(1, Ordering::SeqCst);
                     // Smart HTTP v0 service announcement and flush, then Git's advertised refs.
                     let mut body = b"001e# service=git-upload-pack\n0000".to_vec();
                     body.extend(upload_pack(advertise, None).await);
@@ -47,8 +58,14 @@ impl GitHttp {
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         Self {
             url,
+            fetches,
             _server: AbortOnDropHandle::new(server),
         }
+    }
+
+    /// Fetches begun since this was last asked.
+    pub fn fetches(&self) -> usize {
+        self.fetches.swap(0, Ordering::SeqCst)
     }
 }
 

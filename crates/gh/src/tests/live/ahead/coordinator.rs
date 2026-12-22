@@ -118,6 +118,15 @@ impl Rig {
         .unwrap()
     }
 
+    /// A coordinator with nothing kept projects the places of `warm`.
+    async fn same_when_fresh(&self, warm: &Value) {
+        self.reconcile(&mut Coordinator::default(), false)
+            .await
+            .unwrap();
+        assert_eq!(self.snapshot().await["positions"], warm["positions"]);
+        self.git.fetches();
+    }
+
     async fn finish(&self, job: &BuildJob, tree: &Value, status: BuildStatus) {
         let mut run = self.run(job).await;
         run.status = status;
@@ -4302,5 +4311,48 @@ async fn foreground_citations_recommend_gate_only_for_required_builds() {
         .unwrap_err()
         .to_string();
     assert!(err.contains(&build) && !err.contains(gate), "{err}");
+    t.r.stop().await;
+}
+
+/// hgl-ai#3047: each change of the queue fetched every head twice and merged them all again.
+#[tokio::test]
+async fn a_changed_queue_fetches_only_what_the_checkout_lacks() {
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.git.fetches();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 1, "one checkout serves the whole look");
+    // #9 is open, so its head is already here when it joins, and when it leaves.
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let joined = t.snapshot().await;
+    assert_eq!(joined["targets"].as_array().unwrap().len(), 3);
+    t.review(9, &t.c, Verdict::Findings).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 0, "the queue changed twice, no commit did");
+    let left = t.snapshot().await;
+    assert_eq!(left["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(left["positions"][1], joined["positions"][1]);
+    t.same_when_fresh(&left).await;
+
+    // A new head, then a new main: one incremental fetch each.
+    t.b = commit_on(&t.r.seed, "b", &t.b, "b.txt", "again");
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 1);
+    let moved = t.snapshot().await;
+    assert_eq!(moved["positions"][1]["head"], json!(t.b));
+    assert_eq!(moved["positions"][0], left["positions"][0]);
+    t.same_when_fresh(&moved).await;
+    t.main = commit_on(&t.r.seed, "main", &t.main, "main.txt", "again");
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 1);
+    let landed = t.snapshot().await;
+    assert_eq!(landed["main"], json!(t.main));
+    assert_eq!(landed["positions"].as_array().unwrap().len(), 2);
+    assert_ne!(landed["positions"][0], moved["positions"][0]);
+    t.same_when_fresh(&landed).await;
     t.r.stop().await;
 }

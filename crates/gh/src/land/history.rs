@@ -3,7 +3,7 @@ pub(crate) use crate::forge::git::{GitRead, run, run_as, success};
 use crate::{Error, Result};
 use std::path::Path;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prediction {
     Contained,
     Clean(String),
@@ -23,9 +23,6 @@ pub(crate) async fn fetch_commits_as(
     shas: &[&str],
     auth: GitRead<'_>,
 ) -> Result<tempfile::TempDir> {
-    for sha in shas {
-        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    }
     let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
     success(
         dir.path(),
@@ -39,24 +36,45 @@ pub(crate) async fn fetch_commits_as(
         None,
     )
     .await?;
+    fetch_into(dir.path(), url, shas, &[], auth).await?;
+    Ok(dir)
+}
+
+/// Fetch `shas` into the scratch repository at `path`. It has no refs, so Git offers the
+/// remote nothing of it by itself: `have` names commits it holds, and only what they lack
+/// is sent.
+pub(crate) async fn fetch_into(
+    path: &Path,
+    url: &str,
+    shas: &[&str],
+    have: &[&str],
+    auth: GitRead<'_>,
+) -> Result<()> {
+    for sha in shas.iter().chain(have) {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let tips: Vec<_> = have
+        .iter()
+        .map(|sha| format!("--negotiation-tip={sha}"))
+        .collect();
     let mut args = vec![
         "fetch",
         "--quiet",
         "--no-tags",
         "--no-write-fetch-head",
         "--no-auto-gc",
-        "--",
-        url,
     ];
+    args.extend(tips.iter().map(String::as_str));
+    args.extend(["--", url]);
     args.extend_from_slice(shas);
-    if !run_as(dir.path(), None, &args, None, auth)
+    if !run_as(path, None, &args, None, auth)
         .await?
         .status
         .success()
     {
         return Err(Error::Invalid("git fetch failed".into()));
     }
-    Ok(dir)
+    Ok(())
 }
 
 pub(crate) async fn merge_tree(path: &Path, head: &str, ahead: &str) -> Result<Prediction> {
@@ -320,33 +338,74 @@ impl Projection {
     }
 
     pub async fn advance(&mut self, head: &str) -> Result<Prediction> {
-        let path = self.dir.path();
-        if is_ancestor(path, &self.base, head).await? {
-            self.base = head.into();
-            self.parts.clear();
-            return Ok(Prediction::Contained);
+        let step = Step::take(self.dir.path(), &self.base, head).await?;
+        step.apply(head, &mut self.base, &mut self.parts);
+        Ok(step.prediction)
+    }
+}
+
+/// `head` joining the train at a base. Synthetic commits have fixed authors and dates, so
+/// the same pair always gives the same step.
+#[derive(Clone)]
+pub(crate) struct Step {
+    pub prediction: Prediction,
+    /// The synthetic commit of a clean merge.
+    commit: Option<String>,
+}
+
+impl Step {
+    pub(crate) async fn take(path: &Path, base: &str, head: &str) -> Result<Step> {
+        if is_ancestor(path, base, head).await? {
+            return Ok(Step {
+                prediction: Prediction::Contained,
+                commit: None,
+            });
         }
-        let prediction = merge_tree(path, head, &self.base).await?;
+        let prediction = merge_tree(path, head, base).await?;
+        let mut commit = None;
         if let Prediction::Clean(tree) = &prediction {
-            let commit = run(
+            let made = run(
                 path,
-                &hgl_ai_proto::build::train_commit_args(tree, head, &self.base),
+                &hgl_ai_proto::build::train_commit_args(tree, head, base),
                 None,
             )
             .await?;
-            if !commit.status.success() {
+            if !made.status.success() {
                 return Err(crate::invalid("could not create projected train commit"));
             }
-            let sha = std::str::from_utf8(commit.stdout.trim_ascii())
+            let sha = std::str::from_utf8(made.stdout.trim_ascii())
                 .map_err(|_| crate::invalid("invalid projected train commit"))?;
             hgl_ai_proto::check_head(sha)?;
-            if self.parts.is_empty() {
-                self.parts.push(self.base.clone());
-            }
-            self.parts.push(head.to_owned());
-            self.base = sha.into();
+            commit = Some(sha.to_owned());
         }
-        Ok(prediction)
+        Ok(Step { prediction, commit })
+    }
+
+    /// Move a base and the source commits it is made of past `head`. A conflict stays.
+    pub(crate) fn apply(&self, head: &str, base: &mut String, parts: &mut Vec<String>) {
+        match (&self.prediction, &self.commit) {
+            (Prediction::Contained, _) => {
+                *base = head.into();
+                parts.clear();
+            }
+            (_, Some(commit)) => {
+                if parts.is_empty() {
+                    parts.push(base.clone());
+                }
+                parts.push(head.to_owned());
+                base.clone_from(commit);
+            }
+            _ => {}
+        }
+    }
+
+    /// A clean step to `commit`, for a scripted projection.
+    #[cfg(test)]
+    pub(crate) fn clean(tree: String, commit: String) -> Step {
+        Step {
+            prediction: Prediction::Clean(tree),
+            commit: Some(commit),
+        }
     }
 }
 
