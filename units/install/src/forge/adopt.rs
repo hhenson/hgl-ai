@@ -321,6 +321,17 @@ fn problems(ini: &Ini, f: &ForgeInstall) -> Vec<String> {
             ));
         }
     }
+    // Forgejo falls back to its default for a value that it cannot read.
+    for (section, key) in [
+        ("server", "LFS_START_SERVER"),
+        ("openid", "ENABLE_OPENID_SIGNUP"),
+    ] {
+        if ini.get(section, key).is_some_and(|v| !v.is_empty())
+            && ini.boolean(section, key).is_none()
+        {
+            p.push(format!("[{section}] {key} is not a recognized boolean"));
+        }
+    }
     // With DISABLE_REGISTRATION true the default is false, but an explicit
     // OpenID signup setting overrides it regardless of the sign-in option.
     if ini.boolean("openid", "ENABLE_OPENID_SIGNUP") == Some(true) {
@@ -481,6 +492,26 @@ data_dir = "/var/lib/forgejo"
             assert!(drift(&text, &f)[0].contains("ENABLE_OPENID_SIGNUP"));
             assert!(drift(&format!("{text}\nENABLE_OPENID_SIGNUP=no"), &f).is_empty());
         }
+    }
+
+    #[test]
+    fn a_set_boolean_that_forgejo_cannot_read_is_drift() {
+        let f = forge();
+        let base = rendered().replace("LFS_START_SERVER = false\n", "");
+        for (section, key) in [
+            ("server", "LFS_START_SERVER"),
+            ("openid", "ENABLE_OPENID_SIGNUP"),
+        ] {
+            let with = |v: &str| format!("{base}\n[{section}]\n{key} = {v}");
+            for bad in ["tRuE", "OnN", "oN", "2", "enabled", "nO", "private-marker"] {
+                let named = format!("[{section}] {key} is not a recognized boolean");
+                assert_eq!(drift(&with(bad), &f), [named], "{bad}");
+            }
+            for unset in ["", "''", "# tRuE", "no", "False"] {
+                assert_eq!(drift(&with(unset), &f), Vec::<String>::new(), "{unset}");
+            }
+        }
+        assert!(drift(&base, &f).is_empty());
     }
 
     #[test]

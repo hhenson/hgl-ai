@@ -224,7 +224,9 @@ impl Sandbox {
             || value.ends_with('/')
             || value.ends_with("/.")
             || value == "."
-            || value.starts_with("file:")
+            || value
+                .get(..5)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
             || value == ":memory:"
         {
             return false;
@@ -993,8 +995,15 @@ mod tests {
             "/var/lib/forge/data/%00site.db",
             "//localhost/var/lib/forge/data/site.db",
             "///var/lib/forge/data/site.db",
+            "file:data/site.db",
+            "FILE:data/site.db",
+            "File:/var/lib/forge/data/site.db",
+            "fILe:",
         ] {
             assert!(!check(uri, ""), "{uri}");
+        }
+        for plain in ["file", "filé:db", "data/file:db"] {
+            assert!(check(plain, ""), "{plain}");
         }
     }
 
