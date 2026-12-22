@@ -215,7 +215,14 @@ impl Admission {
             .chain(self.topics.iter().map(|d| (d, true)))
         {
             let mut record = doc.clone().lock_owned().await;
-            if let Err(error) = record.reconcile(bus).await {
+            // An idle topic follows its desk at its next note only: until
+            // then another host holds it, and its waits count as they are.
+            let read = if all {
+                record.reload(bus).await
+            } else {
+                record.reconcile(bus).await
+            };
+            if let Err(error) = read {
                 tracing::warn!("{} is not read for an admission: {error:#}", record.name);
                 return None;
             }
@@ -229,6 +236,14 @@ impl Admission {
         }
         Some(held)
     }
+}
+
+/// Whether a topic waits on a build or a test run, as the record that this
+/// bridge writes says or as the watch last saw. A record being written now
+/// may be admitting one.
+fn topic_waits(doc: &Document, seen: Option<&Value>) -> bool {
+    let waits = |value: &Value| list(value, "asks").iter().any(dispatch::waiting);
+    doc.try_lock().map_or(true, |doc| waits(&doc.value)) || seen.is_some_and(waits)
 }
 
 /// A worker whose inbox was closed after its clearing. Its document says so.
@@ -287,6 +302,9 @@ impl Bound {
     fn kept(&self, host: &str) -> bool {
         let here = self.here(host);
         self.running.is_some()
+            // Each host's durable has its own copy of a note: this one's is
+            // acknowledged here, once the turn's end is out.
+            || !self.settling.is_empty()
             || (here && self.worker() && !drained(&self.seen))
             || (here && !self.worker() && self.seen.get("cleared_by").is_none())
             || bindings::unreleased(&self.seen).any(|b| b["host"] == host)
@@ -298,13 +316,11 @@ impl Bound {
     }
 
     /// Set the seat aside after a failed step: what it took goes back to the
-    /// hub, and the next beat opens it again. A running turn goes on.
+    /// hub, and the next beat opens it again. A running turn goes on, and the
+    /// notes of turns that ran are held on: this host may take none again.
     async fn set_aside(&mut self, error: &anyhow::Error) {
         tracing::warn!("{} is set aside until the next beat: {error:#}", self.name);
         for d in self.pending.drain(..) {
-            let _ = d.nak(std::time::Duration::ZERO).await;
-        }
-        for (_, d) in self.settling.drain(..) {
             let _ = d.nak(std::time::Duration::ZERO).await;
         }
         self.inbox = None;
@@ -333,14 +349,16 @@ impl Bound {
         }
     }
 
-    /// Acknowledge the held notes whose turn's end is out.
+    /// Acknowledge the held notes whose turn's end is out. One whose
+    /// acknowledgement failed is held on.
     async fn ack_settled(&mut self) -> Result<()> {
         let mut i = 0;
-        while let Some((turn, _)) = self.settling.get(i) {
+        while let Some((turn, d)) = self.settling.get(i) {
             if unsettled(&self.seen, turn) {
                 i += 1;
             } else {
-                self.settling.remove(i).1.ack().await?;
+                d.ack().await?;
+                self.settling.remove(i);
             }
         }
         Ok(())
@@ -499,6 +517,7 @@ impl Bound {
         for d in self
             .pending
             .iter()
+            .chain(self.settling.iter().map(|(_, d)| d))
             .chain(self.running.as_ref().and_then(|r| r.delivery.as_ref()))
         {
             d.in_progress().await?;
@@ -565,6 +584,14 @@ impl Bound {
         if let Some(old) = self.pending.iter_mut().find(|p| p.place() == d.place()) {
             *old = d;
             return Ok(());
+        }
+        if let Some((_, old)) = self
+            .settling
+            .iter_mut()
+            .find(|(_, s)| s.place() == d.place())
+        {
+            *old = d;
+            return self.ack_settled().await;
         }
         let note = bus.hub.doc_get(&dispatch::note_key(&msg.env.id)).await?;
         if let Some(end) = note.as_ref().and_then(|n| n.value.get("end")) {
@@ -650,13 +677,13 @@ impl Bound {
         let now = bus.hub.clock().now();
         let cut = self.seen.get("turn").is_some();
         // The worker's own wait holds its tree through recovery: no round end
-        // runs while a build or test run of it is awaited. Its answer, or its
-        // task's closure, releases it first; the note keeps its place for its
-        // turn (review 12329 item 7).
+        // runs while a build or test run of it is awaited. Once its answer or
+        // its task's closure is here the wait is over. The ask stays until
+        // that note's admission, so every other note waits behind it.
         let recovers = cut
             || bindings::owing(&self.seen, host).next().is_some()
             || self.seen.get("closing").is_some();
-        if recovers && !self.released(bus).await? {
+        if recovers && self.awaits() {
             return Ok(());
         }
         // A closure waits for every round end owed here: removing the place
@@ -759,12 +786,11 @@ impl Bound {
             return self.look(bus).await;
         }
         let journal = dispatch::journal(bus, &seat::document(&self.name), &self.seen).await?;
-        let asks = list(&self.seen, "asks");
         let owing = bindings::owing(&self.seen, host).last();
         let mut i = 0;
         while let Some(d) = self.pending.get(i) {
             let msg = d.message.as_ref().unwrap();
-            if dispatch::waits(asks, msg) || dispatch::publishing(&self.seen, &journal, msg) {
+            if dispatch::waits(&self.seen, msg) || dispatch::publishing(&self.seen, &journal, msg) {
                 i += 1;
                 continue;
             }
@@ -816,36 +842,23 @@ impl Bound {
         Ok(())
     }
 
-    /// Whether the worker's own wait is over: the asks that a pending note
-    /// answers or closes are cleared, and its note waits for its turn.
-    async fn released(&mut self, bus: &Bus) -> Result<bool> {
-        let waits = |value: &Value| list(value, "asks").iter().any(dispatch::waiting);
-        if !waits(&self.seen) {
-            return Ok(true);
-        }
-        let notes: Vec<Message> = self
-            .pending
-            .iter()
-            .filter_map(|d| d.message.as_ref().ok())
-            .filter(|m| dispatch::releases(&self.seen, m))
-            .cloned()
-            .collect();
-        if notes.is_empty() {
-            return Ok(false);
-        }
-        {
-            let mut doc = self.doc.lock().await;
-            doc.amend(bus, &|value: &Value| {
-                let mut next = value.clone();
-                for msg in &notes {
-                    dispatch::release_answers(&mut next, msg);
-                }
-                Ok((next != *value).then_some(next))
-            })
-            .await?;
-        }
-        self.look(bus).await?;
-        Ok(!waits(&self.seen))
+    /// Whether a build or a test run of the worker is still awaited: no note
+    /// taken here answers it or closes its task, and its task is not over.
+    fn awaits(&self) -> bool {
+        let value = &self.seen;
+        let over = value.get("ended").is_some()
+            || value.get("closing").is_some()
+            || value["turn"].get("ends_task").is_some();
+        let ended = |ask: &Value| {
+            self.pending
+                .iter()
+                .filter_map(|d| d.message.as_ref().ok())
+                .any(|msg| dispatch::settles(value, ask, msg))
+        };
+        !over
+            && list(value, "asks")
+                .iter()
+                .any(|a| dispatch::waiting(a) && !ended(a))
     }
 
     /// Published on a change, and with the bridge's own beat.
@@ -922,18 +935,12 @@ impl Bound {
             || (self.serves(host) && self.said["state"] == "held")
     }
 
-    /// What this worker does to the tree of its task on this host.
-    /// Whether the seat waits on a build or a test run, as the record that
-    /// this bridge writes says or as the watch last saw. A record being
-    /// written now may be admitting one.
-    fn waits_here(&self) -> bool {
-        let waits = |value: &Value| list(value, "asks").iter().any(dispatch::waiting);
-        self.doc.try_lock().map(|d| waits(&d.value)).unwrap_or(true) || waits(&self.seen)
-    }
-
+    /// What this worker does to the tree of its task on this host. A wait
+    /// whose answer is here holds it no longer, also while another worker's
+    /// turn keeps that answer from its own.
     fn tree_state(&self, host: &str) -> Tree {
         let here = self.here(host);
-        let waits = here && list(&self.seen, "asks").iter().any(dispatch::waiting);
+        let waits = here && self.awaits();
         if self.running.is_some()
             || (here && self.seen.get("turn").is_some())
             || (!self.cleared() && waits)
@@ -1153,8 +1160,17 @@ impl Bridge {
         }
     }
 
+    /// Every topic that a seat served here lists, with its task and its
+    /// record: also one that is not tracked, as its first read failed.
+    fn topics(&self) -> impl Iterator<Item = (&String, Value, &Document)> {
+        self.seats
+            .values()
+            .flat_map(|seat| &seat.topics)
+            .filter_map(|(name, doc)| Some((name, seat::task(&seat::parts(name).ok()?), doc)))
+    }
+
     /// The records where a wait on the tree of worker `name` is written.
-    fn admission(&self, name: &str, listed: &std::collections::BTreeSet<String>) -> Admission {
+    fn admission(&self, name: &str) -> Admission {
         let Some(b) = self.bound.get(name) else {
             return Admission::default();
         };
@@ -1163,14 +1179,9 @@ impl Bridge {
         }
         let task = seat::task(&b.seat);
         let topics = self
-            .bound
-            .values()
-            .filter(|t| {
-                matches!(t.seat, Seat::Topic { .. })
-                    && listed.contains(&t.name)
-                    && seat::task(&t.seat) == task
-            })
-            .map(|t| t.doc.clone())
+            .topics()
+            .filter(|(_, of, _)| *of == task)
+            .map(|(_, _, doc)| doc.clone())
             .collect();
         let seats = self.seats.values().map(|s| s.doc.clone()).collect();
         Admission {
@@ -1204,10 +1215,9 @@ impl Bridge {
                     .push((name.to_owned(), Tree::Busy));
             }
         };
-        let listed = self.listed();
-        for b in self.bound.values() {
-            if matches!(b.seat, Seat::Topic { .. }) && listed.contains(&b.name) && b.waits_here() {
-                wait(&b.name, &seat::task(&b.seat));
+        for (name, task, doc) in self.topics() {
+            if topic_waits(doc, self.bound.get(name).map(|b| &b.seen)) {
+                wait(name, &task);
             }
         }
         for (name, seat) in &self.seats {
@@ -1253,7 +1263,7 @@ impl Bridge {
         let mut trees = self.trees();
         let names: Vec<_> = self.bound.keys().cloned().collect();
         for name in names {
-            let admission = self.admission(&name, &listed);
+            let admission = self.admission(&name);
             let (bus, opts, state) = (&self.bus, &self.opts, &self.state);
             let bound = self.bound.get_mut(&name).unwrap();
             let tree = seat::tree(&bound.seat, &host);
@@ -1471,37 +1481,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_topics_wait_is_read_from_its_record_before_the_watch_has_it() {
-        let contracts = std::path::PathBuf::from("../../contracts");
-        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-        };
-        let dir = std::env::temp_dir().join("a-topics-wait");
-        let opts = Options {
-            host: "one".into(),
-            roles: dir.join("roles"),
-            data_dir: dir,
-            contracts,
-            models: Default::default(),
-            adaptors: Default::default(),
-        };
-        let name = "topic.desk.demo.12";
         let seen = json!({"seat":{"kind":"topic","name":"desk","repo":"demo","issue":12}});
-        let b = Bound::open(&bus, name, seen.clone(), Revision(1), &opts);
-        assert!(!b.waits_here());
-        // Admission wrote the build's ask here; the watch has not seen it.
+        let record = Documents::default().open("topic.desk.demo.12");
+        assert!(!topic_waits(&record, Some(&seen)));
+        // Admission wrote the build's ask here; the watch has not seen it, or
+        // the topic's first read failed and there is no watch.
         let wait = json!([{"id":"req-0104-7c1e","kind":"build","task":{"repo":"demo","issue":12}}]);
-        b.doc.lock().await.value = json!({"asks":wait});
-        assert!(b.waits_here());
+        record.lock().await.value = json!({"asks":wait});
+        assert!(topic_waits(&record, Some(&seen)));
+        assert!(topic_waits(&record, None));
         // Being written now, it holds the tree too.
-        let mut doc = b.doc.lock().await;
-        doc.value = seen;
-        assert!(b.waits_here());
+        let mut doc = record.lock().await;
+        doc.value = seen.clone();
+        assert!(topic_waits(&record, Some(&seen)));
         drop(doc);
-        assert!(!b.waits_here());
+        assert!(!topic_waits(&record, Some(&seen)));
     }
 
     #[tokio::test(start_paused = true)]

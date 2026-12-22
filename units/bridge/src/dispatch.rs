@@ -255,24 +255,45 @@ pub(super) fn answers(ask: &Value, msg: &Message) -> bool {
     )
 }
 
-fn closes(ask: &Value, msg: &Message) -> bool {
+/// The task of an ask in the document `value`: the ask's own, else the one
+/// that a worker or a topic is of. The contract's rows need not name it.
+pub(super) fn ask_task(value: &Value, ask: &Value) -> Value {
+    if ask["task"].is_object() {
+        return ask["task"].clone();
+    }
+    match value["seat"]["kind"].as_str() {
+        Some("worker" | "topic") => {
+            json!({"repo":value["seat"]["repo"],"issue":value["seat"]["issue"]})
+        }
+        _ => Value::Null,
+    }
+}
+
+fn closes(value: &Value, ask: &Value, msg: &Message) -> bool {
+    let of = ask_task(value, ask);
     matches!(msg.env.kind.as_str(), "note.landed" | "note.closed")
         && msg.env.sender == "coordinator"
-        && ask["task"].is_object()
-        && ask["task"] == task(msg)
+        && of.is_object()
+        && of == task(msg)
+}
+
+/// Whether `msg` ends `ask` of the document `value`.
+pub(super) fn settles(value: &Value, ask: &Value, msg: &Message) -> bool {
+    answers(ask, msg) || closes(value, ask, msg)
 }
 
 pub(super) fn waiting(ask: &Value) -> bool {
     matches!(ask["kind"].as_str(), Some("build" | "test"))
 }
 
-pub(super) fn waits(asks: &[Value], msg: &Message) -> bool {
-    !asks
-        .iter()
-        .any(|a| waiting(a) && (answers(a, msg) || closes(a, msg)))
-        && asks
+/// Whether `msg` waits behind a build or a test run that the seat of `value`
+/// awaits. Every note of a worker or a topic is of its one task.
+pub(super) fn waits(value: &Value, msg: &Message) -> bool {
+    let bound = matches!(value["seat"]["kind"].as_str(), Some("worker" | "topic"));
+    !releases(value, msg)
+        && bindings::list(value, "asks")
             .iter()
-            .any(|a| waiting(a) && (a["task"].is_null() || a["task"] == task(msg)))
+            .any(|a| waiting(a) && (bound || a["task"].is_null() || a["task"] == task(msg)))
 }
 
 // Once the sender has permission to publish, defer only the notes that
@@ -287,7 +308,7 @@ pub(super) fn publishing(value: &Value, journal: &recovery::Journal, msg: &Messa
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|a| a["event_id"] == e["id"] && (answers(a, msg) || closes(a, msg)))
+                .any(|a| a["event_id"] == e["id"] && settles(value, a, msg))
     })
 }
 
@@ -316,31 +337,15 @@ pub(super) async fn journal(bus: &Bus, seat: &str, value: &Value) -> Result<reco
 pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
     // Recovery can repeat admission after this turn has sent its own asks.
     let turn = value["turn"]["id"].clone();
-    clear(value, msg, &turn);
-}
-
-/// Whether `msg` answers or closes one of the asks awaited in `value`.
-pub(super) fn releases(value: &Value, msg: &Message) -> bool {
-    bindings::list(value, "asks")
+    let ends: Vec<bool> = bindings::list(value, "asks")
         .iter()
-        .any(|a| waiting(a) && (answers(a, msg) || closes(a, msg)))
-}
-
-/// A worker's own wait, released by its answer or its task's closure before
-/// the turn that asked is recovered: that turn's asks go too.
-pub(super) fn release_answers(value: &mut Value, msg: &Message) {
-    clear(value, msg, &Value::Null);
-}
-
-fn clear(value: &mut Value, msg: &Message, turn: &Value) {
+        .map(|a| (!turn.is_string() || a["turn"] != turn) && settles(value, a, msg))
+        .collect();
     let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) else {
         return;
     };
-    let cleared: Vec<_> = asks
-        .extract_if(.., |a| {
-            (!turn.is_string() || a["turn"] != *turn) && (answers(a, msg) || closes(a, msg))
-        })
-        .collect();
+    let mut ends = ends.into_iter();
+    let cleared: Vec<_> = asks.extract_if(.., |_| ends.next().unwrap()).collect();
     // The original sender may still be offline when the task closes.
     // Retire its ask draft in the same revision, leaving withdrawals intact.
     if !cleared.is_empty()
@@ -354,6 +359,13 @@ fn clear(value: &mut Value, msg: &Message, turn: &Value) {
             value.as_object_mut().unwrap().remove("events");
         }
     }
+}
+
+/// Whether `msg` answers or closes one of the asks awaited in `value`.
+pub(super) fn releases(value: &Value, msg: &Message) -> bool {
+    bindings::list(value, "asks")
+        .iter()
+        .any(|a| waiting(a) && settles(value, a, msg))
 }
 
 impl SeatRt {
@@ -600,7 +612,7 @@ impl SeatRt {
             };
             let msg = d.message.as_ref().unwrap();
             if state.holding(&self.cfg, &task(msg)).is_some()
-                || waits(bindings::list(&own, "asks"), msg)
+                || waits(&own, msg)
                 || publishing(&own, &seat_journal, msg)
             {
                 i += 1;
@@ -818,10 +830,10 @@ mod tests {
     #[test]
     fn answering_a_question_does_not_bypass_a_build() {
         let task = json!({"repo":"demo","issue":1});
-        let asks = [
-            json!({"id":"question","kind":"question","task":task}),
-            json!({"id":"build","kind":"build","task":task}),
-        ];
+        let value = json!({"asks":[
+            {"id":"question","kind":"question","task":task},
+            {"id":"build","kind":"build","task":task},
+        ]});
         let (env, body) = Draft::new("note.answer", json!({}))
             .about(kit::About {
                 ask: Some("question".into()),
@@ -835,8 +847,43 @@ mod tests {
             body,
             place: kit::Place::new("notes", 1),
         };
-        assert!(answers(&asks[0], &msg));
-        assert!(waits(&asks, &msg));
+        assert!(answers(&value["asks"][0], &msg));
+        assert!(waits(&value, &msg));
+    }
+
+    /// The contract's rows name no task: a worker's asks are of its own.
+    #[test]
+    fn a_workers_ask_without_a_task_is_of_the_workers_task() {
+        let note = |kind: &str, issue: Option<u64>| {
+            let about = kit::About {
+                repo: issue.map(|_| "demo".into()),
+                issue,
+                ..Default::default()
+            };
+            let (env, body) = Draft::new(kind, json!({}))
+                .about(about)
+                .stamp("coordinator", &kit::ScriptedClock::at_epoch());
+            Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 1),
+            }
+        };
+        let ask = json!({"id":"build","kind":"build","turn":"before"});
+        let mut worker = json!({"asks":[ask],
+            "seat":{"kind":"worker","role":"impl","repo":"demo","issue":12}});
+        assert!(releases(&worker, &note("note.landed", Some(12))));
+        assert!(!releases(&worker, &note("note.landed", Some(13))));
+        clear_answers(&mut worker, &note("note.landed", Some(12)));
+        assert_eq!(worker["asks"], json!([]));
+        // Every note of a worker waits behind its build, one of no task too.
+        worker["asks"] = json!([ask]);
+        assert!(waits(&worker, &note("note.assign", None)));
+        worker["asks"][0]["task"] = json!({"repo":"demo","issue":12});
+        assert!(waits(&worker, &note("note.assign", None)));
+        // A control seat has no task of its own.
+        let desk = json!({"asks":[ask],"seat":{"kind":"control","name":"desk"}});
+        assert!(!releases(&desk, &note("note.landed", Some(12))));
     }
 
     #[test]

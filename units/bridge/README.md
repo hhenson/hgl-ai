@@ -36,12 +36,17 @@ read, and every write is guarded by its revision.
   watch's copy; a control document being written holds every tree a pass.
   A turn is admitted with the seats' and the task's topics' records held
   through its deciding write, so an ask is seen there or written after it.
-  A worker's own wait holds its recovery too; its answer or its task's
-  closure releases the wait first, and the note keeps its place.
+  The topics are those that the seats served here list, tracked or not, and
+  an idle one counts as it is though its desk moved.
+  A worker's own wait holds its recovery and the tree until its answer or its
+  task's closure is here. The ask goes only at that note's guarded admission,
+  so other notes wait behind it, also after a restart. An ask that names no
+  task is of its worker's.
   A worker's durable has one name, but the kit scopes it to the bridge's
   identity, so the next host is given the retained notes again. The note's
   document decides: a note with an end is acknowledged and not run, once a
-  fresh read shows that end published.
+  fresh read shows that end published. Each host settles its own copy, also
+  one whose binding is void and released.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
   next beat. The adaptor is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
@@ -68,9 +73,10 @@ writers' documents. Its start and end pair as the coordinator reads them: a
 turn whose start head is unknown, that takes up a debt, or that runs no model
 (a passing test note) states no writing at its start; a read-only turn
 owes no round end. An owing end states the head committed for it, and none
-where the commit itself was refused. A probe's round end is stated to
-nobody. A turn
-whose private start is lost is recovered from its published start. The bridge runs alone the newest owed round end that no
+where the commit itself was refused. The debt of a turn that states no
+writing, a probe's, is private: its end names none, and its payment removes
+it with no done. A turn whose private start is lost is recovered from its
+published start. The bridge runs alone the newest owed round end that no
 run took up. If the forge refuses it again, the next note's turn takes it
 up, with the refusal. A debt's first committed head is its checkpoint: a
 later refusal never moves it. A push pays every debt of its host; each keeps

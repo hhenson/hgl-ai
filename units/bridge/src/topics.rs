@@ -334,7 +334,7 @@ impl SeatRt {
         };
         let journal = dispatch::journal(bus, &seat::document(name), &value).await?;
         if state.holding(&cfg, &seat::task(&topic)).is_some()
-            || dispatch::waits(list(&value, "asks"), &msg)
+            || dispatch::waits(&value, &msg)
             || dispatch::publishing(&value, &journal, &msg)
         {
             return Ok(Taken::Waits);

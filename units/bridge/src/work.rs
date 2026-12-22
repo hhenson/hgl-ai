@@ -563,9 +563,7 @@ pub(super) async fn begin(
         // What admission checked, checked again at the revision that the
         // start replaces: a replay can mark a send in between.
         let journal = dispatch::journal(bus, &doc.name, &doc.value).await?;
-        if dispatch::waits(list(&doc.value, "asks"), msg)
-            || dispatch::publishing(&doc.value, &journal, msg)
-        {
+        if dispatch::waits(&doc.value, msg) || dispatch::publishing(&doc.value, &journal, msg) {
             return Ok(Begun::Not);
         }
         let key = dispatch::note_key(&msg.env.id);
@@ -1206,6 +1204,11 @@ fn pay(turns: &mut [Value], host: &Value, paid: &Value, record: Option<&Value>) 
         if turn["owed"]["host"] != *host || turn["owed"].get("done").is_some() {
             continue;
         }
+        // A debt that was not stated is not stated done.
+        if turn["body"]["can_write"] != true {
+            turn.as_object_mut().unwrap().remove("owed");
+            continue;
+        }
         let head = match &turn["owed"]["committed"] {
             own if own.is_string() => own.clone(),
             _ => paid["head"].clone(),
@@ -1229,6 +1232,14 @@ fn close(turns: &mut Vec<Value>, turn: &Value, out: &TurnOut, now: Time) -> Resu
         // (evt.bridge.turn.v2 `end_head`); the debt keeps it too.
         if let Some(head) = end["body"].get("end_head") {
             end["owed"]["committed"] = head.clone();
+        }
+        // The debt of a turn that states no writing is of its own probe
+        // branch. It stays in this document: a stated one would have the
+        // task wait for a push that no writer owes (review 12329 item 9).
+        if body["can_write"] != true {
+            let stated = end["body"].as_object_mut().unwrap();
+            stated.remove("forge_has");
+            stated.remove("owed_host");
         }
     }
     if let Some(paid) = out
@@ -1355,16 +1366,9 @@ pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
                 part["body"]["seat"] == doc.value["seat"] && part["body"]["binding"].is_u64(),
                 "foreign turn"
             );
-            // The round end of a turn that states no writing is of its own
-            // probe branch, not task writer evidence: it is settled here and
-            // stated to nobody (#2489 comment 105895).
-            let probe =
-                part["body"]["phase"] == "round-end-done" && turn["body"]["can_write"] != true;
-            if !probe {
-                let id = part["id"].as_str().context("no end id")?;
-                bus.publish_once("evt.bridge.turn", 2, id, &part["body"])
-                    .await?;
-            }
+            let id = part["id"].as_str().context("no end id")?;
+            bus.publish_once("evt.bridge.turn", 2, id, &part["body"])
+                .await?;
             stated.push(part["id"].clone());
         }
     }
@@ -1548,7 +1552,8 @@ mod tests {
         if let Some(head) = committed {
             owed["committed"] = json!(head);
         }
-        json!({"id":id,"body":{"id":id,"host":"one","seat":{},"task":{},"binding":1},
+        json!({"id":id,"body":{"id":id,"host":"one","seat":{},"task":{},"binding":1,
+                "can_write":true},
             "owed":owed,"published":true})
     }
 
@@ -1589,6 +1594,32 @@ mod tests {
         pay(&mut turns, &json!("one"), &pushed, None).unwrap();
         assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H4);
         assert_eq!(turns[0]["owed"]["done"]["body"]["from_turn"], "a");
+    }
+
+    /// The end says nothing of a debt, and its payment leaves none to state
+    /// (review 12329 item 9).
+    #[test]
+    fn a_probes_debt_is_private_from_its_end_to_its_payment() {
+        let mut probe = turn();
+        probe["start"]["can_write"] = json!(false);
+        let mut turns = Vec::new();
+        close(&mut turns, &probe, &TurnOut::failed("restart"), now()).unwrap();
+        assert_eq!(turns[0]["owed"], json!({"host":"one"}));
+        let body = &turns[0]["body"];
+        assert!(body.get("forge_has").is_none() && body.get("owed_host").is_none());
+        let refused = json!({"turn":"t2-end","pushed":false,"commits":[],"refusal":"hook"});
+        pay(&mut turns, &json!("one"), &refused, None).unwrap();
+        assert_eq!(turns[0]["owed"]["refusal"], "hook");
+        let pushed = json!({"turn":"t2-end","pushed":true,"head":H4});
+        pay(&mut turns, &json!("one"), &pushed, None).unwrap();
+        assert!(turns[0].get("owed").is_none());
+        // A writer's is stated, and stated done.
+        let mut turns = Vec::new();
+        close(&mut turns, &turn(), &TurnOut::failed("restart"), now()).unwrap();
+        assert_eq!(turns[0]["body"]["forge_has"], false);
+        assert_eq!(turns[0]["body"]["owed_host"], "one");
+        pay(&mut turns, &json!("one"), &pushed, None).unwrap();
+        assert_eq!(turns[0]["owed"]["done"]["published"], false);
     }
 
     /// The bridge's bus, and the state unit that writes threads.

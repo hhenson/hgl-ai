@@ -362,7 +362,9 @@ impl Bridge {
                 return Ok(Reply::refused("seat is not waiting"));
             };
             let Some(i) = asks.iter().position(|a| {
-                dispatch::waiting(a) && a["id"] == wait["ask"] && a["task"] == wait["task"]
+                dispatch::waiting(a)
+                    && a["id"] == wait["ask"]
+                    && dispatch::ask_task(&doc.value, a) == wait["task"]
             }) else {
                 let ids = asks
                     .iter()
