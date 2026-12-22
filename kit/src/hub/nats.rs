@@ -53,8 +53,9 @@ use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
     Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable, check_event_filters,
-    check_inbox_filters, check_kv_key, check_message_stream, check_name, event_step, first_after,
-    gap_before, is_host, is_sender, is_token, reply_kind, stream_and_subject, unit_of,
+    check_inbox_filters, check_kv_key, check_message_stream, check_name, control_inbox_filters,
+    event_step, first_after, gap_before, is_host, is_sender, is_token, matches, reply_kind,
+    stream_and_subject, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -521,6 +522,22 @@ impl NatsHub {
             .boxed()
     }
 
+    /// The inbox `durable` on the note subjects `filters`.
+    async fn inbox(&self, durable: &str, filters: Vec<String>) -> Result<NoteInbox> {
+        check_durable(durable)?;
+        let mut config = self.durable(durable, filters);
+        // Any finite cap could hide the answer behind that many held notes.
+        // Reader still pulls just one message on demand, including on reopen.
+        config.max_ack_pending = INBOX_PENDING;
+        let reader = self.reader(NOTES, config).await?;
+        let info = reader.consumer.cached_info();
+        Ok(NoteInbox {
+            opened_pending: info.num_ack_pending,
+            opened_through: info.delivered.stream_sequence,
+            deliveries: self.inbox_deliveries(reader),
+        })
+    }
+
     /// Pending notes can predate the current filters, and a pull by name can
     /// reach a replacement durable without a reopen. Stop on a foreign subject
     /// before constructing an acker whose drop would immediately NAK the note.
@@ -531,7 +548,7 @@ impl NatsHub {
             let Some(msg) = messages.next().await.transpose()? else {
                 return Ok(None);
             };
-            if !filters.iter().any(|f| f == msg.subject.as_str()) {
+            if !filters.iter().any(|f| matches(f, msg.subject.as_str())) {
                 return Err(HubError::Invalid(
                     "note delivered outside the seat's inbox subjects".into(),
                 ));
@@ -1442,18 +1459,12 @@ impl Hub for NatsHub {
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
-        check_durable(durable)?;
-        let mut config = self.durable(durable, seat.note_filters().map_err(HubError::Invalid)?);
-        // Any finite cap could hide the answer behind that many held notes.
-        // Reader still pulls just one message on demand, including on reopen.
-        config.max_ack_pending = INBOX_PENDING;
-        let reader = self.reader(NOTES, config).await?;
-        let info = reader.consumer.cached_info();
-        Ok(NoteInbox {
-            opened_pending: info.num_ack_pending,
-            opened_through: info.delivered.stream_sequence,
-            deliveries: self.inbox_deliveries(reader),
-        })
+        let filters = seat.note_filters().map_err(HubError::Invalid)?;
+        self.inbox(durable, filters).await
+    }
+
+    async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
+        self.inbox(durable, control_inbox_filters(name)?).await
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
