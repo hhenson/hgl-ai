@@ -57,6 +57,13 @@ pub struct Plan {
     pub up: Map<String, Map<String, Value>>,
     pub drains: Map<String, Map<u64, Value>>,
     pub asks: Map<String, Roll>,
+    // Requests that ended without their roll, the newest ones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<Closed>,
+    // The figures of the host file in force, and why it was not taken.
+    pub requests: Requests,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_error: Option<String>,
     // Signed orders from elsewhere. Our own carry a sequence instead.
     pub seen: Set<String>,
     // Absent only in a set that an older service wrote. See `load`.
@@ -153,6 +160,20 @@ pub struct Roll {
     pub force: Option<String>,
     #[serde(default)]
     pub builds: Map<String, String>,
+    // When it was taken, or last gave an order. See `Requests::wait`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub since: String,
+    // The version that was wanted before an ordinary request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<String>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Closed {
+    pub id: String,
+    pub unit: String,
+    pub version: String,
+    pub reason: String,
+    pub at: String,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Flight {

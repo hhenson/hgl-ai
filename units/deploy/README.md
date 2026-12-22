@@ -95,6 +95,27 @@ after 1024 of them use `hgl-ai deploy override roll`. Request IDs from before
 this limit also stay, but do not count. A signed order's ID must not look like
 one of deploy's, a SHA-256 in hex. 64 rolls can wait, and 64 overrides more.
 
+A request ends with its roll or without it. One for a version that has not
+landed is refused at once, also a rollback to the version that install put
+there first. One that was taken ends without its roll when its build is
+replaced, when it names a wrong prior, when the roll fails or when it has
+waited too long for its proof or its host. The unit then goes back to the
+version that was wanted before, unless a host already runs the requested one.
+`closed` in deploy status lists the last of these with the reason. Ask again
+to try again.
+
+`[deploy.requests]` in the service's host file sets the two figures. The
+service reads them again on each tick, so a change needs no restart:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `wait` | `"24h"` | How long a request can wait, above 0: a number with `s`, `m`, `h` or `d`. |
+| `closed` | `32` | How many ended requests deploy status lists, at most 1024. |
+
+`requests` in deploy status shows the values in force. If the file or a value
+is bad, both last good values stay, also over a restart, and `settings_error`
+says why. A setting that is left out has its default.
+
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its
 `doc.deploy.host.HOST`. Its versions and health conditions then go too.

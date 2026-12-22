@@ -26,6 +26,8 @@ mod inputs;
 mod limits;
 #[path = "roll/replay.rs"]
 mod replay;
+#[path = "roll/requests.rs"]
+mod requests;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
@@ -635,8 +637,11 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
         agent: None,
         signer: None,
     };
+    let host_file = f.dir.path().join("host.toml");
+    std::fs::write(&host_file, "").unwrap();
     let running = Deploy::new(opts, key.keypair())
         .unwrap()
+        .host_file(host_file)
         .start(f.clients["deploy"].clone(), parse_stamp(BOOT).unwrap())
         .await
         .unwrap();
@@ -3324,16 +3329,16 @@ async fn check_signed_repack(response: Reply) {
     let flight = p.flight.as_ref().unwrap();
     assert_eq!(flight.op().build, next);
     assert!(flight.request.is_none());
-    assert_eq!(
-        p.asks["signed-roll"]
-            .signed
-            .as_ref()
-            .unwrap()
-            .order
-            .operation
-            .build,
-        PACKAGE
-    );
+    // The order still names the old package. Once that has a successor, the
+    // order has ended.
+    if accepted {
+        assert!(p.asks.is_empty());
+        assert_eq!(p.closed[0].id, "signed-roll");
+        assert!(p.closed[0].reason.contains(PACKAGE));
+    } else {
+        let signed = p.asks["signed-roll"].signed.as_ref().unwrap();
+        assert_eq!(signed.order.operation.build, PACKAGE);
+    }
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["release"]["build"], BASE);
     running.stop().await.unwrap();

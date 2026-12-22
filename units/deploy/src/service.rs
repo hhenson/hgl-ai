@@ -55,6 +55,7 @@ pub struct Deploy {
     pub schemas: Arc<Schemas>,
     pub options: Options,
     signer: KeyPair,
+    host_file: Option<PathBuf>,
 }
 
 impl Deploy {
@@ -68,7 +69,15 @@ impl Deploy {
             schemas: Arc::new(Schemas::open(options.contracts.clone())?),
             options,
             signer,
+            host_file: None,
         })
+    }
+
+    /// Take the figures of `[deploy.requests]` from this file on each tick.
+    /// Without one the set's own stay in force.
+    pub fn host_file(mut self, path: PathBuf) -> Self {
+        self.host_file = Some(path);
+        self
     }
 
     pub async fn start(
@@ -223,6 +232,9 @@ impl Deploy {
     }
 
     async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
+        if let Some(path) = &self.host_file {
+            p.take_settings(path);
+        }
         let proof = self.proof(h);
         p.last_round = stamp(h);
         let mut hosts = Map::new();
@@ -262,15 +274,18 @@ impl Deploy {
                 p.asks.remove(id);
             }
             if r.build != op.build {
-                if let Some(id) = &f.request {
-                    p.asks.remove(id);
+                let reason = r.reason.clone();
+                if let Some(id) = f.request.clone() {
+                    let why = reason.as_deref().unwrap_or("the roll failed");
+                    p.close(&id, why, &stamp(h));
                 }
-                p.blocked = r.reason.clone();
+                p.blocked = reason;
                 p.flight = None;
                 return Ok(());
             }
             p.flight = None;
         }
+        p.close_requests(&hosts, h.clock().now());
         let mut selected = proof.refresh_waits(p).await;
         let mut stalled = None;
         let mut proofs = Map::new();
@@ -350,10 +365,11 @@ impl Deploy {
                         .context("unknown signed host or unit")?;
                     let (_, artifact) =
                         p.artifact(&op.unit, &op.version, &host.platform, Some(&op.build))?;
-                    ensure!(
-                        artifact.without.is_empty(),
-                        "marked build requires override"
-                    );
+                    if !artifact.without.is_empty() {
+                        let reason = "marked build requires override";
+                        p.close(id, reason, &stamp(h));
+                        bail!(reason);
+                    }
                 }
                 if hosts
                     .iter()
@@ -368,10 +384,15 @@ impl Deploy {
                         })
                     })
                 {
-                    p.asks.remove(id);
-                    bail!("wrong prior version");
+                    let reason = "wrong prior version";
+                    p.close(id, reason, &stamp(h));
+                    bail!(reason);
                 }
                 if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
+                    let before = p.wanted.get(&r.unit).cloned();
+                    if let Some(ask) = p.asks.get_mut(id) {
+                        ask.instead_of = before.or(ask.instead_of.take());
+                    }
                     p.want(&r.unit, &r.version);
                 }
             }
@@ -526,6 +547,9 @@ impl Deploy {
                     proof: fingerprint,
                 });
                 p.orders = orders;
+                if let Some(ask) = req.and_then(|(id, _)| p.asks.get_mut(id)) {
+                    ask.since = stamp(h);
+                }
                 return Ok(());
             }
             if !pending && let Some((id, _)) = req {

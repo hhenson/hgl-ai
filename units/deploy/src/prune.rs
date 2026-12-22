@@ -1,7 +1,7 @@
 //! Both deploy documents have a size limit. Keep what a decision can still
 //! read, and a fence that refuses late copies of what was dropped.
 use super::*;
-use proof::{Artifact, Proof, Roll};
+use proof::{Artifact, Closed, Proof, Roll};
 use restart::Restart;
 
 /// Health warns above this size. The hub refuses a document above twice this.
@@ -154,21 +154,15 @@ impl Plan {
     }
 
     /// Queue a request once. False means that it was taken before.
-    pub(crate) fn take_request(&mut self, id: &str, time: String, roll: Roll) -> Result<bool> {
+    pub(crate) fn take_request(&mut self, id: &str, time: String, mut roll: Roll) -> Result<bool> {
         let fences = self.fences.get_or_insert_default();
         if self.seen.contains(id) || fences.requests.contains_key(id) {
             return Ok(false);
         }
         if self.asks.len() >= ASKS {
-            // A retried build never satisfies the order that pinned it.
-            let retried = &self.retried;
-            self.asks.retain(|_, r| {
-                !r.builds.values().any(|b| retried.contains_key(b))
-                    && r.signed
-                        .as_ref()
-                        .is_none_or(|s| !retried.contains_key(&s.order.operation.build))
-            });
+            self.close_retried(&time);
         }
+        let fences = self.fences.get_or_insert_default();
         let room = if roll.force.is_some() { 2 * ASKS } else { ASKS };
         ensure!(self.asks.len() < room, "too many rolls are waiting");
         if roll.signed.is_some() {
@@ -182,7 +176,7 @@ impl Plan {
                 time > fences.requests_before,
                 "request is older than the request history"
             );
-            fences.requests.insert(id.into(), time);
+            fences.requests.insert(id.into(), time.clone());
             while fences.requests.len() > REQUESTS {
                 let (oldest, time) = fences
                     .requests
@@ -194,8 +188,96 @@ impl Plan {
                 fences.requests_before = time;
             }
         }
+        roll.since = time;
         self.asks.insert(id.into(), roll);
         Ok(true)
+    }
+
+    /// End a request without its roll, and say why in deploy status.
+    pub(crate) fn close(&mut self, id: &str, reason: &str, at: &str) {
+        let Some(roll) = self.asks.remove(id) else {
+            return;
+        };
+        tracing::warn!(%id, unit = %roll.unit, version = %roll.version, %reason, "roll given up");
+        self.closed.push(Closed {
+            id: id.into(),
+            unit: roll.unit,
+            version: roll.version,
+            reason: reason.into(),
+            at: at.into(),
+        });
+        self.trim_closed();
+    }
+
+    pub(crate) fn trim_closed(&mut self) {
+        let extra = self.closed.len().saturating_sub(self.requests.closed);
+        self.closed.drain(..extra);
+    }
+
+    // A retried build never satisfies the order that pinned it.
+    fn close_retried(&mut self, at: &str) {
+        let retried = |id: &String| self.retried.contains_key(id);
+        let ended: Vec<_> = self
+            .asks
+            .iter()
+            .filter_map(|(id, r)| {
+                let signed = r.signed.as_ref().map(|s| &s.order.operation.build);
+                let build = r.builds.values().chain(signed).find(|id| retried(id))?;
+                Some((
+                    id.clone(),
+                    format!("{build} was replaced, name a new build"),
+                ))
+            })
+            .collect();
+        for (id, reason) in ended {
+            self.close(&id, &reason, at);
+        }
+    }
+
+    /// End the requests that can never roll, and those that waited too long.
+    /// Only between flights: a request with an order under way has begun.
+    pub(crate) fn close_requests(&mut self, hosts: &Map<String, Host>, now: hgl_ai_kit::Time) {
+        let at = utc_stamp(now);
+        self.close_retried(&at);
+        let limit = self.requests.wait();
+        let mut ended = Vec::new();
+        for (id, r) in &mut self.asks {
+            let landed = self
+                .landed
+                .get(&r.unit)
+                .is_some_and(|versions| versions.contains_key(&r.version));
+            if !landed {
+                ended.push((id.clone(), format!("{} has not landed", r.version)));
+            } else if let Some(since) = hgl_ai_kit::clock::parse_stamp(&r.since) {
+                if limit.is_some_and(|limit| now - since > limit) {
+                    let stalled = self.stalled.get(&r.unit).or(self.blocked.as_ref());
+                    let why = stalled.map_or("no reason", String::as_str);
+                    ended.push((
+                        id.clone(),
+                        format!("waited for {}: {why}", self.requests.wait),
+                    ));
+                }
+            } else {
+                // An older service took it. Its time starts now.
+                r.since.clone_from(&at);
+            }
+        }
+        for (id, reason) in ended {
+            let roll = self.asks[&id].clone();
+            self.close(&id, &reason, &at);
+            // A later landing or roll has replaced the version already. One
+            // that began on some host must not turn back by itself.
+            if let Some(before) = roll.instead_of
+                && self.wanted.get(&roll.unit) == Some(&roll.version)
+                && !self.asks.values().any(|r| r.unit == roll.unit)
+                && !hosts.values().any(|h| {
+                    let record = h.units.get(&roll.unit);
+                    record.is_some_and(|r| r.installed.as_ref() == Some(&roll.version))
+                })
+            {
+                self.want(&roll.unit, &before);
+            }
+        }
     }
 
     // A package keeps every version that its release tree packs.
