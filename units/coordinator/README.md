@@ -283,15 +283,18 @@ gate do not release it.
 Save the step with its one request id, publish its decision, then ask. Check
 the rules and the row again before every request. A lost reply is asked for
 again under the same id: the hub delivers an id once and keeps its reply, and
-the lander takes an id once. Only a request that the lander read after its
-`until`, and so never took in, gets a new id.
+the lander takes an id once. Only the kit's own refusal of a late request
+gives a new id: the kit records that it never gave that one to the lander
+(#3036). Any other refusal goes to the controller.
 
 If `doc.lander.queue.<repo>` already lists the change for this task, adopt
 that request. An entry for another task is a conflict and goes to the
 controller. An ask that the lander took and no longer lists waits for the
 event that says why, since a drop leaves the queue before its event is out.
 A status, a refusal or a drop counts only if it names the step's request or
-its entry. A renewed entry keeps its first request.
+its entry. Once the entry is known only its request counts, so late events of
+an ended ask say nothing of the entry that replaced it. A listed entry is
+never renewed: a drop could come first, and the renewal would undo it.
 
 Ask the lander before reviewing again when only `main` moved, or when a
 merge may carry the earlier head's receipt and the policy stage allows it
@@ -299,15 +302,16 @@ merge may carry the earlier head's receipt and the policy stage allows it
 lander then names the review as missing, evidence through that place carries
 no more and slice 3 requests the review. A family that the lander names as a
 writer reviews no more at this head. A broken chain of turns goes to the
-controller, since no further review mends it.
+controller, whether or not the review here still holds, since no further
+review mends it.
 
 | Answer | Next |
 | --- | --- |
 | status, or a refusal with `retry` | hold: the lander keeps the ask |
 | `review` refused | review, then a new step on newer evidence |
-| `build_not_run` | a new step on the watcher's `not_run_wait` gate report only |
+| `build_not_run` | a new step once this refusal and the watcher's `not_run_wait` gate report are both in |
 | failed gate or conflict | slice 4 sends it back; a new head asks again |
-| `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else |
+| `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
 | any other refusal | one `escalate`, then a new step on newer evidence or Ready |
 | the request itself refused | one `escalate` at once, then as for any other refusal or when `main` moves |
 | operator drop | one `land-dropped` decision, then nothing more at this head |
@@ -319,10 +323,6 @@ A policy whose stages need current `main` cannot use an unknown one. It
 waits or escalates until a lander event names `main`. A finding from a
 reviewer that was not asked holds the ask and goes to the controller, unless
 the policy asks for another review after it.
-
-Known limit: a gate that was not run is asked again while the lander still
-lists the first ask. A drop that lands between that read and the request
-leaves the new ask in the lander's queue. Drop it there as well.
 
 Not moved from v2: the tests of the forge poll, Git merge proof, train and
 Land note text. The lander owns the proof and the queue (#2410), and the

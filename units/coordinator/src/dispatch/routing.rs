@@ -648,6 +648,12 @@ impl Dispatch {
                 .find(|facts| landing::reviewed(doc.as_ref(), facts, &tuning));
             if let Some(facts) = reviewed {
                 evidence = signed.then_some(facts.evidence.max(c.ready_at));
+            } else if sendback.is_none()
+                && let Some(why) = j.row.routing.broken(visit.as_ref())
+            {
+                // Another reviewer mends no chain of turns.
+                let why = why.into();
+                review = Some(Intent::escalate(c, &rules, why, tuning.escalation_bytes));
             } else if let Some(doc) = &doc {
                 review = match checked.map_err(Why::from).and_then(|facts| {
                     // What goes back asks for no further review.
