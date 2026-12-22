@@ -214,7 +214,9 @@ async fn known_landings_must_agree_with_the_packed_version() {
         set["landed"]["builder"] = json!({OLD:["linux-x86_64"]});
         set["places"]["landings"]["builder"] = json!({OLD:1000});
     };
-    refused(|_| (), late, "landed after release").await;
+    // The hub no longer has its event. That one would give the first place.
+    let ask = |b: &mut Value| b["asked"]["event"]["id"] = json!("expired");
+    refused(ask, late, "landed after release").await;
 }
 
 // The set knows the landing of builder@OLD, not what the release packed.
@@ -383,5 +385,162 @@ async fn a_late_landing_is_compared_with_an_input_that_was_read_before_it() {
         reason.contains(&format!("holds builder {NEXT}")),
         "{reason}"
     );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_known_landing_excludes_the_other_platforms_after_its_event_expired() {
+    for certain in [false, true] {
+        let (f, running) = memory().await;
+        seed(&f, |b| b["asked"]["event"]["id"] = json!("expired")).await;
+        change(&f, |set| {
+            landed_input(set);
+            set["landed"]["builder"][OLD] = json!(["macos-arm64"]);
+            if certain {
+                set["release_inputs"][MAIN]["builder"] = json!(OLD);
+            }
+        })
+        .await;
+        let p = f.tick().await;
+        assert!(p.flight.is_none(), "{certain}");
+        let reason = &p.stalled["release"];
+        assert!(reason.contains("no known landing of builder"), "{reason}");
+        running.stop().await.unwrap();
+    }
+}
+
+const MAC: &str = "macos-arm64";
+const MAC_PACKAGE: &str = "20261218-180004-123456";
+
+fn to_mac(doc: &mut Value, id: &str) {
+    doc["id"] = json!(id);
+    doc["platform"] = json!("macos");
+    doc["arch"] = json!("aarch64");
+    let body = &mut doc["asked"]["event"]["body"];
+    if body.is_object() {
+        body["id"] = json!(id);
+        body["platform"] = json!("macos");
+        body["arch"] = json!("aarch64");
+    }
+}
+
+// A Mac package of MAIN that holds builder at `version`. All landing events
+// of builder have expired, and the set knows none of their places.
+async fn mac_package(f: &Fleet, version: &str) {
+    let input = "20261218-180005-123456";
+    for (doc, id) in [("build", PACKED), ("run", PACKED_RUN)] {
+        let unit = if doc == "build" { "builder" } else { "tester" };
+        let mut d = f.work(unit, doc, id).await;
+        let new = if doc == "build" {
+            input
+        } else {
+            "20261218-180006-123456"
+        };
+        to_mac(&mut d, new);
+        for key in ["version", "head", "base_sha"] {
+            if d.get(key).is_some() {
+                d[key] = json!(version);
+            }
+        }
+        if doc == "build" {
+            d["asked"]["event"]["body"]["head"] = json!(version);
+        } else {
+            d["build"] = json!(input);
+            d["asked"]["event"]["build"] = json!(input);
+        }
+        f.result(d).await;
+    }
+    let mut package = f.work("builder", "build", PACKAGE).await;
+    to_mac(&mut package, MAC_PACKAGE);
+    package["packed"] = json!([{
+        "unit":"builder","version":version,"platform":"macos","arch":"aarch64","build":input
+    }]);
+    f.result(package).await;
+    let mut run = f.work("tester", "run", "20261218-172235-123456").await;
+    to_mac(&mut run, "20261218-180007-123456");
+    run["build"] = json!(MAC_PACKAGE);
+    run["asked"]["event"]["build"] = json!(MAC_PACKAGE);
+    f.result(run).await;
+    let path = f.dir.path().join(MAIN).join("release/release.toml");
+    let mut list: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let platforms = list["release"][0]["platform"].as_array_mut().unwrap();
+    let mut mac = platforms[0].clone();
+    mac.as_table_mut()
+        .unwrap()
+        .insert("name".into(), MAC.into());
+    platforms.retain(|row| row["name"].as_str() != Some(MAC));
+    platforms.push(mac);
+    std::fs::write(path, toml::to_string(&list).unwrap()).unwrap();
+}
+
+async fn override_release(f: &Fleet, builds: &[&str]) -> Result<Value> {
+    let target = format!("release@{MAIN}");
+    let mut args = vec!["deploy", "override", "roll", &target, "--reason", "test"];
+    for build in builds {
+        args.extend(["--build", build]);
+    }
+    let args: Vec<_> = args.into_iter().map(String::from).collect();
+    hgl_ai_deploy::command(f.hub("operator"), &args).await
+}
+
+async fn two_platforms(version: &str) -> (Fleet, hgl_ai_kit::Running) {
+    let (f, running) = memory().await;
+    seed(&f, |b| b["asked"]["event"]["id"] = json!("expired")).await;
+    f.pin(&["builder", "deploy", "release"]).await;
+    mac_package(&f, version).await;
+    // Both packages are known before anyone names them.
+    f.tick().await;
+    change(&f, |set| {
+        release_only(set);
+        set["flight"] = Value::Null;
+        set["landed"]["release"][MAIN] = json!(["linux-x86_64", MAC]);
+    })
+    .await;
+    (f, running)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_packages_of_a_release_come_from_one_tree() {
+    for version in [OLD, NEXT] {
+        let (f, running) = two_platforms(version).await;
+        f.pin(&["builder", "deploy"]).await;
+        let p = f.tick().await;
+        let op = p.flight.as_ref().map(|f| f.op().build.as_str());
+        if version == OLD {
+            assert_eq!(op, Some(PACKAGE), "{:?}", p.stalled);
+        } else {
+            assert_eq!(op, None);
+            let reason = &p.stalled["release"];
+            assert!(reason.contains("cannot pack both builder"), "{reason}");
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_override_takes_its_packages_from_one_tree() {
+    let both = [PACKAGE, MAC_PACKAGE];
+    let (f, running) = two_platforms(NEXT).await;
+    let error = override_release(&f, &both).await.unwrap_err().to_string();
+    assert!(error.contains("cannot pack both builder"), "{error}");
+    running.stop().await.unwrap();
+
+    let (f, running) = two_platforms(OLD).await;
+    override_release(&f, &both).await.unwrap();
+    let p = f.tick().await;
+    let flight = p.flight.as_ref().unwrap();
+    assert_eq!(flight.op().build, PACKAGE);
+    // The agent compares them again.
+    let id = flight.request.clone().unwrap();
+    let h = f.hub("builder");
+    let key = format!("doc.builder.build.{MAC_PACKAGE}");
+    let mut d = h.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(p.asks[&id].builds[MAC], MAC_PACKAGE);
+    d.value["packed"][0]["version"] = json!(NEXT);
+    h.doc_update(&key, d.value, d.revision).await.unwrap();
+    let local = Fake::new(false);
+    f.apply(&p, &local).await.unwrap();
+    assert!(local.calls.lock().unwrap().is_empty());
+    assert_eq!(f.report().await["units"]["release"]["build"], BASE);
     running.stop().await.unwrap();
 }

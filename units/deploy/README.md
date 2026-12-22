@@ -36,7 +36,9 @@ the release's landing. It can lack one that landed before the set began, or
 all of them for a release from before an upgrade. Deploy then takes the
 version that the builder read from the tree and named in the package. The
 record of that exact artifact must name its own landing, and no landing that
-is known may disagree. Each proof checks this again, also the agent's.
+is known may disagree, also where it is only on another platform. Each proof
+checks this again, also the agent's. The packages of one release that roll
+together, or that an override names, hold one version of each unit.
 Otherwise the release stays in `stalled` with the reason. The input
 still needs a release verdict in the set. Where that event is gone, the
 tester's `fresh` override of the run gives a new one.
@@ -103,16 +105,21 @@ restart. The set and each host report hold the figures in force under
 has `set-limits` and `HOST-limits`.
 
 Each tick, and each start of the service, drops from `doc.deploy.set` what no
-version in use needs. In use are the wanted version and the latest landed one,
+version in use needs. In use are the wanted version and the last two landed,
 each host's installed and prior versions, the target of a waiting roll or the
-flight, and every version that a package in use packs. Those keep their
+flight, every version that a package in use packs, and the last two landed
+before a release in use. The second of two can still turn out to be the last,
+when `unskip` gives the first event of the other. All of those keep their
 builds, runs, reuse and retry links, and `attempts` more. The landing of a
 result can have been set aside, so `attempts` builds without one stay, too. A
 roll to any other version, or of a unit with no landing in the set, is refused.
 
 Dropped results leave a fence: a build or run that is unknown and no newer
 than one dropped at its place is ignored, with a warning in the log that
-names both. A restart's late answer still counts while the rules ask for that
+names both. What was dropped also leaves its place in the event stream. A
+build, run or landing that `unskip` puts before that place counts no longer,
+as the dropped one came after it: `stalled` asks for a fresh build or run, or
+for a roll by request. A restart's late answer still counts while the rules ask for that
 restart. A signed order for such a build is refused. If the target host has
 no report, a fence of any platform refuses it. An order can name a build that
 is still to come: that build is taken at the order's own place, even if a
@@ -142,8 +149,9 @@ landed is refused at once, also a rollback to the version that install put
 there first. One that was taken ends without its roll when its build is
 replaced, when it names a wrong prior, when the roll fails or when it has
 waited too long for its proof or its host. The wait starts when deploy takes
-the request, and again after each host that it moved. The unit then goes back
-to the version that was wanted before, unless the request has moved a host.
+the request, and again after each host that moved to its version. The unit then
+goes back to the version that was wanted before, or to one that landed since,
+unless a host has moved for this request or another one for that version.
 `closed` in deploy status lists the last of these with the reason. Ask again
 to try again.
 

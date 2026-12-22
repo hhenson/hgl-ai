@@ -8,19 +8,34 @@ use restart::Restart;
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Fences {
-    // Version and platform to the newest build ID dropped there. Build and
-    // run IDs start with their UTC time, so they sort by age.
+    // Version and platform to the newest build ID dropped there, or without
+    // a platform for a version not in use. Build and run IDs start with their
+    // UTC time, so they sort by age.
     builds: Map<String, String>,
+    // The same to the latest place of an attempt dropped there. An event can
+    // still rank a kept attempt before it, and that one then proves nothing.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    builds_at: Map<String, u64>,
     // Build to the runs that others displaced, in that order, and to the
     // newest one dropped from that list.
     pub(crate) displaced: Map<String, Vec<String>>,
     runs: Map<String, String>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    runs_at: Map<String, u64>,
     // Host to the newest hold whose drain answer was dropped, and to the
     // older holds whose answer is still to come.
     drains: Map<String, u64>,
     awaited: Map<String, Set<u64>>,
     // Unit to the newest build ID dropped with no known landing.
     unlanded: Map<String, String>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    unlanded_at: Map<String, u64>,
+    // Unit to the latest place of a landing that was dropped, and the same
+    // for each release in use, of those that can be before it.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    landings: Map<String, u64>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    inputs: Map<String, Map<String, u64>>,
     // Request ID to its time, and the time of the newest one dropped.
     requests: Map<String, String>,
     requests_before: String,
@@ -33,6 +48,61 @@ fn raise(fences: &mut Map<String, String>, key: &str, id: &str) {
     let fence = fences.entry(key.into()).or_default();
     if fence.as_str() < id {
         *fence = id.into();
+    }
+}
+
+fn raise_at(fences: &mut Map<String, u64>, key: &str, at: u64) {
+    let fence = fences.entry(key.into()).or_default();
+    *fence = at.max(*fence);
+}
+
+impl Fences {
+    /// The latest dropped landing of a unit that can be before a release.
+    pub(crate) fn input_gap(&self, release: &str, unit: &str) -> Option<u64> {
+        self.inputs.get(release)?.get(unit).copied()
+    }
+
+    /// Of the landings dropped so far, only the latest place is known.
+    pub(crate) fn new_release(&mut self, release: &str) {
+        if !self.landings.is_empty() {
+            self.inputs.insert(release.into(), self.landings.clone());
+        }
+    }
+
+    fn drop_build(&mut self, key: &str, id: &str, at: Option<u64>) {
+        raise(&mut self.builds, key, id);
+        if let Some(at) = at {
+            raise_at(&mut self.builds_at, key, at);
+        }
+    }
+
+    fn drop_unlanded(&mut self, unit: &str, id: &str, at: Option<u64>) {
+        raise(&mut self.unlanded, unit, id);
+        if let Some(at) = at {
+            raise_at(&mut self.unlanded_at, unit, at);
+        }
+    }
+
+    // The fences of a version follow it out of use, and then join those of
+    // its unit: a copy of its landing can bring it back.
+    fn retire(&mut self, live: &Set<(String, String)>, known: &Set<(String, String)>) {
+        let builds = std::mem::take(&mut self.builds);
+        let mut places = std::mem::take(&mut self.builds_at);
+        for (key, id) in builds {
+            let at = places.remove(&key);
+            let Some((unit, rest)) = key.split_once('@') else {
+                continue;
+            };
+            let version = rest.split('/').next().unwrap_or(rest);
+            let of = (unit.to_owned(), version.to_owned());
+            if live.contains(&of) {
+                self.drop_build(&key, &id, at);
+            } else if known.contains(&of) {
+                self.drop_build(&place(unit, version, ""), &id, at);
+            } else {
+                self.drop_unlanded(unit, &id, at);
+            }
+        }
     }
 }
 
@@ -132,8 +202,39 @@ impl Plan {
         if self.known_build(id) {
             return None;
         }
-        let fence = self.fences.as_ref()?.builds.get(place)?;
+        let fences = self.fences.as_ref()?;
+        let (version, _) = place.split_once('/')?;
+        let (unit, landed) = version.split_once('@')?;
+        let mut all = vec![
+            fences.builds.get(place),
+            fences.builds.get(&format!("{version}/")),
+        ];
+        if !self.landing_known(unit, landed) {
+            all.push(fences.unlanded.get(unit));
+        }
+        let fence = all.into_iter().flatten().max()?;
         (id <= fence.as_str()).then_some(fence)
+    }
+
+    /// An attempt that was dropped at the same place ranks after this one.
+    pub(crate) fn build_gap(&self, a: &Artifact) -> bool {
+        let keys = [place_of(a), place(&a.unit, &a.version, "")];
+        self.fences.as_ref().is_some_and(|f| {
+            let mut dropped = keys.iter().filter_map(|key| f.builds_at.get(key));
+            dropped.any(|dropped| *dropped > a.seq)
+        })
+    }
+
+    /// A run of the build that was dropped ranks after this place.
+    pub(crate) fn run_gap(&self, build: &str, at: u64) -> bool {
+        let fences = self.fences.as_ref();
+        fences.is_some_and(|f| f.runs_at.get(build).is_some_and(|dropped| *dropped > at))
+    }
+
+    /// A landing of the unit that was dropped came after this place.
+    pub(crate) fn landing_gap(&self, unit: &str, at: u64) -> bool {
+        let fences = self.fences.as_ref();
+        fences.is_some_and(|f| f.landings.get(unit).is_some_and(|dropped| *dropped > at))
     }
 
     fn known_build(&self, id: &str) -> bool {
@@ -216,16 +317,16 @@ impl Plan {
         true
     }
 
-    // A landing came after some results of the unit without one were
+    // An unknown landing came after some results of the unit without one were
     // dropped. A failure can be among them, so only a newer build counts.
-    pub(crate) fn fence_unlanded(&mut self, unit: &str, version: &str, platforms: &Value) {
-        let fences = self.fences.get_or_insert_default();
-        let Some(newest) = fences.unlanded.get(unit) else {
+    pub(crate) fn fence_unlanded(&mut self, unit: &str, version: &str) {
+        if self.landing_known(unit, version) {
             return;
-        };
-        for platform in platforms.as_array().into_iter().flatten() {
-            let key = place(unit, version, string(platform));
-            raise(&mut fences.builds, &key, newest);
+        }
+        let fences = self.fences.get_or_insert_default();
+        if let Some(newest) = fences.unlanded.get(unit).cloned() {
+            let at = fences.unlanded_at.get(unit).copied();
+            fences.drop_build(&place(unit, version, ""), &newest, at);
         }
     }
 
@@ -328,7 +429,7 @@ impl Plan {
             && !roll.adopted
             && self.wanted.get(&roll.unit) == Some(&roll.version)
         {
-            self.want(&roll.unit, before);
+            self.want_again(&roll.unit, before, roll.instead_at);
         }
         self.closed.push(Closed {
             id: id.into(),
@@ -343,22 +444,44 @@ impl Plan {
     /// The version to go back to if a request that now replaces the wanted
     /// one ends without its roll. Another waiting request can have put that
     /// one there, and it can end first.
-    pub(crate) fn wanted_before(&self, unit: &str) -> Option<String> {
-        let wanted = self.wanted.get(unit)?;
+    pub(crate) fn wanted_before(&self, unit: &str) -> Option<(String, Option<u64>)> {
+        let wanted = self.wanted_by(unit)?;
         let by_request = self
             .asks
             .values()
-            .filter(|r| r.unit == unit && r.version == *wanted && !r.adopted)
-            .find_map(|r| r.instead_of.as_ref());
-        Some(by_request.unwrap_or(wanted).clone())
+            .filter(|r| r.unit == unit && r.version == wanted.0 && !r.adopted)
+            .find_map(|r| Some((r.instead_of.clone()?, r.instead_at)));
+        Some(by_request.unwrap_or(wanted))
     }
 
-    /// An order of this request moved its host. The request ends once every
-    /// host has the build. Until then its wait starts again.
-    pub(crate) fn rolled(&mut self, id: &str, hosts: &Map<String, Host>, at: &str) {
-        let Some(r) = self.asks.get_mut(id) else {
-            return;
-        };
+    /// An order moved its host. A request for that version ends once every
+    /// host has the build. Until then its wait starts again. This holds for
+    /// each one that waits, not only for the one that gave the order.
+    pub(crate) fn rolled(&mut self, op: &Operation, hosts: &Map<String, Host>, at: &str) {
+        let same = |r: &Roll| r.unit == op.unit && r.version == op.version;
+        let met: Vec<_> = self
+            .asks
+            .iter()
+            .filter(|(_, r)| same(r) && self.met(r, hosts))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in met {
+            self.asks.remove(&id);
+        }
+        for r in self.asks.values_mut().filter(|r| same(r)) {
+            r.adopted = true;
+            r.since = at.into();
+        }
+    }
+
+    fn met(&self, r: &Roll, hosts: &Map<String, Host>) -> bool {
+        if let Some(signed) = &r.signed {
+            let op = &signed.order.operation;
+            let host = hosts.get(&op.host).and_then(|h| h.units.get(&op.unit));
+            return host.is_some_and(|record| {
+                record.installed.as_ref() == Some(&op.version) && record.build == op.build
+            });
+        }
         let builds = if r.force.is_some() {
             Some(&r.builds)
         } else {
@@ -367,20 +490,14 @@ impl Plan {
                 .filter(|entry| entry.version == r.version)
                 .map(|entry| &entry.builds)
         };
-        let done = builds.is_some_and(|builds| {
+        builds.is_some_and(|builds| {
             hosts.values().all(|h| {
                 h.units.get(&r.unit).is_none_or(|record| {
                     record.installed.as_ref() == Some(&r.version)
                         && builds.get(&h.platform) == Some(&record.build)
                 })
             })
-        });
-        if done || r.signed.is_some() {
-            self.asks.remove(id);
-        } else {
-            r.adopted = true;
-            r.since = at.into();
-        }
+        })
     }
 
     /// The list is as long as the setting says, while the set has room.
@@ -455,9 +572,10 @@ impl Plan {
         }
     }
 
-    // A package keeps every version that its release tree packs. Where that
-    // is not certain, it keeps the last landing known before the release: the
-    // package holds that version or a later one.
+    // A package keeps every version that its release tree packs. The first
+    // event of a landing can still come and put another one before it, so the
+    // landing before each latest one stays with it: that of a unit, and that
+    // of a unit before each release in use.
     fn live_versions(&self, hosts: &Map<String, Host>) -> Set<(String, String)> {
         let mut live = Set::new();
         let mut add = |unit: &str, version: &str| {
@@ -484,24 +602,24 @@ impl Plan {
                 add(unit, version);
             }
         }
-        let none = Map::new();
-        let landings = self.places.as_ref().map_or(&none, |p| &p.landings);
+        let units: Vec<_> = self.places.iter().flat_map(|p| p.landings.keys()).collect();
+        let latest = |unit: &str, end: u64| {
+            let landings = self.landings_to(unit, end).into_iter().take(2);
+            let of = |(version, _): (&String, u64)| (unit.to_owned(), version.clone());
+            landings.map(of).collect::<Vec<_>>()
+        };
+        for unit in &units {
+            live.extend(latest(unit, u64::MAX));
+        }
         let mut packed = Vec::new();
         for (_, release) in live.iter().filter(|(unit, _)| unit == "release") {
             let inputs = self.release_inputs.get(release);
             for (unit, version) in inputs.into_iter().flatten() {
                 packed.push((unit.clone(), version.clone()));
             }
-            let Some(end) = self.landing("release", release) else {
-                continue;
-            };
-            for (unit, versions) in landings {
-                if inputs.is_some_and(|inputs| inputs.contains_key(unit)) {
-                    continue;
-                }
-                let before = versions.iter().filter(|(_, at)| **at <= end);
-                if let Some((version, _)) = before.max_by_key(|(_, at)| **at) {
-                    packed.push((unit.clone(), version.clone()));
+            if let Some(end) = self.landing("release", release) {
+                for unit in units.iter().filter(|unit| **unit != "release") {
+                    packed.extend(latest(unit, end));
                 }
             }
         }
@@ -510,10 +628,31 @@ impl Plan {
     }
 
     // A landing or its results can still come for a version in neither list.
-    fn landing_known(&self, a: &Artifact) -> bool {
-        let landed = self.landed.get(&a.unit);
-        landed.is_some_and(|versions| versions.contains_key(&a.version))
-            || self.landing(&a.unit, &a.version).is_some()
+    fn landing_known(&self, unit: &str, version: &str) -> bool {
+        let landed = self.landed.get(unit);
+        landed.is_some_and(|versions| versions.contains_key(version))
+            || self.landing(unit, version).is_some()
+    }
+
+    // The versions that landed and are in use, and the last landings of each
+    // unit. A result without a landing is then one whose landing is to come.
+    fn known_landings(&self, live: &Set<(String, String)>) -> Set<(String, String)> {
+        let mut known = Set::new();
+        for (unit, versions) in self.places.iter().flat_map(|p| &p.landings) {
+            let mut last: Vec<_> = versions.iter().map(|(v, at)| (*at, v)).collect();
+            last.sort_unstable_by(|a, b| b.cmp(a));
+            for (n, (_, version)) in last.into_iter().enumerate() {
+                let of = (unit.clone(), version.clone());
+                if n < self.limits.attempts || live.contains(&of) {
+                    known.insert(of);
+                }
+            }
+        }
+        for (unit, versions) in &self.landed {
+            let of = versions.keys().map(|v| (unit.clone(), v.clone()));
+            known.extend(of.filter(|of| live.contains(of)));
+        }
+        known
     }
 
     // `holds` has the restarts that the rules still ask of each host.
@@ -622,7 +761,7 @@ impl Proof<'_> {
         for (id, a) in p.builds.iter().chain(&p.unbuilt) {
             if !in_use(a) {
                 // Their landing can have been set aside.
-                if !p.landing_known(a) {
+                if !p.landing_known(&a.unit, &a.version) {
                     unlanded.entry(&a.unit).or_default().push((id, a));
                 }
                 continue;
@@ -670,6 +809,9 @@ impl Proof<'_> {
             runs.sort_by_key(|run| runs_at.and_then(|at| at.get(run)).copied());
             for run in runs.drain(..runs.len().saturating_sub(most)) {
                 raise(&mut fences.runs, build, &run);
+                if let Some(at) = runs_at.and_then(|at| at.get(&run)) {
+                    raise_at(&mut fences.runs_at, build, *at);
+                }
             }
             for run in runs {
                 walk.keep.insert(run.clone());
@@ -681,27 +823,44 @@ impl Proof<'_> {
             }
         }
         let Walk { keep, links, .. } = walk;
+        let known = p.known_landings(&live);
         for (id, a) in p.builds.iter().chain(&p.unbuilt) {
             if keep.contains(id) {
                 continue;
             }
-            if !in_use(a) {
-                if !p.landing_known(a) {
-                    raise(&mut fences.unlanded, &a.unit, id);
+            // A marked build is no attempt that another one ranks against.
+            let at = a.without.is_empty().then_some(a.seq);
+            fences.drop_build(&place_of(a), id, at);
+            // Its retry can be dispatched and still unanswered.
+            if let Some(next) = p.retried.get(id).filter(|next| !keep.contains(*next)) {
+                let at = p
+                    .build_dispatches
+                    .get(next)
+                    .copied()
+                    .filter(|_| at.is_some());
+                fences.drop_build(&place_of(a), next, at);
+            }
+        }
+        fences.retire(&live, &known);
+        fences.runs.retain(|build, _| keep.contains(build));
+        fences.runs_at.retain(|build, _| keep.contains(build));
+        fences
+            .inputs
+            .retain(|release, _| live.contains(&("release".into(), release.clone())));
+        for (unit, versions) in p.places.iter().flat_map(|p| &p.landings) {
+            for (version, at) in versions {
+                if known.contains(&(unit.clone(), version.clone())) {
+                    continue;
                 }
-            } else {
-                raise(&mut fences.builds, &place_of(a), id);
-                // Its retry can be dispatched and still unanswered.
-                if let Some(next) = p.retried.get(id).filter(|next| !keep.contains(*next)) {
-                    raise(&mut fences.builds, &place_of(a), next);
+                raise_at(&mut fences.landings, unit, *at);
+                for (_, release) in live.iter().filter(|(unit, _)| unit == "release") {
+                    if p.landing("release", release).is_some_and(|end| end >= *at) {
+                        let inputs = fences.inputs.entry(release.clone()).or_default();
+                        raise_at(inputs, unit, *at);
+                    }
                 }
             }
         }
-        fences.builds.retain(|key, _| {
-            live.iter()
-                .any(|(unit, version)| key.starts_with(&format!("{unit}@{version}/")))
-        });
-        fences.runs.retain(|build, _| keep.contains(build));
         p.fences = Some(fences);
         p.builds.retain(|id, _| keep.contains(id));
         p.unbuilt.retain(|id, _| keep.contains(id));
@@ -720,15 +879,7 @@ impl Proof<'_> {
         }
         let places = p.places.get_or_insert_default();
         for (unit, versions) in &mut places.landings {
-            // The last ones stay known: a result without a landing is then
-            // one whose landing is still to come.
-            let mut last: Vec<_> = versions.iter().map(|(v, at)| (*at, v.clone())).collect();
-            last.sort_unstable_by(|a, b| b.cmp(a));
-            last.truncate(most);
-            versions.retain(|version, at| {
-                last.contains(&(*at, version.clone()))
-                    || live.contains(&(unit.clone(), version.clone()))
-            });
+            versions.retain(|version, _| known.contains(&(unit.clone(), version.clone())));
         }
         places.missed.retain(|id| keep.contains(id));
         for places in [&mut places.builds, &mut places.verdicts, &mut places.runs] {
@@ -1005,7 +1156,7 @@ mod tests {
             p.wanted.insert("builder".into(), version(2));
             p.asks.insert("b".into(), ask(2, 1));
             // Another one is selected before it.
-            assert_eq!(p.wanted_before("builder"), Some(version(1)));
+            assert_eq!(p.wanted_before("builder"), Some((version(1), None)));
             p.asks.insert("a".into(), ask(3, 1));
             p.wanted.insert("builder".into(), version(3));
             for id in order {
@@ -1013,6 +1164,29 @@ mod tests {
             }
             assert_eq!(p.wanted["builder"], version(1), "{order:?}");
         }
+    }
+
+    #[test]
+    fn an_earlier_roll_comes_back_at_its_own_place() {
+        let version = |n: u32| format!("{n:040}");
+        let mut p = plan();
+        p.seq = 5;
+        p.want("builder", &version(1));
+        let (wanted, roll) = p.wanted_before("builder").unwrap();
+        assert_eq!(roll, Some(5));
+        p.asks.insert(
+            "r".into(),
+            Roll {
+                version: version(2),
+                instead_of: Some(wanted),
+                instead_at: roll,
+                ..self::roll()
+            },
+        );
+        p.seq = 9;
+        p.want("builder", &version(2));
+        p.close("r", "late", "now");
+        assert_eq!(p.wanted_by("builder"), Some((version(1), Some(5))));
     }
 
     #[test]
@@ -1037,7 +1211,7 @@ mod tests {
         let mut p = plan();
         let fences = p.fences.as_mut().unwrap();
         fences.unlanded.insert("builder".into(), id(5));
-        p.fence_unlanded("builder", "v", &json!(["linux-x86_64"]));
+        p.fence_unlanded("builder", "v");
         let event = json!({"unit":"builder","version":"v","platform":"linux","arch":"x86_64"});
         assert!(p.late_build(&id(5), &event) && !p.late_build(&id(6), &event));
     }

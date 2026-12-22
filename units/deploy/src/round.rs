@@ -371,6 +371,11 @@ impl Deployer<'_, '_> {
             return Ok((record, Some(checked.proof)));
         }
         let build = self.proof.build(&p, op, &f.platform, &f.without).await?;
+        if op.unit == "release"
+            && let Some(ask) = f.request.as_ref().and_then(|id| p.asks.get(id))
+        {
+            self.proof.check_together(&ask.builds).await?;
+        }
         Ok((build.record, None))
     }
 
