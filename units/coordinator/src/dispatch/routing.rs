@@ -41,10 +41,9 @@ pub(super) struct Routing {
     blocked: Option<(Revision, Intent)>,
     #[serde(default)]
     pub(super) land: Option<landing::Land>,
-    // The newest status of an ask that is not the step's own, for when the
-    // step adopts that ask.
+    // What the lander said of each ask, for when the step adopts one.
     #[serde(default)]
-    pub(super) heard: Option<crate::lander::Answer>,
+    pub(super) heard: super::landing::Heard,
 }
 
 /// Routed in this order. A send-back goes before the reviews it retires.
@@ -646,15 +645,17 @@ impl Dispatch {
                 .filter(|_| sendback.is_none())
                 .filter_map(|carry| check(carry).ok())
                 .find(|facts| landing::reviewed(doc.as_ref(), facts, &tuning));
-            if let Some(facts) = reviewed {
-                evidence = signed.then_some(facts.evidence.max(c.ready_at));
-            } else if sendback.is_none()
+            let holds = reviewed.is_some();
+            evidence = reviewed
+                .filter(|_| signed)
+                .map(|facts| facts.evidence.max(c.ready_at));
+            if sendback.is_none()
                 && let Some(why) = j.row.routing.broken(visit.as_ref())
             {
-                // Another reviewer mends no chain of turns.
+                // No reviewer and no signoff mends a chain of turns.
                 let why = why.into();
                 review = Some(Intent::escalate(c, &rules, why, tuning.escalation_bytes));
-            } else if let Some(doc) = &doc {
+            } else if !holds && let Some(doc) = &doc {
                 review = match checked.map_err(Why::from).and_then(|facts| {
                     // What goes back asks for no further review.
                     if sendback.is_some() && !facts.conflict {

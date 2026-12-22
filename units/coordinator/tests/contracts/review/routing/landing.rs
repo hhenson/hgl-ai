@@ -640,32 +640,94 @@ async fn an_entry_that_replaced_ours_is_not_ended_by_the_old_ones_refusal() {
 
 #[tokio::test]
 async fn a_status_older_than_the_entrys_adoption_counts_at_once() {
-    let (mut p, unit, ctx, m) = setup_route(14, true, true).await;
+    for other in [false, true] {
+        let (mut p, unit, ctx, _a) = console_asked().await;
+        // The lander says that the reviewer's family wrote it.
+        let mut no = names(stands(42, MAIN, "missing"), "console-ask");
+        no.body["review"] = json!({"wrote":["independent"]});
+        give(&ctx, &no).await;
+        if other {
+            // It has something to say of an override and an old head, too.
+            give(&ctx, &names(status(43, MAIN), "override-ask")).await;
+            let mut old = names(status(44, MAIN), "old-ask");
+            old.env.about.as_mut().unwrap().head = Some(NEXT.into());
+            old.body["head"] = json!(NEXT);
+            give(&ctx, &old).await;
+        }
+        assert_eq!((asked(&p).len(), asks(&p).len()), (0, 1));
+        // The signoff lets the step stand in that entry. Nothing follows it.
+        give(&ctx, &arch(45, HEAD)).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (0, 2), "{other}");
+        let next = decisions(&p, "review").pop().unwrap();
+        assert_ne!(next.body["binding"]["model"], NEON, "{}", next.body);
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// A reviewed change that waits for its signoff. A console asked for it.
+async fn console_asked() -> (Player, UnitToml, Ctx, Answering) {
+    let (p, unit, ctx, m) = setup_route(14, true, true).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         for model in [SOL, CARBON, ASTRA] {
             r["models"][model]["family"] = json!("other");
         }
     })
     .await;
-    let _a = p.answer_requests(&unit).await;
+    let answering = p.answer_requests(&unit).await;
     give(&ctx, &m).await;
     give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
-    // A console asked. The lander says that the reviewer's family wrote it.
-    let mut theirs = m.clone();
+    let mut theirs = m;
     theirs.env.id = "console-ask".into();
     theirs.env.about = status(42, MAIN).env.about;
     theirs.env.about.as_mut().unwrap().issue = Some(12);
     queue(&p, Some(&theirs)).await;
-    let mut no = names(stands(42, MAIN, "missing"), "console-ask");
-    no.body["review"] = json!({"wrote":["independent"]});
-    give(&ctx, &no).await;
-    assert_eq!((asked(&p).len(), asks(&p).len()), (0, 1));
-    // The signoff lets the step stand in that entry, and nothing follows it.
-    give(&ctx, &arch(43, HEAD)).await;
-    assert_eq!((asked(&p).len(), asks(&p).len()), (0, 2));
-    let next = decisions(&p, "review").pop().unwrap();
-    assert_ne!(next.body["binding"]["model"], NEON, "{}", next.body);
-    keeps_contracts(&mut p, &unit);
+    (p, unit, ctx, answering)
+}
+
+#[tokio::test]
+async fn a_drop_of_the_entry_that_a_cut_step_saw_is_never_undone() {
+    let mut seen = 0;
+    for (point, own) in [
+        ("doc.coordinator.pool", true),
+        ("doc.coordinator.pool", false),
+        ("evt.coordinator.decision", true),
+    ] {
+        for after in 0.. {
+            let (mut p, unit, ctx, _a) = console_asked().await;
+            if !own {
+                // The console asked for another task's landing of this head.
+                let key = "doc.lander.queue.demo";
+                revise(&p, "lander", key, |q| q["asks"][0]["issue"] = json!(13)).await;
+            }
+            let signed = arch(45, HEAD);
+            p.hub.cut(point, after);
+            if lands().handle(&ctx, &signed).await == Handled::Done {
+                break;
+            }
+            let saw = !standing(&ctx).await["routing"]["land"].is_null();
+            // The drop leaves the queue before its event is out.
+            queue(&p, None).await;
+            give(&ctx, &signed).await;
+            if !saw {
+                continue;
+            }
+            seen += 1;
+            assert_eq!(asked(&p).len(), 0, "{point} {after} {own}");
+            if own {
+                let drop = names(dropped(46), "console-ask");
+                give(&ctx, &drop).await;
+                give(&ctx, &drop).await;
+                let parked = decisions(&p, "park");
+                let parked = parked
+                    .iter()
+                    .filter(|d| d.body["rule"] == "land-dropped")
+                    .count();
+                assert_eq!((asked(&p).len(), parked), (0, 1), "{point} {after}");
+            }
+            keeps_contracts(&mut p, &unit);
+        }
+    }
+    assert!(seen >= 3, "{seen}");
 }
 
 #[tokio::test]
@@ -759,6 +821,25 @@ async fn a_broken_chain_of_turns_goes_to_the_controller_not_to_a_reviewer() {
     let land = standing(&ctx).await["routing"]["land"].clone();
     assert_eq!(land["status"], json!([44, null]));
     assert_eq!((asked(&p).len(), decisions(&p, "escalate").len()), (1, 1));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_broken_chain_is_told_while_a_signoff_is_due() {
+    let (mut p, unit, ctx, _a) = console_asked().await;
+    give(&ctx, &arch(45, HEAD)).await;
+    // Another architect: the signoff counts no more.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["seat"][1]["name"] = json!("arch-2");
+    })
+    .await;
+    let mut no = names(stands(46, MAIN, "missing"), "console-ask");
+    no.body["review"] = json!({"breaks_at":NEXT});
+    give(&ctx, &no).await;
+    let said = decisions(&p, "escalate");
+    assert_eq!((asks(&p).len(), said.len()), (1, 1));
+    assert!(said[0].body["reason"].as_str().unwrap().contains(NEXT));
+    assert_eq!(decisions(&p, "signoff").len(), 2);
     keeps_contracts(&mut p, &unit);
 }
 
@@ -1020,6 +1101,15 @@ async fn a_gate_not_run_is_asked_again_only_on_the_watchers_report() {
         let steps = decisions(&p, "land");
         assert_eq!(steps[1].body["supersedes"], json!(steps[0].env.id));
         assert_eq!(asks(&p).len(), 1);
+        // That report renews no second ask. Only a new one does.
+        queue(&p, asked(&p).last()).await;
+        give(&ctx, &stall(46)).await;
+        queue(&p, None).await;
+        let again = re(&p, refusal(47, "build_not_run", "BLOCKED", false));
+        give(&ctx, &again).await;
+        assert_eq!(asked(&p).len(), 2, "refused first: {refused}");
+        give(&ctx, &stall(48)).await;
+        assert_eq!(asked(&p).len(), 3);
         keeps_contracts(&mut p, &unit);
     }
 }
