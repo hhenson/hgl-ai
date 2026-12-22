@@ -79,6 +79,11 @@ from earlier filters, and `opened_through`
 gives the delivered stream sequence. Earlier deliveries can still be renewed,
 settled or redelivered. Keep reading even while some are outstanding.
 
+A control seat reads its own notes and those of its topics through one durable:
+`Hub::control_inbox(durable, name)` is that inbox on `note.control.<name>`,
+`note.<name>` and `note.topic.<name>.*.*`, so a topic first named after the open
+is read too. Everything else is as for `note_inbox`.
+
 JetStream pulls one note on demand with no cap on outstanding acknowledgements.
 Index held notes by place and id. Keep `Delivery::into_acker()` to release the
 body and renew with `in_progress`. To read the body again, `nak` once when

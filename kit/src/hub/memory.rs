@@ -37,8 +37,9 @@ use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
     Seat, SendReceipt, StreamState, bucket_made_again, check_durable, check_event_filters,
-    check_inbox_filters, check_kv_key, check_message_stream, check_name, covers, event_step,
-    first_after, gap_before, is_host, is_token, matches, reply_kind, stream_and_subject, unit_of,
+    check_inbox_filters, check_kv_key, check_message_stream, check_name, control_inbox_filters,
+    covers, event_step, first_after, gap_before, is_host, is_token, matches, reply_kind,
+    stream_and_subject, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -736,7 +737,7 @@ impl MemoryHub {
                             // For who waits until a note is given ([`MemoryHub::given`]).
                             hub.bump();
                         }
-                        if inbox.is_some() && !filters.contains(&stored.subject) {
+                        if inbox.is_some() && !filters.iter().any(|f| matches(f, &stored.subject)) {
                             return Err(HubError::Invalid(
                                 "note delivered outside the seat's inbox subjects".into(),
                             ));
@@ -1135,6 +1136,31 @@ fn doc_of(w: &Write) -> Doc {
     }
 }
 
+impl MemoryClient {
+    /// The inbox `durable` on the note subjects `filters`.
+    fn inbox(&self, durable: &str, filters: Vec<String>) -> Result<NoteInbox> {
+        check_durable(durable)?;
+        for f in &filters {
+            self.check_read(f)?;
+        }
+        let name = format!("{}\0{durable}", self.identity);
+        let mut state = self.hub.lock();
+        let c = state.consumers.entry(name.clone()).or_default();
+        if c.note_filters.is_empty() {
+            c.note_filters.clone_from(&filters);
+        } else {
+            check_inbox_filters(durable, &c.note_filters, &filters)?;
+        }
+        let (opened_pending, opened_through) = (c.pending_notes.len(), c.note_through);
+        drop(state);
+        Ok(NoteInbox {
+            opened_pending,
+            opened_through,
+            deliveries: self.hub.deliveries(name, filters, Some(durable.to_owned())),
+        })
+    }
+}
+
 #[async_trait]
 impl Hub for MemoryClient {
     fn identity(&self) -> &str {
@@ -1338,26 +1364,11 @@ impl Hub for MemoryClient {
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
-        check_durable(durable)?;
-        let filters = seat.note_filters().map_err(HubError::Invalid)?;
-        for f in &filters {
-            self.check_read(f)?;
-        }
-        let name = format!("{}\0{durable}", self.identity);
-        let mut state = self.hub.lock();
-        let c = state.consumers.entry(name.clone()).or_default();
-        if c.note_filters.is_empty() {
-            c.note_filters.clone_from(&filters);
-        } else {
-            check_inbox_filters(durable, &c.note_filters, &filters)?;
-        }
-        let (opened_pending, opened_through) = (c.pending_notes.len(), c.note_through);
-        drop(state);
-        Ok(NoteInbox {
-            opened_pending,
-            opened_through,
-            deliveries: self.hub.deliveries(name, filters, Some(durable.to_owned())),
-        })
+        self.inbox(durable, seat.note_filters().map_err(HubError::Invalid)?)
+    }
+
+    async fn control_inbox(&self, durable: &str, name: &str) -> Result<NoteInbox> {
+        self.inbox(durable, control_inbox_filters(name)?)
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
