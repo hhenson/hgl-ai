@@ -305,3 +305,72 @@ async fn architect_bar_requires_both_signoff_and_clean_review() -> Result<()> {
     assert_eq!(review["stages"][0]["seq"], 6);
     Ok(())
 }
+
+#[tokio::test]
+async fn historical_owner_review_cannot_approve_a_bar_or_new_omission() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+
+    // The same v1 approval remains in EVT after dismissal or deletion (#2960).
+    let mut approval = Message::decode(
+        include_bytes!(
+            "../../../../contracts/forge/evt.forge.review.v1.examples/ok/owner-approval.json"
+        ),
+        Place::new("EVT", 10),
+    )
+    .unwrap();
+    approval.env.about = msg.env.about.clone();
+    assert_eq!(approval.body["owner"], true);
+    assert_eq!(approval.body["verdict"], "approved");
+    let mut unavailable = Message::decode(
+        include_bytes!(
+            "../../../../contracts/builder/evt.builder.not_run.v1.examples/ok/no-builder.json"
+        ),
+        Place::new("EVT", 11),
+    )
+    .unwrap();
+    unavailable.env.about = msg.env.about.clone();
+    unavailable.body["repo"] = json!("demo");
+    unavailable.body["unit"] = json!("demo");
+    unavailable.body["head"] = json!(r.staged.head);
+    assert_eq!(unavailable.body["not_run_cause"], "no-builder");
+    peers.events.extend([approval, unavailable]);
+
+    let file = peers.settings.path();
+    let settings = std::fs::read_to_string(file)?;
+    let bar = settings.replace("tier3_paths=[]", "tier3_paths=[]\nowner_bar=true");
+    for (config, reason) in [
+        (
+            bar.replace("owner_bar=true", "owner_bar=true\nbar='owner'"),
+            "current owner approval required",
+        ),
+        (bar, "missing architect signoff"),
+        (
+            settings.replace(
+                "verdicts=['linux-x86_64']",
+                "verdicts=['linux-x86_64','linux-arm64']\nleft_out=['linux-arm64']",
+            ),
+            "unproved platform omission for linux-arm64",
+        ),
+    ] {
+        std::fs::write(file, config)?;
+        let err = dispatch(&mut journal, &r, &peers, 11).await.unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(journal.record().is_none());
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    }
+
+    std::fs::write(file, format!("{settings}left_out=[]\n"))?;
+    dispatch(&mut journal, &r, &peers, 11).await?;
+    let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+    assert_eq!(review["stages"][0]["seq"], 6);
+    Ok(())
+}

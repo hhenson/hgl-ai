@@ -111,14 +111,18 @@ both refs before the next holder reconciles the missed push.
 
 - Accepted IDs accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
-- The dispatch tests use a single unit with explicit verdicts, exact heads,
-  current main and a required review. They refuse the owner approval bar
-  or omitted platforms. Simulated peers supply recipe revisions, work
-  selection and revocations pending the protected file change (#2645).
-  Service intake, land check,
-  status publication, the remaining prerequisites, overrides and end-to-end
-  landing and recovery on Forgejo and JetStream are outstanding.
-
+- A forge v1 review with `owner = true` identifies the reviewer. It cannot
+  show whether the approval was dismissed, superseded or deleted. Until
+  #2960 and the forge publisher (#2392) supply the current decision on this
+  PR and head, refuse `bar = "owner"` and the exception for a new omission
+  even when the builder reports `no-builder`.
+- Dispatch tests use one unit, explicit verdicts and a required review.
+  All platform omissions are refused pending checks of protected settings,
+  recipes on main and the staged merge, the release list and builder capability.
+  Simulated peers supply recipe revisions, work selection and revocations
+  pending the protected file change (#2645). Service intake, land check,
+  status publication, the remaining prerequisites, server overrides and
+  end-to-end landing and recovery on Forgejo and JetStream are outstanding.
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.

@@ -141,12 +141,16 @@ impl Gate<'_> {
 
         let row = &file["github"]["gate"][&ask.repo]["units"][self.unit];
         let platforms: Vec<String> = serde_json::from_value(row["verdicts"].clone())?;
+        // The row alone cannot prove a recipe omission. Even a no-builder
+        // report needs current owner approval for a new record (#2960).
+        if let Some(omissions) = row.get("left_out") {
+            let omitted: Vec<String> = serde_json::from_value(omissions.clone())?;
+            if let Some(platform) = omitted.first() {
+                anyhow::bail!("unproved platform omission for {platform}");
+            }
+        }
         ensure!(
-            !platforms.is_empty()
-                && platforms.len() == self.work.len()
-                && row
-                    .get("left_out")
-                    .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty)),
+            !platforms.is_empty() && platforms.len() == self.work.len(),
             "incomplete platform plan"
         );
         let at = |seq| {
@@ -187,7 +191,8 @@ impl Gate<'_> {
         match tier.bar {
             // The judgement above already requires the separate clean review.
             Some(crate::tier::Bar::Architect) => facts.require_signoff()?,
-            Some(crate::tier::Bar::Owner) => anyhow::bail!("owner approval required"),
+            // evt.forge.review.v1 cannot establish that an approval still stands (#2960).
+            Some(crate::tier::Bar::Owner) => anyhow::bail!("current owner approval required"),
             None => {}
         }
         require_clear_questions(hub, target).await?;
