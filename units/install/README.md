@@ -246,15 +246,15 @@ sha256 = "..."
 manifest = "/reviewed/lander/unit.toml"
 [program.lander.settings.forge]
 url = "https://forge.example/{repo}.git"
-credential = "~/secrets/lander.auth" # made here
+credential = "~/example/lander.auth" # made here
 
 [program.forge]                     # and [program.rules], ...
 path = "/reviewed/hgl-ai-forge"
 sha256 = "..."
 manifest = "/reviewed/forge/unit.toml"
 [program.forge.settings]
-secret_file = "~/secrets/hook.secret" # made here
-token_file = "~/secrets/forge.token"  # made here
+secret_file = "~/example/hook.secret" # made here
+token_file = "~/example/forge.token"  # made here
 # url, events, api_base, owner, repositories, ... as units/forge has them
 
 [receiver]
