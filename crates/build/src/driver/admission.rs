@@ -1120,9 +1120,17 @@ impl Host {
         assert!(!state.queue.is_empty(), "build never queued for admission");
     }
 
-    pub(super) fn record(&self, repo: &str, id: &str, step: &hgl_ai_proto::build::StepSummary) {
+    pub(super) fn record(
+        &self,
+        repo: &str,
+        id: &str,
+        attempt: Option<u32>,
+        step: &hgl_ai_proto::build::StepSummary,
+    ) {
         let mut state = self.state.lock().unwrap();
-        if state.peaks.record(repo, id, chrono::Utc::now(), step)
+        if state
+            .peaks
+            .record(repo, id, attempt, chrono::Utc::now(), step)
             && let Some(l) = &self.ledger
             && let Err(e) = l.gate().and_then(|_gate| state.peaks.publish())
         {
@@ -2351,7 +2359,7 @@ mod tests {
         let mut passed =
             hgl_ai_proto::build::StepSummary::new("compile", hgl_ai_proto::build::StepStatus::Pass);
         passed.peak_bytes = Some(20 << 30);
-        host.record("demo", "20261222-100000-aaaaaa", &passed);
+        host.record("demo", "20261222-100000-aaaaaa", None, &passed);
         let large = a.admit(1, "demo", &step, 2).unwrap().unwrap();
         assert_eq!(host.state.lock().unwrap().reserved, 22 << 30);
         assert!(b.take(11 << 30, false).is_none());
@@ -2630,7 +2638,7 @@ mod tests {
         let mut done =
             hgl_ai_proto::build::StepSummary::new("compile", hgl_ai_proto::build::StepStatus::Pass);
         done.peak_bytes = Some(20 << 30);
-        outgoing.record("demo", "20261222-084810-e20dc0", &done);
+        outgoing.record("demo", "20261222-084810-e20dc0", None, &done);
         assert!(asks().starts_with(&format!("requests {} bytes", 22u64 << 30)));
     }
 
@@ -4813,7 +4821,7 @@ mod tests {
         let mut pass =
             hgl_ai_proto::build::StepSummary::new("compile", hgl_ai_proto::build::StepStatus::Pass);
         pass.peak_bytes = Some(23 << 29);
-        host.record("demo", "20261222-100000-aaaaaa", &pass);
+        host.record("demo", "20261222-100000-aaaaaa", None, &pass);
         let _permit = c.admit(0, "demo", &compile, 1).unwrap().unwrap();
         assert_eq!(host.state.lock().unwrap().reserved, 12 << 30);
     }

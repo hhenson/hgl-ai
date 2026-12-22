@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 /// The runs kept, and the most `step_peak_runs` can count.
 const HISTORY: usize = 50;
 
-/// When a run's measurement completed, and its peak. The time is a UTC stamp that sorts
-/// by time: to the nanosecond for a pass seen by a running builder, to the second for
-/// one loaded from its build's saved summary, which sorts after that second's passes.
-/// The latter is the end of the whole build, so a pass's own time always replaces it.
-type Measured = (String, u64);
+/// The attempt that measured a run, when that completed, and the run's peak. The time is
+/// a UTC stamp that sorts by time: to the nanosecond for a pass seen by a running
+/// builder, to the second for one loaded from its build's saved summary, which sorts
+/// after that second's passes. The latter is the end of the whole build, so the pass's
+/// own time in the same attempt always replaces it.
+type Measured = (u32, String, u64);
 
 /// Peaks by repository, step and build id. The id only recognises a run already
 /// known: it holds the time of submission, and a long run ends after later short
@@ -37,6 +38,11 @@ fn completed(at: DateTime<Utc>) -> String {
     at.format("%Y%m%dT%H%M%S%.9fZ").to_string()
 }
 
+/// Builds saved before attempts were numbered ran once.
+fn numbered(attempt: Option<u32>) -> u32 {
+    attempt.unwrap_or(1)
+}
+
 fn measured(step: &StepSummary) -> Option<u64> {
     step.peak_bytes
         .filter(|n| *n > 0 && step.status == StepStatus::Pass)
@@ -56,7 +62,8 @@ impl Peaks {
                 for step in s.steps {
                     if let Some(peak) = measured(&step) {
                         let ended = s.ended_at.clone().unwrap_or_default();
-                        peaks.add(&s.repo, &step.name, &id, (ended, peak));
+                        let run = (numbered(s.attempt), ended, peak);
+                        peaks.add(&s.repo, &step.name, &id, run);
                     }
                 }
             }
@@ -71,20 +78,20 @@ impl Peaks {
         self.refresh();
     }
 
-    /// An interrupted build runs again under its id: the run keeps its later
-    /// completion, by its own time where one is known, and its higher peak, so the
-    /// order of merges never matters.
-    fn add(&mut self, repo: &str, step: &str, id: &str, (ended, peak): Measured) {
+    /// An interrupted build runs again under its id: the run keeps the completion of its
+    /// last attempt, by the pass's own time where one is known, and its higher peak, so
+    /// the order of merges never matters.
+    fn add(&mut self, repo: &str, step: &str, id: &str, (attempt, ended, peak): Measured) {
         let steps = self.saved.entry(repo.into()).or_default();
         let recent = steps.entry(step.into()).or_default();
         let known = recent.entry(id.into()).or_default();
         let own = |stamp: &str| stamp.contains('.');
-        if (own(&ended), &ended) > (own(&known.0), &known.0) {
-            known.0 = ended;
+        if (attempt, own(&ended), &ended) > (known.0, own(&known.1), &known.1) {
+            (known.0, known.1) = (attempt, ended);
         }
-        known.1 = known.1.max(peak);
+        known.2 = known.2.max(peak);
         if recent.len() > HISTORY {
-            let oldest = recent.iter().min_by_key(|(id, (ended, _))| (ended, *id));
+            let oldest = recent.iter().min_by_key(|(id, (_, ended, _))| (ended, *id));
             let oldest = oldest.map(|(id, _)| id.clone()).expect("not empty");
             recent.remove(&oldest);
         }
@@ -123,7 +130,7 @@ impl Peaks {
             Ok(saved) => {
                 for (repo, steps) in saved {
                     for (step, recent) in steps {
-                        for (id, run) in recent.into_iter().filter(|(_, run)| run.1 > 0) {
+                        for (id, run) in recent.into_iter().filter(|(_, run)| run.2 > 0) {
                             self.add(&repo, &step, &id, run);
                         }
                     }
@@ -139,12 +146,14 @@ impl Peaks {
         &mut self,
         repo: &str,
         id: &str,
+        attempt: Option<u32>,
         ended: DateTime<Utc>,
         step: &StepSummary,
     ) -> bool {
         let peak = measured(step);
         if let Some(peak) = peak {
-            self.add(repo, &step.name, id, (completed(ended), peak));
+            let run = (numbered(attempt), completed(ended), peak);
+            self.add(repo, &step.name, id, run);
         }
         peak.is_some()
     }
@@ -162,7 +171,7 @@ impl Peaks {
 
     pub fn expected(&self, repo: &str, step: &str, figures: &Figures) -> Option<u64> {
         let recent = self.saved.get(repo)?.get(step)?;
-        let mut runs: Vec<_> = recent.iter().map(|(id, run)| (&run.0, id, run.1)).collect();
+        let mut runs: Vec<_> = recent.iter().map(|(id, run)| (&run.1, id, run.2)).collect();
         runs.sort_unstable_by(|a, b| b.cmp(a));
         let newest = runs.iter().take(figures.step_peak_runs as usize);
         let peak = newest.map(|(.., peak)| *peak).max()?;
@@ -233,17 +242,17 @@ mod tests {
         let mut step = StepSummary::new("test", StepStatus::Pass);
         for (i, bytes) in [90, 10, 11, 12, 13, 14, 15, 16, 17, 18].iter().enumerate() {
             step.peak_bytes = Some(*bytes);
-            assert!(peaks.record("demo", &format!("run-{i:02}"), stamp(i), &step));
+            assert!(peaks.record("demo", &format!("run-{i:02}"), None, stamp(i), &step));
         }
         step.status = StepStatus::Fail;
         step.peak_bytes = Some(500);
-        assert!(!peaks.record("demo", "run-10", stamp(10), &step));
+        assert!(!peaks.record("demo", "run-10", None, stamp(10), &step));
         assert_eq!(peaks.expected("demo", "test", &margin(10)), Some(99));
         assert_eq!(peaks.expected("other", "test", &margin(10)), None);
         assert_eq!(peaks.expected("demo", "fmt", &margin(10)), None);
         step.status = StepStatus::Pass;
         step.peak_bytes = Some(20);
-        peaks.record("demo", "run-11", stamp(11), &step);
+        peaks.record("demo", "run-11", None, stamp(11), &step);
         assert_eq!(peaks.expected("demo", "test", &margin(25)), Some(25));
     }
 
@@ -261,7 +270,7 @@ mod tests {
         let mut pass = |id: usize, ended, bytes| {
             let mut step = StepSummary::new("test", StepStatus::Pass);
             step.peak_bytes = Some(bytes);
-            assert!(peaks.record("demo", &format!("run-{id:02}"), stamp(ended), &step));
+            assert!(peaks.record("demo", &format!("run-{id:02}"), None, stamp(ended), &step));
             peaks.publish().unwrap();
             peer.refresh();
             let asks = |p: &Peaks| p.expected("demo", "test", &margin(0));
@@ -298,7 +307,7 @@ mod tests {
         let pass = |peaks: &mut Peaks, id: usize, at, bytes| {
             let mut step = StepSummary::new("test", StepStatus::Pass);
             step.peak_bytes = Some(bytes);
-            assert!(peaks.record("demo", &format!("run-{id:02}"), millis(at), &step));
+            assert!(peaks.record("demo", &format!("run-{id:02}"), None, millis(at), &step));
             peaks.publish().unwrap();
         };
         pass(&mut peer, 1, 100, 2);
@@ -330,7 +339,7 @@ mod tests {
         let pass = |peaks: &mut Peaks, n: usize, at, bytes| {
             let mut step = StepSummary::new("test", StepStatus::Pass);
             step.peak_bytes = Some(bytes);
-            assert!(peaks.record("demo", &id(n), millis(at), &step));
+            assert!(peaks.record("demo", &id(n), None, millis(at), &step));
             peaks.publish().unwrap();
         };
         let mut live = start();
@@ -347,9 +356,9 @@ mod tests {
             .unwrap();
             crate::store::write_builder_final(&logs.join(&run.id), &run, 1).unwrap();
             let loaded = Peaks::load(&logs);
-            assert_eq!(loaded.saved["demo"]["test"][&run.id].0, ended);
+            assert_eq!(loaded.saved["demo"]["test"][&run.id].1, ended);
             assert_eq!(
-                start().saved["demo"]["test"][&run.id].0,
+                start().saved["demo"]["test"][&run.id].1,
                 completed(millis(100))
             );
         }
@@ -369,6 +378,61 @@ mod tests {
         }
     }
 
+    /// r18 on #3152: a retry's peak was only in its saved summary, its publish having
+    /// failed, and a restart gave it the time of the interrupted attempt in the shared
+    /// file, so ten small passes between the two pushed it out of the window.
+    #[test]
+    fn a_saved_retry_never_takes_the_time_of_its_interrupted_attempt() {
+        // The retry ends well after the interrupted attempt, or within its second.
+        for (between, ended) in [(1000, "20261201T100030Z"), (10, "20261201T100000Z")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (logs, file) = (dir.path().join("logs"), dir.path().join(".peaks"));
+            let start = || {
+                let mut peaks = Peaks::load(&logs);
+                peaks.share(file.clone());
+                peaks
+            };
+            let id = |n: usize| format!("20261201-0900{n:02}-aaaaaa");
+            let pass = |peaks: &mut Peaks, n: usize, at, bytes| {
+                let mut step = StepSummary::new("test", StepStatus::Pass);
+                step.peak_bytes = Some(bytes);
+                assert!(peaks.record("demo", &id(n), Some(1), millis(at), &step));
+                peaks.publish().unwrap();
+            };
+            let mut live = start();
+            pass(&mut live, 0, 100, 2);
+            for n in 1..=10 {
+                pass(&mut live, n, 100 + n * between, 2);
+            }
+            let run: hgl_ai_proto::build::Summary = serde_json::from_value(serde_json::json!({
+                "v":1, "id":id(0), "host":"h", "repo":"demo", "platform":"linux",
+                "executor":"local", "status":"pass", "started_at":ended, "attempt":2,
+                "ended_at":ended, "log_dir":"", "builder_job":true,
+                "steps":[{"name":"test","status":"pass","selection":"full","peak_bytes":22}]
+            }))
+            .unwrap();
+            crate::store::write_builder_final(&logs.join(&run.id), &run, 1).unwrap();
+            let retried = (2, ended.to_string(), 22);
+            let mut incoming = start();
+            assert_eq!(incoming.saved["demo"]["test"][&run.id], retried);
+            // Its next pass gives the live builder, which knows only the interrupted
+            // attempt, the retry's time too.
+            for n in 11..=19 {
+                pass(&mut incoming, n, 30_000 + n * 1000, 2);
+                live.refresh();
+                for peaks in [&live, &incoming, &start()] {
+                    assert_eq!(peaks.expected("demo", "test", &margin(0)), Some(22), "{n}");
+                    assert_eq!(peaks.saved["demo"]["test"][&run.id], retried);
+                }
+            }
+            pass(&mut incoming, 20, 50_000, 2);
+            live.refresh();
+            for peaks in [&live, &incoming, &start()] {
+                assert_eq!(peaks.expected("demo", "test", &margin(0)), Some(2));
+            }
+        }
+    }
+
     /// r5 on #3152: an interrupted build ran again under its id, and the first
     /// attempt's peak came back from the shared file over the retry's.
     #[test]
@@ -381,18 +445,19 @@ mod tests {
                 peaks
             };
             let (mut peaks, mut peer) = (open(), open());
-            let pass = |peaks: &mut Peaks, id: &str, name: &str, ended, bytes| {
+            let pass = |peaks: &mut Peaks, id: &str, attempt, name: &str, ended, bytes| {
                 let mut step = StepSummary::new(name, StepStatus::Pass);
                 step.peak_bytes = Some(bytes);
-                assert!(peaks.record("demo", id, stamp(ended), &step));
+                assert!(peaks.record("demo", id, Some(attempt), stamp(ended), &step));
                 peaks.publish().unwrap();
             };
-            pass(&mut peaks, "run-1", "test", 1, first);
+            pass(&mut peaks, "run-1", 1, "test", 1, first);
             // The peer rewrites the file while the retry runs.
-            pass(&mut peer, "run-2", "fmt", 2, 1);
-            pass(&mut peaks, "run-1", "test", 3, retry);
+            pass(&mut peer, "run-2", 1, "fmt", 2, 1);
+            pass(&mut peaks, "run-1", 2, "test", 3, retry);
             assert_eq!(open().expected("demo", "test", &margin(0)), Some(22));
-            assert_eq!(peaks.saved["demo"]["test"]["run-1"].0, completed(stamp(3)));
+            let run = &peaks.saved["demo"]["test"]["run-1"];
+            assert_eq!(run, &(2, completed(stamp(3)), 22));
         }
     }
 
@@ -411,14 +476,14 @@ mod tests {
         step.peak_bytes = Some(22);
         let mut peer = Peaks::default();
         peer.share(file.clone());
-        peer.record("demo", "run-1", stamp(1), &step);
+        peer.record("demo", "run-1", None, stamp(1), &step);
         peer.publish().unwrap();
         mode(0);
         let mut peaks = Peaks::default();
         peaks.share(file.clone());
         step.name = "test".into();
         step.peak_bytes = Some(7);
-        peaks.record("demo", "run-2", stamp(2), &step);
+        peaks.record("demo", "run-2", None, stamp(2), &step);
         // Root reads it all the same.
         if std::fs::read(&file).is_err() {
             assert!(peaks.publish().is_err());
@@ -449,7 +514,7 @@ mod tests {
         let pass = |peaks: &mut Peaks, id: &str, name: &str, bytes| {
             let mut step = StepSummary::new(name, StepStatus::Pass);
             step.peak_bytes = Some(bytes);
-            assert!(peaks.record("demo", id, stamp(1), &step));
+            assert!(peaks.record("demo", id, None, stamp(1), &step));
             peaks.publish().unwrap();
         };
         pass(&mut old, "run-1", "compiler", 22);

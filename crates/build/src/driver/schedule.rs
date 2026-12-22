@@ -399,9 +399,10 @@ impl<'a> Schedule<'a> {
     fn finished(&mut self, index: usize, done: Completion, ctx: &StepContext<'_>, cancel: &Cancel) {
         let opts = ctx.opts;
         if let Some(policy) = &opts.admission {
+            let run = &self.summary;
             policy
                 .host
-                .record(&ctx.recipe.repo, &self.summary.id, &done.summary);
+                .record(&ctx.recipe.repo, &run.id, run.attempt, &done.summary);
         }
         let stop = done.stop_reason(opts);
         let mut st = done.summary;
