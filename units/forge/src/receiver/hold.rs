@@ -6,7 +6,7 @@
 //! push is gone: Git can then commit nothing more. Nothing else makes it let go,
 //! not even a restart of the forge. It never ends a push itself, because Git
 //! moves main and the mark one after the other.
-use super::{Config, Land, Place, Update, facts, record::Record, wait, within};
+use super::{Config, Land, Place, Update, facts, hub, record::Record, wait, within};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -257,19 +257,36 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let cfg = &ask.cfg;
     let limit = wait(&cfg.answer_wait)?;
     let push = pidfd(place.push)?;
+    let hub_wait = wait(&cfg.hub_wait)?;
+    let runtime = hub::runtime()?;
+    // Connect first: an absent hub then costs the forge no waiting.
+    let reader = match &land.rules {
+        Some(_) => Some(hub::within(&runtime, hub_wait, hub::Reader::open(cfg))?),
+        None => None,
+    };
     // Every write of the forge waits from here: rebinding, dismissal, labels.
     let mut db = facts::Database::open(cfg, "BEGIN IMMEDIATE")?;
     let at = facts::bind(&mut db, cfg, &ask.dir, ask.repo, land.pr)?;
     let source = SourceLock::take(cfg, &at, &land.head)?;
-    at.source(&mut db, ask.repo, land.pr, &land.issues)?
+    at.source(&mut db, ask.repo, land.pr, land.issues())?
         .require(land)?;
+    let record = || Record::open(place, ask.repo);
+    // Any wait for the record's lock comes before the hub is read.
+    let mut own = record()?;
+    // The hub shares no transaction with Git, so it is read last. A write that
+    // it stored before this read refuses the attempt; a later one follows it.
+    if let (Some(rules), Some(reader)) = (&land.rules, reader) {
+        rules.settings_unchanged(cfg)?;
+        hub::within(&runtime, hub_wait, reader.unchanged(&rules.hub))?;
+    }
+    drop(runtime);
     let (_dir, path) = socket(place)?;
     // Left by a holder that was killed. The number is free, so its push ended.
     let _ = std::fs::remove_file(&path);
     let line = UnixListener::bind(&path)?;
     std::fs::write(answer_wait(place), &cfg.answer_wait)?;
-    let record = || Record::open(place, ask.repo);
-    record()?.prepare(&cfg.main(), &ask.all)?;
+    own.prepare(&cfg.main(), &ask.all)?;
+    drop(own);
     // Git goes on only if its hook reads this. An error here still refuses.
     let mut out = std::io::stdout();
     if let Err(err) = writeln!(out, "{HELD}").and_then(|()| out.flush()) {
