@@ -131,13 +131,11 @@ impl Capacity {
         })
     }
 
-    /// The pool pays what a step holds. MemAvailable already excludes that,
-    /// unless the step has no reading. [`Growth`] is paid once for all steps.
+    /// The pool pays what a step holds, MemAvailable the part its sample may
+    /// have missed. [`Growth`] is paid once for all steps.
     pub fn deduct(&mut self, pool: &mut u64, hold: Hold, jobs: usize) {
         *pool = pool.saturating_sub(hold.charged);
-        if hold.resident.is_none() {
-            self.bytes = self.bytes.saturating_sub(hold.charged);
-        }
+        self.bytes = self.bytes.saturating_sub(hold.unsampled);
         self.cores = self.cores.saturating_sub(jobs);
     }
 
@@ -173,8 +171,11 @@ pub(super) struct Hold {
     pub resident: Option<u64>,
     /// Growth the pool still expects.
     pub growth: u64,
-    /// Growth MemAvailable still expects: it counted only the smaller read.
+    /// Growth MemAvailable still expects.
     pub regrowth: u64,
+    /// Charged whole against MemAvailable, which counted only the smaller read:
+    /// the difference between the reads, or `charged` without both.
+    pub unsampled: u64,
     /// The larger read that succeeded, 0 without one: the most it is known to
     /// hold, kept as its peak even when the other read failed.
     pub seen: u64,
@@ -184,8 +185,10 @@ impl Hold {
     pub fn new(reserved: u64, reached: u64, before: Option<u64>, after: Option<u64>) -> Self {
         let seen = before.max(after).unwrap_or(0);
         let Some((before, after)) = before.zip(after) else {
+            let charged = reserved.max(reached).max(seen);
             return Self {
-                charged: reserved.max(reached).max(seen),
+                charged,
+                unsampled: charged,
                 seen,
                 ..Self::default()
             };
@@ -195,7 +198,8 @@ impl Hold {
             charged: resident,
             resident: Some(resident),
             growth: reserved.saturating_sub(reached.max(resident)),
-            regrowth: reserved.max(resident) - before.min(after),
+            regrowth: reserved.saturating_sub(resident),
+            unsampled: resident - before.min(after),
             seen,
         }
     }
@@ -338,26 +342,26 @@ mod tests {
     fn a_step_holds_its_residency_and_expects_the_rest_of_its_reservation() {
         let parts = |reserved, reached, before, after| {
             let h = Hold::new(reserved, reached, before, after);
-            (h.charged, h.resident, h.growth, h.regrowth)
+            (h.charged, h.resident, h.growth, h.regrowth, h.unsampled)
         };
         // Not started, or no slice: the whole reservation.
-        assert_eq!(parts(12, 0, None, None), (12, None, 0, 0));
-        // Rising: MemAvailable counted only the smaller read.
-        assert_eq!(parts(12, 3, Some(4), Some(5)), (5, Some(5), 7, 8));
+        assert_eq!(parts(12, 0, None, None), (12, None, 0, 0, 12));
+        // Rising: MemAvailable counted only the smaller read, and pays the rest.
+        assert_eq!(parts(12, 3, Some(4), Some(5)), (5, Some(5), 7, 7, 1));
         // It reached 11 of its 12 and fell back to 3: the pool expects 1 more,
         // MemAvailable still regrowth to the grant.
-        assert_eq!(parts(12, 11, Some(3), Some(3)), (3, Some(3), 1, 9));
+        assert_eq!(parts(12, 11, Some(3), Some(3)), (3, Some(3), 1, 9, 0));
         // Above its reservation: what it holds, and no growth.
-        assert_eq!(parts(12, 13, Some(14), Some(14)), (14, Some(14), 0, 0));
+        assert_eq!(parts(12, 13, Some(14), Some(14)), (14, Some(14), 0, 0, 0));
         // A read that moved across the sample: MemAvailable pays the difference.
-        assert_eq!(parts(12, 12, Some(2), Some(5)), (5, Some(5), 0, 10));
+        assert_eq!(parts(12, 12, Some(2), Some(5)), (5, Some(5), 0, 7, 3));
         // A failed read after a good one: no RSS credit and no peak discount,
         // and at least the most it was seen to hold, the good half included.
-        assert_eq!(parts(12, 11, Some(3), None), (12, None, 0, 0));
-        assert_eq!(parts(12, 11, None, Some(3)), (12, None, 0, 0));
-        assert_eq!(parts(12, 14, None, None), (14, None, 0, 0));
-        assert_eq!(parts(12, 11, Some(16), None), (16, None, 0, 0));
-        assert_eq!(parts(12, 11, None, Some(16)), (16, None, 0, 0));
+        assert_eq!(parts(12, 11, Some(3), None), (12, None, 0, 0, 12));
+        assert_eq!(parts(12, 11, None, Some(3)), (12, None, 0, 0, 12));
+        assert_eq!(parts(12, 14, None, None), (14, None, 0, 0, 14));
+        assert_eq!(parts(12, 11, Some(16), None), (16, None, 0, 0, 16));
+        assert_eq!(parts(12, 11, None, Some(16)), (16, None, 0, 0, 16));
         assert_eq!(Hold::new(12, 11, None, Some(16)).seen, 16);
     }
 

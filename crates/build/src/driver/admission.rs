@@ -586,7 +586,7 @@ impl Host {
     pub(crate) fn mode(&self) -> String {
         if self.allows_slices {
             return format!(
-                "parallel steps (step slices; {}% of remaining growth held back)",
+                "parallel steps (step slices; {}% of remaining growth held back, at least the largest step's)",
                 self.growth_percent
             );
         }
@@ -2381,7 +2381,9 @@ mod tests {
             let host = Host::native(false, 1, &cfg, dir.path(), dir.path()).unwrap();
             assert_eq!(host.growth_percent, percent);
             if host.allows_slices {
-                assert!(host.mode().contains(&format!("{percent}% of remaining")));
+                assert!(host.mode().contains(&format!(
+                    "{percent}% of remaining growth held back, at least the largest step's"
+                )));
             }
         }
     }
@@ -3560,6 +3562,50 @@ mod tests {
             assert!(c.take(3, false).is_none());
             RSS.store(0, Ordering::SeqCst);
             assert!(c.take(2, false).is_some());
+        }
+    }
+
+    /// r15 on #3069: what rose since the sample is held, not only expected, so
+    /// the share must not discount it.
+    #[test]
+    fn several_steps_growing_during_memavailable_pay_the_rise_whole() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static RSS: AtomicU64 = AtomicU64::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let pool = || {
+            let mut h = Host::with_ledger(
+                100,
+                || {
+                    RSS.store(5, Ordering::SeqCst);
+                    Ok(Capacity {
+                        idle_measured: true,
+                        since: None,
+                        bytes: 40,
+                        cores: 32,
+                    })
+                },
+                true,
+                Some(Ledger::open(dir.path()).unwrap()),
+            );
+            Arc::get_mut(&mut h).unwrap().rss = |_| Some(RSS.load(Ordering::SeqCst));
+            h
+        };
+        let (a, b) = (pool(), pool());
+        let owner = a.build().client(|| {});
+        let steps: Vec<_> = (0..4).map(|_| owner.take(10, false).unwrap()).collect();
+        for (n, step) in steps.iter().enumerate() {
+            step.registration()
+                .record_start(Some(format!("rising-{n}")), Duration::ZERO);
+        }
+        for h in [&a, &b] {
+            let c = h.build().client(|| {});
+            // Four rose by 5 since the sample: 20 whole, and 5 of the 20 left.
+            RSS.store(0, Ordering::SeqCst);
+            assert!(c.take(16, false).is_none());
+            let view = c.blocked().unwrap().view.unwrap();
+            assert_eq!((view.charged, view.available), (25, 15));
+            RSS.store(0, Ordering::SeqCst);
+            assert!(c.take(15, false).is_some());
         }
     }
 

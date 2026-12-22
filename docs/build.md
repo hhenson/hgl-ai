@@ -770,7 +770,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     while a competing grant runs or a retry relaunches. On Linux the pool and
     `MemAvailable` each hold back `step_growth_percent` (0 to 100, default 25,
     rounded up) of that growth summed over the running steps, and at least the
-    largest growth of one step (hgl-ai#3066). Peaks are short and rarely
+    largest growth of one step (hgl-ai#3066). An RSS rise seen since the
+    `MemAvailable` sample is already in use and counts whole. Peaks are short and rarely
     coincide: on a full builder the steps together grew by 8% of the sum at the
     median and 21% at p90. 100 holds all of it, 0 only the largest. The builder
     logs the value at startup and `builder list` shows it. A changed value applies at the next builder
