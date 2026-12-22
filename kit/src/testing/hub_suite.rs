@@ -1252,6 +1252,8 @@ pub async fn reads_events_to_a_fixed_place(f: &dyn Fixture) {
         (&gap(0), &gap(2), &gap(4)),
         "{read:?}"
     );
+    // One done stays done once its record is gone.
+    assert!(hub.settled("bounds", "held", &sent[0]).await.unwrap());
     // One gap for a whole range, and the upper place kept where all of it is gone.
     for i in [1, 3] {
         f.remove(&sent[i]).await;
