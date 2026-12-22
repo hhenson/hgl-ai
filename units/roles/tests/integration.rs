@@ -14,6 +14,7 @@ hgl_ai_kit::command_player_test!();
 mod close;
 mod conflict;
 mod ended;
+mod prepared;
 mod review;
 
 fn roots() -> [PathBuf; 1] {
@@ -193,6 +194,9 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HGL_AI_HUB_CREDENTIAL", "must-not-be-inherited")
+            // Never the endpoint of a bridge whose turn runs these tests.
+            .env_remove("HGL_AI_NOTE_ENDPOINT")
+            .env_remove("HGL_AI_NOTE_TOKEN")
             .env(
                 "PATH",
                 format!(
@@ -205,6 +209,10 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
     }
     fn turn(&self, req: &Value) -> Value {
         let output = self.command(req).output().unwrap();
+        self.checked(req, &["--request", "request", "--json"], output)
+    }
+    /// The result of a finished command, checked with its messages.
+    fn checked(&self, req: &Value, args: &[&str], output: std::process::Output) -> Value {
         assert!(output.status.success(), "{output:?}");
         let mut lines = String::from_utf8(output.stdout)
             .unwrap()
@@ -212,8 +220,7 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
             .map(|s| serde_json::from_str::<Value>(s).unwrap())
             .collect::<Vec<_>>();
         let result = lines.pop().unwrap();
-        let mut record =
-            json!({"args":["--request","request","--json"],"request":req,"result":result,"exit":0});
+        let mut record = json!({"args":args,"request":req,"result":result,"exit":0});
         if !lines.is_empty() {
             record["control"] = json!({"out":lines,"in":[]});
         }
@@ -532,6 +539,10 @@ impl Fixture {
     /// Kill the role of `j` while its run goes on, and leave that run a last edit to make
     /// when it is told to end.
     fn orphan(&self, j: &Value) {
+        self.orphaned(self.command(j));
+    }
+
+    fn orphaned(&self, mut role: Command) {
         for name in ["started", "never"] {
             self.fifo(name);
         }
@@ -542,8 +553,7 @@ exec 2>/dev/null
 echo up >started
 cat never || :"#,
         );
-        let mut role = self
-            .command(j)
+        let mut role = role
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

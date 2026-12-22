@@ -240,9 +240,8 @@ fn context(j: &Job, s: &mut String) {
     }
     if j.resume().is_none() {
         let _ = writeln!(s, "Task thread\n{}", j.thread.as_ref().unwrap()["text"]);
-    }
-    if let Some(history) = &j.history {
-        for note in history {
+        // A saved session has read both.
+        for note in j.history.iter().flatten() {
             let _ = writeln!(s, "Earlier note\n{note}");
         }
     }
@@ -338,9 +337,9 @@ mod tests {
             assert!(s.contains(part), "{part}: {s}");
         }
         v["binding"]["session"] = "resume".into();
-        v.as_object_mut().unwrap().remove("history");
         let s = render(&v);
         assert!(s.contains("Flag added.") && !s.contains("Drain flag"));
+        assert!(!s.contains("Earlier note"));
     }
     #[test]
     fn assign_sets_the_class_and_a_sendback_only_moves_it_up() {

@@ -125,6 +125,9 @@ impl Git {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
+            // The bridge's own endpoint is for the role alone.
+            .env_remove(crate::endpoint::ENDPOINT_ENV)
+            .env_remove(crate::endpoint::TOKEN_ENV)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .envs(env.iter().map(|(k, v)| (k, v)))
             .env("GIT_TERMINAL_PROMPT", "0")

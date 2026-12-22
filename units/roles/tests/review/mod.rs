@@ -1,5 +1,5 @@
 use super::*;
-mod signoff;
+pub mod signoff;
 
 impl Fixture {
     pub fn reviewer() -> Self {
@@ -43,7 +43,7 @@ exec run/program "$@"
         f
     }
 
-    fn change(&self, text: &str) {
+    pub fn change(&self, text: &str) {
         fs::write(self.src.join("file"), text).unwrap();
         self.git.run(&self.src, ["add", "file"]).unwrap();
         self.git.run(&self.src, ["commit", "-qm", text]).unwrap();

@@ -28,6 +28,7 @@ in force, and the message of what a wait ended names the value.
 | `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge |
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
+| `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -48,6 +49,42 @@ way, such as a build, does not change how the turn ended.
 Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.
+
+## Prepared turns
+
+With `--prepared-v1` a turn asks the bridge before it acts (#2965). It sends
+one `cmd.bridge.prepared.v1` line to the bridge's private endpoint and waits
+up to `bridge_answer`. The flag needs a bound worker and that endpoint, or
+the command fails before any effect. The run and the Git commands never get
+the bridge's endpoint or token. Without the flag nothing is asked.
+
+| Turn | `writes` | `start_head` | `session` |
+| --- | --- | --- | --- |
+| implementor | true | the locked HEAD after any recovery | `new` or `resume` |
+| review, sign-off | false | the head reviewed | `new` in a first round, else as saved |
+| Ready pass | false | the head checked | `none` |
+| close | false | null | `none` |
+
+Only an `accepted` that repeats the request lets the turn go on. Then come
+the merge of `main`, the launch and the round end. A close sends its lines
+and removes the place only then. `refused` proves that the bridge kept
+nothing. Any other reply, or none, is unknown. Both give `prep-failed` with
+no message and no round end of the turn's own. A recovery that ran first is
+still returned. An end from the controller does not cut the exchange short.
+An accepted writer that was ended launches nothing and makes its round end.
+
+The recovery of an owed round end comes first and is not asked for. Its
+first commit is its checkpoint: a later turn pushes that commit and never
+adds to it, and what else the tree holds is the next writer's. A checkout
+that is not at the checkpoint starts no writer. The preparation carries the
+checkpoint with the handoff of the turn that owed it. A round end alone, or
+one with no checkpoint, asks nothing.
+
+The journal names the writer before the request goes out. After an unknown
+answer the next request decides: a debt with another ID than the recovered
+one is that writer's, and otherwise the bridge kept nothing of it.
+
+## Checkout and merges
 
 The model has no Git: the checkout's Git directory is in the shared clone,
 which cap does not grant. For a conflict that a `note.sendback` names in

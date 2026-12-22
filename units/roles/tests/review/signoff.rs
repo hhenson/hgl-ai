@@ -3,7 +3,7 @@ use super::*;
 const TOPIC: &str = "sessions/topic.architect.demo.12.1";
 
 impl Fixture {
-    fn architect() -> Self {
+    pub fn architect() -> Self {
         let f = Self::reviewer();
         let adaptor = f.root.join("bin/seat-claude");
         let text = fs::read_to_string(&adaptor).unwrap();
@@ -17,7 +17,7 @@ impl Fixture {
     }
 
     /// The request as the bridge writes it for a control seat's topic.
-    fn signoff(&self) -> Value {
+    pub fn signoff(&self) -> Value {
         let mut req = self.review("review", "clean");
         req["turn_id"] = json!("20261219T100000Z-host-a-architect-demo-12-1-1");
         req["role"] = json!("architect");

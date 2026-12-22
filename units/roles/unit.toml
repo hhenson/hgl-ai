@@ -2,5 +2,5 @@ name = "roles"
 job = "Runs implementor, reviewer and architect sign-off turns and checks their messages and results."
 platforms = ["linux-x86_64", "linux-arm64", "macos-arm64"]
 provides = ["cmd.roles.turn.v2", "cmd.roles.note-send.v1", "evt.roles.run.v2", "evt.roles.limit.v2", "evt.roles.receipt.v2", "evt.roles.signoff.v2", "evt.roles.ready.v1", "evt.roles.blocked.v1", "evt.roles.done.v2", "evt.roles.asked.v1", "handoff.v1", "note.distil.v1"]
-consumes = ["cmd.tree.make.v1", "cmd.tree.free.v1", "cmd.tree.remove.v2", "cmd.cap.run.v1", "cmd.seat.where.v1", "cmd.seat.run.v1", "note.review.v2", "note.signoff.v1", "note.assign.v1", "note.landed.v1", "note.closed.v1", "note.sendback.v1", "note.said.v1", "note.report.v1", "note.answer.v1", "note.build.v1", "note.test.v1", "req.builder.run.v2"]
+consumes = ["cmd.bridge.prepared.v1", "cmd.tree.make.v1", "cmd.tree.free.v1", "cmd.tree.remove.v2", "cmd.cap.run.v1", "cmd.seat.where.v1", "cmd.seat.run.v1", "note.review.v2", "note.signoff.v1", "note.assign.v1", "note.landed.v1", "note.closed.v1", "note.sendback.v1", "note.said.v1", "note.report.v1", "note.answer.v1", "note.build.v1", "note.test.v1", "req.builder.run.v2"]
 commands = ["roles", "note"]

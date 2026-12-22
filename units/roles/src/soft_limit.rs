@@ -2,7 +2,11 @@
 //! and authenticates the reply. Only cap owns the hard deadline.
 //! A turn-level end applies outside the model's run too, to a step that waits on the
 //! forge or on tree (hgl-ai#2992).
-use crate::{child::Stop, job::Job};
+use crate::{
+    child::Stop,
+    job::Job,
+    prepared::{Answer, Bridge},
+};
 use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
 use serde_json::{Value, json};
 use std::os::fd::BorrowedFd;
@@ -86,6 +90,8 @@ pub struct Control<'a> {
     replies: Replies,
     /// Ends the child of a [`Control::step`].
     pub stop: Stop,
+    /// None for a caller that takes no `prepared`.
+    pub bridge: Option<Bridge>,
     ended: Option<String>,
     hard_at: Instant,
     current: Option<String>,
@@ -97,6 +103,7 @@ impl<'a> Control<'a> {
             job,
             replies,
             stop: Stop::new(&crate::Env::new()),
+            bridge: None,
             ended: None,
             hard_at: Instant::now() + Duration::from_secs(HARD_SECS),
             current: None,
@@ -177,6 +184,23 @@ impl<'a> Control<'a> {
                 }
             }
         }
+    }
+
+    /// Whether the bridge lets this turn act. An end does not cut the exchange short: the
+    /// bridge may have saved the turn by then.
+    pub async fn prepare(&mut self, prepared: &Value) -> Answer {
+        let Some(bridge) = self.bridge.take() else {
+            return Answer::Accepted;
+        };
+        let answer = self.step(bridge.ask(prepared)).await;
+        self.bridge = Some(bridge);
+        // An end that came before the answer applies before a launch.
+        while let Ok(line) = self.replies.try_recv() {
+            if let Some(reason) = self.apply(&line) {
+                self.ended.get_or_insert(reason);
+            }
+        }
+        answer
     }
 
     /// Wait for the model's run, and warn at its soft limits.

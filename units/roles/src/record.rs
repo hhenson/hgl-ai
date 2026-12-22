@@ -91,6 +91,8 @@ impl Draft {
             r["phase"] = json!("failed");
             r["ending"] = f["ending"].clone();
             r["error"] = f["why"].clone();
+        } else if let Some(why) = result.get("why") {
+            r["error"] = why.clone();
         }
         self.record
     }

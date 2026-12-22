@@ -63,12 +63,20 @@ pub const CHILD_KILL_WAIT: Wait = Wait {
     least: 1,
     most: 60,
 };
-const ALL: [&Wait; 5] = [
+/// For the bridge's reply to `prepared`. Without one the turn does nothing.
+pub const BRIDGE_ANSWER: Wait = Wait {
+    name: "bridge_answer",
+    default: 60,
+    least: 5,
+    most: 600,
+};
+const ALL: [&Wait; 6] = [
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
     &CHILD_GRACE,
     &CHILD_KILL_WAIT,
+    &BRIDGE_ANSWER,
 ];
 
 type Seconds = BTreeMap<String, u64>;

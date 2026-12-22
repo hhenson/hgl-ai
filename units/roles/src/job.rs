@@ -27,6 +27,8 @@ pub struct Item {
 pub struct Owed {
     pub turn: String,
     pub refusal: Option<String>,
+    /// The head that was committed for the turn, once one was.
+    pub committed: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -150,7 +152,12 @@ impl Job {
         );
         if let Some(owed) = &j.owed {
             ensure!(
-                id(&owed.turn) && owed.refusal.as_deref() != Some(""),
+                id(&owed.turn)
+                    && owed.refusal.as_deref() != Some("")
+                    && owed
+                        .committed
+                        .as_deref()
+                        .is_none_or(|h| crate::check_head(h).is_ok()),
                 "invalid debt"
             );
         }
