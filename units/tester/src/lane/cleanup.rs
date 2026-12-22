@@ -14,7 +14,8 @@ use std::{
 
 const REMOVE_OPEN: usize = 32;
 
-pub(super) fn task(root: &Path) -> Result<()> {
+/// Remove `root` whole. One that is missing is no failure.
+pub(crate) fn task(root: &Path) -> Result<()> {
     let parent = open(
         root.parent().unwrap(),
         OFlags::DIRECTORY | OFlags::CLOEXEC,
