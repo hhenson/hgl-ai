@@ -290,7 +290,7 @@ impl Retirement {
 // public key. A unit of the contracts that is not in it is new, and gets its
 // bucket. A bucket that is in it and missing is lost state. The record grows
 // only after a new bucket is verified, so an interrupted run can go on.
-const BUCKETS: &str = "buckets";
+pub const BUCKETS: &str = "buckets";
 
 type Names = std::collections::BTreeSet<String>;
 
@@ -346,6 +346,25 @@ pub async fn admin(p: &Profile) -> Result<async_nats::jetstream::Context> {
         users: vec![],
     };
     Ok(keys.admin(&p.url()).await?.1)
+}
+
+/// The record of buckets of the hub that is installed here, for a snapshot.
+pub fn buckets(home: &Path) -> Result<String> {
+    let managed = Managed::new(home, unsafe { libc::geteuid() });
+    let root = home.join(".local/share/hgl-v3/nats");
+    let read = |name: &str| {
+        managed
+            .read(&root.join(name))?
+            .context("this user has no v3 hub")
+    };
+    let admin = Credential::parse(&read("admin.cred")?)
+        .map_err(|_| anyhow::anyhow!("invalid admin key"))?
+        .public_key();
+    let (held, _) = given(&managed, &root, &admin, &read("nats.conf")?)?;
+    let layout = hub::contracts()?;
+    // The accounts of a hub from before the record name more than buckets.
+    let held = with_buckets(&layout).filter(|u| held.contains(*u));
+    Ok(bucket_record(&admin, &held.cloned().collect()))
 }
 
 /// The generation and the profile of the hub that is installed here, from its

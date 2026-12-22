@@ -199,29 +199,42 @@ unsupported. The bridge owns admission for each real binding (#2684).
 
 `install landing FILE`, run as root, is the owner's one step for v3's first
 landing (#2426, #3266). It works on a hub that already runs. All checks come
-first, and a refusal there has changed nothing. Then, in this order:
+first, and a refusal there has changed nothing.
+
+**First condition: v2's landings are stopped until the command has ended.** It
+cannot see v2's landing lease. Before the restart, and before the services start,
+it compares `main` of each repository that the adaptor watches with where it was
+at the beginning. If one has moved it stops.
+
+Then, in this order:
 
 1. The landing rules and the receiver program, owned by root.
-2. A snapshot of the hub and of the forge's database, taken by the installer
-   that made the hub. Then the hub's upgrade, which gives `receiver` its key
-   and empty bucket. Then a snapshot by this installer. The hub stops for a
-   moment for each.
-3. On the forge: a user for the lander and one for the adaptor, what each may do
+2. A snapshot of the hub and of the forge's database, checked against that hub's
+   own record of buckets. Then the hub's upgrade, which gives `receiver` its key
+   and empty bucket. Then a snapshot again. The hub stops for a moment for each.
+3. If the forge sends no webhook to its own host: `loopback` joins
+   `[webhook] ALLOWED_HOST_LIST` in its settings, beside what is there, after a
+   copy to `/etc/hgl-v3/app.ini.before`. Then one restart, once the forge runs
+   no push or merge. The forge must answer, take a push, and still let everyone
+   write who may push `main`. If not, the earlier settings come back.
+4. On the forge: a user for the lander and one for the adaptor, what each may do
    in the named repositories, their tokens, the webhook and its secret.
-4. The services are staged.
-5. The receiver's key, settings and two Git hooks (#3248, #3255). Before that the
+5. The services are staged.
+6. The receiver's key, settings and two Git hooks (#3248, #3255). Before that the
    receiver is asked, in a trial, about a push to a branch and one to `main` by
    each user who may push `main` today. If it would stop one, nothing changes.
    Only after the hooks may the v3 lander push `main`.
-6. The services start, the lander first. Each must report its health.
+7. The services start, the lander first. Each must report its health.
 
 It says what it made and where, never a secret. Run again, it makes only what is
 missing. It replaces no other user, file or hook. It reads and writes no file of
-v2, and asks nothing. Root itself writes steps 1 and 2. The rest runs as the v3
+v2, and asks nothing. Root itself writes steps 1 to 3. The rest runs as the v3
 service user or as the forge's user, and secrets pass between them on pipes.
 
 `install landing FILE --undo` first takes the lander's right to push `main`
-away, then the hooks. Users, tokens, webhook and services stay. If the forge
+away, then the hooks. Then it puts the copy of the forge's settings back, with one
+restart, unless they have changed since: then they stay, and it says so. Users,
+tokens, webhook and services stay. If the forge
 does not answer, the hooks stay too. To take them off by hand, stop the v3
 lander, remove `hooks/reference-transaction` in the repository's directory and
 then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
@@ -229,21 +242,17 @@ then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
 ```toml
 account = "v3"                      # the v3 service login
 policy = "/etc/hgl-v3/landing.toml" # the default
-health_wait = "60s"                 # the default, for each service
+health_wait = "60s"                 # the default, for each service and the forge
 step_wait = "10m"                   # the default, for each step
 
 [landing]                           # the reviewed landing rules
 path = "/reviewed/landing.toml"
 sha256 = "..."
 
-[snapshot]
-dir = "/backup/v3"                  # root's own, better on another disk
-[snapshot.installer]                # the one that made the running hub
-path = "/reviewed/before/hgl-ai-install"
-sha256 = "..."
+[snapshot]                          # made if missing, better on another disk
+dir = "/var/backups/hgl-v3"         # the default
 
 [forge]
-admin_token = "/srv/forge/admin.token" # an administrator's, 0600, the forge user's
 adaptor = "v3-forge"                # the default: the adaptor's user
 
 [program.lander]                    # as for `install stage`
@@ -273,16 +282,22 @@ service = "forgejo.service"         # the default
 [receiver.settings]                 # further [receiver] settings, such as waits
 ```
 
+- **Administrator.** For users, protection and webhooks each run, also `--undo`,
+  makes one administrator of its own on the forge, `hgl-v3-tmp-...`, with one token
+  (`read:user,write:repository`). At the end, also after a failure or a signal, it
+  deletes that user, and the token goes with it. Name and token are in a 0600 file,
+  `.hgl-v3-admin-token` beside the forge's database, until then. A run that was
+  killed leaves both to the next one, which deletes them first. The last line says
+  that they are gone, or names what is left.
 - **Rights.** Both users are restricted: they see only the repositories they are
   given. The lander's token may only write repositories. The adaptor's may only
   read, unless `[[forge.ready]]` has rows. To change a token's rights remove its
   file and run the command again. Remove the old token on the forge.
-- **Needed first.** The administrator's token file, `main` protected with named
-  users, webhooks to loopback allowed on the forge, and any other credential that
+- **Needed first.** `main` protected with named users, and any other credential that
   the settings name, such as the mirror's. What is missing is named.
-- **v2.** The list of users who may push `main` gets one more name. v2's own check
-  of that list expects its lander alone and reports the difference, and its
-  `forge provision` takes the name away again.
+- **v2.** The list of users who may push `main` gets one more name. v2's own checks
+  of that list expect its lander alone and report the difference, and its
+  `forge provision` takes the name away again. v2 needs a setting for it first.
 - **Limits.** Forgejo on SQLite only. The lander is not started if the hub no longer
   holds its first event (14 days, #2426). The lander records when `EVT` was made;
   this command cannot check that yet (#3270).
@@ -449,6 +464,10 @@ writes are quiescent.
    operator-mounted off-host volume. Keep the printed manifest SHA-256
    separately. The manifest commits last. Discard an interrupted destination
    and retry in a fresh empty directory.
+   With the hub's own record, `install buckets` as the v3 user, in a 0600 file
+   `buckets`, the store is checked against that hub's buckets, else against
+   today's contracts. After a restore of such a store, put that file in place of
+   `nats/buckets`. The next `apply` then makes only the buckets that are new.
 2. Run `doctor backup DEST MANIFEST_SHA256 [--max-age-secs SECS] [--json]`
    directly against the mounted copy. This checks the inventory, file
    digests and original dump age without connecting to a service. The

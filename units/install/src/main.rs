@@ -285,6 +285,7 @@ async fn install(args: &[&str]) -> Result<()> {
                 base: "/".into(),
                 installer: std::env::current_exe()?,
             };
+            owner::stop_by_signals();
             return owner.landing(file.as_ref(), !rest.is_empty());
         }
         // The parts of `landing`, each run as the user whose files it handles.
@@ -292,6 +293,11 @@ async fn install(args: &[&str]) -> Result<()> {
             let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
             let (generation, profile) = plan::profile(&home)?;
             print!("# {generation}\n{}", toml::to_string(&profile)?);
+            return Ok(());
+        }
+        ["install", "buckets"] => {
+            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            print!("{}", plan::buckets(&home)?);
             return Ok(());
         }
         ["install", "first-event"] => {
