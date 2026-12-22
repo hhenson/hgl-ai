@@ -331,21 +331,17 @@ fn plan_item(
         &checked.receipts,
         &judgement,
         |path, index, refuses| {
-            let stage = &path.stage[index].id;
+            let row_stage = &path.stage[index];
+            let stage = &row_stage.id;
             // MainNeed::Any is independent of a baseline. For the other two
             // relations the lander has refused what the checkouts showed.
             if main.is_none()
                 && !checked.receipts.is_empty()
-                && path.stage[index].main != crate::review_policy::MainNeed::Any
+                && row_stage.main != crate::review_policy::MainNeed::Any
             {
                 return Err("current main unknown".into());
             }
-            let role = if index == 0 {
-                "review".to_owned()
-            } else {
-                format!("review-{stage}")
-            };
-            let w = row.task.worker(&role);
+            let w = row.task.worker(&row_stage.role(index));
             let seat = w.seat();
             let key = seat.key()?;
             let b = pool.pick_reviewer(&w, c.class.complexity, |b| {
@@ -369,12 +365,14 @@ fn plan_item(
                 };
                 refuses(&prospective).map_or(Ok(()), Err)
             })?;
-            let mut ask = Intent::new(
-                c,
-                "review",
-                Some(seat.clone()),
-                format!("rule {rule} path {} stage {stage}", path.id),
-            );
+            let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
+            let family = b.model.as_deref().map(|m| pool.rules.family(m));
+            if let Some(Ok(family)) = family
+                && c.writers.contains(family)
+            {
+                reason += &format!("; {family} also wrote the change, which this stage allows");
+            }
+            let mut ask = Intent::new(c, "review", Some(seat.clone()), reason);
             ask.answered = checked.latest(&seat, &c.head, &b);
             ask.reviewer = Some((w, b));
             ask.stamp = Some(checked.stamp(&seat, c, &row.task));
@@ -605,6 +603,7 @@ impl Dispatch {
             }
             let mut work = j.row.work.clone();
             work.writers.extend(c.writers.iter().cloned());
+            work.risk = Some(c.class.risk);
             snapshot.tasks.insert(task.clone(), work);
             Self::restore(hub, task, &mut snapshot).await?;
             let usage = Self::usage(hub).await?;

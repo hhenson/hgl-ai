@@ -4,7 +4,7 @@ use super::*;
 
 const LATER: &str = "b7e2a90c4d5f60718293a4b5c6d7e8f901122334";
 
-fn lands() -> Dispatch {
+pub(super) fn lands() -> Dispatch {
     lands_with(json!({}))
 }
 /// The repositories' rows, with these settings of v2's ways to land.
@@ -22,11 +22,11 @@ fn lands_with(v2: Value) -> Dispatch {
         ..played(false)
     }
 }
-async fn give(ctx: &Ctx, m: &Message) {
+pub(super) async fn give(ctx: &Ctx, m: &Message) {
     let done = lands().handle(ctx, m).await;
     assert_eq!(done, Handled::Done, "{} {}", m.env.kind, m.place.seq);
 }
-fn asked(p: &Player) -> Vec<Message> {
+pub(super) fn asked(p: &Player) -> Vec<Message> {
     all(p, "req.lander.land")
 }
 /// This answer names the newest ask.

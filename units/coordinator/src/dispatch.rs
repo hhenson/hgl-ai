@@ -2,7 +2,7 @@
 //! admission across tasks. Write the reservation before asking, then keep
 //! the same step and note ids through redelivery. Each attempt asks anew.
 use crate::{
-    Binding, Complexity, Pool, Request, Rules, Snapshot, Task, Work, Worker,
+    Binding, Complexity, Pool, Request, Requirement, Rules, Snapshot, Task, Work, Worker,
     events::{Bind, Fact, Step, fact},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -748,6 +748,7 @@ impl Dispatch {
                             return Ok(None);
                         }
                         row.work.labels_at = label.place;
+                        row.work.risk = Requirement::risk(&label.names);
                         row.review.issue(&label.id, label.names, true);
                         row.label_id = Some(label.id);
                         row.work.class = label.class;
@@ -1152,6 +1153,9 @@ impl Dispatch {
             }
             Fact::Labelled(_, class) => {
                 row.work.labels_at = trigger;
+                row.work.risk = Requirement::risk(&serde_json::from_value::<Vec<String>>(
+                    m.body["names"].clone(),
+                )?);
                 changed = true;
                 row.review.issue(
                     &m.env.id,
@@ -1222,7 +1226,21 @@ impl Dispatch {
 #[async_trait]
 impl Unit for Dispatch {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        let check = match rules(ctx.hub.as_ref()).await {
+        let rules = rules(ctx.hub.as_ref()).await;
+        let writers = match &rules {
+            Ok(Rules {
+                review: Some(policy),
+                ..
+            }) => match policy.writer_stages().as_slice() {
+                [] => "off: a reviewer of the writer's family counts at no stage".into(),
+                on => format!(
+                    "on: a reviewer of the writer's family counts at {}",
+                    on.join(", ")
+                ),
+            },
+            _ => "off: no readable review policy".into(),
+        };
+        let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
                     && r.mix
@@ -1244,6 +1262,7 @@ impl Unit for Dispatch {
         };
         vec![
             check,
+            Check::ok("writer-family", writers),
             self.tuning.check(),
             crate::again::check(ctx.hub.as_ref()).await,
         ]

@@ -1135,3 +1135,145 @@ fn a_new_author_may_not_invalidate_a_bound_review() {
         "c"
     );
 }
+
+/// One rule, whose stages are `review` and `review-final`.
+fn stages(first: Value, last: Value) -> Value {
+    let stage = |id: &str, more: Value| {
+        let mut s = json!({"id":id,"proof":["bridge"],"main":"any"});
+        s.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        s
+    };
+    json!({"id":"r","path":[{"id":"p","stage":[stage("first",first),stage("final",last)]}]})
+}
+
+impl Fixture {
+    /// Every model is of one family, and these are the review rules.
+    fn one_family(rules: Value) -> Self {
+        let mut f = fixtures();
+        for model in f.rules.models.values_mut() {
+            model.family = "one".into();
+        }
+        f.review(rules);
+        f
+    }
+    fn review(&mut self, rules: Value) {
+        let doc: Rules = serde_json::from_value(json!({"review":{"rule":rules}})).unwrap();
+        self.rules.review = doc.review;
+    }
+    fn wrote(&mut self, family: &str) {
+        self.snapshot
+            .record_turn(&json!({"task":task(1),"can_write":true,"family":family}))
+            .unwrap();
+    }
+}
+
+fn on() -> Value {
+    json!({"writer_family_counts":true})
+}
+
+/// #3470: two logins of one family write and review where the policy says so.
+#[test]
+fn the_policy_says_for_each_stage_whether_the_writers_family_reviews() {
+    let off = || json!({});
+    for (first, last, blocks) in [
+        (off(), off(), Some("review-final")),
+        (on(), off(), Some("review-final")),
+        (off(), on(), Some("review")),
+        (on(), on(), None),
+        (json!({"writer_family_counts":false}), on(), Some("review")),
+        // The document still excludes the families that it names.
+        (
+            json!({"writer_family_counts":true,"family_not_in":["authors"]}),
+            on(),
+            Some("review"),
+        ),
+    ] {
+        let mut f = Fixture::one_family(json!([stages(first.clone(), last.clone())]));
+        let bound = f.select(1, "impl");
+        match blocks {
+            None => assert!(bound.is_ok(), "{bound:?}"),
+            Some(role) => {
+                let why = bound.unwrap_err();
+                assert!(why.contains(&format!("{role} needs an indep")), "{why}");
+            }
+        }
+        f.wrote("one");
+        for (role, stage) in [("review", &first), ("review-final", &last)] {
+            let counts =
+                stage["writer_family_counts"] == true && stage.get("family_not_in").is_none();
+            let pick = f.select(1, role);
+            assert_eq!(pick.is_ok(), counts, "{role} {stage}: {pick:?}");
+            if let Err(why) = pick {
+                assert!(why.contains("one wrote the change"), "{why}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bound_reviewer_of_the_writers_family_holds_the_task_only_where_it_does_not_count() {
+    for counts in [false, true] {
+        let stage = json!({"writer_family_counts":counts});
+        let mut f = Fixture::one_family(json!([stages(stage.clone(), stage)]));
+        f.bound(1, "impl", "a", "balanced");
+        f.bound(1, "review", "c", "frontier");
+        f.wrote("one");
+        // The other stage's pick needs the whole task to be able to land.
+        let last = f.select(1, "review-final");
+        assert_eq!(last.is_ok(), counts, "{last:?}");
+        let moved = f
+            .pool()
+            .recommend(&task(1).worker("impl"), CLASS, Request::Failover, None);
+        assert_eq!(moved.is_ok(), counts, "{moved:?}");
+    }
+}
+
+#[test]
+fn rows_that_cannot_be_read_or_do_not_match_let_no_writer_review() {
+    let all = || stages(on(), on());
+    let only = |when: Value| {
+        let mut rule = all();
+        rule["when"] = when;
+        json!([rule])
+    };
+    for (rules, counts) in [
+        (json!([all()]), true),
+        (json!([]), false),
+        (json!([stages(json!({"unknown":1}), on())]), false),
+        (only(json!({"repo":["other"]})), false),
+        (only(json!({"authors_within":["one"]})), true),
+        (only(json!({"authors_within":["two"]})), false),
+        (only(json!({"class":["standard"]})), true),
+        (only(json!({"class":["complex"]})), false),
+    ] {
+        let mut f = Fixture::one_family(rules.clone());
+        f.wrote("one");
+        assert_eq!(f.select(1, "review").is_ok(), counts, "{rules}");
+    }
+}
+
+#[test]
+fn a_rule_that_the_risk_leaves_open_must_let_the_writer_review_too() {
+    let mut sensitive = stages(json!({}), json!({}));
+    sensitive["id"] = json!("sensitive");
+    sensitive["when"] = json!({"risk":["sensitive"]});
+    let mut f = Fixture::one_family(json!([sensitive, stages(on(), on())]));
+    f.wrote("one");
+    assert!(f.select(1, "review").is_err());
+    for (risk, counts) in [(Risk::Sensitive, false), (Risk::Ordinary, true)] {
+        f.snapshot.tasks.get_mut(&task(1)).unwrap().risk = Some(risk);
+        assert_eq!(f.select(1, "review").is_ok(), counts, "{risk:?}");
+    }
+}
+
+#[test]
+fn a_row_of_the_mix_without_a_stage_holds_no_change_up_once_the_writer_may_review() {
+    for (more, admits) in [(json!({}), false), (on(), true)] {
+        let mut rule = stages(more, json!({}));
+        rule["path"][0]["stage"].as_array_mut().unwrap().truncate(1);
+        let f = Fixture::one_family(json!([rule]));
+        assert_eq!(f.select(1, "impl").is_ok(), admits);
+    }
+}

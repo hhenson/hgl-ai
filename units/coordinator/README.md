@@ -17,9 +17,21 @@ hand, the picker counts how many tasks can land by fitting each task's
 remaining reviews together and releasing its slots on landing. It takes
 the first candidate in preference order that maximizes this count and
 waits if every choice would lower it. A new writing family must leave
-an independent family with a configured account for each unbound review,
+a family that may review with a configured account for each unbound review,
 even during a hold. A pending handover keeps both bindings in force for
 independence checks.
+
+Whether a family that wrote the change may review it is the review policy's
+to say, for each stage: `writer_family_counts` in `doc.rules` (#3470). Without
+it, or without a readable policy, it may not. The picker, the judge and the
+receipts' check read that field at each step, so a change needs no restart. At
+bind time the picker takes the stage by its role (`review` for a path's first
+stage, `review-<stage>` for another) in the first rule that matches. A rule
+that an unknown risk leaves open must allow it too. A row of the mix whose role
+has no stage allows it if some stage of the rule does. `family_not_in` still
+excludes what it names. The `writer-family` health check says at which stages
+the setting is on, and a review decision says when its reviewer's family wrote
+the change.
 
 An issue label change supplies the class. If the queue has folded later
 events, the coordinator checks the task timeline and reads intervening
@@ -153,7 +165,7 @@ Each candidate has separate review and architect orders. Judge authenticated
 receipts against the retained rules revision, try the closest path's first
 miss, then the remaining paths in policy order. Try other equally long
 prefixes within the path's search budget (`review_search_limit`). Apply stage constraints and
-writer independence before preferences. Include carried families from the
+the writer's family rule before preferences. Include carried families from the
 first worker start on binding 1 at the root, even if main has reached it.
 For older rows, recover start order from retained bridge events using
 the task timeline when the event and turn IDs differ. A pin contributes
@@ -358,7 +370,7 @@ counts, in whatever order they come, and one that did not come to judge the
 review says nothing of it. If the lander misses a review that holds here on
 older evidence, one `escalate` says so, since the two then read different
 settings. A family that the lander names as a
-writer reviews no more at this head. A broken chain of turns goes to the
+writer reviews no more at this head, unless the stage lets it. A broken chain of turns goes to the
 controller, whether or not the review and the signoff here still hold, since
 neither mends it.
 
@@ -381,7 +393,7 @@ waits or escalates until a lander event names `main`. A finding from a
 reviewer that was not asked holds the ask and goes to the controller, unless
 the policy asks for another review after it. That holds at a tier that waives
 the review too, as do contradictory answers. Only a clean review of the same
-head, by a family that did not write it, answers a finding at this head.
+head, by a family that may review it, answers a finding at this head.
 
 Not moved from v2: the tests of the forge poll, Git merge proof, train and
 Land note text. The lander owns the proof and the queue (#2410), and the
