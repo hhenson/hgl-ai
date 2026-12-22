@@ -641,6 +641,18 @@ async fn closure_converges_with_publication_and_answers_logs_from_its_tombstone(
     assert_eq!(w.request(h.as_ref(), &log).await.unwrap(), reply);
 }
 
+/// Make `run` one that an event started for `purpose`. No seat asks for it.
+fn planned_for(run: &mut Value, purpose: &str) {
+    run["purpose"] = purpose.into();
+    run.as_object_mut().unwrap().remove("notify");
+    let source = match purpose {
+        "nightly" => "evt.scheduler.tick",
+        _ => "evt.builder.built",
+    };
+    run["asked"] = json!({"event":{"kind":source,"purpose":purpose,"build":run["build"],
+        "unit":run["unit"],"worktree_trigger":run["worktree_trigger"]}});
+}
+
 #[tokio::test]
 async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
     let examples = Examples::new();
@@ -658,16 +670,8 @@ async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
     ] {
         let mut run = own.clone();
         run["id"] = format!("20261218-111111-00000{n}").into();
-        run["purpose"] = purpose.into();
         run["about"] = about;
-        // None of these has an asker who waits for a note.
-        run.as_object_mut().unwrap().remove("notify");
-        let source = match purpose {
-            "nightly" => "evt.scheduler.tick",
-            _ => "evt.builder.built",
-        };
-        run["asked"] = json!({"event":{"kind":source,"purpose":purpose,"build":run["build"],
-            "unit":run["unit"],"worktree_trigger":run["worktree_trigger"]}});
+        planned_for(&mut run, purpose);
         h.doc_create(&key(field(&run, "id").unwrap()), run.clone())
             .await
             .unwrap();
@@ -717,7 +721,7 @@ async fn a_claim_under_a_former_task_is_released_and_a_new_one_is_not_asked_for(
         let (run, _) = running(&p, h.as_ref(), legacy).await;
         let id = field(&run, "id").unwrap();
         amend(h.as_ref(), id, |r| {
-            r["purpose"] = purpose.into();
+            planned_for(r, purpose);
             r["about"] = about.clone();
             Ok(true)
         })
@@ -747,7 +751,7 @@ async fn closing_an_issue_keeps_the_output_an_older_tester_put_with_it() {
     // Both were taken for the issue then, so they share its directory.
     let kept_dir = w.lane.take(&artifact).unwrap();
     assert_eq!(own_dir.parent(), kept_dir.parent());
-    artifact["purpose"] = "artifact".into();
+    planned_for(&mut artifact, "artifact");
     h.doc_create(&key(kept), artifact).await.unwrap();
     for (id, dir) in [(id, &own_dir), (kept, &kept_dir)] {
         let mut summary = summary.clone();
@@ -779,7 +783,7 @@ async fn an_older_tombstone_names_the_task_that_its_log_went_with() {
     let (run, _) = running(&p, h.as_ref(), false).await;
     let id = field(&run, "id").unwrap();
     amend(h.as_ref(), id, |r| {
-        r["purpose"] = "gate".into();
+        planned_for(r, "gate");
         r["about"] = json!({"repo":"demo","pr":12});
         r["gone"] = true.into();
         Ok(true)
