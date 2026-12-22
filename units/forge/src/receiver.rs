@@ -1,0 +1,434 @@
+//! The forge's side of a landing (#2962). Git runs this program as the
+//! `reference-transaction` and `pre-receive.d` hook of a protected repository.
+//!
+//! The lander pushes main and its mark in one atomic push. The new mark commit
+//! states the attempt. In the `prepared` phase Git holds both target refs. The
+//! hook then holds the forge's database and the source branch too, checks the
+//! attempt against them and keeps them held until Git has committed or aborted.
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsStr,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+mod facts;
+mod hold;
+
+pub const MARK: &str = "refs/lander/mark";
+const PROBE: &str = "refs/lander/probe/";
+/// The first line of every mark, before the attempt.
+const TITLE: &str = "lander mark";
+
+/// `[receiver]` of the hook's file, read on every run. A file that does not
+/// pass keeps the last one that did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The lander's numeric user ID on the forge.
+    lander: u64,
+    /// The forge's repository root and its SQLite database.
+    repositories: PathBuf,
+    database: PathBuf,
+    #[serde(default = "main_branch")]
+    main: String,
+    /// Versions of the forge's tables that this program can read.
+    #[serde(default = "schema")]
+    schema: Vec<i64>,
+    #[serde(default = "two_seconds")]
+    database_wait: String,
+    #[serde(default = "two_seconds")]
+    source_wait: String,
+    /// How long the locks may be held before the push itself is ended.
+    #[serde(default = "ten_seconds")]
+    hold_limit: String,
+}
+
+fn main_branch() -> String {
+    "main".into()
+}
+fn schema() -> Vec<i64> {
+    vec![305]
+}
+fn two_seconds() -> String {
+    "2s".into()
+}
+fn ten_seconds() -> String {
+    "10s".into()
+}
+
+fn wait(text: &str) -> Result<Duration> {
+    hgl_ai_kit::settings::parse_duration(text)
+        .filter(|d| !d.is_zero() && *d <= Duration::from_secs(600))
+        .with_context(|| format!("{text:?} is not a wait from 1s to 10m"))
+}
+
+impl Config {
+    fn parse(text: &str, path: &Path) -> Result<Self> {
+        let cfg: Self = hgl_ai_kit::settings::parse_at(text, path, "receiver")?;
+        for figure in [&cfg.database_wait, &cfg.source_wait, &cfg.hold_limit] {
+            wait(figure)?;
+        }
+        ensure!(
+            cfg.lander > 0
+                && !cfg.main.is_empty()
+                && !cfg.schema.is_empty()
+                && cfg.repositories.is_absolute()
+                && cfg.database.is_absolute(),
+            "incomplete receiver settings"
+        );
+        Ok(cfg)
+    }
+}
+
+pub struct Place {
+    file: PathBuf,
+    state: PathBuf,
+    /// The Git process that runs the hook and waits for it.
+    push: u32,
+}
+
+impl Place {
+    fn good(&self) -> PathBuf {
+        self.state.join("receiver.good.toml")
+    }
+
+    fn config(&self) -> Result<Config> {
+        let read = std::fs::read_to_string(&self.file)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| Ok((Config::parse(&text, &self.file)?, text)));
+        let good = self.good();
+        match read {
+            Ok((cfg, text)) => {
+                if std::fs::read_to_string(&good).ok().as_ref() != Some(&text) {
+                    let next = self.state.join(format!("good.{}", std::process::id()));
+                    std::fs::write(&next, text)?;
+                    std::fs::rename(next, good)?;
+                }
+                Ok(cfg)
+            }
+            Err(err) => {
+                eprintln!("receiver settings refused, the last good ones stay: {err:#}");
+                Config::parse(&std::fs::read_to_string(&good)?, &good)
+            }
+        }
+    }
+}
+
+/// What a mark commit states. Without `land` it only fences older pushes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attempt {
+    /// The receiver's own identity, from its answer to a probe.
+    pub receiver: String,
+    /// Makes every mark new, even with the same parent.
+    pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<Land>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Land {
+    pub pr: u64,
+    pub base: String,
+    pub head: String,
+    /// The source branch's newest move as the probe gave it. A return to the
+    /// same commit is another visit.
+    pub visit: String,
+    /// Issues whose labels the evidence used.
+    #[serde(default)]
+    pub issues: Vec<u64>,
+    /// Digest of the forge's review, thread and label state. An override
+    /// omits it: it sets evidence aside, never the head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<String>,
+}
+
+impl Attempt {
+    pub fn message(&self) -> Result<String> {
+        Ok(format!("{TITLE}\n\n{}\n", serde_json::to_string(self)?))
+    }
+}
+
+/// The receiver's answer to a probe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub receiver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    pub pr: u64,
+    pub head: String,
+    pub visit: String,
+    pub facts: String,
+}
+
+struct Update {
+    old: String,
+    new: String,
+    name: String,
+}
+
+fn updates(text: &str) -> Vec<Update> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.splitn(3, ' ');
+            Some(Update {
+                old: words.next()?.into(),
+                new: words.next()?.into(),
+                name: words.next()?.into(),
+            })
+        })
+        .collect()
+}
+
+fn none(oid: &str) -> bool {
+    oid.bytes().all(|b| b == b'0')
+}
+
+/// Git in the repository whose hook runs. It keeps the hook's environment, so
+/// `pre-receive` sees the pushed objects before they are accepted.
+fn git(args: &[&str]) -> Result<String> {
+    output(Command::new("git").args(args))
+}
+
+fn output(cmd: &mut Command) -> Result<String> {
+    let out = cmd.output()?;
+    ensure!(
+        out.status.success(),
+        "git failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn parents(commit: &str) -> Result<Vec<String>> {
+    let line = git(&["rev-list", "--no-walk", "--parents", commit, "--"])?;
+    Ok(line.split_whitespace().skip(1).map(Into::into).collect())
+}
+
+fn attempt(mark: &str) -> Result<Attempt> {
+    let text = git(&["show", "--no-patch", "--format=%B", mark, "--"])?;
+    let body = text
+        .strip_prefix(TITLE)
+        .and_then(|t| t.strip_prefix("\n\n"))
+        .context("the mark states no attempt")?;
+    serde_json::from_str(body).context("the mark states no valid attempt")
+}
+
+/// The repository's identity. A copy of its refs, objects and even its files
+/// has another: the inode and file system are read, never stored.
+fn identity(place: &Place, dir: &Path, repo: u64) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let file = place.state.join(format!("{repo}.id"));
+    let seed = std::fs::read_to_string(&file)
+        .with_context(|| format!("repository {repo} has no receiver identity"))?;
+    let machine = std::fs::read_to_string("/etc/machine-id")?;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let mut fs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends in NUL and `fs` is writable for the whole struct.
+    ensure!(
+        unsafe { libc::statvfs(path.as_ptr(), fs.as_mut_ptr()) } == 0,
+        "cannot read the file system: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: a zero return means that the call filled `fs`.
+    let fsid = unsafe { fs.assume_init() }.f_fsid;
+    let inode = std::fs::metadata(dir)?.ino();
+    let text = format!(
+        "{repo}\n{}\n{}\n{fsid}\n{inode}",
+        seed.trim(),
+        machine.trim()
+    );
+    Ok(hex::encode(Sha256::digest(text))[..32].to_owned())
+}
+
+fn here() -> Result<(PathBuf, u64)> {
+    let dir = std::env::var_os("GIT_DIR").context("not run by Git")?;
+    Ok((std::fs::canonicalize(dir)?, env_id("GITEA_REPO_ID")?))
+}
+
+fn env_id(key: &str) -> Result<u64> {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .with_context(|| format!("the forge gave no {key}"))
+}
+
+/// Check what can be checked from the pushed commits alone. `Some` is a landing
+/// that still needs the forge's state.
+fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Request>> {
+    let main = format!("refs/heads/{}", cfg.main);
+    let find = |name: &str| all.iter().find(|u| u.name == name);
+    let (to_main, to_mark) = (find(&main), find(MARK));
+    let lander = env_id("GITEA_PUSHER_ID").is_ok_and(|id| id == cfg.lander);
+    if !lander {
+        // The owner's own merge. Branch protection decides on main.
+        ensure!(to_mark.is_none(), "only the lander moves its mark");
+        return Ok(None);
+    }
+    let mark = to_mark.context("the lander moves main only with its mark")?;
+    ensure!(
+        all.len() == 1 + usize::from(to_main.is_some()) && !none(&mark.new),
+        "the lander moves main and its mark, and nothing else"
+    );
+    let stated = attempt(&mark.new)?;
+    let previous = parents(&mark.new)?;
+    ensure!(
+        if none(&mark.old) {
+            previous.is_empty()
+        } else {
+            previous == [mark.old.as_str()]
+        },
+        "the mark does not follow the previous one"
+    );
+    let (dir, repo) = here()?;
+    ensure!(
+        stated.receiver == identity(place, &dir, repo)?,
+        "the attempt names another receiver"
+    );
+    let (main, land) = match (to_main, stated.land) {
+        (None, None) => return Ok(None),
+        (Some(main), Some(land)) => (main, land),
+        _ => bail!("the mark and the pushed refs disagree"),
+    };
+    ensure!(main.old == land.base, "main is not at the attempt's base");
+    ensure!(
+        parents(&main.new)? == [land.base.as_str(), land.head.as_str()],
+        "the merge does not join the attempt's base and head"
+    );
+    Ok(Some(hold::Request { dir, repo, land }))
+}
+
+fn concerns(all: &[Update], main: impl FnOnce() -> Result<String>) -> Result<bool> {
+    if all.iter().any(|u| u.name == MARK) {
+        return Ok(true);
+    }
+    // Only main or the mark needs the settings. Every other push goes on even
+    // if they cannot be read.
+    if !all.iter().any(|u| u.name.starts_with("refs/heads/")) {
+        return Ok(false);
+    }
+    let main = format!("refs/heads/{}", main()?);
+    Ok(all.iter().any(|u| u.name == main))
+}
+
+fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
+    if let Some(probe) = all.iter().find(|u| u.name.starts_with(PROBE)) {
+        let cfg = place.config()?;
+        ensure!(
+            env_id("GITEA_PUSHER_ID")? == cfg.lander && all.len() == 1 && none(&probe.old),
+            "only the lander asks, one question a push"
+        );
+        let (dir, repo) = here()?;
+        let source = match option("hgl-pr") {
+            Some(pr) => {
+                let issues = option("hgl-issues").unwrap_or_default();
+                let issues = issues
+                    .split(',')
+                    .filter(|i| !i.is_empty())
+                    .map(str::parse)
+                    .collect::<Result<Vec<u64>, _>>()?;
+                Some(facts::read(&cfg, &dir, repo, pr.parse()?, &issues)?)
+            }
+            None => None,
+        };
+        let answer = Answer {
+            receiver: identity(place, &dir, repo)?,
+            source,
+        };
+        eprintln!("hgl-receiver {}", serde_json::to_string(&answer)?);
+        // The question is never stored.
+        bail!("answered");
+    }
+    if concerns(all, || Ok(place.config()?.main))? {
+        let cfg = place.config()?;
+        // The same check as in the transaction, without its locks. Only here
+        // can the reason reach the lander.
+        if let Some(ask) = admit(place, &cfg, all)? {
+            let land = &ask.land;
+            facts::read(&cfg, &ask.dir, ask.repo, land.pr, &land.issues)?.require(land)?;
+        }
+    }
+    Ok(())
+}
+
+fn option(key: &str) -> Option<String> {
+    let count: usize = std::env::var("GIT_PUSH_OPTION_COUNT").ok()?.parse().ok()?;
+    (0..count).find_map(|n| {
+        let text = std::env::var(format!("GIT_PUSH_OPTION_{n}")).ok()?;
+        Some(text.strip_prefix(key)?.strip_prefix('=')?.to_owned())
+    })
+}
+
+/// Create the seed of repository `repo`'s identity, once.
+fn init(place: &Place, repo: u64) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(place.state.join(format!("{repo}.id")))
+        .context("the repository already has an identity, or the state cannot be written")?;
+    writeln!(file, "{}", hgl_ai_kit::hub::new_id())?;
+    Ok(file.sync_all()?)
+}
+
+/// `receive --config FILE --state DIR --push PID PHASE`, where PID is the Git
+/// process that runs the hook, the hook's own parent.
+pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
+    let args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
+    let [a, file, b, state, c, push, phase, rest @ ..] = args.as_slice() else {
+        bail!("usage: receive --config FILE --state DIR --push PID PHASE");
+    };
+    ensure!(
+        *a == "--config" && *b == "--state" && *c == "--push",
+        "unknown option"
+    );
+    let place = Place {
+        file: file.into(),
+        state: state.into(),
+        push: push.to_str().context("push process")?.parse()?,
+    };
+    let stdin = || -> Result<String> {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        Ok(text)
+    };
+    match (phase.to_str(), rest) {
+        (Some("init"), [repo]) => init(&place, repo.to_str().context("repository ID")?.parse()?),
+        (Some("show"), []) => {
+            println!("{}", serde_json::to_string_pretty(&place.config()?)?);
+            Ok(())
+        }
+        (Some("hold"), []) => hold::serve(&place, &stdin()?),
+        (Some("pre-receive"), []) => pre_receive(&place, &updates(&stdin()?)),
+        (Some("prepared"), []) => {
+            let all = updates(&stdin()?);
+            if concerns(&all, || Ok(place.config()?.main))?
+                && let Some(ask) = admit(&place, &place.config()?, &all)?
+            {
+                hold::start(&place, &ask)?;
+            }
+            Ok(())
+        }
+        (Some("committed" | "aborted"), []) => {
+            stdin()?;
+            hold::release(&place)
+        }
+        // Later versions of Git add phases. None of them decides.
+        _ => stdin().map(drop),
+    }
+}
+
+#[cfg(test)]
+mod tests;

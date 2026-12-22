@@ -1,0 +1,195 @@
+//! Hold the forge's database and the source branch from Git's `prepared` phase
+//! until the push has committed or aborted.
+//!
+//! A hook ends before Git commits, so a second process keeps the locks. The
+//! `committed` or `aborted` hook tells it to let go. It also lets go when the
+//! push is gone: Git can then commit nothing more.
+use super::{Config, Land, Place, facts, wait};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            net::{UnixListener, UnixStream},
+            process::CommandExt,
+        },
+    },
+    path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::Duration,
+};
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Request {
+    pub dir: PathBuf,
+    pub repo: u64,
+    pub land: Land,
+}
+
+const HELD: &str = "held";
+
+fn socket(place: &Place) -> PathBuf {
+    place.state.join(format!("{}.sock", place.push))
+}
+
+/// Run by the `prepared` hook. Returns once everything is held and checked.
+pub(super) fn start(place: &Place, ask: &Request) -> Result<()> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["receive", "--config"])
+        .arg(&place.file)
+        .arg("--state")
+        .arg(&place.state)
+        .args(["--push", &place.push.to_string(), "hold"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // The push must not wait for this process to close its error stream.
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("no pipe")?;
+    stdin.write_all(serde_json::to_string(ask)?.as_bytes())?;
+    drop(stdin);
+    let mut said = String::new();
+    BufReader::new(child.stdout.take().context("no pipe")?).read_line(&mut said)?;
+    ensure!(said.trim() == HELD, "refused: {}", said.trim());
+    Ok(())
+}
+
+/// Run by the `committed` or `aborted` hook. Returns once the locks are gone,
+/// so that the forge's own work after the push never waits for them.
+pub(super) fn release(place: &Place) -> Result<()> {
+    // Most transactions hold nothing.
+    if let Ok(mut line) = UnixStream::connect(socket(place)) {
+        line.read_to_end(&mut Vec::new())?;
+    }
+    Ok(())
+}
+
+/// A Git transaction on the source branch that only verifies it. While it is
+/// prepared, no push, edit, deletion or rename can change the branch.
+struct SourceLock {
+    child: Child,
+    ask: Option<ChildStdin>,
+    say: BufReader<ChildStdout>,
+}
+
+impl SourceLock {
+    fn take(cfg: &Config, at: &facts::Binding, head: &str) -> Result<Self> {
+        let ms = wait(&cfg.source_wait)?.as_millis();
+        let mut child = facts::git_in(&at.dir)
+            .args(["-c", &format!("core.filesRefLockTimeout={ms}")])
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut lock = Self {
+            ask: child.stdin.take(),
+            say: BufReader::new(child.stdout.take().context("no pipe")?),
+            child,
+        };
+        let ask = lock.ask.as_mut().context("no pipe")?;
+        write!(ask, "start\nverify {} {head}\nprepare\n", at.branch)?;
+        ask.flush()?;
+        for want in ["start: ok", "prepare: ok"] {
+            let mut line = String::new();
+            lock.say.read_line(&mut line)?;
+            ensure!(
+                line.trim() == want,
+                "the head moved, or its branch is in use"
+            );
+        }
+        Ok(lock)
+    }
+}
+
+impl Drop for SourceLock {
+    // Git gives up a prepared transaction when its input ends.
+    fn drop(&mut self) {
+        drop(self.ask.take());
+        let _ = self.child.wait();
+    }
+}
+
+fn pidfd(pid: u32) -> Result<OwnedFd> {
+    // SAFETY: the call takes two integers and returns a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::pid_t::try_from(pid)?, 0) };
+    ensure!(fd >= 0, "the push is gone");
+    // SAFETY: the kernel just returned this descriptor and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(i32::try_from(fd)?) })
+}
+
+fn signal(push: &OwnedFd, signal: i32) {
+    // SAFETY: the descriptor is open; a null siginfo asks for the default.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            push.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        );
+    }
+}
+
+/// Which of the two is ready first, or `None` when the time is over.
+fn first(line: &UnixListener, push: &OwnedFd, limit: Duration) -> Result<Option<usize>> {
+    let fd = |fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut fds = [fd(line.as_raw_fd()), fd(push.as_raw_fd())];
+    // SAFETY: `fds` holds two valid entries for the length of the call.
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, i32::try_from(limit.as_millis())?) };
+    ensure!(n >= 0, "poll: {}", std::io::Error::last_os_error());
+    Ok(fds.iter().position(|f| f.revents != 0))
+}
+
+pub(super) fn serve(place: &Place, text: &str) -> Result<()> {
+    match held(place, text) {
+        Ok(()) => Ok(()),
+        // The `prepared` hook reads one line. The locks are already gone.
+        Err(err) => {
+            println!("{}", format!("{err:#}").replace('\n', " "));
+            bail!("not held")
+        }
+    }
+}
+
+fn held(place: &Place, text: &str) -> Result<()> {
+    let ask: Request = serde_json::from_str(text)?;
+    let land = &ask.land;
+    let cfg = place.config()?;
+    let limit = wait(&cfg.hold_limit)?;
+    let push = pidfd(place.push)?;
+    // Every write of the forge waits from here: rebinding, dismissal, labels.
+    let mut db = facts::Database::open(&cfg, "BEGIN IMMEDIATE")?;
+    let at = facts::bind(&mut db, &cfg, &ask.dir, ask.repo, land.pr)?;
+    let source = SourceLock::take(&cfg, &at, &land.head)?;
+    at.source(&mut db, ask.repo, land.pr, &land.issues)?
+        .require(land)?;
+    let path = socket(place);
+    // Left by a holder that was killed. The number is free, so its push ended.
+    let _ = std::fs::remove_file(&path);
+    let line = UnixListener::bind(&path)?;
+    println!("{HELD}");
+    std::io::stdout().flush()?;
+    let mut end = [libc::SIGTERM, libc::SIGKILL].into_iter();
+    let told = loop {
+        match first(&line, &push, limit)? {
+            Some(0) => break Some(line.accept()?),
+            Some(_) => break None,
+            // Never let go of a push that can still commit. End it first.
+            None => signal(&push, end.next().unwrap_or(libc::SIGKILL)),
+        }
+    };
+    drop(source);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    // Closing the connection is the answer to the hook.
+    drop(told);
+    Ok(())
+}

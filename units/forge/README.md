@@ -196,6 +196,74 @@ and later pushes can revisit earlier SHAs normally.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 
+## Receiver
+
+`hgl-ai-forge receive` is the forge's side of a landing (#2962). Git runs it as a
+hook of each protected repository. It has no hub and no API token. The lander's
+push stays an ordinary `git push --atomic` of `main` and `refs/lander/mark`, so
+branch protection and writer rights are unchanged.
+
+The new mark commit states the attempt: the receiver's identity and, for a
+landing, the PR, base, head, visit and forge facts. In Git's `prepared` phase
+`main` and the mark are locked. The hook then takes the write lock of Forgejo's
+SQLite database through `sqlite3`, resolves the PR's real source repository and branch from it,
+and prepares a second Git transaction that verifies the source branch. It checks
+the attempt under these locks. A second process keeps them until Git has
+committed or aborted. So a source push, deletion, rename or rebinding, a
+dismissed review or a changed label either comes first and refuses both refs,
+or follows both.
+
+- **Visit:** a digest of the newest move in the source branch's reflog, which Git
+  writes with the ref. A return to the same commit is another visit. If Git has
+  expired that entry, the attempt is refused.
+- **Facts:** a digest of the state and labels of the PR and the named issues,
+  the reviews with their dismissal, and resolved threads. An override omits it.
+- **Identity:** from a seed in the state directory, the machine, the file system
+  and the repository's inode. A copy or a restored backup has another one, and
+  refuses every mark that names the original.
+- **Mark:** only the lander can move it, always forward from the last one.
+- **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
+  the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its
+  `hgl-receiver` line gives the identity, head, visit and facts.
+
+Set-up for repository ID `N`, as the forge's user. `STATE` is a private (0700)
+directory outside the repositories.
+
+```toml
+[receiver]
+lander = 2                          # the lander's user ID
+repositories = "/srv/forge/repos"
+database = "/srv/forge/forge.db"
+main = "main"                       # the rest are the defaults
+schema = [305]                      # table versions this program can read
+database_wait = "2s"
+source_wait = "2s"
+hold_limit = "10s"                  # then the push itself is ended
+```
+
+```sh
+hgl-ai-forge receive --config FILE --state STATE --push 1 init N
+# hooks/reference-transaction
+exec hgl-ai-forge receive --config FILE --state STATE --push $PPID "$1"
+# hooks/pre-receive.d/receiver
+exec hgl-ai-forge receive --config FILE --state STATE --push $PPID pre-receive
+```
+
+The file is read on every run. A bad one keeps the last good settings, and
+`show` prints those in force. The reason for a refusal reaches the lander from `pre-receive`. If a
+change comes after that check, only the forge's log has the reason.
+
+Limits:
+- It does not compare hub revisions or the landing settings file yet. Live
+  landing stays closed until it does (criterion 2 of #2962).
+- If the process that holds the locks is killed with SIGKILL between the check
+  and Git's commit, the push can commit without them.
+- While the locks are held, every write to the forge waits.
+- It reads Forgejo's own tables. After an upgrade that changes their version it
+  refuses landings until `schema` allows the new one.
+- A repository without the hook stores a question's ref and gives no answer. The
+  lander must then refuse it.
+
 ## Webhooks
 
 The listener serves during recovery and the open issue and PR scan.
@@ -278,5 +346,6 @@ remain on #2392.
 `cargo test --locked` runs the unit and contract tests. With
 `--features integration` the integration binary also tests the HTTP transport
 on loopback and runs the program against JetStream and a loopback API
-fixture, including restart and redelivery. The release test binaries embed
+fixture, including restart and redelivery. The receiver tests start a real Forgejo
+with a protected `main` and play the lander. The release test binaries embed
 the contract fixtures and hub layout for use outside a checkout.
