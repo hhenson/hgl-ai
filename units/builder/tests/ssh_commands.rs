@@ -10,10 +10,12 @@ use hgl_ai_builder::{
     },
     lane::Lane,
     service::Worker,
+    waits::Live,
 };
 use hgl_ai_kit::Clock as _;
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     fs,
     io::{BufRead as _, BufReader, Write as _},
     path::{Path, PathBuf},
@@ -50,10 +52,8 @@ impl Remote {
         for name in ["tree", "checks", "cap"] {
             std::os::unix::fs::symlink(support(name), root.join(name)).unwrap();
         }
-        for name in ["never", "started"] {
-            let made = Command::new("mkfifo").arg(root.join(name)).status();
-            assert!(made.unwrap().success());
-        }
+        mkfifo(&root.join("never"));
+        fs::write(root.join("host.toml"), waits("1s")).unwrap();
         Self {
             _tmp: tmp,
             root,
@@ -65,7 +65,12 @@ impl Remote {
         self.root.join(name).to_str().unwrap().into()
     }
 
+    /// Its steps wait for one second for the output that a lost command holds open.
     fn unowned(&self) -> Ssh {
+        self.unowned_with(Live::of(self.root.join("host.toml")))
+    }
+
+    fn unowned_with(&self, waits: Live) -> Ssh {
         let proxy = self.root.join("proxy");
         let alias = self.root.to_str().unwrap();
         let conn = Conn::direct(
@@ -85,11 +90,15 @@ impl Remote {
             conn,
         )
         .with_cap(&self.path("cap"))
+        .with_waits(waits)
         .recorded()
     }
 
     fn ssh(&self, owner: i128) -> Ssh {
-        let ssh = self.unowned();
+        Self::owned(self.unowned(), owner)
+    }
+
+    fn owned(ssh: Ssh, owner: i128) -> Ssh {
         ssh.set_owner(owner, 1).unwrap();
         ssh.take_over(&Cancel::default()).unwrap();
         ssh
@@ -158,13 +167,20 @@ impl Remote {
     ) -> (String, T) {
         // Both ends are open before the work starts. If it ends without a command, also by
         // a panic, the reader gets its result or the end of the file.
+        // The pipe is new each time: a child that another test forks can hold the last one
+        // open for a while, with the result of the work before (hgl-ai#3302).
         let path = self.root.join("started");
+        let _ = fs::remove_file(&path);
+        mkfifo(&path);
         let mut both = fs::File::options();
         let hold = both.read(true).write(true).open(&path).unwrap();
         let events = fs::File::open(&path).unwrap();
         let mut end = fs::File::options().write(true).open(&path).unwrap();
         drop(hold);
+        let released = RefCell::default();
         std::thread::scope(|s| {
+            // The scope waits for the work, which must also end if a check here fails.
+            let _release = ReleaseOnPanic(self, &released);
             let work = s.spawn(move || {
                 let done = work();
                 // With a command that has started nobody reads this.
@@ -179,10 +195,7 @@ impl Remote {
                 let log = fs::read_to_string(self.root.join("step.log"));
                 panic!("no command started: {line} {log:?}");
             };
-            // If `then` fails, the work must still end: the scope waits for it.
-            let end = EndOnPanic(nonce);
             then(nonce, pid);
-            drop(end);
             (nonce.into(), work.join().unwrap())
         })
     }
@@ -248,13 +261,22 @@ impl Remote {
     }
 }
 
-/// Ends the command of this nonce if the test fails meanwhile.
-struct EndOnPanic<'a>(&'a str);
+/// If the test fails, ends each wait of its commands, also of one that starts later: they
+/// read a line from a pipe that stays open in the list.
+struct ReleaseOnPanic<'a>(&'a Remote, &'a RefCell<Vec<fs::File>>);
 
-impl Drop for EndOnPanic<'_> {
+impl Drop for ReleaseOnPanic<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            hgl_ai_builder::container::kill_carriers(self.0);
+        if !std::thread::panicking() {
+            return;
+        }
+        for name in ["never", "cleanup-hangs"] {
+            let mut both = fs::File::options();
+            let pipe = both.read(true).write(true).open(self.0.root.join(name));
+            if let Ok(mut pipe) = pipe {
+                let _ = pipe.write_all(&[b'\n'; 1024]);
+                self.1.borrow_mut().push(pipe);
+            }
         }
     }
 }
@@ -283,6 +305,16 @@ fn build(head: &str) -> Value {
         "started_at":"20261222T120000Z","steps":[],"log_dir":"","status":"running",
         "taking_tree":true,"asked":{"request":{"body":{"head":head},
         "env":{"about":{"repo":"demo","issue":31}}}}})
+}
+
+fn mkfifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+/// A host file whose steps wait this long for the rest of their output.
+fn waits(step_output: &str) -> String {
+    format!("[builder.waits]\nstep_output = '{step_output}'\n")
 }
 
 fn support(name: &str) -> PathBuf {
@@ -379,6 +411,23 @@ fn a_step_whose_session_is_lost_on_a_healthy_connection_stays_tracked() {
     assert!(run.unreachable && runs(&nonce), "{run:?}");
     ssh.settle(None).unwrap();
     assert!(!runs(&nonce));
+}
+
+/// The limit is the host file's, also after a change while the builder runs.
+#[test]
+fn a_step_whose_output_stays_open_names_the_limit_in_force() {
+    let remote = Remote::new();
+    let live = Live::of(remote.root.join("host.toml"));
+    let ssh = Remote::owned(remote.unowned_with(live.clone()), 1);
+    for limit in ["1s", "2s"] {
+        remote.set("host.toml", &waits(limit));
+        live.reread();
+        let (_, run) = remote.step(&ssh, |_, pid, _| kill_waiting_helper(pid));
+        let error = run.error.unwrap();
+        let named = format!("still open after {limit} (waits.step_output)");
+        assert!(run.unreachable && error.contains(&named), "{error}");
+    }
+    ssh.settle(None).unwrap();
 }
 
 #[test]
@@ -603,8 +652,7 @@ async fn a_checkout_is_cleaned_once_before_the_next_build_has_it() {
     lane.exec.take_over(&Cancel::default()).unwrap();
     lane.take(&build(&head), &Cancel::default()).unwrap();
     let held = remote.root.join("cleanup-hangs");
-    let made = Command::new("mkfifo").arg(&held).status();
-    assert!(made.unwrap().success());
+    mkfifo(&held);
     // It keeps the cleanup waiting.
     let hold = fs::File::options().read(true).write(true).open(&held);
     let hold = hold.unwrap();
@@ -638,6 +686,44 @@ async fn a_checkout_is_cleaned_once_before_the_next_build_has_it() {
 #[should_panic(expected = "no command started: \"refused\"")]
 fn a_command_that_does_not_start_fails_its_test() {
     Remote::new().during(|| "refused", |_, _| {});
+}
+
+/// hgl-ai#3302: the scope waited for a command that nothing ended.
+#[test]
+#[should_panic(expected = "no command started: other words here")]
+fn a_command_that_does_not_name_itself_is_ended() {
+    let remote = Remote::new();
+    let script = format!(
+        "echo other words here > {}; read -r _ < {}",
+        remote.path("started"),
+        remote.path("never")
+    );
+    let live = || Command::new("/bin/sh").args(["-c", &script]).status();
+    let _ = remote.during(live, |_, _| {});
+}
+
+/// hgl-ai#3302: a child that another test had forked held the pipe of the first command.
+#[test]
+fn a_result_left_in_a_held_pipe_is_not_the_next_commands() {
+    let remote = Remote::new();
+    let mut held = vec![];
+    for nonce in [
+        "0123456789abcdef0123456789abcdef",
+        "f123456789abcdef0123456789abcdef",
+    ] {
+        let live = || {
+            let mut live = Command::new("/bin/sh");
+            live.args(["-c", &remote.blocked()]);
+            live.env("HGL_AI_RECORD", nonce).status().unwrap()
+        };
+        let (named, _) = remote.during(live, |nonce, _| {
+            let mut both = fs::File::options();
+            let pipe = both.read(true).write(true).open(remote.path("started"));
+            held.push(pipe.unwrap());
+            hgl_ai_builder::container::kill_carriers(nonce);
+        });
+        assert_eq!(named, nonce);
+    }
 }
 
 #[test]
