@@ -1,0 +1,42 @@
+{
+  "inline": [
+    {"text": "token=abc123", "masked": "[redacted]", "secret": ["abc123"]},
+    {"text": "my-token=abc", "masked": "[redacted]", "secret": ["abc"]},
+    {"text": "GITHUB_TOKEN=abc123", "masked": "[redacted]", "secret": ["abc123"]},
+    {"text": "DB_PASSWORD=hunter2", "masked": "[redacted]", "secret": ["hunter2"]},
+    {"text": "HUB_SECRET: hunter2", "masked": "[redacted]", "secret": ["hunter2"]},
+    {"text": "client_secret=xyz", "masked": "[redacted]", "secret": ["xyz"]},
+    {"text": "AWS_SECRET_ACCESS_KEY=synthetic/K7+x", "masked": "[redacted]", "secret": ["synthetic/K7+x"]},
+    {"text": "GITHUB_TOKEN=ghp_abcdefghijklmnop1234", "masked": "[redacted]", "secret": ["ghp_abcdefghijklmnop1234"]},
+    {"text": "__TOKEN=x1", "masked": "[redacted]", "secret": ["x1"]},
+    {"text": "A_B_API_KEY='x y'", "masked": "[redacted]", "secret": ["x y"]},
+    {"text": "\"client_secret\": \"xyz\"", "masked": "\"[redacted]", "secret": ["xyz"]},
+    {"text": "seed=42", "masked": "[redacted]", "secret": ["42"]},
+    {"text": "random_seed=42", "masked": "random_seed=42"},
+    {"text": "tokens=5", "masked": "tokens=5"},
+    {"text": "mytoken=5", "masked": "mytoken=5"},
+    {"text": "DB_PASSWORD_FILE=/run/x", "masked": "DB_PASSWORD_FILE=/run/x"},
+    {"text": "AUTH_TOKEN=Bearer opaque-bearer-value-01", "masked": "[redacted]", "secret": ["opaque-bearer-value-01"]},
+    {"text": "AUTH_TOKEN: bearer\topaque-bearer-value-01", "masked": "[redacted]", "secret": ["opaque-bearer-value-01"]},
+    {"text": "AUTH_TOKEN=Bearer xyz7", "masked": "[redacted]", "secret": ["xyz7"]},
+    {"text": "token=Bearer opaque-bearer-value-01", "masked": "[redacted]", "secret": ["opaque-bearer-value-01"]},
+    {"text": "AUTH_TOKEN=\"Bearer opaque-bearer-value-01\"", "masked": "[redacted]", "secret": ["opaque-bearer-value-01"]},
+    {"text": "AUTH_TOKEN=Authorization:Bearer opaque-bearer-value-01", "masked": "[redacted]", "secret": ["opaque-bearer-value-01"]},
+    {"text": "AUTH_TOKEN=Bearer opaque-bearer-value-01, next=1", "masked": "[redacted], next=1", "secret": ["opaque-bearer-value-01"]},
+    {"text": "Authorization: Bearer opaque-bearer-value-01", "masked": "Authorization: [redacted]", "secret": ["opaque-bearer-value-01"]},
+    {"text": "AUTH_TOKEN: Bearer secret: opaque-bearer-value-01", "masked": "[redacted]", "secret": ["opaque-bearer-value-01"]},
+    {"text": "token: password: hunter2", "masked": "[redacted]", "secret": ["hunter2"]},
+    {"text": "HUB_TOKEN=https://user:first,second@hub.example/x", "masked": "[redacted]hub.example/x", "secret": ["first,second"]},
+    {"text": "SIGNING_SECRET=-----BEGIN PRIVATE KEY-----\nU1lOVEhFVElDLUtFWS1CT0RZLTAx\nU1lOVEhFVElDLUtFWS1CT0RZLTAy\n-----END PRIVATE KEY-----", "masked": "[redacted]", "secret": ["U1lOVEhFVElDLUtFWS1CT0RZLTAx", "U1lOVEhFVElDLUtFWS1CT0RZLTAy"]},
+    {"text": "SIGNING_SECRET: -----BEGIN RSA PRIVATE KEY-----\nU1lOVEhFVElDLUtFWS1CT0RZLTAx\nU1lOVEhFVElDLUtFWS1CT0RZLTAy\n-----END RSA PRIVATE KEY-----", "masked": "[redacted]", "secret": ["U1lOVEhFVElDLUtFWS1CT0RZLTAx", "U1lOVEhFVElDLUtFWS1CT0RZLTAy"]},
+    {"text": "secret=-----BEGIN EC PRIVATE KEY-----\nU1lOVEhFVElDLUtFWS1CT0RZLTAx\nU1lOVEhFVElDLUtFWS1CT0RZLTAy\n-----END EC PRIVATE KEY-----", "masked": "[redacted]", "secret": ["U1lOVEhFVElDLUtFWS1CT0RZLTAx", "U1lOVEhFVElDLUtFWS1CT0RZLTAy"]},
+    {"text": "SIGNING_SECRET=-----BEGIN PRIVATE KEY-----\r\nU1lOVEhFVElDLUtFWS1CT0RZLTAx\r\nU1lOVEhFVElDLUtFWS1CT0RZLTAy\r\n-----END PRIVATE KEY-----", "masked": "[redacted]", "secret": ["U1lOVEhFVElDLUtFWS1CT0RZLTAx", "U1lOVEhFVElDLUtFWS1CT0RZLTAy"]},
+    {"text": "SIGNING_SECRET=-----BEGIN PRIVATE KEY-----\\nU1lOVEhFVElDLUtFWS1CT0RZLTAx\\nU1lOVEhFVElDLUtFWS1CT0RZLTAy\\n-----END PRIVATE KEY-----", "masked": "[redacted]", "secret": ["U1lOVEhFVElDLUtFWS1CT0RZLTAx", "U1lOVEhFVElDLUtFWS1CT0RZLTAy"]},
+    {"text": "-----BEGIN PRIVATE KEY-----\nU1lOVEhFVElDLUtFWS1CT0RZLTAx\nU1lOVEhFVElDLUtFWS1CT0RZLTAy\n-----END PRIVATE KEY-----", "masked": "[redacted]", "secret": ["U1lOVEhFVElDLUtFWS1CT0RZLTAx", "U1lOVEhFVElDLUtFWS1CT0RZLTAy"]}
+  ],
+  "whole": [
+    {"text": "SIGNING_SECRET=\"-----BEGIN PRIVATE KEY-----\nU1lOVEhFVElDLUtFWS1CT0RZLTAx\nU1lOVEhFVElDLUtFWS1CT0RZLTAy\n-----END PRIVATE KEY-----\"", "masked": "SIGNING_SECRET=\"[redacted]\"", "secret": ["U1lOVEhFVElDLUtFWS1CT0RZLTAx", "U1lOVEhFVElDLUtFWS1CT0RZLTAy"]},
+    {"text": "SIGNING_SECRET=-----BEGIN PRIVATE KEY-----\nU1lOVEhFVElDLUtFWS1CT0RZLTAx\nU1lOVEhFVElDLUtFWS1CT0RZLTAy", "masked": "[redacted]", "secret": ["U1lOVEhFVElDLUtFWS1CT0RZLTAx", "U1lOVEhFVElDLUtFWS1CT0RZLTAy"]},
+    {"text": "SIGNING_SECRET=-----BEGIN PRIVATE KEY-----\nU1lOVEhFVElDLUtFWS1CT0RZLTAx\nU1lOVEhFVElDLUtFWS1CT0RZLTAy\n-----END PRIVATE KEY-----\nAUTH_TOKEN=Bearer opaque-bearer-value-01\nend", "masked": "[redacted]\n[redacted]\nend", "secret": ["U1lOVEhFVElDLUtFWS1CT0RZLTAx", "U1lOVEhFVElDLUtFWS1CT0RZLTAy", "opaque-bearer-value-01"]}
+  ]
+}
