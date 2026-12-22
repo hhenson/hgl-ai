@@ -731,6 +731,46 @@ mod tests {
             assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
         }
 
+        #[test]
+        fn a_limit_first_seen_after_the_exit_does_not_replace_the_lost_census() {
+            let (_dir, mut child) = child_with_missing_marker(&std::process::Command::new("cat"));
+            drop(child.take_stdin());
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+            // SAFETY: waitid writes only to `info`; WNOWAIT leaves the child to reap.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(rc, 0);
+            let mut counts = 0;
+            let error = child
+                .supervise_profile(
+                    None,
+                    |_| false,
+                    |_, _| {
+                        counts += 1;
+                        if counts > MAX_INCOMPLETE {
+                            return Sample::new();
+                        }
+                        Sample {
+                            // Only the last strict count sees the worker over the cap.
+                            rss: if counts == MAX_INCOMPLETE { 2 << 30 } else { 1 },
+                            ..gap(Gap::NewProcess)
+                        }
+                    },
+                    || NO_LIMIT,
+                    None,
+                    || true,
+                )
+                .unwrap_err();
+            assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+            assert_eq!(counts, MAX_INCOMPLETE);
+        }
+
         /// A tree that forks and exits at every count, over a real leader. `rss` is what
         /// each incomplete count still sees, and the leader's input closes after `counts`.
         fn churn(

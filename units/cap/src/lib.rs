@@ -1171,8 +1171,7 @@ impl CapChild {
             let now = Instant::now();
             // A cleanup delay cannot create a new timeout or erase a
             // limit already observed while the step was running.
-            let ended = out.limit_reached() || out.stopped;
-            if !cleaning_up && !ended {
+            if !cleaning_up && !out.limit_reached() && !out.stopped {
                 if self.stop.load(Ordering::SeqCst) {
                     out.stopped = true;
                 } else if !exited && expired(now) {
@@ -1190,10 +1189,11 @@ impl CapChild {
                     // Retry stale ledger publication even if the cause is unchanged
                     // and the outgoing builder no longer has a heartbeat.
                     pause(lost.as_ref().expect("observed census loss"));
-                } else if ended || !(out.limit_reached() || out.stopped) {
+                } else if !gap.limited() || !(out.limit_reached() || out.stopped) {
                     // `cap` itself has no reservation to retain: dropping the child
-                    // stops its tree. A limit or a stop that this same count found is
-                    // the result, and its cleanup starts a strict count of its own.
+                    // stops its tree. Only a running command's limit or stop, found by
+                    // the count that lost it, is the result instead; its cleanup then
+                    // starts a strict count of its own.
                     return Err(io::Error::other(gap));
                 }
             }
