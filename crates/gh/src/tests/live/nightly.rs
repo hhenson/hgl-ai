@@ -10,8 +10,16 @@ use hgl_ai_proto::build::{ReceiptGeneration, StepStatus, StepSummary};
 use hgl_ai_proto::timer::secs_to_stamp;
 
 const DUE: i64 = 20_833 * DAY + 2 * 3600;
-const RECIPE: &str =
-    "repo = 'hgl-ai'\n[[step]]\nname = 'integration'\non = ['nightly']\nrun = 'true'\n";
+const RECIPE: &str = "repo = 'hgl-ai'
+[[step]]
+name = 'integration'
+on = ['nightly']
+run = 'true'
+[[step]]
+name = 'v3-integration'
+on = ['nightly']
+run = 'true'
+";
 
 async fn setup(b: &Bus) -> (Fixture, u64, [BuilderRecord; 2]) {
     setup_repos(b, &[REPO]).await
@@ -21,7 +29,16 @@ async fn setup_repos(b: &Bus, repos: &[&str]) -> (Fixture, u64, [BuilderRecord; 
     let mut fx = Fixture::new(repos);
     fx.api.set(|r| {
         r.main = "1".repeat(40);
-        r.file(&"1".repeat(40), "recipes/hgl-ai.toml", RECIPE);
+        for (path, text) in [
+            ("recipes/hgl-ai.toml", RECIPE),
+            ("units/cap/Cargo.toml", ""),
+            (
+                "units/cap/src/lib.rs",
+                "mod a {\n    #[test]\n    fn one() {}\n}\n",
+            ),
+        ] {
+            r.file(&"1".repeat(40), path, text);
+        }
     });
     let (_, rev) = store::recipe_put(b, RECIPE, None).await.unwrap();
     let lanes = PLATFORMS.map(|platform| {
@@ -508,7 +525,11 @@ async fn nightly_pins_each_watched_main_against_the_central_recipe_and_alerts_pe
     assert_eq!(check(&b, &fx, DUE + DAY + 1).await, notes);
 }
 
-/// A batch of one slot whose Linux build failed one test of a unit and whose macOS build passed.
+/// A made-up credential that the red build's tests printed.
+const PRINTED: &str = "synthetic-credential";
+
+/// A batch of one slot whose Linux build failed one test of a unit and whose macOS build
+/// passed. The test printed lines that look like the gate's own.
 async fn red(b: &Bus, fx: &Fixture, due: i64, rev: u64, lanes: &[BuilderRecord; 2]) -> String {
     fx.run(dispatch(b, &fx.s, due, std::iter::once(REPO)))
         .await
@@ -523,13 +544,19 @@ async fn red(b: &Bus, fx: &Fixture, due: i64, rev: u64, lanes: &[BuilderRecord; 
         if lane.platform == Platform::Linux {
             run.status = BuildStatus::Fail;
             run.steps = vec![StepSummary::new("v3-integration", StepStatus::Fail)];
-            run.errors = vec![
+            run.errors = [
+                "units/cap: test a::one".to_owned(),
+                format!("password={PRINTED}"),
+                format!("units/cap: test {PRINTED}"),
+            ]
+            .map(|message| {
                 serde_json::from_value(serde_json::json!({
-                    "step": "v3-integration", "message": "units/cap: test a::one",
-                    "start": 0, "end": 1
+                    "step": "v3-integration", "message": message, "start": 0, "end": 1
                 }))
-                .unwrap(),
-            ];
+                .unwrap()
+            })
+            .into();
+            run.errors_total = 3;
         }
         let (to, seq) = (&r.job.reply_to, r.delivery.unwrap());
         store::publish_job_receipt(b, &lane.inbox, to, &run, &r.job, seq)
@@ -566,6 +593,8 @@ async fn a_red_nightly_opens_one_issue_and_the_next_one_adds_to_it() {
             "{}",
             issue.body
         );
+        assert!(issue.body.contains("- and 2 more in the logs\n"));
+        assert!(!issue.body.contains(PRINTED), "{}", issue.body);
         assert!(issue.comments.is_empty());
     });
     // The next red nightly: one comment. A write whose record was lost adds none.
@@ -580,6 +609,8 @@ async fn a_red_nightly_opens_one_issue_and_the_next_one_adds_to_it() {
         assert_eq!(r.issue(n).comments.len(), 1);
         let body = r.issue(n).comments[0]["body"].as_str().unwrap().to_owned();
         assert!(body.contains(&second), "{body}");
+        assert!(body.contains("- `v3-integration`: `units/cap: test a::one`"));
+        assert!(!body.contains(PRINTED), "{body}");
         r.issue(n).closed = true;
     });
     // A closed issue is left alone.

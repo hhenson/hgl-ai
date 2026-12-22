@@ -428,11 +428,13 @@ impl Gate<'_> {
             }
             // Whatever the policy asks after findings, an open one stops the
             // landing, also where an earlier clean fills every stage (#3388).
-            if let Some(at) = open {
-                let why = format!("review findings at EVT {at}");
-                let e = match names {
-                    Some(_) => ends(Status::Fails, "findings", "BLOCKED", why),
-                    None => anyhow::Error::msg(why),
+            if let Some(open) = open {
+                let why = format!("review findings at EVT {}", open.at);
+                // An answer that saw an older main waits for its next review.
+                let e = if names.is_none() || open.old_main {
+                    anyhow::Error::msg(why)
+                } else {
+                    ends(Status::Fails, "findings", "BLOCKED", why)
                 };
                 st.take::<()>(4, Err(e));
             }

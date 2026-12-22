@@ -397,6 +397,14 @@ pub(crate) fn reviews<'a>(
     Ok(reviews)
 }
 
+/// A finding that no review answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Open {
+    pub at: u64,
+    /// A later clean review lacks only the `main` that its stage needs.
+    pub old_main: bool,
+}
+
 impl<'a> Checked<'a> {
     pub(crate) fn require_signoff(&self) -> anyhow::Result<()> {
         if self.change.signers.known().is_ok_and(|s| !s.is_empty()) {
@@ -415,26 +423,40 @@ impl<'a> Checked<'a> {
     }
 
     /// The last finding at this head that no later clean review answers. A receipt that
-    /// can earn no credit answers nothing: none of a seat that wrote the change, and one
-    /// of a family that wrote it only where the rule in `judged` lets its reviewer count.
+    /// can earn no credit answers nothing: none of a seat that wrote the change, and none
+    /// that every stage of the rule in `judged` refuses. Without a rule no review holds
+    /// either, and only a receipt of a family that wrote the change is left out.
     pub(crate) fn unanswered_finding(
         &self,
         policy: Result<&PolicyDoc, &str>,
         judged: Option<&Judgement>,
-    ) -> Option<u64> {
+    ) -> Option<Open> {
         let last = (*self.change.last_finding.known().ok()?)?;
         let wrote = |r: &Receipt| {
             let seats = self.change.contributors.known();
             seats.is_ok_and(|s| s.contains(&r.seat))
         };
-        let answered = |r: &Receipt| {
-            r.verdict == "clean"
-                && r.seq > last
-                && matches!(r.proof, ProofFact::Proven { .. })
-                && !wrote(r)
-                && (!self.by_writer_family(r) || judged.is_some_and(|j| j.counts_writer(policy, r)))
+        let judged = judged.filter(|j| j.rule().is_some());
+        let eligible = |r: &Receipt| match judged {
+            Some(j) => j.takes(policy, &self.change, r),
+            None => !self.by_writer_family(r),
         };
-        (!self.receipts.iter().any(answered)).then_some(last)
+        let mut old_main = false;
+        for r in &self.receipts {
+            if r.verdict != "clean"
+                || r.seq <= last
+                || !matches!(r.proof, ProofFact::Proven { .. })
+                || wrote(r)
+            {
+                continue;
+            }
+            if eligible(r) {
+                return None;
+            }
+            let main = MainFact::Current;
+            old_main |= eligible(&Receipt { main, ..r.clone() });
+        }
+        Some(Open { at: last, old_main })
     }
 
     pub(crate) fn missing_signoff_reason(&self) -> Option<String> {
