@@ -792,6 +792,26 @@ async fn an_unanswered_limits_call_takes_its_group_with_it() {
     assert_groups_gone(&h, 1);
 }
 
+/// #3020: the CLI's exit ends each check, although a helper in its group still holds the
+/// output, and the helper goes with it. So it does where the CLI never answers.
+#[tokio::test]
+async fn a_check_ends_with_its_cli_and_takes_its_group_with_it() {
+    let h = Host::new();
+    let _open = held_fifo(&h.root.join("helper"));
+    let describe = h.call(&["describe", "--json"], b"");
+    assert_eq!(
+        describe.result()["version"],
+        "0.172.0",
+        "{}",
+        describe.stdout
+    );
+    assert_groups_gone(&h, 1);
+    let version = at_its_limit(&h, async |cfg| hgl_ai_seat_codex::codex::version(cfg).await).await;
+    let why = version.unwrap_err().why;
+    assert_eq!(why, "the CLI's version was not given in time");
+    assert_groups_gone(&h, 1);
+}
+
 #[test]
 fn describe_and_health_read_the_cli() {
     let h = Host::new();

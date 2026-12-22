@@ -1,15 +1,19 @@
-//! A CLI call apart from a turn, as in `seat-agy` (#2804). A helper the CLI leaves
-//! behind can hold its pipes open, so its exit ends the call and takes the rest of its
-//! process group with it.
+//! A bounded CLI call apart from a turn, as in `seat-agy` (#2804). A helper the CLI
+//! leaves behind can hold its pipes open, so its exit ends the call and takes the rest
+//! of its process group with it.
 use hgl_ai_kit::adaptor::proc::{self, TreeId};
 use std::{
     io,
     process::{Command, ExitStatus},
     time::Duration,
 };
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 /// How long to wait for a killed group to be gone.
 const GONE: Duration = Duration::from_secs(5);
+/// How long output may stay open after the exit, as in the kit's `proc::run`.
+/// Only a helper that left the group can still hold it.
+pub(super) const DRAIN: Duration = Duration::from_secs(2);
 
 /// A CLI from `unattended::command`, which leads its own session and group.
 pub(super) struct Cli {
@@ -91,4 +95,60 @@ impl Drop for Cli {
     fn drop(&mut self) {
         self.signal();
     }
+}
+
+pub(super) enum Failure {
+    Start(io::Error),
+    Read(io::Error),
+    Wait(io::Error),
+    TooLarge,
+    TimedOut,
+}
+
+/// Run `cmd` to its exit within `timeout`: whether it succeeded, and at most
+/// `limit` bytes of stdout. The cleanup after the exit has its own bounds.
+pub(super) async fn output(
+    cmd: Command,
+    limit: usize,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>), Failure> {
+    let mut cli = Cli::spawn(cmd).map_err(Failure::Start)?;
+    let mut stdout = cli.child.stdout.take().expect("piped");
+    let mut bytes = Vec::new();
+    let exited = tokio::time::timeout(timeout, async {
+        tokio::select! {
+            read = read(&mut stdout, &mut bytes, limit) => {
+                read?;
+                cli.exited().await
+            }
+            exited = cli.exited() => exited,
+        }
+        .map_err(Failure::Wait)
+    })
+    .await
+    .unwrap_or(Err(Failure::TimedOut));
+    if let Err(e) = exited {
+        cli.kill().await;
+        return Err(e);
+    }
+    let status = cli.wait().await.map_err(Failure::Wait)?;
+    // What the CLI wrote before its exit is still in the pipe.
+    if let Ok(read) = tokio::time::timeout(DRAIN, read(&mut stdout, &mut bytes, limit)).await {
+        read?;
+    }
+    Ok((status.success(), bytes))
+}
+
+// read_buf keeps what it read when the call is cancelled.
+async fn read(
+    stdout: &mut (impl AsyncRead + Unpin),
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), Failure> {
+    while stdout.read_buf(bytes).await.map_err(Failure::Read)? > 0 {
+        if bytes.len() > limit {
+            return Err(Failure::TooLarge);
+        }
+    }
+    Ok(())
 }

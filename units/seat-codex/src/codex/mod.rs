@@ -206,44 +206,27 @@ impl NoVersion {
 }
 
 /// The most of `codex --version`'s output read.
-const MAX_VERSION_OUTPUT: u64 = 4096;
+const MAX_VERSION_OUTPUT: usize = 4096;
 
 /// The CLI's version (`codex --version`: `codex-cli 0.172.0`).
 pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt as _;
-    let base = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
+    use child::Failure;
+    let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
-    let mut cmd = tokio::process::Command::from(base);
-    cmd.arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => NoVersion {
-            not_installed: true,
-            why: "the CLI is not installed".into(),
-        },
-        _ => NoVersion::other(format!("could not start the CLI: {e}")),
-    })?;
-    let stdout = child.stdout.take();
-    let read = async {
-        let mut bytes = Vec::new();
-        if let Some(s) = stdout {
-            s.take(MAX_VERSION_OUTPUT)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|e| NoVersion::other(format!("reading the CLI's version: {e}")))?;
-        }
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| NoVersion::other(format!("waiting for the CLI: {e}")))?;
-        Ok::<_, NoVersion>((status.success(), bytes))
-    };
-    let (ok, bytes) = tokio::time::timeout(cfg.usage_timeout, read)
+    cmd.arg("--version").stderr(std::process::Stdio::null());
+    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout)
         .await
-        .map_err(|_| NoVersion::other("the CLI's version was not given in time"))??;
+        .map_err(|e| match e {
+            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
+                not_installed: true,
+                why: "the CLI is not installed".into(),
+            },
+            Failure::Start(e) => NoVersion::other(format!("could not start the CLI: {e}")),
+            Failure::Read(e) => NoVersion::other(format!("reading the CLI's version: {e}")),
+            Failure::Wait(e) => NoVersion::other(format!("waiting for the CLI: {e}")),
+            Failure::TooLarge => NoVersion::other("the CLI gave no version"),
+            Failure::TimedOut => NoVersion::other("the CLI's version was not given in time"),
+        })?;
     version_of(&String::from_utf8_lossy(&bytes))
         .filter(|_| ok)
         .ok_or_else(|| NoVersion::other("the CLI gave no version"))
