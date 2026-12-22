@@ -63,6 +63,25 @@ pub enum Withdrawal {
 
 const PUBLIC: &str = "doc.lander.queue.";
 
+fn check_land(fixed: &Value, body: &Value) -> Result<()> {
+    ensure!(
+        fixed["kind"] == "req.lander.land" && fixed["v"] == 1,
+        "invalid Land request"
+    );
+    ensure!(
+        matches!(
+            fixed["sender"].as_str(),
+            Some("coordinator" | "console" | "slack" | "operator")
+        ),
+        "unauthorized Land sender"
+    );
+    ensure!(
+        crate::schema::accepts("req.lander.land.v1", body),
+        "invalid Land body"
+    );
+    Ok(())
+}
+
 pub(crate) fn token(repo: &str) -> Result<String> {
     ensure!(hub::is_repo(repo), "invalid queue repository");
     hub::key_token(repo).map_err(anyhow::Error::msg)
@@ -248,15 +267,14 @@ impl Queue {
         let accepted = BTreeMap::<String, Accepted>::deserialize(&value["accepted"])?;
         let mut places = BTreeSet::new();
         for (id, r) in &accepted {
+            check_land(&r.fixed, &r.body)?;
             ensure!(
                 hub::is_id(id)
                     && r.fixed["id"] == *id
-                    && r.fixed["kind"] == "req.lander.land"
                     && r.fixed["about"]["repo"] == repo
                     && r.fixed["about"]["head"].as_str().is_some_and(full_head)
                     && r.seq > 0
-                    && places.insert(r.seq)
-                    && crate::schema::accepts("req.lander.land.v1", &r.body),
+                    && places.insert(r.seq),
                 "invalid accepted Land request"
             );
         }
@@ -274,7 +292,9 @@ impl Queue {
             "missing or inconsistent Land history"
         );
         ensure!(
-            through >= asks.len() as u64 && !asks.iter().skip(1).any(|a| a.under_way),
+            asks.windows(2)
+                .all(|w| accepted[&w[0].request].seq < accepted[&w[1].request].seq)
+                && !asks.iter().skip(1).any(|a| a.under_way),
             "invalid dispatch order"
         );
         let drop_state = value.get("dropping").context("missing drop state")?;
@@ -308,24 +328,12 @@ impl Queue {
     /// before accepting a replacement or another dispatch.
     pub fn apply(&mut self, m: &Message, intake: Time) -> Result<()> {
         let env = &m.env;
-        ensure!(
-            crate::schema::accepts("req.lander.land.v1", &m.body),
-            "invalid Land body"
-        );
+        ensure!(env.check().is_ok(), "invalid Land request");
+        let fixed = env.fixed();
+        check_land(&fixed, &m.body)?;
         ensure!(
             m.place.stream == hub::memory::REQUESTS && m.place.seq > 0,
             "invalid REQ position"
-        );
-        ensure!(
-            env.check().is_ok() && env.kind == "req.lander.land" && env.v == 1,
-            "invalid Land request"
-        );
-        ensure!(
-            matches!(
-                env.sender.as_str(),
-                "coordinator" | "console" | "slack" | "operator"
-            ),
-            "unauthorized Land sender"
         );
         let about = env.about.as_ref().context("missing target")?;
         ensure!(about.repo.as_ref() == Some(&self.repo), "wrong repository");
@@ -334,7 +342,6 @@ impl Queue {
         ensure!(full_head(head), "invalid Land head");
         let issue = about.issue.filter(|i| *i != pr);
         ensure!(pr > 0 && issue != Some(0), "invalid task binding");
-        let fixed = env.fixed();
         if let Some(prior) = self.accepted.get(&env.id) {
             ensure!(
                 prior.fixed == fixed && prior.body == m.body,

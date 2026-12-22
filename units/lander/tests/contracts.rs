@@ -313,6 +313,10 @@ async fn dispatch_uses_req_order_even_with_equal_intake_or_skewed_clocks() {
     let next = Journal::acquire(h, "hgl-ai", "second", ttl).await.unwrap();
     let mut restarted = next.queue().clone();
     let q = restarted.clone();
+    let mut inverted = json!(q);
+    inverted["asks"] = q.document()["asks"].take();
+    assert_eq!(inverted["asks"][0]["pr"], 12);
+    assert!(Queue::restore("hgl-ai", &inverted).is_err());
     restarted.begin(&q.asks()[0]).unwrap();
     assert_eq!(restarted.asks()[0].pr, 50);
     assert_eq!(restarted.asks()[1].pr, 12);
@@ -330,6 +334,27 @@ async fn dispatch_uses_req_order_even_with_equal_intake_or_skewed_clocks() {
     m.place.seq = 9;
     m.env.id = "older".into();
     assert!(restarted.apply(&m, intake()).is_err());
+}
+
+#[test]
+fn sender_and_version_are_checked_at_intake_and_on_private_reload() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    let original = request();
+    q.apply(&original, intake()).unwrap();
+    for (key, value) in [("sender", json!("tester")), ("v", json!(2))] {
+        let mut bad = original.clone();
+        let mut env = json!(original.env);
+        env[key] = value.clone();
+        bad.env = serde_json::from_value(env).unwrap();
+        bad.env.check().unwrap();
+        assert!(Queue::new("hgl-ai").unwrap().apply(&bad, intake()).is_err());
+
+        let mut state = json!(q);
+        state["accepted"][&original.env.id]["fixed"][key] = value;
+        assert!(Queue::restore("hgl-ai", &state).is_err());
+        state["asks"] = json!([]);
+        assert!(Queue::restore("hgl-ai", &state).is_err());
+    }
 }
 
 #[test]
