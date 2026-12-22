@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::Digest;
 
 use crate::clock::{Clock, Time, compact};
 
@@ -543,6 +544,21 @@ pub struct Message {
 struct Wire {
     env: Envelope,
     body: Value,
+}
+
+/// What `msg` fixed: the hex SHA-256 of its fixed envelope and its body. A request asked
+/// again under its id is the same request only where this is the same.
+pub(crate) fn binding(msg: &Message) -> String {
+    let mut env = msg.env.fixed();
+    if msg.env.passed
+        && let Some(fields) = env.as_object_mut()
+    {
+        // Only the unit's private pass subject can attest that the asker named no host.
+        fields.remove("host");
+    }
+    let fixed = serde_json::json!({ "env": env, "body": msg.body });
+    let digest = sha2::Sha256::digest(fixed.to_string().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 enum NoteTarget<'a> {

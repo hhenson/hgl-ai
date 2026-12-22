@@ -119,6 +119,8 @@ struct State {
     order: u64,
     places: HashMap<&'static str, u64>,
     messages: Vec<Stored>,
+    /// (stream, seq) → order, also of a record since removed: a settlement outlives it.
+    orders: HashMap<(&'static str, u64), u64>,
     /// (stream, id) → (place, order): once for an id.
     ids: HashMap<(&'static str, String), (Place, u64)>,
     /// Every publish, note and request attempt (subject, id), in call order.
@@ -155,7 +157,8 @@ struct State {
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
-/// read and before it returns; `put:<doc>`, an update before it is written, and
+/// read and before it returns; `create:<doc>` and `put:<doc>`, a first write and an
+/// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
@@ -194,6 +197,7 @@ impl State {
             by: by.map(str::to_owned),
             order: self.order,
         };
+        self.orders.insert((stream, stored.place.seq), self.order);
         self.messages.push(stored.clone());
         stored
     }
@@ -1230,12 +1234,8 @@ impl Hub for MemoryClient {
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         let state = self.hub.lock();
         let consumer = state.consumers.get(&format!("{identity}\0{durable}"));
-        let order = state
-            .messages
-            .iter()
-            .find(|m| m.place == *place)
-            .map(|m| m.order);
-        let (Some(order), Some(c)) = (order, consumer) else {
+        let order = state.orders.get(&(place.stream.as_str(), place.seq));
+        let (Some(&order), Some(c)) = (order, consumer) else {
             return Ok(false);
         };
         Ok(c.acked.contains(&order)
@@ -1332,6 +1332,7 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.hub.pass(&format!("create:{name}")).await;
         self.write(name, DocWrite::Create(value))
     }
 
