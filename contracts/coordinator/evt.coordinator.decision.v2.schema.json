@@ -69,6 +69,12 @@
       ],
       "description": "v2's state, applied. not-acted is added (the card): a new rule that runs without acting; its decision is not acted on."
     },
+    "tier": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3,
+      "description": "Added (hgl-ai#3382): the risk tier that the coordinator computed for the change at about.head, 1 to 3 as v2's tier labels name them. An applied `candidate` decision carries it, and is published again when the tier changes. The forge adaptor sees to it that the pull request has a tier label at least as high. It lowers none."
+    },
     "supersedes": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
