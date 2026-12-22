@@ -9,7 +9,10 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?i:\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
         r"|(?i:\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,})",
         r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
-        r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
+        // A name may have a prefix, as an environment variable has. `seed` takes none:
+        // a failing test's `random_seed=42` is evidence.
+        r"|(?i:\b(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key|(?:access[_-]?)?token",
+        r#"|secret(?:[_-]access[_-]key)?)|seed)["']?[ \t]*[:=][ \t]*)"#,
         r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
         r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
         r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#,
@@ -62,4 +65,39 @@ pub fn single_line(s: &str, max_bytes: usize) -> String {
         escaped.push_str(suffix);
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_whose_name_has_a_prefix_is_masked() {
+        for (text, masked) in [
+            ("token=abc123", "[redacted]"),
+            ("my-token=abc", "[redacted]"),
+            ("GITHUB_TOKEN=abc123", "[redacted]"),
+            ("DB_PASSWORD=hunter2", "[redacted]"),
+            ("HUB_SECRET: hunter2", "[redacted]"),
+            ("client_secret=xyz", "[redacted]"),
+            ("AWS_SECRET_ACCESS_KEY=synthetic/K7+x", "[redacted]"),
+            ("GITHUB_TOKEN=ghp_abcdefghijklmnop1234", "[redacted]"),
+            ("__TOKEN=x1", "[redacted]"),
+            ("A_B_API_KEY='x y'", "[redacted]"),
+            (r#""client_secret": "xyz""#, r#""[redacted]"#),
+            ("seed=42", "[redacted]"),
+        ] {
+            assert_eq!(redact(text), masked, "{text}");
+            let line = format!("env: A=1 {text}\nB=2, end");
+            assert_eq!(redact(&line), format!("env: A=1 {masked}\nB=2, end"));
+        }
+        for text in [
+            "random_seed=42",
+            "tokens=5",
+            "mytoken=5",
+            "DB_PASSWORD_FILE=/run/x",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
 }
