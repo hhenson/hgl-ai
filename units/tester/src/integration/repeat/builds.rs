@@ -351,6 +351,9 @@ async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
         let tick = tick(&p);
         let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
         let ask = asked.next().await.unwrap().unwrap();
+        let env = &ask.message.as_ref().unwrap().env;
+        let given = env.until.unwrap() - env.time;
+        assert_eq!(given.num_seconds(), i64::from(wait), "from {first}");
         p.clock.advance(chrono::Duration::seconds(61));
         if planned == 1 {
             // The wait is over before the answer comes.
