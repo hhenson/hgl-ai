@@ -641,8 +641,8 @@ pub struct AdmissionWait {
     pub ahead_bytes: Option<u64>,
     /// The pool's configured size.
     pub pool_bytes: u64,
-    /// What the running steps are charged: each its residency plus the growth still
-    /// expected of it, or its whole grant without an RSS reading.
+    /// What the running steps are charged: their residency plus the held share of the
+    /// growth still expected, or the whole grant of a step without an RSS reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charged_bytes: Option<u64>,
     /// What the running steps with an RSS reading hold.
