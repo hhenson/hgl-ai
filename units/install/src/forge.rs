@@ -6,6 +6,7 @@ pub mod backup;
 mod ini;
 pub mod rights;
 mod service;
+mod storage;
 mod store;
 use anyhow::{Result, ensure};
 use rights::{ForgeRole, PROBES};

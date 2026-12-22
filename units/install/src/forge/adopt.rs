@@ -1,7 +1,7 @@
 //! Read-only checks from v2 forge/adopt.rs, render.rs and config/forge_install.rs.
 //! Check a frozen pair of reviewed files. Never resolve a path from either.
 
-use super::ini::Ini;
+use super::{ini::Ini, service::Sandbox, storage};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -42,7 +42,7 @@ enum ForgeDatabase {
     Postgres,
 }
 
-fn name_ok(s: &str) -> bool {
+pub(super) fn name_ok(s: &str) -> bool {
     s != "root"
         && s.bytes().any(|b| b != b'0')
         && s.len() <= 40
@@ -153,6 +153,12 @@ pub fn check(root: &Path, f: ForgeInstall) -> Result<()> {
             "cannot confirm SQLite writes for [database] PATH and journals, review mount settings manually"
         );
     }
+    let blocked = blocked(&ini, &f.server, &sandbox);
+    ensure!(
+        blocked.is_empty(),
+        "cannot confirm service access for {}, review mount settings manually",
+        blocked.join(", ")
+    );
     report!(
         "offline Forgejo settings and ExecStart config path match, distinct external directories in explicit absolute v2 and storage PATH settings to review: {}",
         external_paths(&ini, &f.server).len()
@@ -217,6 +223,54 @@ fn external_paths(ini: &Ini, s: &ForgeServer) -> Vec<(String, String)> {
     out
 }
 
+/// The settings whose secret file the service cannot read, or whose explicit directory below
+/// `data_dir` it cannot write. Only names of settings, as in `problems`.
+fn blocked(ini: &Ini, s: &ForgeServer, sandbox: &Sandbox) -> Vec<String> {
+    let mut out = Vec::new();
+    for (section, key, used) in secrets(ini) {
+        if used
+            && let Some(path) = ini.secret_file(section, key)
+            && !path.is_ok_and(|path| sandbox.file_readable(path))
+        {
+            out.push(format!("[{section}] {key}_URI"));
+        }
+    }
+    // Forgejo resolves these against its work path, and storage in its own way.
+    let work = Path::new(&s.data_dir);
+    let fixed = PATH_KEYS
+        .into_iter()
+        .filter(|(section, ..)| matches!(*section, "repository" | "server" | "log" | "indexer"))
+        .filter_map(|(section, key, _)| {
+            let value = ini.get(section, key).filter(|v| !v.is_empty())?;
+            Some((
+                format!("[{section}] {key}"),
+                storage::plain(work.join(value)),
+            ))
+        });
+    let storages = storage::directories(ini, &s.data_dir)
+        .into_iter()
+        .filter_map(|d| Some((d.setting?, d.path)));
+    for (setting, path) in fixed.chain(storages) {
+        let writable =
+            path.is_some_and(|path| !path.starts_with(work) || sandbox.directory_writable(&path));
+        if !writable && !out.contains(&setting) {
+            out.push(setting);
+        }
+    }
+    out
+}
+
+/// Each secret, and whether Forgejo uses it with these settings.
+fn secrets(ini: &Ini) -> [(&'static str, &'static str, bool); 4] {
+    let lfs = ini.boolean("server", "LFS_START_SERVER") == Some(true);
+    [
+        ("security", "SECRET_KEY", true),
+        ("security", "INTERNAL_TOKEN", true),
+        ("oauth2", "JWT_SECRET", true),
+        ("server", "LFS_JWT_SECRET", lfs),
+    ]
+}
+
 /// A path the unit can list in `ReadWritePaths`, which separates by whitespace.
 fn listable(p: &str) -> bool {
     !p.trim_end_matches('/').is_empty()
@@ -272,17 +326,22 @@ fn problems(ini: &Ini, f: &ForgeInstall) -> Vec<String> {
             p.push(format!("{what} cannot be listed in ReadWritePaths"));
         }
     }
-    let lfs = ini.boolean("server", "LFS_START_SERVER") == Some(true);
-    for (section, key, required) in [
-        ("security", "SECRET_KEY", true),
-        ("security", "INTERNAL_TOKEN", true),
-        ("oauth2", "JWT_SECRET", true),
-        ("server", "LFS_JWT_SECRET", lfs),
-    ] {
+    for (section, key, required) in secrets(ini) {
         if required && !ini.valid_secret_source(section, key) {
             p.push(format!(
                 "[{section}] expected {key} or a valid {key}_URI, exactly one"
             ));
+        }
+    }
+    // Forgejo falls back to its default for a value that it cannot read.
+    for (section, key) in [
+        ("server", "LFS_START_SERVER"),
+        ("openid", "ENABLE_OPENID_SIGNUP"),
+    ] {
+        if ini.get(section, key).is_some_and(|v| !v.is_empty())
+            && ini.boolean(section, key).is_none()
+        {
+            p.push(format!("[{section}] {key} is not a recognized boolean"));
         }
     }
     // With DISABLE_REGISTRATION true the default is false, but an explicit
@@ -448,6 +507,26 @@ data_dir = "/var/lib/forgejo"
     }
 
     #[test]
+    fn a_set_boolean_that_forgejo_cannot_read_is_drift() {
+        let f = forge();
+        let base = rendered().replace("LFS_START_SERVER = false\n", "");
+        for (section, key) in [
+            ("server", "LFS_START_SERVER"),
+            ("openid", "ENABLE_OPENID_SIGNUP"),
+        ] {
+            let with = |v: &str| format!("{base}\n[{section}]\n{key} = {v}");
+            for bad in ["tRuE", "OnN", "oN", "2", "enabled", "nO", "private-marker"] {
+                let named = format!("[{section}] {key} is not a recognized boolean");
+                assert_eq!(drift(&with(bad), &f), [named], "{bad}");
+            }
+            for unset in ["", "''", "# tRuE", "no", "False"] {
+                assert_eq!(drift(&with(unset), &f), Vec::<String>::new(), "{unset}");
+            }
+        }
+        assert!(drift(&base, &f).is_empty());
+    }
+
+    #[test]
     fn comments_secrets_and_tcp_listener() {
         let f = forge();
         for empty in ["# comment", "; nothing", "''", "\"\" ; comment", "``"] {
@@ -522,6 +601,125 @@ data_dir = "/var/lib/forgejo"
                 assert!(report[0].contains(key) && !report[0].contains(bad));
             }
         }
+    }
+
+    /// What `blocked` reports for `ini` under a hardened unit with `extra` settings.
+    fn denied(ini: &str, extra: &str) -> Vec<String> {
+        let f = forge();
+        assert!(drift(ini, &f).is_empty());
+        let unit = format!(
+            "[Service]\nUser=forgejo\nWorkingDirectory=/var/lib/forgejo\nExecStart=/x web -c={}\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nReadWritePaths=/var/lib/forgejo\n{extra}",
+            ini_path(&f.server)
+        );
+        let sandbox = super::super::service::reviewed_sandbox(
+            &unit,
+            &f.binary,
+            &f.server.run_user,
+            &f.server.data_dir,
+            &ini_path(&f.server),
+        )
+        .unwrap();
+        blocked(&Ini::parse(ini).unwrap(), &f.server, &sandbox)
+    }
+
+    #[test]
+    fn the_service_must_be_able_to_read_each_secret_file() {
+        let text = rendered().replace("LFS_START_SERVER = false", "LFS_START_SERVER = true");
+        for (section, key, literal) in [
+            ("security", "SECRET_KEY", "a"),
+            ("security", "INTERNAL_TOKEN", "b"),
+            ("oauth2", "JWT_SECRET", "c"),
+            ("server", "LFS_JWT_SECRET", "d"),
+        ] {
+            let with = |uri: &str| {
+                text.replace(&format!("{key} = {literal}"), &format!("{key}_URI = {uri}"))
+            };
+            let named = [format!("[{section}] {key}_URI")];
+            for uri in ["file:/etc/keys/one%20two", "FILE:///etc/keys/one%20two"] {
+                let ini = with(uri);
+                // Forgejo opens the escaped spelling, not `one two`.
+                let others = "InaccessiblePaths=/etc/keys/one /etc/key \"/etc/keys/one two\"";
+                assert!(denied(&ini, others).is_empty());
+                for mount in ["/etc", "/etc/keys/"] {
+                    assert_eq!(denied(&ini, &format!("InaccessiblePaths={mount}")), named);
+                }
+            }
+            assert_eq!(denied(&with("file:/home/svc/key"), ""), named);
+            assert_eq!(denied(&with("file:/tmp/key"), ""), named);
+            assert!(denied(&with("file:/home/svc/key"), "ProtectHome=read-only").is_empty());
+            assert!(denied(&with("file:/etc/%2e%2e/k%00"), "").is_empty());
+            // Go would escape these, so Forgejo would open another name.
+            for other in [
+                "/etc/k\u{e9}y",
+                "/etc/<key>",
+                "/etc/k^",
+                "/etc/{key}",
+                "/etc/k|",
+            ] {
+                assert_eq!(denied(&with(&format!("file:{other}")), ""), named);
+            }
+        }
+        // Forgejo does not read the LFS secret while LFS is off.
+        let off = rendered().replace("LFS_JWT_SECRET = d", "LFS_JWT_SECRET_URI = file:/tmp/key");
+        assert!(denied(&off, "").is_empty());
+    }
+
+    #[test]
+    fn explicit_directories_below_the_data_directory_must_be_writable() {
+        let root = "/var/lib/forgejo";
+        let text = rendered().replace("LFS_START_SERVER = false", "LFS_START_SERVER = true");
+        // Forgejo resolves a storage path against APP_DATA_PATH, others against the work path.
+        for (section, key, base) in [
+            ("repository", "ROOT", root),
+            ("server", "APP_DATA_PATH", root),
+            ("log", "ROOT_PATH", root),
+            ("indexer", "ISSUE_INDEXER_PATH", root),
+            ("indexer", "REPO_INDEXER_PATH", root),
+            ("lfs", "PATH", "/var/lib/forgejo/data"),
+            ("server", "LFS_CONTENT_PATH", "/var/lib/forgejo/data"),
+            ("attachment", "PATH", "/var/lib/forgejo/data"),
+            ("packages", "PATH", "/var/lib/forgejo/data"),
+            ("picture", "AVATAR_UPLOAD_PATH", "/var/lib/forgejo/data"),
+            (
+                "picture",
+                "REPOSITORY_AVATAR_UPLOAD_PATH",
+                "/var/lib/forgejo/data",
+            ),
+            ("storage.packages", "PATH", "/var/lib/forgejo/data"),
+        ] {
+            let name = section.split('.').next().unwrap();
+            let named = [format!("[{name}] {key}")];
+            for (value, base) in [
+                (format!("{root}/area/one"), root),
+                ("area/one".into(), base),
+                ("./area//one/".into(), base),
+            ] {
+                let ini = format!("{text}\n[{section}]\n{key} = {value}");
+                let other = if base == root { "data/area" } else { "area" };
+                for unrelated in [format!("{base}/area/on"), format!("{root}/{other}")] {
+                    assert!(denied(&ini, &format!("ReadOnlyPaths={unrelated}")).is_empty());
+                }
+                for (deny, path) in [
+                    ("ReadOnlyPaths", "area"),
+                    ("ReadOnlyPaths", "area/one"),
+                    ("InaccessiblePaths", "area/one"),
+                ] {
+                    let deny = format!("{deny}={base}/{path}");
+                    assert_eq!(denied(&ini, &deny), named, "{value} {deny}");
+                }
+                let reopened = format!("ReadOnlyPaths={base}/area\nReadWritePaths={base}/area/one");
+                assert!(denied(&ini, &reopened).is_empty());
+            }
+            // The report counts a directory elsewhere for a manual review.
+            let elsewhere = format!("{text}\n[{section}]\n{key} = /srv/one");
+            assert!(denied(&elsewhere, "").is_empty());
+        }
+        // One setting can place several storages. Traversal needs a manual review.
+        let shared = format!("{text}\n[storage]\nPATH = all");
+        let deny = format!("ReadOnlyPaths={root}/data/all");
+        assert_eq!(denied(&shared, &deny), ["[storage] PATH"]);
+        let up = format!("{text}\n[avatar]\nPATH = ../up");
+        assert_eq!(denied(&up, ""), ["[avatar] PATH"]);
     }
 
     #[test]

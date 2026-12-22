@@ -58,6 +58,11 @@ the command line.
    this table before or with roles. Roles and workers share these settings,
    including optional `tree.branch_prefix`. Supply reviewed skills
    under `[skills.<name>]` with absolute `path` and `sha256`.
+   `[limits] adaptor_seconds`, 300 by default, is how long an adaptor's
+   `describe` or `usage` may run. Stage refuses less than 254, the
+   adaptor's own default limits together, since the adaptor must end its
+   CLI itself. It can be staged alone and acts from the next command. A
+   refused value leaves the last one in force, which doctor shows.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -146,7 +151,8 @@ the command line.
    `hgl-v3-places`. Review the script and run it as root with the same
    reviewed installer binary as its only argument. It verifies the digest,
    publishes the helper and sudo rule on their respective filesystems and
-   provisions `/opt/hgl-v3/places`. Only the bridge can add registry entries.
+   provisions `/opt/hgl-v3/places`. A retry finishes a directory that an
+   interrupted run left empty. Only the bridge can add registry entries.
    Shared tree and role launchers and the further user's confined turn
    use umask 007 for new checkout files. Bridge, login and transfer commands
    retain umask 077. Keep both homes and login directories private. Login
@@ -420,6 +426,12 @@ the effective `WorkingDirectory`, INI work path, TCP listener, web URL
 and database type. Set `WorkingDirectory` to `data_dir`. The check refuses
 root changes, bind mounts and other unsupported filesystem mappings.
 Use a static service user other than `root` or UID 0.
+The same holds for `Group` and each of `SupplementaryGroups`.
+`Environment` may set `FORGEJO_WORK_DIR` or `GITEA_WORK_DIR` to exactly
+`data_dir`, but no other `FORGEJO_*` or `GITEA_*` variable.
+`EnvironmentFile`, `PassEnvironment`, `ExecCondition`, `ExecStartPre`,
+`ExecStartPost`, `ExecReload`, `ExecReloadPost`, `ExecStop` and
+`ExecStopPost` must be absent or reset to empty.
 The check considers `PrivateTmp`, `ProtectHome`,
 `ProtectSystem` and explicit mounts. The binary must remain executable,
 the config visible and the work directory writable. With the v2
@@ -438,6 +450,21 @@ for the file, its parent and the journal, WAL and shared-memory files.
 Relative database paths start at the work directory. Use a plain file path.
 After INI interpolation, a percent sign or a leading `//` in the database
 path requires manual review. Use literal spaces in filenames.
+
+The service must be able to read each secret file that it uses, and to
+write each directory inside `data_dir` that a setting names and Forgejo
+uses. The check compares these paths with the unit's mount rules and names
+the setting that fails. It resolves them as Forgejo 15 does:
+
+- `[repository] ROOT`, `[server] APP_DATA_PATH`, `[log] ROOT_PATH` and the
+  indexer paths start at the work path.
+- Attachments, LFS, avatars, archives, packages and Actions files start at
+  `APP_DATA_PATH`, or at the path of the `[storage]` or `[storage.*]`
+  section that they use. `LFS_CONTENT_PATH` and the avatar paths of
+  `[picture]` stand in for the `PATH` of their own section. Storage that is
+  off or remote is left out. A storage type that Forgejo refuses fails.
+- A secret file has the escaped spelling of its URI as its name, so `%20`
+  is three characters. A character that Forgejo would escape itself fails.
 
 The install lock, sign-in and closed registration including OpenID are
 required. Supply each required secret once, either as a nonempty value or
@@ -467,12 +494,13 @@ separately before live use.
 
 The local archive checks, dump age and SQLite integrity check come from
 v2 `forge/backup.rs` at the revision above. Use a frozen 0700 staging
-directory containing only the cold `store/` and one Forgejo capture.
-Use the v2 SQLite `.backup` output `forge.db` with optional `app.ini`
-(both 0600), or the existing 0600 `forge.zip` format. The SQLite path
-requires `sqlite3` and checks the repository table and database integrity
-read-only. ZIP contents are opaque. Keep the original dump modification
-time. Prepare the two halves together while writes are quiescent.
+directory containing only the cold `store/` and one Forgejo capture. Use
+the v2 SQLite `.backup` output `forge.db` with optional `app.ini` (both
+0600), or the existing 0600 `forge.zip` format. The SQLite path requires
+`sqlite3` and checks the repository table and database integrity
+read-only, however long that takes. ZIP contents are opaque. Keep the
+original dump modification time. Prepare the two halves together while
+writes are quiescent.
 
 1. Run `install backup SRC DEST` with an empty private destination on an
    operator-mounted off-host volume. Keep the printed manifest SHA-256
