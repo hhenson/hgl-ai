@@ -804,13 +804,17 @@ async fn admit_while(
                 while pending(&d.value) {
                     // A running leader ends by itself. A queued one starts only
                     // under the successor, which waits for this build to let go.
-                    if shutdown.is_cancelled() && d.value["status"] == "queued" {
+                    // One read decides both: a stop after it still wakes the wait.
+                    let stopping = shutdown.is_cancelled();
+                    if stopping && d.value["status"] == "queued" {
                         return Ok(Admitted::Successor);
                     }
                     tokio::select! {
                         v=watch.next()=>d=v.context("work record disappeared")??,
                         _=stopped.notified()=>bail!("ended"),
-                        _=cancelled(shutdown), if !shutdown.is_cancelled()=>{}
+                        _=cancelled(shutdown), if !stopping=>{
+                            d=h.doc_get(&d.name).await?.context("work record disappeared")?;
+                        }
                     }
                 }
                 continue;

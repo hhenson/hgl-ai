@@ -116,6 +116,33 @@ async fn fresh_waits_for_the_new_record_and_checks_its_inputs() {
     }
 }
 
+/// hgl-ai#3024: the stop comes after the follower has read the leader's record.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_follower_leaves_a_queued_leader_at_a_stop_and_keeps_a_running_one() {
+    for (status, leaves) in [("queued", true), ("running", false)] {
+        let (_, h) = hub();
+        h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+        let leader = record(FIRST, status);
+        let written = h.doc_create(&key(FIRST), leader).await.unwrap();
+        let follower = record(THIRD, "running");
+        let (cancel, shutdown) = (Cancel::default(), Cancel::default());
+        let free = async { Ok(()) };
+        let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, free);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        shutdown.cancel();
+        if leaves {
+            assert!(matches!(waiting.await.unwrap(), Admitted::Successor));
+            continue;
+        }
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let mut passed = record(FIRST, "pass");
+        passed["fingerprint"] = CLAIM.into();
+        h.doc_update(&key(FIRST), passed, written).await.unwrap();
+        assert!(matches!(waiting.await.unwrap(), Admitted::Answer(..)));
+    }
+}
+
 async fn worker(root: &std::path::Path) -> Worker {
     let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
     Worker::new(Lane::new(cfg).await.unwrap())
