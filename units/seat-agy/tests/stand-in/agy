@@ -12,11 +12,22 @@ if test -f "${0%/*}/legacy-cli"; then
     token=$dir/antigravity-oauth-token
     version=1.5.29
 fi
+# A helper that keeps our output open, in our group, until the test's FIFO closes.
+if test -p "${0%/*}/helper"; then
+    echo "$$" >> "${0%/*}/groups"
+    (read -r _ < "${0%/*}/helper") &
+fi
+if test -p "${0%/*}/hang"; then
+    echo started > "${0%/*}/hang"
+    read -r _ < "${0%/*}/helper"
+fi
 case "$1" in
   --version) echo "agy version $version"; exit 0 ;;
   login)
     test "$2" = --no-browser
+    if test -f "$HOME/silent-login"; then exit 0; fi
     echo 'Open https://login.example/authorize' >&2
+    if test -f "$HOME/hasty-login"; then exit 0; fi
     IFS= read -r code
     test "$code" = pasted-code-0f3a
     if ! test -f "$HOME/unchanged-login"; then
@@ -46,7 +57,7 @@ test "$1 $2 $3 $4 $5" = '--input-format stream-json --output-format stream-json 
 test -L "$token"
 if test -f "${0%/*}/check-tools"; then
     test "$RUSTUP_HOME" = "${0%/*}/.rustup"
-    case ":$PATH:" in *":${0%/*}/.cargo/bin:"*) ;; *) exit 9 ;; esac
+    case ":$PATH:" in *":${0%/*}/host-cargo/bin:"*) ;; *) exit 9 ;; esac
     mkdir -p "$HOME/.cargo/registry"
     echo cache > "$HOME/.cargo/registry/cache"
 fi
@@ -75,6 +86,14 @@ case "$input" in
     exit 1 ;;
   *quota*)
     echo '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota exceeded for the current plan","resets_at":"2026-12-03T13:55:17Z"}}'
+    exit 3 ;;
+  *retries-result*)
+    echo '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota exceeded for the current plan"}}' ;;
+  *recovers*)
+    echo '{"event":"error","message":"rate limit exceeded, retrying"}' ;;
+  *late-limit*)
+    echo '{"event":"result","result":{"status":"ERROR","error":"failed","resets_at":"2026-12-03T13:55:17Z"}}'
+    echo 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}' >&2
     exit 3 ;;
   *refusal*)
     echo '{"event":"result","result":{"status":"ERROR","error":"PERMISSION_DENIED: model unavailable"}}'

@@ -599,7 +599,8 @@ where
             tracing::warn!("checking operator Land asks: {e}");
             operator_error.get_or_insert(e);
         }
-        let mut capacity_round = None;
+        let mut published_caps = None;
+        let mut capacity_error = None;
         match read {
             Ok((round, infos, rate, missing)) => {
                 if let Err(e) = phase(
@@ -746,6 +747,38 @@ where
                         Ok(()) => {}
                     }
                 }
+                // Before routing and the train, whose work has no bound: seats wait for this
+                // row after a cap change or a restart (hgl-ai#3047).
+                if let Some(b) = bus
+                    && !hold
+                        .as_deref()
+                        .is_some_and(|h| table::hold_active(h, Utc::now()))
+                {
+                    match phase(
+                        "capacity",
+                        capacity.publish(
+                            &crate::forge::by_repo(gh, s, b),
+                            b,
+                            s,
+                            &round,
+                            |preparation| {
+                                crate::cap::capacity_cadence_secs(
+                                    o.interval,
+                                    round_started.elapsed(),
+                                    previous_round_work,
+                                    preparation,
+                                )
+                            },
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(caps) => published_caps = caps,
+                        // A one-shot run still routes, then reports it.
+                        Err(e) if o.once => capacity_error = Some(e),
+                        Err(e) => tracing::warn!("reading dispatch capacity: {e}"),
+                    }
+                }
                 if let Some(b) = bus
                     && !hold
                         .as_deref()
@@ -784,7 +817,6 @@ where
                 {
                     phase("train", train()).await;
                 }
-                capacity_round = Some(round);
             }
             Err(Error::GraphqlReserve(rate)) => {
                 hold = Some(match hold_incomplete(bus, s, &rate, out).await {
@@ -863,41 +895,32 @@ where
             }
         }
         if let Some(b) = bus {
-            let observed = capacity_round.as_ref().filter(|_| {
+            if let Some(e) = capacity_error {
+                return Err(first_error(operator_error, e));
+            }
+            // An uncapped publisher also needs current coordinator policy. Routing and the
+            // train ran since the row was published: count their work, and let a hold set
+            // meanwhile clear idle intake.
+            let published = published_caps.filter(|_| {
                 !hold
                     .as_deref()
                     .is_some_and(|h| table::hold_active(h, Utc::now()))
             });
-            // An uncapped publisher also needs current coordinator policy.
-            let caps = if let Some(round) = observed {
-                match phase(
-                    "capacity",
-                    capacity.publish(
-                        &crate::forge::by_repo(gh, s, b),
-                        b,
-                        s,
-                        round,
-                        |preparation| {
-                            crate::cap::capacity_cadence_secs(
-                                o.interval,
-                                round_started.elapsed(),
-                                previous_round_work,
-                                preparation,
-                            )
-                        },
-                    ),
-                )
-                .await
-                {
-                    Ok(caps) => caps,
-                    Err(e) if o.once => return Err(first_error(operator_error, e)),
-                    Err(e) => {
-                        tracing::warn!("reading dispatch capacity: {e}");
-                        None
+            let caps = match published {
+                // Idle intake judges capped repositories only.
+                Some(caps) if s.open_pr_caps.is_empty() => Some(caps),
+                Some((row, _)) => {
+                    let forges = crate::forge::by_repo(gh, s, b);
+                    match Box::pin(capacity.refresh(&forges, b, s, row)).await {
+                        Ok(caps) => caps,
+                        Err(e) if o.once => return Err(first_error(operator_error, e)),
+                        Err(e) => {
+                            tracing::warn!("counting work for idle intake: {e}");
+                            None
+                        }
                     }
                 }
-            } else {
-                None
+                None => None,
             };
             if let Err(e) = phase(
                 "idle_repos",

@@ -14,7 +14,7 @@
 # env file (the SDK of the pin's HGRAPH_TAG, under the builder's sdk table);
 # HGL_HGRAPH_DEPS comes from the same table.
 repo = "hgl_std"
-env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "8fed2dbd499679ccb5f0fb8e595f84351fb3a0a1", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "ff5803561f0a1b7b485855e93be8fc3de83b41a2", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 # Files no step reads. Any other path no step names runs every step (hgl-ai#1742).
 inert = [".github/**", "AGENTS.md", "LICENSE", "README.md", "spec/**"]
 
@@ -27,14 +27,14 @@ sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "34a5debc69586ae642300130fd155abd20faef88"
+rev = "211357bce665d80d7b0b0fb4560a7f826412990f"
 cargo = true
 
 [[git]]
 name = "core"
 repo = "hgl_core"
 # The spec/hgl_core gitlink at the compiler pin above.
-rev = "21892146446e8f4afb234cf0a8dbb897c945d3fa"
+rev = "9ca7aee956c5f01b2f82aac419956220b2faf2a6"
 
 [[step]]
 name = "compiler"
@@ -44,7 +44,9 @@ git_local() {
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always "$@"
 }
 PIN=$(git_local --git-dir="$HGL_AI_GIT_COMPILER" rev-parse HEAD)
-if [ "${HGL_AI_BUILD_COLD:-0}" = 1 ]; then
+# macOS Seatbelt gives each step its own HOME and removes it when the step
+# ends, so there the later steps can only read hgl from the build directory.
+if [ "${HGL_AI_BUILD_COLD:-0}" = 1 ] || [ "$(uname -s)" = Darwin ]; then
   cache="$HGL_AI_BUILD_DIR/compiler-cache"
 else
   cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core"

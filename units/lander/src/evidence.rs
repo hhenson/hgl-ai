@@ -1,0 +1,557 @@
+//! One fact per original authenticated EVT place (#2630). No routed copies.
+pub(crate) mod carry;
+pub use carry::main_carries;
+mod writers;
+pub use writers::Writers;
+
+use crate::git::full_head;
+use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
+use crate::review_judge::{Judgement, Outcome, Refusal};
+use hgl_ai_kit::{
+    Message,
+    hub::{self, Seat},
+};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+#[derive(Clone, Copy)]
+pub struct Target<'a> {
+    pub repo: &'a str,
+    pub issue: u64,
+    pub pr: u64,
+    pub head: &'a str,
+    pub main: &'a str,
+}
+
+/// The hub can retain a redelivery beyond its deduplication window. A
+/// replay cannot move evidence past a finding or a revocation cutoff.
+pub(crate) fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
+    ordered_originals(events, false)
+}
+
+/// A tier check rebuilds label history from the unfiltered EVT prefix.
+/// Check places before deduplication: a second delivery can occupy a new place.
+pub(crate) fn complete_originals(events: &[Message]) -> Result<Vec<&Message>, String> {
+    ordered_originals(events, true)
+}
+
+fn ordered_originals(events: &[Message], complete: bool) -> Result<Vec<&Message>, String> {
+    let mut places = BTreeMap::new();
+    for m in events.iter().filter(|m| m.place.stream == hub::EVENTS) {
+        if m.place.seq == 0 || places.insert(m.place.seq, m).is_some_and(|old| old != m) {
+            return Err("invalid or conflicting EVT place".into());
+        }
+    }
+    if complete && places.keys().next_back().copied() != Some(places.len() as u64) {
+        return Err("incomplete EVT history for landing risk".into());
+    }
+    let mut ids = BTreeMap::new();
+    let mut first = Vec::new();
+    for m in places.into_values() {
+        if let Some(old) = ids.insert(&m.env.id, m) {
+            let mut fixed = m.env.fixed();
+            // A takeover bridge can publish the previous bridge's decided
+            // end. Only the publisher can change, never a receipt's sender.
+            if bridge(old, "evt.bridge.turn")
+                && bridge(m, "evt.bridge.turn")
+                && matches!(
+                    m.body["phase"].as_str(),
+                    Some("ended" | "failed" | "round-end-done")
+                )
+            {
+                fixed["sender"] = json!(old.env.sender);
+            }
+            if old.env.fixed() != fixed || old.body != m.body {
+                return Err("conflicting EVT identity".into());
+            }
+        } else {
+            first.push(m);
+        }
+    }
+    Ok(first)
+}
+
+fn bridge(m: &Message, kind: &str) -> bool {
+    m.place.stream == hub::EVENTS
+        && m.place.seq > 0
+        && m.env.kind == kind
+        && m.env.v == 2
+        && m.env
+            .sender
+            .strip_prefix("bridge.")
+            .is_some_and(hub::is_host)
+        && m.env.check().is_ok()
+}
+
+pub(crate) fn family(s: &str) -> bool {
+    (1..=23).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+// Match coordinator::class::one. A wildcard, unrecognized value or
+// disagreement is unknown, even when only the label scope changes case.
+fn label(issue: Option<&Message>, scope: &str, allowed: &[&str]) -> Fact<String> {
+    let unknown = || {
+        Fact::Unknown(format!(
+            "missing, invalid or conflicting {scope} label on bound task"
+        ))
+    };
+    let Some(names) = issue.and_then(|m| m.body["names"].as_array()) else {
+        return unknown();
+    };
+    let mut found = None;
+    for name in names {
+        let Some(name) = name.as_str() else {
+            return unknown();
+        };
+        let Some((prefix, value)) = name.split_once(':') else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case(scope) {
+            continue;
+        }
+        let Some(&canonical) = allowed.iter().find(|s| s.eq_ignore_ascii_case(value)) else {
+            return unknown();
+        };
+        if found.is_some_and(|prev| prev != canonical) {
+            return unknown();
+        }
+        found = Some(canonical);
+    }
+    found.map_or_else(unknown, |s| Fact::Known(s.into()))
+}
+
+pub struct Checked<'a> {
+    pub(crate) target: Target<'a>,
+    pub change: Change,
+    pub receipts: Vec<Receipt>,
+    writer_conflict: bool,
+    excluded: Excluded,
+}
+
+// Keep one bounded diagnostic per kind outside the facts used for judging.
+// Neither a revoked finding nor its checkout can establish a review stage.
+#[derive(Default)]
+struct Excluded {
+    receipt: Option<Refusal>,
+    signoff: Option<Refusal>,
+}
+
+#[derive(Default)]
+pub(crate) struct Reviews<'a> {
+    pub eligible: Vec<Review<'a>>,
+    excluded: Excluded,
+}
+
+/// Serializes as evt.lander.status.v1 body.review. The judgement supplies
+/// item 2 separately, so the coordinator never has to parse its text.
+#[derive(Debug, serde::Serialize)]
+pub struct WriterConflict {
+    pub wrote: Vec<String>,
+    #[serde(skip)]
+    pub judgement: Judgement,
+}
+
+impl std::fmt::Display for WriterConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.judgement, f)
+    }
+}
+
+impl std::error::Error for WriterConflict {}
+
+fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static str> {
+    let b = &m.body;
+    let s = m.env.from_seat().ok_or("no stamped seat")?;
+    let matches = match &s {
+        Seat::Worker { role, repo, issue } => {
+            !signoff
+                && m.env.account.is_some()
+                && m.env.model.is_some()
+                && b.get("receipt_checkout").is_some()
+                && repo == t.repo
+                && *issue == t.issue
+                && (role == "review" || role.starts_with("review-"))
+        }
+        Seat::Control { .. } => signoff,
+        Seat::Topic { repo, issue, .. } => signoff && repo == t.repo && *issue == t.issue,
+    };
+    let role = if signoff { "architect" } else { "reviewer" };
+    let schema = if signoff {
+        "evt.roles.signoff.v2"
+    } else {
+        "evt.roles.receipt.v2"
+    };
+    if !matches
+        || !crate::schema::accepts(schema, b)
+        || m.env.role.as_deref() != Some(role)
+        || serde_json::from_value::<Seat>(b["reviewer"].clone())
+            .ok()
+            .as_ref()
+            != Some(&s)
+    {
+        return Err("reviewer disagrees with bridge");
+    }
+    if !b["family"].as_str().is_some_and(family)
+        || !b["model"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || m.env
+            .model
+            .as_ref()
+            .is_some_and(|model| b["model"] != *model)
+        || b.get("receipt_identity")
+            .is_some_and(|i| *i != json!([role, b["family"], b["model"]]))
+        || !b["main"].as_str().is_some_and(full_head)
+        || !b["evidence"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || !matches!(b["verdict"].as_str(), Some("clean" | "findings"))
+        || (signoff && (b["kind"] != "signoff" || b["verdict"] != "clean"))
+        || (!signoff && b.get("kind").is_some_and(|k| k != "review"))
+    {
+        return Err("invalid bridge receipt");
+    }
+    if let Some(c) = b.get("receipt_checkout")
+        && (c["main"] != b["main"]
+            || !c["request"].as_u64().is_some_and(|n| n > 0)
+            || !c["base"]
+                .as_str()
+                .is_some_and(|base| !base.is_empty() && (!hub::is_head(base) || base == b["main"])))
+    {
+        return Err("checkout disagrees with receipt");
+    }
+    Ok(match s {
+        Seat::Topic { name, .. } => Seat::Control { name },
+        _ => s,
+    })
+}
+
+/// Filter once at the original EVT place, before reading review bases. Keep an
+/// invalid identity for refusal diagnostics but never trust its delta base.
+pub(crate) struct Review<'a> {
+    event: &'a Message,
+    signoff: bool,
+    seat: Result<String, &'static str>,
+    writer_family: bool,
+}
+
+impl<'a> Review<'a> {
+    fn delta_covered(&self, on_main: impl Fn(&str) -> bool) -> bool {
+        self.event.body.get("review_base").is_none() || self.base().is_some_and(on_main)
+    }
+
+    pub(crate) fn reviewed_main(&self, on_main: impl Fn(&str) -> bool) -> Option<&'a str> {
+        if self.signoff
+            || self.seat.is_err()
+            || self.writer_family
+            || self.event.body["verdict"] != "clean"
+            || !self.delta_covered(on_main)
+        {
+            return None;
+        }
+        self.event.body["main"].as_str()
+    }
+
+    pub(crate) fn base(&self) -> Option<&'a str> {
+        self.seat.as_ref().ok()?;
+        if self.writer_family || self.event.body["verdict"] != "clean" {
+            return None;
+        }
+        self.event.body["review_base"]
+            .as_str()
+            .filter(|s| full_head(s))
+    }
+}
+
+pub(crate) fn reviews<'a>(
+    t: Target<'_>,
+    originals: &[&'a Message],
+    writers: &Writers,
+    after: u64,
+    revoked: impl Fn(&str, u64) -> bool,
+) -> Result<Reviews<'a>, String> {
+    if !full_head(t.head) || !full_head(t.main) {
+        return Err("invalid review target".into());
+    }
+    let mut reviews = Reviews::default();
+    let mut answers = BTreeMap::<u64, &Message>::new();
+    let mut revoked_answers = BTreeSet::new();
+    let mut without_checkout = HashSet::new();
+    for &m in originals {
+        let signoff = bridge(m, "evt.roles.signoff");
+        if !(signoff || bridge(m, "evt.roles.receipt")) {
+            continue;
+        }
+        let Some(a) = m.env.about.as_ref() else {
+            continue;
+        };
+        if a.repo.as_deref() != Some(t.repo)
+            || a.issue.unwrap_or(t.pr) != t.issue
+            || a.pr != Some(t.pr)
+            || a.head.as_deref() != Some(t.head)
+            || m.body["repo"] != t.repo
+            || m.body["pr"] != t.pr
+            || m.body["head"] != t.head
+        {
+            continue;
+        }
+        let seat = identity(m, t, signoff).and_then(|s| s.key().map_err(|_| "bad seat"));
+        let revoked = revoked(&m.env.sender, m.place.seq);
+        // Sign-offs have no checkout key. An unverified reviewer cannot
+        // authenticate one either. Keep the original place of exact copies
+        // even if the bridge publishes them again after the cutoff.
+        if signoff || (seat.is_err() && m.body["verdict"] == "findings") {
+            let mut stamp = m.env.fixed();
+            stamp["id"] = serde_json::Value::Null;
+            if !without_checkout.insert((stamp, &m.body)) {
+                continue;
+            }
+        }
+        // A bridge can redeliver the same checkout answer under a new
+        // event ID. It cannot move past findings or change the answer.
+        if !signoff
+            && seat.is_ok()
+            && let Some(request) = m.body["receipt_checkout"]["request"].as_u64()
+        {
+            let key = (&m.env.sender, request);
+            if revoked_answers.contains(&key) {
+                continue;
+            }
+            if revoked {
+                revoked_answers.insert(key);
+            } else if let Some(first) = answers.get(&request) {
+                let mut fixed = m.env.fixed();
+                fixed["id"] = json!(first.env.id);
+                if first.body != m.body || first.env.fixed() != fixed {
+                    return Err(format!("conflicting review answers for checkout {request}"));
+                }
+                continue;
+            } else {
+                answers.insert(request, m);
+            }
+        }
+        // Deduplicate against earlier visits before discarding their credit.
+        if m.place.seq <= after {
+            continue;
+        }
+        if signoff && seat.as_ref().is_ok_and(|key| writers.seats.contains(key)) {
+            continue;
+        }
+        if revoked {
+            if let Ok(seat) = seat
+                && m.body["verdict"] == "clean"
+            {
+                let slot = if signoff {
+                    &mut reviews.excluded.signoff
+                } else {
+                    &mut reviews.excluded.receipt
+                };
+                *slot = Some(Refusal {
+                    seq: m.place.seq,
+                    seat,
+                    why: format!("revoked bridge identity {}", m.env.sender),
+                });
+            }
+            continue;
+        }
+        // The lander requires independence even when a policy stage omits
+        // family_not_in. Keep the original for the missing-review diagnostic.
+        let writer_family = !signoff
+            && m.body["family"]
+                .as_str()
+                .is_some_and(|f| writers.families.contains(f));
+        reviews.eligible.push(Review {
+            event: m,
+            signoff,
+            seat,
+            writer_family,
+        });
+    }
+    Ok(reviews)
+}
+
+impl<'a> Checked<'a> {
+    pub(crate) fn require_signoff(&self) -> anyhow::Result<()> {
+        if self.change.signers.known().is_ok_and(|s| !s.is_empty()) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            self.missing_signoff_reason()
+                .unwrap_or_else(|| "missing architect signoff".into())
+        )
+    }
+
+    pub(crate) fn missing_signoff_reason(&self) -> Option<String> {
+        let r = self.excluded.signoff.as_ref()?;
+        self.change
+            .signers
+            .known()
+            .is_ok_and(Vec::is_empty)
+            .then(|| format!("missing architect signoff at EVT {} ({})", r.seq, r.why))
+    }
+
+    pub(crate) fn require_review(&self, mut review: Judgement) -> anyhow::Result<Judgement> {
+        if let Outcome::Stage { refused, .. } = &mut review.outcome
+            && let Some(reason) = &self.excluded.receipt
+        {
+            refused.push(reason.clone());
+        }
+        if self.writer_conflict
+            && matches!(review.outcome, Outcome::Stage { .. })
+            && let Fact::Known(authors) = &self.change.authors
+        {
+            return Err(WriterConflict {
+                wrote: authors.clone(),
+                judgement: review,
+            }
+            .into());
+        }
+        anyhow::ensure!(review.holds(), "{review}");
+        Ok(review)
+    }
+
+    /// A missing writer link prevents judgement even if a policy does not
+    /// name authors. Each proof belongs to its own original, never its seat's latest.
+    pub fn check(
+        t: Target<'a>,
+        events: &[Message],
+        on_main: impl Fn(&str) -> bool,
+        main_fact: impl Fn(&str) -> MainFact,
+        revoked: impl Fn(&str, u64) -> bool,
+    ) -> Result<Self, String> {
+        let events = originals(events)?;
+        let writers = Writers::from_originals(&t, &events, &on_main)?;
+        // Standalone bridge fixtures have no forge visit. If the input
+        // includes that history, use the same verified visit as dispatch.
+        let after = if events.iter().any(|m| {
+            m.env.sender == "forge"
+                && m.env.kind == "evt.forge.pr"
+                && m.env.v == 1
+                && m.env
+                    .about
+                    .as_ref()
+                    .is_some_and(|a| a.repo.as_deref() == Some(t.repo) && a.pr == Some(t.pr))
+        }) {
+            crate::tier::from_originals(t, &events)
+                .map_err(|e| e.to_string())?
+                .after
+        } else {
+            0
+        };
+        let reviews = reviews(t, &events, &writers, after, revoked)?;
+        Ok(Self::from_originals(
+            t, &events, writers, reviews, on_main, main_fact,
+        ))
+    }
+
+    pub(crate) fn from_originals(
+        t: Target<'a>,
+        events: &[&Message],
+        writers: Writers,
+        reviews: Reviews<'_>,
+        on_main: impl Fn(&str) -> bool,
+        main_fact: impl Fn(&str) -> MainFact,
+    ) -> Self {
+        let issue = events
+            .iter()
+            .copied()
+            .filter(|m| {
+                m.env.sender == "forge"
+                    && m.env.kind == "evt.forge.issue"
+                    && m.env.v == 1
+                    && m.place.stream == hub::EVENTS
+                    && m.body["kind"] == "issue-labelled"
+                    && m.body["number"] == t.issue
+                    && m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(t.repo)
+            })
+            .max_by_key(|m| m.place.seq);
+        let authors: Vec<_> = writers.families.into_iter().collect();
+        // A finding at the head sets the cutoff independently of whether
+        // the reviewer can supply proof for a clean stage.
+        let last_finding = reviews
+            .eligible
+            .iter()
+            .filter(|r| !r.signoff && r.event.body["verdict"] == "findings")
+            .map(|r| r.event.place.seq)
+            .max();
+        let mut signers = BTreeSet::new();
+        let mut receipts = Vec::new();
+        let mut writer_conflict = false;
+        for review in reviews.eligible {
+            let m = review.event;
+            let b = &m.body;
+            let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+            let delta = b.get("review_base");
+            let proven = review.delta_covered(&on_main);
+            let result = review.seat;
+            if review.signoff {
+                if result.is_ok() && proven {
+                    signers.insert(text("family"));
+                }
+                continue;
+            }
+            let proof = match &result {
+                Err(e) => ProofFact::Refused((*e).into()),
+                Ok(_) if review.writer_family => {
+                    writer_conflict |= b["verdict"] == "clean";
+                    ProofFact::Refused(format!(
+                        "reviewer family {} is among writer families [{}]",
+                        text("family"),
+                        authors.join(", ")
+                    ))
+                }
+                Ok(_) if !proven => ProofFact::Refused("review base is not on main".into()),
+                Ok(_) => ProofFact::Proven {
+                    kind: Proof::Bridge,
+                    note: None,
+                },
+            };
+            let effort = match (result.is_ok(), b["receipt_effort"].as_str()) {
+                (true, Some(s)) if !s.trim().is_empty() => Fact::Known(s.into()),
+                (true, _) => Fact::Unknown("not recorded".into()),
+                (false, _) => Fact::Unknown("unauthenticated receipt".into()),
+            };
+            let reviewed = text("main");
+            receipts.push(Receipt {
+                seq: m.place.seq,
+                seat: result.unwrap_or_default(),
+                family: text("family"),
+                model: text("model"),
+                effort,
+                runtime: Fact::Unknown("not recorded by receipt".into()),
+                verdict: text("verdict"),
+                proof,
+                main: if !full_head(&reviewed) {
+                    MainFact::NotCarried("invalid review main".into())
+                } else if reviewed == t.main {
+                    MainFact::Current
+                } else {
+                    main_fact(&reviewed)
+                },
+                carry: if delta.is_some() {
+                    Carry::Delta
+                } else {
+                    Carry::Exact
+                },
+            });
+        }
+        let change = Change {
+            repo: Fact::Known(t.repo.into()),
+            authors: Fact::Known(authors),
+            contributors: Fact::Known(writers.seats.into_iter().collect()),
+            signers: Fact::Known(signers.into_iter().collect()),
+            class: label(issue, "complexity", &["simple", "standard", "complex"]),
+            risk: label(issue, "risk", &["low", "ordinary", "sensitive"]),
+            last_finding: Fact::Known(last_finding),
+        };
+        Self {
+            target: t,
+            change,
+            receipts,
+            writer_conflict,
+            excluded: reviews.excluded,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

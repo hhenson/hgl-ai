@@ -2,7 +2,9 @@
 
 pub mod auth;
 pub mod capture;
+pub mod child;
 pub mod command;
+pub mod kept;
 pub mod login;
 pub mod parser;
 pub mod run;
@@ -98,12 +100,20 @@ pub struct Settings {
     pub max_line: Option<usize>,
     /// How long one usage probe may take (`2m`).
     pub usage_timeout: Option<String>,
+    /// How long the CLI's killed process group may take to go (`5s`).
+    pub cleanup_timeout: Option<serde_json::Value>,
+    /// How long output may stay open after the CLI's exit (`2s`). Any value of
+    /// these two reads: a bad one leaves the last good one in force.
+    pub drain_timeout: Option<serde_json::Value>,
 }
 
 /// The settings, resolved.
 #[derive(Clone)]
 pub struct Config {
     pub env: Vec<(OsString, OsString)>,
+    /// The host's `CARGO_HOME`, which `env` leaves out: its binaries go on a
+    /// turn's `PATH`, while Cargo's state stays in the binding.
+    pub cargo_home: Option<OsString>,
     pub account: Option<String>,
     pub home: PathBuf,
     pub logins: Logins,
@@ -111,9 +121,23 @@ pub struct Config {
     pub host: String,
     pub limits: Limits,
     pub usage_timeout: Duration,
+    /// The settings that keep their last good value.
+    pub kept: kept::Kept,
 }
 
+const CLEANUP: &str = "cleanup_timeout";
+const DRAIN: &str = "drain_timeout";
+
 impl Config {
+    /// The waits in force after a CLI's exit.
+    pub fn cleanup(&self) -> child::Cleanup {
+        let default = child::Cleanup::default();
+        child::Cleanup {
+            gone: self.kept.get(CLEANUP, default.gone),
+            drain: self.kept.get(DRAIN, default.drain),
+        }
+    }
+
     pub fn native(&self, account: &str) -> Result<PathBuf, LoginError> {
         if self.account.as_deref() != Some(account) {
             return Err(LoginError::Missing(self.logins.dir(account)));
@@ -207,6 +231,7 @@ impl Config {
         env.push(("HOME".into(), home.clone().into()));
         Ok(Config {
             env,
+            cargo_home: ctx.env.get(OsStr::new("CARGO_HOME")).cloned(),
             account: s.account.clone(),
             home: home.clone(),
             logins: Logins {
@@ -227,17 +252,53 @@ impl Config {
             },
             limits,
             usage_timeout,
+            kept: Self::resolve_kept(s),
         })
+    }
+
+    fn resolve_kept(s: &Settings) -> kept::Kept {
+        let default = child::Cleanup::default();
+        let mut kept = kept::Kept::default();
+        kept.set(CLEANUP, s.cleanup_timeout.as_ref(), default.gone);
+        kept.set(DRAIN, s.drain_timeout.as_ref(), default.drain);
+        kept
     }
 
     /// `[seat-agy]` of `path`; a host file that is not there is an empty table.
     pub fn load(path: &std::path::Path, ctx: &Ctx) -> anyhow::Result<Self> {
-        let settings = match std::fs::read_to_string(path) {
-            Ok(text) => hgl_ai_kit::settings::parse_at(&text, path, UNIT)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Self::load_with(ctx, || match std::fs::read_to_string(path) {
+            Ok(text) => Ok(hgl_ai_kit::settings::parse_at(&text, path, UNIT)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
-        };
-        Self::resolve(&settings, ctx)
+        })
+    }
+
+    /// `load`, from settings that can change between two calls of `read`.
+    fn load_with(
+        ctx: &Ctx,
+        mut read: impl FnMut() -> anyhow::Result<Settings>,
+    ) -> anyhow::Result<Self> {
+        let defaults = Self::resolve_kept(&Settings::default());
+        loop {
+            let mut seen = Self::resolve(&read()?, ctx)?;
+            let root = seen.logins.root.clone();
+            if !seen.kept.recall(&root, defaults.good()) {
+                return Ok(seen);
+            }
+            let Some(lock) = kept::lock(&root) else {
+                return Ok(seen);
+            };
+            // What was read before the lock may be older than what another
+            // command has kept meanwhile. Only a read under it is in order.
+            let mut now = Self::resolve(&read()?, ctx)?;
+            if now.logins.root != root {
+                continue;
+            }
+            if now.kept.recall(&root, defaults.good()) {
+                now.kept.keep(&root, &lock);
+            }
+            return Ok(now);
+        }
     }
 }
 
@@ -259,44 +320,27 @@ impl NoVersion {
 }
 
 /// The most of `agy --version`'s output read.
-const MAX_VERSION_OUTPUT: u64 = 4096;
+const MAX_VERSION_OUTPUT: usize = 4096;
 
 /// The CLI version reported by `agy --version`.
 pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt as _;
-    let base = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
+    use child::Failure;
+    let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
-    let mut cmd = tokio::process::Command::from(base);
-    cmd.arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => NoVersion {
-            not_installed: true,
-            why: "the CLI is not installed".into(),
-        },
-        _ => NoVersion::other(format!("could not start the CLI: {e}")),
-    })?;
-    let stdout = child.stdout.take();
-    let read = async {
-        let mut bytes = Vec::new();
-        if let Some(s) = stdout {
-            s.take(MAX_VERSION_OUTPUT)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|e| NoVersion::other(format!("reading the CLI's version: {e}")))?;
-        }
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| NoVersion::other(format!("waiting for the CLI: {e}")))?;
-        Ok::<_, NoVersion>((status.success(), bytes))
-    };
-    let (ok, bytes) = tokio::time::timeout(cfg.usage_timeout, read)
+    cmd.arg("--version").stderr(std::process::Stdio::null());
+    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout, cfg.cleanup())
         .await
-        .map_err(|_| NoVersion::other("the CLI's version was not given in time"))??;
+        .map_err(|e| match e {
+            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
+                not_installed: true,
+                why: "the CLI is not installed".into(),
+            },
+            Failure::Start(e) => NoVersion::other(format!("could not start the CLI: {e}")),
+            Failure::Read(e) => NoVersion::other(format!("reading the CLI's version: {e}")),
+            Failure::Wait(e) => NoVersion::other(format!("waiting for the CLI: {e}")),
+            Failure::TooLarge => NoVersion::other("the CLI gave no version"),
+            Failure::TimedOut => NoVersion::other("the CLI's version was not given in time"),
+        })?;
     version_of(&String::from_utf8_lossy(&bytes))
         .filter(|_| ok)
         .ok_or_else(|| NoVersion::other("the CLI gave no version"))
@@ -375,13 +419,15 @@ mod tests {
         );
         std::fs::write(
             &host,
-            "[seat-agy]\nlogins = \"/l\"\nprogram = \"/bin/agy\"\nhost = \"h\"\nusage_timeout = \"30s\"\n",
+            "[seat-agy]\nlogins = \"/l\"\nprogram = \"/bin/agy\"\nhost = \"h\"\nusage_timeout = \"30s\"\ncleanup_timeout = \"9s\"\n",
         )
         .unwrap();
         let c = Config::load(&host, &ctx).unwrap();
         assert_eq!(c.logins.root, PathBuf::from("/l"));
         assert_eq!(c.host, "h");
         assert_eq!(c.usage_timeout, Duration::from_secs(30));
+        assert_eq!(c.cleanup().gone, Duration::from_secs(9));
+        assert_eq!(c.cleanup().drain, Duration::from_secs(2), "the default");
         std::fs::write(&host, "[seat-agy]\nlogin = \"/l\"\n").unwrap();
         assert!(Config::load(&host, &ctx).is_err());
         std::fs::write(&host, "[seat-agy]\nhost = \"\"\n").unwrap();
@@ -399,6 +445,144 @@ mod tests {
             c.logins.native.unwrap().as_os_str(),
             "/u/v/.gemini/antigravity-cli"
         );
+    }
+
+    /// A bad edit of a wait stops no command: the last good one stays in force.
+    #[test]
+    fn a_bad_cleanup_setting_keeps_the_last_good_one() {
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("host.toml");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), d.path().into());
+        let root = d.path().join("logins");
+        // The waits in force, and how many of the file's values are bad.
+        let load = |settings: &str| {
+            let text = format!("[seat-agy]\nlogins = \"{}\"\n{settings}\n", root.display());
+            std::fs::write(&host, text).unwrap();
+            let c = Config::load(&host, &ctx).unwrap();
+            let cleanup = c.cleanup();
+            (
+                cleanup.gone.as_secs(),
+                cleanup.drain.as_secs(),
+                c.kept.bad().count(),
+            )
+        };
+        assert_eq!(load("cleanup_timeout = \"soon\""), (5, 2, 1), "none before");
+        assert_eq!(load(""), (5, 2, 0));
+        assert!(!root.exists(), "the defaults need no file");
+        assert_eq!(load("cleanup_timeout = \"9s\""), (9, 2, 0));
+        for bad in [
+            "\"soon\"",
+            "true",
+            "-1",
+            "\"\"",
+            "\"99999999999999999999s\"",
+            "[1]",
+        ] {
+            assert_eq!(
+                load(&format!("cleanup_timeout = {bad}")),
+                (9, 2, 1),
+                "{bad}"
+            );
+        }
+        // No wait ends after this one, though it is a duration.
+        let endless = format!("cleanup_timeout = \"{}s\"", u64::MAX);
+        assert_eq!(load(&endless), (9, 2, 1));
+        // A good value beside a bad one is kept too.
+        let both = |drain: &str| format!("cleanup_timeout = \"soon\"\ndrain_timeout = {drain}");
+        assert_eq!(load(&both("3")), (9, 3, 1));
+        assert_eq!(load(&both("\"late\"")), (9, 3, 2));
+        // Without the settings the defaults are the good values again.
+        assert_eq!(load(""), (5, 2, 0));
+        assert_eq!(load(&both("\"late\"")), (5, 2, 2));
+        // A damaged file of last values stops nothing and is replaced.
+        std::fs::write(root.join(kept::FILE), "x").unwrap();
+        assert_eq!(load(&both("\"late\"")), (5, 2, 2));
+        assert_eq!(load("drain_timeout = \"4s\""), (5, 4, 0));
+        assert_eq!(load("drain_timeout = \"late\""), (5, 4, 1));
+    }
+
+    /// A command that read the host file before another kept a newer value
+    /// does not put the older one back.
+    #[test]
+    fn a_slow_command_keeps_no_older_setting_over_a_newer_one() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), d.path().into());
+        let logins = |name: &str| d.path().join(name);
+        let at = |root: &str, wait: &str| Settings {
+            logins: Some(logins(root).to_str().unwrap().into()),
+            cleanup_timeout: Some(wait.into()),
+            ..Settings::default()
+        };
+        let load = |s: &Settings| Config::load_with(&ctx, || Ok(s.clone())).unwrap();
+        let gone = |c: &Config| c.cleanup().gone.as_secs();
+        let mut reads = 0;
+        let slow = Config::load_with(&ctx, || {
+            reads += 1;
+            if reads == 1 {
+                // Between this read and its lock the file changes, and another
+                // command runs whole.
+                assert_eq!(gone(&load(&at("a", "10s"))), 10);
+                return Ok(at("a", "9s"));
+            }
+            Ok(at("a", "10s"))
+        })
+        .unwrap();
+        assert_eq!((gone(&slow), reads), (10, 2));
+        assert_eq!(gone(&load(&at("a", "soon"))), 10);
+
+        // The read that counts is under the lock, of the root it names.
+        let locked = |root: &str| {
+            let file = session::open_lock(&logins(root).join(".hgl-settings.lock"));
+            matches!(
+                file.unwrap().try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        };
+        let mut reads = 0;
+        let moved = Config::load_with(&ctx, || {
+            reads += 1;
+            match reads {
+                1 => return Ok(at("a", "11s")),
+                2 => assert!(locked("a")),
+                3 => assert!(!locked("a")),
+                _ => assert!(locked("b")),
+            }
+            Ok(at("b", "12s"))
+        })
+        .unwrap();
+        assert_eq!((gone(&moved), reads), (12, 4));
+        assert_eq!(gone(&load(&at("a", "soon"))), 10);
+        assert_eq!(gone(&load(&at("b", "soon"))), 12);
+    }
+
+    /// #2802: the host's Cargo binaries, but not its Cargo state.
+    #[test]
+    fn a_turn_finds_the_hosts_cargo_home_only_on_its_path() {
+        let ctx = Ctx {
+            env: [
+                ("HOME", "/u"),
+                ("PATH", "/bin"),
+                ("CARGO_HOME", "/opt/rust"),
+            ]
+            .map(|(k, v)| (k.into(), v.into()))
+            .into(),
+            ..Ctx::default()
+        };
+        let cfg = Config::resolve(&Settings::default(), &ctx).unwrap();
+        let input = command::TurnInput {
+            prompt: b"go",
+            model: "gemini-4-neon",
+            effort: None,
+            resume: None,
+            cwd: std::path::Path::new("/"),
+            writable: &[],
+        };
+        let spec = command::command(&cfg.program, &input, &cfg.env, cfg.cargo_home.as_deref());
+        let path = spec.env.iter().rev().find(|(k, _)| k == "PATH").unwrap();
+        assert_eq!(path.1, "/bin:/opt/rust/bin");
+        assert!(spec.env.iter().all(|(k, _)| k != "CARGO_HOME"));
     }
 
     /// #2793: Seatbelt's scratch HOME must not move the native home.

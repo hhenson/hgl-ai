@@ -11,7 +11,7 @@
 //! `profile` the file names: the install is `--profile minimal` plus `rustfmt`,
 //! `clippy` and what the file lists, as the builder images install their pins.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::cap::CapSpec;
@@ -390,6 +390,7 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         rustup: &rustup,
         home,
         rustup_home,
+        host: None,
         cwd: root,
         log_dir,
         launcher,
@@ -409,6 +410,8 @@ struct RustupRun<'a> {
     rustup: &'a Path,
     home: &'a Path,
     rustup_home: &'a Path,
+    /// The host's own rustup home, where an install is copied from it.
+    host: Option<&'a Path>,
     cwd: &'a Path,
     log_dir: &'a Path,
     launcher: &'a Launcher,
@@ -442,9 +445,17 @@ impl RustupRun<'_> {
         };
         let log = self.log_dir.join(format!("rustup-{label}.log"));
         // What the installer writes: the rustup home (its lock is inside a lane's own).
+        // The profile grants no home, so name where the program is: rustup is a link or
+        // a file in the account's `.cargo/bin`. A copy also reads the host's toolchains.
+        let mut readable: Vec<PathBuf> = super::program_dirs(program)
+            .chain(self.host.and_then(|p| p.canonicalize().ok()))
+            .collect();
+        readable.sort();
+        readable.dedup();
+        let readable: Vec<&Path> = readable.iter().map(PathBuf::as_path).collect();
         let launch = self
             .launcher
-            .start("toolchain", &[self.rustup_home, self.cwd])
+            .start("toolchain", &[self.rustup_home, self.cwd], &readable)
             .map_err(|e| format!("rustup {label}: recording it: {e}"))?;
         let r = launch.run_piped(&cmd, CapSpec::new(8 << 30).with_time(time), &log, cancel);
         if let Some(e) = r.error {
@@ -570,6 +581,7 @@ pub(crate) fn provision_default(p: &Provision<'_>, cancel: &Cancel) -> Result<St
         rustup: p.rustup,
         home: p.home,
         rustup_home: p.rustup_home,
+        host: p.host,
         cwd: p.rustup_home,
         log_dir: &logs,
         launcher: p.launcher,

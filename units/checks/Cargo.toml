@@ -28,10 +28,8 @@ anyhow = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
-
-[dev-dependencies]
 tempfile = "3"
+toml = "0.8"
 
 [[test]]
 name = "contracts"

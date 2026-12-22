@@ -11,7 +11,7 @@ use super::{Local, MacStepMode};
 use crate::Recipe;
 use crate::build::{HOST_OOM, Platform};
 use crate::driver::{Options, SdkAuthority};
-use crate::exec::{Cancel, Executor, ResourceWait as Wait, StepRun, Workspace};
+use crate::exec::{Cancel, Executor, Out, ResourceWait as Wait, StepRun, Workspace};
 use crate::request::hgraph_release as release;
 pub(super) use cache::{Adoption, Cache};
 
@@ -35,8 +35,8 @@ fn read_file(path: &Path, limit: u64) -> io::Result<String> {
     Ok(text)
 }
 
-fn git(local: &Local, cwd: &str, args: &[&str]) -> Result<String, String> {
-    match local.git(cwd, args) {
+fn git_text<E>(args: &[&str], out: Result<Out, E>) -> Result<String, String> {
+    match out {
         Ok(out) if out.ok => Ok(out.stdout),
         _ => {
             let action = args
@@ -81,7 +81,7 @@ fn compiler_tag(local: &Local, mirror: &Path, cancel: &Cancel) -> io::Result<Str
         let cmd = local.git_command(mirror, args);
         local
             .launcher
-            .start("git", &[mirror])?
+            .start("git", &[mirror], &[])?
             .capture_small_git(&cmd, limit, cancel)
     };
     // One NUL-terminated entry with mode, type, object ID, size and exact path.
@@ -254,7 +254,12 @@ impl Provision<'_> {
             .git_urls
             .get(repo)
             .ok_or("missing configured clone URL")?;
-        let run = |args: &[&str]| git(self.local, &bare.to_string_lossy(), args);
+        // The checkout below writes its export beside the repository.
+        let run = |args: &[&str]| {
+            let cmd = self.local.git_command(&bare, args);
+            let launch = self.local.launcher.start("git", &[&bare, &out], &[]);
+            git_text(args, launch.and_then(|l| l.capture(&cmd)).map(Out::from))
+        };
         run(&["init", "--bare", "--quiet", "--template="])?;
         let spec = format!("{reference}:refs/heads/input");
         let mut args = vec![
@@ -276,7 +281,7 @@ impl Provision<'_> {
         let launch = self
             .local
             .launcher
-            .start("git", &[&bare])
+            .start("git", &[&bare], &[])
             .map_err(|e| e.to_string())?;
         let result = launch.fetch_git(&fetch, remaining, self.cancel);
         wait.check()?;
@@ -426,15 +431,20 @@ impl Provision<'_> {
         cmd.arg(src.join("installer").join(SCRIPT))
             .arg(tag)
             .arg(stage.join("sdk"));
+        let (release, installer) = (src.join("release"), src.join("installer"));
         let mut roots = vec![stage];
+        let mut readable = vec![release.as_path(), &installer, &date];
         if create {
             roots.push(deps);
+        } else {
+            readable.push(deps);
         }
         let cap = crate::cap::CapSpec::new(MEM).with_time(crate::driver::SDK_BUILD);
         let result = (|| -> io::Result<_> {
-            let recorded = local
-                .launcher
-                .start(if create { "fetch" } else { "step" }, &roots)?;
+            let recorded =
+                local
+                    .launcher
+                    .start(if create { "fetch" } else { "step" }, &roots, &readable)?;
             let _reservation = reservation;
             let run = recorded.run_piped(&cmd, cap, &self.opts.log_dir.join(LOG), self.cancel);
             Ok(run)

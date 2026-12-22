@@ -266,15 +266,28 @@ impl Place {
         let file = self.file(task)?;
         let head = trees.clean_head(&self.dir, &self.repo)?;
         let src = self.dir.join("src");
-        if self.kept_head(&head) && trees.local_tip(&src, &file)?.is_none_or(|tip| tip == head) {
+        let kept = self.kept_head(&head);
+        let other_tip = trees.local_tip(&src, &file)?.filter(|tip| *tip != head);
+        if kept && other_tip.is_none() {
             return Ok(());
         }
         let (_, tips) = trees.pushed_heads(&src, &self.repo, "")?;
-        if !trees.published(&self.dir, &file, &head, &tips)? {
+        // The branch of a kept head may be gone. Only the other tip is unproved.
+        let pushed = match other_tip {
+            Some(tip) if kept => trees.is_pushed(&src, &tip, &tips)?,
+            _ => trees.published(&self.dir, &file, &head, &tips)?,
+        };
+        if !pushed {
             return Err(TreeError::BranchBlocked(
                 "unpushed commit in checkout or local branch".into(),
             ));
         }
+        self.keep_head(&head)
+    }
+
+    /// Record a head that the caller proved on the forge. It covers that exact
+    /// commit alone, never an edit, a later commit or another local tip.
+    pub fn keep_head(&self, head: &str) -> Result<()> {
         clean::write_fresh(&self.dir, PUSHED_HEAD, &head)
     }
 

@@ -1,0 +1,43 @@
+# Review policy, revision 1. Owner's rule of 2026-12-19:
+# GPT-only work takes a first review (Neon, or Sol), then one later Carbon final.
+# All other work takes one review from a family that neither wrote nor signed it.
+
+[reviewers.first]
+model = ["gemini-*-neon*", "gpt-*-sol"]
+[reviewers.carbon]
+model = ["gemini-*-carbon*"]
+
+[[rule]]
+id = "gpt-only"
+when = { authors_within = ["gpt"] }
+  [[rule.path]]
+  id = "first-then-carbon"
+    [[rule.path.stage]]
+    id = "first"
+    reviewer = "first"
+    proof = ["sender", "key", "bridge"]
+    seat_not_in = ["contributors"]
+    main = "disjoint"
+    after_findings = true
+    [[rule.path.stage]]
+    id = "final"
+    reviewer = "carbon"
+    proof = ["sender", "key", "bridge"]
+    after = ["first"]
+    family_not_in = ["authors"]
+    seat_not_in = ["contributors", "stage:first"]
+    main = "disjoint"
+    after_findings = true
+
+[[rule]]
+id = "other-family"
+  [[rule.path]]
+  id = "one"
+    [[rule.path.stage]]
+    id = "review"
+    proof = ["sender", "key", "bridge", "stamp"]
+    family_not_in = ["authors", "signers"]
+    seat_not_in = ["contributors"]
+    main = "any"
+    carry = ["merge", "same-patch", "generated", "delta"]
+    after_findings = true
