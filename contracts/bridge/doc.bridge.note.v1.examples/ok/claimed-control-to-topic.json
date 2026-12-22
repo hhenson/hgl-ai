@@ -1,0 +1,6 @@
+{
+  "note": "test-20261220-113000-cd0013",
+  "seq": 120099,
+  "seat": {"kind": "control", "name": "designer"},
+  "end": {"kind": "turn", "turn": "20261220T113100Z-host-a-designer-demo-7-1-2", "at": "20261220T113100Z"}
+}
