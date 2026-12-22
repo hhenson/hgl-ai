@@ -974,45 +974,57 @@ fn threads(facts: &[Message], id: &str, blocking: u64) -> Message {
     m
 }
 
-/// Its reason is cleared as soon as the refusal is decided, and one of the
-/// writes that follow the decision fails.
-#[tokio::test]
-async fn a_refusal_once_decided_stands_whatever_fails_or_changes_after_it() -> Result<()> {
-    for (point, after) in [(REFUSED, 0), (KEY, 0), (KEY, 1), (QUEUE, 0), (QUEUE, 1)] {
-        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
-        let mut facts = fleet.facts().await?;
-        let clear = threads(&facts, "clear", 0);
-        *facts.last_mut().unwrap() = threads(&facts, "blocked", 2);
-        fleet.publish(&facts).await?;
-        let (lander, running) = fleet.start(fleet.site()).await?;
-        fleet.ask("coordinator", fleet.landing()).await?;
-        // Its lease and the status come first.
-        let decided = |hub: &MemoryHub| stated(hub, STATUS).len() == 1;
-        let act = async {
-            hub.until(decided).await;
-            hub.cut(point, after);
-            hub.until(|h| h.writes().iter().any(|w| w.value["refusal"].is_object()))
-                .await;
-            fleet.publish(std::slice::from_ref(&clear)).await?;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = hub.until(ended) => return Ok::<_, anyhow::Error>(()),
-                    () = idle.notified() => fleet.clock.advance(seconds(RETRY)),
+/// Each write of a refusal fails in turn. Its reason is cleared as soon as it
+/// is decided. `false`: no write failed.
+async fn refused_despite(point: &str, after: usize) -> Result<bool> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    let mut facts = fleet.facts().await?;
+    let clear = threads(&facts, "clear", 0);
+    *facts.last_mut().unwrap() = threads(&facts, "blocked", 2);
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    hub.cut(point, after);
+    let decided = |h: &MemoryHub| h.writes().iter().any(|w| w.value["refusal"].is_object());
+    let (mut cleared, mut failed) = (false, false);
+    let act = async {
+        loop {
+            tokio::select! {
+                biased;
+                () = hub.until(decided), if !cleared => {
+                    cleared = true;
+                    fleet.publish(std::slice::from_ref(&clear)).await?;
+                }
+                () = hub.until(ended) => return Ok::<_, anyhow::Error>(()),
+                () = idle.notified() => {
+                    failed = true;
+                    fleet.clock.advance(seconds(RETRY));
                 }
             }
-        };
-        tokio::select! {
-            biased;
-            done = act => done?,
-            ended = lander.work() => panic!("{ended:?}"),
         }
-        let refused = stated(&hub, REFUSED);
-        assert_eq!(refused.len(), 1, "{point} {after}");
-        assert_eq!(refused[0].body["failure"], "unresolved");
-        assert!(stated(&hub, LANDED).is_empty());
-        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-        running.stop().await?;
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let refused = stated(&hub, REFUSED);
+    assert_eq!(refused.len(), 1, "{point} {after}");
+    assert_eq!(refused[0].body["failure"], "unresolved");
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(failed)
+}
+
+#[tokio::test]
+async fn a_refusal_once_decided_stands_whatever_fails_or_changes_after_it() -> Result<()> {
+    for (point, least) in [(REFUSED, 1), (KEY, 3), (QUEUE, 2)] {
+        let mut after = 0;
+        while refused_despite(point, after).await? {
+            after += 1;
+        }
+        assert!(after >= least, "{point} {after}");
     }
     Ok(())
 }
