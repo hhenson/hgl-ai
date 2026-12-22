@@ -31,6 +31,8 @@ pub struct Local {
     sdk: BTreeMap<String, String>,
     sdk_adoption: hgraph_sdk::Adoption,
     git: Git,
+    /// The builder's own programs that a step runs, from its configuration.
+    programs: Vec<PathBuf>,
     require_seatbelt: bool,
     proxy_port: u16,
     /// The source directories claimed for live builds, by build directory
@@ -73,6 +75,7 @@ impl Local {
             sdk,
             sdk_adoption: Default::default(),
             git,
+            programs: Vec::new(),
             require_seatbelt: false,
             proxy_port: 0,
             source_holds: Default::default(),
@@ -94,6 +97,12 @@ impl Local {
 
     pub(crate) fn cxx_cache_gib(mut self, gib: u32) -> Self {
         self.cxx_cache_bytes = u64::from(gib) << 30;
+        self
+    }
+
+    /// Let steps read the directories of these programs (checks, the compiler wrapper).
+    pub(crate) fn programs(mut self, programs: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.programs = programs.into_iter().collect();
         self
     }
 
@@ -473,7 +482,7 @@ impl Local {
         let spec = CapSpec::new(PODMAN_PROBE_MEM)
             .with_time(limit)
             .with_address_limit(false);
-        let run = match self.launcher.start("tool", &[]) {
+        let run = match self.launcher.start("tool", &[], &[]) {
             Ok(launch) => launch.run(&cmd, spec, log, cancel),
             Err(e) => StepRun {
                 error: Some(e.to_string()),
@@ -528,14 +537,44 @@ impl Local {
         cmd
     }
 
+    /// The lane's own clones and worktrees are written, and so is a bare repository that
+    /// a caller prepares. Tree's checkouts are only read, with the clone they share.
     fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
-        let roots = self.git_roots();
-        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-        self.launcher.start("git", &roots)?.capture(cmd)
+        let cwd = cmd.get_current_dir().unwrap_or(Path::new("."));
+        let mut writable = self.git_roots().to_vec();
+        let mut readable = Vec::new();
+        if writable.iter().any(|root| cwd.starts_with(root)) {
+            writable.retain(|root| root.is_dir());
+        } else if cwd.join(".git").symlink_metadata().is_ok() {
+            writable.clear();
+            readable = tree::checkout_reads(cwd)?;
+        } else {
+            writable = vec![cwd.to_owned()];
+        }
+        self.launcher
+            .start("git", &paths(&writable), &paths(&readable))?
+            .capture(cmd)
     }
 
-    /// Never grant a step its logs or the rest of the task place.
-    fn step_roots(&self, ws: &Workspace, step: &StepSpec) -> std::io::Result<Vec<PathBuf>> {
+    /// What a step may write and what else it may read. It reads its source and the
+    /// shared clone: a change to either would reach later steps and other builds. Never
+    /// grant it its logs or the rest of the task place.
+    fn step_roots(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+    ) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let mut readable = tree::checkout_reads(Path::new(&ws.src))?;
+        self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
+            if !write {
+                readable.push(path.canonicalize()?);
+            }
+            Ok(())
+        })?;
+        // A lost seed must leave ccache free to miss and compile normally.
+        readable.extend(step.cxx_seed.iter().filter(|p| p.is_dir()).cloned());
+        readable.extend(self.toolchain_dir().filter(|p| p.is_dir()));
+        readable.extend(self.programs.iter().flat_map(|p| super::program_dirs(p)));
         let mut roots = vec![PathBuf::from(&ws.build)];
         if let Some(path) = &step.scratch {
             let scratch = Path::new(path);
@@ -565,13 +604,19 @@ impl Local {
             if !roots.contains(&home) {
                 roots.push(home)
             }
+            // The fetch's downloads (hgl-ai#559 A6): the step's Cargo home links to
+            // them. Not its `runs/`, which hold other builds' staged checkouts.
+            let fetched = crate::cache::fetch_layout_at(&paths.fetch)?;
+            readable.extend([fetched.cargo, fetched.npm, fetched.sources]);
         }
         for root in &roots {
             if root.is_symlink() {
                 return Err(std::io::Error::other("symlink in writable paths"));
             }
         }
-        Ok(roots)
+        readable.sort();
+        readable.dedup();
+        Ok((roots, readable))
     }
 
     /// Run a step's `cmd`, recorded, with its log as stdout and stderr.
@@ -584,9 +629,10 @@ impl Local {
         log: &Path,
         cancel: &Cancel,
     ) -> std::io::Result<StepRun> {
-        let roots = self.step_roots(ws, step)?;
-        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-        let mut launch = self.launcher.start("step", &roots)?;
+        let (roots, readable) = self.step_roots(ws, step)?;
+        let mut launch = self
+            .launcher
+            .start("step", &paths(&roots), &paths(&readable))?;
         launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
         Ok(launch.run(&cmd, spec, log, cancel))
@@ -643,7 +689,6 @@ impl Local {
         Ok(result)
     }
 
-    #[cfg(test)]
     fn grant_step_paths(
         &self,
         ws: &Workspace,
@@ -653,12 +698,12 @@ impl Local {
         if ws.job.is_none() {
             std::fs::create_dir_all(&ws.build)?;
             grant(Path::new(&ws.build), true)?;
-            // Foreground steps each get fresh scratch below ws.tmp. The mirrors
-            // live beside that scratch, so grant just their directory read-only.
-            let mirrors = PathBuf::from(ws.git_dependency_dir());
-            if mirrors.try_exists()? {
-                grant(&mirrors, false)?;
-            }
+        }
+        // Steps each get fresh scratch below ws.tmp. The mirrors live beside
+        // that scratch, so grant just their directory read-only.
+        let mirrors = PathBuf::from(ws.git_dependency_dir());
+        if mirrors.try_exists()? {
+            grant(&mirrors, false)?;
         }
         if let Some(clone) = &ws.clone {
             grant(Path::new(clone), false)?;
@@ -828,7 +873,7 @@ impl Local {
             let network = phase == super::source::Phase::Download;
             match self
                 .launcher
-                .start(if network { "fetch" } else { "source" }, &[run])
+                .start(if network { "fetch" } else { "source" }, &[run], &[])
             {
                 Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
                 Err(e) => StepRun {
@@ -859,7 +904,17 @@ impl Local {
         cancel: &Cancel,
     ) -> StepRun {
         let roots = [f.layout.cargo.as_path(), f.layout.npm.as_path(), f.run];
-        match self.launcher.start("fetch", &roots) {
+        // The checkout, npm's configuration, and rustup with its toolchains.
+        let bin = f.home.join(".cargo/bin");
+        let config = f.layout.npm_globalconfig.parent();
+        let mut readable = vec![f.src];
+        readable.extend(
+            [config, f.rustup_home, Some(&bin)]
+                .into_iter()
+                .flatten()
+                .filter(|p| p.is_dir()),
+        );
+        match self.launcher.start("fetch", &roots, &readable) {
             Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
             Err(e) => StepRun {
                 error: Some(format!("Seatbelt fetch: {e}")),
@@ -905,6 +960,7 @@ impl Local {
                 "source"
             },
             &[run],
+            &[],
         ) {
             Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
             Err(e) => StepRun {
@@ -930,6 +986,10 @@ impl Local {
             .push((ws.build.clone(), claim.hold));
         Ok(staged)
     }
+}
+
+fn paths(roots: &[PathBuf]) -> Vec<&Path> {
+    roots.iter().map(PathBuf::as_path).collect()
 }
 
 /// What a profiled fetch child runs in: the builder's home, the checkout, the fetch
@@ -1012,6 +1072,9 @@ fn step_environment(
             cmd.arg(pair);
         }
     }
+    // The account's file is in its home, which a step cannot read, and Git stops at
+    // one it cannot read. It can also hold credentials. A recipe can name its own.
+    cmd.arg(NO_GIT_CONFIG);
     for (key, value) in &step.env {
         if key.is_empty() || key.starts_with('-') || key.contains('=') {
             return Err(std::io::Error::other("invalid recipe environment name"));
@@ -1031,6 +1094,9 @@ fn step_environment(
     cmd.args(["/bin/sh", "-c", &step.script]);
     Ok(())
 }
+
+/// Set for every step, before the recipe's own variables.
+pub(super) const NO_GIT_CONFIG: &str = "GIT_CONFIG_GLOBAL=/dev/null";
 
 fn inherited_step(
     step: &StepSpec,
@@ -1070,6 +1136,7 @@ fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
     cmd.arg("-c")
         .arg(&step.script)
         .current_dir(Path::new(&ws.src).join(&step.cwd))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .envs(step.env.iter().map(|(key, value)| (key, value)))
         .envs(task_environment(step));
     cmd
@@ -1317,7 +1384,7 @@ fn step_diagnostic(tail: &str) -> String {
 /// Run `cmd` under `spec` with stdout and stderr into `log`, unrecorded: a foreground
 /// build's and `build shell`'s runner ([`Launcher::unrecorded`]).
 pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-    match Launcher::unrecorded().start("step", &[]) {
+    match Launcher::unrecorded().start("step", &[], &[]) {
         Ok(launch) => launch.run(cmd, spec, log, cancel),
         Err(e) => StepRun {
             error: Some(format!("starting the step: {e}")),
@@ -1329,7 +1396,7 @@ pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> 
 /// [`run_capped`] for a child that must not hold the supervisor's log (hgl-ai#559 A5):
 /// see [`super::launch::Launch::run_piped`].
 pub fn run_capped_piped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-    match Launcher::unrecorded().start("fetch", &[]) {
+    match Launcher::unrecorded().start("fetch", &[], &[]) {
         Ok(launch) => launch.run_piped(cmd, spec, log, cancel),
         Err(e) => StepRun {
             error: Some(format!("starting the step: {e}")),
@@ -1484,7 +1551,11 @@ impl Executor for Local {
                 mirror,
             ])
             .arg(&src);
-        if !self.capture_git(&cmd).is_ok_and(|out| out.status.success()) {
+        let cloned = self
+            .launcher
+            .start("git", &[scratch.path()], &[Path::new(mirror)])
+            .and_then(|launch| launch.capture(&cmd));
+        if !cloned.is_ok_and(|out| out.status.success()) {
             return Err("could not materialize the pinned checkout for Cargo fetch".into());
         }
         let mut dependency = ws.clone();
