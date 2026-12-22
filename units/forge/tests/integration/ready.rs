@@ -63,7 +63,7 @@ pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
             }
             let input:Value=serde_json::from_str(&body).unwrap();
             let repo=json!({"full_name":"owner/demo"});
-            let pr=json!({"number":41,"state":"open","merged":false,"user":{"id":7},"title":input["title"],
+            let pr=json!({"number":41,"state":"open","merged":false,"draft":false,"user":{"id":7},"title":input["title"],
                 "body":input["body"],"updated_at":"2026-12-18T17:00:00Z","labels":[],
                 "head":{"repo":repo,"ref":input["head"],"sha":HEAD},
                 "base":{"repo":repo,"ref":input["base"],"sha":MAIN}});
@@ -71,6 +71,9 @@ pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
             assert!(rows.is_empty(),"a restart tried to create a second PR");
             rows.push(pr.clone());
             (axum::http::StatusCode::CREATED,pr.to_string())
+        }))
+        .route("/api/v1/repos/owner/demo/commits/{head}/status", get(|axum::extract::Path(head): axum::extract::Path<String>|async move{
+            ([("x-total-count","1")],json!({"sha":head,"statuses":[{"context":"ci","status":"success"}]}).to_string())
         }))
         .route("/api/v1/repos/owner/demo/pulls/41/reviews", get(|| async {
             ([("x-total-count","1")],json!([{"id":10,"comments_count":1,"commit_id":HEAD}]).to_string())
@@ -101,6 +104,7 @@ fn ready() -> Draft {
 pub(super) async fn observe(bridge: &dyn Hub, events: &mut Deliveries) {
     bridge.publish(ready()).await.unwrap();
     snapshot(events).await;
+    is_read(&next(events, "pr").await);
 }
 
 async fn snapshot(events: &mut Deliveries) {
@@ -120,6 +124,19 @@ async fn snapshot(events: &mut Deliveries) {
     assert_eq!(
         next(events, "pr").await.body["kind"],
         "pull-request-labelled"
+    );
+}
+
+fn is_read(m: &Message) {
+    let about = m.env.about.as_ref().unwrap();
+    assert_eq!(
+        (about.issue, about.pr, about.head.as_deref()),
+        (Some(99), Some(41), Some(HEAD))
+    );
+    assert_eq!(
+        m.body,
+        json!({"kind":"pull-request-read","draft":false,"bot":"none","unresolved":1,
+            "checks":"pass","counts":{"passed":1,"total":1}})
     );
 }
 
@@ -221,7 +238,19 @@ pub(super) async fn repair(
         if way == "unskip" {
             snapshot(events).await;
         }
-        let record = next(events, "override").await;
+        // The kit records the override while the pull request is read.
+        let mut found = Vec::new();
+        while found.len() < if way == "unskip" { 2 } else { 1 } {
+            let d = events.next().await.unwrap().unwrap();
+            d.ack().await.unwrap();
+            found.push(d.message.unwrap());
+        }
+        found.sort_by(|a, b| a.env.kind.cmp(&b.env.kind));
+        if way == "unskip" {
+            is_read(&found[1]);
+        }
+        let record = &found[0];
+        assert_eq!(record.env.kind, "evt.forge.override");
         assert_eq!(record.body["aside"], "deferred");
         assert_eq!(record.body["outcome"], "done");
     }

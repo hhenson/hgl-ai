@@ -30,10 +30,12 @@ fn ready_note(ingress: &Ingress) -> Message {
 }
 
 fn pull(number: u64, branch: &str) -> Value {
-    json!({"number":number,"state":"open","merged":false,"user":{"id":7},"updated_at":DATE,
+    json!({"number":number,"state":"open","merged":false,"draft":false,"user":{"id":7},"updated_at":DATE,
         "base":{"repo":{"full_name":REPO},"ref":"main","sha":BASE},
         "head":{"repo":{"full_name":REPO},"ref":branch,"sha":HEAD},"labels":[]})
 }
+
+type Change = (&'static str, usize, fn(&mut Forge));
 
 struct Forge {
     pulls: Vec<Value>,
@@ -75,6 +77,11 @@ struct Forge {
     path: &'static str,
     issue: Value,
     actor: u64,
+    comments: Value,
+    /// The status of each context at the head.
+    statuses: Vec<&'static str>,
+    /// Before the n-th read from now of a path that starts so, this happens.
+    change: Option<Change>,
 }
 
 impl Default for Forge {
@@ -115,6 +122,9 @@ impl Default for Forge {
             path: "units/demo/src/lib.rs",
             issue: json!({"number":12,"state":"open","labels":[{"name":"unit:demo"}]}),
             actor: 7,
+            comments: json!([]),
+            statuses: vec![],
+            change: None,
         }
     }
 }
@@ -187,7 +197,6 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(200, json!({"id":f.actor}).to_string()));
         }
         let path = path.strip_prefix(&format!("/repos/Owner/{name}/")).unwrap();
-        let head = f.head;
         if req.method == Method::Post {
             assert_eq!(path, "pulls");
             let input = req.body.unwrap();
@@ -224,7 +233,36 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(201, made.to_string()));
         }
         assert_eq!(req.method, Method::Get);
+        if let Some((_, left, change)) = f.change.as_mut().filter(|c| path.starts_with(c.0)) {
+            *left -= 1;
+            if *left == 0 {
+                let change = *change;
+                f.change = None;
+                change(&mut f);
+            }
+        }
+        let head = f.head;
         let value = match path {
+            "issues/40/comments?limit=50" | "issues/41/comments?limit=50" => f.comments.clone(),
+            "pulls/41/reviews?page=0" => json!([]),
+            "pulls/41" => f.pulls.iter().find(|p| p["number"] == 41).unwrap().clone(),
+            _ if path.starts_with("commits/") => {
+                let sha = &path["commits/".len()..][..40];
+                if path != format!("commits/{sha}/status?limit=50&page=1") {
+                    return Ok(Reply::new(200, "{}")
+                        .with_header("x-total-count", f.statuses.len().to_string()));
+                }
+                let rows = f.statuses.iter().enumerate();
+                // The count has this one, and the page has not.
+                let rows = rows.filter(|(_, status)| **status != "left out");
+                let rows =
+                    rows.map(|(i, status)| json!({"context":format!("ci/{i}"),"status":status}));
+                let rows = rows.collect::<Vec<_>>();
+                return Ok(
+                    Reply::new(200, json!({"sha":sha,"statuses":rows}).to_string())
+                        .with_header("x-total-count", f.statuses.len().to_string()),
+                );
+            }
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
@@ -679,6 +717,7 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
 
 mod claim;
 mod feed;
+mod reads;
 mod recovery;
 
 pub(super) mod skip;

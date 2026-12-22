@@ -1,11 +1,7 @@
 //! `[forge.risk]` of the host file. Each refresh reads it again: a change
 //! needs no restart, a value that is not valid leaves the last good ones in
 //! force, and the health check `risk` shows those.
-use crate::adaptor::Settings;
-use hgl_ai_kit::settings;
 use serde::Deserialize;
-use std::path::PathBuf;
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -42,35 +38,5 @@ impl std::fmt::Display for Figures {
             retry_s,
         } = self;
         write!(f, "references {references}, retry_s {retry_s}")
-    }
-}
-
-/// The figures in force, and why the file's are not.
-pub(super) struct Source {
-    file: Option<PathBuf>,
-    last: Mutex<(Figures, Option<String>)>,
-}
-
-impl Source {
-    pub fn new(first: Figures, file: Option<PathBuf>) -> Self {
-        Self {
-            file,
-            last: Mutex::new((first, None)),
-        }
-    }
-
-    pub fn now(&self) -> (Figures, Option<String>) {
-        let mut last = self.last.lock().unwrap();
-        if let Some(file) = &self.file {
-            let read = settings::load_from::<Settings>(file, crate::adaptor::ROLE)
-                .map_err(|e| e.to_string())
-                .and_then(|cfg| cfg.risk.valid().map_err(|e| e.to_string()));
-            match read {
-                Ok(figures) => *last = (figures, None),
-                // Only the first line: the rest of a parse error quotes the file.
-                Err(why) => last.1 = Some(why.lines().next().unwrap_or_default().to_owned()),
-            }
-        }
-        last.clone()
     }
 }

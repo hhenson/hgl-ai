@@ -381,6 +381,23 @@ pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u
     Ok(bound)
 }
 
+/// Whether the saved binding of this issue is verified, and with this pull request.
+pub(super) async fn is_bound(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    pr: u64,
+    issue: u64,
+) -> std::result::Result<bool, hgl_ai_kit::HubError> {
+    let doc = hub.doc_get(&binding_key(&repo.repo, issue)).await?;
+    Ok(doc.is_some_and(|doc| {
+        serde_json::from_value::<Intent>(doc.value).is_ok_and(|intent| {
+            intent.repository == repo.full(&repo.repo)
+                && intent.issue == issue
+                && intent.pr == Some(pr)
+        })
+    }))
+}
+
 // Publication commits after the PR binding. Use the original task only
 // to locate its cursor, and finish only this leased message's batch.
 // No live assignment or provider read is required to replay saved facts.
@@ -627,6 +644,7 @@ async fn apply(
     // this fresh, supplemental snapshot with webhook and startup reads.
     let pending = record::key(name, number);
     let guard = ingress.lock(&pending).await;
+    ingress.pulls.due(name, number, hub.clock().now());
     record::resume(hub, &ingress.risk, &pending)
         .await
         .map_err(|_| retry())?;

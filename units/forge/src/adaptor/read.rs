@@ -17,6 +17,7 @@ impl Unit for Reader {
     async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
         checks.push(self.0.risk.check());
+        checks.push(self.0.pulls.check());
         checks
     }
 
@@ -349,6 +350,9 @@ impl Ingress {
         if let Some(id) = request
             && record::completed(hub, &self.risk, &key, id).await?
         {
+            // A stop can have come before the read of the pull request. It is
+            // published once for this request.
+            self.pulls.asked(&repo.repo, number, id, hub.clock().now());
             return Ok(());
         }
         let issue = match initial {
@@ -356,10 +360,15 @@ impl Ingress {
             _ => fetch().await?,
         };
         let pull = issue["pull_request"].is_object();
+        if pull {
+            // Its read waits for this lock, so it follows the snapshot.
+            self.pulls.due(&repo.repo, number, hub.clock().now());
+        }
         let (facts, payload) = self.snapshot(hub, repo, number, issue).await?;
         record::publish(hub, &self.risk, repo, facts, &payload, request).await?;
         if pull && let Some(id) = request {
             self.risk.read_asked(&repo.repo, number, id);
+            self.pulls.asked(&repo.repo, number, id, hub.clock().now());
         }
         Ok(())
     }

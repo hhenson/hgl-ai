@@ -249,6 +249,7 @@ async fn draft(
         | PullRequestClosed { .. }
         | PullRequestMerged { .. } => Some("open".to_owned()),
         IssueEdited { .. } | PullRequestEdited { .. } => Some("edit".to_owned()),
+        PullRequestRead { .. } => Some("read".to_owned()),
         CommentEdited { comment, .. } => Some(format!("edit-{comment}")),
         _ => None,
     };
@@ -256,6 +257,16 @@ async fn draft(
         IssueOpened { .. } => issue["updated_at"].as_str().and_then(timestamp),
         _ => None,
     };
+    // A reader drops its read at each opening, push or edit, so the same facts
+    // are news again after one. Their cursors name the latest of each.
+    let mut since = Vec::new();
+    if matches!(event.forge, PullRequestRead { .. }) {
+        for field in ["open", "edit"] {
+            let last = hub.doc_get(&state_key(&about, field)).await;
+            let last = last.map_err(|_| UNAVAILABLE)?;
+            since.push(last.map(|doc| doc.value["id"].clone()));
+        }
+    }
     let state = field.map(|field| State {
         key: state_key(&about, &field),
         close_id: event.close_id,
@@ -278,6 +289,7 @@ async fn draft(
             }
             PullRequestClosed { .. } => digest(&body),
             PullRequestOpened | PullRequestSynchronized { .. } => open_value(&about, pull),
+            PullRequestRead { .. } => digest(&(&body, &about, event.task, since)),
             _ => digest(&(&body, &about, updated)),
         },
     });
@@ -288,6 +300,9 @@ async fn draft(
     if let Some(binding) = &event.binding {
         about.issue = Some(binding.issue);
         bind_files(&mut body, &binding.files);
+    }
+    if event.task.is_some() {
+        about.issue = event.task;
     }
     let id = push_id.unwrap_or_else(|| digest(&(event.id, &about, read)));
     let (observed_push, observed_updates, anchor) = event
@@ -650,6 +665,10 @@ impl Record {
             self.body["kind"].as_str(),
             Some("pull-request-closed" | "pull-request-merged")
         );
+        // It says nothing that the evidence is made of.
+        if self.body["kind"] == "pull-request-read" {
+            return None;
+        }
         match (self.kind.as_str(), self.about.pr, self.about.issue) {
             ("evt.forge.pr", Some(pr), _) if !over => Some(Subject::Pull(pr)),
             (_, Some(pr), _) => Some(Subject::Text(pr)),

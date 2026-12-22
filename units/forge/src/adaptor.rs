@@ -23,6 +23,9 @@ use url::{Host, Url};
 
 use super::ForgejoForge;
 use crate::{Result, http::Http, invalid, private_text};
+mod figures;
+mod pulls;
+pub use pulls::Figures as ReadFigures;
 mod read;
 mod ready;
 pub use ready::Assignment;
@@ -56,6 +59,8 @@ pub struct Settings {
     pub review_bot: String,
     #[serde(default)]
     pub risk: Figures,
+    #[serde(default)]
+    pub read: ReadFigures,
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -76,6 +81,7 @@ struct Ingress {
     order: [Mutex<()>; 64],
     risk: risk::Risk,
     deferred: read::Deferred,
+    pulls: pulls::Pulls,
     stats: Arc<Stats>,
 }
 
@@ -106,7 +112,8 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// `file` is the host file that `cfg` came from: `[forge.risk]` is read again there.
+    /// `file` is the host file that `cfg` came from: `[forge.risk]` and `[forge.read]`
+    /// are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -120,6 +127,7 @@ impl Receiver {
         }
         ready::validate(cfg)?;
         let figures = cfg.risk.valid()?;
+        let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -177,6 +185,7 @@ impl Receiver {
                 ready: cfg.ready.clone(),
                 review_bot: cfg.review_bot.clone(),
                 risk: risk::Risk::new(&repos, figures, file),
+                pulls,
                 repos,
                 hub,
                 stats: Arc::default(),
@@ -196,6 +205,7 @@ impl Receiver {
             risk::start(&ingress).await?;
             let mut workers = ready::workers(&ingress);
             workers.spawn(risk::work(ingress.clone()));
+            workers.spawn(pulls::work(ingress.clone()));
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
                 .consume(&[ready::SUBJECT])
                 .ways(&["read"])
@@ -372,25 +382,30 @@ async fn record_delivery(
 ) -> std::result::Result<(), StatusCode> {
     let key = record::key(&repo.repo, number);
     let _guard = ingress.lock(&key).await;
+    let hub = ingress.hub.as_ref();
+    let about = delivery.concerns(number, &payload);
+    if !matches!(about, risk::Subject::Issue(_)) {
+        // Whatever becomes of this delivery. The read waits for the lock.
+        ingress.pulls.due(&repo.repo, number, hub.clock().now());
+    }
+    // Before anything replaces or drops what the hook shows: its labels are a
+    // sighting that the forge may not repeat. A changed inline comment can name
+    // a closing issue, and no event says so.
+    let names = delivery.shown(&payload);
+    let _fence = if !names.is_empty() || matches!(delivery, Delivery::Threads) {
+        let fence = ingress.risk.before(hub, &repo.repo, about, &names).await;
+        fence.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    } else {
+        None
+    };
     if let Delivery::Comment { pull } = delivery
         && payload["action"] != "deleted"
     {
-        let hub = ingress.hub.as_ref();
         record::resume(hub, &ingress.risk, &key).await?;
         if record::superseded(hub, repo, number, pull, &payload).await? {
             return Ok(());
         }
     }
-    let hub = ingress.hub.as_ref();
-    // A changed inline comment can name a closing issue, and no event says so.
-    let _fence = match delivery {
-        Delivery::Threads => {
-            let text = risk::Subject::Text(number);
-            let fence = ingress.risk.before(hub, &repo.repo, text, &[]).await;
-            fence.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        }
-        _ => None,
-    };
     let (delivery, payload, pushes) = delivery.current(ingress, repo, number, payload).await?;
     let events = ingress
         .observations(

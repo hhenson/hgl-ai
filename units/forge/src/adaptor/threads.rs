@@ -17,6 +17,8 @@ struct Counts {
     comments: BTreeSet<u64>,
     other: u64,
     bot: BTreeMap<String, u64>,
+    /// Every conversation, also one that blocks nothing.
+    total: u64,
 }
 
 impl Counts {
@@ -249,10 +251,22 @@ async fn read(
     }
     // Only a v3 resolution record can close a conversation. Forgejo's
     // resolver and v2 dispositions provide no such evidence.
+    result.total = first.len() as u64;
     for (_, opener, review_id) in first.into_values() {
         result.add(&opener, review_id, configured)?;
     }
     Ok(result)
+}
+
+/// The conversations that are not resolved, which is all of them, and the
+/// reviews of the same read.
+pub(super) async fn unresolved(
+    repo: &ForgejoForge,
+    pr: u64,
+    configured: &str,
+) -> Result<(u64, Vec<Value>)> {
+    let counts = read(repo, pr, configured, None).await?;
+    Ok((counts.total, counts.reviews.into_values().collect()))
 }
 
 pub(super) async fn observe(

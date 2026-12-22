@@ -14,6 +14,9 @@ Webhook, Ready and review thread slices of #2392. Copied from v2 at
   `crates/gh/src/forge/tests/forgejo.rs` and `gate.rs`
 - `forgejo.rs` closing references, `tier_issue`, `issue_labels` and
   `label_history`, and the owner rule of `crates/gh/src/tier.rs`
+- `forgejo.rs` commit statuses and their summary, `crates/gh/src/bot.rs`
+  and the owner's request of `bot_request.rs`, as `table.rs::pr_info`
+  puts them together
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
@@ -222,6 +225,38 @@ and later pushes can revisit earlier SHAs normally.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 
+## Read of the pull request
+
+`pull-request-read` is the only event that says a pull request is no draft
+(#3378). The adaptor publishes it for each open PR at the head that it published
+last, with the issue once the binding is verified:
+- after every opening, push and edit, also if no field changed: a reader drops
+  its read at each of these. So a new or returning head has its own.
+- after any other delivery about the PR, a Ready, the scan at the start and
+  every `every_s`, if a field changed. Forgejo sends no webhook for a commit
+  status, so a change of the hosted checks shows only after that time.
+- once for each explicit `read`.
+
+One worker makes the reads, so the read comes shortly after the event that led to
+it. The reviews, threads, comments and commit statuses are read first. Then,
+under the PR's lock, the PR is read again: if its state, draft flag, head, base
+branch or commit, or revision moved, nothing is published and the read is made
+again. Nothing is guessed. While a part is missing, or the live head has no event
+yet, there is no read. The health check `read` names the PR and the reason, and
+the read is made again after `retry_s`. It is published like the other events, so
+a stop at any point publishes it once.
+
+`unresolved` counts every conversation, also one that does not block. `bot` is by
+the configured login, as in v2. The read begins no attempt at the risk evidence.
+
+```toml
+[forge.read]
+retry_s = 30   # the wait after a read that found no answer
+every_s = 300  # an open PR is read again after this
+```
+
+Both work like those of `[forge.risk]` below. The health check `read` shows them.
+
 ## Risk evidence
 
 The adaptor keeps `doc.forge.risk.<repo>.<pr>` for each open PR
@@ -261,13 +296,21 @@ is missing, if the labels changed during the read, or if it does not
 account for a label seen before. `seen` keeps each such label across
 partial reads, discarded attempts and restarts:
 
-- Every read that shows a label counts, also of the issue or PR itself,
-  and so does a webhook. An event that shows a label is published only
-  after the documents that name the issue have its row.
+- Every read that shows a label counts, also of the issue or PR itself.
+  An event that shows a label is published only after the documents that
+  name the issue have its row.
+- A signed webhook of any kind counts with the labels it came with. They are
+  written before the forge is read again for it, also if that read shows
+  none, fails, or nothing is published. If the label went in the meantime,
+  it must be added and removed again, as below.
 - `from` is one more than `last`, the greatest ID in a timeline whose read
   began after the label was seen. A removal before `from` clears nothing.
   If a label is removed between the sighting and that read, the history
   stays unknown until the label is added and removed again on the forge.
+- `timelines` has the greatest ID ever read of a timeline that neither
+  `read` nor `kept` states. A later `from` is more than that, so a removal
+  that one read loses and a later one shows again clears nothing newer. If
+  such an entry does not fit, `whole` is false.
 - `names` are the references that led to the subject. If one leads
   elsewhere later, the row follows it, also after the reference was out of
   the set.
@@ -322,7 +365,14 @@ comes first and refuses both refs, or follows both.
 - **Facts:** a digest of the state and labels of the PR and the named issues, the
   PR's title and text, each review with its author, verdict, text, commit and
   dismissal, and each code thread comment with its author, text, place, commits
-  and resolution. An author counts with name and kind of account.
+  and resolution. An author counts with name and kind of account. For the risk
+  evidence it also has the text of each ordinary comment of the PR, the closing
+  references that the forge recorded from any of its texts, and the history of
+  the labels with who added and removed each. An issue that the PR closes counts
+  like a named one, in whichever repository of the forge it is. The question need
+  not name it. Of each of these the length of the timeline and its last record
+  count too. So anything new on one of them, of whatever kind, refuses an attempt
+  from before it, and the lander asks again.
 - **Hub places:** stream, its creation time, subject and sequence for each
   document, set of documents and event subject that the lander read. The receiver
   reads the hub last, under the locks, and refuses if anything is stored there
