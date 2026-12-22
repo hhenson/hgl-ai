@@ -1043,14 +1043,13 @@ impl CapChild {
 
     /// Reap just this step, including the children it waited for. The
     /// daemon-wide RUSAGE_CHILDREN would count concurrently reaped peers.
-    /// `limit` is the longest a running step may go without a complete census,
-    /// read again while it has none; `None` never stops it for that.
+    /// `figures` are for a running step and are read again at each incomplete census.
     /// On lost visibility, pause admission and keep supervising until empty.
     /// Retry retirement after reaping until the caller removes the record.
     #[cfg(target_os = "macos")]
     pub fn wait_profile(
         self,
-        limit: impl FnMut() -> Option<Duration>,
+        figures: impl FnMut() -> procs::macos::CensusFigures,
         mut pause: impl FnMut(&procs::macos::IncompleteCensus),
         retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
@@ -1060,7 +1059,7 @@ impl CapChild {
             None,
             |now| time.is_some_and(|t| now - started >= t),
             procs::macos::StepTree::sample,
-            limit,
+            figures,
             Some(&mut pause),
             retire,
         )
@@ -1072,7 +1071,7 @@ impl CapChild {
         signals: Option<&AtomicU32>,
         mut expired: impl FnMut(Instant) -> bool,
         mut sweep: impl FnMut(&procs::macos::StepTree, u32) -> procs::macos::Sample,
-        mut limit: impl FnMut() -> Option<Duration>,
+        mut figures: impl FnMut() -> procs::macos::CensusFigures,
         mut pause: Option<&mut dyn FnMut(&procs::macos::IncompleteCensus)>,
         mut retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
@@ -1154,8 +1153,16 @@ impl CapChild {
             let overdue = kill.overdue(elapsed);
             let cleaning_up = lost.is_some();
             let stopping = exited || term.is_some();
+            let figures = if sample.complete() || stopping {
+                procs::macos::CensusFigures {
+                    limit: None,
+                    retries: 0,
+                }
+            } else {
+                figures()
+            };
             if let Some(gap) =
-                census.observe(&sample, overdue, !exited, stopping, elapsed, &mut limit)?
+                census.observe(&sample, overdue, !exited, stopping, elapsed, figures)?
             {
                 let Some(pause) = &mut pause else {
                     // Startup probes have no job or reservation to retain.
@@ -1168,12 +1175,11 @@ impl CapChild {
                 // and the outgoing builder no longer has a heartbeat.
                 pause(lost.as_ref().expect("observed census loss"));
             }
-            // Retry a fork/exit race on the next poll. A tree that keeps racing
-            // gets the ordinary interval, so its counts do not load a busy host.
-            next = if sample.complete() || census.persistent() {
-                now + SAMPLE
-            } else {
+            // Retry a fork/exit race on the next poll, as often as the figures say.
+            next = if census.repeat(figures) {
                 now
+            } else {
+                now + SAMPLE
             };
             let now = Instant::now();
             // A cleanup delay cannot create a new timeout or erase a
@@ -1322,20 +1328,23 @@ impl CapChild {
         #[cfg(target_os = "macos")]
         if self.step_tree.is_some() {
             let file = hgl_ai_kit::settings::default_path().ok();
-            let mut limit = settings::CensusLimit::new(file);
+            let mut census = settings::Census::new(file);
             return self
                 .supervise_profile(
                     signals,
                     expired,
                     procs::macos::StepTree::sample,
-                    || limit.read(),
+                    || {
+                        let (limit, retries) = census.read();
+                        procs::macos::CensusFigures { limit, retries }
+                    },
                     None,
                     || true,
                 )
                 .map(|(out, _)| out)
                 .map_err(|e| match e.get_ref().and_then(|e| e.downcast_ref()) {
                     Some(gap @ procs::macos::IncompleteCensus { .. }) if gap.limited() => {
-                        io::Error::other(format!("{e}; {}", limit.text()))
+                        io::Error::other(format!("{e}; {}", census.text()))
                     }
                     _ => e,
                 });

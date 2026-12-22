@@ -7,43 +7,49 @@ use std::time::Duration;
 
 #[derive(Default, Deserialize)]
 struct Settings {
+    /// How long a sandboxed macOS command may run without one complete process count
+    /// before it is stopped; zero never stops it.
     census_limit: Option<String>,
+    /// How many incomplete counts in a row are repeated at once.
+    census_retries: Option<u32>,
 }
 
-/// How long a sandboxed macOS command may run without one complete process count
-/// before it is stopped.
-pub(crate) struct CensusLimit {
+/// The `census_*` settings in force: the last good ones.
+pub(crate) struct Census {
     file: Option<PathBuf>,
-    /// The last good value; zero never stops the command.
     limit: Duration,
+    retries: u32,
     refused: Option<String>,
 }
 
-impl CensusLimit {
+impl Census {
     pub fn new(file: Option<PathBuf>) -> Self {
         Self {
             file,
             limit: Duration::from_secs(60),
+            retries: 8,
             refused: None,
         }
     }
 
-    /// The limit in force now. `None` is no limit.
-    pub fn read(&mut self) -> Option<Duration> {
+    /// The limit (`None` is no limit) and the retries in force now.
+    pub fn read(&mut self) -> (Option<Duration>, u32) {
         match self.load() {
-            Ok(limit) => {
+            Ok((limit, retries)) => {
                 self.limit = limit;
+                self.retries = retries;
                 self.refused = None;
             }
             Err(why) => self.refused = Some(why),
         }
-        (!self.limit.is_zero()).then_some(self.limit)
+        let limit = (!self.limit.is_zero()).then_some(self.limit);
+        (limit, self.retries)
     }
 
-    fn load(&self) -> Result<Duration, String> {
-        let default = Self::new(None).limit;
+    fn load(&self) -> Result<(Duration, u32), String> {
+        let default = Self::new(None);
         let Some(file) = &self.file else {
-            return Ok(default);
+            return Ok((default.limit, default.retries));
         };
         let set: Settings = match load_from(file, "cap") {
             Ok(set) => set,
@@ -54,21 +60,23 @@ impl CensusLimit {
             }
             Err(e) => return Err(e.to_string()),
         };
-        match set.census_limit {
-            None => Ok(default),
+        let limit = match set.census_limit {
+            None => default.limit,
             Some(s) => {
-                parse_duration(&s).ok_or_else(|| format!("census_limit {s:?}: use 60s, 5m or 0"))
+                parse_duration(&s).ok_or_else(|| format!("census_limit {s:?}: use 60s, 5m or 0"))?
             }
-        }
+        };
+        Ok((limit, set.census_retries.unwrap_or(default.retries)))
     }
 
-    /// The value in force, for the message of a run that reached it.
+    /// The values in force, for the message of a run that reached it.
     pub fn text(&self) -> String {
-        let mut text = format!("[cap] census_limit is {}s", self.limit.as_secs());
+        let (limit, retries) = (self.limit.as_secs(), self.retries);
+        let mut text = format!("[cap] census_limit is {limit}s, census_retries {retries}");
         if let Some(why) = &self.refused {
             // Only the first line: the rest of a parse error quotes the file.
             let why = why.lines().next().unwrap_or_default();
-            text += &format!(", the last good value; the host file is refused: {why}");
+            text += &format!(", the last good values; the host file is refused: {why}");
         }
         text
     }
@@ -79,33 +87,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_changed_limit_holds_at_the_next_count_and_a_bad_one_changes_nothing() {
+    fn changed_settings_hold_at_the_next_count_and_bad_ones_change_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");
-        let mut limit = CensusLimit::new(Some(file.clone()));
-        let secs = |n| Some(Duration::from_secs(n));
-        // No file and no `[cap]` are the default.
-        assert_eq!(limit.read(), secs(60));
+        let mut census = Census::new(Some(file.clone()));
+        let default = (Some(Duration::from_secs(60)), 8);
+        let changed = (Some(Duration::from_secs(300)), 3);
+        // No file and no `[cap]` are the defaults.
+        assert_eq!(census.read(), default);
         std::fs::write(&file, "[bridge]\n").unwrap();
-        assert_eq!(limit.read(), secs(60));
-        std::fs::write(&file, "[cap]\ncensus_limit = \"5m\"\n").unwrap();
-        assert_eq!(limit.read(), secs(300));
-        assert_eq!(limit.text(), "[cap] census_limit is 300s");
+        assert_eq!(census.read(), default);
+        let good = "census_limit = \"5m\"\ncensus_retries = 3";
+        std::fs::write(&file, format!("[cap]\n{good}\n")).unwrap();
+        assert_eq!(census.read(), changed);
+        let shown = "[cap] census_limit is 300s, census_retries 3";
+        assert_eq!(census.text(), shown);
         for bad in [
             "census_limit = \"soon\"",
             "census_limit = [",
             "census_limit = 5",
+            "census_retries = -1",
         ] {
             std::fs::write(&file, format!("[cap]\n{bad}\n")).unwrap();
-            assert_eq!(limit.read(), secs(300), "{bad}");
-            let text = limit.text();
-            assert!(text.contains("is 300s, the last good value; the host file is refused: "));
-            assert!(!text.contains('\n'), "{text}");
+            assert_eq!(census.read(), changed, "{bad}");
+            let text = census.text();
+            let refused = format!("{shown}, the last good values; the host file is refused: ");
+            assert!(text.starts_with(&refused) && !text.contains('\n'), "{text}");
         }
-        std::fs::write(&file, "[cap]\ncensus_limit = \"0\"\n").unwrap();
-        assert_eq!(limit.read(), None);
-        assert_eq!(limit.text(), "[cap] census_limit is 0s");
+        std::fs::write(&file, "[cap]\ncensus_limit = \"0\"\ncensus_retries = 0\n").unwrap();
+        assert_eq!(census.read(), (None, 0));
         std::fs::remove_file(&file).unwrap();
-        assert_eq!(limit.read(), secs(60));
+        assert_eq!(census.read(), default);
     }
 }
