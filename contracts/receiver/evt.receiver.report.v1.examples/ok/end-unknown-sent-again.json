@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "receiver-report-2",
+    "kind": "evt.receiver.report",
+    "v": 1,
+    "time": "20261222T191500Z",
+    "sender": "receiver",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "what": "end_unknown",
+    "text": "the push that lands pull request 2410 at 1f0d3c4b5a69788796a5b4c3d2e1f00112233445 was killed and its end is not known. Nothing lands until the operator has checked the repository and run `renew 7`",
+    "at": "20261222T165900Z"
+  }
+}
