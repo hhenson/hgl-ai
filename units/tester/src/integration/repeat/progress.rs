@@ -41,15 +41,21 @@ async fn an_unpublished_progress_event_does_not_end_a_passing_run() {
         }
         let hub = cut::Cut::new(p.connect("tester"));
         let (w, mut service) = start_on(hub.clone(), &e, dir.path()).await;
+        // Open at both ends, so the line waits for the program and this test
+        // waits for neither, also when the program never starts.
+        let mut both = std::fs::OpenOptions::new();
+        let mut line = both.read(true).write(true).open(&gate).unwrap();
         deliver_build(&mut p, &mut service, &built).await;
         if failures > 0 {
-            hub.publish_failed.notified().await;
+            tokio::select! {
+                biased;
+                _ = hub.publish_failed.notified() => {}
+                _ = w.drained() => panic!("{:?}", events(&p, "evt.tester.not_run")),
+            }
         }
-        let gate = gate.clone();
-        tokio::task::spawn_blocking(move || std::fs::write(gate, "go\n").unwrap())
-            .await
-            .unwrap();
+        std::io::Write::write_all(&mut line, b"go\n").unwrap();
         w.drained().await;
+        drop(line);
         let verdicts = events(&p, "evt.tester.verdict");
         assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
         assert_eq!(verdicts[0].body["status"], "pass");

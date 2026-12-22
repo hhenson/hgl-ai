@@ -104,10 +104,15 @@ fn check_scope(r: &Value) -> Result<()> {
         ensure!(or(&r[k]) == or(&plan[k]), "{k} is not the one asked for");
         Ok(())
     };
-    same("build", Value::Null)?;
-    same("worktree_trigger", "full".into())?;
-    same("times", 1.into())?;
     same("set", Value::Null)?;
+    same("worktree_trigger", "full".into())?;
+    // An older tester kept neither the count, the build nor the repository
+    // that a rehearsal's request stated. None is run, and no seat asks for one.
+    if kind == "rehearsal" {
+        return Ok(());
+    }
+    same("build", Value::Null)?;
+    same("times", 1.into())?;
     // A request can leave these to its build. A record can leave out `for`.
     for k in ["purpose", "unit", "repo"] {
         if !plan[k].is_null() {

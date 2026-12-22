@@ -1072,7 +1072,9 @@ mod tests {
                 let _ended = ended;
                 run("idle", &idle)
             });
-            let end = Line(end);
+            // `end` itself stays open until both are over: the line waits in
+            // it for an idle step that has not opened it yet.
+            let end = Line(end.try_clone().unwrap());
             begun.read_exact(&mut [0]).unwrap();
             let busy = run("busy", &busy);
             drop(end);

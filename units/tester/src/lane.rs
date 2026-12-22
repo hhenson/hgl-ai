@@ -88,7 +88,8 @@ pub fn task(r: &Value) -> Option<Value> {
 /// The task that a tester from before hgl-ai#2886 took a run to be for. Such a
 /// run can still have its place, its output or its end recorded under it.
 /// That tester marked each run it completed for such a task as `freed`; none
-/// that starts now is, unless `task` names its task.
+/// that starts now is, unless `task` names its task. A closure marks those that
+/// it leaves in place as `apart`.
 pub fn former_task(r: &Value) -> Option<Value> {
     let about = &r["about"];
     let issue = about["issue"].as_u64().or_else(|| about["pr"].as_u64())?;
@@ -481,11 +482,42 @@ impl Lane {
             None => false,
         })
     }
-    /// Whether a completed run still has the record that its log is read by.
-    pub fn has_log(&self, id: &str) -> Result<bool> {
-        let dir = self.indexed(id)?;
-        let status = dir.map(|dir| dir.join(crate::store::STATUS_FILE));
-        Ok(status.is_some_and(|path| path.is_file()))
+    /// Whether part of what a completed run left is there no more. An error is
+    /// no answer: only what is known to be missing counts.
+    pub fn output_lost(&self, r: &Value) -> Result<bool> {
+        let Some(dir) = self.indexed(field(r, "id")?)? else {
+            return Ok(true);
+        };
+        if !dir.try_exists()? {
+            return Ok(true);
+        }
+        if !dir.join(crate::store::STATUS_FILE).try_exists()? {
+            // One that ended before its tests were read never had a status.
+            let steps = r["steps"].as_array().is_some_and(|s| !s.is_empty());
+            return Ok(steps || !r["recipe_rev"].is_null());
+        }
+        // One that cannot be parsed names nothing.
+        let Some(s) = crate::store::read_status(&dir) else {
+            return Ok(false);
+        };
+        for path in crate::log::named_files(&s) {
+            if !dir.join(path).try_exists()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// The same for a run in the directory of task `t`, which can be closed to
+    /// its owner until it is cleaned up.
+    pub fn output_lost_with(&self, t: &Value, r: &Value) -> Result<bool> {
+        let root = self.task_root(t)?;
+        for dir in [root.clone(), root.join(field(r, "id")?)] {
+            match cleanup::open_up(&dir) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.output_lost(r)
     }
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;

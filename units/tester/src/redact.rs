@@ -4,20 +4,23 @@ use regex::Regex;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
-        r"|(?i:\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
-        r"|(?i:\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,})",
-        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
-        r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
-        r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
-        r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
-        r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#,
-        r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
-    ))
-    .expect("credential patterns")
-});
+/// Home paths follow in the same group, so the flags hold for them too.
+const CREDENTIAL: &str = concat!(
+    r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+    r"|(?i:\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
+    r"|(?i:\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,})",
+    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
+    r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
+    r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
+    r"|(?i:\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,})",
+    r"|(?i:\b(?:https?|nats|tls)://[^\s/:@]+:[^\s/@]+@)"
+);
+const HOME: &str = r#"|(?i:(?:/(?:home|Users)/|[A-Z]:\\Users\\)[^\s"'<>]+)"#;
+
+static CREDENTIAL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(CREDENTIAL).expect("credential patterns"));
+static SENSITIVE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("{CREDENTIAL}{HOME}")).expect("sensitive patterns"));
 
 /// Mask known credential shapes and local home paths.
 pub fn redact(s: &str) -> String {
@@ -120,8 +123,11 @@ static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
 /// Put a name for each configured path that is absolute, where the text has
 /// it as a path or as the start of one. These can have spaces in them. A
 /// relative one tells nothing about the host and can be a plain word.
+///
+/// Credentials go first, from the text as it is: a name in place of a path
+/// can take away the word that shows one, as in `/api/token: value`.
 fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
-    let mut s = s.to_owned();
+    let mut s = CREDENTIAL_RE.replace_all(s, "[redacted]").into_owned();
     for (path, name) in known {
         let Some(path) = path.to_str().filter(|p| p.starts_with('/') && p.len() > 1) else {
             continue;
@@ -307,6 +313,13 @@ mod tests {
             ("/srv/a", "/srv/ab/x: denied", "[path]: denied"),
             ("/srv/a", "https://forge/srv/a", "https://forge/srv/a"),
             ("/srv/a", "password=/srv/a", "[redacted]"),
+            (
+                "/srv/a",
+                "repo \"/api/token: fixture\"",
+                "repo \\\"[path]\\\"",
+            ),
+            ("/api/token", "/api/token: fixture", "[path]"),
+            ("/api/token", "/api/token/a: denied", "[path]/a: denied"),
         ] {
             assert_eq!(shared(text, &[path(root)], 300), told, "{root}: {text}");
         }
@@ -315,5 +328,10 @@ mod tests {
         let told = local(text, &known, 300);
         assert_eq!(told, r"[root]/index/a: [redacted]\nis wrong");
         assert!(local(&"a ".repeat(400), &known, 300).len() <= 300);
+        let known = [(path("/api/token"), "[root]")];
+        let told = local("/api/token: fixture", &known, 300);
+        assert_eq!(told, "/api/[redacted]");
+        let told = local("/home/someone/token: fixture", &[], 300);
+        assert_eq!(told, "[redacted]");
     }
 }

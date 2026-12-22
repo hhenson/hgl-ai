@@ -3,7 +3,7 @@ use super::*;
 
 const RUN: &str = "req.tester.run.v1";
 
-async fn store(p: &Player, request: &Value) {
+pub(super) async fn store(p: &Player, request: &Value) {
     let mut template = fixture(p, "doc.builder.build.v2", "gate-pass-replaced.json");
     template.as_object_mut().unwrap().remove("replaced");
     for u in request["body"]["set"]["units"].as_array().unwrap() {

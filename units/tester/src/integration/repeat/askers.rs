@@ -291,13 +291,38 @@ async fn an_event_must_restate_the_request_of_its_build() {
     seat["body"]["notify_parts"] = worker_seat("review-final", "x");
     let mut ask = built.clone();
     ask["env"]["about"]["ask"] = "ask-two".into();
-    for wrong in [&seat, &ask] {
-        let handled = tester.handle(&ctx, &message(wrong)).await;
+    let refused = async |event: &Value, why: &str| {
+        let handled = tester.handle(&ctx, &message(event)).await;
         assert!(
-            matches!(&handled, Handled::Stuck(e) if e == "build answers another ask"),
-            "{handled:?}"
+            matches!(&handled, Handled::Refused(e) if e.starts_with(why)),
+            "{why}: {handled:?}"
         );
-    }
+    };
+    refused(&seat, "build answers another ask").await;
+    refused(&ask, "build answers another ask").await;
+    // The event is sound here, and the builder's record of it is not.
+    let builder = p.connect("builder");
+    let name = format!(
+        "doc.builder.build.{}",
+        built["body"]["id"].as_str().unwrap()
+    );
+    let good = builder.doc_get(&name).await.unwrap().unwrap();
+    let mut unasked = good.value.clone();
+    unasked.as_object_mut().unwrap().remove("asked");
+    let at = builder.doc_update(&name, unasked, good.revision).await;
+    refused(&built, "invalid build document").await;
+    builder.doc_delete(&name, at.unwrap()).await.unwrap();
+    refused(&built, "unknown build").await;
+    builder.doc_create(&name, good.value).await.unwrap();
+    // A host that cannot judge the record has to try again.
+    let (contracts, away) = (dir.path().join("contracts"), dir.path().join("away"));
+    std::fs::rename(&contracts, &away).unwrap();
+    let handled = tester.handle(&ctx, &message(&built)).await;
+    assert!(
+        matches!(&handled, Handled::Stuck(e) if e.starts_with("cannot check build documents")),
+        "{handled:?}"
+    );
+    std::fs::rename(&away, &contracts).unwrap();
     // v1 has no parts. A failed v2 event is not read as v1.
     let (_, bad) = p.contracts.examples(BUILT).unwrap();
     let mut wrong: Vec<_> = bad.into_iter().map(|e| e.value).collect();
@@ -312,8 +337,99 @@ async fn an_event_must_restate_the_request_of_its_build() {
     }
     let runs = ctx.hub.doc_keys("doc.tester.run.").await.unwrap();
     assert!(runs.is_empty(), "{runs:?}");
+    for kind in ["evt.tester.run", "evt.tester.not_run", "note.test"] {
+        assert!(events(&p, kind).is_empty(), "{kind}");
+    }
+    assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
+    w.drained().await;
+    assert_eq!(events(&p, "note.test").len(), 1);
     w.shutdown().await;
     server.abort();
+}
+
+/// The first event is valid by its contract, and no try would ever take it.
+#[tokio::test]
+async fn an_event_with_a_seat_that_cannot_ask_holds_up_no_later_one() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut wrong = built.clone();
+    assert_eq!(wrong["body"]["purpose"], "gate");
+    wrong["env"]["id"] = "evt-with-a-seat".into();
+    wrong["body"]["notify"] = "seat-a".into();
+    let first = p.give_raw("evt.builder.built.v1", &wrong).unwrap();
+    let next = p.give_raw("evt.builder.built.v1", &built).unwrap();
+    let status = service
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &next) || s.stuck.is_some())
+        .await;
+    assert_eq!(status.stuck, None);
+    let of = |place: &Place| {
+        let mut all = status.handled.iter();
+        all.find(|(at, _, _)| at == place).unwrap().2.clone()
+    };
+    assert_eq!(
+        of(&first),
+        Handled::Refused("no seat asks for this run".into())
+    );
+    assert_eq!(of(&next), Handled::Done);
+    w.drained().await;
+    assert_eq!(events(&p, "evt.tester.verdict").len(), 1);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_rehearsal_that_states_its_scope_is_accepted_and_ends_as_retired() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    rehearsals::store(&p, &fixture(&p, RUN, "rehearsal.json")).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    for (i, (k, v)) in [
+        ("times", json!(2)),
+        ("repo", json!("demo")),
+        ("build", json!("20261218-150101-0a0b0c")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = fixture(&p, RUN, "rehearsal.json");
+        let id = format!("20261218-180001-00000{i}");
+        request["env"]["id"] = format!("rehearsal-{i}").into();
+        request["body"]["id"] = id.clone().into();
+        request["body"][k] = v.clone();
+        let first = ask(&mut p, &mut service, RUN, &request).await;
+        assert_eq!(first.state, State::Accepted, "{k}: {first:?}");
+        w.drained().await;
+        let ended = events(&p, "evt.tester.not_run");
+        assert_eq!(ended.len(), i + 1);
+        assert_eq!(ended[i].body["reason"], "rehearsals retired");
+        assert_eq!(ended[i].body[k], v);
+        // Renewed, also when an older tester wrote the run without it.
+        for older in [false, true] {
+            if older {
+                let name = format!("doc.tester.run.{id}");
+                let mut run = h.doc_get(&name).await.unwrap().unwrap();
+                match k {
+                    "repo" => run.value[k] = "deploy".into(),
+                    _ => drop(run.value.as_object_mut().unwrap().remove(k)),
+                }
+                h.doc_update(&name, run.value, run.revision).await.unwrap();
+            }
+            request["env"]["id"] = format!("rehearsal-{i}-{older}").into();
+            let again = ask(&mut p, &mut service, RUN, &request).await;
+            assert_eq!(again, first.clone().repeated(), "{k} {older}");
+        }
+    }
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
 }
 
 #[tokio::test]
