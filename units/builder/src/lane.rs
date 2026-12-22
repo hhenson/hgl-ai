@@ -317,7 +317,7 @@ impl Lane {
                 .require_seatbelt(cfg!(target_os = "macos"));
             let local = if shell { local } else { local.recorded()? };
             if cfg.resources.concurrency > 0 {
-                admission = Some(driver::admission::Host::native(
+                let pool = driver::admission::Host::native(
                     cfg!(target_os = "macos"),
                     #[cfg(target_os = "macos")]
                     crate::exec::record::Records::new(cfg.root.join("records")),
@@ -325,7 +325,9 @@ impl Lane {
                     &cfg.resources,
                     &cfg.root.join("ledger"),
                     &cfg.root.join("logs"),
-                )?);
+                )?;
+                tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
+                admission = Some(pool);
             }
             Arc::new(local)
         };

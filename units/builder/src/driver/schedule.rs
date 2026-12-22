@@ -4,17 +4,21 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
-use crate::build::{BuildStatus, HOST_OOM, StepStatus, StepSummary, Summary};
+use crate::build::{AdmissionWait, BuildStatus, HOST_OOM, StepStatus, StepSummary, Summary};
 use crate::utc_now_stamp;
 
 use super::Driven;
 use super::admission::{BuildAdmission, Client, Permit};
 use super::step::{Completion, StepContext};
 use crate::exec::{Cancel, HostError, StepSpec};
+use crate::render::waiting;
 
 /// How often a build waiting on a step pool shared with another builder process looks
 /// again for the bytes that process released.
 pub(super) const LEDGER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How far a waiting step's pool figures move before its build record shows them again.
+const WAIT_REPORT_BYTES: u64 = 4 << 30;
+const WAIT_CORE_DELTA: u32 = 16;
 use crate::recipe::{Need, Step};
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
@@ -42,6 +46,8 @@ struct Schedule<'a> {
     started: Instant,
     stop_rest: Option<String>,
     unreachable: bool,
+    /// What the last look found its first step waiting for at the step pool.
+    waiting: Option<AdmissionWait>,
 }
 
 impl<'a> Schedule<'a> {
@@ -92,6 +98,7 @@ impl<'a> Schedule<'a> {
             started,
             stop_rest: None,
             unreachable: false,
+            waiting: None,
         }
     }
 
@@ -198,6 +205,19 @@ impl<'a> Schedule<'a> {
         false
     }
 
+    /// Whether the step whose wait is shown was refused again in this look, and can
+    /// still start beside step `index`: other group, and a free place in `width`.
+    fn still_waits(&self, index: usize, running: usize, width: usize) -> bool {
+        let shown = self.summary.admission.as_ref().map(|w| &w.step);
+        shown.is_some()
+            && shown == self.waiting.as_ref().map(|w| &w.step)
+            && running + 1 < width
+            && self
+                .slots
+                .iter()
+                .any(|s| Some(&s.step.name) == shown && s.group() != self.slots[index].group())
+    }
+
     fn dispatch(&mut self, index: usize, permit: Option<Permit>) -> Dispatch {
         let slot = &mut self.slots[index];
         let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
@@ -238,6 +258,7 @@ impl<'a> Schedule<'a> {
         running: usize,
         width: usize,
     ) -> Result<Dispatch, Idle> {
+        self.waiting = None;
         if self.unreachable || running >= width {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
@@ -320,9 +341,19 @@ impl<'a> Schedule<'a> {
                 &ready,
                 width,
             ) {
-                Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
+                Ok(Some(permit)) => {
+                    if !self.still_waits(i, running, width) {
+                        self.summary.admission = None;
+                    }
+                    return Ok(self.dispatch(i, Some(permit)));
+                }
                 Ok(None) if policy.width() != width => return Err(Idle::Retry),
-                Ok(None) => blocked = true,
+                Ok(None) => {
+                    blocked = true;
+                    if self.waiting.is_none() {
+                        self.waiting = client.blocked().map(|b| b.report(&step.name));
+                    }
+                }
                 Err(HostError::Unreachable(reason)) => {
                     self.summary.reason = Some(reason);
                     self.unreachable = true;
@@ -356,6 +387,38 @@ impl<'a> Schedule<'a> {
     fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
         self.snapshot();
         progress(&self.summary);
+    }
+
+    /// Show a step pool wait when what holds it changes, or its bytes move by
+    /// [`WAIT_REPORT_BYTES`], so a long wait does not rewrite the record each look.
+    fn wait_changed(&mut self) -> bool {
+        // A figure that appears or goes away is a change too.
+        let moved = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => a.abs_diff(b) >= WAIT_REPORT_BYTES,
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        let changed = match (&self.waiting, &self.summary.admission) {
+            (None, None) => false,
+            (Some(new), Some(old)) => {
+                new.step != old.step
+                    || new.reason != old.reason
+                    || new.request_bytes != old.request_bytes
+                    || new.ahead_bytes != old.ahead_bytes
+                    || new.unread_steps != old.unread_steps
+                    || match (new.idle_cores, old.idle_cores) {
+                        (Some(a), Some(b)) => a.abs_diff(b) >= WAIT_CORE_DELTA,
+                        (a, b) => a.is_some() != b.is_some(),
+                    }
+                    || moved(new.charged_bytes, old.charged_bytes)
+                    || moved(new.resident_bytes, old.resident_bytes)
+                    || moved(new.available_bytes, old.available_bytes)
+            }
+            _ => true,
+        };
+        if changed {
+            self.summary.admission = self.waiting.clone();
+        }
+        changed
     }
 
     fn snapshot(&mut self) {
@@ -489,28 +552,38 @@ pub(super) fn run(
                     Ok(work) => (Some(work), None),
                     Err(Idle::Retry) => continue,
                     Err(Idle::Done) => break,
-                    // Another builder process's release wakes nobody here: a shared
-                    // pool looks again each second (hgl-ai#1530).
-                    Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
-                        Ok(event) => (None, event),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Some((policy, _)) = admission {
-                                policy.host.retry_waiter();
-                                if running > 0 {
-                                    policy.host.refresh_capacity();
+                    // Show what holds the next step before waiting (hgl-ai#2904).
+                    Err(Idle::Wait) => {
+                        if state.wait_changed() && !state.unreachable {
+                            if let Some(wait) = &state.summary.admission {
+                                tracing::info!(build = %state.summary.id, "{}", waiting(wait));
+                            }
+                            state.publish(progress);
+                        }
+                        // Another builder process's release wakes nobody here: a shared
+                        // pool looks again each second (hgl-ai#1530).
+                        let event = if shared {
+                            match rx.recv_timeout(LEDGER_POLL) {
+                                Ok(event) => event,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    if let Some((policy, _)) = admission {
+                                        policy.host.retry_waiter();
+                                        if running > 0 {
+                                            policy.host.refresh_capacity();
+                                        }
+                                    }
+                                    None
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    unreachable!("this thread holds a sender")
                                 }
                             }
-                            (None, None)
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            unreachable!("this thread holds a sender")
-                        }
-                    },
-                    Err(Idle::Wait) => (
-                        None,
-                        rx.recv()
-                            .expect("a worker, pool or cancellation wakes the build"),
-                    ),
+                        } else {
+                            rx.recv()
+                                .expect("a worker, pool or cancellation wakes the build")
+                        };
+                        (None, event)
+                    }
                 },
             };
             if let Some(event) = event {
@@ -599,6 +672,7 @@ pub(super) fn run(
         }
     });
     state.snapshot();
+    state.summary.admission = None;
     if !state.unreachable {
         state.summary.status = if state.summary.reason.as_deref() == Some(HOST_OOM) {
             BuildStatus::NotRun
