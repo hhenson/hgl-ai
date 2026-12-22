@@ -211,6 +211,7 @@ async fn a_stop_during_a_refresh_leaves_nothing_current_and_the_start_begins_aga
     // The events are gone, and a new one invalidates before it reads.
     rig.world(|w| w.calls.clear());
     let ingress = service(&rig.bus, &rig.world);
+    risk::load(&ingress).await.unwrap();
     ingress.reconcile().await.unwrap();
     risk::start(&ingress).await.unwrap();
     let begun = rig.doc().await.unwrap().value;

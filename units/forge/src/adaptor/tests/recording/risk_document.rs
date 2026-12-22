@@ -8,6 +8,7 @@ use std::sync::{LazyLock, Mutex as StdMutex};
 use tokio::task::JoinHandle;
 
 mod labels;
+mod memory;
 mod refresh;
 mod size;
 
@@ -288,6 +289,7 @@ impl Rig {
     async fn restarted(mut self) -> Self {
         self.work.abort();
         self.ingress = service(&self.bus, &self.world);
+        risk::load(&self.ingress).await.unwrap();
         self.ingress.reconcile().await.unwrap();
         risk::start(&self.ingress).await.unwrap();
         self.work = tokio::spawn(risk::work(self.ingress.clone()));
@@ -368,6 +370,16 @@ static CONTRACTS: LazyLock<tempfile::TempDir> = LazyLock::new(contracts);
 fn valid(id: &str, value: &Value) {
     let errors = contract::check(&[CONTRACTS.path().to_owned()], id, value);
     assert!(errors.is_empty(), "{errors:?}\n{value:#}");
+}
+
+/// The label and `from` of each row of `seen`.
+fn seen(doc: &Value) -> Vec<(u64, String, Option<u64>)> {
+    let rows = doc["seen"]["labels"].as_array().into_iter().flatten();
+    rows.map(|r| {
+        let label = r["label"].as_str().unwrap().to_owned();
+        (r["number"].as_u64().unwrap(), label, r["from"].as_u64())
+    })
+    .collect()
 }
 
 fn subject(read: &Value, repo: &str, number: u64) -> Value {

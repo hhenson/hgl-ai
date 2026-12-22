@@ -8,6 +8,7 @@ use chrono::SecondsFormat;
 use evidence::{Evidence, IssueRef, Seen, Visit};
 use hgl_ai_kit::hub::{nats::MAX_DOC_BYTES, new_id};
 use hgl_ai_kit::{Check, Hub, HubError, Revision, Time, key_token};
+use memory::{LIMIT, Memory, Sighting};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use tokio::sync::{Notify, oneshot};
 
 mod evidence;
 mod figures;
-mod labels;
+mod memory;
 mod request;
 pub use figures::Figures;
 pub(super) use request::{REQUEST, answer};
@@ -92,6 +93,9 @@ struct Entry {
     touched: BTreeSet<IssueRef>,
     /// The issues whose change makes the document old. None: any can.
     subjects: Option<BTreeSet<IssueRef>>,
+    /// The issues that the document names, or that the attempt found. An event
+    /// that shows a label on one of them is remembered.
+    known: BTreeSet<IssueRef>,
     trouble: Option<&'static str>,
 }
 
@@ -209,11 +213,7 @@ impl Risk {
     /// Another task in place of an earlier one is a new binding too.
     pub fn bound(&self, repo: &str, pr: u64, issue: u64) {
         let target = (repo.to_owned(), pr);
-        self.state
-            .lock()
-            .unwrap()
-            .bound
-            .insert(target.clone(), issue);
+        self.task(target.clone(), issue);
         self.due(&target, Cause::Bound);
     }
 
@@ -222,26 +222,53 @@ impl Risk {
         self.due(&(repo.to_owned(), pr), Cause::Start);
     }
 
-    /// Labels that an event names count as seen, also where the attempt after it
-    /// never comes.
+    fn task(&self, target: Target, issue: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(full) = self.full.get(&target.0) {
+            let issue = IssueRef::new(full, issue);
+            state.entry(&target).known.insert(issue);
+        }
+        state.bound.insert(target, issue);
+    }
+
+    /// The attempt that runs found these issues.
+    fn watch(&self, target: &Target, issues: &BTreeSet<IssueRef>) {
+        let mut state = self.state.lock().unwrap();
+        state.entry(target).known.extend(issues.iter().cloned());
+    }
+
+    /// An event that is about to be published shows these labels. Each document
+    /// that has the issue as a subject says so first, and is not current.
     pub async fn remember(
         &self,
         hub: &dyn Hub,
         repo: &str,
         number: u64,
+        pull: bool,
         names: &[Value],
     ) -> Result<(), HubError> {
         let Some(full) = self.full.get(repo) else {
             return Ok(());
         };
-        let names = names
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .collect();
-        labels::remember(hub, &IssueRef::new(full, number), names)
-            .await
-            .map(drop)
+        let issue = IssueRef::new(full, number);
+        let sighting = Sighting::shown(&issue, names);
+        if sighting.is_empty() {
+            return Ok(());
+        }
+        let targets = if pull {
+            vec![(repo.to_owned(), number)]
+        } else {
+            let state = self.state.lock().unwrap();
+            let named = state
+                .entries
+                .iter()
+                .filter(|(_, e)| e.known.contains(&issue));
+            named.map(|(target, _)| target.clone()).collect()
+        };
+        for target in targets {
+            keep(hub, &target, &sighting, pull).await?;
+        }
+        Ok(())
     }
 
     /// An explicit `read` of the pull request, under the override's id.
@@ -312,6 +339,9 @@ impl Risk {
     ) {
         let retry = self.figures.now().0.retry_s;
         let mut state = self.state.lock().unwrap();
+        // It can be another one than this attempt read.
+        let task = state.bound.get(target).copied();
+        let task = task.and_then(|issue| Some(IssueRef::new(self.full.get(&target.0)?, issue)));
         let entry = state.entry(target);
         entry.running = false;
         entry.trouble = None;
@@ -382,6 +412,9 @@ impl Risk {
             None => !touched.is_empty(),
         };
         entry.subjects = subjects;
+        if let Some(subjects) = &entry.subjects {
+            entry.known = subjects.iter().cloned().chain(task).collect();
+        }
         if old {
             entry.causes.insert(Cause::Event);
         }
@@ -412,14 +445,12 @@ impl Risk {
     }
 }
 
-/// Before the first request is answered: no document from before the stop is
-/// current any more. The worker then makes the attempts.
-pub(super) async fn start(ingress: &Ingress) -> crate::Result<()> {
+/// Before the first event is published: which issues each document has.
+pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| invalid("could not begin the risk refreshes");
+    let unread = |_| invalid("could not read the risk documents");
     for (target, issue) in ready::bindings(hub).await? {
-        let mut state = ingress.risk.state.lock().unwrap();
-        state.bound.insert(target, issue);
+        ingress.risk.task(target, issue);
     }
     for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
         let Some(doc) = hub.doc_get(&key).await.map_err(unread)? else {
@@ -429,11 +460,22 @@ pub(super) async fn start(ingress: &Ingress) -> crate::Result<()> {
         // stay current.
         if let (Some(repo), Some(pr)) = (doc.value["repo"].as_str(), doc.value["pr"].as_u64()) {
             ingress.risk.found_open(repo, pr);
+            let target = (repo.to_owned(), pr);
+            ingress.risk.watch(&target, &memory::known(&doc.value));
         }
     }
+    Ok(())
+}
+
+/// Before the first request is answered: no document from before the stop is
+/// current any more. The worker then makes the attempts.
+pub(super) async fn start(ingress: &Ingress) -> crate::Result<()> {
+    let hub = ingress.hub.as_ref();
+    let unread = |_| invalid("could not begin the risk refreshes");
     let targets = {
         let state = ingress.risk.state.lock().unwrap();
-        state.entries.keys().cloned().collect::<Vec<_>>()
+        let due = state.entries.iter().filter(|(_, e)| e.due());
+        due.map(|(target, _)| target.clone()).collect::<Vec<_>>()
     };
     let causes = BTreeSet::from([Cause::Start]);
     for target in targets {
@@ -470,12 +512,20 @@ struct Begun {
     revision: Revision,
     /// The last complete result, from the document that this one replaces.
     complete: Option<Value>,
+    memory: Memory,
 }
 
-// The place comes before any read of the forge. The adaptor alone publishes
-// evt.forge.>, and the hub stored every event up to its tail before this
-// answer: so each is covered, also after a restart or a lost receipt. No event
-// of the forge lies between the last one and the tail.
+// The place is the hub's and comes before any read of the forge. Whatever an
+// event up to there tells had happened before that read.
+async fn refresh(hub: &dyn Hub, causes: &BTreeSet<Cause>) -> Result<Value, HubError> {
+    Ok(json!({
+        "id": new_id(),
+        "through": hub.events_tail().await?.seq,
+        "causes": causes.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+        "at": hub.clock().now().to_rfc3339_opts(SecondsFormat::AutoSi, true),
+    }))
+}
+
 async fn begin(
     hub: &dyn Hub,
     target: &Target,
@@ -483,12 +533,7 @@ async fn begin(
     asks: &[Ask],
 ) -> Result<Begun, HubError> {
     let name = name(target)?;
-    let mut refresh = json!({
-        "id": new_id(),
-        "through": hub.events_tail().await?.seq,
-        "causes": causes.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-        "at": hub.clock().now().to_rfc3339_opts(SecondsFormat::AutoSi, true),
-    });
+    let mut refresh = refresh(hub, causes).await?;
     if !asks.is_empty() {
         refresh["asks"] = json!(asks.iter().map(|a| &a.id).collect::<Vec<_>>());
     }
@@ -497,6 +542,11 @@ async fn begin(
         let mut value = json!({"repo":target.0,"pr":target.1,"state":"refreshing",
             "refreshing":refresh});
         let mut complete = None;
+        let old = doc.as_ref().map_or(&Value::Null, |doc| &doc.value);
+        let memory = Memory::of(old);
+        if let Some(seen) = old.get("seen") {
+            value["seen"] = seen.clone();
+        }
         if let Some(doc) = &doc {
             for part in ["read", "kept"] {
                 if let Some(result) = doc.value.get(part) {
@@ -518,6 +568,7 @@ async fn begin(
                     refresh,
                     revision,
                     complete,
+                    memory,
                 });
             }
             Err(HubError::Conflict { .. }) => (),
@@ -537,25 +588,53 @@ async fn attempt(
     let Some(repo) = ingress.repos.values().find(|r| r.repo == target.0) else {
         return Outcome::Gone { waits_for: None };
     };
-    let Ok(begun) = begin(hub, target, causes, asks).await else {
+    let Ok(mut begun) = begin(hub, target, causes, asks).await else {
         return Outcome::Failed(HUB);
     };
-    let (figures, _) = ingress.risk.figures.now();
-    let evidence = match evidence::read(ingress, repo, target.1, task, figures.references).await {
+    let outcome = result(ingress, repo, target, task, &mut begun).await;
+    if matches!(
+        outcome,
+        Outcome::Read { .. } | Outcome::Gone { waits_for: None }
+    ) {
+        return outcome;
+    }
+    // No result says what this attempt saw, so the document itself does.
+    let sighting = begun.memory.unread();
+    while let Err(e) = keep(hub, target, &sighting, false).await {
+        if !transient_lookup(&e) {
+            return Outcome::Failed(HUB);
+        }
+        backoff(hub).await;
+    }
+    outcome
+}
+
+async fn result(
+    ingress: &Ingress,
+    repo: &ForgejoForge,
+    target: &Target,
+    task: Option<u64>,
+    begun: &mut Begun,
+) -> Outcome {
+    let hub = ingress.hub.as_ref();
+    let most = ingress.risk.figures.now().0.references;
+    let read = evidence::read(ingress, repo, target, task, most, &mut begun.memory);
+    let evidence = match read.await {
         Seen::Read(evidence) => evidence,
         Seen::Moved => return Outcome::Again,
         Seen::Unreadable(why) => return Outcome::Failed(why),
-        Seen::Gone => return gone(hub, repo, task, &begun).await,
+        Seen::Gone => return gone(hub, repo, task, begun).await,
     };
     let mut read = evidence.value.clone();
     read["refresh"] = begun.refresh.clone();
     let mut value = json!({"repo":target.0,"pr":target.1,"state":"read","read":read});
     if !evidence.complete
-        && let Some(kept) = begun.complete
+        && let Some(kept) = begun.complete.take()
     {
         value["kept"] = kept;
     }
-    if value.to_string().len() > MAX_DOC_BYTES - ROOM {
+    begun.memory.commit(&mut value);
+    if value.to_string().len() > LIMIT {
         return Outcome::TooLarge(evidence);
     }
     match commit(hub, &begun.name, value, begun.revision).await {
@@ -566,6 +645,44 @@ async fn attempt(
         },
         Ok(None) => Outcome::Again,
         Err(_) => Outcome::Failed(HUB),
+    }
+}
+
+// Write what was seen into the document, which is then not current. Only an
+// event of the pull request itself makes one where there is none.
+async fn keep(
+    hub: &dyn Hub,
+    target: &Target,
+    sighting: &Sighting,
+    create: bool,
+) -> Result<(), HubError> {
+    if sighting.is_empty() {
+        return Ok(());
+    }
+    let name = name(target)?;
+    loop {
+        let doc = hub.doc_get(&name).await?;
+        let mut value = match &doc {
+            Some(doc) => doc.value.clone(),
+            None if create => json!({"repo":target.0,"pr":target.1}),
+            None => return Ok(()),
+        };
+        if value["state"] != "refreshing" {
+            value["state"] = json!("refreshing");
+            value["refreshing"] = refresh(hub, &BTreeSet::from([Cause::Event])).await?;
+        }
+        sighting.write(&mut value);
+        let written = match doc {
+            Some(doc) if doc.value == value => return Ok(()),
+            Some(doc) => hub.doc_update(&name, value, doc.revision).await,
+            None => hub.doc_create(&name, value).await,
+        };
+        match written {
+            Ok(_) => return Ok(()),
+            // Another write, or this one where its answer was lost.
+            Err(HubError::Conflict { .. }) => (),
+            Err(e) => return Err(e),
+        }
     }
 }
 

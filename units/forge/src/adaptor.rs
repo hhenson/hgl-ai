@@ -185,6 +185,7 @@ impl Receiver {
 
     pub async fn run(self) -> anyhow::Result<()> {
         let ingress = self.ingress.clone();
+        risk::load(&ingress).await?;
         let service = async move {
             use futures::stream::{FuturesUnordered, StreamExt};
             let mut refresh = ingress

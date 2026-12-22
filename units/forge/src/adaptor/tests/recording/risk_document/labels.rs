@@ -281,18 +281,19 @@ async fn a_history_that_is_not_whole_is_unknown_and_never_empty() {
 async fn a_label_that_went_without_a_record_stays_unknown_until_there_is_one() {
     // An event alone showed it, or an earlier result.
     for by_event in [true, false] {
-        let mut world = World::new();
-        world.item(41).labels = vec!["risk-high".into()];
-        let rig = Rig::unbound(world).await;
+        let mut rig = Rig::unbound(World::new()).await.restarted().await;
+        rig.read().await;
+        rig.world(|w| w.item(41).labels = vec!["risk-high".into()]);
         if by_event {
-            rig.hook("issues", "label_updated", 41).await;
-            rig.world(|w| w.item(41).labels.clear());
+            // It is gone before the attempt after the event reads it.
+            rig.world(|w| w.at("issues/41/labels", 1, |w| w.item(41).labels.clear()));
         }
-        let mut rig = rig.restarted().await;
+        rig.hook("issues", "label_updated", 41).await;
+        let doc = rig.current().await;
         if !by_event {
-            let read = rig.read().await;
-            let row = subject(&read, HERE, 41);
+            let row = subject(&doc["read"], HERE, 41);
             assert_eq!(row["labels"]["names"], json!(["risk-high"]));
+            assert!(doc.get("seen").is_none());
             rig.world(|w| w.item(41).labels.clear());
             rig.hook("issues", "label_cleared", 41).await;
         }
@@ -304,6 +305,8 @@ async fn a_label_that_went_without_a_record_stays_unknown_until_there_is_one() {
             // The reason is the adaptor's own text and never the forge's.
             let reason = row["transitions"]["reason"].as_str().unwrap();
             assert!(!reason.contains("risk-high"));
+            let row = json!({"full_repo":HERE,"number":41,"label":"risk-high"});
+            assert_eq!(doc["seen"], json!({"labels":[row],"whole":true}));
             rig = rig.restarted().await;
         }
         rig.world(|w| {
@@ -315,6 +318,6 @@ async fn a_label_that_went_without_a_record_stays_unknown_until_there_is_one() {
         let doc = doc.await.value;
         let row = subject(&doc["read"], HERE, 41);
         assert_eq!(row["transitions"]["latest"][0]["id"], 340);
-        assert!(doc.get("kept").is_none());
+        assert!(doc.get("kept").is_none() && doc.get("seen").is_none());
     }
 }

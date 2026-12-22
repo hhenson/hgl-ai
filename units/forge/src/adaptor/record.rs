@@ -609,7 +609,7 @@ impl Record {
             if let Some(names) = self.body["names"].as_array() {
                 let number = self.about.pr.or(self.about.issue).ok_or(BAD)?;
                 let repo = self.about.repo.as_deref().ok_or(BAD)?;
-                risk.remember(hub, repo, number, names)
+                risk.remember(hub, repo, number, self.about.pr.is_some(), names)
                     .await
                     .map_err(lookup_error)?;
             }

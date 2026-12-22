@@ -105,3 +105,41 @@ async fn a_failure_that_does_not_fit_beside_the_last_complete_result_is_not_comm
         rig = rig.restarted().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_seen_label_that_does_not_fit_is_left_out_and_the_memory_says_so() {
+    for spare in [0, 200] {
+        let mut world = World::new();
+        world.edit("closes #41", DATE);
+        let rig = Rig::unbound(world).await.restarted().await;
+        rig.read().await;
+        let opened = || json!({"by":"opened"});
+        rig.ask(&rig.request("ask-0", HEAD, opened())).await;
+        let base = length(&rig.doc().await.unwrap().value);
+        // At the limit but for `spare`.
+        rig.world(|w| w.item(41).labels = filler(LIMIT - base + 1 - spare));
+        let reply = rig.ask(&rig.request("ask-1", HEAD, opened())).await;
+        assert_eq!(reply.state, ReplyState::Done);
+        let full = rig.doc().await.unwrap().value;
+        assert_eq!(length(&full), LIMIT - spare);
+
+        // Too large now, with a new label that the document has no result for.
+        rig.world(|w| w.item(41).labels.push("z".repeat(spare + 1)));
+        let reply = rig.ask(&rig.request("ask-2", HEAD, opened())).await;
+        assert_eq!(reply.state, ReplyState::Refused);
+        let mut doc = rig.doc().await.unwrap().value;
+        valid("doc.forge.risk.v1", &doc);
+        assert_eq!(doc["read"], full["read"]);
+        assert_eq!(doc["seen"]["whole"], false);
+        doc.as_object_mut().unwrap().remove("refreshing");
+        assert!(length(&doc) <= LIMIT + 64);
+
+        // It stays so, also after a restart and beside a complete result.
+        rig.world(|w| w.edit("", "2026-12-18T17:00:01Z"));
+        let rig = rig.restarted().await;
+        let doc = rig.current().await;
+        assert_eq!(doc["read"]["complete"], true);
+        assert_eq!(doc["seen"]["whole"], false);
+        assert!(length(&doc) <= LIMIT);
+    }
+}

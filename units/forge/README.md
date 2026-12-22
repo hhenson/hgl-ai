@@ -208,9 +208,8 @@ the start each begin an attempt. The event is published first. Before the
 first request is served, the start marks every open PR and every retained
 document `refreshing`.
 
-`through` is the tail of EVT, taken before the first read of the forge.
-Only this adaptor publishes `evt.forge.>`, so no forge event lies between
-the last one and the tail. This also holds after a lost receipt.
+`through` is the tail of EVT, asked of the hub before the first read of
+the forge in each attempt.
 
 The PR is read again at the end. If its head, latest push, base, revision
 or state moved, nothing is committed and the attempt begins again. The
@@ -222,9 +221,10 @@ issue of the verified binding is the task. Closing issues are those whose
 timeline records this PR as closing them. A candidate that the forge
 answers with 404 is a mention. The label history is `unknown`, never
 empty, if a page or a record of it is missing, if the labels changed
-during the read, or if a label seen before went without a record.
-`doc.forge.labels.*` keeps each label seen, across restarts. `owner` is
-true only for the login and the verified account ID of the configured
+during the read, or if a label seen before is gone and the history does
+not account for it. The document's `seen` keeps each such label across
+partial reads and restarts. An event that shows a label is published only
+after the documents that name the issue have its row. `owner` is true only for the login and the verified account ID of the configured
 repository's owner, on every subject.
 
 An incomplete result keeps the last complete one in `kept`. It is not
@@ -232,7 +232,8 @@ repeated by itself: the next event, request or start reads again. If the
 PR or the hub cannot be read, the document stays `refreshing` and the
 attempt is made again after `retry_s`. A result that leaves less than
 16 KiB below the kit's document limit is not committed. The document stays
-`refreshing` with the previous result, and those who asked are refused.
+`refreshing` with the previous result, and those who asked are refused. A
+row of `seen` that does not fit is left out, and `whole` is then false.
 
 `req.forge.refresh` serves `risk` only. A request that also asks for
 `owner-review` is refused until its producer exists (#2960), so

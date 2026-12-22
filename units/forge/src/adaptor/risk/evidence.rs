@@ -1,18 +1,18 @@
 //! What the forge shows of one pull request's risk: which issues it closes,
 //! and the labels and the label history of each subject. v2's `closing`,
 //! `tier_issue`, `issue_labels` and `label_history`.
-use super::{ForgejoForge, Ingress, labels};
+use super::{ForgejoForge, Ingress, Target, memory::Memory};
 use crate::adaptor::{normalize, record, sync};
 use crate::{Error, MAX_JSON, Result, fact, invalid, resp, sha_at};
 use hgl_ai_kit::{Hub, hub::is_repo};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 /// v2's `IssueRef`: the repository's full name in lower case.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct IssueRef {
     pub full_repo: String,
     pub number: u64,
@@ -121,10 +121,12 @@ async fn stand(
 pub(super) async fn read(
     ingress: &Ingress,
     repo: &ForgejoForge,
-    number: u64,
+    target: &Target,
     task: Option<u64>,
     references: usize,
+    memory: &mut Memory,
 ) -> Seen {
+    let number = target.1;
     let hub = ingress.hub.as_ref();
     let (first, pull) = match stand(repo, number).await {
         Ok(Some(found)) => found,
@@ -138,6 +140,7 @@ pub(super) async fn read(
     let mut complete = visit != Visit::Unknown;
     let mut subjects = BTreeSet::from([IssueRef::new(&full, number)]);
     let mut watched = BTreeSet::new();
+    let mut led = Vec::new();
     let mut resolve = async |named: IssueRef, may_be_pull: bool| {
         let (value, to) = resolve(repo, &named).await;
         complete &= match value["is"].as_str() {
@@ -145,10 +148,11 @@ pub(super) async fn read(
             Some("pull-request") => may_be_pull,
             _ => false,
         };
-        watched.insert(named);
+        watched.insert(named.clone());
         if let Some(to) = to {
             watched.insert(to.clone());
-            subjects.insert(to);
+            subjects.insert(to.clone());
+            led.push((named, to));
         }
         value
     };
@@ -169,16 +173,15 @@ pub(super) async fn read(
         Err(reason) => unknown(reason),
     };
     complete &= known;
+    // From here an event that shows a label on one of them is remembered.
+    ingress.risk.watch(target, &watched);
+    memory.moved(&led);
     let owner = Owner::read(repo).await;
     let mut rows = Vec::new();
     for who in &subjects {
-        match subject(hub, repo, &owner, who).await {
-            Ok((value, whole)) => {
-                complete &= whole;
-                rows.push(value);
-            }
-            Err(_) => return Seen::Unreadable(super::HUB),
-        }
+        let (value, whole) = subject(repo, &owner, who, memory).await;
+        complete &= whole;
+        rows.push(value);
     }
     match stand(repo, number).await {
         Ok(Some((last, _))) if last == first => (),
@@ -392,7 +395,7 @@ fn latest(
             row: json!({"label":name,"action":if added {"added"} else {"removed"},
                 "id":id,"at":at,"actor":actor}),
         };
-        let key = name.to_ascii_lowercase();
+        let key = name.to_lowercase();
         if latest.get(&key).is_none_or(|t| next.order > t.order) {
             latest.insert(key, next);
         }
@@ -400,46 +403,40 @@ fn latest(
     Ok(latest)
 }
 
-// Err: the hub has no word on what was seen here before.
+// Whether all of it is known comes with it.
 async fn subject(
-    hub: &dyn Hub,
     repo: &ForgejoForge,
     owner: &Owner<'_>,
     who: &IssueRef,
-) -> std::result::Result<(Value, bool), hgl_ai_kit::HubError> {
-    let read = async {
-        let api = who.api()?;
-        let before = names(repo, &api).await;
-        let rows = repo
-            .list("issue timeline", &format!("{api}/timeline"))
-            .await;
-        Ok::<_, Error>((before, rows, names(repo, &api).await?))
-    };
+    memory: &mut Memory,
+) -> (Value, bool) {
     let mut row = json!(who);
-    let Ok((before, rows, now)) = read.await else {
+    let Ok(api) = who.api() else {
         row["labels"] = unknown("the labels could not be read");
         row["transitions"] = unknown("the labels could not be read");
-        return Ok((row, false));
+        return (row, false);
+    };
+    let before = names(repo, &api).await;
+    let rows = repo
+        .list("issue timeline", &format!("{api}/timeline"))
+        .await;
+    let now = names(repo, &api).await;
+    for name in before.iter().chain(&now).flatten() {
+        memory.see(who, name);
+    }
+    let Ok(now) = now else {
+        row["labels"] = unknown("the labels could not be read");
+        row["transitions"] = unknown("the labels could not be read");
+        return (row, false);
     };
     let present = now
         .iter()
-        .map(|name| name.to_ascii_lowercase())
+        .map(|name| name.to_lowercase())
         .collect::<BTreeSet<_>>();
     let history = match rows {
         Ok(rows) => latest(&rows, owner),
         Err(_) => Err("a page of the label history could not be read"),
     };
-    let mut seen = present.clone();
-    seen.extend(
-        before
-            .iter()
-            .flatten()
-            .map(|name| name.to_ascii_lowercase()),
-    );
-    if let Ok(history) = &history {
-        seen.extend(history.keys().cloned());
-    }
-    let seen = labels::remember(hub, who, seen).await?;
     let history = history.and_then(|history| {
         if before.as_ref().ok() != Some(&now) {
             return Err("the labels changed while their history was read");
@@ -450,22 +447,21 @@ async fn subject(
         {
             return Err("the labels and their history disagree");
         }
-        if seen
-            .iter()
-            .any(|name| !present.contains(name) && !history.contains_key(name))
-        {
-            return Err("a label seen here is gone and the history has no record of it");
-        }
         Ok(history)
     });
     row["labels"] = json!({"state":"known","names":now});
-    let whole = history.is_ok();
     row["transitions"] = match history {
         Ok(history) => json!({"state":"known",
             "latest":history.into_values().map(|t| t.row).collect::<Vec<_>>()}),
         Err(reason) => unknown(reason),
     };
-    Ok((row, whole))
+    let mut whole = row["transitions"]["state"] == "known";
+    if whole && !memory.accounted(who, &row) {
+        whole = false;
+        row["transitions"] =
+            unknown("a label that was seen here is gone, and the history does not account for it");
+    }
+    (row, whole)
 }
 
 /// Every issue a text could reference in any form Forgejo parses (`#N`, `!N`,
