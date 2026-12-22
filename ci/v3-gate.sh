@@ -242,9 +242,11 @@ else
       esac
     done
   fi
-  # Unit build scripts and tests read contracts across directories (#2826).
-  # Select every unit before splitting the two steps, even on a deletion.
+  # Unit build scripts and tests read contracts across directories (#2826), and so do
+  # the kit's own readers of them (#2969). Select the kit and every unit before
+  # splitting the two steps, even on a deletion.
   if [ "$contracts" = 1 ] || [ "$kit" = 1 ]; then
+    kit=1
     tree_units >"$scratch/selected" || die "cannot read the units"
   fi
   if [ "$contracts" = 1 ] && [ ! -d contracts ]; then
@@ -440,7 +442,9 @@ gate_unit() {
 }
 
 gate_contracts() {
-  if [ -f kit/tests/contracts.rs ]; then
+  if [ "$kit" = 1 ] && [ -f kit/tests/contracts.rs ]; then
+    say "contracts: judged by the kit's tests"
+  elif [ -f kit/tests/contracts.rs ]; then
     run kit cargo test --locked --test contracts
   elif [ -n "$checked" ]; then
     say "contracts: judged by units/checks"

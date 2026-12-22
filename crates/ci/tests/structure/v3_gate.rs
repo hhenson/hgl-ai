@@ -393,7 +393,7 @@ fn each_contract_needs_an_ok_and_a_bad_example() {
     assert_output(gate.run(&[]), 0, &["gates: contracts", "v3-gate: pass"]);
     assert_eq!(
         gate.log(),
-        [gated("units/cap"), gated("units/tree")].concat()
+        [gated("kit"), gated("units/cap"), gated("units/tree")].concat()
     );
     assert_output(gate.run(&["--hub"]), 0, &["gates: units/rules"]);
     assert_eq!(gate.log(), gated("units/rules"));
@@ -415,6 +415,37 @@ fn each_contract_needs_an_ok_and_a_bad_example() {
     gate.repo.write("kit/tests/contracts.rs", "");
     assert_output(gate.run(&["contracts"]), 0, &["v3-gate: pass"]);
     assert_eq!(gate.log(), "kit: cargo test --locked --test contracts\n");
+}
+
+/// The kit's own tests read the contracts too: a contracts change that breaks one fails
+/// the change's own gate (hgl-ai#2969).
+#[test]
+fn a_contracts_change_that_breaks_a_kit_test_fails() {
+    let contract = "contracts/common/hub.toml";
+    let gate = Gate::new();
+    gate.repo.write("kit/tests/contracts.rs", "");
+    gate.repo.write(contract, "good\n");
+    gate.repo.commit();
+    gate.set_origin_main();
+    gate.stub(
+        "cargo",
+        &format!(
+            "case \"${{PWD##*/}}: $*\" in\n'kit: test --locked') grep -q good \"$ROOT/{contract}\" || exit 1;;\nesac"
+        ),
+    );
+    gate.change(&[(contract, "good, grown\n")]);
+    assert_output(gate.run(&[]), 0, &["gates: contracts kit units/cap"]);
+    assert_eq!(
+        gate.log(),
+        [gated("kit"), gated("units/cap"), gated("units/tree")].concat()
+    );
+    gate.change(&[(contract, "bad\n")]);
+    assert_output(gate.run(&[]), 1, &["FAIL kit: cargo test --locked"]);
+    // The hub step leaves the kit to the v3 step, and a removal is a change too.
+    assert_output(gate.run(&["--hub"]), 0, &["kit: gated by the v3 step"]);
+    gate.repo.git(&["rm", "-rq", "contracts"]);
+    gate.repo.commit();
+    assert_output(gate.run(&[]), 1, &["FAIL kit: cargo test --locked"]);
 }
 
 #[test]

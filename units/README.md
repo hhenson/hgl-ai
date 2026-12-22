@@ -32,8 +32,9 @@ and files.
      changed path must match the recipe row in `units/checks/one-area.tsv`.
      Contract compatibility rules still apply.
 2. **A unit builds against the kit and the contracts of its own tree,** by path. A
-   change to the kit or contracts also gates every unit. After its first task the
-   kit's interface only grows, as a contract does.
+   change to the kit or contracts gates the kit and every unit: the kit's own tests
+   read `contracts/` too, some of them in its integration tier. After its first task
+   the kit's interface only grows, as a contract does.
 3. **A lock file of the kit or of a unit takes its third-party packages only at the
    versions that the root `Cargo.lock` names,** from the same source. A package that v2
    does not have needs a change to v2 first.
@@ -87,7 +88,8 @@ it.
 - **The kit:** the same in `kit/`, then each unit.
 - **The contracts:** by `hgl-ai-ci v3-contracts`, each JSON file under `contracts/`
   parses, and each `<id>.schema.json` has `ok` and `bad` examples. Where the kit has
-  its test target `contracts` (`kit/tests/contracts.rs`), that runs in place of this.
+  its test target `contracts` (`kit/tests/contracts.rs`), that runs in place of this:
+  alone for the named target `contracts`, and as part of the kit's gate for a change.
 - **`units/checks`:** where it exists, the gate runs its four commands from the
   repository root, with `cargo run --locked --manifest-path units/checks/Cargo.toml --`,
   in place of the change and lock rules: `change --base BASE` (a run with no base
