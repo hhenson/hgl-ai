@@ -184,10 +184,17 @@ impl Memory {
             had: BTreeSet::new(),
             last: BTreeMap::new(),
         };
-        for part in ["read", "kept"] {
-            for (named, to) in led(&doc[part]) {
+        for (named, to) in led(&doc["read"]) {
+            memory.rows.name(named, &to);
+        }
+        // The last complete result is older: where it led counts only for a
+        // reference that nothing newer names.
+        for (named, to) in led(&doc["kept"]) {
+            if !memory.rows.names.values().any(|n| n.contains(&named)) {
                 memory.rows.name(named, &to);
             }
+        }
+        for part in ["read", "kept"] {
             for subject in list(&doc[part]["subjects"]) {
                 let Some(who) = issue(subject) else { continue };
                 let transitions = &subject["transitions"];

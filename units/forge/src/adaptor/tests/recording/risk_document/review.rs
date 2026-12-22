@@ -616,3 +616,47 @@ async fn what_the_new_place_accounts_for_does_not_come_back_from_the_old_one() {
         assert_eq!(seen(&doc), [(5, "risk-high".to_owned(), None)]);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_last_complete_result_does_not_lead_a_reference_back() {
+    let mut world = World::new();
+    let tools = Item {
+        timeline: vec![closes(253)],
+        ..Item::default()
+    };
+    world.items.insert(("owner/tools".into(), 5), tools);
+    world.item(41).moved = Some(("owner/tools".into(), 5));
+    let rig = Rig::unbound(world).await.restarted().await;
+    let doc = asked(&rig, "z").await;
+    assert_eq!(doc["read"]["complete"], true);
+    rig.idle().await;
+    // A webhook showed the label there after that result, and no history was
+    // read there since.
+    let mut doc = rig.doc().await.unwrap();
+    doc.value["seen"] = json!({"whole":true,"labels":[
+        {"full_repo":"owner/tools","number":5,"label":"risk-high"}]});
+    let hub = rig.bus.connect(ROLE);
+    hub.doc_update(DOC, doc.value, doc.revision).await.unwrap();
+    let more = ("owner/more".to_owned(), 6);
+    rig.world(|w| {
+        w.items.insert(more.clone(), Item::default());
+        w.item(41).moved = Some(more.clone());
+    });
+    let state =
+        |doc: &Value| subject(&doc["read"], "owner/more", 6)["transitions"]["state"].clone();
+    assert_eq!(state(&asked(&rig, "a").await), "unknown");
+    rig.world(|w| {
+        let there = w.items.get_mut(&more).unwrap();
+        there.timeline.extend([
+            event(350, true, "risk-high", "2026-12-18T16:00:00Z", dev()),
+            event(351, false, "risk-high", DATE, owner()),
+        ]);
+    });
+    // The complete result before the move is still in the document here.
+    assert!(!rig.doc().await.unwrap().value["kept"].is_null());
+    for id in ["b", "c", "d"] {
+        let doc = asked(&rig, id).await;
+        assert_eq!(state(&doc), "known", "{id}");
+        assert_eq!(doc["read"]["complete"], true, "{id}");
+    }
+}
