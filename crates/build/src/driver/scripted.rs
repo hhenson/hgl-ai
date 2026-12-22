@@ -2119,6 +2119,24 @@ fn a_fallback_serializes_queued_steps_without_stopping_a_peer_build() {
 }
 
 #[test]
+fn a_lost_process_count_gives_the_build_its_cause() {
+    let mut host = super::admission::Host::new(2 << 30, 4, false);
+    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
+    let build = pooled_build(&host, &[("step", 1, None)]);
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        assert!(spec.track_profile);
+        StepRun {
+            unreachable: true,
+            error: Some("no complete count".into()),
+            ..Default::default()
+        }
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert!(result.unreachable);
+    assert_eq!(result.summary.reason.as_deref(), Some("no complete count"));
+}
+
+#[test]
 fn a_census_abort_retry_keeps_parallel_steps_unless_the_probe_fails() {
     for works in [true, false] {
         let mut host = super::admission::Host::new(9 << 30, 12, false);

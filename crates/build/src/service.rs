@@ -1572,6 +1572,20 @@ fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
 }
 
 /// Until the lane's remote is reachable; `false` when cancelled first.
+/// The cause that a local step's loss gave the build. It explains the restart or the
+/// end of the build, never a failure of another step.
+fn take_loss(s: &mut Summary) -> Option<String> {
+    s.reason.take_if(|why| why != hgl_ai_proto::build::HOST_OOM)
+}
+
+/// Why no third attempt follows. `cause` is that of a local step; a remote has none.
+fn lost_twice(cause: Option<&str>) -> String {
+    match cause {
+        Some(why) => format!("a step lost its process count in both attempts: {why}"),
+        None => "remote unreachable: the connection dropped twice".into(),
+    }
+}
+
 async fn wait_reachable(lane: &Lane, cancel: &Cancel) -> bool {
     let Some(conn) = &lane.conn else { return true };
     let mut rx = conn.watch();
@@ -2425,6 +2439,9 @@ async fn execute_job(
         // Fail-fast interrupts siblings too. An ordinary shutdown preserves
         // the failure, but a sibling that lost local supervision needs takeover.
         let fenced = driven.unreachable && lane.step_fence().is_some();
+        let lost = (driven.unreachable && !fenced)
+            .then(|| take_loss(&mut driven.summary))
+            .flatten();
         if settle_failed_gate(job.verdict.is_some(), fenced, &mut driven.summary)
             || (cancel.is_cancelled() && !shutdown.is_cancelled())
         {
@@ -2449,12 +2466,13 @@ async fn execute_job(
                 return None;
             }
             if retried {
-                return Some(driver::not_run(
-                    driven.summary,
-                    "remote unreachable: the connection dropped twice",
-                ));
+                let why = lost_twice(lost.as_deref());
+                return Some(driver::not_run(driven.summary, why));
             }
             retried = true;
+            if let Some(why) = &lost {
+                tracing::warn!(id = %job.id, "starting the build again: {why}");
+            }
             if let Some(pool) = lane.step_pool.clone() {
                 blocking(move || pool.recheck()).await;
             }
@@ -5442,6 +5460,26 @@ time = "2m"
             "a failure then a stop"
         );
         assert!(!with(BuildStatus::Running, &[StepStatus::Running]));
+    }
+
+    /// r18 on #3198: a local loss was reported as a dropped connection.
+    #[test]
+    fn a_second_loss_names_its_own_cause() {
+        assert_eq!(
+            lost_twice(Some("incomplete step process or RSS census for 60 s ([])")),
+            "a step lost its process count in both attempts: \
+             incomplete step process or RSS census for 60 s ([])"
+        );
+        assert!(lost_twice(None).starts_with("remote unreachable"));
+        // A sibling that failed first still decides the gate, without that cause.
+        let mut run = summary(vec![
+            step("failed", StepStatus::Fail, Some(1)),
+            step("lost", StepStatus::Stopped, None),
+        ]);
+        run.reason = Some("no complete count".into());
+        assert_eq!(take_loss(&mut run).as_deref(), Some("no complete count"));
+        assert!(settle_failed_gate(true, false, &mut run));
+        assert_eq!((run.status, run.reason), (BuildStatus::Fail, None));
     }
 
     /// r15 F2 on #1173: a slot whose cleanup waited for the remote is released, once the

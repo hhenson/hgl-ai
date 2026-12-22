@@ -891,12 +891,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     another build is pinned in the next round rather than invalidating the
     census; an exit or PID reuse still can. While the step's leader runs, an
     incomplete process or RSS count is a lower bound: the memory cap applies
-    to what it saw, and the step goes on. Only `step_census_seconds` without
-    one complete count stops it (hgl-ai#3182). Once a stop has begun or the
+    to what it saw, and the step goes on. Only `step_census_seconds` since the
+    step's start or its last complete count stops it (hgl-ai#3182). The first
+    `step_census_retries` incomplete counts in a row are repeated after 50 ms,
+    the next ones after the ordinary 500 ms. Once a stop has begun or the
     leader has exited, eight consecutive incomplete counts are a census abort.
     The affected build starts again in a fresh checkout after one more startup
     probe. It keeps parallel steps unless that probe fails, which makes the
-    lane serial until a probe passes. Other builds finish
+    lane serial until a probe passes. A build that loses the count in both
+    attempts ends `not-run` with that cause. Other builds finish
     their admitted steps under the original watchdogs. Until cleanup
     finishes, the lane reserves the rest of the pool against new grants,
     including from its successor. The step worker keeps signalling and
@@ -1505,12 +1508,13 @@ number or `"off"`, which is 0 (hgl-ai#3066). All need `step_memory_gib`.
 | `step_poll_ms` | 1000 | 100-60000 | How often a waiting build looks again | refused |
 | `step_reprobe_heartbeats` | 32 | 0-1024 | macOS: longest wait between probes of a serial pool | no probe |
 | `step_census_seconds` | 60 | 0-86400 | macOS: longest time a running step goes without a complete process count before it is stopped and its build starts again | never stopped for this |
+| `step_census_retries` | 8 | 0-1024 | macOS: incomplete process counts in a row of a running step that are repeated at once | each waits the ordinary interval |
 
 - The running builder checks the configuration file it was started with at each admission
   check and each heartbeat (30 s). A changed figure applies to waiting steps at once, with
   no restart or handover. A build with steps running looks each `step_poll_ms`.
-  Running steps keep what they were granted; only `step_census_seconds` applies to them
-  too. A lowered `step_max_parallel` or
+  Running steps keep what they were granted; only `step_census_seconds` and
+  `step_census_retries` apply to them too. A lowered `step_max_parallel` or
   `step_reprobe_heartbeats` applies to what is already queued or counting down. During a
   handover each builder reads its own file.
 - A pool made smaller than a waiting step's request ends that step `not-run`, as at start.

@@ -309,6 +309,11 @@ impl Running {
 }
 
 #[cfg(target_os = "macos")]
+fn census(figures: &hgl_ai_config::figures::Figures) -> [u32; 2] {
+    [figures.step_census_seconds, figures.step_census_retries]
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Debug, Default)]
 struct CensusHold {
     lost: AtomicBool,
@@ -327,10 +332,10 @@ pub(crate) struct Host {
     usage: std::sync::mpsc::Sender<Usage>,
     #[cfg(target_os = "macos")]
     census_holds: AtomicUsize,
-    /// `step_census_seconds` in force. A watchdog reads it at every count, so never
-    /// behind a lock that is held over file access.
+    /// `step_census_seconds` and `step_census_retries` in force. A watchdog reads them
+    /// at every count, so never behind a lock that is held over file access.
     #[cfg(target_os = "macos")]
-    census_seconds: std::sync::atomic::AtomicU32,
+    census: [std::sync::atomic::AtomicU32; 2],
     /// The figures in force; replaced only under the state lock.
     live: Mutex<Live>,
     sample: Sample,
@@ -514,8 +519,9 @@ impl Host {
             return;
         };
         #[cfg(target_os = "macos")]
-        self.census_seconds
-            .store(self.rules().figures.step_census_seconds, Ordering::SeqCst);
+        for (now, new) in self.census.iter().zip(census(&self.rules().figures)) {
+            now.store(new, Ordering::SeqCst);
+        }
         let longest = self.rules().figures.step_reprobe_heartbeats;
         if longest != former.figures.step_reprobe_heartbeats {
             // A countdown begun under the former bound ends within the new one.
@@ -567,7 +573,7 @@ impl Host {
             #[cfg(target_os = "macos")]
             census_holds: AtomicUsize::new(0),
             #[cfg(target_os = "macos")]
-            census_seconds: rules.figures.step_census_seconds.into(),
+            census: census(&rules.figures).map(Into::into),
             live: Mutex::new(Live::new(rules)),
             sample: Box::new(sample),
             profiles: false,
@@ -1589,12 +1595,15 @@ impl SliceRegistration {
         }
     }
 
-    /// How long this step may run without a complete count, as the figures say now.
+    /// The figures now in force for the process counts of this step while it runs.
     #[cfg(target_os = "macos")]
-    pub(crate) fn census_limit(&self) -> Option<Duration> {
+    pub(crate) fn census_figures(&self) -> hgl_ai_cap::procs::macos::CensusFigures {
         let host = self.host.upgrade().expect("live permit");
-        let seconds = host.census_seconds.load(Ordering::SeqCst);
-        (seconds != 0).then(|| Duration::from_secs(seconds.into()))
+        let [seconds, retries] = host.census.each_ref().map(|n| n.load(Ordering::SeqCst));
+        hgl_ai_cap::procs::macos::CensusFigures {
+            limit: (seconds != 0).then(|| Duration::from_secs(seconds.into())),
+            retries,
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1640,7 +1649,8 @@ impl SliceRegistration {
             .get_ref()
             .is_some_and(|cause| cause.is::<hgl_ai_cap::procs::macos::IncompleteCensus>())
         {
-            return format!("starting the build again: {error}");
+            // Only the lane knows whether the build starts again.
+            return error.to_string();
         }
         // A hard wait failure still leaves the record for takeover.
         let reason = format!("builder step profile fenced: {error}");
@@ -3462,17 +3472,22 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_changed_census_time_reaches_a_running_step() {
+    fn changed_census_figures_reach_a_running_step() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.toml");
         let host = Host::new(1 << 30, 4, false);
         let permit = host.build().client(|| {}).take(1, false).unwrap();
         let registration = permit.registration();
-        assert_eq!(registration.census_limit(), Some(Duration::from_secs(60)));
+        assert_eq!(registration.census_figures().retries, 8);
+        assert_eq!(
+            registration.census_figures().limit,
+            Some(Duration::from_secs(60))
+        );
         host.follow(&file);
         let mut cfg = hgl_ai_config::Config::new("mac1");
         cfg.builder.step_memory_gib = Some(1);
         cfg.builder.step_census_seconds = Some(60);
+        cfg.builder.step_census_retries = Some(3);
         cfg.save(&file).unwrap();
         let saved = std::fs::read_to_string(&file).unwrap();
         for (value, limit) in [
@@ -3493,12 +3508,13 @@ mod tests {
             std::fs::rename(&new, &file).unwrap();
             host.reload(&mut host.state.lock().unwrap());
             assert_eq!(
-                registration.census_limit(),
+                registration.census_figures().limit,
                 limit.map(Duration::from_secs),
                 "{}",
                 host.figures()
             );
         }
+        assert_eq!(registration.census_figures().retries, 3);
     }
 
     #[cfg(target_os = "macos")]
@@ -3617,7 +3633,7 @@ mod tests {
         assert_eq!(records.live().unwrap(), 0);
         assert!(peer.take(1, false).is_none());
         let why = registration.profile_failure(&std::io::Error::other(lost));
-        assert!(why.starts_with("starting the build again: incomplete step process"));
+        assert!(why.starts_with("incomplete step process"));
         drop(permit);
         assert!(host.cleanup_pending().is_none());
         assert!(host.fence.get().is_none());
