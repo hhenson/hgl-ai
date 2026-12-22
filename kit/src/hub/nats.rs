@@ -1200,8 +1200,9 @@ fn is_put(headers: Option<&async_nats::HeaderMap>) -> bool {
     if let Some(op) = headers.get("KV-Operation") {
         return !matches!(op.as_str(), "DEL" | "PURGE");
     }
+    // By its own name: one from the wire is not found under the same text.
     !headers
-        .get("Nats-Marker-Reason")
+        .get(async_nats::header::NATS_MARKER_REASON)
         .is_some_and(|reason| matches!(reason.as_str(), "MaxAge" | "Purge" | "Remove"))
 }
 
@@ -1812,7 +1813,7 @@ mod tests {
         h.insert("KV-Operation", "DEL");
         assert!(!is_put(Some(&h)));
         let mut m = async_nats::HeaderMap::new();
-        m.insert("Nats-Marker-Reason", "MaxAge");
+        m.insert(async_nats::header::NATS_MARKER_REASON, "MaxAge");
         assert!(!is_put(Some(&m)));
     }
 
