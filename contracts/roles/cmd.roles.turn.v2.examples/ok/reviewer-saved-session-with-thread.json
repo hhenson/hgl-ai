@@ -7,13 +7,13 @@
   ],
   "exit": 0,
   "request": {
-    "turn_id": "20261220T100000Z-host-a-review-demo-14-1-2",
+    "turn_id": "20261220T100000Z-host-a-review-demo-7-1-2",
     "notes_stream": 1734500000000000000,
     "seat": {
       "kind": "worker",
       "role": "review",
       "repo": "demo",
-      "issue": 14
+      "issue": 7
     },
     "role": "reviewer",
     "binding": {
@@ -24,12 +24,12 @@
       "number": 1,
       "host": "host-a",
       "account": "codex-a",
-      "session": "gpt-5-[review-demo#14]"
+      "session": "gpt-5-[review-demo#7]"
     },
     "target": {
       "kind": "tree",
       "repo": "demo",
-      "issue": 14
+      "issue": 7
     },
     "notes": [
       {
@@ -44,7 +44,7 @@
             "sender": "owner",
             "about": {
               "repo": "demo",
-              "issue": 14
+              "issue": 7
             },
             "to": "seat-a"
           },
@@ -58,7 +58,7 @@
       "revision": 2,
       "text": {
         "issue": {
-          "title": "Drain flag"
+          "title": "Drain answers"
         }
       }
     },
@@ -70,19 +70,19 @@
     "history": [
       {
         "env": {
-          "id": "note-1401-7c1e",
+          "id": "note-0701-7c1e",
           "kind": "note.assign",
           "v": 1,
           "time": "20261219T110000Z",
           "sender": "coordinator",
           "about": {
             "repo": "demo",
-            "issue": 14
+            "issue": 7
           },
           "to": "seat-a"
         },
         "body": {
-          "text": "Add the drain flag.\n",
+          "text": "Review the drain change.\n",
           "class": "simple"
         }
       }
@@ -91,19 +91,17 @@
       "revision": 1,
       "record": {
         "model": {
-          "turn": "20261219T110000Z-host-a-impl-demo-14-1-1",
-          "done": "Flag added.",
-          "next": "Ready build.",
+          "turn": "20261220T090000Z-host-a-review-demo-7-1-1",
+          "done": "Round one read.",
+          "next": "Re-review.",
           "open": "",
           "found": "",
           "layer": []
         },
         "role": {
-          "turn": "20261219T110000Z-host-a-impl-demo-14-1-1",
-          "head": "09e6bac7c4a6eaddd7ad900d3e670ef135c74d3d",
-          "commits": [
-            "09e6bac7c4a6eaddd7ad900d3e670ef135c74d3d"
-          ],
+          "turn": "20261220T090000Z-host-a-review-demo-7-1-1",
+          "head": "c5fd961c9f737a955a308050062e7a2c34ee67c3",
+          "commits": [],
           "asked": []
         }
       }
@@ -114,29 +112,19 @@
     "messages": [],
     "handoff": {
       "model": {
-        "turn": "20261219T121000Z-host-a-impl-demo-14-2-1",
-        "done": "Old flag kept.",
-        "next": "Ready build.",
+        "turn": "20261220T100000Z-host-a-review-demo-7-1-2",
+        "done": "Retry read.",
+        "next": "Verdict.",
         "open": "",
         "found": "",
         "layer": []
       },
       "role": {
-        "turn": "20261219T121000Z-host-a-impl-demo-14-2-1",
-        "head": "a853039ca54e5bc22e0bac02f1cc35f03a78e44f",
-        "commits": [
-          "a853039ca54e5bc22e0bac02f1cc35f03a78e44f"
-        ],
+        "turn": "20261220T100000Z-host-a-review-demo-7-1-2",
+        "head": "c5fd961c9f737a955a308050062e7a2c34ee67c3",
+        "commits": [],
         "asked": []
       }
-    },
-    "round_end": {
-      "head": "a853039ca54e5bc22e0bac02f1cc35f03a78e44f",
-      "branch": "task",
-      "pushed": true,
-      "commits": [
-        "a853039ca54e5bc22e0bac02f1cc35f03a78e44f"
-      ]
     },
     "layers": {
       "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
@@ -144,7 +132,7 @@
       "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
     },
     "run": {
-      "session": "gpt-5-[impl-demo#14]",
+      "session": "gpt-5-[review-demo#7]",
       "result_ok": true
     }
   }
