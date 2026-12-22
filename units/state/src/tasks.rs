@@ -158,6 +158,8 @@ enum NoteState {
     },
 }
 
+// A wait for a seat holds its note address: the decision, the bridge and the
+// role's own event can each name one control seat in another form.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Wait {
     Note(String, String),
@@ -391,7 +393,7 @@ impl Work {
         });
         if let Some(wait) = wait {
             self.waiting
-                .insert(Wait::Note(id.into(), fleet::address(to)), wait);
+                .insert(Wait::Note(id.into(), note_address(to)), wait);
         }
     }
     pub fn waiting_on(&self, replaced: &str) -> bool {
@@ -472,13 +474,14 @@ impl Work {
         let place = e.msg.place.seq;
         let note = &b["note"];
         let worker = b.get("worker").unwrap_or(&b["binding"]["worker"]);
-        let to = fleet::address(b.get("to").filter(|v| v.is_string()).unwrap_or(worker));
+        let to = b.get("to").filter(|v| v.is_string()).unwrap_or(worker);
+        let inbox = note_address(to);
         self.bind(worker, &b["binding"]);
         if note.is_object() {
             self.note(
                 note,
                 action,
-                b["to"].as_str().unwrap_or(&to),
+                b["to"].as_str().unwrap_or(&fleet::address(to)),
                 true,
                 &e.stamp,
             );
@@ -496,7 +499,7 @@ impl Work {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
                 if let Some(id) = note["id"].as_str() {
-                    self.await_turn(action, id, &to, e);
+                    self.await_turn(action, id, &inbox, e);
                     let origin = match self.note_states.get_mut(id) {
                         Some(NoteState::Retired { unconfirmed, .. }) if confirmed => {
                             unconfirmed.take()
@@ -517,7 +520,7 @@ impl Work {
                 }
                 if worker.is_object() {
                     self.wait(
-                        Wait::Bound(to),
+                        Wait::Bound(inbox),
                         if matches!(action, "review" | "signoff") {
                             action
                         } else {
@@ -611,7 +614,7 @@ impl Work {
         match text(&b["phase"]) {
             "started" => {
                 self.holds.remove(&seat);
-                self.waiting.remove(&Wait::Bound(seat.clone()));
+                self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
                 self.waiting.remove(&Wait::Allowance(seat.clone()));
                 let role = b["role"].as_str().unwrap_or(text(&b["seat"]["role"]));
                 let name = match role {
@@ -720,7 +723,7 @@ impl Work {
                         self.turns.retain(|_, turn| turn.seat != seat);
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
                         self.waiting
-                            .entry(Wait::Bound(seat))
+                            .entry(Wait::Bound(note_address(&b["seat"])))
                             .or_insert_with(|| ("turn".into(), "assign".into()));
                     }
                     "held" => {
@@ -728,7 +731,7 @@ impl Work {
                     }
                     "cleared" => {
                         self.end(&seat);
-                        self.waiting.remove(&Wait::Bound(seat.clone()));
+                        self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
                         self.turns.retain(|_, turn| turn.seat != seat);
                     }
@@ -741,7 +744,7 @@ impl Work {
                 if kind == "sendback" && self.sendbacks.insert(text(&b["note"]).into()) {
                     self.fixing = true
                 }
-                self.await_turn(kind, text(&b["note"]), &fleet::address(&b["seat"]), e);
+                self.await_turn(kind, text(&b["note"]), &note_address(&b["seat"]), e);
             }
             "evt.bridge.note" if b["state"] == "ended" => {
                 let id = text(&b["note"]);
@@ -783,7 +786,7 @@ impl Work {
                 } else {
                     "signoff"
                 };
-                let reviewer = fleet::address(&b["reviewer"]);
+                let reviewer = note_address(&b["reviewer"]);
                 self.waiting.retain(|key, (reason, _)| {
                     if reason != kind {
                         return true;

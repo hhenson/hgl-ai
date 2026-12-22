@@ -489,8 +489,9 @@ fn control_name(parts: &Value) -> Option<&str> {
 
 // A task topic uses its control seat's inbox. The task is checked
 // separately, and the fleet and turn keys still name the actual topic.
+// A bare name is that control seat's too.
 fn note_address(parts: &Value) -> String {
-    match control_name(parts) {
+    match parts.as_str().or_else(|| control_name(parts)) {
         Some(name) => format!("control.{}", token(name)),
         None => fleet::address(parts),
     }

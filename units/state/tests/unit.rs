@@ -6074,3 +6074,49 @@ async fn a_soft_limit_warning_never_waits_for_allowance() {
     apply(&p, &c, seat("bound"), 2).await;
     assert_eq!(get(&c, key).await["state"]["for"], "turn");
 }
+
+#[tokio::test]
+async fn a_verdict_retires_its_seats_wait_however_the_seat_is_named() {
+    let key = "task.demo.12";
+    let forms = |name: &str| {
+        [
+            json!(name),
+            json!({"kind":"control","name":name}),
+            json!({"kind":"topic","name":name,"repo":"demo","issue":12}),
+        ]
+    };
+    for (kind, verdict) in [
+        ("signoff", example("evt.roles.signoff.v2", "v3-architect")),
+        ("review", example("evt.roles.receipt.v2", "findings")),
+    ] {
+        let about = verdict["env"]["about"].clone();
+        for addressed in forms("arch_1") {
+            // A bare name comes in a decision, and parts in the bridge's notice.
+            let asked = if addressed.is_string() {
+                let mut v = decision(kind, 115924);
+                v["body"]["to"] = addressed;
+                v
+            } else {
+                let mut v = example("evt.bridge.note.v1", "taken");
+                v["body"]["kind"] = json!(format!("note.{kind}"));
+                v["body"]["seat"] = addressed;
+                v
+            };
+            for (reviewer, other) in forms("arch_1").into_iter().zip(forms("arch-1")) {
+                let (_, c) = context();
+                let p = Projector::default();
+                let mut asked = asked.clone();
+                asked["env"]["about"] = about.clone();
+                apply(&p, &c, asked, 1).await;
+                for (seq, seat, waits) in [(2, other, true), (3, reviewer, false)] {
+                    let mut v = verdict.clone();
+                    v["body"]["reviewer"] = seat;
+                    apply(&p, &c, v, seq).await;
+                    let state = &get(&c, key).await["state"];
+                    assert_eq!(state["for"] == kind, waits, "{kind} {seq}: {state}");
+                }
+                assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+            }
+        }
+    }
+}
