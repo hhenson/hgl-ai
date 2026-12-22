@@ -41,8 +41,9 @@ intake time. Use `.with_accepted_at(time)` to supply one in a test.
 or `SeatKind::note_filters` to `Hub::consume`. Control filters also take the old
 `Hub::send_note` subject. `Seat::key` and `Seat::from_key` handle whole seats,
 `key_token` and `read_key_token` individual parts. Use `Seat::written` for display.
-`Draft::from_parts` stamps a worker or topic and its role, `Draft::binding` the
-account and model. `Envelope::recipient` and `Envelope::from_seat` read either form.
+`Draft::from_parts` stamps a worker or topic and its role, `Draft::binding` a
+worker's account and model; from any other sender they are refused.
+`Envelope::recipient` and `Envelope::from_seat` read either form.
 
 For a bridge waiting on a later note, use `Hub::note_inbox(durable, &seat)`
 with the same durable and one reader per seat. JetStream uses strict creation
