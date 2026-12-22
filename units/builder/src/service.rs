@@ -438,6 +438,8 @@ impl Worker {
                 })
                 .into();
         }
+        // What a successor takes, if this build has to wait past a handover.
+        let mut waiting = r.clone();
         // Persist intent before tree make. If its reply or the process is
         // lost, recovery looks up this build's user with tree list.
         r["taking_tree"] = true.into();
@@ -474,7 +476,7 @@ impl Worker {
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
         } else {
-            admit_while(h.as_ref(), r, &name, cancel, async {
+            let admitted = admit_while(h.as_ref(), r, &name, cancel, &self.shutdown, async {
                 ensure!(
                     self.free(&tree_key, id).await?,
                     "an earlier command may still run in the checkout"
@@ -483,7 +485,18 @@ impl Worker {
                 released = true;
                 Ok(())
             })
-            .await?
+            .await?;
+            match admitted {
+                Admitted::Lead => None,
+                Admitted::Answer(leader, how) => Some((*leader, how)),
+                Admitted::Successor => {
+                    // The tree is free. Queue the build as it was claimed.
+                    waiting["status"] = "queued".into();
+                    waiting["gate_place"] = r["gate_place"].clone();
+                    h.doc_update(&d.name, waiting, d.revision).await?;
+                    return Ok(());
+                }
+            }
         };
         let summary = if let Some((leader, how)) = answer {
             let mut own = crate::driver::start(
@@ -696,6 +709,26 @@ async fn acquire<'a>(
     }
 }
 
+/// Wait for a cancel that may have come already.
+async fn cancelled(cancel: &Cancel) {
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let wake = stop.clone();
+    let _hook = cancel.hook(move || wake.notify_one());
+    stop.notified().await;
+}
+
+/// How a build stands to the others of its fingerprint.
+#[derive(Debug)]
+enum Admitted {
+    /// It does the work itself.
+    Lead,
+    /// Another build's result answers it.
+    Answer(Box<Summary>, ReuseKind),
+    /// The service stops, and the build it waits for is left to the successor.
+    /// Its tree was released.
+    Successor,
+}
+
 /// One revision arbitrates the decision for a fingerprint. Follow only
 /// the work record, even when the statement that led here was reused.
 #[cfg(test)]
@@ -705,7 +738,12 @@ async fn admit_work(
     name: &str,
     cancel: &Cancel,
 ) -> Result<Option<(Summary, ReuseKind)>> {
-    admit_while(h, r, name, cancel, async { Ok(()) }).await
+    let running = Cancel::default();
+    match admit_while(h, r, name, cancel, &running, async { Ok(()) }).await? {
+        Admitted::Lead => Ok(None),
+        Admitted::Answer(leader, how) => Ok(Some((*leader, how))),
+        Admitted::Successor => bail!("left to a successor"),
+    }
 }
 
 async fn admit_while(
@@ -713,12 +751,13 @@ async fn admit_while(
     r: &Value,
     name: &str,
     cancel: &Cancel,
+    shutdown: &Cancel,
     release: impl std::future::Future<Output = Result<()>>,
-) -> Result<Option<(Summary, ReuseKind)>> {
+) -> Result<Admitted> {
     let mut release = Some(release);
     let b = asked_body(&r["asked"]);
     if (b["measurement"] == true || b["cold"] == true) && r["replaces"].is_null() {
-        return Ok(None);
+        return Ok(Admitted::Lead);
     }
     let id = field(r, "id")?;
     let mut attached = None;
@@ -731,7 +770,7 @@ async fn admit_while(
         let write = if let Some(current) = h.doc_get(name).await? {
             let leader = field(&current.value, "id")?;
             if leader == id {
-                return Ok(None);
+                return Ok(Admitted::Lead);
             }
             let mut d = get(h, leader).await?;
             let mut seen = std::collections::BTreeSet::new();
@@ -745,8 +784,13 @@ async fn admit_while(
                 }
                 let mut watch = h.doc_watch(&key(next)).await?;
                 tokio::select! {
+                    biased;
+                    _=stopped.notified()=>bail!("ended"),
                     v=watch.next()=>d=v.context("replacement disappeared")??,
-                    _=stopped.notified()=>bail!("ended")
+                    _=cancelled(shutdown)=>match h.doc_get(&key(next)).await? {
+                        Some(written)=>d=written,
+                        None=>return Ok(Admitted::Successor)
+                    }
                 }
             }
             if pending(&d.value)
@@ -758,9 +802,15 @@ async fn admit_while(
                 attached = Some(d.name.clone());
                 let mut watch = h.doc_watch(&d.name).await?;
                 while pending(&d.value) {
+                    // A running leader ends by itself. A queued one starts only
+                    // under the successor, which waits for this build to let go.
+                    if shutdown.is_cancelled() && d.value["status"] == "queued" {
+                        return Ok(Admitted::Successor);
+                    }
                     tokio::select! {
                         v=watch.next()=>d=v.context("work record disappeared")??,
-                        _=stopped.notified()=>bail!("ended")
+                        _=stopped.notified()=>bail!("ended"),
+                        _=cancelled(shutdown), if !shutdown.is_cancelled()=>{}
                     }
                 }
                 continue;
@@ -776,14 +826,14 @@ async fn admit_while(
                 } else {
                     ReuseKind::Pass
                 };
-                return Ok(Some((serde_json::from_value(d.value)?, how)));
+                return Ok(Admitted::Answer(serde_json::from_value(d.value)?, how));
             }
             h.doc_update(name, claim, current.revision).await
         } else {
             h.doc_create(name, claim).await
         };
         match write {
-            Ok(_) => return Ok(None),
+            Ok(_) => return Ok(Admitted::Lead),
             Err(HubError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),
         }
