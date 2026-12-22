@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -27,6 +27,8 @@ mod read;
 mod ready;
 pub use ready::Assignment;
 mod record;
+mod risk;
+pub use risk::Figures;
 
 mod normalize;
 mod review;
@@ -51,6 +53,8 @@ pub struct Settings {
     pub repositories: Vec<String>,
     pub main_branch: String,
     pub review_bot: String,
+    #[serde(default)]
+    pub risk: Figures,
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -69,6 +73,7 @@ struct Ingress {
     repos: BTreeMap<String, ForgejoForge>,
     hub: Arc<dyn Hub>,
     order: [Mutex<()>; 64],
+    risk: risk::Risk,
     stats: Arc<Stats>,
 }
 
@@ -99,7 +104,8 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    pub async fn bind(cfg: &Settings, hub: Arc<dyn Hub>) -> Result<Self> {
+    /// `file` is the host file that `cfg` came from: `[forge.risk]` is read again there.
+    pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
         }
@@ -111,6 +117,7 @@ impl Receiver {
             return Err(invalid("no supported webhook subscriptions"));
         }
         ready::validate(cfg)?;
+        let figures = cfg.risk.valid()?;
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -167,6 +174,7 @@ impl Receiver {
                 subscriptions: cfg.events.clone(),
                 ready: cfg.ready.clone(),
                 review_bot: cfg.review_bot.clone(),
+                risk: risk::Risk::new(&repos, figures, file),
                 repos,
                 hub,
                 stats: Arc::default(),
@@ -185,7 +193,9 @@ impl Receiver {
                 .into_iter()
                 .map(|(repo, number)| ingress.refresh(repo, number))
                 .collect::<FuturesUnordered<_>>();
+            risk::start(&ingress).await?;
             let mut workers = ready::workers(&ingress);
+            workers.spawn(risk::work(ingress.clone()));
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
                 .consume(&[ready::SUBJECT])
                 .ways(&["read"])
@@ -199,7 +209,7 @@ impl Receiver {
                     Some(()) = refresh.next() => (),
                     Some(result) = workers.join_next() => {
                         result?;
-                        anyhow::bail!("forge Ready worker stopped");
+                        anyhow::bail!("forge worker stopped");
                     }
                 }
             }
@@ -351,7 +361,7 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         && payload["action"] != "deleted"
     {
         let hub = ingress.hub.as_ref();
-        record::resume(hub, &key).await?;
+        record::resume(hub, &ingress.risk, &key).await?;
         if record::superseded(hub, repo, number, pull, &payload).await? {
             return Ok(());
         }
@@ -366,7 +376,15 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
             pushes,
         )
         .await?;
-    record::publish(ingress.hub.as_ref(), repo, events, &payload, None).await
+    record::publish(
+        ingress.hub.as_ref(),
+        &ingress.risk,
+        repo,
+        events,
+        &payload,
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]

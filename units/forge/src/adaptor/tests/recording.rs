@@ -6,7 +6,9 @@ const DATE: &str = "2026-12-18T17:00:00Z";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
+    let repos = BTreeMap::from([(repo.full(&repo.repo).to_ascii_lowercase(), repo)]);
     Arc::new(Ingress {
+        risk: risk::Risk::new(&repos, Figures::default(), None),
         ready: vec![],
         path: "/hook".into(),
         key: Hmac::new_from_slice(b"fixture").unwrap(),
@@ -24,7 +26,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         .map(String::from)
         .into(),
         review_bot: "advisory".into(),
-        repos: BTreeMap::from([(repo.full(&repo.repo).to_ascii_lowercase(), repo)]),
+        repos,
         hub,
         order: std::array::from_fn(|_| Mutex::new(())),
         stats: Arc::default(),
@@ -272,3 +274,4 @@ async fn edit_hashes_whole_text_before_utf8_cut() {
 
 mod binding;
 mod recovery;
+mod risk_document;

@@ -12,6 +12,8 @@ Webhook, Ready and review thread slices of #2392. Copied from v2 at
 - `forgejo.rs` code comments, line conversations and review threads,
   `crates/gh/src/gate.rs` unresolved counts and their cases from
   `crates/gh/src/forge/tests/forgejo.rs` and `gate.rs`
+- `forgejo.rs` closing references, `tier_issue`, `issue_labels` and
+  `label_history`, and the owner rule of `crates/gh/src/tier.rs`
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
@@ -195,6 +197,58 @@ Ready to supply the comparison. The verified sync survives restart
 and later pushes can revisit earlier SHAs normally.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
+
+## Risk evidence
+
+The adaptor keeps `doc.forge.risk.<repo>.<pr>` for each open PR
+(`contracts/forge/doc.forge.risk.v1`). It writes `refreshing`, reads the
+forge, and commits `read` at that revision. An event of the PR, an event
+of an issue it names, a new binding, a request, an explicit `read` and
+the start each begin an attempt. The event is published first. Before the
+first request is served, the start marks every open PR and every retained
+document `refreshing`.
+
+`through` is the tail of EVT, taken before the first read of the forge.
+Only this adaptor publishes `evt.forge.>`, so no forge event lies between
+the last one and the tail. This also holds after a lost receipt.
+
+The PR is read again at the end. If its head, latest push, base, revision
+or state moved, nothing is committed and the attempt begins again. The
+visit is `unknown` if the published cursor and the forge's own records do
+not agree on it. A fork PR's visit is unknown too.
+
+A subject is one issue by its full repository name in lower case. The
+issue of the verified binding is the task. Closing issues are those whose
+timeline records this PR as closing them. A candidate that the forge
+answers with 404 is a mention. The label history is `unknown`, never
+empty, if a page or a record of it is missing, if the labels changed
+during the read, or if a label seen before went without a record.
+`doc.forge.labels.*` keeps each label seen, across restarts. `owner` is
+true only for the login and the verified account ID of the configured
+repository's owner, on every subject.
+
+An incomplete result keeps the last complete one in `kept`. It is not
+repeated by itself: the next event, request or start reads again. If the
+PR or the hub cannot be read, the document stays `refreshing` and the
+attempt is made again after `retry_s`. A result that leaves less than
+16 KiB below the kit's document limit is not committed. The document stays
+`refreshing` with the previous result, and those who asked are refused.
+
+`req.forge.refresh` serves `risk` only. A request that also asks for
+`owner-review` is refused until its producer exists (#2960), so
+`unit.toml` does not list the request yet. Answers are kept in
+`doc.forge.refreshed.*`. The document is deleted once the PR is closed and
+the task's issue is closed or no task is bound.
+
+```toml
+[forge.risk]
+references = 64  # the most issues a PR's texts may name
+retry_s = 30     # the wait after a read that failed
+```
+
+Both are read from the host file again at each attempt. A bad value
+changes nothing: the last good ones stay in force. The health check `risk`
+shows them, with what is wrong and the first PR without evidence.
 
 ## Webhooks
 

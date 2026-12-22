@@ -1,0 +1,320 @@
+//! What each subject shows: the closing set, the labels and their history.
+use super::*;
+
+#[tokio::test(start_paused = true)]
+async fn the_task_and_each_closing_issue_are_subjects_of_their_own() {
+    let rig = Rig::new().await;
+    rig.world(|w| {
+        w.edit(
+            "Closes #12, #41, other/beta#12, #50, #60; see #70 and none/there#5",
+            DATE,
+        );
+        let there = |timeline: Vec<Value>| Item {
+            timeline,
+            ..Item::default()
+        };
+        let mut beta = there(vec![closes(5)]);
+        beta.labels = vec!["risk-high".into()];
+        beta.timeline.push(event(6, true, "risk-high", DATE, dev()));
+        w.items.insert(("other/beta".into(), 12), beta);
+        // A pull request closes nothing, and an issue can have moved.
+        let mut pull = there(vec![closes(7)]);
+        pull.pull = true;
+        w.items.insert((HERE.into(), 50), pull);
+        let mut moved = there(vec![closes(9)]);
+        moved.moved = Some(("Owner/tools".into(), 5));
+        w.items.insert((HERE.into(), 60), moved);
+        w.items.insert(("owner/tools".into(), 5), there(vec![]));
+        w.items.insert((HERE.into(), 70), there(vec![]));
+        // Named only in a comment, and reopened by a later action.
+        w.comments = vec![json!({"id":1,"body":"fixes #80 and resolves #90"})];
+        w.items.insert((HERE.into(), 80), there(vec![closes(10)]));
+        let mut undone = closes(12);
+        undone["ref_action"] = json!("reopens");
+        w.items
+            .insert((HERE.into(), 90), there(vec![undone, closes(11)]));
+    });
+    rig.hook("pull_request", "edited", 40).await;
+    let doc = rig.current().await;
+    let read = &doc["read"];
+    assert_eq!(read["complete"], true, "{read:#}");
+    assert_eq!(read["task"]["to"], json!({"full_repo":HERE,"number":12}));
+    assert_eq!(read["visit"], json!({"by":"opened"}));
+    assert_eq!(read["head"], HEAD);
+    let named = read["closing"]["references"].as_array().unwrap();
+    let named = named
+        .iter()
+        .map(|r| {
+            (
+                r["named"]["number"].as_u64().unwrap(),
+                r["is"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        named,
+        [
+            (12, "issue"),
+            (12, "issue"),
+            (41, "issue"),
+            (50, "pull-request"),
+            (60, "issue"),
+            (80, "issue"),
+        ]
+        .map(|(n, is)| (n, is))
+    );
+    let mut subjects = numbers(read);
+    subjects.sort();
+    assert_eq!(
+        subjects,
+        [
+            ("other/beta".to_owned(), 12),
+            (HERE.to_owned(), 12),
+            (HERE.to_owned(), 40),
+            (HERE.to_owned(), 41),
+            (HERE.to_owned(), 80),
+            ("owner/tools".to_owned(), 5),
+        ]
+    );
+    let beta = subject(read, "other/beta", 12);
+    assert_eq!(beta["labels"]["names"], json!(["risk-high"]));
+    assert_eq!(subject(read, HERE, 12)["labels"]["names"], json!([]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_set_that_is_empty_is_told_from_one_that_is_not_known() {
+    let rig = Rig::unbound(World::new()).await.restarted().await;
+    let read = rig.read().await;
+    // No task is bound, and the number of the pull request is not taken for it.
+    assert_eq!(read["task"], Value::Null);
+    assert_eq!(read["complete"], true);
+    rig.world(|w| w.edit("", "2026-12-18T17:00:01Z"));
+    rig.hook("pull_request", "edited", 40).await;
+    let empty = rig.current().await;
+    assert_eq!(
+        empty["read"]["closing"],
+        json!({"state":"known","references":[]})
+    );
+    assert_eq!(empty["read"]["complete"], true);
+    for (path, body) in [
+        ("issues/40/comments?limit=50", ""),
+        ("issues/41/timeline?limit=50", "closes #41"),
+    ] {
+        rig.world(|w| {
+            w.down = vec![path];
+            let at = if body.is_empty() { 2 } else { 3 };
+            w.edit(body, &format!("2026-12-18T17:00:0{at}Z"));
+        });
+        rig.hook("pull_request", "edited", 40).await;
+        let doc = rig.current().await;
+        assert_eq!(doc["read"]["closing"]["state"], "unknown", "{path}");
+        assert_eq!(doc["read"]["complete"], false);
+        assert_eq!(doc["kept"], empty["read"], "{path}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_that_is_gone_or_a_task_that_is_a_pull_request_is_not_complete() {
+    let rig = Rig::new().await;
+    rig.read().await;
+    // It was closed by this text, and is gone when it is read as an issue.
+    rig.world(|w| {
+        w.at("alpha/issues/41", 1, |w| {
+            w.items.remove(&(HERE.to_owned(), 41));
+        });
+        w.edit("closes #41", "2026-12-18T17:00:01Z");
+    });
+    rig.hook("pull_request", "edited", 40).await;
+    let doc = rig.current().await;
+    let reference = &doc["read"]["closing"]["references"][0];
+    assert_eq!(reference["is"], "unknown");
+    assert_eq!(doc["read"]["complete"], false);
+    rig.world(|w| {
+        w.item(12).pull = true;
+        w.edit("", "2026-12-18T17:00:02Z");
+    });
+    rig.hook("pull_request", "edited", 40).await;
+    let doc = rig.current().await;
+    assert_eq!(doc["read"]["task"]["is"], "pull-request");
+    assert_eq!(doc["read"]["complete"], false);
+}
+
+// v2's only_the_owner_can_clear_risk_high_on_a_pr_or_issue.
+#[tokio::test(start_paused = true)]
+async fn the_latest_transition_names_who_made_it() {
+    let early = "2026-12-18T16:00:00Z";
+    let renamed = json!({"id":99,"login":"Owner"});
+    let ghost = json!({"id":-1,"login":"Ghost"});
+    for number in [40, 12, 41] {
+        for (user, actor) in [
+            (owner(), json!({"id":8,"login":"owner","owner":true})),
+            (dev(), json!({"id":21,"login":"dev-1","owner":false})),
+            // The owner's name on another account is not the owner.
+            (
+                renamed.clone(),
+                json!({"id":99,"login":"Owner","owner":false}),
+            ),
+            (Value::Null, Value::Null),
+            (ghost.clone(), Value::Null),
+        ] {
+            let mut world = World::new();
+            // Tied times over pages in no order: the greatest id decides.
+            world.item(number).timeline.extend([
+                event(304, false, "Risk-High", DATE, user),
+                event(302, false, "risk-high", DATE, owner()),
+                event(303, true, "risk-high", DATE, dev()),
+                event(309, true, "risk-high", early, dev()),
+            ]);
+            let rig = Rig::unbound(world).await;
+            bind(&rig.bus, 40, 12).await;
+            let rig = rig.restarted().await;
+            let read = rig.read().await;
+            assert_eq!(read["complete"], true, "{number}: {read:#}");
+            assert_eq!(
+                subject(&read, HERE, number)["transitions"]["latest"],
+                json!([{"label":"Risk-High","action":"removed","id":304,"at":DATE,"actor":actor}])
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_owner_of_a_linked_repository_is_not_the_owner() {
+    let mut world = World::new();
+    world.edit("closes other/beta#12", DATE);
+    let user = json!({"id":50,"login":"other"});
+    let mine = event(302, false, "tier-3", DATE, owner());
+    let beta = Item {
+        timeline: vec![closes(5), event(301, false, "risk-high", DATE, user), mine],
+        ..Item::default()
+    };
+    world.items.insert(("other/beta".into(), 12), beta);
+    let rig = Rig::unbound(world).await.restarted().await;
+    let read = rig.read().await;
+    let subject = subject(&read, "other/beta", 12);
+    let latest = subject["transitions"]["latest"].as_array().unwrap();
+    let owns = |label: &str| {
+        let row = latest.iter().find(|t| t["label"] == label).unwrap();
+        row["actor"]["owner"].clone()
+    };
+    assert_eq!(
+        (owns("risk-high"), owns("tier-3")),
+        (json!(false), json!(true))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_added_again_is_the_latest_transition() {
+    let mut world = World::new();
+    let item = world.item(41);
+    item.labels = vec!["risk-high".into()];
+    item.timeline.extend([
+        event(301, true, "risk-high", "2026-12-18T15:00:00Z", dev()),
+        event(302, false, "risk-high", "2026-12-18T16:00:00Z", owner()),
+        event(303, true, "risk-high", DATE, dev()),
+    ]);
+    let rig = Rig::unbound(world).await.restarted().await;
+    let read = rig.read().await;
+    let last = &subject(&read, HERE, 41)["transitions"]["latest"][0];
+    assert_eq!(
+        (&last["action"], &last["id"]),
+        (&json!("added"), &json!(303))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_history_that_is_not_whole_is_unknown_and_never_empty() {
+    type Break = fn(&mut World);
+    let cases: [(&str, Break); 7] = [
+        ("a page is missing", |w| {
+            w.item(12).timeline.extend([closes(1), closes(2)]);
+            w.down = vec!["issues/12/timeline?limit=50&page=2"];
+        }),
+        ("a label that was deleted", |w| {
+            let mut row = event(301, false, "x", DATE, owner());
+            row["label"] = Value::Null;
+            w.item(12).timeline.push(row);
+        }),
+        ("no action", |w| {
+            let mut row = event(301, false, "x", DATE, owner());
+            row["body"] = Value::Null;
+            w.item(12).timeline.push(row);
+        }),
+        ("no time", |w| {
+            let row = event(301, false, "x", "yesterday", owner());
+            w.item(12).timeline.push(row);
+        }),
+        ("the owner cannot be verified", |w| {
+            let row = event(301, false, "x", DATE, owner());
+            w.item(12).timeline.push(row);
+            w.down = vec!["users/Owner"];
+        }),
+        ("the label is there though it was removed", |w| {
+            w.item(12).labels = vec!["x".into()];
+            let row = event(301, false, "x", DATE, owner());
+            w.item(12).timeline.push(row);
+        }),
+        ("the labels change while the history is read", |w| {
+            w.at("issues/12/labels", 2, |w| {
+                w.item(12).labels = vec!["risk-high".into()];
+            });
+        }),
+    ];
+    for (what, change) in cases {
+        let mut world = World::new();
+        world.edit("", DATE);
+        change(&mut world);
+        let rig = Rig::unbound(world).await;
+        bind(&rig.bus, 40, 12).await;
+        let rig = rig.restarted().await;
+        let read = rig.read().await;
+        let row = subject(&read, HERE, 12);
+        assert_eq!(row["transitions"]["state"], "unknown", "{what}");
+        assert_eq!(row["labels"]["state"], "known", "{what}");
+        assert_eq!(read["complete"], false, "{what}");
+        // Another subject is judged by its own history alone.
+        assert_eq!(subject(&read, HERE, 40)["transitions"]["state"], "known");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_that_went_without_a_record_stays_unknown_until_there_is_one() {
+    // An event alone showed it, or an earlier result.
+    for by_event in [true, false] {
+        let mut world = World::new();
+        world.item(41).labels = vec!["risk-high".into()];
+        let rig = Rig::unbound(world).await;
+        if by_event {
+            rig.hook("issues", "label_updated", 41).await;
+            rig.world(|w| w.item(41).labels.clear());
+        }
+        let mut rig = rig.restarted().await;
+        if !by_event {
+            let read = rig.read().await;
+            let row = subject(&read, HERE, 41);
+            assert_eq!(row["labels"]["names"], json!(["risk-high"]));
+            rig.world(|w| w.item(41).labels.clear());
+            rig.hook("issues", "label_cleared", 41).await;
+        }
+        for _ in 0..3 {
+            let doc = rig.current().await;
+            let row = subject(&doc["read"], HERE, 41);
+            assert_eq!(row["labels"], json!({"state":"known","names":[]}));
+            assert_eq!(row["transitions"]["state"], "unknown");
+            // The reason is the adaptor's own text and never the forge's.
+            let reason = row["transitions"]["reason"].as_str().unwrap();
+            assert!(!reason.contains("risk-high"));
+            rig = rig.restarted().await;
+        }
+        rig.world(|w| {
+            let row = event(340, false, "risk-high", DATE, owner());
+            w.item(41).timeline.push(row);
+        });
+        let rig = rig.restarted().await;
+        let doc = rig.when(|v| v["read"]["complete"] == true && v["state"] == "read");
+        let doc = doc.await.value;
+        let row = subject(&doc["read"], HERE, 41);
+        assert_eq!(row["transitions"]["latest"][0]["id"], 340);
+        assert!(doc.get("kept").is_none());
+    }
+}

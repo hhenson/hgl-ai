@@ -57,9 +57,14 @@ async fn post(
 #[tokio::test]
 async fn signed_deliveries_after_catch_up_and_restart() {
     let layout = Layout::from_files(include!(concat!(env!("OUT_DIR"), "/layout.rs"))).unwrap();
-    let hub = LaidOut::start(&layout, &["forge", "state", "bridge.host-a", "operator"]).await;
+    let hub = LaidOut::start(
+        &layout,
+        &["forge", "state", "bridge.host-a", "operator", "lander"],
+    )
+    .await;
     let operator = hub.connect("operator", Arc::new(UtcClock)).await.unwrap();
     let reader = hub.connect("state", Arc::new(UtcClock)).await.unwrap();
+    let lander = hub.connect("lander", Arc::new(UtcClock)).await.unwrap();
     let mut events = reader
         .consume("observe", &["evt.forge.>".into()])
         .await
@@ -118,6 +123,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             "/api/v1/repos/owner/demo/issues/99",
             get(move || async move {
                 json!({"number":99,"state":"open","title":"New","created_at":date,"updated_at":date,
+                "repository":{"full_name":"owner/demo"},
                 "labels":[{"id":1,"name":"ready"},{"id":2,"name":"risk:sensitive"}]})
                 .to_string()
             }),
@@ -251,6 +257,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             if first {
                 ready::approval(&client, &url, &mut events).await;
             }
+            ready::risk(&lander, first).await;
             // The publication precedes the kit's ack of Ready. Wait for
             // the same service loop to accept another request before kill.
             let reply = operator
