@@ -47,7 +47,7 @@ pub(super) async fn admit(
             if judged(&d.value)
                 && d.value["fingerprint"] == name
                 && d.value["replaced"].is_null()
-                && r["replaces"].is_null()
+                && !plan::is_replacement(r)
             {
                 let how = if d.value["status"] == "fail" || attached.as_ref() == Some(&d.name) {
                     ReuseKind::Attached

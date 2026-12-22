@@ -14,10 +14,13 @@ use hgl_ai_lander::{
 };
 use std::sync::Mutex;
 
+mod attempt;
+
 pub(super) const LANDED: &str = "evt.lander.landed";
 pub(super) const REFUSED: &str = "evt.lander.refused";
 pub(super) const STATUS: &str = "evt.lander.status";
 const GATE: &str = "req.builder.run";
+const VISITS: &str = "doc.lander.visits.demo";
 const QUEUE: &str = "doc.lander.queue.demo";
 /// No other wait of the service has this length.
 pub(super) const RETRY: u32 = 31;
@@ -69,11 +72,7 @@ async fn unit_rig() -> Result<Rig> {
     let main = unit_commit(&ws, &[], "demo", &base).await?;
     let head = [("a", "1\n"), ("b", "2\n"), ("tests.toml", TESTS)];
     let head = unit_commit(&ws, &[&main], "demo", &head).await?;
-    for (name, to) in [
-        (MAIN, &main),
-        (Remotes::TEST_SOURCE, &head),
-        ("refs/pull/34/head", &head),
-    ] {
+    for (name, to) in [(MAIN, &main), (SOURCE, &head), ("refs/pull/34/head", &head)] {
         ws.run_checked(&["update-ref", name, to], None, None)
             .await?;
     }
@@ -81,31 +80,16 @@ async fn unit_rig() -> Result<Rig> {
     Ok(r)
 }
 
-/// The played forge, bound to pull request 34.
-struct Played(std::sync::Arc<GitWorkspace>, GitEndpoint, String, Vec<u64>);
+/// The played forge and its second host.
+struct Played(GitEndpoint, GitEndpoint);
 
 #[async_trait]
 impl Site for Played {
     async fn remotes(&self, _: &str, _: &Settings, held: Option<Remotes>) -> Result<Remotes> {
         match held {
             Some(held) => Ok(held),
-            None => {
-                let (primary, mirror) = (self.0.clone(), self.1.clone());
-                let mut played = Remotes::simulated(primary, mirror, 34, self.2.clone()).await?;
-                self.3.iter().for_each(|pr| played.also_simulates(*pr));
-                Ok(played)
-            }
+            None => Remotes::new(self.0.clone(), self.1.clone()).await,
         }
-    }
-}
-
-/// A forge that no one has proven to verify a head at acceptance.
-struct Unproven(GitEndpoint, GitEndpoint);
-
-#[async_trait]
-impl Site for Unproven {
-    async fn remotes(&self, _: &str, _: &Settings, _: Option<Remotes>) -> Result<Remotes> {
-        Remotes::new(self.0.clone(), self.1.clone()).await
     }
 }
 
@@ -151,6 +135,7 @@ fn memory(clock: impl Clock + 'static) -> MemoryHub {
         include_str!("../../../../contracts/tester/hub.toml"),
         include_str!("../../../../contracts/forge/hub.toml"),
         include_str!("../../../../contracts/bridge/hub.toml"),
+        include_str!("../../../../contracts/owner/hub.toml"),
     ] {
         hub.rights(&toml::from_str(text).unwrap());
     }
@@ -204,6 +189,14 @@ impl Fleet {
         )?;
         connect("rules")
             .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+            .await?;
+        // As the lander saves it when it first sees each head.
+        let lander = connect("lander");
+        let made = lander.stream_state("evt.forge.pr").await?.created;
+        let seen =
+            |pr| json!({"visit":visit_of(&rig.visit, pr),"after":0,"made":made,"told":u64::MAX});
+        lander
+            .doc_create(VISITS, json!({"seen":{"34":seen(34),"35":seen(35)}}))
             .await?;
         let gates = Arc::new(Mutex::new(Vec::new()));
         let play = play_gate(
@@ -286,12 +279,8 @@ impl Fleet {
     }
 
     pub fn site(&self) -> Box<dyn Site> {
-        Box::new(Played(
-            self.rig.primary.clone(),
-            self.rig.remote.mirror.clone(),
-            self.rig.visit.clone(),
-            vec![35],
-        ))
+        let r = &self.rig.remote;
+        Box::new(Played(r.forge.clone(), r.mirror.clone()))
     }
 
     pub async fn start(&self, site: Box<dyn Site>) -> Result<(Arc<Lander>, Running)> {
@@ -583,6 +572,11 @@ async fn stopped_at(point: &str) -> Result<usize> {
         let merge = &events[0].body["merge"];
         assert_eq!(fleet.on(MAIN).await?, merge["merge_commit"], "{after}");
         assert_eq!(merge["previous_main"], fleet.rig.staged.main);
+        // Each push that reached the forge is counted, and only one landed.
+        let counted = attempt::counted(&hub);
+        assert_eq!(counted.last(), Some(&json!("landed")), "{point} {after}");
+        assert!(counted.len() >= attempts(&fleet.rig.primary).len());
+        assert_eq!(counted.iter().filter(|c| **c == "landed").count(), 1);
         if done || point == GATE {
             return Ok(after);
         }
@@ -869,6 +863,8 @@ async fn during_dispatch(concerns: bool) -> Result<()> {
         assert_eq!(refused[0].body["failure"], "unresolved");
         assert_eq!(fleet.on(MAIN).await?, s.main);
         assert!(stated(&hub, LANDED).is_empty());
+        // It never pushed, so there is nothing to count.
+        assert!(attempt::counted(&hub).is_empty());
     } else {
         assert_ne!(fleet.on(MAIN).await?, s.main);
         // At the first attempt.
@@ -925,14 +921,11 @@ async fn only_a_named_overrider_drops_an_ask_and_merge_stays_closed() -> Result<
 }
 
 #[tokio::test]
-async fn an_unproven_forge_gets_no_gate_no_mark_and_no_push() -> Result<()> {
+async fn a_forge_without_a_receiver_gets_no_gate_no_mark_and_no_push() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
     fleet.publish(&fleet.facts().await?).await?;
-    let site = Unproven(
-        fleet.rig.remote.forge.clone(),
-        fleet.rig.remote.mirror.clone(),
-    );
-    let (lander, running) = fleet.start(Box::new(site)).await?;
+    std::fs::remove_file(fleet.rig.primary.path().join("hooks/pre-receive"))?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     let judged = |hub: &MemoryHub| {
         stated(hub, STATUS)
@@ -943,7 +936,7 @@ async fn an_unproven_forge_gets_no_gate_no_mark_and_no_push() -> Result<()> {
     let last = stated(&hub, STATUS).pop().unwrap();
     assert_eq!(
         row(&last, 6),
-        ("missing", "forge lacks atomic PR head verification")
+        ("missing", "the forge has no receiver that checks a landing")
     );
     for item in [1, 2, 3, 4, 7, 8, 9] {
         assert_eq!(row(&last, item).0, "holds", "{}", last.body);

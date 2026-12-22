@@ -517,6 +517,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         head: Some("1111111111111111111111111111111111111111".into()),
         base: None,
         base_sha: None,
+        base_tree: None,
         dirty: false,
         host: "linux192".into(),
         platform: Platform::Linux,

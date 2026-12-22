@@ -3,7 +3,8 @@
 use crate::{
     build::{Summary, check_build_id, new_build_id},
     lane::{Lane, Settings},
-    service::{Builder, Worker, records, saved_host},
+    service::{Builder, Worker, records, saved_host, waits_doc},
+    waits::Live,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -84,8 +85,13 @@ impl Command for Build {
                     let cfg: Settings = settings::load_from(&path, "builder")?;
                     control(hub.as_ref(), &cfg.host, cmd).await
                 }
-                "serve" | "shell" => {
+                "waits" => {
                     let cfg: Settings = settings::load_from(&path, "builder")?;
+                    waits(hub.as_ref(), &cfg.host, args).await
+                }
+                "serve" | "shell" => {
+                    let mut cfg: Settings = settings::load_from(&path, "builder")?;
+                    cfg.waits = Live::of(path);
                     administer(hub, cfg, cmd, args).await
                 }
                 _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
@@ -115,15 +121,17 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         // crashed shell without releasing a still-live one.
         let user = new_build_id();
         let marker = lane.shell_marker(&user)?;
-        let _held = crate::lock::FileLock::lock(&marker)?;
+        let _held = crate::lock::FileLock::lock_file(&marker)?;
         let mut record = d.value;
         record["id"] = user.clone().into();
         let result = (|| -> Result<_> {
             let (ws, _) = lane.take(&record)?;
             Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
         })();
-        lane.free_owned(&user)?;
-        std::fs::remove_file(marker)?;
+        // The builder frees what the marker still names.
+        if lane.free_owned(&user)? {
+            std::fs::remove_file(marker)?;
+        }
         let status = result?;
         ensure!(status == 0, "shell exited {status}");
         return display(Value::Null);
@@ -176,6 +184,20 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     served?;
     stopped?;
     display(json!({"stopped":true}))
+}
+/// The waits in force on a builder, as it shows them on the hub.
+async fn waits(h: &dyn Hub, here: &str, args: &[String]) -> Result<Done> {
+    let host = match args {
+        [] => here,
+        [flag, host] if flag == "--host" => host,
+        _ => bail!("waits [--host HOST]"),
+    };
+    ensure!(hgl_ai_kit::hub::is_host(host), "invalid host");
+    let doc = h.doc_get(&waits_doc(host)).await?;
+    display(
+        doc.with_context(|| format!("the builder of {host} has shown no waits"))?
+            .value,
+    )
 }
 // These host commands use the same settings and credentials as serve.
 async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {

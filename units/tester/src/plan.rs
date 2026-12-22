@@ -164,12 +164,19 @@ pub fn repeat(h: &dyn Hub, id: &str, old: &Value) -> Value {
         "worktree_trigger",
         "notify",
         "set",
+        "replaces",
     ] {
         if let Some(v) = old.get(k) {
             r[k] = v.clone()
         }
     }
     r
+}
+
+/// Whether the leader's write committed `r` as its successor. A retry of a
+/// `fresh` run keeps `replaces`, but arrives as a request of its own.
+pub fn is_replacement(r: &Value) -> bool {
+    r["replaces"].is_string() && r["retry_of"].is_null()
 }
 
 /// Only the delivery envelope may change when a caller renews a request.

@@ -1,10 +1,13 @@
 //! The service record, private to the lander. One outstanding dispatch per repo.
 //! The queue and record share a kit lease. The Git mark fences remote pushes.
 use crate::{
+    attempt::{self, Attempt, By, Land},
+    count::{Counted, Fate},
     landing::{Remotes, Staged},
     queue::{self, LandAsk, Queue, Withdrawal},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, check_id},
+    settings::Figures,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -28,6 +31,8 @@ pub struct Record {
     /// The authoritative primary's identity. A copy can share its marks.
     primary: String,
     pub mark: String,
+    /// The attempt's own name, in its mark commit and in the forge's log.
+    pub nonce: String,
     pub unit: GateUnit,
     pub review: Judgement,
     state: State,
@@ -64,12 +69,8 @@ impl Record {
             })
     }
 
-    fn require_primary(&self, remote: &Remotes) -> Result<()> {
-        ensure!(
-            remote.primary_id()? == self.primary,
-            "attempt is not bound to this primary"
-        );
-        Ok(())
+    fn outstanding(&self) -> bool {
+        matches!(self.state, State::Dispatched | State::Landed)
     }
 
     fn validate(&self, repo: &str) -> Result<()> {
@@ -81,6 +82,7 @@ impl Record {
                 && a.revision > 0
                 && hub::is_id(&a.request)
                 && hub::is_id(&self.primary)
+                && hub::is_id(&self.nonce)
                 && a.pr > 0
                 && a.issue.is_none_or(|i| i > 0 && i != a.pr)
                 && a.pr == s.pr
@@ -101,8 +103,10 @@ impl Record {
 
 mod gate;
 mod landed;
-pub use gate::{Gate, Work};
+pub use gate::{Asked, Gate, Work};
 pub(crate) use gate::{current_visit, platforms};
+
+const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 
 /// The last entry an override dropped. The kit can run the way again.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -126,6 +130,17 @@ struct Kept {
     attempt: Option<Record>,
     dropped: Option<Dropped>,
     refusal: Option<Refusal>,
+    counted: Counted,
+}
+
+/// What this lander knows of its own outstanding push.
+enum Sent {
+    /// Nothing: another run of the lander made the attempt.
+    Lost,
+    /// It stopped before the push.
+    No,
+    /// It pushed. The forge's own reason, where one came.
+    Yes(Option<attempt::Refusal>),
 }
 
 /// The active entry, a pending withdrawal and the attempt share the same
@@ -136,6 +151,8 @@ pub struct Journal {
     repo: String,
     kept: Kept,
     published: bool,
+    sent: Sent,
+    count_first: u32,
 }
 
 /// State an event once under its id. What an earlier copy says is checked:
@@ -187,6 +204,8 @@ impl Journal {
             repo: repo.into(),
             kept,
             published: false,
+            sent: Sent::Lost,
+            count_first: Figures::default().attempts_counted,
         };
         if let Err(err) = journal.publish_queue().await {
             journal.release().await?;
@@ -208,6 +227,7 @@ impl Journal {
                 attempt: None,
                 dropped: None,
                 refusal: None,
+                counted: Counted::default(),
             });
         }
         let queue = Queue::restore(repo, value)?;
@@ -231,14 +251,16 @@ impl Journal {
             attempt,
             dropped: serde_json::from_value(part("dropped"))?,
             refusal,
+            counted: match value.get("counted") {
+                Some(counted) => serde_json::from_value(counted.clone())?,
+                None => Counted::default(),
+            },
         })
     }
 
     fn check_front(queue: &Queue, attempt: Option<&Record>) -> Result<()> {
         let active = queue.active();
-        let expected = attempt
-            .filter(|r| matches!(r.state, State::Dispatched | State::Landed))
-            .map(|r| &r.ask);
+        let expected = attempt.filter(|r| r.outstanding()).map(|r| &r.ask);
         ensure!(active == expected, "attempt does not match active entry");
         Ok(())
     }
@@ -248,6 +270,18 @@ impl Journal {
     }
     pub fn record(&self) -> Option<&Record> {
         self.kept.attempt.as_ref()
+    }
+    /// Whether an attempt waits to be settled against Git.
+    pub fn outstanding(&self) -> bool {
+        self.record().is_some_and(Record::outstanding)
+    }
+    /// The first attempts, and what became of each.
+    pub fn counted(&self) -> &Counted {
+        &self.kept.counted
+    }
+    /// Count this many attempts from now on.
+    pub fn count_first(&mut self, attempts: u32) {
+        self.count_first = attempts;
     }
     /// The entry whose refusal is not stated yet.
     pub fn refusing(&self) -> Option<&LandAsk> {
@@ -310,6 +344,9 @@ impl Journal {
         }
         if let Some(refusal) = &kept.refusal {
             value["refusal"] = json!(refusal);
+        }
+        if !kept.counted.is_empty() {
+            value["counted"] = json!(kept.counted);
         }
         let token = self.lease.revision();
         fenced_write(&mut self.lease, token, value).await?;
@@ -406,6 +443,7 @@ impl Journal {
     /// Re-read the retained policy under the lease. Save the exact review,
     /// task, gate and one-use Git mark before the only push of this attempt.
     /// On any ambiguous result the next action is recovery, never a resend.
+    /// `read`: how far EVT was read, after the last call of `current_evt`.
     pub async fn dispatch(
         &mut self,
         remote: &Remotes,
@@ -413,11 +451,13 @@ impl Journal {
         mark: String,
         gate: &Gate<'_>,
         current_evt: impl AsyncFn() -> Result<u64>,
+        read: impl Fn() -> u64,
     ) -> Result<()> {
+        self.sent = Sent::No;
         // Before any write. Later attempts stay on the original primary.
-        let primary = remote.primary_id()?.to_owned();
+        let primary = remote.identity().await?;
         if let Some(old) = &self.kept.attempt {
-            old.require_primary(remote)?;
+            ensure!(old.primary == primary, OTHER_PRIMARY);
             remote.bound(&old.mark).await?;
         }
         self.refresh().await?;
@@ -446,6 +486,9 @@ impl Journal {
                 &current_evt,
             )
             .await?;
+        let asked = gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
+        ensure!(asked.receiver == primary, OTHER_PRIMARY);
+        let before = decision.before(self.hub.as_ref()).await?;
         if let Some(old) = &self.kept.attempt {
             ensure!(old.mark != mark, "spent mark");
             ensure!(
@@ -458,13 +501,12 @@ impl Journal {
             staged,
             primary,
             mark,
+            nonce: hub::new_id(),
             review: decision.review.clone(),
             unit: decision.unit.clone(),
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
-        record.require_primary(remote)?;
-        remote.receiver(record.staged.pr)?;
         kept.attempt = Some(record.clone());
         self.save(kept).await?;
         self.refresh().await?;
@@ -480,29 +522,57 @@ impl Journal {
             )
             .await?;
         ensure!(current == decision, "landing decision changed");
+        remote.ready(&record.staged, &record.mark).await?;
         (gate.held)().await?;
-        remote
-            .accept(&record.staged, &record.mark, async || {
-                let hub = self.hub.clone();
-                let rules = current
-                    .before_acceptance(hub.as_ref(), &facts, gate.settings)
-                    .await?;
-                self.refresh().await?;
-                crate::tier::require_current(gate.events, gate.passed, current_evt().await?)?;
-                // The documents are read last, so a write during the tail
-                // read or any earlier read changes a revision here.
-                current.unchanged(hub.as_ref()).await?;
-                current.settled(gate.settings, &rules, &record.ask.repo, hub.clock().now())?;
-                // One delivered since the tail read is known, though the
-                // documents do not show it yet.
-                ensure!(!(gate.news)(), "news of the change during the last checks");
-                // After the blocking settings read and immediately before
-                // submission. A former holder stops here even before a
-                // successor advances the mark.
-                self.require_held()
-            })
+        let hub = self.hub.clone();
+        let rules = current
+            .before_acceptance(hub.as_ref(), &facts, gate.settings)
             .await?;
-        Ok(())
+        self.refresh().await?;
+        crate::tier::require_current(gate.events, gate.passed, current_evt().await?)?;
+        // The documents are read last, so a write during the tail read or
+        // any earlier read changes a revision here. The receiver compares
+        // each place again under its locks.
+        current.unchanged(hub.as_ref()).await?;
+        let land = Land {
+            pr: record.staged.pr,
+            base: record.staged.main.clone(),
+            head: record.staged.head.clone(),
+            visit: asked.visit.clone(),
+            by: By::Rules,
+            evidence: current.evidence(asked, before, read()),
+        };
+        let attempt = Attempt::new(&record.primary, &record.nonce, Some(land));
+        let next = remote.mark(&record.mark, &attempt).await?;
+        current.settled(gate.settings, &rules, &record.ask.repo, hub.clock().now())?;
+        // One delivered since the tail read is known, though the documents do
+        // not show it yet.
+        ensure!(!(gate.news)(), "news of the change during the last checks");
+        // After the blocking settings read and immediately before the push.
+        // A former holder stops here even before a successor advances the mark.
+        self.require_held()?;
+        self.sent = Sent::Yes(None);
+        let pushed = remote.land(&record.staged, &record.mark, &next).await?;
+        if pushed.taken {
+            return Ok(());
+        }
+        let refusal = match attempt::Refusal::read(&pushed.output, &record.nonce) {
+            None if pushed.stale => Some(attempt::Refusal {
+                nonce: None,
+                reason: "main or the mark moved before the push".into(),
+                hub: None,
+            }),
+            refusal => refusal,
+        };
+        let why = refusal.as_ref().map(|r| r.reason.clone());
+        self.sent = Sent::Yes(refusal);
+        match why {
+            Some(why) => anyhow::bail!("the forge refused attempt {}: {why}", record.nonce),
+            None => anyhow::bail!(
+                "the push of attempt {} failed, no reason given",
+                record.nonce
+            ),
+        }
     }
 
     /// The local deadline, without a read. A takeover still needs the
@@ -520,10 +590,8 @@ impl Journal {
     pub async fn recover(&mut self, remote: &Remotes) -> Result<Option<&Record>> {
         // Another primary, even a copy holding the saved mark and old
         // main, cannot establish a miss. Leave the journal untouched.
-        if let Some(record) = &self.kept.attempt
-            && matches!(record.state, State::Dispatched | State::Landed)
-        {
-            record.require_primary(remote)?;
+        if let Some(record) = self.record().filter(|r| r.outstanding()) {
+            remote.require(&record.primary).await?;
         }
         self.refresh().await?;
         let Some(mut record) = self.kept.attempt.clone() else {
@@ -535,6 +603,16 @@ impl Journal {
                     .resume(&record.staged, &record.mark, &record.primary)
                     .await?;
                 let mut kept = self.kept.clone();
+                let outcome = match (landed, &self.sent) {
+                    (true, _) => Some(Fate::Landed),
+                    (false, Sent::No) => None,
+                    (false, Sent::Lost) => Some(Fate::Unknown),
+                    (false, Sent::Yes(refusal)) => Some(refusal.clone().into()),
+                };
+                if let Some(outcome) = outcome {
+                    let first = self.count_first;
+                    kept.counted.add(&record.nonce, outcome, first);
+                }
                 if landed {
                     record.state = State::Landed;
                 } else {

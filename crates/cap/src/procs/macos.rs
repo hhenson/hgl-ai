@@ -55,8 +55,33 @@ impl KillGrace {
 /// The watchdog lost visibility. The caller must still prove the profile
 /// empty before releasing its charge. Never include process data here.
 #[derive(Debug, Default, thiserror::Error)]
-#[error("incomplete step process or RSS census ({0:?})")]
-pub struct IncompleteCensus(Vec<Gap>);
+#[error("incomplete step process or RSS census{} ({gaps:?})", for_limit(.limit))]
+pub struct IncompleteCensus {
+    /// The newest gaps since the last complete count, at most [`MAX_INCOMPLETE`].
+    gaps: Vec<Gap>,
+    /// How many there were, over any number.
+    run: u32,
+    /// The last complete count, from the step's start; at first the start itself.
+    complete_at: Duration,
+    stopping: bool,
+    /// The limit that a running step reached.
+    limit: Option<Duration>,
+}
+
+/// The figures for the census of a running step, read again at each count. A stop
+/// keeps its own strict ones.
+#[derive(Clone, Copy, Debug)]
+pub struct CensusFigures {
+    /// The longest time without a complete count; `None` never stops the step for it.
+    pub limit: Option<Duration>,
+    /// How many incomplete counts in a row are repeated at once. The next ones keep to
+    /// the ordinary interval, so a tree that always churns does not load a busy host.
+    pub retries: u32,
+}
+
+fn for_limit(limit: &Option<Duration>) -> String {
+    limit.map_or(String::new(), |t| format!(" for {} s", t.as_secs()))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Gap {
@@ -71,31 +96,60 @@ pub(crate) enum Gap {
 
 impl IncompleteCensus {
     pub(crate) fn sweep_error(&self) -> Option<io::ErrorKind> {
-        self.0.iter().rev().find_map(|gap| match gap {
+        self.gaps.iter().rev().find_map(|gap| match gap {
             Gap::EnumerationOrFiles(kind) => Some(*kind),
             _ => None,
         })
     }
 
+    /// The last count was incomplete and is to be repeated at once.
+    pub(crate) fn repeat(&self, figures: CensusFigures) -> bool {
+        (1..=figures.retries).contains(&self.run)
+    }
+
+    /// While the leader runs, an incomplete count is a lower bound that the memory
+    /// cap still applies to: only `figures.limit` without a complete one loses the census
+    /// (hgl-ai#3182). A stop, or the leader's exit, starts its own strict count.
     pub(crate) fn observe(
         &mut self,
         sample: &Sample,
         kill_overdue: bool,
         leader_live: bool,
+        stopping: bool,
+        now: Duration,
+        figures: CensusFigures,
     ) -> io::Result<Option<Self>> {
         // A lower bound can prove a survivor even when it cannot prove emptiness.
         if kill_overdue && (leader_live || !sample.members.is_empty()) {
             return Err(io::Error::other("step profile did not drain after KILL"));
         }
-        if let Some(gap) = sample.gap {
-            self.0.push(gap);
-            if self.0.len() >= MAX_INCOMPLETE {
-                return Ok(Some(std::mem::take(self)));
-            }
-        } else {
-            self.0.clear();
+        let Some(gap) = sample.gap else {
+            *self = Self {
+                complete_at: now,
+                ..Self::default()
+            };
+            return Ok(None);
+        };
+        if self.stopping != stopping {
+            *self = Self {
+                stopping,
+                complete_at: self.complete_at,
+                ..Self::default()
+            };
         }
-        Ok(None)
+        if self.gaps.len() == MAX_INCOMPLETE {
+            self.gaps.remove(0);
+        }
+        self.gaps.push(gap);
+        self.run = self.run.saturating_add(1);
+        let lost = if stopping {
+            self.gaps.len() == MAX_INCOMPLETE
+        } else {
+            let blind = now.saturating_sub(self.complete_at);
+            self.limit = figures.limit.filter(|t| blind >= *t);
+            self.limit.is_some()
+        };
+        Ok(lost.then(|| std::mem::take(self)))
     }
 }
 
@@ -512,6 +566,7 @@ mod tests {
                             tree.sample(pid)
                         }
                     },
+                    || NO_LIMIT,
                     Some(&mut |_| paused.set(true)),
                     || {
                         removals += 1;
@@ -546,6 +601,11 @@ mod tests {
                         tree.sample(pid)
                     }
                 },
+                // The time without a complete count is over at the first one.
+                || CensusFigures {
+                    limit: Some(Duration::ZERO),
+                    ..NO_LIMIT
+                },
                 Some(&mut |gap| {
                     assert_eq!(gap.sweep_error(), Some(io::ErrorKind::NotFound));
                     assert!(!crate::exited_unreaped(leader).unwrap());
@@ -564,6 +624,86 @@ mod tests {
             .unwrap_err();
         assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
         assert_eq!(attempts, 2);
+    }
+
+    /// A tree that forks and exits at every count, over a real leader. `rss` is what
+    /// each incomplete count still sees, and the leader's input closes after `counts`.
+    #[cfg(feature = "integration-tests")]
+    fn churn(
+        rss: u64,
+        counts: usize,
+        limit: impl Fn(usize) -> Option<Duration>,
+    ) -> (io::Result<crate::CapOutcome>, usize, bool) {
+        let (_dir, mut child) = child_with_missing_marker();
+        let mut input = child.take_stdin();
+        let leader = child.id();
+        let seen = std::cell::Cell::new(0);
+        let ended = std::cell::Cell::new(0);
+        let mut lost = false;
+        let result = child.supervise_profile(
+            |_| false,
+            |_, _| {
+                seen.set(seen.get() + 1);
+                if seen.get() == counts {
+                    input.take();
+                }
+                if crate::exited_unreaped(leader).unwrap() {
+                    // Four incomplete counts of the tree that is left, then a complete one.
+                    ended.set(ended.get() + 1);
+                    if ended.get() > 4 {
+                        return Sample::new();
+                    }
+                }
+                Sample {
+                    rss,
+                    ..gap(Gap::NewProcess)
+                }
+            },
+            || CensusFigures {
+                limit: limit(seen.get()),
+                ..NO_LIMIT
+            },
+            Some(&mut |_| lost = true),
+            || {
+                // Only a complete, empty count releases the reservation.
+                assert_eq!(ended.get(), 5);
+                true
+            },
+        );
+        (result.map(|(out, _)| out), seen.get(), lost)
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_tree_that_always_churns_passes_after_more_than_eight_incomplete_counts() {
+        let counts = MAX_INCOMPLETE + 2;
+        let (out, seen, lost) = churn(1, counts, |_| Some(Duration::from_secs(3600)));
+        let out = out.unwrap();
+        assert_eq!(out.status, 0);
+        assert!(!out.limit_reached() && !out.stopped && !lost);
+        assert!(seen > counts);
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_tree_that_always_churns_is_stopped_over_its_cap() {
+        let (out, _, lost) = churn(2 << 30, usize::MAX, |_| None);
+        let out = out.unwrap();
+        assert!(out.memory_limit && !lost);
+        assert_ne!(out.status, 0);
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn no_complete_count_for_the_limit_stops_the_step() {
+        // The limit is read again at each count, so a change reaches a running step.
+        let changed = MAX_INCOMPLETE + 2;
+        let (out, seen, lost) = churn(1, usize::MAX, |seen| {
+            (seen >= changed).then_some(Duration::ZERO)
+        });
+        let error = out.unwrap_err();
+        assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+        assert!(lost && seen > changed);
     }
 
     #[test]
@@ -875,30 +1015,126 @@ mod tests {
         assert_eq!(attempts, MAX_INCOMPLETE);
     }
 
-    #[test]
-    fn only_consecutive_gaps_abort_a_running_profile() {
-        let mut census = IncompleteCensus::default();
-        let missing = Sample {
-            gap: Some(Gap::Unpinned),
+    const NO_LIMIT: CensusFigures = CensusFigures {
+        limit: None,
+        retries: 8,
+    };
+
+    fn gap(gap: Gap) -> Sample {
+        Sample {
+            gap: Some(gap),
             ..Sample::new()
+        }
+    }
+
+    #[test]
+    fn a_running_step_outlasts_gaps_until_none_was_complete_for_the_limit() {
+        let mut census = IncompleteCensus::default();
+        let limit = Some(Duration::from_secs(60));
+        let mut see = |sample: &Sample, at: u64, limit| {
+            let at = Duration::from_secs(at);
+            let figures = CensusFigures { limit, retries: 0 };
+            let lost = census.observe(sample, false, true, false, at, figures);
+            lost.unwrap()
         };
-        for _ in 1..MAX_INCOMPLETE {
-            assert!(census.observe(&missing, false, true).unwrap().is_none());
+        let missing = gap(Gap::Unpinned);
+        for at in 1..60 {
+            assert!(see(&missing, at, limit).is_none());
         }
-        assert!(
-            census
-                .observe(&Sample::new(), false, true)
-                .unwrap()
-                .is_none()
-        );
-        for _ in 1..MAX_INCOMPLETE {
-            assert!(census.observe(&missing, false, true).unwrap().is_none());
+        // One complete count starts the time again.
+        assert!(see(&Sample::new(), 60, limit).is_none());
+        for at in 61..120 {
+            assert!(see(&missing, at, limit).is_none());
         }
+        // The limit in force at each count applies; none never stops the step.
+        assert!(see(&missing, 100_000, None).is_none());
         let mut leader = Sample::new();
         leader.add_rss(None, Gap::LeaderRss);
-        let error = census.observe(&leader, false, true).unwrap().unwrap();
-        assert!(error.to_string().contains("Unpinned"));
-        assert!(error.to_string().contains("LeaderRss"));
+        let error = see(&leader, 100_001, limit).unwrap();
+        // Bounded, however long the gap was.
+        assert_eq!(error.gaps.len(), MAX_INCOMPLETE);
+        let text = error.to_string();
+        assert!(text.starts_with("incomplete step process or RSS census for 60 s ("));
+        assert!(text.contains("Unpinned") && text.contains("LeaderRss"));
+    }
+
+    /// r18 on #3198: the time ran from the first gap, so gaps just after a complete
+    /// count and one past the limit left the step running.
+    #[test]
+    fn the_limit_runs_from_the_step_start_or_the_latest_complete_count() {
+        let figures = CensusFigures {
+            limit: Some(Duration::from_secs(1)),
+            retries: 8,
+        };
+        let missing = gap(Gap::Unpinned);
+        for start in [None, Some(0), Some(5000)] {
+            let mut census = IncompleteCensus::default();
+            let mut see = |sample: &Sample, ms| {
+                let at = Duration::from_millis(ms);
+                let lost = census.observe(sample, false, true, false, at, figures);
+                lost.unwrap().is_some()
+            };
+            if let Some(ms) = start {
+                assert!(!see(&Sample::new(), ms));
+            }
+            let start = start.unwrap_or(0);
+            for ms in (500..=850).step_by(50) {
+                assert!(!see(&missing, start + ms));
+            }
+            assert!(!see(&missing, start + 999));
+            assert!(see(&missing, start + 1350));
+        }
+    }
+
+    #[test]
+    fn only_the_configured_number_of_incomplete_counts_is_repeated_at_once() {
+        let mut census = IncompleteCensus::default();
+        let missing = gap(Gap::Unpinned);
+        let with = |retries| CensusFigures {
+            limit: None,
+            retries,
+        };
+        let mut see = |sample: &Sample, retries| {
+            let figures = with(retries);
+            let lost = census.observe(sample, false, true, false, Duration::ZERO, figures);
+            assert!(lost.unwrap().is_none());
+            census.repeat(figures)
+        };
+        assert!(!see(&Sample::new(), 2));
+        assert_eq!([2; 3].map(|n| see(&missing, n)), [true, true, false]);
+        // A changed figure applies to the gaps that are already counted.
+        assert!(see(&missing, 4));
+        assert!(!see(&missing, 0));
+        assert!(!see(&Sample::new(), 2));
+        assert!(see(&missing, 2));
+    }
+
+    #[test]
+    fn a_stop_or_an_exited_leader_loses_the_census_after_eight_gaps_of_its_own() {
+        let missing = gap(Gap::Unpinned);
+        for leader_live in [true, false] {
+            let mut census = IncompleteCensus::default();
+            let mut see = |stopping| {
+                census
+                    .observe(
+                        &missing,
+                        false,
+                        leader_live,
+                        stopping,
+                        Duration::ZERO,
+                        NO_LIMIT,
+                    )
+                    .unwrap()
+            };
+            for _ in 0..100 {
+                assert!(see(false).is_none());
+            }
+            // Neither the gaps before the stop nor the running step's limit count.
+            for _ in 1..MAX_INCOMPLETE {
+                assert!(see(true).is_none());
+            }
+            assert!(see(true).is_some());
+        }
     }
 
     #[test]
@@ -915,24 +1151,17 @@ mod tests {
 
     #[test]
     fn a_known_survivor_outlasts_kill_even_during_a_census_gap() {
-        let missing = Sample {
-            gap: Some(Gap::EnumerationOrFiles(io::ErrorKind::NotFound)),
-            ..Sample::new()
-        };
+        let missing = gap(Gap::EnumerationOrFiles(io::ErrorKind::NotFound));
         let mut census = IncompleteCensus::default();
-        assert!(
-            census
-                .observe(&missing, true, true)
-                .unwrap_err()
-                .to_string()
-                .contains("after KILL")
-        );
+        let mut see = |leader_live| {
+            census.observe(&missing, true, leader_live, true, Duration::ZERO, NO_LIMIT)
+        };
+        assert!(see(true).unwrap_err().to_string().contains("after KILL"));
         for _ in 1..MAX_INCOMPLETE {
-            assert!(census.observe(&missing, true, false).unwrap().is_none());
+            assert!(see(false).unwrap().is_none());
         }
-        let hard = census.observe(&missing, true, true).unwrap_err();
-        assert!(hard.to_string().contains("after KILL"));
-        let lost = census.observe(&missing, true, false).unwrap().unwrap();
+        assert!(see(true).unwrap_err().to_string().contains("after KILL"));
+        let lost = see(false).unwrap().unwrap();
         assert_eq!(lost.sweep_error(), Some(io::ErrorKind::NotFound));
     }
 

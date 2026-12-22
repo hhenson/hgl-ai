@@ -1,7 +1,7 @@
 //! Interleave changes after the fenced save and before receiver acceptance.
 use super::*;
 
-async fn ready(hub: &MemoryHub, r: &Rig) -> Result<(Journal, Peers)> {
+pub(super) async fn ready(hub: &MemoryHub, r: &Rig) -> Result<(Journal, Peers)> {
     let (msg, _, peers) = dispatch_inputs(r, hub).await?;
     hub.connect("rules")
         .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
@@ -12,6 +12,8 @@ async fn ready(hub: &MemoryHub, r: &Rig) -> Result<(Journal, Peers)> {
     Ok((journal, peers))
 }
 
+const NO_RECEIVER: &str = "the forge has no receiver that checks a landing";
+
 async fn missed(journal: &mut Journal, r: &Rig) -> Result<()> {
     assert!(journal.record().is_some());
     assert!(journal.queue().asks()[0].under_way);
@@ -21,16 +23,6 @@ async fn missed(journal: &mut Journal, r: &Rig) -> Result<()> {
     assert!(!journal.queue().asks()[0].under_way);
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     Ok(())
-}
-
-#[tokio::test]
-async fn head_moves_after_the_last_read_before_receiver_acceptance() -> Result<()> {
-    change_head_at_acceptance(Change::MovePull).await
-}
-
-#[tokio::test]
-async fn head_deleted_after_the_last_read_before_receiver_acceptance() -> Result<()> {
-    change_head_at_acceptance(Change::DeletePull).await
 }
 
 #[tokio::test]
@@ -63,8 +55,8 @@ async fn another_pr_with_the_same_source_cannot_use_the_binding() -> Result<()> 
         .remote
         .stage(35, &r.staged.main, &r.staged.head, Time::UNIX_EPOCH)
         .await?;
-    let err = r.remote.push_ref_fenced(&other, &r.mark).await.unwrap_err();
-    assert!(err.to_string().contains("wrong receiver"), "{err}");
+    let err = r.push(&r.remote, &other, &r.mark).await.unwrap_err();
+    assert!(err.to_string().contains("another visit"), "{err}");
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
     Ok(())
@@ -72,8 +64,6 @@ async fn another_pr_with_the_same_source_cannot_use_the_binding() -> Result<()> 
 
 #[derive(Clone, Copy)]
 enum Change {
-    MovePull,
-    DeletePull,
     MoveSource,
     DeleteSource,
     Return,
@@ -86,22 +76,14 @@ async fn change_head_at_acceptance(change: Change) -> Result<()> {
     let (mut journal, peers) = ready(&hub, &r).await?;
     let other = commit(&r.primary, &[&r.staged.head], "next").await?;
     let pull = "refs/pull/34/head";
-    let source = Remotes::TEST_SOURCE;
-    let guard = Remotes::TEST_VISIT;
+    let source = SOURCE;
+    let guard = VISIT;
     let head = &r.staged.head;
     let visit = &r.visit;
     let third;
     // Isolate each comparison. In the return case the fixture changes
     // the source and its visit together twice, with no new EVT delivery.
     let (writes, expected) = match change {
-        Change::MovePull => (
-            vec![format!("update {pull} {other} {head}")],
-            [Some(&other), Some(head), Some(visit)],
-        ),
-        Change::DeletePull => (
-            vec![format!("delete {pull} {head}")],
-            [None, Some(head), Some(visit)],
-        ),
         Change::MoveSource => (
             vec![format!("update {source} {other} {head}")],
             [Some(head), Some(&other), Some(visit)],
@@ -127,12 +109,11 @@ async fn change_head_at_acceptance(change: Change) -> Result<()> {
         }
     };
     let calls = std::cell::Cell::new(0);
-    let written = std::cell::Cell::new(false);
     let position = async || {
         calls.set(calls.get() + 1);
-        // At the final fence the merge objects have already arrived. Only
-        // the receiver can observe a concurrent move from this point.
-        if r.primary.commit_exists(&r.staged.merge).await? && !written.replace(true) {
+        // The third is the lander's last look. Only the receiver can see a
+        // move from here on.
+        if calls.get() == 3 {
             for write in &writes {
                 r.primary
                     .run_checked(
@@ -146,7 +127,7 @@ async fn change_head_at_acceptance(change: Change) -> Result<()> {
         Ok(9)
     };
     let err = journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
@@ -155,7 +136,7 @@ async fn change_head_at_acceptance(change: Change) -> Result<()> {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("update-ref failed"), "{err}");
+    assert!(err.to_string().contains("the source branch"), "{err}");
     assert_eq!(calls.get(), 3);
     for (name, value) in [pull, source, guard].into_iter().zip(expected) {
         assert_eq!(
@@ -175,7 +156,7 @@ async fn change_head_at_acceptance(change: Change) -> Result<()> {
 }
 
 #[tokio::test]
-async fn ordinary_git_endpoint_has_no_atomic_head_verifier() -> Result<()> {
+async fn a_forge_without_a_receiver_takes_no_mark_and_no_landing() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let r = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &r).await?;
@@ -183,22 +164,20 @@ async fn ordinary_git_endpoint_has_no_atomic_head_verifier() -> Result<()> {
     let staged = remote
         .stage(34, &r.staged.main, &r.staged.head, Time::UNIX_EPOCH)
         .await?;
-    let err = remote.push_ref_fenced(&staged, &r.mark).await.unwrap_err();
-    assert!(
-        err.to_string().contains("atomic PR head verification"),
-        "{err}"
-    );
+    std::fs::remove_file(r.primary.path().join("hooks/pre-receive"))?;
+    let err = remote.advance_mark().await.unwrap_err();
+    assert!(err.to_string().contains(NO_RECEIVER), "{err}");
     let before = journal.queue().document();
     let err = journal
-        .dispatch(&remote, staged, r.mark.clone(), &peers.gate(), async || {
+        .attempt(&remote, staged, r.mark.clone(), &peers.gate(), async || {
             Ok(9)
         })
         .await
         .unwrap_err();
-    assert!(
-        err.to_string().contains("atomic PR head verification"),
-        "{err}"
-    );
+    assert!(err.to_string().contains(NO_RECEIVER), "{err}");
+    // The questions that it took are gone again.
+    let refs = ["for-each-ref", "refs/lander/probe"];
+    assert_eq!(r.primary.run_checked(&refs, None, None).await?, "");
     assert_eq!(journal.queue().document(), before);
     assert!(journal.record().is_none());
     assert!(hub.connect("lander").doc_get(KEY).await?.unwrap().value["attempt"].is_null());
@@ -262,7 +241,7 @@ async fn changes_during_the_post_save_rules_read_block_acceptance_without_an_eve
         };
         let gate = peers.gate();
         let dispatch =
-            journal.dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
+            journal.attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
         let replace = async {
             // The gate has already compared the work revisions. Stop the
             // producer after its first replacement write, before any EVT.
@@ -373,7 +352,7 @@ async fn writes_during_the_final_pass_block_acceptance_with_both_refs_unchanged(
         };
         let gate = peers.gate();
         let dispatch =
-            journal.dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
+            journal.attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
         let interleave = async {
             let gates = rx.await.unwrap();
             let (held, passed) = gates.split_last().unwrap();
@@ -382,7 +361,6 @@ async fn writes_during_the_final_pass_block_acceptance_with_both_refs_unchanged(
                 g.open();
             }
             held.reached().await;
-            assert!(r.primary.commit_exists(&r.staged.merge).await.unwrap());
             write_late(&hub, &peers, write).await;
             held.open();
         };
@@ -432,13 +410,12 @@ async fn writes_during_the_last_tail_read_block_acceptance_without_an_event() ->
         let position = async || {
             calls.set(calls.get() + 1);
             if calls.get() == 3 {
-                assert!(r.primary.commit_exists(&r.staged.merge).await?);
                 write_late(&hub, &peers, write).await;
             }
             Ok(tail)
         };
         let err = journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -482,13 +459,12 @@ async fn a_final_tail_read_that_outlives_the_lease_cannot_submit() -> Result<()>
     let position = async || {
         calls.set(calls.get() + 1);
         if calls.get() == 3 {
-            assert!(r.primary.commit_exists(&r.staged.merge).await?);
             clock.advance(TTL);
         }
         Ok(peers.events.len() as u64)
     };
     let err = journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
@@ -546,7 +522,7 @@ async fn unchanged_settings_that_arrive_after_expiry_cannot_submit() -> Result<(
         Ok(peers.events.len() as u64)
     };
     let result = journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
@@ -626,7 +602,7 @@ async fn scan_race(replace: bool) -> Result<()> {
         Ok(last_event(&hub))
     };
     let gate = peers.gate();
-    let dispatch = journal.dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
+    let dispatch = journal.attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
     let interrupt = async {
         let (held, rev) = rx.await.unwrap();
         held.reached().await;
@@ -750,7 +726,7 @@ async fn returning_to_the_same_head_requires_new_originals_but_allows_restatemen
     }
     let check = async |journal: &mut Journal, peers: &Peers, why: &str| {
         let err = journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -806,7 +782,7 @@ async fn returning_to_the_same_head_requires_new_originals_but_allows_restatemen
     copy(&mut peers, 12); // Same push comparison again, not a further visit.
     peers.events.reverse();
     journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),

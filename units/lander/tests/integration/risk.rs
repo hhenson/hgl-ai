@@ -95,7 +95,7 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
         peers.adaptor.on_reply(reply);
         peers.adaptor.on_result(result);
         let sent = journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -106,6 +106,62 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
         assert_eq!(sent.unwrap_err().to_string(), why);
         assert!(journal.record().is_none(), "{why}");
         assert_eq!(peers.adaptor.asked(), 1, "{why}");
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
+/// The refresh names one more closing issue than the receiver was asked about.
+/// Events of another owner's issue with its name and number were read.
+#[tokio::test]
+async fn a_closing_issue_that_the_receiver_was_not_asked_about_starts_no_attempt() -> Result<()> {
+    let r = Rig::new().await?;
+    let known = [("demo".to_owned(), 77)].into();
+    for (issues, why) in [
+        (
+            vec![12],
+            Some("the forge's receiver was not asked about issue #77"),
+        ),
+        (vec![12, 77], None),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, mut peers) = queued(&hub, &r).await?;
+        peers.asked.issues = issues;
+        peers
+            .adaptor
+            .on_result(|doc| closes(doc, subject("acme/demo", 77, &[])));
+        let mut gate = peers.gate();
+        gate.issues = &known;
+        let position = async || Ok(9);
+        let sent = journal
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .await;
+        let Some(why) = why else {
+            sent?;
+            continue;
+        };
+        assert_eq!(sent.unwrap_err().to_string(), why);
+        assert!(journal.record().is_none());
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
+/// The hub does not say when the stream of a bound place was made.
+#[tokio::test]
+async fn a_bound_place_without_an_answer_starts_no_attempt() -> Result<()> {
+    let r = Rig::new().await?;
+    for stream in ["EVT", "KV_doc_rules", "KV_doc_owner", "KV_doc_forge"] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, peers) = queued(&hub, &r).await?;
+        hub.cut(&format!("stream:{stream}"), 0);
+        let gate = peers.gate();
+        let position = async || Ok(9);
+        let sent = journal
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .await;
+        assert!(sent.is_err(), "{stream}");
+        assert!(journal.record().is_none(), "{stream}");
         unmoved(&r).await?;
     }
     Ok(())
@@ -133,7 +189,7 @@ async fn a_question_on_the_first_name_of_a_moved_closing_issue_holds() -> Result
         gate.issues = &moved;
         let position = async || Ok(9);
         let sent = journal
-            .dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
             .await;
         if held {
             let why = sent.unwrap_err().to_string();
@@ -160,7 +216,7 @@ async fn evidence_read_after_events_of_other_work_still_lands() -> Result<()> {
     let gate = peers.gate();
     let position = async || Ok(9);
     journal
-        .dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+        .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
         .await?;
     let landed = journal.record().unwrap().staged.merge.clone();
     assert_eq!(r.primary.resolve_commit(MAIN).await?, landed);
@@ -183,7 +239,7 @@ async fn a_document_written_again_before_the_push_blocks_it() -> Result<()> {
             Ok(9)
         };
         let sent = journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -250,6 +306,8 @@ async fn an_edit_delivered_during_the_last_read_stops_the_push() -> Result<()> {
         done = act => done?,
         ended = lander.work() => panic!("{ended:?}"),
     }
+    // The lander stopped it, not the receiver.
+    assert!(attempts(&fleet.rig.primary).is_empty());
     assert!(stated(&hub, LANDED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     running.stop().await?;
@@ -343,6 +401,37 @@ async fn an_event_at_the_tail_stops_the_push_and_takes_ready_back() -> Result<()
     }
     assert!(stated(&hub, LANDED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    Ok(())
+}
+
+/// An event delivered while the mark commit is written, after every read.
+#[tokio::test]
+async fn news_delivered_while_the_mark_is_written_stops_the_push() -> Result<()> {
+    let r = Rig::new().await?;
+    let (hub, _) = MemoryHub::scripted();
+    let (mut journal, peers) = queued(&hub, &r).await?;
+    // Whether the workspace holds the mark commit of a landing.
+    let written = || {
+        let all = ["cat-file", "--batch-all-objects", "--batch"];
+        let mut git = std::process::Command::new("git");
+        let git = git.arg("--git-dir").arg(r.remote.ws.path()).args(all);
+        let objects = git.output().unwrap();
+        assert!(objects.status.success());
+        String::from_utf8_lossy(&objects.stdout).contains("\"land\":{")
+    };
+    let mut gate = peers.gate();
+    gate.news = &written;
+    let position = async || Ok(9);
+    let sent = journal
+        .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+        .await;
+    let why = sent.unwrap_err().to_string();
+    assert_eq!(why, "news of the change during the last checks");
+    assert!(attempts(&r.primary).is_empty());
+    unmoved(&r).await?;
+    // Nothing was pushed, so it does not count as an attempt.
+    journal.recover(&r.remote).await?;
+    assert!(journal.counted().is_empty());
     Ok(())
 }
 
@@ -661,7 +750,7 @@ async fn the_wait_for_the_forge_ends_with_the_lease() -> Result<()> {
     let mut gate = peers.gate();
     gate.risk_wait = TTL * 100;
     let position = async || Ok(9);
-    let sent = journal.dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
+    let sent = journal.attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
     let expire = async {
         hub.until(|hub| !stated(hub, "req.forge.refresh-risk").is_empty())
             .await;

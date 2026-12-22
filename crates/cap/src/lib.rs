@@ -1121,11 +1121,13 @@ impl CapChild {
 
     /// Reap just this step, including the children it waited for. The
     /// daemon-wide RUSAGE_CHILDREN would count concurrently reaped peers.
+    /// `figures` are for a running step and are read again at each census.
     /// On lost visibility, pause admission and keep supervising until empty.
     /// Retry retirement after reaping until the caller removes the record.
     #[cfg(target_os = "macos")]
     pub fn wait_profile(
         self,
+        figures: impl FnMut() -> procs::macos::CensusFigures,
         mut pause: impl FnMut(&procs::macos::IncompleteCensus),
         retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
@@ -1134,6 +1136,7 @@ impl CapChild {
         self.supervise_profile(
             |now| time.is_some_and(|t| now - started >= t),
             procs::macos::StepTree::sample,
+            figures,
             Some(&mut pause),
             retire,
         )
@@ -1144,6 +1147,7 @@ impl CapChild {
         mut self,
         mut expired: impl FnMut(Instant) -> bool,
         mut sweep: impl FnMut(&procs::macos::StepTree, u32) -> procs::macos::Sample,
+        mut figures: impl FnMut() -> procs::macos::CensusFigures,
         mut pause: Option<&mut dyn FnMut(&procs::macos::IncompleteCensus)>,
         mut retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
@@ -1204,9 +1208,14 @@ impl CapChild {
             if sample.rss > 0 {
                 out.peak_bytes = out.peak_bytes.max(Some(sample.rss));
             }
-            let overdue = kill.overdue(self.started.elapsed());
+            let elapsed = self.started.elapsed();
+            let overdue = kill.overdue(elapsed);
             let cleaning_up = lost.is_some();
-            if let Some(gap) = census.observe(&sample, overdue, !exited)? {
+            let stopping = exited || term.is_some();
+            let figures = figures();
+            if let Some(gap) =
+                census.observe(&sample, overdue, !exited, stopping, elapsed, figures)?
+            {
                 let Some(pause) = &mut pause else {
                     // Startup probes have no job or reservation to retain.
                     return Err(io::Error::other(gap));
@@ -1218,13 +1227,12 @@ impl CapChild {
                 // and the outgoing builder no longer has a heartbeat.
                 pause(lost.as_ref().expect("observed census loss"));
             }
-            if sample.complete() {
-                next = now + SAMPLE;
+            // Retry a fork/exit race on the next poll, as often as the figures say.
+            next = if census.repeat(figures) {
+                now
             } else {
-                // Retry a fork/exit race on the next poll. Never keep
-                // running indefinitely on a lower bound.
-                next = now;
-            }
+                now + SAMPLE
+            };
             let now = Instant::now();
             // A cleanup delay cannot create a new timeout or erase a
             // limit already observed while the step was running.
@@ -1369,7 +1377,17 @@ impl CapChild {
         #[cfg(target_os = "macos")]
         if self.step_tree.is_some() {
             return self
-                .supervise_profile(expired, procs::macos::StepTree::sample, None, || true)
+                // Only a startup probe: its leader exits as soon as its input closes.
+                .supervise_profile(
+                    expired,
+                    procs::macos::StepTree::sample,
+                    || procs::macos::CensusFigures {
+                        limit: None,
+                        retries: u32::MAX,
+                    },
+                    None,
+                    || true,
+                )
                 .map(|(out, _)| out);
         }
         let me = self.child.id();

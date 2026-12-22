@@ -2,11 +2,13 @@
 //! peers supply scope, recipes and the current EVT position.
 use super::{GateUnit, LandAsk, Remotes, Staged};
 use crate::{
+    attempt::{Bound, Evidence, digest},
     builds::{DispatchPass, Want},
     evidence::{
         Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
     },
     git::full_head,
+    history,
     review_facts::MainFact,
     review_judge::{Judgement, judge},
     review_policy::PolicyDoc,
@@ -15,7 +17,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use futures::future::LocalBoxFuture;
-use hgl_ai_kit::{Hub, Message};
+use hgl_ai_kit::{
+    Hub, Message,
+    hub::{Revision, StreamState},
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,7 +35,30 @@ pub struct Work {
     pub packed: BTreeMap<String, String>,
 }
 
+/// What the forge's receiver said of the pull request, asked before the
+/// evidence was read. A change after that refuses the attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub receiver: String,
+    pub visit: String,
+    pub facts: String,
+    /// The issues that the question named.
+    pub issues: Vec<u64>,
+    /// Evidence for this visit is stored after this EVT place.
+    pub after: u64,
+}
+
+/// A bound place as the hub gave it, before what it holds was read.
+pub(super) struct Before {
+    at: StreamState,
+    /// Of a single document. A set and an event have none.
+    revision: Option<Revision>,
+    event: bool,
+}
+
 pub struct Gate<'a> {
+    /// `Err`: why the forge cannot check a landing.
+    pub asked: Result<&'a Asked, &'a str>,
     pub events: &'a [Message],
     /// Every other EVT place through the last one read.
     pub passed: &'a Passed,
@@ -87,6 +115,59 @@ fn require_unfrozen(rules: &PolicyDoc, repo: &str, now: hgl_ai_kit::Time) -> Res
 }
 
 impl Decision {
+    /// Each place that the decision rests on. Ask before reading them for
+    /// the check whose result is pushed: a stream made again after this has
+    /// another time, and the receiver refuses.
+    pub(super) async fn before(&self, hub: &dyn Hub) -> Result<Vec<Before>> {
+        let mut before = Vec::new();
+        for kind in history::kinds() {
+            before.push(Before {
+                at: hub.stream_state(kind).await?,
+                revision: None,
+                event: true,
+            });
+        }
+        let rules = self.review.revision.context("no rules revision")?;
+        let mut documents = BTreeMap::from([(PolicyDoc::RULES, Revision(rules))]);
+        for pass in &self.passes {
+            documents.extend(pass.records.iter().map(|(key, r)| (key.as_str(), *r)));
+        }
+        documents.insert(&self.risk.key, self.risk.revision);
+        for (key, revision) in documents {
+            before.push(Before {
+                at: hub.stream_state(key).await?,
+                revision: Some(revision),
+                event: false,
+            });
+        }
+        before.push(Before {
+            at: hub.stream_state(&format!("{PREFIX}>")).await?,
+            revision: None,
+            event: false,
+        });
+        Ok(before)
+    }
+
+    /// The evidence of the attempt. `read`: how far EVT was read.
+    pub(super) fn evidence(&self, asked: &Asked, before: Vec<Before>, read: u64) -> Evidence {
+        let hub = before.into_iter().map(|b| Bound {
+            after: match b.revision {
+                Some(revision) => revision.0,
+                None if b.event => read,
+                None => b.at.last,
+            },
+            stream: b.at.stream,
+            subject: b.at.subject,
+            created: b.at.created,
+        });
+        Evidence {
+            issues: asked.issues.clone(),
+            facts: asked.facts.clone(),
+            hub: hub.collect(),
+            settings: digest(self.settings.as_bytes()),
+        }
+    }
+
     async fn verify_work(&self, hub: &dyn Hub) -> Result<()> {
         for pass in &self.passes {
             for (key, revision) in &pass.records {
@@ -130,10 +211,9 @@ impl Decision {
     /// The second collect, after the lease refresh and the EVT tail read.
     /// Each revision is per document and only rises, so if this pass reads
     /// every revision [Self::before_acceptance] compared, all of them held
-    /// at the tail read, the fixture's evidence snapshot. A write during any
-    /// earlier read is seen here. A later write can still precede the Git
-    /// commit; only a receiver that serializes it with the commit can fence
-    /// it (#2962).
+    /// at the tail read. A write during any earlier read is seen here. The
+    /// receiver refuses the push for a later one, by the places that the
+    /// attempt binds (#2962).
     pub(super) async fn unchanged(&self, hub: &dyn Hub) -> Result<()> {
         self.questions.verify(hub).await?;
         ensure!(
@@ -289,7 +369,7 @@ impl Gate<'_> {
         let (Some(seen), Some((settings, file))) = (seen, settings) else {
             return (st, None);
         };
-        let after = seen.after;
+        let after = seen.after.max(self.asked.map_or(0, |a| a.after));
         let read = risk::Read {
             events: self.events,
             issues: self.issues,
@@ -384,7 +464,10 @@ impl Gate<'_> {
         if !same {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
-        st.take(6, remote.receiver(ask.pr).map(drop));
+        let asked = self.asked.map_err(|why| anyhow::anyhow!("{why}"));
+        if let (Some(asked), Some((risk, _))) = (st.take(6, asked), &risk) {
+            st.take(6, risk.covered(&asked.issues));
+        }
         let (
             Some(facts),
             Some(review),
@@ -574,7 +657,7 @@ pub(crate) fn current_visit(event: &Message, originals: &[&Message], after: u64)
 const PREFIX: &str = "doc.owner.thread.";
 
 #[derive(Debug, PartialEq, Eq)]
-struct Questions(BTreeMap<String, hgl_ai_kit::hub::Revision>);
+struct Questions(BTreeMap<String, Revision>);
 
 impl Questions {
     async fn verify(&self, hub: &dyn Hub) -> Result<()> {

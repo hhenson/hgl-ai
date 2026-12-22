@@ -18,6 +18,41 @@ use hgl_ai_lander::{
     landing::{MAIN, MARK, Remotes, Staged},
 };
 
+/// The source branch of pull request 34, and the ref that counts its moves.
+const SOURCE: &str = "refs/heads/author";
+const VISIT: &str = "refs/test/visit";
+const FACTS: &str = "facts";
+
+/// Make `ws` a forge with the played receiver. Its identity is beside the
+/// hook, so no copy of the refs has it.
+async fn receive(ws: &GitWorkspace) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let hooks = ws.path().join("hooks");
+    std::fs::create_dir_all(&hooks)?;
+    let id = hgl_ai_kit::hub::new_id();
+    std::fs::write(hooks.join("id"), &id)?;
+    std::fs::write(hooks.join(FACTS), "f".repeat(64))?;
+    let hook = hooks.join("pre-receive");
+    std::fs::write(&hook, include_str!("integration/receiver.sh"))?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    let options = ["config", "receive.advertisePushOptions", "true"];
+    ws.run_checked(&options, None, None).await?;
+    Ok(id)
+}
+
+/// The visit as the played receiver states it.
+fn visit_of(commit: &str, pr: u64) -> String {
+    format!("{commit}{pr:024}")
+}
+
+/// Every landing that reached the played receiver, as it was stated.
+fn attempts(ws: &GitWorkspace) -> Vec<Value> {
+    let text = std::fs::read_to_string(ws.path().join("hooks/attempts")).unwrap_or_default();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
 struct Rig {
     primary: Arc<GitWorkspace>,
     _mirror: GitWorkspace,
@@ -25,6 +60,7 @@ struct Rig {
     staged: Staged,
     mark: String,
     visit: String,
+    receiver: String,
 }
 
 async fn commit(ws: &GitWorkspace, parents: &[&str], name: &str) -> Result<String> {
@@ -62,15 +98,15 @@ impl Rig {
         let endpoint =
             |ws: &GitWorkspace| GitEndpoint::unauthenticated(ws.path().to_str().unwrap());
         let visit = commit(&primary, &[], "visit-1").await?;
-        let remote =
-            Remotes::simulated(primary.clone(), endpoint(&mirror), 34, visit.clone()).await?;
+        let remote = Remotes::new(endpoint(&primary), endpoint(&mirror)).await?;
+        let receiver = receive(&primary).await?;
         let main = commit(&primary, &[], "base").await?;
         let head = commit(&primary, &[&main], "change").await?;
         primary
-            .run_checked(&["update-ref", Remotes::TEST_SOURCE, &head], None, None)
+            .run_checked(&["update-ref", SOURCE, &head], None, None)
             .await?;
         primary
-            .run_checked(&["update-ref", Remotes::TEST_VISIT, &visit], None, None)
+            .run_checked(&["update-ref", VISIT, &visit], None, None)
             .await?;
         primary
             .run_checked(&["update-ref", MAIN, &main], None, None)
@@ -87,17 +123,61 @@ impl Rig {
             staged,
             mark,
             visit,
+            receiver,
         })
     }
     async fn restart(&self) -> Result<Remotes> {
-        Remotes::simulated(
-            self.primary.clone(),
-            self.remote.mirror.clone(),
-            34,
-            self.visit.clone(),
-        )
-        .await
+        Remotes::new(self.remote.forge.clone(), self.remote.mirror.clone()).await
     }
+
+    fn asked(&self) -> Asked {
+        Asked {
+            receiver: self.receiver.clone(),
+            visit: visit_of(&self.visit, 34),
+            facts: "f".repeat(64),
+            issues: vec![12],
+            after: 0,
+        }
+    }
+
+    /// The push of an attempt that binds one place, without the journal.
+    async fn push(&self, remote: &Remotes, staged: &Staged, mark: &str) -> Result<String> {
+        push(remote, staged, mark, &self.receiver, &self.visit).await
+    }
+}
+
+async fn push(
+    remote: &Remotes,
+    staged: &Staged,
+    mark: &str,
+    receiver: &str,
+    visit: &str,
+) -> Result<String> {
+    let bound = Bound {
+        stream: "EVT".into(),
+        subject: "evt.forge.pr".into(),
+        after: 9,
+        created: Time::UNIX_EPOCH,
+    };
+    let land = Land {
+        pr: staged.pr,
+        base: staged.main.clone(),
+        head: staged.head.clone(),
+        visit: visit_of(visit, 34),
+        by: By::Rules,
+        evidence: Evidence {
+            issues: vec![],
+            facts: "f".repeat(64),
+            hub: vec![bound],
+            settings: "0".repeat(64),
+        },
+    };
+    remote.ready(staged, mark).await?;
+    let attempt = Attempt::new(receiver, &hgl_ai_kit::hub::new_id(), Some(land));
+    let next = remote.mark(mark, &attempt).await?;
+    let pushed = remote.land(staged, mark, &next).await?;
+    anyhow::ensure!(pushed.taken, "{}", pushed.output);
+    Ok(next)
 }
 
 #[tokio::test]
@@ -106,7 +186,7 @@ async fn lost_reply_after_atomic_move_finishes_the_identical_merge() -> Result<(
     let m = &r.staged.merge;
     assert_eq!(r._mirror.resolve_commit("refs/landing/34").await?, *m);
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
-    let next = r.remote.push_ref_fenced(&r.staged, &r.mark).await?;
+    let next = r.push(&r.remote, &r.staged, &r.mark).await?;
     assert_ne!(next, r.mark);
     assert_eq!(r.primary.resolve_commit(MAIN).await?, *m);
     assert_eq!(r.primary.resolve_commit(MARK).await?, next);
@@ -118,7 +198,7 @@ async fn lost_reply_after_atomic_move_finishes_the_identical_merge() -> Result<(
     let (mark, landed) = r
         .restart()
         .await?
-        .resume(&r.staged, &r.mark, r.primary.repository_id())
+        .resume(&r.staged, &r.mark, &r.receiver)
         .await?;
     assert!(landed);
     assert_ne!(mark, next);
@@ -126,7 +206,7 @@ async fn lost_reply_after_atomic_move_finishes_the_identical_merge() -> Result<(
     assert!(
         r.restart()
             .await?
-            .resume(&r.staged, &r.mark, r.primary.repository_id())
+            .resume(&r.staged, &r.mark, &r.receiver)
             .await?
             .1
     );
@@ -138,11 +218,9 @@ async fn lost_reply_after_atomic_move_finishes_the_identical_merge() -> Result<(
 async fn lost_push_fenced_before_read_rejects_the_late_move_whole() -> Result<()> {
     let r = Rig::new().await?;
     let restart = r.restart().await?;
-    let (new, landed) = restart
-        .resume(&r.staged, &r.mark, r.primary.repository_id())
-        .await?;
+    let (new, landed) = restart.resume(&r.staged, &r.mark, &r.receiver).await?;
     assert!(!landed);
-    assert!(r.remote.push_ref_fenced(&r.staged, &r.mark).await.is_err());
+    assert!(r.push(&r.remote, &r.staged, &r.mark).await.is_err());
     assert_eq!(r.primary.resolve_commit(MARK).await?, new);
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     let again = restart
@@ -160,18 +238,18 @@ async fn recovery_verifies_both_parents_in_order_and_tree_before_mirroring() -> 
     assert!(
         r.restart()
             .await?
-            .resume(&invalid, &r.mark, r.primary.repository_id())
+            .resume(&invalid, &r.mark, &r.receiver)
             .await
             .is_err()
     );
     let mark = r.remote.advance_mark().await?;
-    r.remote.push_ref_fenced(&r.staged, &mark).await?;
+    r.push(&r.remote, &r.staged, &mark).await?;
     let mut wrong = r.staged.clone();
     std::mem::swap(&mut wrong.head, &mut wrong.main);
     assert!(
         r.restart()
             .await?
-            .resume(&wrong, &r.mark, r.primary.repository_id())
+            .resume(&wrong, &r.mark, &r.receiver)
             .await
             .is_err()
     );
@@ -181,7 +259,7 @@ async fn recovery_verifies_both_parents_in_order_and_tree_before_mirroring() -> 
     assert!(
         r.restart()
             .await?
-            .resume(&wrong, &r.mark, r.primary.repository_id())
+            .resume(&wrong, &r.mark, &r.receiver)
             .await
             .is_err()
     );
@@ -189,7 +267,7 @@ async fn recovery_verifies_both_parents_in_order_and_tree_before_mirroring() -> 
     assert!(
         r.restart()
             .await?
-            .resume(&r.staged, &r.mark, r.primary.repository_id())
+            .resume(&r.staged, &r.mark, &r.receiver)
             .await?
             .1
     );
@@ -204,7 +282,7 @@ async fn a_new_base_or_head_blocks_both_updates() -> Result<()> {
         r.primary
             .run_checked(&["update-ref", changed, &other], None, None)
             .await?;
-        assert!(r.remote.push_ref_fenced(&r.staged, &r.mark).await.is_err());
+        assert!(r.push(&r.remote, &r.staged, &r.mark).await.is_err());
         assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
         assert_eq!(
             r.primary.resolve_commit(MAIN).await?,
@@ -220,8 +298,9 @@ async fn a_new_base_or_head_blocks_both_updates() -> Result<()> {
 
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_lander::{
+    attempt::{Attempt, Bound, By, Evidence, Land},
     evidence::{Checked, Target},
-    journal::{Gate, Journal, Work},
+    journal::{Asked, Gate, Journal, Work},
     queue::Withdrawal,
     review_facts::MainFact,
     review_judge::judge,
@@ -235,6 +314,7 @@ use std::sync::Arc;
 struct Peers {
     events: Vec<Message>,
     settings: tempfile::NamedTempFile,
+    asked: Asked,
     work: std::collections::BTreeMap<String, Work>,
     /// What the played adaptor reads: the events of the last gate.
     given: Arc<std::sync::Mutex<Vec<Message>>>,
@@ -247,6 +327,7 @@ impl Peers {
     fn gate(&self) -> Gate<'_> {
         *self.given.lock().unwrap() = self.events.clone();
         Gate {
+            asked: Ok(&self.asked),
             events: &self.events,
             passed: &[],
             settings: self.settings.path(),
@@ -263,9 +344,12 @@ impl Peers {
     }
 }
 async fn dispatch_inputs<'a>(r: &'a Rig, hub: &MemoryHub) -> Result<(Message, Checked<'a>, Peers)> {
-    hub.rights(&toml::from_str(include_str!(
-        "../../../contracts/forge/hub.toml"
-    ))?);
+    for unit in [
+        include_str!("../../../contracts/forge/hub.toml"),
+        include_str!("../../../contracts/owner/hub.toml"),
+    ] {
+        hub.rights(&toml::from_str(unit)?);
+    }
     let forge = Arc::new(hub.connect("forge"));
     gate_inputs(r, &hub.connect("builder"), &hub.connect("tester"), forge).await
 }
@@ -402,6 +486,7 @@ async fn gate_inputs<'a>(
         ask,
         facts,
         Peers {
+            asked: r.asked(),
             given,
             adaptor,
             _playing,
@@ -410,6 +495,33 @@ async fn gate_inputs<'a>(
             work,
         },
     ))
+}
+
+/// A dispatch that read EVT as far as its gate did.
+trait Attempts {
+    async fn attempt(
+        &mut self,
+        remote: &Remotes,
+        staged: Staged,
+        mark: String,
+        gate: &Gate<'_>,
+        current: impl AsyncFn() -> Result<u64>,
+    ) -> Result<()>;
+}
+
+impl Attempts for Journal {
+    async fn attempt(
+        &mut self,
+        remote: &Remotes,
+        staged: Staged,
+        mark: String,
+        gate: &Gate<'_>,
+        current: impl AsyncFn() -> Result<u64>,
+    ) -> Result<()> {
+        let read = gate.events.iter().map(|m| m.place.seq).max().unwrap();
+        self.dispatch(remote, staged, mark, gate, current, || read)
+            .await
+    }
 }
 
 /// The EVT tail. The hub also stores the requests to the forge.
@@ -454,7 +566,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     stale.main = "f".repeat(40);
     assert!(
         journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 stale,
                 r.mark.clone(),
@@ -467,7 +579,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     assert!(journal.record().is_none());
     assert!(!journal.queue().asks()[0].under_way);
     journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
@@ -477,7 +589,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
         .await?;
     assert!(
         journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -577,7 +689,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     msg.place.seq += 1;
     again.enqueue(&msg, Time::UNIX_EPOCH).await?;
     let refusal = again
-        .dispatch(
+        .attempt(
             &restarted,
             r.staged.clone(),
             r.mark.clone(),
@@ -606,7 +718,7 @@ async fn missed_attempt_settles_only_after_fencing_and_never_publishes() -> Resu
     journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
     assert!(
         journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -627,7 +739,7 @@ async fn missed_attempt_settles_only_after_fencing_and_never_publishes() -> Resu
     hub.cut(KEY, 3);
     assert!(
         journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -730,7 +842,7 @@ async fn a_repository_freeze_blocks_before_save_until_its_exact_end() -> Result<
     journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
     let dispatch = async |journal: &mut Journal| {
         journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -815,7 +927,7 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
             Ok(9)
         };
         let result = journal
-            .dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
             .await;
         let refusal = result.unwrap_err().to_string();
         if change == "freeze" {
@@ -839,7 +951,7 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
                 "{refusal}"
             );
             let retry = journal
-                .dispatch(
+                .attempt(
                     &r.remote,
                     r.staged.clone(),
                     r.mark.clone(),
@@ -879,7 +991,7 @@ async fn only_a_current_zero_from_forge_clears_blocking_threads() -> Result<()> 
     peers.events[3].body["unresolved"] = json!(0);
     let refuse = async |peers: &Peers, journal: &mut Journal, why: &str| -> Result<()> {
         let err = journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -957,7 +1069,7 @@ async fn only_a_current_zero_from_forge_clears_blocking_threads() -> Result<()> 
     clear.body["blocking"] = json!(0);
     peers.events.push(clear);
     journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
@@ -1007,7 +1119,7 @@ async fn only_independent_signoffs_can_request_git_reads_at_dispatch() -> Result
         signoff.body["review_base"] = json!(r.staged.tree);
         peers.events.push(signoff);
         let result = journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -1042,7 +1154,7 @@ async fn only_independent_signoffs_can_request_git_reads_at_dispatch() -> Result
             let mut gate = peers.gate();
             gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 10;
             let err = journal
-                .dispatch(
+                .attempt(
                     &r.remote,
                     r.staged.clone(),
                     r.mark.clone(),
@@ -1089,7 +1201,7 @@ async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
     let mut gate = peers.gate();
     gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 9;
     let err = journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
@@ -1107,7 +1219,7 @@ async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
 
     gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 10;
     journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),

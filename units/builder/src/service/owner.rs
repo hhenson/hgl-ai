@@ -1,5 +1,13 @@
 //! Fence the v2 remote owner before reclaiming interrupted work.
 use super::*;
+use crate::waits::Shown;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Where the builder of `host` shows its waits.
+pub(crate) fn waits_doc(host: &str) -> String {
+    format!("doc.builder.waits.{host}")
+}
 
 pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
     loop {
@@ -15,13 +23,208 @@ pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
     }
 }
 
+/// Take the owner document. Its epoch, with the revision, is this start's marker on a
+/// remote, where the highest one owns it. So the epoch follows the clock but never goes
+/// back: a start after the clock was set back still comes after its predecessor. The
+/// revision alone would not do, as a rebuilt hub counts from the start again.
+pub(super) async fn claim(h: &dyn Hub, name: &str) -> Result<(i64, u64)> {
+    loop {
+        let old = h.doc_get(name).await?;
+        let now = h.clock().now();
+        let mut epoch = now.timestamp_nanos_opt().context("invalid builder start")?;
+        if let Some(last) = old.as_ref().and_then(|d| last_epoch(&d.value)) {
+            epoch = epoch.max(last.checked_add(1).context("invalid owner epoch")?);
+        }
+        let v = json!({"started":utc_stamp(now),"epoch":epoch});
+        let wrote = match old {
+            Some(d) => h.doc_update(name, v, d.revision).await,
+            None => h.doc_create(name, v).await,
+        };
+        match wrote {
+            Ok(rev) => return Ok((epoch, rev.0)),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+// A document from before `epoch` names its start to the second, and its marker had the
+// nanoseconds: take the end of that second.
+fn last_epoch(owner: &Value) -> Option<i64> {
+    owner["epoch"].as_i64().or_else(|| {
+        let started = hgl_ai_kit::clock::parse_stamp(owner["started"].as_str()?)?;
+        started.timestamp_nanos_opt()?.checked_add(999_999_999)
+    })
+}
+
+/// The repository and task whose checkouts a build uses; no task for those of main.
+pub(super) type Place = (String, Option<u64>);
+
+pub(super) fn place(r: &Value) -> Place {
+    (r["repo"].as_str().unwrap_or_default().into(), task_issue(r))
+}
+
+/// The ended builds whose checkout an unproven command may still write. Each one's record
+/// keeps `taking_tree`, so a restart finds it again.
+#[derive(Default)]
+pub(super) struct Kept(Mutex<BTreeMap<String, Place>>);
+
+impl Kept {
+    /// Keep the build of the ended row `r` if its checkout is not free yet.
+    pub(super) fn add(&self, r: &Value) {
+        if r["taking_tree"] == true
+            && let Some(id) = r["id"].as_str()
+        {
+            self.0.lock().unwrap().insert(id.into(), place(r));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has(&self, id: &str) -> bool {
+        self.0.lock().unwrap().contains_key(id)
+    }
+}
+
+/// The waits as the hub has them, with the epoch of the start that wrote them.
+#[derive(Serialize, Deserialize)]
+struct Posted {
+    owner: i64,
+    #[serde(flatten)]
+    shown: Shown,
+}
+
+/// Show the waits in force, unless a later start has shown its own.
+async fn post_waits(h: &dyn Hub, host: &str, owner: i64, shown: &Shown) -> Result<()> {
+    let name = waits_doc(host);
+    let v = serde_json::to_value(Posted {
+        owner,
+        shown: shown.clone(),
+    })?;
+    loop {
+        let wrote = match h.doc_get(&name).await? {
+            Some(d) => {
+                ensure!(
+                    d.value["owner"].as_i64().is_none_or(|last| last <= owner),
+                    "successor took over"
+                );
+                h.doc_update(&name, v.clone(), d.revision).await
+            }
+            None => h.doc_create(&name, v.clone()).await,
+        };
+        match wrote {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 impl Worker {
+    pub(super) async fn free_owned(&self, id: &str) -> Result<bool> {
+        let lane = self.lane.clone();
+        let user = id.to_owned();
+        tokio::task::spawn_blocking(move || lane.free_owned(&user)).await?
+    }
+
+    /// Try again to free the kept checkouts, or only those of the place `only`. One that is
+    /// not free stays for the next try.
+    pub(super) async fn free_kept(&self, h: &dyn Hub, only: Option<&Place>) {
+        let mut builds = self.kept.0.lock().unwrap().clone();
+        builds.retain(|_, place| only.is_none_or(|only| only == place));
+        for id in builds.into_keys() {
+            match self.free_kept_build(h, &id).await {
+                Ok(true) => {
+                    self.kept.0.lock().unwrap().remove(&id);
+                }
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%id, %error, "cannot free a kept checkout"),
+            }
+        }
+        let all = only.is_none();
+        let main = only
+            .filter(|(_, task)| task.is_none())
+            .map(|(repo, _)| repo.clone());
+        let lane = self.lane.clone();
+        let rest = tokio::task::spawn_blocking(move || -> Result<()> {
+            if all || main.is_some() {
+                lane.reclaim_shells(main.as_deref())?;
+            }
+            // A command of no kept checkout must end too.
+            if all {
+                let ended = lane.exec.settle(None);
+                ended.map_err(|e| anyhow::anyhow!("a command may still run: {e:?}"))?;
+            }
+            Ok(())
+        });
+        if let Err(error) = rest.await.unwrap_or_else(|e| Err(e.into())) {
+            tracing::warn!(%error, "cannot free all that ended");
+        }
+    }
+
+    async fn free_kept_build(&self, h: &dyn Hub, id: &str) -> Result<bool> {
+        if !self.free_owned(id).await? {
+            return Ok(false);
+        }
+        loop {
+            let mut d = get(h, id).await?;
+            if d.value
+                .as_object_mut()
+                .is_none_or(|r| r.remove("taking_tree").is_none())
+            {
+                return Ok(true);
+            }
+            match h.doc_update(&d.name, d.value, d.revision).await {
+                Ok(_) => return Ok(true),
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    async fn kept_due(&self, h: &dyn Hub) {
+        let clock = h.clock();
+        self.lane
+            .cfg
+            .waits
+            .pause(clock.as_ref(), |w| w.kept_retry)
+            .await;
+    }
+
     pub(super) async fn retry_due(&self, h: &dyn Hub) {
         self.retry_landing.notified().await;
         let clock = h.clock();
         clock
             .until(clock.now() + chrono::Duration::seconds(30))
             .await;
+    }
+
+    /// The waits in force before the first command. With a bad table these are the last
+    /// good ones, which the hub still has from before the restart.
+    async fn restore_waits(&self, h: &dyn Hub) -> Result<()> {
+        let cfg = &self.lane.cfg;
+        let last = h.doc_get(&waits_doc(&cfg.host)).await?;
+        if let Some(last) = last.and_then(|d| serde_json::from_value::<Posted>(d.value).ok()) {
+            cfg.waits.restore(last.shown.in_force);
+        }
+        Ok(())
+    }
+
+    /// Read the waits again when it is time, and show a change. `shown` is what the hub
+    /// has, `None` after a write that failed.
+    async fn next_waits(&self, h: &dyn Hub, owner: i64, shown: &mut Option<Shown>) {
+        let cfg = &self.lane.cfg;
+        let clock = h.clock();
+        cfg.waits.pause(clock.as_ref(), |w| w.reread).await;
+        cfg.waits.reread();
+        let now = cfg.waits.shown();
+        if shown.as_ref() == Some(&now) {
+            return;
+        }
+        *shown = None;
+        match post_waits(h, &cfg.host, owner, &now).await {
+            Ok(()) => *shown = Some(now),
+            Err(error) => tracing::warn!(%error, "cannot show the waits in force"),
+        }
     }
 
     pub async fn shutdown_remote(&self) {
@@ -31,17 +234,8 @@ impl Worker {
         self.check_identity(h.as_ref())?;
         let host = &self.lane.cfg.host;
         let owner = format!("doc.builder.owner.{host}");
-        let epoch = h
-            .clock()
-            .now()
-            .timestamp_nanos_opt()
-            .context("invalid builder start")?;
-        let generation = replace(
-            h.as_ref(),
-            &owner,
-            json!({"started":utc_stamp(h.clock().now())}),
-        )
-        .await?;
+        let (epoch, generation) = claim(h.as_ref(), &owner).await?;
+        self.restore_waits(h.as_ref()).await?;
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {
             lane.exec
@@ -50,7 +244,7 @@ impl Worker {
                 .map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))
         })
         .await??;
-        self.lane.reclaim_shells()?;
+        self.lane.reclaim_shells(None)?;
         let mut ownership = h.doc_watch(&owner).await?;
         ensure!(
             h.doc_get(&owner)
@@ -58,6 +252,10 @@ impl Worker {
                 .is_some_and(|d| d.revision.0 == generation),
             "successor took over"
         );
+        // Only a start that has taken over shows its waits: the next one may restore them.
+        let first = self.lane.cfg.waits.shown();
+        post_waits(h.as_ref(), host, epoch, &first).await?;
+        let mut shown = Some(first);
         let mut artifacts = if h.host().is_some() {
             h.doc_watch(landing::WAKE).await?
         } else {
@@ -91,10 +289,117 @@ impl Worker {
                     worker.resume_landings(h.as_ref()).await?;
                 }
             };
+            let kept = async {
+                loop {
+                    worker.kept_due(h.as_ref()).await;
+                    worker.free_kept(h.as_ref(), None).await;
+                }
+            };
+            let waits = async {
+                loop {
+                    worker.next_waits(h.as_ref(), epoch, &mut shown).await;
+                }
+            };
             tokio::select! {
                 result = fence => result,
                 result = joins => result,
+                () = waits => unreachable!("the waits are read for ever"),
+                () = kept => unreachable!("the kept checkouts are retried for ever"),
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Clock as _, hub::memory::MemoryHub};
+
+    const OWNER: &str = "doc.builder.owner.host-a";
+
+    #[tokio::test]
+    async fn a_start_after_the_clock_went_back_has_the_higher_epoch() {
+        let (memory, clock) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        // A new hub: the epoch is the clock's.
+        let (first, _) = claim(&h, OWNER).await.unwrap();
+        assert_eq!(Some(first), clock.now().timestamp_nanos_opt());
+        clock.set(clock.now() - chrono::Duration::hours(2));
+        let (second, _) = claim(&h, OWNER).await.unwrap();
+        assert_eq!(second, first + 1);
+        clock.advance(chrono::Duration::hours(3));
+        let (third, _) = claim(&h, OWNER).await.unwrap();
+        assert_eq!(Some(third), clock.now().timestamp_nanos_opt());
+
+        // A document without the field: its marker was in the second that it names.
+        let started = utc_stamp(clock.now());
+        replace(&h, OWNER, json!({"started":started}))
+            .await
+            .unwrap();
+        let marker = clock.now() + chrono::Duration::nanoseconds(999_999_999);
+        clock.set(clock.now() - chrono::Duration::hours(2));
+        let (fourth, _) = claim(&h, OWNER).await.unwrap();
+        assert!(Some(fourth) > marker.timestamp_nanos_opt());
+    }
+
+    #[tokio::test]
+    async fn a_displaced_start_does_not_change_the_shown_waits() {
+        let (memory, _clock) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        let shown = |refused: &str| Shown {
+            refused: Some(refused.into()),
+            ..Default::default()
+        };
+        let has = async |refused: &str| {
+            let doc = h.doc_get(&waits_doc("host-a")).await.unwrap().unwrap();
+            assert_eq!(doc.value["refused"], refused);
+        };
+        let (old, _) = claim(&h, OWNER).await.unwrap();
+        post_waits(&h, "host-a", old, &shown("old")).await.unwrap();
+        let (new, _) = claim(&h, OWNER).await.unwrap();
+        // Its predecessor is the owner until it shows its own.
+        post_waits(&h, "host-a", old, &shown("old again"))
+            .await
+            .unwrap();
+        has("old again").await;
+        for text in ["new", "new again"] {
+            post_waits(&h, "host-a", new, &shown(text)).await.unwrap();
+        }
+        post_waits(&h, "host-a", old, &shown("old"))
+            .await
+            .unwrap_err();
+        has("new again").await;
+
+        // A displaced write that raced the successor's does not win either.
+        let (last, _) = claim(&h, OWNER).await.unwrap();
+        let gate = memory.gate(&format!("put:{}", waits_doc("host-a")));
+        let successor = async {
+            gate.reached().await;
+            post_waits(&h, "host-a", last, &shown("last"))
+                .await
+                .unwrap();
+            gate.open();
+        };
+        let late = shown("late");
+        let (late, ()) = tokio::join!(post_waits(&h, "host-a", new, &late), successor);
+        late.unwrap_err();
+        has("last").await;
+    }
+
+    #[tokio::test]
+    async fn the_later_of_two_racing_starts_has_the_higher_epoch() {
+        let (memory, _clock) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        let old = claim(&h, OWNER).await.unwrap();
+        let gate = memory.gate(&format!("put:{OWNER}"));
+        let late = async {
+            gate.reached().await;
+            let won = claim(&h, OWNER).await.unwrap();
+            gate.open();
+            won
+        };
+        let (last, first) = tokio::join!(claim(&h, OWNER), late);
+        let last = last.unwrap();
+        assert!(old.0 < first.0 && first.0 < last.0);
     }
 }

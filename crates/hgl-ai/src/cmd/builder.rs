@@ -460,6 +460,9 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     }
                 });
             }
+            for lane in &lanes {
+                lane.follow_figures(&ctx.config_path()?);
+            }
             // A remote's master takes a direct LAN path when one proves the remote's
             // identity, else Tailscale (hgl-ai#1159, docs/lan-paths.md).
             let router = Arc::new(hgl_ai_build::exec::route::Router::new(
