@@ -13,7 +13,7 @@ use hgl_ai_kit::{
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
-    way::{SKIP, UNSKIP},
+    way::{self, SKIP, UNSKIP},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -100,7 +100,7 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
     let served: Result<()> = async {
         worker.start(h.clone()).await?;
         let mut running = Tester::service(h.clone())
-            .boot(h.clock().now(), Some(&host))
+            .boot(way::boot().context("cannot read boot")?, Some(&host))
             .start(Tester::new(contracts, worker.clone()))
             .await?;
         tokio::select! {
