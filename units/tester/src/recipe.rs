@@ -61,6 +61,18 @@ pub enum RecipeError {
     #[error("recipe: no step {0:?} in the recipe")]
     MissingStep(String),
 }
+/// The text of `e` for a log. The TOML parser quotes the line it refuses,
+/// with any environment values in it, so of its text only the place is told.
+pub fn logged(e: &(dyn std::error::Error + 'static)) -> String {
+    let Some(RecipeError::Parse(text)) = e.downcast_ref() else {
+        return e.to_string();
+    };
+    let place = text.lines().next().unwrap_or_default();
+    match place.starts_with("TOML parse error at line ") {
+        true => place.to_owned(),
+        false => "TOML parse error".into(),
+    }
+}
 
 /// The longest `tests.toml` read: the kit's limit for a file given to a command.
 pub const MAX_BYTES: u64 = hgl_ai_kit::command::MAX_REQUEST_BYTES as u64;

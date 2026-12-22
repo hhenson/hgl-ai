@@ -589,8 +589,10 @@ impl Worker {
             (cfg.contracts.as_path(), "[contracts]"),
             (cfg.root.as_path(), "[root]"),
         ];
-        let line = |s: String| crate::redact::local(&s, &known, HUB_MESSAGE);
-        (line(e.to_string()), line(e.root_cause().to_string()))
+        let line = |e: &(dyn std::error::Error + 'static)| {
+            crate::redact::local(&crate::recipe::logged(e), &known, HUB_MESSAGE)
+        };
+        (line(e.as_ref()), line(e.root_cause()))
     }
     fn shared(&self, text: &str, max: usize) -> String {
         let cfg = &self.lane.cfg;

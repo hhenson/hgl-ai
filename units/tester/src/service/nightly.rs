@@ -31,19 +31,11 @@ pub(super) async fn runs(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Va
     Ok(serde_json::from_value(saved.value["runs"].take())?)
 }
 
-/// Why a recipe gave no answer, for the log. The parser quotes the line it
-/// refuses, with any environment values in it, so only the place is told.
+/// Why a recipe gave no answer, for the log.
 fn why(e: &anyhow::Error) -> String {
-    use crate::recipe::RecipeError::Parse;
-    let text = match e.downcast_ref() {
-        Some(Parse(text)) => {
-            let place = text.lines().next().unwrap_or_default();
-            match place.starts_with("TOML parse error at line ") {
-                true => place.to_owned(),
-                false => "TOML parse error".into(),
-            }
-        }
-        _ => e.to_string(),
+    let text = match e.downcast_ref::<crate::recipe::RecipeError>() {
+        Some(e) => crate::recipe::logged(e),
+        None => e.to_string(),
     };
     crate::redact::single_line(&text, HUB_MESSAGE)
 }

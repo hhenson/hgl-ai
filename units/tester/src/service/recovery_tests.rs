@@ -751,6 +751,18 @@ fn a_local_log_line_names_its_file_and_holds_no_secret() {
     for line in [error, cause] {
         assert!(line.len() <= HUB_MESSAGE && !line.contains("fixture") && !line.contains('\n'));
     }
+    // A value whose name tells nothing, in a line that the parser quotes.
+    let refused = || crate::Recipe::parse("repo='demo'\nenv={A='plain' B='b'}\n").unwrap_err();
+    assert!(refused().to_string().contains("plain"));
+    let place = "TOML parse error at line 2, column ";
+    let (error, cause) = w.logged(&refused().into());
+    assert!(error.starts_with(place) && error == cause, "{error}");
+    let (error, cause) = w.logged(&anyhow::Error::from(refused()).context("unusable recipe"));
+    assert_eq!(error, "unusable recipe");
+    assert!(
+        cause.starts_with(place) && !cause.contains("plain"),
+        "{cause}"
+    );
 }
 
 /// Runs that a tester from before hgl-ai#2886 left: it took a pull request's
