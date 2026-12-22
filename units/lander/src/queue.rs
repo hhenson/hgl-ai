@@ -131,6 +131,37 @@ pub struct PendingLandAsk {
     pub overdue: bool,
 }
 
+impl PendingLandAsk {
+    /// Show the full identity needed to withdraw this entry.
+    pub fn line(&self) -> String {
+        let a = &self.entry;
+        format!(
+            "{}#{} at {} age {} (request {}, revision {}){}{}",
+            a.repo,
+            a.pr,
+            a.head,
+            format_age(self.age_seconds),
+            a.request,
+            a.revision,
+            if a.under_way { " under way" } else { "" },
+            if self.overdue { " overdue" } else { "" }
+        )
+    }
+}
+
+fn format_age(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = seconds % 86_400 / 3_600;
+    let minutes = seconds % 3_600 / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
 /// Read only the public views. Age every row at the same hub clock reading.
 pub async fn read_pending(hub: &dyn Hub, repo: Option<&str>) -> Result<Vec<PendingLandAsk>> {
     let mut asks = Vec::new();

@@ -1,6 +1,7 @@
 # Lander
 
-Port in progress for #2410. Library and integration tests with simulated peers. No runnable service yet.
+Port in progress for #2410. The executable supports read-only `pending [REPO]`.
+There is no runnable landing service yet.
 
 Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 
@@ -13,8 +14,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   Each save publishes the sorted queue without private state. A new
   holder replaces the public revision before serving, fencing delayed
   writes. Restart and request replay repair interrupted publication.
-  Pending reads the public documents at one clock reading for age and
-  sorts by intake time, repository and PR. Tests supply intake pending #2915.
+- `crates/hgl-ai/src/cmd/land.rs` supplies the pending command. It reads
+  the public documents, uses one clock reading for age and sorts by intake
+  time, repository and PR. The JetStream test plays a coordinator request,
+  redelivers it across lease takeover, and runs the command as the operator
+  before and after withdrawal. The test injects intake time pending #2915.
 - `crates/proto/src/review_{facts,policy,judge}.rs` supply the judgement and dated
   fixtures. Check the rules document against its retained hub revision.
   The TOML policy reader runs in tests only.
@@ -67,9 +71,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   current main and a required review. They refuse a separate signoff bar
   or omitted platforms. Simulated peers supply recipe revisions, gate
   event places and revocations pending the protected file change (#2645).
-  The tests use bare Git and MemoryHub. Service requests, command wiring,
-  status publication, the remaining prerequisites, overrides and live Forgejo
-  and JetStream proof are outstanding.
+  The dispatch tests use bare Git and MemoryHub. Service intake, land check,
+  status publication, the remaining prerequisites, overrides and end-to-end
+  landing and recovery on Forgejo and JetStream are outstanding.
 
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need

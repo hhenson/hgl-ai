@@ -44,6 +44,17 @@ fn pending_matches_the_fold_at_a_scripted_time() {
     );
     let at = queue.pending(parse_stamp("20261218T203000Z").unwrap());
     assert!(!at[0].overdue);
+    assert!(
+        at[0]
+            .line()
+            .ends_with("age 30m (request land-2410-1, revision 3) under way")
+    );
+    let later = queue.pending(parse_stamp("20261219T231500Z").unwrap());
+    assert!(
+        later[1]
+            .line()
+            .ends_with("age 1d 3h (request land-2376-4, revision 1) overdue")
+    );
 }
 
 #[test]

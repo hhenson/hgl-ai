@@ -1,5 +1,8 @@
 #![cfg(feature = "integration")]
 
+#[path = "integration/pending.rs"]
+mod pending;
+
 use anyhow::Result;
 use hgl_ai_kit::clock::Time;
 use hgl_ai_lander::{
