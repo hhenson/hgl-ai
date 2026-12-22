@@ -36,6 +36,24 @@ struct Originals {
     events: BTreeMap<String, String>,
     starts: BTreeMap<String, String>,
     completions: BTreeMap<String, String>,
+    // A completion can arrive before the end that supplies its writer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    completion_stamps: BTreeMap<String, Stamps>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Stamps {
+    role: Option<String>,
+    account: Option<String>,
+    model: Option<String>,
+}
+
+impl Stamps {
+    fn matches(&self, turn: &Link) -> bool {
+        (self.role.is_none() || self.role == turn.role)
+            && (self.account.is_none() || self.account == turn.account)
+            && (self.model.is_none() || self.model == turn.model)
+    }
 }
 
 pub(crate) fn authenticated(m: &Message) -> bool {
@@ -83,6 +101,16 @@ impl Originals {
             }
             Some("round-end-done") => {
                 let owed = b["from_turn"].as_str().unwrap();
+                if m.env.role.is_some() || m.env.account.is_some() || m.env.model.is_some() {
+                    self.completion_stamps.insert(
+                        owed.into(),
+                        Stamps {
+                            role: m.env.role.clone(),
+                            account: m.env.account.clone(),
+                            model: m.env.model.clone(),
+                        },
+                    );
+                }
                 self.completions
                     .entry(owed.into())
                     .or_insert_with(|| m.env.id.clone())
@@ -159,6 +187,17 @@ impl Link {
 // link, since the envelope and field presence are lost in the row.
 fn invalid_stamp(m: &Message) -> bool {
     let b = &m.body;
+    if b["phase"] != "round-end-done"
+        && [
+            ("role", &m.env.role),
+            ("account", &m.env.account),
+            ("model", &m.env.model),
+        ]
+        .into_iter()
+        .any(|(key, stamp)| stamp.as_ref().is_some_and(|s| b[key] != *s))
+    {
+        return true;
+    }
     if let Some(parts) = &m.env.seat_parts
         && serde_json::from_value::<Seat>(b["seat"].clone())
             .ok()
@@ -445,6 +484,11 @@ impl Writers {
                         && turn.binding == done.binding
                         && turn.family == done.family
                         && turn.task == done.task
+                        && self
+                            .originals
+                            .completion_stamps
+                            .get(id)
+                            .is_none_or(|s| s.matches(turn))
                         && (turn.end_head.is_none() || turn.end_head == done.end_head) =>
                 {
                     done.end_head.as_deref()

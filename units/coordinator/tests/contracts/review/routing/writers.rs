@@ -290,6 +290,62 @@ async fn paired_implementor_stamps_must_agree_in_either_order_after_reload() {
     }
 }
 
+#[tokio::test]
+async fn writer_envelopes_match_the_owing_turn_after_reload() {
+    for index in 0..3 {
+        for stamp in ["matching", "role", "account", "model"] {
+            for (reverse, legacy) in [(false, false), (true, false), (false, true)] {
+                let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+                let answering = p.answer_requests(&unit).await;
+                let mut turns = replayed_writer("done-exact");
+                turns.pop();
+                let unstamped = turns.clone();
+                let m = &mut turns[index];
+                m.env.seat_parts = Some(serde_json::from_value(m.body["seat"].clone()).unwrap());
+                m.env.role = Some("implementor".into());
+                m.env.account = Some("claude-a".into());
+                m.env.model = Some("model-a".into());
+                match stamp {
+                    "role" => m.env.role = Some("reviewer".into()),
+                    "account" => m.env.account = Some("claude-b".into()),
+                    "model" => m.env.model = Some("model-b".into()),
+                    _ => (),
+                }
+                m.env.check().unwrap();
+                if legacy {
+                    // Slice 2 kept only the bodies. Recover the envelopes from EVT.
+                    for m in &unstamped {
+                        play(&ctx, m).await;
+                    }
+                    slice_two(&p, &ctx, true).await;
+                    for m in &mut turns {
+                        inject(&p, m);
+                    }
+                    turn_timeline(&p, &turns.iter().collect::<Vec<_>>()).await;
+                } else {
+                    if reverse {
+                        turns.reverse();
+                    }
+                    for m in &turns {
+                        play(&ctx, m).await;
+                    }
+                    labels(&p, &ctx, 20, "demo", 13, "ordinary").await;
+                }
+                play(&ctx, &ready(30, HEAD, Some(40))).await;
+                let valid = stamp == "matching";
+                let choice = one(&ctx).await.choice;
+                assert_eq!(
+                    choice.is_ok(),
+                    valid,
+                    "{index} {stamp} {reverse} {legacy}: {choice:?}"
+                );
+                assert_eq!(asks(&p).len(), usize::from(valid));
+                assert!(answering.findings().is_empty());
+            }
+        }
+    }
+}
+
 fn replayed_writer(case: &str) -> Vec<Message> {
     let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
     start.env.seat = None;
