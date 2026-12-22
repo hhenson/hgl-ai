@@ -1814,7 +1814,7 @@ cargo fetch --offline --locked --target "$host""#;
                 if count >= ARTIFACT_FILES
                     || !meta.is_file()
                     || meta.len() > budget
-                    || target.kept.contains(&to)
+                    || target.keeps(&to)
                 {
                     continue;
                 }

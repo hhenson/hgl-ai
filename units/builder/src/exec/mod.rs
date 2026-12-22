@@ -432,6 +432,14 @@ impl ArtifactTarget<'_> {
         let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
         self.kept.iter().map(size).sum()
     }
+
+    /// Whether `to` is one of the kept files. `dir` may take two spellings for one name,
+    /// so the files are compared and not the names.
+    fn keeps(&self, to: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let file = |p: &Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
+        file(to).is_ok_and(|to| self.kept.iter().any(|k| file(k).is_ok_and(|k| k == to)))
+    }
 }
 
 const INDEX_TREE: &[&str] = &["--no-replace-objects", "write-tree"];

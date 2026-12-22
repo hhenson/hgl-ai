@@ -1664,6 +1664,48 @@ mod tests {
         assert!(!record.exists());
     }
 
+    /// hgl-ai#3008: a helper that may not be read makes the step's reading unknown, also
+    /// where no process of the step is its parent.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn a_detached_helper_that_cannot_be_read_leaves_no_reading() {
+        use crate::driver::admission::{live_rss, monotonic};
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let nonce = new_nonce().unwrap();
+        // The kernel hides the environment of a program that its user may not read.
+        let helper = dir.path().join("cat");
+        std::fs::copy("/bin/cat", &helper).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let (hello, end) = (dir.path().join("hello"), dir.path().join("end"));
+        std::fs::write(&hello, "x").unwrap();
+        let made = Command::new("mkfifo").arg(&end).status().unwrap();
+        assert!(made.success());
+        let launched = monotonic();
+        // The subshell exits, so the helper loses its parent. It runs until `end` closes.
+        let mut step = Command::new("/bin/sh")
+            .args(["-c", r#"( "$1" "$2" "$3" & ); exec >&-; read -r _"#, "sh"])
+            .args([&helper, &hello, &end])
+            .env(NONCE_ENV, &nonce)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = step.stdout.take().unwrap();
+        out.read_exact(&mut [0]).unwrap();
+        let hidden = container::nonce_carriers(&nonce).len() == 1;
+        // To a step that started later than all of them, a hidden process is another's.
+        let readings = (live_rss(&nonce, launched), live_rss(&nonce, Duration::MAX));
+        drop(std::fs::OpenOptions::new().write(true).open(&end).unwrap());
+        out.read_to_end(&mut Vec::new()).unwrap();
+        drop(step.stdin.take());
+        step.wait().unwrap();
+        // Root may read it, and then it counts.
+        assert_eq!(readings.0.is_none(), hidden);
+        assert!(readings.1.is_some_and(|bytes| bytes > 0));
+    }
+
     /// hgl-ai#3007: cap starts its step in another session, and the step ignores TERM.
     #[cfg(all(feature = "integration", target_os = "linux"))]
     #[test]
@@ -1708,7 +1750,7 @@ mod tests {
             let record = left(dir.path(), &nonce, cap.id(), Some(leader));
             assert!(!container::nonce_carriers(&nonce).is_empty());
             // hgl-ai#3008: the real read finds the step.
-            let resident = crate::driver::admission::live_rss(&nonce);
+            let resident = crate::driver::admission::live_rss(&nonce, Duration::MAX);
             assert_eq!(
                 resident.is_some_and(|bytes| bytes > 0),
                 cfg!(target_os = "linux")

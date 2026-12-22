@@ -48,7 +48,10 @@ refused.
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
 cannot write the record. A build that the former builder still accepts goes
-to the new one, woken by `doc.builder.late.<host>`.
+to the new one, woken by `doc.builder.late.<host>`. The former builder
+accepts it only once that wake is written. The same wake has the new one
+free each checkout that tree still lists for an ended build, as does every
+start.
 
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
