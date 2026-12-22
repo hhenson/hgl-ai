@@ -20,7 +20,7 @@ use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
 use hgl_ai_kit::testing::layout::{LaidOut, Layout};
-use hgl_ai_kit::{Clock, Message, Reply, ScriptedClock, Seat, State};
+use hgl_ai_kit::{Clock, Message, Place, Reply, ScriptedClock, Seat, State};
 use serde_json::json;
 
 const COMMON: &str = "operator = \"operator\"\n\
@@ -139,6 +139,12 @@ impl Fixture for Nats {
             .unwrap()
             .await
             .unwrap();
+    }
+
+    async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
+        let sent = self.hub.admin().publish(subject.to_owned(), bytes.into());
+        let ack = sent.await.unwrap().await.unwrap();
+        Place::new(&ack.stream, ack.sequence)
     }
 
     async fn check_request_time(&self, message: &Message) {

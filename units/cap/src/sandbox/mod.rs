@@ -71,6 +71,10 @@ struct LaunchOptions {
     credential: Option<PathBuf>,
     agy: Option<agy::Login>,
     host: Option<PathBuf>,
+    // The flag named `host`, not the default. Only then does the child's
+    // environment name it; without the flag the environment is left alone.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    host_flag: bool,
 }
 
 // Take out the kit's global options wherever they stand, as
@@ -197,6 +201,7 @@ impl LaunchOptions {
         let mut credential = None;
         let mut agy = None;
         let mut host = None;
+        let mut host_flag = false;
         // The seat adaptor needs its binding document and checkout. A reviewer's
         // checkout can differ from the writable test tree.
         if role == Role::Seat
@@ -247,6 +252,7 @@ impl LaunchOptions {
                 && path.is_file()
             {
                 host = Some(path.canonicalize()?);
+                host_flag = kit.host_file.is_some();
             }
         }
         Ok(Self {
@@ -256,6 +262,7 @@ impl LaunchOptions {
             credential,
             agy,
             host,
+            host_flag,
         })
     }
 }
@@ -540,6 +547,7 @@ fn an_explicit_host_file_is_the_seat_grant_wherever_the_kit_takes_it() {
             )
             .unwrap();
             assert_eq!(opts.host.as_ref(), Some(&host), "{adaptor} {args:?}");
+            assert!(opts.host_flag, "{adaptor} {args:?}");
             let mut expected = vec![program.clone()];
             if read {
                 expected.extend([binding.clone(), task.clone()]);
@@ -559,6 +567,17 @@ fn an_explicit_host_file_is_the_seat_grant_wherever_the_kit_takes_it() {
         )
         .unwrap();
         assert_eq!(opts.host, None);
+        assert!(!opts.host_flag);
+        // Without the flag, whatever default is granted is not the flag's.
+        let opts = LaunchOptions::with_home(
+            Profile::Reviewer,
+            std::slice::from_ref(&mine),
+            &program,
+            &["run".into()],
+            Some(root.clone()),
+        )
+        .unwrap();
+        assert!(!opts.host_flag);
     }
 }
 

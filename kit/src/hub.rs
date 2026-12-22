@@ -48,6 +48,17 @@ fn check_durable(durable: &str) -> Result<()> {
     Ok(())
 }
 
+/// A request is read only as a delivery, so its stream is refused by place.
+fn check_message_stream(place: &Place) -> Result<()> {
+    if ![EVENTS, NOTES].contains(&place.stream.as_str()) {
+        return Err(HubError::Invalid(format!(
+            "{:?} is not a message stream",
+            place.stream
+        )));
+    }
+    Ok(())
+}
+
 fn check_inbox_filters(durable: &str, existing: &[String], wanted: &[String]) -> Result<()> {
     // Seat::note_filters gives one or two distinct subjects.
     if existing.len() != wanted.len() || !wanted.iter().all(|f| existing.contains(f)) {
@@ -1046,8 +1057,10 @@ pub trait Hub: Send + Sync {
     /// The event or note with the id `id`.
     async fn fetch(&self, id: &str) -> Result<Option<Message>>;
 
-    /// The event or note stored at `place`, if its stream still holds it. A
-    /// copy published again under an earlier id has its own place.
+    /// The event or note stored at `place`. A copy published again under an earlier
+    /// id has its own place. `None`: the stream holds no record there, as at sequence
+    /// zero, which no record has, or holds one that the kit cannot read. Any other
+    /// stream, that of the requests included, is [`HubError::Invalid`].
     async fn read_at(&self, _place: &Place) -> Result<Option<Message>> {
         Err(HubError::Invalid("reading by place is unsupported".into()))
     }
