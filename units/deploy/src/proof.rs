@@ -216,8 +216,8 @@ pub struct Roll {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub interrupted: usize,
 }
-fn is_zero(n: &usize) -> bool {
-    *n == 0
+pub(crate) fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Closed {

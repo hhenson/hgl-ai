@@ -93,6 +93,7 @@ async fn a_roll_back_or_a_refused_proof_ends_an_override() {
             ));
             f.apply(&p, &local).await.unwrap();
         } else {
+            f.pin(&["deploy"]).await;
             let ((), _) = tokio::join!(
                 async { f.apply(&p, &local).await.unwrap() },
                 f.answer("rules", "req.rules.set", json!({"changed":1}))

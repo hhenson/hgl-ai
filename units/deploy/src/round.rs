@@ -804,6 +804,26 @@ impl Deployer<'_, '_> {
         self.notify().await
     }
 
+    // Without an answer the ID stays, as rules may still act on it. After a
+    // refusal it is spent. Rules can have set the pin all the same, and an
+    // owner can have changed it since, so read it first.
+    async fn pin(&self, pin: Value, why: &str) -> Result<()> {
+        let unit = &self.flight.op().unit;
+        let h = self.proof.hub;
+        let rules = self.proof.schemas.doc(h, RULES, "doc.rules.v2").await?;
+        let now = &rules.value["pins"][unit];
+        if *now == pin || (now["by"] != "deploy" && string(&now["at"]) >= string(&pin["at"])) {
+            return Ok(());
+        }
+        let id = match self.record.refused_pins {
+            0 => digest(("pin", self.flight.id())),
+            n => digest(("pin", self.flight.id(), n)),
+        };
+        let body = json!({"key":format!("pins.{unit}"),"value":pin,"by":"deploy","reason":why,"if_revision":rules.revision.0});
+        ask(h, Draft::new("req.rules.set", body).id(id)).await?;
+        Ok(())
+    }
+
     async fn notify(&mut self) -> Result<()> {
         let f = self.flight;
         let op = f.op();
@@ -831,18 +851,21 @@ impl Deployer<'_, '_> {
             body["reason"] = json!(why);
             body["prior_build"] = json!(f.prior_build);
             let pin = json!({"version":op.prior,"build":f.prior_build,"reason":why,"by":"deploy","at":utc_stamp(hgl_ai_kit::Time::from_timestamp_micros(self.record.since_us).context("invalid time")?)});
-            let request =
-                json!({"key":format!("pins.{}",op.unit),"value":pin,"by":"deploy","reason":why});
-            ask(
-                h,
-                Draft::new("req.rules.set", request).id(digest(("pin", f.id()))),
-            )
-            .await?;
+            if let Err(e) = self.pin(pin, why).await {
+                if !e.is::<Refusal>() {
+                    return Err(e);
+                }
+                tracing::warn!(unit = op.unit, error = %e, "cannot pin after the roll-back");
+                // Save the count before the next round asks by it.
+                self.record.refused_pins += 1;
+                return self.save().await;
+            }
             "evt.deploy.rolled_back"
         };
         self.proof.schemas.check(&format!("{event}.v1"), &body)?;
         h.publish(Draft::new(event, body).id(digest((event, f.id()))))
             .await?;
+        self.record.refused_pins = 0;
         self.record.completed = self.record.pending.take();
         self.record.work = None;
         self.save().await

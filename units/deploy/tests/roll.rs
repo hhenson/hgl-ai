@@ -36,6 +36,8 @@ mod overrides;
 mod platforms;
 #[path = "roll/providers.rs"]
 mod providers;
+#[path = "roll/refusals.rs"]
+mod refusals;
 #[path = "roll/replay.rs"]
 mod replay;
 #[path = "roll/requests.rs"]
