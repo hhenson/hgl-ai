@@ -233,5 +233,16 @@
         }
       }
     ]
+  },
+  "seen": {
+    "labels": [
+      {
+        "full_repo": "acme/demo",
+        "number": 41,
+        "label": "risk-high",
+        "from": 330
+      }
+    ],
+    "whole": true
   }
 }
