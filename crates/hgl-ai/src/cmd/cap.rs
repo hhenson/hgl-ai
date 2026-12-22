@@ -4,6 +4,8 @@
 use std::cell::Cell;
 use std::ffi::OsString;
 #[cfg(target_os = "linux")]
+use std::io::ErrorKind;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -15,7 +17,7 @@ use hgl_ai_cap::{
     admission::{Host, Inside, Nested, Settings, Share},
 };
 #[cfg(target_os = "linux")]
-use hgl_ai_config::{Config, cap::Cap, parse_duration};
+use hgl_ai_config::{Config, ConfigError, cap::Cap, parse_duration};
 
 use super::Ctx;
 use super::note::duration;
@@ -83,19 +85,22 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     .context("running the command")
 }
 
-/// Reads `[cap]`. A host without a configuration has the defaults. One that cannot be read
-/// gives none, and says so once: caps work without the rest of it.
+/// Reads `[cap]`. A host without a configuration has the defaults. One that cannot be read,
+/// or looked up, gives none, and says so once: caps work without the rest of it.
 #[cfg(target_os = "linux")]
 fn settings(path: Option<PathBuf>) -> impl Fn() -> Option<Settings> {
     let told = Cell::new(false);
     move || {
-        let Some(path) = path.as_ref().filter(|p| p.exists()) else {
+        let Some(path) = &path else {
             return Some(in_force(&Cap::default()));
         };
         match Config::load(path) {
             Ok(c) => {
                 told.set(false);
                 Some(in_force(&c.cap))
+            }
+            Err(ConfigError::Read { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Some(in_force(&Cap::default()))
             }
             Err(e) => {
                 if !told.replace(true) {
@@ -185,5 +190,8 @@ mod tests {
         assert_eq!(read(), Some(set));
         std::fs::write(&path, "[cap]\nrecheck = 1\n").unwrap();
         assert_eq!(read(), None);
+        // The lookup fails, which does not say that there is no file.
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(settings(Some(path.join("config.toml")))(), None);
     }
 }

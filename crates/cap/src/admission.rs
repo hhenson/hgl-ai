@@ -336,7 +336,7 @@ impl Host {
             if waiting.due(now, true, settings.report_every) {
                 waiting.say(now, BUSY, &settings);
             }
-            (self.pause)(crate::POLL);
+            self.rest(crate::POLL);
         };
         // Under the gate no cap is admitted between the two steps, so the share is never
         // seen free if the outer cap ends there.
@@ -356,6 +356,15 @@ impl Host {
         };
         waiting.over((self.now)(), how);
         Ok(nested)
+    }
+
+    /// Pause before the next check, then read the settings for it. Never under the gate:
+    /// the file may be slow to read.
+    fn rest(&self, pause: Duration) {
+        (self.pause)(pause);
+        if let Some(settings) = (self.read)() {
+            self.settings.set(settings);
+        }
     }
 
     /// The right to check and take shares; `None` while another has it.
@@ -428,12 +437,7 @@ impl Host {
             if waiting.due(now, busy, settings.report_every) {
                 waiting.say(now, &self.explain(&entry, &why, now), &settings);
             }
-            if busy {
-                (self.pause)(crate::POLL);
-            } else {
-                (self.pause)(settings.recheck);
-                self.settings.set((self.read)().unwrap_or(settings));
-            }
+            self.rest(if busy { crate::POLL } else { settings.recheck });
         }
     }
 
@@ -784,6 +788,34 @@ mod tests {
             assert!(line.contains(&format!("for {waited}: ")), "{said:?}");
             assert!(line.contains("of 80G (cap.total_gib)"), "{said:?}");
             assert!(line.contains("recheck 7s, report_every 14s"), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn settings_changed_while_another_cap_is_checked_hold_at_the_next_check() {
+        for nested in [false, true] {
+            let lab = Lab::new();
+            let _running = lab.never().admit(30 * G, silent).unwrap();
+            let outer = lab.never().admit(G, silent).unwrap();
+            let (share, slice) = names(&outer);
+            let held = RefCell::new(Some((outer, lab.never().gate().unwrap())));
+            let settings = lab.settings.clone();
+            let host = lab.host(move |n| match n {
+                2 => settings.set(Some(Settings {
+                    total: 60 * G,
+                    ..SETTINGS
+                })),
+                3 => settings.set(None),
+                4 => drop(held.borrow_mut().take()),
+                _ => assert!(n < 4),
+            });
+            if nested {
+                let joined = host.join(Some(&share), Some(&slice), silent).unwrap();
+                assert!(matches!(joined, Nested::Outside));
+            }
+            // 30 and 40 fit in the old total of 70.
+            let e = host.admit_now(40 * G, silent).unwrap_err().to_string();
+            assert!(e.contains("have 30G of 60G"), "{e}");
         }
     }
 
