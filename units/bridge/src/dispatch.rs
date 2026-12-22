@@ -642,6 +642,7 @@ impl SeatRt {
         state: &RunState,
         opts: &Options,
         turns: &mut Turns,
+        trees: &bound::Trees,
     ) -> Result<()> {
         if self.retiring || self.running.is_some() {
             return Ok(());
@@ -673,7 +674,10 @@ impl SeatRt {
             if let Some(topic) = topics::name(&self.cfg.name, msg)? {
                 // The topic's writes take this record in their turn.
                 drop(doc);
-                match self.on_topic(bus, state, opts, turns, i, &topic).await? {
+                match self
+                    .on_topic(bus, state, opts, turns, trees, (i, &topic))
+                    .await?
+                {
                     topics::Taken::Started => return Ok(()),
                     topics::Taken::Waits => i += 1,
                     topics::Taken::Over => {}
@@ -779,6 +783,7 @@ impl SeatRt {
             job: job.id.clone(),
             delivery: Some(d),
             topic: None,
+            claims: None,
             decision,
             warning,
             ending: false,

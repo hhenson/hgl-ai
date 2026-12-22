@@ -343,6 +343,8 @@ struct RunningTurn {
     delivery: Option<Delivery>,
     /// The topic whose session runs, for a control seat's turn on a task.
     topic: Option<Document>,
+    /// The task tree that a topic's turn has to itself, as a worker's has.
+    claims: Option<String>,
     decision: mpsc::Sender<Value>,
     warning: Arc<Mutex<Option<String>>>,
     ending: bool,
