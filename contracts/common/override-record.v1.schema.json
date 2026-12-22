@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "override-record.v1: the body of `evt.<unit>.override`, the record of one override: who asked, the reason, the thread, the way, the item, done or refused, and what it changed. The kit publishes it; state folds it.",
+  "description": "override-record.v1: the body of `evt.<unit>.override`, the record of one override: who asked, the reason, the thread, the way, the item, done or refused, and what it changed. The kit publishes it; state folds it. In parts (hgl-ai#2718): each of the two values of a rewrite is inline or in parts. The kit writes the parts first, then this record, then the event, all under the request's id, so no record names a part that is not there. A second attempt under the same request id derives the same values, since the way finds its own write; it writes each part at its key again, over what the first attempt left, before it writes the record. Once there is a record, no attempt writes a part. A part of a request that has no record, or above the record's count, belongs to no value. The parts are kept as long as the unit's own copy of the record. The record's digest decides: a reader that needs the value joins the parts in order and checks `bytes` and `sha256` over them. Where a part is missing or does not decode, or either differs, the value is unreadable, and what was joined is never taken for it. A reader that does not need the value, as state's fold, ignores the parts. Over a bound (hgl-ai#2718): a request that keeps override.v1's rules but is over a bound of override.v2 is refused before anything is done, and that refusal is recorded too, with `cut`. `set_aside` is at most 64 entries of 256 characters.",
   "type": "object",
   "required": [
     "request",
@@ -84,9 +84,97 @@
       ]
     },
     "refusal": {
-      "description": "Why the unit refused it.",
+      "description": "Why the unit refused it. The kit cuts it to 4096 characters, so that a refusal's record always fits (hgl-ai#2718).",
       "type": "string",
       "minLength": 1
+    },
+    "cut": {
+      "type": "object",
+      "description": "Added (hgl-ai#2718). Only on a refusal, of a request over a bound of override.v2: each field that this record does not hold whole, with the length and the digest of what the request gave. At least one is there. The request's own body stays whole in the unit's claim of it.",
+      "properties": {
+        "way": {
+          "type": "object",
+          "description": "`way` holds its first 64 characters. The bytes are the whole way's.",
+          "required": [
+            "bytes",
+            "sha256"
+          ],
+          "properties": {
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The length in bytes of what the request gave."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "The SHA-256 in hex of those bytes."
+            }
+          }
+        },
+        "reason": {
+          "type": "object",
+          "description": "`reason` holds its first 4096 characters. The bytes are the whole reason's in UTF-8.",
+          "required": [
+            "bytes",
+            "sha256"
+          ],
+          "properties": {
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The length in bytes of what the request gave."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "The SHA-256 in hex of those bytes."
+            }
+          }
+        },
+        "item": {
+          "type": "object",
+          "description": "`item` holds only the fields that this contract names: `id`, `repo`, `pr`, `head` and `at`. The bytes are the whole item's as compact JSON in UTF-8: no white space between its tokens, and the keys of every object in it, at each depth, sorted by their code points. The request's order does not count, since the claim that a retry reads does not keep it.",
+          "required": [
+            "bytes",
+            "sha256"
+          ],
+          "properties": {
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The length in bytes of what the request gave."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "The SHA-256 in hex of those bytes."
+            }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "description": "Every `cut` matches this branch. A further match rules it out."
+        },
+        {
+          "description": "A `cut` that names no field.",
+          "properties": {
+            "way": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            },
+            "reason": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            },
+            "item": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        }
+      ]
     },
     "set_aside": {
       "description": "Each constraint or control that the way set aside.",
@@ -97,10 +185,62 @@
       }
     },
     "before": {
-      "description": "A rewrite: the record before."
+      "description": "A rewrite: the record before. Where it is too large, `before_parts`."
+    },
+    "before_parts": {
+      "type": "object",
+      "description": "Added (hgl-ai#2718). A rewrite whose record would pass the limit of an EVT message or of a hub document with its values inline: the record before, kept in parts (override-part.v1), in place of `before`. A small value stays inline, as before.",
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "The SHA-256 in hex of the value's JSON text, the bytes that the parts hold together."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The length of that text in bytes."
+        },
+        "parts": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many parts there are: `doc.<unit>.override-part.<request>.before.<n>`, n from 1. The unit is the envelope's sender's and the request is this record's."
+        }
+      },
+      "required": [
+        "sha256",
+        "bytes",
+        "parts"
+      ]
     },
     "after": {
-      "description": "A rewrite: the record after."
+      "description": "A rewrite: the record after. Where it is too large, `after_parts`."
+    },
+    "after_parts": {
+      "type": "object",
+      "description": "Added (hgl-ai#2718). A rewrite whose record would pass the limit of an EVT message or of a hub document with its values inline: the record after, kept in parts (override-part.v1), in place of `after`. A small value stays inline, as before.",
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "The SHA-256 in hex of the value's JSON text, the bytes that the parts hold together."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The length of that text in bytes."
+        },
+        "parts": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many parts there are: `doc.<unit>.override-part.<request>.after.<n>`, n from 1. The unit is the envelope's sender's and the request is this record's."
+        }
+      },
+      "required": [
+        "sha256",
+        "bytes",
+        "parts"
+      ]
     },
     "revision": {
       "description": "A rewrite: the record's new revision.",
@@ -130,6 +270,69 @@
       "required": [
         "refusal"
       ]
+    },
+    {
+      "description": "`before` is inline or in parts, never both. This branch rules out a record with both. It matches only a record that one of the first two branches matches, so it never lets one in.",
+      "required": [
+        "before",
+        "before_parts"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "outcome": {
+              "const": "done"
+            }
+          }
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "refused"
+            }
+          },
+          "required": [
+            "refusal"
+          ]
+        }
+      ]
+    },
+    {
+      "description": "`after` is inline or in parts, never both. This branch rules out a record with both. It matches only a record that one of the first two branches matches, so it never lets one in.",
+      "required": [
+        "after",
+        "after_parts"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "outcome": {
+              "const": "done"
+            }
+          }
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "refused"
+            }
+          },
+          "required": [
+            "refusal"
+          ]
+        }
+      ]
+    },
+    {
+      "description": "Only a refusal has `cut`. This branch rules out a record of what was done with one.",
+      "required": [
+        "cut"
+      ],
+      "properties": {
+        "outcome": {
+          "const": "done"
+        }
+      }
     }
   ]
 }
