@@ -131,12 +131,11 @@ fn a_late_landing_reaches_the_release_that_packed_it() {
     for event in [&first, &release, &later, &skipped] {
         p.ingest(event, REPO);
     }
-    let inputs = &p.release_inputs[NEXT];
+    let inputs = p.inputs(NEXT);
     assert_eq!(inputs["builder"], MAIN);
     assert_eq!(inputs["tester"], OLD);
     assert_eq!(p.main_versions["builder"], LAST);
-    // The release itself comes last. What it packed of a unit that moved
-    // on since is not certain, so the snapshot does not name it.
+    // The release itself comes last, after a unit that it packs moved on.
     let mut p = Plan {
         places: Some(Default::default()),
         ..Default::default()
@@ -144,8 +143,7 @@ fn a_late_landing_reaches_the_release_that_packed_it() {
     for event in [&first, &skipped, &later, &release] {
         p.ingest(event, REPO);
     }
-    assert_eq!(p.release_inputs[NEXT].get("builder"), None);
-    assert_eq!(p.release_inputs[NEXT]["tester"], OLD);
+    assert_eq!(p.inputs(NEXT), inputs);
 }
 
 #[test]

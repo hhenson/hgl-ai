@@ -1,10 +1,12 @@
-//! Events skipped, given again by `unskip`, copied and pruned in between.
-//! Whatever the order, the set comes to what the stream says, or refuses.
+//! Events skipped, given again by `unskip`, copied and pruned in between, and
+//! landings found through the record of a package.
+//! Whatever the order, the set comes to what the stream says. It refuses only
+//! what a prune left in doubt.
 use super::*;
 use hgl_ai_kit::Place;
 
 const REPO: &str = "demo";
-const RELEASE: &str = "f";
+const RELEASES: [&str; 2] = ["f", "g"];
 
 #[derive(Clone, Copy)]
 enum E {
@@ -13,8 +15,10 @@ enum E {
     // A build of builder at a version, and a run of that build.
     Build(u64, &'static str, bool),
     Run(u64, u64, &'static str, bool),
+    // A request for a version of builder that a tick carries out.
+    Roll(&'static str),
 }
-use E::{Build, Land, Run};
+use E::{Build, Land, Roll as Ask, Run};
 
 fn head(version: &str) -> String {
     version.repeat(40)
@@ -44,6 +48,7 @@ impl E {
                 body["build"] = json!(id(build));
                 ("evt.tester.verdict", body)
             }
+            Ask(_) => ("evt.scheduler.tick", json!({})),
         };
         let env = json!({"id":seq.to_string(),"kind":kind,"v":1,"time":"20261218T000000Z",
             "sender":"demo","about":{"repo":REPO}});
@@ -59,10 +64,26 @@ impl E {
 struct Says {
     // Version, build and run that would roll.
     rolls: Option<(String, String, String)>,
-    // The version of builder that the release packs, by the landings.
-    packs: Option<String>,
-    // The versions that a package of the release can hold.
-    holds: Vec<String>,
+    // Each release and the version of builder that it packs, by the landings.
+    packs: Vec<(&'static str, String)>,
+    // Each release and the versions that its package can hold.
+    holds: Vec<(&'static str, String)>,
+}
+
+// The record of an artifact of a version, which names its landing: event `n`
+// of the case, if the hub still has it.
+fn artifact(p: &mut Plan, unit: &str, version: &str, n: Option<usize>) -> Value {
+    let body = json!({"purpose":"artifact","repo":REPO,"unit":unit,
+        "head":head(version),"platform":"linux","arch":"x86_64"});
+    let origin = Origin {
+        event: version.into(),
+        place: n.map(|n| 10 * (n as u64 + 1)),
+        other: false,
+    };
+    p.origins.insert(version.into(), origin);
+    json!({"id":version,"unit":unit,"version":head(version),
+        "platform":"linux","arch":"x86_64",
+        "asked":{"event":{"kind":"evt.lander.landed","id":version,"body":body}}})
 }
 
 fn says(p: &mut Plan, events: &[E], expired: bool) -> Says {
@@ -70,33 +91,24 @@ fn says(p: &mut Plan, events: &[E], expired: bool) -> Says {
         let of = |map: &Map<String, String>| map["linux-x86_64"].clone();
         (e.version, of(&e.builds), of(&e.runs))
     });
-    let packs = p
-        .release_inputs
-        .get(&head(RELEASE))
-        .and_then(|inputs| inputs.get("builder"))
-        .cloned();
-    // Each version has an artifact that names its landing.
+    let packs = RELEASES.into_iter().filter_map(|release| {
+        let inputs = p.inputs(&head(release));
+        Some((release, inputs.get("builder")?.clone()))
+    });
+    let packs = packs.collect();
     let mut holds = Vec::new();
     for (n, event) in events.iter().enumerate() {
         let Land(version, "builder") = event else {
             continue;
         };
-        let body = json!({"purpose":"artifact","repo":REPO,"unit":"builder",
-            "head":head(version),"platform":"linux","arch":"x86_64"});
-        let artifact = json!({"id":version,"unit":"builder","version":head(version),
-            "platform":"linux","arch":"x86_64",
-            "asked":{"event":{"kind":"evt.lander.landed","id":version,"body":body}}});
-        let origin = Origin {
-            event: (*version).into(),
-            place: (!expired).then_some(10 * (n as u64 + 1)),
-            other: false,
-        };
-        p.origins.insert((*version).into(), origin);
-        let package = json!({"version":head(RELEASE)});
-        if p.landing("release", &head(RELEASE)).is_some()
-            && p.check_origin(REPO, &package, &artifact).is_ok()
-        {
-            holds.push(head(version));
+        let artifact = artifact(p, "builder", version, (!expired).then_some(n));
+        for release in RELEASES {
+            let package = json!({"version":head(release)});
+            if p.landing("release", &head(release)).is_some()
+                && p.check_origin(REPO, &package, &artifact).is_ok()
+            {
+                holds.push((release, head(version)));
+            }
         }
         p.origins.remove(*version);
     }
@@ -118,7 +130,10 @@ struct Change {
 struct Case<'a> {
     events: &'a [E],
     changed: Vec<Change>,
-    attempts: usize,
+    // The attempts and the last landings that a prune keeps.
+    kept: (usize, usize),
+    // A landing that a package's record shows, and the step before which it does.
+    found: Option<(usize, usize)>,
 }
 
 // When the set is pruned: never, after each event, or after one of them.
@@ -135,7 +150,7 @@ async fn run(proof: &Proof<'_>, case: &Case<'_>, prune: Prune, last_first: bool)
         fences: Some(Default::default()),
         ..Default::default()
     };
-    p.limits.values.attempts = case.attempts;
+    (p.limits.values.attempts, p.limits.values.landings) = case.kept;
     let mut order: Vec<(u64, E)> = Vec::new();
     for (n, event) in case.events.iter().enumerate() {
         let change = case.changed.iter().find(|change| change.event == n);
@@ -157,7 +172,27 @@ async fn run(proof: &Proof<'_>, case: &Case<'_>, prune: Prune, last_first: bool)
         late.reverse();
     }
     for (n, (at, event)) in order.into_iter().chain(late).enumerate() {
+        if let Some((landing, step)) = case.found
+            && step == n
+            && let Land(version, unit) = case.events[landing]
+        {
+            let artifact = artifact(&mut p, unit, version, Some(landing));
+            proof.find_origin(&mut p, &artifact).await;
+            if prune == Prune::Always {
+                proof.prune(&mut p, &Map::new()).await.unwrap();
+            }
+        }
         p.ingest(&event.at(at), REPO);
+        if let Ask(version) = event {
+            let ask = Roll {
+                unit: "builder".into(),
+                version: head(version),
+                ..Default::default()
+            };
+            p.asks.insert("ask".into(), ask);
+            p.set_target("ask");
+            p.asks.remove("ask");
+        }
         if prune == Prune::Always || prune == Prune::After(n) {
             proof.prune(&mut p, &Map::new()).await.unwrap();
         }
@@ -171,6 +206,9 @@ fn changes(events: &[E], most: usize) -> Vec<Vec<Change>> {
     let mut all: Vec<Vec<Change>> = vec![vec![]];
     let count = events.len();
     for (event, what) in events.iter().enumerate() {
+        if matches!(what, Ask(_)) {
+            continue;
+        }
         let copies = (event + 1..=count).filter(|at| most < 3 || *at == count);
         let copies = copies.map(|at| Some(10 * at as u64 + 1 + event as u64));
         let mut choices = vec![(true, None)];
@@ -208,7 +246,8 @@ async fn any_change(events: &[E], changed: Vec<Change>, expected: &Says) {
     let case = Case {
         events,
         changed,
-        attempts: 1,
+        kept: (1, 2),
+        found: None,
     };
     let mut p = run(&proof(&hub, &schemas), &case, Prune::Always, false).await;
     assert_eq!(says(&mut p, events, false), *expected);
@@ -231,38 +270,87 @@ async fn any_order(events: &[E], most: usize) {
     let straight = Case {
         events,
         changed: vec![],
-        attempts: 8,
+        kept: (8, 2),
+        found: None,
     };
     let mut p = run(&proof, &straight, Prune::Never, false).await;
     let truth = says(&mut p, events, false);
+    let asked = events.iter().any(|event| matches!(event, Ask(_)));
     for changed in changes(events, most) {
         let late = changed.iter().filter(|change| change.skipped).count();
-        let prunes = [Prune::Never, Prune::Always]
-            .into_iter()
-            .chain((0..events.len() + most).map(Prune::After));
-        for prune in prunes {
-            for (attempts, last_first) in [(1, false), (1, true), (2, false), (2, true)] {
-                if prune != Prune::Always && attempts > 1 || last_first && late < 2 {
-                    continue;
-                }
-                let case = Case {
-                    events,
-                    changed: changed.clone(),
-                    attempts,
-                };
-                let mut p = run(&proof, &case, prune, last_first).await;
-                for expired in [false, true] {
-                    let now = says(&mut p, events, expired);
-                    let why = format!(
-                        "{changed:?} {prune:?} attempts={attempts} last_first={last_first} \
-                         expired={expired}: {now:?}, not {truth:?}"
-                    );
-                    if prune == Prune::Never {
-                        assert_eq!(now.rolls, truth.rolls, "{why}");
+        let copies = changed.iter().filter(|change| change.copy.is_some());
+        let steps = events.len() + copies.count();
+        // Each skipped landing can be found before any step. With many
+        // changes, only where nothing was copied.
+        let few = changed.len() < 3 || changed.iter().all(|change| change.copy.is_none());
+        let found = changed
+            .iter()
+            .filter(|_| few)
+            .filter(|change| change.skipped && matches!(events[change.event], Land(..)))
+            .flat_map(|change| (0..steps).map(|step| Some((change.event, step))));
+        for found in std::iter::once(None).chain(found) {
+            // With a landing found, a prune at each event is the hardest case.
+            let after = if found.is_some() { 0 } else { steps };
+            let prunes = [Prune::Never, Prune::Always]
+                .into_iter()
+                .chain((0..after).map(Prune::After));
+            for prune in prunes {
+                for (kept, last_first) in [
+                    ((1, 2), false),
+                    ((1, 2), true),
+                    ((2, 2), false),
+                    ((2, 2), true),
+                    ((1, 1), false),
+                    ((1, 1), true),
+                ] {
+                    if prune != Prune::Always && kept != (1, 2)
+                        || found.is_some() && kept.0 > 1
+                        || last_first && late < 2
+                    {
+                        continue;
                     }
-                    assert!(now.rolls.is_none() || now.rolls == truth.rolls, "{why}");
-                    assert!(now.packs.is_none() || now.packs == truth.packs, "{why}");
-                    assert!(now.holds.iter().all(|v| truth.holds.contains(v)), "{why}");
+                    let case = Case {
+                        events,
+                        changed: changed.clone(),
+                        kept,
+                        found,
+                    };
+                    let mut p = run(&proof, &case, prune, last_first).await;
+                    for expired in [false, true] {
+                        let now = says(&mut p, events, expired);
+                        let why = || {
+                            format!(
+                                "{changed:?} {found:?} {prune:?} kept={kept:?} \
+                             last_first={last_first} expired={expired}: {now:?}, not {truth:?}"
+                            )
+                        };
+                        if prune == Prune::Never {
+                            assert_eq!(now.rolls, truth.rolls, "{}", why());
+                            assert_eq!(now.packs, truth.packs, "{}", why());
+                            assert_eq!(now.holds, truth.holds, "{}", why());
+                        }
+                        // Nothing in use is in doubt, whatever was dropped.
+                        if changed.is_empty() {
+                            // The service refuses a request for a dropped version.
+                            if !asked {
+                                assert_eq!(now.rolls, truth.rolls, "{}", why());
+                            }
+                            let last = truth.packs.last();
+                            assert_eq!(now.packs.last(), last, "{}", why());
+                            assert_eq!(now.holds.last(), last, "{}", why());
+                        }
+                        assert!(now.rolls.is_none() || now.rolls == truth.rolls, "{}", why());
+                        assert!(
+                            now.packs.iter().all(|v| truth.packs.contains(v)),
+                            "{}",
+                            why()
+                        );
+                        assert!(
+                            now.holds.iter().all(|v| truth.holds.contains(v)),
+                            "{}",
+                            why()
+                        );
+                    }
                 }
             }
         }
@@ -273,7 +361,8 @@ const A: E = Land("a", "builder");
 const B: E = Land("b", "builder");
 const C: E = Land("c", "builder");
 const D: E = Land("d", "builder");
-const R: E = Land(RELEASE, "release");
+const R: E = Land("f", "release");
+const S: E = Land("g", "release");
 
 #[tokio::test(start_paused = true)]
 async fn a_later_failure_of_a_build_always_counts() {
@@ -339,11 +428,25 @@ async fn a_release_packs_what_landed_last_before_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn each_release_packs_what_landed_last_before_it() {
+    any_order(&[A, B, R, S], 2).await;
+    any_order(&[A, R, B, S, C], 2).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_unit_wants_its_last_landing() {
     let first = [A, Build(1, "a", true), Run(2, 1, "a", true)];
     let next = [B, Build(3, "b", true), Run(4, 3, "b", true)];
     any_order(&[&first[..], &next].concat(), 2).await;
     any_order(&[&first[..], &next, &[C]].concat(), 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_roll_by_request_stands_until_a_later_landing() {
+    let built = [Build(1, "b", true), Run(2, 1, "b", true), Ask("b")];
+    any_order(&[&[B, A, C][..], &built].concat(), 2).await;
+    any_order(&[&[A, B][..], &built, &[C]].concat(), 1).await;
+    any_order(&[&[B][..], &built, &[Build(3, "e", true)]].concat(), 1).await;
 }
 
 // With one attempt kept, the landing before the last one keeps its results.
@@ -360,11 +463,86 @@ async fn the_landing_before_the_last_one_can_still_take_its_place() {
         vec![first],
         &Says {
             rolls: Some((head("b"), id(1), id(2))),
-            packs: Some(head("b")),
-            holds: vec![head("b")],
+            packs: vec![("f", head("b"))],
+            holds: vec![("f", head("b"))],
         },
     )
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_setting_says_how_many_landings_keep_their_results() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = hub.connect("deploy");
+    let schemas = Schemas::open("../../contracts".into()).unwrap();
+    let mut p = Plan::default();
+    for (at, event) in [(10, A), (20, B), (30, C), (40, D)] {
+        p.ingest(&event.at(at), REPO);
+        let Land(version, _) = event else { continue };
+        p.ingest(&Build(at, version, true).at(at + 1), REPO);
+    }
+    for landings in [4, 3, 1] {
+        p.limits.values.landings = landings;
+        let proof = proof(&hub, &schemas);
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert_eq!(
+            (p.landed["builder"].len(), p.builds.len()),
+            (landings, landings)
+        );
+    }
+}
+
+// A copy of A hides the roll for a while.
+#[tokio::test(start_paused = true)]
+async fn a_roll_keeps_its_results_behind_a_later_landing() {
+    let copied = Change {
+        event: 1,
+        skipped: true,
+        copy: Some(61),
+    };
+    let events = [B, A, C, Build(1, "b", true), Run(2, 1, "b", true), Ask("b")];
+    let expected = Says {
+        rolls: Some((head("b"), id(1), id(2))),
+        packs: vec![],
+        holds: vec![],
+    };
+    any_change(&events, vec![copied], &expected).await;
+}
+
+// Before `unskip`: a release is known by its place alone, and what landed
+// last before it was dropped.
+#[tokio::test(start_paused = true)]
+async fn a_release_that_was_found_does_not_hold_an_older_landing() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = hub.connect("deploy");
+    let schemas = Schemas::open("../../contracts".into()).unwrap();
+    let proof = proof(&hub, &schemas);
+    let events = [A, B, R, C, D];
+    let mut p = Plan::default();
+    (p.limits.values.attempts, p.limits.values.landings) = (1, 1);
+    for (at, event) in [(10, A), (20, B), (40, C), (50, D)] {
+        p.ingest(&event.at(at), REPO);
+    }
+    proof.prune(&mut p, &Map::new()).await.unwrap();
+    let package = artifact(&mut p, "release", "f", Some(2));
+    proof.find_origin(&mut p, &package).await;
+    assert_eq!(says(&mut p, &events, false).holds, []);
+}
+
+// Before `unskip`: it has no platforms yet, so it could not roll.
+#[tokio::test(start_paused = true)]
+async fn a_landing_that_was_found_is_not_wanted_yet() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let hub = hub.connect("deploy");
+    let schemas = Schemas::open("../../contracts".into()).unwrap();
+    let mut p = Plan::default();
+    p.ingest(&A.at(10), REPO);
+    let package = artifact(&mut p, "builder", "b", Some(1));
+    proof(&hub, &schemas).find_origin(&mut p, &package).await;
+    assert_eq!(p.wanted["builder"], head("a"));
+    assert_eq!(p.main_versions["builder"], head("b"));
+    p.ingest(&B.at(20), REPO);
+    assert_eq!(p.wanted["builder"], head("b"));
 }
 
 // Before `unskip`: only a copy of the build came, after a newer failure.

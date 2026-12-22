@@ -3494,10 +3494,12 @@ async fn hold_historical_package(f: &Fleet, missing_verdict: &str) -> (Value, Va
     assert!(p.blocked.unwrap().contains("wrong packed input"));
     let hub = f.hub("deploy");
     let (mut p, rev) = Plan::load(hub).await.unwrap();
-    p.release_inputs
-        .get_mut(MAIN)
-        .unwrap()
-        .insert("tester".into(), OLD.into());
+    // MAIN of the unit landed only after the release.
+    let mut set = json!(p);
+    let landings = &mut set["places"]["landings"];
+    let release = landings["release"][MAIN].as_u64().unwrap();
+    landings["tester"] = json!({OLD:release,MAIN:release + 1});
+    p = serde_json::from_value(set).unwrap();
     p.landed
         .get_mut("tester")
         .unwrap()

@@ -219,11 +219,13 @@ async fn known_landings_must_agree_with_the_packed_version() {
     refused(ask, late, "landed after release").await;
 }
 
-// The set knows the landing of builder@OLD, not what the release packed.
+// The set knows the landing of builder@OLD, not what the release packed: one
+// in between was dropped.
 fn landed_input(set: &mut Value) {
     release_only(set);
     set["landed"]["builder"] = json!({OLD:["linux-x86_64"]});
     set["places"]["landings"]["builder"] = json!({OLD:1});
+    set["fences"]["landings"]["builder"] = json!([[2, 2]]);
 }
 
 fn by_hand(b: &mut Value) {
