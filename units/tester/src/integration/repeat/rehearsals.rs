@@ -95,7 +95,10 @@ async fn only_a_sound_set_is_queued_and_it_ends_as_retired() {
         let again = ask(&mut p, &mut service, RUN, &request).await;
         assert_eq!((again.state, again.reason), (first.state, first.reason));
     }
-    assert!(h.doc_keys("doc.tester.").await.unwrap().is_empty());
+    // The kit keeps its own record of each request, also of a refused one.
+    for own in ["doc.tester.run.", "doc.tester.request."] {
+        assert!(h.doc_keys(own).await.unwrap().is_empty(), "{own}");
+    }
 
     let reply = ask(&mut p, &mut service, RUN, &good).await;
     assert_eq!(reply.state, State::Accepted, "{reply:?}");
