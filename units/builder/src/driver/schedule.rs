@@ -436,17 +436,9 @@ impl<'a> Schedule<'a> {
         cancel.cancel();
     }
 
-    fn finished(
-        &mut self,
-        index: usize,
-        mut done: Completion,
-        ctx: &StepContext<'_>,
-        cancel: &Cancel,
-    ) {
+    fn finished(&mut self, index: usize, done: Completion, ctx: &StepContext<'_>, cancel: &Cancel) {
         let opts = ctx.opts;
         if let Some(policy) = &opts.admission {
-            let measured = done.summary.peak_bytes;
-            done.summary.peak_at_us = measured.map(|_| chrono::Utc::now().timestamp_micros());
             policy.host.record(
                 &super::peaks::namespace(&ctx.recipe.repo, ctx.recipe.unit.as_deref()),
                 &self.summary.id,

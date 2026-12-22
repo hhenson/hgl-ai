@@ -312,9 +312,20 @@ mod tests {
     use super::*;
     use crate::driver::compiler_recipe;
 
+    /// With the average of a Linux host, on each platform.
+    fn two_seconds() -> CpuWindow {
+        CpuWindow {
+            times: Times {
+                average: Duration::from_secs(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn cpu_uses_tick_deltas_over_an_interval() {
-        let mut cpu = CpuWindow::default();
+        let mut cpu = two_seconds();
         let read = |cpu: &mut CpuWindow, sec, line| {
             cpu.update(128, Duration::from_secs(sec), line).unwrap()
         };
@@ -328,7 +339,7 @@ mod tests {
 
     #[test]
     fn bursts_keep_the_recent_delta_and_its_launch_cutoff() {
-        let mut cpu = CpuWindow::default();
+        let mut cpu = two_seconds();
         let mut read = |ms, line| {
             let idle = cpu.update(32, Duration::from_millis(ms), line).unwrap();
             (idle, cpu.since)
