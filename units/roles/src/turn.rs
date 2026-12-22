@@ -644,7 +644,11 @@ async fn review_turn(
         scope: Some(&scope),
         out: Default::default(),
     };
-    let mut prompt = prompt::review(j, review, &scope);
+    let mut prompt = if review.signoff {
+        prompt::signoff(j, review, &scope)
+    } else {
+        prompt::review(j, review, &scope)
+    };
     scope.append_diff(&ck.trees, review, &mut prompt)?;
     let mut run = Run::default();
     if let Err(e) =
@@ -664,7 +668,12 @@ async fn review_turn(
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
     } else if messages.is_empty() {
-        fail(j, &mut result, "missing review receipt", None);
+        let why = if review.signoff {
+            "missing sign-off"
+        } else {
+            "missing review receipt"
+        };
+        fail(j, &mut result, why, None);
     }
     if result["outcome"] != "clean" {
         messages.clear();

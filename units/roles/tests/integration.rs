@@ -224,7 +224,11 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
             let kind = msg["kind"].as_str().unwrap();
             let version = if matches!(
                 kind,
-                "evt.roles.run" | "evt.roles.done" | "evt.roles.receipt" | "req.builder.run"
+                "evt.roles.run"
+                    | "evt.roles.done"
+                    | "evt.roles.receipt"
+                    | "evt.roles.signoff"
+                    | "req.builder.run"
             ) {
                 2
             } else {

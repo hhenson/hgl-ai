@@ -157,6 +157,33 @@ pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
     s
 }
 
+pub fn signoff(j: &Job, r: &Review, scope: &Scope) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nYour sign-off is asked for {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        r.pr,
+        j.repo(),
+        j.issue(),
+        r.head,
+        scope.main
+    );
+    s.push_str("The architect's bar applies to this change. Read the whole assigned diff and judge it against the agreed design, the contracts and the recorded rulings. A reviewer checks it for defects apart from this. An earlier sign-off covers its own head only.\n");
+    let receipt = json!({"kind":"signoff","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
+        "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
+    let _ = writeln!(
+        s,
+        "Send exactly one answer. To sign off, send this JSON with `hgl-ai note send --kind signoff --body-file -` on stdin, with what you checked as evidence and any limitations. To withhold it, send `hgl-ai note send --kind blocked --body-file -` with each objection, its file and line. The bridge publishes the answer.\n{receipt}"
+    );
+    context(j, &mut s);
+    s
+}
+
 fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
     let stamp = &review.stamp;
     let head = &review.head;

@@ -98,23 +98,28 @@ pub fn check_handoff(h: &Value) -> Result<()> {
 impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
-        let b = &j.binding;
         let reviewer = j.role == "reviewer";
+        let signoff = j.role == "architect";
+        if signoff {
+            j.take_topic(&v["topic"])?;
+        }
+        let b = &j.binding;
         let worker = j.seat["role"].as_str().unwrap_or_default();
         ensure!(
-            ((j.role == "implementor" && worker == "impl")
-                || (reviewer && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$")))
-                && j.seat["kind"] == "worker"
-                && j.seat.get("name").is_none()
-                && j.target["kind"] == "tree"
-                && j.target
-                    .get("review")
-                    .is_none_or(|r| r == false || (reviewer && r == true))
-                && j.target.get("tree").is_none()
-                && j.target["repo"] == j.seat["repo"]
-                && j.target["issue"] == j.seat["issue"]
-                && matches(j.repo(), r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
-                && j.issue() > 0,
+            signoff
+                || ((j.role == "implementor" && worker == "impl")
+                    || (reviewer && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$")))
+                    && j.seat["kind"] == "worker"
+                    && j.seat.get("name").is_none()
+                    && j.target["kind"] == "tree"
+                    && j.target
+                        .get("review")
+                        .is_none_or(|r| r == false || (reviewer && r == true))
+                    && j.target.get("tree").is_none()
+                    && j.target["repo"] == j.seat["repo"]
+                    && j.target["issue"] == j.seat["issue"]
+                    && matches(j.repo(), r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
+                    && j.issue() > 0,
             "expected the worker's own task tree"
         );
         ensure!(
@@ -139,7 +144,7 @@ impl Job {
         ensure!(
             v["probe"].is_null()
                 && v["override"].is_null()
-                && v["topic"].is_null()
+                && (signoff || v["topic"].is_null())
                 && v["set_trees"].is_null(),
             "expected a task turn"
         );
@@ -165,7 +170,7 @@ impl Job {
                 "bad history"
             );
         }
-        if reviewer {
+        if reviewer || signoff {
             j.review = Some(crate::review::Review::parse(&j)?);
             ensure!(
                 j.resume().is_some() || j.thread.is_some(),
@@ -245,10 +250,49 @@ impl Job {
         }
         Ok(j)
     }
+    /// A control seat works on a task in that task's topic, which has the
+    /// binding, the session and the tree's claim, as a worker has its own.
+    fn take_topic(&mut self, topic: &Value) -> Result<()> {
+        let seat = &topic["seat"];
+        let name = &self.seat["name"];
+        ensure!(
+            self.seat["kind"] == "control"
+                && name
+                    .as_str()
+                    .is_some_and(|s| matches(s, r"^[a-z0-9][a-z0-9_-]{0,31}$"))
+                && self.target["kind"] == "inbox"
+                && seat["kind"] == "topic"
+                && seat["name"] == *name
+                && seat["repo"]
+                    .as_str()
+                    .is_some_and(|s| matches(s, r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"))
+                && seat["issue"].as_u64().is_some_and(|n| n > 0),
+            "expected the architect's own topic of a task"
+        );
+        if let Some(session) = topic.get("session") {
+            let session = session.as_str().context("invalid topic session")?;
+            let bound = self.binding.session.get_or_insert_with(|| session.into());
+            ensure!(bound == session, "two sessions for one topic");
+        }
+        self.seat = json!({"kind":"topic","name":name,"repo":seat["repo"],"issue":seat["issue"]});
+        Ok(())
+    }
+    /// Who answers for a verdict: a worker, or the control seat of a topic.
+    pub fn reviewer(&self) -> Value {
+        match self.seat.get("name") {
+            Some(name) => json!({"kind":"control","name":name}),
+            None => self.seat.clone(),
+        }
+    }
     pub fn resume(&self) -> Option<&str> {
         // The bridge records every run, even if it produced no receipt.
         // A first review (including a retry) always starts with the thread.
-        if self.review.as_ref().is_some_and(|r| r.stamp.round == 1) {
+        // A sign-off has no rounds. The bridge gives its topic one or the other.
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|r| !r.signoff && r.stamp.round == 1)
+        {
             return None;
         }
         self.binding.session.as_deref()
@@ -262,7 +306,10 @@ impl Job {
     pub fn serves(&self) -> String {
         format!(
             "{}-{}#{}",
-            self.seat["role"].as_str().unwrap(),
+            self.seat["role"]
+                .as_str()
+                .or(self.seat["name"].as_str())
+                .unwrap(),
             self.repo(),
             self.issue()
         )
