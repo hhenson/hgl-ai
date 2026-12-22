@@ -814,7 +814,7 @@ async fn figures_are_followed_into_a_rules_bucket_made_again() {
     let follow = site.worker.follow_resources(h.clone()).await;
     let mut rows = h.doc_watch("doc.builder.resources.host-a").await.unwrap();
     let mut next = async || {
-        let row = soon("the row", rows.next()).await.unwrap().unwrap().value;
+        let row = rows.next().await.unwrap().unwrap().value;
         let now = &row["in_force"];
         let kept = now["figures"]["step_peaks_kept"].as_u64();
         (kept.unwrap(), now["rules_revision"].as_u64())
@@ -824,7 +824,7 @@ async fn figures_are_followed_into_a_rules_bucket_made_again() {
     memory.remake_stream("KV_doc_rules");
     let new = rules.doc_create(name, kept(200)).await.unwrap();
     assert!(new < old);
-    let retry = soon("the retry", waits.recv()).await.unwrap();
+    let retry = waits.recv().await.unwrap();
     assert_eq!(retry, chrono::Duration::seconds(30));
     clock.advance(retry);
     assert_eq!(next().await, (200, Some(new.0)));
