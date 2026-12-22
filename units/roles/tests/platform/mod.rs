@@ -1,0 +1,186 @@
+//! The unit and platform of a Ready build, and what the worker is told of it (hgl-ai#2676).
+use super::*;
+
+const READY: &str = "hgl-ai note send --kind ready --to controller --body done --json >ack";
+const UNIT: &str = "coordinator";
+
+fn local() -> (&'static str, &'static str) {
+    (std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The agent runs `script` where it would have sent its Ready.
+fn agent(script_text: &str) -> Fixture {
+    let f = Fixture::new();
+    let path = f.root.join("bin/seat-claude");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(READY));
+    script(&path, &text.replace(READY, script_text));
+    f
+}
+
+/// Shell for the agent: it writes the unit's file with these platforms.
+fn unit(platforms: &str) -> String {
+    format!(
+        "mkdir -p work/demo-12/src/units/{UNIT}\n\
+         echo 'platforms = [{platforms}]' >work/demo-12/src/units/{UNIT}/unit.toml"
+    )
+}
+
+#[test]
+fn a_ready_build_is_for_a_platform_of_the_pushed_unit() {
+    let both = r#""linux-x86_64", "macos-arm64""#;
+    let here = match local() {
+        ("macos", "aarch64") => ("macos", "aarch64"),
+        _ => ("linux", "x86_64"),
+    };
+    for (platforms, flag, expected) in [
+        (r#""linux-x86_64""#, "", ("linux", "x86_64")),
+        (r#""linux-x86_64""#, "--platform linux", ("linux", "x86_64")),
+        (both, "", here),
+        (both, "--platform macos", ("macos", "aarch64")),
+        // No host of ours: the first one listed, in its order.
+        (
+            r#""windows-arm64", "windows-x86_64""#,
+            "",
+            ("windows", "aarch64"),
+        ),
+    ] {
+        let f = agent(&format!(
+            "{}\nhgl-ai note send --kind ready --unit {UNIT} {flag} --body done --json >ack",
+            unit(platforms)
+        ));
+        let home = f.root.join("home");
+        fs::create_dir(&home).unwrap();
+        let req = assign();
+        let output = f.command(&req).env("HOME", &home).output().unwrap();
+        let r = f.checked(&req, &["--request", "request", "--json"], output);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        // The commit of the round end has the unit, and the build is of that commit.
+        assert_ne!(r["record"]["start_head"], f.head());
+        let sent = find(&r, "req.builder.run").unwrap();
+        let body = &sent["body"];
+        let target = json!({"unit":UNIT,"platform":expected.0,"arch":expected.1});
+        for key in ["unit", "platform", "arch"] {
+            assert_eq!(body[key], target[key], "{platforms} {flag}");
+        }
+        assert_eq!(
+            (&body["head"], &body["issue"], &body["purpose"]),
+            (&json!(f.head()), &json!(12), &json!("ready"))
+        );
+        assert!(sent["about"].get("pr").is_none());
+        let ack = read(f.root.join("ack"));
+        assert_eq!((&ack["deferred"], &ack["build"]), (&json!(true), &target));
+        // The instructions come with the role, not from the seat's home.
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        for part in ["--kind ready", "--kind write-tests", "--kind debug"] {
+            assert!(prompt.contains(part), "{part}: {prompt}");
+        }
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_bad_choice_is_refused_in_the_turn_and_can_be_corrected() {
+    let refused = [
+        ("--platform macos", "no macos platform, only: linux-x86_64"),
+        ("--platform mac", "--platform is linux, macos or windows"),
+        ("--platform linux --platform linux", "duplicate flag"),
+        ("--unit other", "duplicate flag"),
+        ("--arch x86_64", "unsupported note option"),
+    ];
+    let mut text = unit(r#""linux-x86_64""#);
+    let ready = format!("hgl-ai note send --kind ready --unit {UNIT} --body done");
+    for (i, (flags, _)) in refused.iter().enumerate() {
+        text += &format!("\nif {ready} {flags} >bad-{i} 2>&1; then exit 1; fi");
+    }
+    text += "\nif hgl-ai note send --kind ready --unit absent --body done >absent 2>&1; then exit 1; fi";
+    text += "\nif hgl-ai note send --kind done --platform linux --body done >kind 2>&1; then exit 1; fi";
+    text += &format!("\n{ready} >ack");
+    let f = agent(&text);
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
+    for (i, (flags, why)) in refused.iter().enumerate() {
+        let got = said(&format!("bad-{i}"));
+        assert!(got.contains(why), "{flags}: {got}");
+    }
+    assert!(said("absent").contains("no units/absent/unit.toml"));
+    assert!(said("kind").contains("for a Ready alone"));
+    let ack = said("ack");
+    assert!(
+        ack.contains("coordinator (linux, x86_64) deferred") && ack.contains("no result"),
+        "{ack}"
+    );
+    let builds = r["messages"].as_array().unwrap().iter();
+    let builds = builds.filter(|m| m["kind"] == "req.builder.run");
+    assert_eq!(builds.count(), 1);
+}
+
+/// The answer in the turn is of the files then. What counts is the commit that was pushed.
+#[test]
+fn a_unit_that_lost_the_platform_by_the_round_end_gets_no_build() {
+    let f = agent(&format!(
+        "{}\nhgl-ai note send --kind ready --unit {UNIT} --platform macos --body done --json >ack\n{}",
+        unit(r#""macos-arm64""#),
+        unit(r#""linux-x86_64""#)
+    ));
+    let r = f.turn(&assign());
+    assert_eq!(read(f.root.join("ack"))["build"]["platform"], "macos");
+    assert_eq!(r["outcome"], "failed", "{r}");
+    let why = r["failure"]["why"].as_str().unwrap();
+    assert!(why.contains("no macos platform"), "{why}");
+    assert!(find(&r, "req.builder.run").is_none());
+    f.pushed(&r);
+}
+
+#[test]
+fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
+    let f = agent(&format!(
+        "{}\nhgl-ai note send --kind ready --unit {UNIT} --body done --json >ack",
+        unit(r#""linux-x86_64""#)
+    ));
+    let first = f.turn(&assign());
+    let prompt = || fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(!prompt().contains("--unit"), "{}", prompt());
+    let build = &find(&first, "req.builder.run").unwrap()["body"];
+    let mut pass = f.ready_pass(&first["handoff"], &build["id"]);
+    for key in ["platform", "arch"] {
+        pass["notes"][0]["matched"][key] = build[key].clone();
+        pass["notes"][0]["note"]["body"][key] = build[key].clone();
+    }
+    for (key, other) in [("platform", "macos"), ("arch", "aarch64")] {
+        let mut bad = pass.clone();
+        bad["notes"][0]["note"]["body"][key] = json!(other);
+        let output = f.command(&bad).output().unwrap();
+        assert!(!output.status.success(), "{key}: {output:?}");
+    }
+    assert!(find(&f.turn(&pass), "evt.roles.ready").is_some());
+    assert_eq!(f.run.runs().len(), 1);
+
+    let mut next = assign();
+    next["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-1-3");
+    next["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    f.turn(&next);
+    let text = prompt();
+    assert!(
+        text.contains("Your branch changes the unit `coordinator`")
+            && text.contains("--unit coordinator --platform linux --body-file -")
+            && text.contains("on linux-x86_64"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_refused_push_sends_no_build() {
+    let f = agent(&format!(
+        "{}\nhgl-ai note send --kind ready --unit {UNIT} --body done --json >ack",
+        unit(r#""linux-x86_64""#)
+    ));
+    script(&f.forge.join("hooks/pre-receive"), "exit 1");
+    let r = f.turn(&assign());
+    assert_eq!(read(f.root.join("ack"))["deferred"], true);
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["round_end"]["pushed"], false);
+    assert!(find(&r, "req.builder.run").is_none());
+}

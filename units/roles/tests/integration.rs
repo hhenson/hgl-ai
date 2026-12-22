@@ -14,9 +14,9 @@ hgl_ai_kit::command_player_test!();
 mod close;
 mod conflict;
 mod ended;
+mod platform;
 mod prepared;
 mod review;
-mod target;
 
 fn roots() -> [PathBuf; 1] {
     [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts")]
