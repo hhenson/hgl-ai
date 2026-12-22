@@ -46,7 +46,7 @@ pub(super) async fn start() -> Result<LaidOut> {
     .await)
 }
 
-fn draft(m: &Message) -> Draft {
+pub(super) fn draft(m: &Message) -> Draft {
     let mut event = Draft::new(&m.env.kind, m.body.clone())
         .id(&m.env.id)
         .v(m.env.v);

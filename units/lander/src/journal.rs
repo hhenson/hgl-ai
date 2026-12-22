@@ -295,12 +295,17 @@ impl Journal {
                 &record.ask,
                 &record.staged,
                 &record.mark,
-                current_evt,
+                &current_evt,
             )
             .await?;
         ensure!(current == decision, "landing decision changed");
-        self.refresh().await?;
-        remote.push_ref_fenced(&record.staged, &record.mark).await?;
+        remote
+            .accept(&record.staged, &record.mark, async || {
+                current.questions.verify(self.hub.as_ref()).await?;
+                self.refresh().await?;
+                crate::tier::require_current(gate.events, current_evt().await?)
+            })
+            .await?;
         Ok(())
     }
 

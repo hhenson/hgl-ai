@@ -374,3 +374,39 @@ async fn historical_owner_review_cannot_approve_a_bar_or_new_omission() -> Resul
     assert_eq!(review["stages"][0]["seq"], 6);
     Ok(())
 }
+
+#[tokio::test]
+async fn finding_sets_the_cutoff_without_requiring_a_delta_proof() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let mut finding = peers.events[5].clone();
+    finding.env.id = "delta-finding".into();
+    finding.place.seq = 10;
+    finding.body["receipt_checkout"]["request"] = json!(21);
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    finding.body["review_base"] = json!(r.staged.tree);
+    peers.events.push(finding);
+    let err = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("seq 6 is not after finding seq 10"),
+        "{err}"
+    );
+    let mut fresh = peers.events[5].clone();
+    fresh.place.seq = 11;
+    fresh.env.id = "fresh-clean".into();
+    fresh.body["receipt_checkout"]["request"] = json!(22);
+    peers.events.push(fresh);
+    dispatch(&mut journal, &r, &peers, 11).await?;
+    let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+    assert_eq!(review["stages"][0]["seq"], 11);
+    Ok(())
+}

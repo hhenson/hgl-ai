@@ -1,0 +1,333 @@
+//! Interleave changes after the fenced save and before receiver acceptance.
+use super::*;
+
+async fn ready(hub: &MemoryHub, r: &Rig) -> Result<(Journal, Peers)> {
+    let (msg, _, peers) = dispatch_inputs(r, hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h, "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    Ok((journal, peers))
+}
+
+async fn missed(journal: &mut Journal, r: &Rig) -> Result<()> {
+    assert!(journal.record().is_some());
+    assert!(journal.queue().asks()[0].under_way);
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    assert!(journal.recover(&r.restart().await?).await?.is_none());
+    assert!(!journal.queue().asks()[0].under_way);
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    Ok(())
+}
+
+#[tokio::test]
+async fn head_moves_after_the_last_read_before_receiver_acceptance() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (mut journal, peers) = ready(&hub, &r).await?;
+    let other = commit(&r.primary, &[&r.staged.head], "next").await?;
+    let calls = std::cell::Cell::new(0);
+    let position = async || {
+        calls.set(calls.get() + 1);
+        // At the final fence the merge objects have already arrived. Only
+        // the receiver can observe a concurrent move from this point.
+        if r.primary.commit_exists(&r.staged.merge).await? {
+            r.primary
+                .run_checked(
+                    &["update-ref", "refs/pull/34/head", &other, &r.staged.head],
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        Ok(9)
+    };
+    let err = journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &peers.gate(),
+            position,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("update-ref failed"), "{err}");
+    assert_eq!(calls.get(), 3);
+    assert_eq!(r.primary.resolve_commit("refs/pull/34/head").await?, other);
+    missed(&mut journal, &r).await
+}
+
+#[tokio::test]
+async fn ordinary_git_endpoint_has_no_atomic_head_verifier() -> Result<()> {
+    let r = Rig::new().await?;
+    let plain = r.restart().await?;
+    let remote = Remotes::new(plain.forge, plain.mirror).await?;
+    let staged = remote
+        .stage(34, &r.staged.main, &r.staged.head, Time::UNIX_EPOCH)
+        .await?;
+    let err = remote.push_ref_fenced(&staged, &r.mark).await.unwrap_err();
+    assert!(
+        err.to_string().contains("atomic PR head verification"),
+        "{err}"
+    );
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_blocking_event_during_the_final_question_scan_invalidates_the_prefix() -> Result<()> {
+    scan_race(false).await
+}
+
+#[tokio::test]
+async fn replacing_one_open_question_with_another_cannot_clear_the_gate() -> Result<()> {
+    scan_race(true).await
+}
+
+async fn scan_race(replace: bool) -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (mut journal, peers) = ready(&hub, &r).await?;
+    for m in &peers.events {
+        let place = hub.inject(
+            &m.env.kind,
+            serde_json::to_vec(&json!({"env":m.env,"body":m.body}))?,
+        );
+        assert_eq!(place, m.place);
+    }
+    let owner = hub.connect("owner");
+    let question = |id: &str, state: &str| {
+        json!({
+            "id":id,"kind":"question","title":"choice","state":state,"issue":"demo#34",
+            "seat":"seat-a","created_at":"20261127T100000Z","updated_at":"20261127T100000Z","seq":1
+        })
+    };
+    // The first key lets us interrupt the scan after listing and before
+    // reading A. Leave this key unchanged across both checks.
+    owner
+        .doc_create(
+            "doc.owner.thread.q-0123abca",
+            question("q-0123abca", "answered"),
+        )
+        .await?;
+    let first = std::cell::Cell::new(true);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let send = std::cell::RefCell::new(Some(tx));
+    let position = async || {
+        if !first.replace(false) && send.borrow().is_some() {
+            let rev = if replace {
+                Some(
+                    owner
+                        .doc_create(
+                            "doc.owner.thread.q-0123abcb",
+                            question("q-0123abcb", "open"),
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let gate = hub.gate("get:doc.owner.thread.q-0123abca");
+            assert!(send.borrow_mut().take().unwrap().send((gate, rev)).is_ok());
+        }
+        Ok(hub.stored().last().unwrap().place.seq)
+    };
+    let gate = peers.gate();
+    let dispatch = journal.dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
+    let interrupt = async {
+        let (held, rev) = rx.await.unwrap();
+        held.reached().await;
+        if let Some(rev) = rev {
+            owner
+                .doc_create(
+                    "doc.owner.thread.q-0123abcc",
+                    question("q-0123abcc", "open"),
+                )
+                .await
+                .unwrap();
+            owner
+                .doc_update(
+                    "doc.owner.thread.q-0123abcb",
+                    question("q-0123abcb", "answered"),
+                    rev,
+                )
+                .await
+                .unwrap();
+        } else {
+            let mut blocking = peers.events[8].clone();
+            blocking.env.id = "new-blocking-count".into();
+            blocking.body["blocking"] = json!(1);
+            let sent = hub
+                .connect("forge")
+                .publish(jetstream::draft(&blocking))
+                .await
+                .unwrap();
+            assert_eq!(sent.place.seq, 10);
+        }
+        held.open();
+    };
+    let err = {
+        tokio::pin!(dispatch);
+        tokio::select! {
+            result = &mut dispatch => panic!("ended before owner scan {result:?}"),
+            () = interrupt => dispatch.await.unwrap_err(),
+        }
+    };
+    let why = if replace {
+        "owner thread set changed"
+    } else {
+        "landing evidence is not current"
+    };
+    assert!(err.to_string().contains(why), "{err}");
+    missed(&mut journal, &r).await
+}
+
+fn copy(peers: &mut Peers, original: usize) -> &mut Message {
+    let mut next = peers.events[original - 1].clone();
+    next.place.seq = peers.events.len() as u64 + 1;
+    next.env.id = format!("fresh-{}", next.place.seq);
+    peers.events.push(next);
+    peers.events.last_mut().unwrap()
+}
+
+async fn restate(hub: &MemoryHub, peers: &mut Peers) -> Result<()> {
+    for (seq, owner, kind, id) in [
+        (7, "builder", "build", "20261220-070100-ab0006"),
+        (8, "tester", "run", "20261220-070200-cd0006"),
+    ] {
+        let h = hub.connect(owner);
+        let key = format!("doc.{owner}.{kind}");
+        let event = copy(peers, seq);
+        let old = event.body["id"].as_str().unwrap();
+        let mut doc = h.doc_get(&format!("{key}.{old}")).await?.unwrap().value;
+        let reuse = json!({"from":old,"host":doc["host"],"how":"pass"});
+        for b in [&mut doc, &mut event.body] {
+            b["id"] = json!(id);
+            b["reused"] = reuse.clone();
+        }
+        let place = event.place.seq;
+        let work = peers.work.get_mut("linux-x86_64").unwrap();
+        if owner == "builder" {
+            doc["asked"]["request"]["body"]["id"] = json!(id);
+            doc["asked"]["request"]["env"]["id"] = json!("new-gate");
+            work.build = place;
+        } else {
+            let build = &peers.events[work.build as usize - 1];
+            doc["asked"]["event"]["id"] = json!(build.env.id);
+            doc["asked"]["event"]["build"] = build.body["id"].clone();
+            doc["build"] = build.body["id"].clone();
+            peers.events.last_mut().unwrap().body["build"] = doc["build"].clone();
+            work.verdict = place;
+        }
+        h.doc_create(&format!("{key}.{id}"), doc).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn returning_to_the_same_head_requires_new_originals_but_allows_restatements() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (mut journal, mut peers) = ready(&hub, &r).await?;
+    let file = peers.settings.path().to_owned();
+    let settings =
+        std::fs::read_to_string(&file)?.replace("tier3_paths=[]", "tier3_paths=[]\nowner_bar=true");
+    std::fs::write(&file, settings)?;
+    let mut signoff = Message::decode(
+        include_bytes!(
+            "../../../../contracts/roles/evt.roles.signoff.v2.examples/ok/v3-architect.json"
+        ),
+        Place::new("EVT", 10),
+    )
+    .unwrap();
+    signoff.env.seat = Some("architect".into());
+    signoff.env.about = peers.events[8].env.about.clone();
+    signoff.body["pr"] = json!(34);
+    signoff.body["head"] = json!(r.staged.head);
+    signoff.body["main"] = json!(r.staged.main);
+    peers.events.push(signoff);
+    for (push, head) in [(71, "b".repeat(40)), (72, r.staged.head.clone())] {
+        let sync = copy(&mut peers, 3);
+        sync.env.about.as_mut().unwrap().head = Some(head);
+        sync.body["kind"] = json!("pull-request-synchronized");
+        sync.body["push"] = json!(push);
+    }
+    for original in [2, 4, 9, 6, 10, 7, 8] {
+        copy(&mut peers, original);
+    }
+    let check = async |journal: &mut Journal, peers: &Peers, why: &str| {
+        let err = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(peers.events.len() as u64),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(why), "{err}");
+        assert!(journal.record().is_none());
+    };
+    let mut no_count = peers.events[14].clone();
+    no_count.env.about.as_mut().unwrap().pr = Some(35);
+    let count = std::mem::replace(&mut peers.events[14], no_count);
+    check(&mut journal, &peers, "missing blocking thread count").await;
+    peers.events[14] = count;
+    let target = Target {
+        repo: "demo",
+        pr: 34,
+        issue: 12,
+        head: &r.staged.head,
+        main: &r.staged.main,
+    };
+    let facts = Checked::check(
+        target,
+        &peers.events,
+        |s| s == r.staged.main,
+        |_| unreachable!(),
+        |_, _| false,
+    )
+    .map_err(anyhow::Error::msg)?;
+    assert!(facts.receipts.is_empty());
+    check(&mut journal, &peers, "first missing").await;
+    let fresh = copy(&mut peers, 6);
+    fresh.body["receipt_checkout"]["request"] = json!(21);
+    let seq = fresh.place.seq;
+    check(&mut journal, &peers, "predates current PR visit").await;
+    // New envelopes at 18 and 19 still name the previous build/run.
+    let work = peers.work.get_mut("linux-x86_64").unwrap();
+    work.build = 18;
+    work.verdict = 19;
+    check(&mut journal, &peers, "predates current PR visit").await;
+    restate(&hub, &mut peers).await?;
+    let work = peers.work.get_mut("linux-x86_64").unwrap();
+    let verdict = std::mem::replace(&mut work.verdict, 19);
+    check(&mut journal, &peers, "predates current PR visit").await;
+    peers.work.get_mut("linux-x86_64").unwrap().verdict = verdict;
+    check(&mut journal, &peers, "missing architect signoff").await;
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    copy(&mut peers, 10).body["evidence"] = json!("reviewed the returning head");
+    copy(&mut peers, 12); // Same push comparison again, not a further visit.
+    peers.events.reverse();
+    journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &peers.gate(),
+            async || Ok(peers.events.len() as u64),
+        )
+        .await?;
+    let id = journal.record().unwrap().landed_id();
+    journal.finish(&r.remote).await?;
+    let landed = hub.connect("lander").fetch(&id).await?.unwrap();
+    assert_eq!(landed.body["review"]["stages"][0]["seq"], seq);
+    Ok(())
+}

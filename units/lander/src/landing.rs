@@ -13,6 +13,8 @@ pub struct Remotes {
     pub ws: GitWorkspace,
     pub forge: GitEndpoint,
     pub mirror: GitEndpoint,
+    #[cfg(feature = "integration")]
+    receiver: Option<std::sync::Arc<GitWorkspace>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +49,21 @@ impl Remotes {
             ws: GitWorkspace::for_landing().await?,
             forge,
             mirror,
+            #[cfg(feature = "integration")]
+            receiver: None,
         })
+    }
+
+    /// Played forge. Only a disposable workspace can act as the receiver.
+    #[cfg(feature = "integration")]
+    pub async fn simulated(
+        primary: std::sync::Arc<GitWorkspace>,
+        mirror: GitEndpoint,
+    ) -> Result<Self> {
+        let forge = GitEndpoint::unauthenticated(primary.path().to_str().context("primary path")?);
+        let mut remotes = Self::new(forge, mirror).await?;
+        remotes.receiver = Some(primary);
+        Ok(remotes)
     }
 
     /// The empty tree and previous mark are independent of any repository
@@ -144,49 +160,83 @@ impl Remotes {
         })
     }
 
-    /// Called once for a persisted attempt. Never send again on a lost
-    /// response, even if the remote still shows the old main.
+    #[cfg(feature = "integration")]
     pub async fn push_ref_fenced(&self, staged: &Staged, expected_mark: &str) -> Result<String> {
-        ensure!(
-            full_head(expected_mark)
-                && full_head(&staged.merge)
-                && full_head(&staged.main)
-                && full_head(&staged.head)
-                && staged.pr > 0,
-            "invalid attempt"
-        );
-        self.verify_merge(staged).await?;
-        let next = self.next_mark(expected_mark).await?;
-        let target_lease = format!("--force-with-lease={MAIN}:{}", staged.main);
-        let epoch_lease = format!("--force-with-lease={MARK}:{expected_mark}");
-        let target_refspec = format!("{}:{MAIN}", staged.merge);
-        let epoch_refspec = format!("{next}:{MARK}");
-        ensure!(
-            self.ws
-                .remote_ref(&self.forge, &pull_ref(staged.pr))
-                .await?
+        self.accept(staged, expected_mark, async || Ok(())).await
+    }
+
+    /// A normal push omits an unchanged PR ref. Until the forge can check
+    /// the authoritative head in the acceptance transaction, refuse live
+    /// moves. A lost response still requires recovery, never a resend.
+    pub(crate) async fn accept(
+        &self,
+        staged: &Staged,
+        expected_mark: &str,
+        fence: impl AsyncFnOnce() -> Result<()>,
+    ) -> Result<String> {
+        #[cfg(not(feature = "integration"))]
+        {
+            let _ = (staged, expected_mark, fence);
+            anyhow::bail!("forge lacks atomic PR head verification");
+        }
+        #[cfg(feature = "integration")]
+        {
+            let primary = self
+                .receiver
                 .as_ref()
-                == Some(&staged.head),
-            "head moved"
-        );
-        self.ws
-            .run_checked(
-                &[
-                    "push",
-                    "--quiet",
-                    "--atomic",
-                    &target_lease,
-                    &epoch_lease,
-                    "--",
-                    &self.forge.url,
-                    &target_refspec,
-                    &epoch_refspec,
-                ],
-                Some(&self.forge),
-                None,
-            )
-            .await?;
-        Ok(next)
+                .context("forge lacks atomic PR head verification")?;
+            ensure!(
+                self.forge.url == primary.path().to_str().context("primary path")?,
+                "wrong receiver"
+            );
+            ensure!(
+                full_head(expected_mark)
+                    && full_head(&staged.merge)
+                    && full_head(&staged.main)
+                    && full_head(&staged.head)
+                    && staged.pr > 0,
+                "invalid attempt"
+            );
+            self.verify_merge(staged).await?;
+            let next = self.next_mark(expected_mark).await?;
+            let pull = pull_ref(staged.pr);
+            ensure!(
+                self.ws.remote_ref(&self.forge, &pull).await?.as_ref() == Some(&staged.head),
+                "head moved"
+            );
+            // Transfer objects without changing any refs. The receiver locks
+            // all three refs together, including the read-only PR comparison.
+            let source = self.ws.path().to_str().context("workspace path")?;
+            primary
+                .run_checked(
+                    &[
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--",
+                        source,
+                        &staged.merge,
+                        &next,
+                    ],
+                    None,
+                    None,
+                )
+                .await?;
+            let transaction = format!(
+                "verify {pull} {}\nupdate {MAIN} {} {}\nupdate {MARK} {next} {expected_mark}\n",
+                staged.head, staged.merge, staged.main
+            );
+            fence().await?;
+            primary
+                .run_checked(
+                    &["update-ref", "--no-deref", "--stdin"],
+                    None,
+                    Some(transaction.as_bytes()),
+                )
+                .await?;
+            Ok(next)
+        }
     }
 
     /// A positive answer may be an ancestor: the owner may already have

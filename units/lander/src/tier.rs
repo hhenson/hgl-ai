@@ -16,6 +16,7 @@ use std::{
 };
 
 mod facts;
+pub(crate) use facts::from_originals;
 #[cfg(test)]
 mod tests;
 
@@ -233,9 +234,11 @@ impl Remotes {
         scope: &[&str],
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<Assessment> {
+        let labels = facts::labels(t, events)?;
         let (assessment, _) = self
-            .landing_tier_snapshot(t, mark, events, settings, scope, current_evt)
+            .landing_tier_snapshot(t, mark, &labels, settings, scope)
             .await?;
+        require_current(events, current_evt().await?)?;
         Ok(assessment)
     }
 
@@ -245,10 +248,9 @@ impl Remotes {
         &self,
         t: Target<'_>,
         mark: &str,
-        events: &[Message],
+        labels: &facts::Labels,
         settings: &Path,
         scope: &[&str],
-        current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<(Assessment, String)> {
         ensure!(
             hub::is_repo(t.repo)
@@ -258,7 +260,6 @@ impl Remotes {
                 && [t.head, t.main, mark].into_iter().all(full_head),
             "invalid tier target"
         );
-        let labels = facts::labels(t, events)?;
         let merge = self.verify_target(t, mark).await?;
         let files = self.landing_paths(t, &merge).await?;
         check_scope(scope, &files)?;
@@ -266,22 +267,22 @@ impl Remotes {
         let settings =
             toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
         let gate = Gate::read(&settings, t.repo)?;
-        let result = gate.assess(&files, &labels)?;
+        let result = gate.assess(&files, labels)?;
         ensure!(
             self.verify_target(t, mark).await? == merge,
             "staged merge moved"
         );
-        // A gapless prefix alone cannot reveal an omitted final risk change.
-        // Include redeliveries in coverage even though only originals count.
-        let through = events
-            .iter()
-            .filter(|m| m.place.stream == hub::EVENTS)
-            .map(|m| m.place.seq)
-            .max();
-        ensure!(
-            through == Some(current_evt().await?),
-            "landing evidence is not current"
-        );
         Ok((result, text))
     }
+}
+
+// Include redeliveries in coverage even though only originals count.
+pub(crate) fn require_current(events: &[Message], position: u64) -> Result<()> {
+    let through = events
+        .iter()
+        .filter(|m| m.place.stream == hub::EVENTS)
+        .map(|m| m.place.seq)
+        .max();
+    ensure!(through == Some(position), "landing evidence is not current");
+    Ok(())
 }

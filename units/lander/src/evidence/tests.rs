@@ -444,7 +444,7 @@ fn only_eligible_originals_supply_review_and_signoff_bases() {
     let events = [replay, wrong_target, unstamped, signoff, first, zero];
     let originals = complete_originals(&events).unwrap();
     for (cutoff, expected) in [(0, vec![1, 2]), (1, vec![2]), (2, vec![])] {
-        let eligible = reviews(target(), &originals, &Writers::default(), |_, seq| {
+        let eligible = reviews(target(), &originals, &Writers::default(), 0, |_, seq| {
             seq <= cutoff
         })
         .unwrap();

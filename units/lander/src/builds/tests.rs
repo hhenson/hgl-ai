@@ -707,3 +707,37 @@ async fn packed_artifact_needs_a_landing_or_an_operator_request_for_that_commit(
         }
     }
 }
+
+#[tokio::test]
+async fn release_work_requires_the_release_units_request() {
+    let mut g = iterate_producer();
+    g.maker["purpose"] = json!("release");
+    g.maker.as_object_mut().unwrap().remove("notify_parts");
+    let mut request = fixture!("builder/req.builder.run.v2.examples/ok/release-unit");
+    for field in ["head", "unit", "repo", "id"] {
+        request["body"][field] = g.maker[field].clone();
+    }
+    g.maker["asked"] = json!({"request":request});
+    g.pass().await.unwrap();
+    request["env"]["about"] = json!({"repo":"demo","head":g.maker["head"]});
+    g.maker["asked"]["request"] = request.clone();
+    g.pass().await.unwrap();
+    for (field, value) in [
+        ("sender", json!("operator")),
+        ("kind", json!("req.builder.cancel")),
+        ("v", json!(1)),
+        ("about", json!({"repo":"other","head":g.maker["head"]})),
+        ("about", json!({"repo":"demo","head":"b".repeat(40)})),
+        ("about", json!({"repo":"demo"})),
+    ] {
+        let mut wrong = request.clone();
+        wrong["env"][field] = value;
+        g.maker["asked"]["request"] = wrong;
+        assert!(g.pass().await.is_err(), "{field}");
+    }
+    for kind in ["evt.lander.refused", "evt.lander.landed"] {
+        g.maker["asked"] = json!({"event":{"kind":kind,"id":"unrelated","body":request["body"]}});
+        assert!(accepts("doc.builder.build.v2", &g.maker));
+        assert!(g.pass().await.is_err(), "{kind}");
+    }
+}

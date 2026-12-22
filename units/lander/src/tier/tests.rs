@@ -11,7 +11,11 @@ fn labels(task: &[String], pull: &[String]) -> facts::Labels {
     let mut pr = facts::LabelHistory::default();
     issue.replace(task.to_vec());
     pr.replace(pull.to_vec());
-    facts::Labels { issue, pr }
+    facts::Labels {
+        issue,
+        pr,
+        after: 0,
+    }
 }
 
 #[test]

@@ -40,6 +40,7 @@ pub(super) struct Decision {
     pub unit: GateUnit,
     passes: Vec<DispatchPass>,
     settings: String,
+    pub questions: Questions,
 }
 
 impl Gate<'_> {
@@ -65,6 +66,8 @@ impl Gate<'_> {
         };
         let originals = complete_originals(self.events).map_err(anyhow::Error::msg)?;
         require_clear_threads(target, &originals)?;
+        let labels = crate::tier::from_originals(target, &originals)?;
+        let after = labels.after;
         let chain = Writers::trace(&target, &originals).map_err(anyhow::Error::msg)?;
         ensure!(
             full_head(target.main) && remote.ws.commit_exists(target.main).await?,
@@ -82,8 +85,8 @@ impl Gate<'_> {
             .prove(&target, |s| on_main.contains(s))
             .map_err(anyhow::Error::msg)?;
         // A writer's own signoff must never cause a Git read.
-        let reviews =
-            reviews(target, &originals, &writers, self.revoked).map_err(anyhow::Error::msg)?;
+        let reviews = reviews(target, &originals, &writers, after, self.revoked)
+            .map_err(anyhow::Error::msg)?;
         prove_ancestors(
             remote,
             target.main,
@@ -154,11 +157,24 @@ impl Gate<'_> {
             "incomplete platform plan"
         );
         let at = |seq| {
-            originals
+            let event = originals
                 .iter()
                 .copied()
                 .find(|e| e.place.seq == seq)
-                .context("missing gate event")
+                .context("missing gate event")?;
+            // Restatements have their own build/run IDs. Re-enveloping a
+            // previous statement cannot renew it for the returning head.
+            ensure!(
+                seq > after
+                    && !originals
+                        .iter()
+                        .take_while(|m| m.place.seq <= after)
+                        .any(|m| m.env.sender == event.env.sender
+                            && m.env.kind == event.env.kind
+                            && m.body["id"] == event.body["id"]),
+                "gate work predates current PR visit"
+            );
+            Ok::<_, anyhow::Error>(event)
         };
         let mut passes = Vec::new();
         for platform in &platforms {
@@ -178,15 +194,9 @@ impl Gate<'_> {
             );
         }
         let (tier, tier_settings) = remote
-            .landing_tier_snapshot(
-                target,
-                mark,
-                self.events,
-                self.settings,
-                self.scope,
-                current_evt,
-            )
+            .landing_tier_snapshot(target, mark, &labels, self.settings, self.scope)
             .await?;
+        crate::tier::require_current(self.events, current_evt().await?)?;
         ensure!(tier_settings == settings, "landing settings changed");
         match tier.bar {
             // The judgement above already requires the separate clean review.
@@ -195,7 +205,7 @@ impl Gate<'_> {
             Some(crate::tier::Bar::Owner) => anyhow::bail!("current owner approval required"),
             None => {}
         }
-        require_clear_questions(hub, target).await?;
+        let questions = require_clear_questions(hub, target).await?;
         ensure!(
             remote.verify_target(target, mark).await? == staged.merge,
             "staged merge changed"
@@ -224,16 +234,42 @@ impl Gate<'_> {
             },
             passes,
             settings,
+            questions,
         })
     }
 }
 
 // crates/gh/src/gate/owner_questions.rs and Thread::open_question_issue.
 // v1 supplies the PR and bound task. Full closing-issue scope needs #2930.
-async fn require_clear_questions(hub: &dyn Hub, target: Target<'_>) -> Result<()> {
-    const PREFIX: &str = "doc.owner.thread.";
+const PREFIX: &str = "doc.owner.thread.";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Questions(BTreeMap<String, hgl_ai_kit::hub::Revision>);
+
+impl Questions {
+    pub(super) async fn verify(&self, hub: &dyn Hub) -> Result<()> {
+        for (key, revision) in &self.0 {
+            ensure!(
+                hub.doc_get(key)
+                    .await?
+                    .is_some_and(|d| d.revision == *revision),
+                "owner thread changed during gate"
+            );
+        }
+        let keys: BTreeSet<_> = hub.doc_keys(PREFIX).await?.into_iter().collect();
+        ensure!(
+            keys.iter().eq(self.0.keys()),
+            "owner thread set changed during gate"
+        );
+        Ok(())
+    }
+}
+
+async fn require_clear_questions(hub: &dyn Hub, target: Target<'_>) -> Result<Questions> {
+    let mut questions = Questions(BTreeMap::new());
     for key in hub.doc_keys(PREFIX).await? {
         let doc = hub.doc_get(&key).await?.context("missing owner thread")?;
+        questions.0.insert(key.clone(), doc.revision);
         let thread = &doc.value;
         let id = key
             .strip_prefix(PREFIX)
@@ -261,7 +297,8 @@ async fn require_clear_questions(hub: &dyn Hub, target: Target<'_>) -> Result<()
             anyhow::bail!("open owner question on PR or task");
         }
     }
-    Ok(())
+    questions.verify(hub).await?;
+    Ok(questions)
 }
 
 // Forge applies v2's blocking_threads rules. Only the latest original
@@ -276,7 +313,12 @@ fn require_clear_threads(target: Target<'_>, originals: &[&Message]) -> Result<(
         {
             continue;
         }
-        if m.env.kind == "evt.forge.pr" && m.body["kind"] == "pull-request-closed" {
+        // Forge can publish the current count just before its push. A
+        // snapshot from before another head cannot clear this visit.
+        if m.env.kind == "evt.forge.pr"
+            && (m.body["kind"] == "pull-request-closed"
+                || a.head.as_deref().is_some_and(|head| head != target.head))
+        {
             break;
         }
         if m.env.kind != "evt.forge.review" {

@@ -20,9 +20,11 @@ impl LabelHistory {
     }
 }
 
-pub(super) struct Labels {
-    pub issue: LabelHistory,
-    pub pr: LabelHistory,
+pub(crate) struct Labels {
+    pub(super) issue: LabelHistory,
+    pub(super) pr: LabelHistory,
+    /// Only original evidence after this EVT place can earn credit.
+    pub after: u64,
 }
 
 fn names(m: &Message, schema_id: &str) -> Result<Vec<String>> {
@@ -59,6 +61,7 @@ struct Pull<'a> {
     head: Option<&'a str>,
     visit: Visit,
     last_push: u64,
+    after: u64,
     comparison: Option<&'a Message>,
     read: Option<&'a Message>,
 }
@@ -135,6 +138,11 @@ impl<'a> Pull<'a> {
                 {
                     self.read = None;
                 }
+                // A later push can return to the same SHA. A repeat of
+                // the same comparison must not age out fresh evidence.
+                if push > self.last_push {
+                    self.after = m.place.seq;
+                }
                 self.last_push = push;
                 self.visit = Visit::Established;
                 self.comparison = Some(m);
@@ -189,11 +197,15 @@ fn push_number(m: &Message) -> Result<u64> {
 /// Rebuild both independent floors on every replay, including after restart.
 /// Git supplies the actual paths for tier and signoff.
 pub(super) fn labels(t: Target<'_>, events: &[Message]) -> Result<Labels> {
+    from_originals(t, &complete_originals(events).map_err(anyhow::Error::msg)?)
+}
+
+pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<Labels> {
     let mut issue = None;
     let mut pr = LabelHistory::default();
     let mut current_labels = None;
     let mut pull = Pull::default();
-    for m in complete_originals(events).map_err(anyhow::Error::msg)? {
+    for &m in originals {
         let Some(a) = &m.env.about else { continue };
         if a.repo.as_deref() != Some(t.repo) || m.env.sender != "forge" || m.env.v != 1 {
             continue;
@@ -240,6 +252,7 @@ pub(super) fn labels(t: Target<'_>, events: &[Message]) -> Result<Labels> {
             current_labels = None;
         }
     }
+    let after = pull.after;
     pull.eligible(t)?;
     ensure!(
         current_labels
@@ -252,5 +265,6 @@ pub(super) fn labels(t: Target<'_>, events: &[Message]) -> Result<Labels> {
     Ok(Labels {
         issue: issue.context("missing task labels")?,
         pr,
+        after,
     })
 }

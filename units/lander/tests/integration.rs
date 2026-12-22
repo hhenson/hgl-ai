@@ -13,7 +13,7 @@ use hgl_ai_lander::{
 };
 
 struct Rig {
-    primary: GitWorkspace,
+    primary: Arc<GitWorkspace>,
     _mirror: GitWorkspace,
     remote: Remotes,
     staged: Staged,
@@ -50,11 +50,11 @@ async fn commit(ws: &GitWorkspace, parents: &[&str], name: &str) -> Result<Strin
 
 impl Rig {
     async fn new() -> Result<Self> {
-        let primary = GitWorkspace::new().await?;
+        let primary = Arc::new(GitWorkspace::new().await?);
         let mirror = GitWorkspace::new().await?;
         let endpoint =
             |ws: &GitWorkspace| GitEndpoint::unauthenticated(ws.path().to_str().unwrap());
-        let remote = Remotes::new(endpoint(&primary), endpoint(&mirror)).await?;
+        let remote = Remotes::simulated(primary.clone(), endpoint(&mirror)).await?;
         let main = commit(&primary, &[], "base").await?;
         let head = commit(&primary, &[&main], "change").await?;
         primary
@@ -74,7 +74,7 @@ impl Rig {
         })
     }
     async fn restart(&self) -> Result<Remotes> {
-        Remotes::new(self.remote.forge.clone(), self.remote.mirror.clone()).await
+        Remotes::simulated(self.primary.clone(), self.remote.mirror.clone()).await
     }
 }
 
@@ -1031,3 +1031,6 @@ async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
     assert_eq!(landed.body["review"]["stages"][0]["seq"], 6);
     Ok(())
 }
+
+#[path = "integration/fences.rs"]
+mod fences;

@@ -63,9 +63,10 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
         body.is_object() && body["item"].is_object(),
         "expected an override object and item"
     );
-    let ov: Override =
-        serde_json::from_value(body.clone()).context("expected an override with a reason")?;
-    ov.check().map_err(anyhow::Error::msg)?;
+    let ov: Override = serde_json::from_value(body.clone())
+        .map_err(|_| anyhow::anyhow!("expected an override with a reason"))?;
+    ov.check()
+        .map_err(|why| anyhow::Error::msg(single_line(&why, 512)))?;
     ensure!(!ov.reason.trim().is_empty(), "override requires a reason");
     match ov.way.as_str() {
         "merge" | "drop" => {
@@ -110,9 +111,11 @@ pub async fn send(h: &dyn Hub, draft: Draft) -> Result<Done> {
         State::Done => Ok(Done::new(reply.body(&id), format!("override {id} done"))),
         State::Refused => {
             let why = single_line(reply.reason.as_deref().unwrap_or("refused"), 512);
+            let mut refusal = Reply::refused(&why);
+            refusal.repeated = reply.repeated;
             Err(WithValue::new(
                 anyhow::anyhow!("override {id} refused: {why}"),
-                reply.body(&id),
+                refusal.body(&id),
             )
             .into())
         }

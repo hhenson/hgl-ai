@@ -176,21 +176,30 @@ fn check_build_scope(d: &Value) -> Result<()> {
         "wrong build scope"
     );
     targets::build(d, job)?;
-    if d["purpose"] == "artifact" {
+    if d["purpose"] == "artifact" || d["purpose"] == "release" {
         if let Some(event) = asked.get("event") {
-            ensure!(event["kind"] == "evt.lander.landed", "wrong artifact event");
+            ensure!(
+                d["purpose"] == "artifact" && event["kind"] == "evt.lander.landed",
+                "wrong build event"
+            );
         } else {
+            let sender = if d["purpose"] == "release" {
+                "release"
+            } else {
+                "operator"
+            };
             let env: hub::Envelope = serde_json::from_value(request["env"].clone())?;
             ensure!(
                 env.check().is_ok()
-                    && env.sender == "operator"
+                    && env.sender == sender
                     && env.kind == "req.builder.run"
                     && env.v == 2
                     && env.about.is_none_or(|a| {
                         a.repo.as_deref() == job["repo"].as_str()
                             && a.head.as_deref() == job["head"].as_str()
                     }),
-                "wrong artifact request"
+                "wrong {} request",
+                string(&d["purpose"])
             );
         }
     }

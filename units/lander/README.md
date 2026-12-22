@@ -38,7 +38,7 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   includes schemas from this tree and resolves their references without a checkout.
 - `redact.rs` uses the subset of the proto diagnostics already copied by the rules unit.
 - `crates/forge/src/forge/{git,forgejo/land}.rs` supply the isolated Git workspace,
-  merge and mirror staging. The atomic push takes the epoch pattern from
+  merge and mirror staging. The mark takes the epoch pattern from
   `crates/release/src/release_back/git.rs`. Recovery fences before reading primary.
 - `crates/gh/src/gate/policy/neon.rs` supplies per-original receipt facts.
   Read task labels as in `units/coordinator/src/class.rs`. Git must prove
@@ -67,7 +67,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   establish `Proof::Key`. The bridge owns the checkout stamp.
 - `crates/gh/src/tier.rs` supplies label precedence and prefix matching. Pair
   the task-bound comparison with a non-draft read for the same visit to the
-  head. A return requires a newer push (#2791). Check the union of paths
+  head. A return requires a newer push (#2791). Only original reviews,
+  signoffs, builds and verdicts after that push count. A new gate can
+  restate verified work with its own build and run IDs. Check the union of paths
   from merge base to head and from current main to the verified staged tree.
   Both names of a rename count for scope, tier and signoff. Scope matching
   follows `units/forge/src/adaptor/ready.rs`. Reopen the landing file on every
@@ -77,6 +79,8 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/land/service/record.rs` and `crates/gh/src/landing.rs` supply
   record validation, revision checks and the outstanding push obligation.
   Dispatch checks the same evidence before and after the fenced save.
+  Check owner thread revisions and the complete key set again before
+  refreshing the lease. Compare the EVT tail after that refresh.
   Recovery publishes the original review and task (#2607) with v2's
   merge event ID before settling the queue. A conflicting event blocks
   settlement.
@@ -109,6 +113,12 @@ both refs before the next holder reconciles the missed push.
 
 ## Limits before live use
 
+- Live acceptance is closed. A normal Git push can omit an unchanged
+  PR ref. The forge must verify the author's current head in the same
+  transaction that moves main and the mark, or serialize all three.
+  Only the integration receiver runs this transaction in a disposable
+  bare repository with `git update-ref --stdin`. Hub reads and the Git
+  transaction remain separate.
 - Accepted IDs accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot

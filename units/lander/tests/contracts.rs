@@ -862,3 +862,29 @@ async fn lost_reply_after_ack_and_drop_cannot_restore_revision_one() -> anyhow::
     assert!(restarted.withdraw(&item).await.is_err());
     Ok(())
 }
+
+#[test]
+fn saved_targets_allow_only_positive_numbers_even_for_spent_ids() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    let original = request();
+    q.apply(&original, intake()).unwrap();
+    let mut state = json!(q);
+    let about = &mut state["accepted"][&original.env.id]["fixed"]["about"];
+    assert!(about.get("issue").is_none());
+    for active in [true, false] {
+        if !active {
+            state["asks"] = json!([]);
+        }
+        Queue::restore("hgl-ai", &state).unwrap();
+        for field in ["pr", "issue"] {
+            for bad in [json!("12"), json!(0), json!(-1), json!(1.0), Value::Null] {
+                let mut invalid = state.clone();
+                invalid["accepted"][&original.env.id]["fixed"]["about"][field] = bad;
+                assert!(
+                    Queue::restore("hgl-ai", &invalid).is_err(),
+                    "{field} {active}"
+                );
+            }
+        }
+    }
+}

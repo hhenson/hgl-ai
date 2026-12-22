@@ -253,7 +253,7 @@ impl<'a> Review<'a> {
 
     pub(crate) fn base(&self) -> Option<&'a str> {
         self.seat.as_ref().ok()?;
-        if self.writer_family {
+        if self.writer_family || self.event.body["verdict"] != "clean" {
             return None;
         }
         self.event.body["review_base"]
@@ -266,6 +266,7 @@ pub(crate) fn reviews<'a>(
     t: Target<'_>,
     originals: &[&'a Message],
     writers: &Writers,
+    after: u64,
     revoked: impl Fn(&str, u64) -> bool,
 ) -> Result<Reviews<'a>, String> {
     if !full_head(t.head) || !full_head(t.main) {
@@ -327,6 +328,10 @@ pub(crate) fn reviews<'a>(
             } else {
                 answers.insert(request, m);
             }
+        }
+        // Deduplicate against earlier visits before discarding their credit.
+        if m.place.seq <= after {
+            continue;
         }
         if signoff && seat.as_ref().is_ok_and(|key| writers.seats.contains(key)) {
             continue;
@@ -415,7 +420,24 @@ impl<'a> Checked<'a> {
     ) -> Result<Self, String> {
         let events = originals(events)?;
         let writers = Writers::from_originals(&t, &events, &on_main)?;
-        let reviews = reviews(t, &events, &writers, revoked)?;
+        // Standalone bridge fixtures have no forge visit. If the input
+        // includes that history, use the same verified visit as dispatch.
+        let after = if events.iter().any(|m| {
+            m.env.sender == "forge"
+                && m.env.kind == "evt.forge.pr"
+                && m.env.v == 1
+                && m.env
+                    .about
+                    .as_ref()
+                    .is_some_and(|a| a.repo.as_deref() == Some(t.repo) && a.pr == Some(t.pr))
+        }) {
+            crate::tier::from_originals(t, &events)
+                .map_err(|e| e.to_string())?
+                .after
+        } else {
+            0
+        };
+        let reviews = reviews(t, &events, &writers, after, revoked)?;
         Ok(Self::from_originals(
             t, &events, writers, reviews, on_main, main_fact,
         ))

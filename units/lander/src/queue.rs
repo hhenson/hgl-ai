@@ -64,6 +64,14 @@ pub enum Withdrawal {
 const PUBLIC: &str = "doc.lander.queue.";
 
 fn check_land(fixed: &Value, body: &Value) -> Result<()> {
+    let about = &fixed["about"];
+    ensure!(
+        about["pr"].as_u64().is_some_and(|n| n > 0)
+            && about
+                .get("issue")
+                .is_none_or(|i| i.as_u64().is_some_and(|n| n > 0)),
+        "invalid task binding"
+    );
     ensure!(
         fixed["kind"] == "req.lander.land" && fixed["v"] == 1,
         "invalid Land request"
