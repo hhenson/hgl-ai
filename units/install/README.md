@@ -193,8 +193,14 @@ unsupported. The bridge owns admission for each real binding (#2684).
 
 `install landing FILE`, run as root, is the owner's one step for v3's first
 landing (#2426, #3266). It works on a hub that already runs. All checks come
-first. A refusal there has changed nothing but the forge's list of tokens (see
-**Administrator**). Then, in this order:
+first, and a refusal there has changed nothing.
+
+**First condition: v2's landings are stopped until the command has ended.** It
+cannot see v2's landing lease. Before the restart, and before the services start,
+it compares `main` of each repository that the adaptor watches with where it was
+at the beginning. If one has moved it stops.
+
+Then, in this order:
 
 1. The landing rules and the receiver program, owned by root.
 2. A snapshot of the hub and of the forge's database, checked against that hub's
@@ -271,12 +277,12 @@ service = "forgejo.service"         # the default
 ```
 
 - **Administrator.** For users, protection and webhooks each run, also `--undo`,
-  makes one token of the first active administrator that the forge lists, with
-  `read:user,write:repository`. Its file, `.hgl-v3-admin-token` beside the forge's
-  database, is 0600 and goes at the end, also after a failure or a signal. A run
-  that was killed leaves the file to the next one. Forgejo 15 has no command that
-  removes a token, and its API wants a password for that. So the last line names
-  the token to remove by hand.
+  makes one administrator of its own on the forge, `hgl-v3-tmp-...`, with one token
+  (`read:user,write:repository`). At the end, also after a failure or a signal, it
+  deletes that user, and the token goes with it. Name and token are in a 0600 file,
+  `.hgl-v3-admin-token` beside the forge's database, until then. A run that was
+  killed leaves both to the next one, which deletes them first. The last line says
+  that they are gone, or names what is left.
 - **Rights.** Both users are restricted: they see only the repositories they are
   given. The lander's token may only write repositories. The adaptor's may only
   read, unless `[[forge.ready]]` has rows. To change a token's rights remove its
@@ -286,8 +292,7 @@ service = "forgejo.service"         # the default
 - **v2.** The list of users who may push `main` gets one more name. v2's own checks
   of that list expect its lander alone and report the difference, and its
   `forge provision` takes the name away again. v2 needs a setting for it first.
-- **Limits.** Forgejo on SQLite only. Before the restart the command sees v2's
-  landing only while it pushes or merges, not between its steps. The lander is not started if the hub no longer
+- **Limits.** Forgejo on SQLite only. The lander is not started if the hub no longer
   holds its first event (14 days, #2426). The lander records when `EVT` was made;
   this command cannot check that yet (#3270).
 

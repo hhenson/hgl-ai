@@ -22,8 +22,8 @@ use std::{
     time::Duration,
 };
 
-/// Set by a signal to stop. A run then ends at its next step, and still takes
-/// its administrator token back and starts what it stopped.
+/// Set by a signal to stop. A run then ends at its next step, and still
+/// deletes its temporary administrator and starts what it stopped.
 static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn stop(_: libc::c_int) {
@@ -206,20 +206,21 @@ struct Secrets {
     hook: PathBuf,
 }
 
-/// The administrator token of a run. It goes at the end, however the run ends.
-struct Token<'a> {
+/// The temporary administrator of a run. It goes at the end, however that is.
+struct Temporary<'a> {
     close: &'a dyn Fn() -> Result<Vec<String>>,
-    file: &'a Path,
+    name: &'a str,
     left: &'a RefCell<Option<String>>,
 }
-impl Drop for Token<'_> {
+impl Drop for Temporary<'_> {
     fn drop(&mut self) {
         let left = match (self.close)() {
             Ok(said) => said.last().cloned(),
             Err(e) => Some(format!(
-                "NOT REMOVED: the administrator token of this run, in {}: {e:#}. Run the \
-                 command again: it removes that file and names the token",
-                self.file.display()
+                "NOT REMOVED: {e:#}. The forge may still have the temporary administrator {}. \
+                 Run the command again: it deletes it first. Or as the forge's user: \
+                 forgejo admin user delete --username {0}",
+                self.name
             )),
         };
         self.left.replace(left);
@@ -663,7 +664,7 @@ impl Owner<'_> {
                 .parent()
                 .context("no directory")?
                 .join(".hgl-v3-admin-token"),
-            label: format!("hgl-v3-admin-{}", &hgl_ai_kit::hub::new_id()[..8]),
+            administrator: format!("{}{}", access::TEMPORARY, &hgl_ai_kit::hub::new_id()[..8]),
             wait: wait(&plan.health_wait)?.as_secs().max(1),
             api: plan.word("forge", &["api_base"])?.into(),
             main: main.unwrap_or("main").into(),
@@ -1020,12 +1021,16 @@ impl Owner<'_> {
             "run this command as root: it works for two users of this host"
         );
         let plan = Plan::read(file)?;
+        if undo {
+            report!("{CONDITION}");
+        }
         let limit = wait(&plan.step_wait)?;
         let account = plan.account.as_str();
 
+        report!("{CONDITION}");
         report!(
-            "Checking first. Until every check passes, the one change is a token for an \
-             administrator of the forge. The last line says what became of it."
+            "Checking first. Until every check passes, the one change is a temporary \
+             administrator on the forge. The last line says what became of it."
         );
         let policy = self.reviewed(&plan.landing.path, &plan.landing.sha256, "the landing file")?;
         let rules = crate::doctor::reviewed_policy(std::str::from_utf8(&policy)?)?;
@@ -1169,12 +1174,14 @@ impl Owner<'_> {
             self.ask(git(), &["access"], serde_json::to_string(&r)?, limit)
         };
         let close = || ask_forge(Step::Close);
-        let _token = Token {
+        let _temporary = Temporary {
             close: &close,
-            file: &forge.access.admin_token,
+            name: &forge.access.administrator,
             left,
         };
         access(&forge.access, Step::Open)?;
+        let mains = ask_forge(Step::Mains)?;
+        let still = || same_mains(&mains, &ask_forge(Step::Mains)?);
         access(&forge.access, Step::Check)?;
         self.install(git(), &["receiver"], ask(&forge.request)?, limit)?;
 
@@ -1204,6 +1211,7 @@ impl Owner<'_> {
 
             report!("forge:");
             if !open || self.restart_is_due() {
+                still()?;
                 let (old, _) = self.settings(&forge)?;
                 let mut new = old.clone();
                 if !open {
@@ -1283,6 +1291,8 @@ impl Owner<'_> {
             report!("forge:");
             self.install(git(), &["receiver"], ask(&request)?, limit)?;
             access(&forge.access, Step::Allow)?;
+            // Before the v3 lander starts, which may move main itself.
+            still()?;
 
             report!(
                 "v3 services (each has {} to report its health):",
@@ -1324,9 +1334,9 @@ impl Owner<'_> {
             self.ask(git(), &["access"], serde_json::to_string(&r)?, limit)
         };
         let close = || ask_forge(Step::Close);
-        let _token = Token {
+        let _temporary = Temporary {
             close: &close,
-            file: &forge.access.admin_token,
+            name: &forge.access.administrator,
             left,
         };
         let hook_stays = |e: anyhow::Error| {
@@ -1340,6 +1350,7 @@ impl Owner<'_> {
         };
         self.install(git(), &["access"], serde_json::to_string(&open)?, limit)
             .map_err(hook_stays)?;
+        let mains = ask_forge(Step::Mains).map_err(hook_stays)?;
         let access = access::Request {
             step: Step::Undo,
             ..forge.access.clone()
@@ -1375,12 +1386,30 @@ impl Owner<'_> {
                 );
             }
         }
+        same_mains(&mains, &ask_forge(Step::Mains)?)
+            .map_err(|e| anyhow::anyhow!("Everything is undone, but {e:#}"))?;
         report!(
             "Done. The v3 lander cannot push main any more. Its users, tokens, webhook and \
              services stay. Run the command without --undo to switch the hook on again."
         );
         Ok(())
     }
+}
+
+/// v2's landing lease is on v2's hub, which this command does not read.
+const CONDITION: &str = "FIRST CONDITION: v2's landings are stopped, and stay stopped until this \
+     command has ended. It compares main of each repository at its start and its end.";
+
+fn same_mains(before: &[String], now: &[String]) -> Result<()> {
+    let moved = before.iter().zip(now).find(|(a, b)| a != b);
+    if let Some((before, now)) = moved {
+        bail!("a landing ran meanwhile: {before} at the start, and {now} now. Stop every landing");
+    }
+    ensure!(
+        before.len() == now.len(),
+        "the forge names other repositories now"
+    );
+    Ok(())
 }
 
 fn shown_field(shown: &str, name: &str) -> String {
@@ -1416,6 +1445,9 @@ mod tests {
         signal: Cell<Option<u32>>,
         /// The forge's processes whose view of the files was used.
         entered: RefCell<Vec<String>>,
+        /// How often main was read, and from which time on it has moved.
+        mains: Cell<u32>,
+        moves: Cell<Option<u32>>,
     }
 
     thread_local! {
@@ -1423,7 +1455,7 @@ mod tests {
         pub static STOPPED: Cell<bool> = const { Cell::new(false) };
     }
 
-    const LEFT: &str = "NOT REMOVED: token x";
+    const LEFT: &str = "The temporary administrator is gone";
 
     impl System for Host {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
@@ -1455,9 +1487,19 @@ mod tests {
                     "apply" if !refused => self.applied.set(true),
                     _ => (),
                 }
-                if first == "access" && input.contains(r#""step":"close""#) {
+                let asks = |step: &str| {
+                    first == "access" && input.contains(&format!(r#""step":"{step}""#))
+                };
+                if !refused && (asks("close") || asks("mains")) {
+                    let said = if asks("close") {
+                        LEFT.to_owned()
+                    } else {
+                        self.mains.set(self.mains.get() + 1);
+                        let moved = self.moves.get().is_some_and(|n| self.mains.get() >= n);
+                        format!("main of o/x is at {}", if moved { "c2" } else { "c1" })
+                    };
                     self.ran.borrow_mut().push((words.clone(), input));
-                    let said = serde_json::json!({"ok": true, "messages": [LEFT]});
+                    let said = serde_json::json!({"ok": true, "messages": [said]});
                     return Ok(Output::success(said.to_string()));
                 }
                 if refused || first == "verify" && !self.applied.get() {
@@ -1555,6 +1597,8 @@ mod tests {
                 busy: Default::default(),
                 signal: Default::default(),
                 entered: Default::default(),
+                mains: Default::default(),
+                moves: Default::default(),
                 dir,
             };
             host.forge_runs();
@@ -1713,7 +1757,7 @@ mod tests {
         }
     }
 
-    const CHECKS: [&str; 9] = [
+    const CHECKS: [&str; 10] = [
         "getent",
         "profile",
         "prepare",
@@ -1721,6 +1765,7 @@ mod tests {
         "first-event",
         "systemctl show",
         "access Open",
+        "access Mains",
         "access Check",
         "receiver check",
     ];
@@ -1754,6 +1799,7 @@ mod tests {
                 "receiver-key",
                 "receiver on",
                 "access Allow",
+                "access Mains",
                 "start 60s lander forge rules",
                 "access Close",
             ])
@@ -1787,7 +1833,7 @@ mod tests {
             let mut all = ran.iter().filter(|(l, _)| l == word);
             all.nth(n).unwrap().1.clone()
         };
-        let hook: access::Request = serde_json::from_str(&input("access", 3)).unwrap();
+        let hook: access::Request = serde_json::from_str(&input("access", 4)).unwrap();
         let secret = kept["/home/svc/s/hook.secret"].trim_end();
         assert_eq!(hook.hook.secret.as_deref(), Some(secret));
         // Each token has its own user, and only the rights that it needs.
@@ -1814,6 +1860,7 @@ mod tests {
                 "receiver-key",
                 "receiver on",
                 "access Allow",
+                "access Mains",
                 "start 60s lander forge rules",
                 "access Close",
             ])
@@ -1826,18 +1873,21 @@ mod tests {
             "getent",
             "systemctl show",
             "access Open",
+            "access Mains",
             "access Undo",
             "receiver off",
+            "access Mains",
             "access Close",
         ];
         assert_eq!(host.go(true).unwrap(), off);
         host.refuse.replace(Some("install access"));
         let why = host.go(true).unwrap_err();
-        assert!(
-            why.contains("The hook stays") && why.ends_with(LEFT),
-            "{why}"
-        );
-        assert_eq!(host.steps(), [off[0], off[1], off[2], off[5]]);
+        assert!(why.contains("The hook stays"), "{why}");
+        // Also what the forge did not delete is named last.
+        let last = why.lines().last().unwrap();
+        assert!(last.contains("NOT REMOVED: played refusal"), "{why}");
+        assert!(last.contains("delete --username hgl-v3-tmp-"), "{why}");
+        assert_eq!(host.steps(), [off[0], off[1], off[2], off[7]]);
         // Nothing to change in the forge's settings, so no restart.
         assert_eq!(host.starts.get(), 0);
         assert!(!host.file(&format!("base{STATE}/{BEFORE}")).exists());
@@ -1948,6 +1998,28 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_meanwhile_stops_the_run_before_the_restart_or_the_start() {
+        for hosts in ["external", "loopback"] {
+            let host = Host::new();
+            host.ini(hosts);
+            host.moves.set(Some(2));
+            let why = host.run().unwrap_err();
+            assert!(why.contains("a landing ran meanwhile"), "{why}");
+            assert!(
+                why.contains("at c1 at the start") && why.ends_with(LEFT),
+                "{why}"
+            );
+            let started = host.steps().iter().any(|s| s.starts_with("start "));
+            assert_eq!((host.starts.get(), started), (0, false), "{hosts}");
+        }
+        let host = Host::new();
+        host.moves.set(Some(2));
+        let why = host.go(true).unwrap_err();
+        assert!(why.contains("Everything is undone, but a landing"), "{why}");
+        assert!(host.steps().contains(&"receiver off".into()));
+    }
+
+    #[test]
     fn a_signal_ends_the_run_at_its_next_step_and_still_takes_the_token_back() {
         let host = Host::new();
         host.ini("external");
@@ -1982,9 +2054,11 @@ mod tests {
             let why = host.run().unwrap_err();
             assert!(host.untouched() && !why.contains("Stopped."), "{step}");
             assert!(!host.steps().iter().any(|s| s == "apply"), "{step}");
-            // Whatever refuses after it was made, the token goes.
+            // Whatever refuses after it was made, the administrator goes, or
+            // the last line names it.
             let made = host.steps().iter().any(|s| s == "access Open");
-            assert_eq!(why.ends_with(LEFT), made, "{step}: {why}");
+            let named = why.ends_with(LEFT) || why.contains("\nNOT REMOVED: ");
+            assert_eq!(named, made, "{step}: {why}");
             let reasons = ["played refusal", "failed", "cannot read"];
             assert!(reasons.iter().any(|r| why.contains(r)), "{step}: {why}");
             if step.contains("mirror") {
