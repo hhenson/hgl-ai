@@ -188,6 +188,49 @@ pub(super) enum Tree {
     Busy,
 }
 
+/// Where a wait on a worker's tree is written: the records of the topics of
+/// its task and of the control seats. A turn of the worker is admitted with
+/// them held, so an ask is either seen there or written after the turn
+/// (review 12329 item 7).
+#[derive(Default)]
+pub(super) struct Admission {
+    seats: Vec<Document>,
+    topics: Vec<Document>,
+    task: Value,
+}
+
+impl Admission {
+    /// The records held, seats before topics as a seat's own pass takes
+    /// them, each as the hub has it; none where one of them now waits on the
+    /// tree, or cannot be read, for this pass.
+    async fn hold(&self, bus: &Bus) -> Option<Vec<tokio::sync::OwnedMutexGuard<Record>>> {
+        let mut held = Vec::new();
+        let task = |a: &Value| {
+            a["task"]["repo"] == self.task["repo"] && a["task"]["issue"] == self.task["issue"]
+        };
+        for (doc, all) in self
+            .seats
+            .iter()
+            .map(|d| (d, false))
+            .chain(self.topics.iter().map(|d| (d, true)))
+        {
+            let mut record = doc.clone().lock_owned().await;
+            if let Err(error) = record.reconcile(bus).await {
+                tracing::warn!("{} is not read for an admission: {error:#}", record.name);
+                return None;
+            }
+            if list(&record.value, "asks")
+                .iter()
+                .any(|a| dispatch::waiting(a) && (all || task(a)))
+            {
+                return None;
+            }
+            held.push(record);
+        }
+        Some(held)
+    }
+}
+
 /// A worker whose inbox was closed after its clearing. Its document says so.
 fn drained(value: &Value) -> bool {
     value["cleared_by"]["drained"] == true
@@ -598,6 +641,7 @@ impl Bound {
         opts: &Options,
         turns: &mut Turns,
         tree: Tree,
+        admission: &Admission,
     ) -> Result<()> {
         let host = bus.host()?;
         if self.running.is_some() || !self.serves(host) || self.cleared() || tree == Tree::Busy {
@@ -605,6 +649,16 @@ impl Bound {
         }
         let now = bus.hub.clock().now();
         let cut = self.seen.get("turn").is_some();
+        // The worker's own wait holds its tree through recovery: no round end
+        // runs while a build or test run of it is awaited. Its answer, or its
+        // task's closure, releases it first; the note keeps its place for its
+        // turn (review 12329 item 7).
+        let recovers = cut
+            || bindings::owing(&self.seen, host).next().is_some()
+            || self.seen.get("closing").is_some();
+        if recovers && !self.released(bus).await? {
+            return Ok(());
+        }
         // A closure waits for every round end owed here: removing the place
         // would lose that work (roles, close). Its debt is tried each hour.
         let closes = |d: &Delivery| {
@@ -641,6 +695,9 @@ impl Bound {
         }
         let rules = state.revision;
         if cut {
+            let Some(_held) = admission.hold(bus).await else {
+                return Ok(());
+            };
             if let Some(job) = work::first(bus, &self.doc, &cfg, rules).await? {
                 let (doc, name) = (self.doc.clone(), self.name.clone());
                 self.running = Some(work::run(bus, opts, cfg, doc, job, name, turns));
@@ -658,6 +715,9 @@ impl Bound {
                 rules,
             };
             let job = order.job(bus).await?.context("no job")?;
+            let Some(_held) = admission.hold(bus).await else {
+                return Ok(());
+            };
             if matches!(
                 work::begin(bus, &self.doc, &job, None, rules).await?,
                 work::Begun::Started
@@ -683,6 +743,9 @@ impl Bound {
                 rules,
             };
             let Some(job) = order.job(bus).await? else {
+                return Ok(());
+            };
+            let Some(_held) = admission.hold(bus).await else {
                 return Ok(());
             };
             if matches!(
@@ -723,7 +786,14 @@ impl Bound {
                 tracing::warn!("{} waits for the inputs of its turn", self.name);
                 return Ok(());
             };
-            match work::begin(bus, &self.doc, &job, Some(msg), rules).await? {
+            // Decided with the waits' records held: a topic's ask written
+            // after the scan is seen here.
+            let Some(held) = admission.hold(bus).await else {
+                return Ok(());
+            };
+            let begun = work::begin(bus, &self.doc, &job, Some(msg), rules).await?;
+            drop(held);
+            match begun {
                 work::Begun::Started => {
                     let (doc, name) = (self.doc.clone(), self.name.clone());
                     let job = (job.id.clone(), job);
@@ -744,6 +814,38 @@ impl Bound {
             }
         }
         Ok(())
+    }
+
+    /// Whether the worker's own wait is over: the asks that a pending note
+    /// answers or closes are cleared, and its note waits for its turn.
+    async fn released(&mut self, bus: &Bus) -> Result<bool> {
+        let waits = |value: &Value| list(value, "asks").iter().any(dispatch::waiting);
+        if !waits(&self.seen) {
+            return Ok(true);
+        }
+        let notes: Vec<Message> = self
+            .pending
+            .iter()
+            .filter_map(|d| d.message.as_ref().ok())
+            .filter(|m| dispatch::releases(&self.seen, m))
+            .cloned()
+            .collect();
+        if notes.is_empty() {
+            return Ok(false);
+        }
+        {
+            let mut doc = self.doc.lock().await;
+            doc.amend(bus, &|value: &Value| {
+                let mut next = value.clone();
+                for msg in &notes {
+                    dispatch::release_answers(&mut next, msg);
+                }
+                Ok((next != *value).then_some(next))
+            })
+            .await?;
+        }
+        self.look(bus).await?;
+        Ok(!waits(&self.seen))
     }
 
     /// Published on a change, and with the bridge's own beat.
@@ -1051,6 +1153,33 @@ impl Bridge {
         }
     }
 
+    /// The records where a wait on the tree of worker `name` is written.
+    fn admission(&self, name: &str, listed: &std::collections::BTreeSet<String>) -> Admission {
+        let Some(b) = self.bound.get(name) else {
+            return Admission::default();
+        };
+        if seat::tree(&b.seat, &self.opts.host).is_none() {
+            return Admission::default();
+        }
+        let task = seat::task(&b.seat);
+        let topics = self
+            .bound
+            .values()
+            .filter(|t| {
+                matches!(t.seat, Seat::Topic { .. })
+                    && listed.contains(&t.name)
+                    && seat::task(&t.seat) == task
+            })
+            .map(|t| t.doc.clone())
+            .collect();
+        let seats = self.seats.values().map(|s| s.doc.clone()).collect();
+        Admission {
+            seats,
+            topics,
+            task,
+        }
+    }
+
     /// The tree of each worker here and what the others do to it, in one pass.
     fn trees(&self) -> BTreeMap<String, Vec<(String, Tree)>> {
         let host = self.opts.host.as_str();
@@ -1124,6 +1253,7 @@ impl Bridge {
         let mut trees = self.trees();
         let names: Vec<_> = self.bound.keys().cloned().collect();
         for name in names {
+            let admission = self.admission(&name, &listed);
             let (bus, opts, state) = (&self.bus, &self.opts, &self.state);
             let bound = self.bound.get_mut(&name).unwrap();
             let tree = seat::tree(&bound.seat, &host);
@@ -1143,7 +1273,9 @@ impl Bridge {
             let step = async {
                 bound.drop_notes(bus).await?;
                 if start {
-                    bound.start_next(bus, state, opts, turns, others).await?;
+                    bound
+                        .start_next(bus, state, opts, turns, others, &admission)
+                        .await?;
                 }
                 bound.advertise(bus, state).await
             };

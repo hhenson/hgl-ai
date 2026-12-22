@@ -316,12 +316,29 @@ pub(super) async fn journal(bus: &Bus, seat: &str, value: &Value) -> Result<reco
 pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
     // Recovery can repeat admission after this turn has sent its own asks.
     let turn = value["turn"]["id"].clone();
+    clear(value, msg, &turn);
+}
+
+/// Whether `msg` answers or closes one of the asks awaited in `value`.
+pub(super) fn releases(value: &Value, msg: &Message) -> bool {
+    bindings::list(value, "asks")
+        .iter()
+        .any(|a| waiting(a) && (answers(a, msg) || closes(a, msg)))
+}
+
+/// A worker's own wait, released by its answer or its task's closure before
+/// the turn that asked is recovered: that turn's asks go too.
+pub(super) fn release_answers(value: &mut Value, msg: &Message) {
+    clear(value, msg, &Value::Null);
+}
+
+fn clear(value: &mut Value, msg: &Message, turn: &Value) {
     let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) else {
         return;
     };
     let cleared: Vec<_> = asks
         .extract_if(.., |a| {
-            (!turn.is_string() || a["turn"] != turn) && (answers(a, msg) || closes(a, msg))
+            (!turn.is_string() || a["turn"] != *turn) && (answers(a, msg) || closes(a, msg))
         })
         .collect();
     // The original sender may still be offline when the task closes.

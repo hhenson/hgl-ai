@@ -21,9 +21,9 @@ const H3: &str = "3333333333333333333333333333333333333333";
 const SCRIPT: &str = r#"#!/bin/sh
 cd "DIR" || exit 1
 file=$3
-# Each run takes its own slot: mkdir reserves it atomically.
-for n in $(seq 1 999); do mkdir "slot.$n" 2>/dev/null && break; done
-cp "$file" "slot.$n/request"
+# Each run takes its own slot, created exclusively (O_EXCL) with its input:
+# a directory made at once by two runs can be given to both.
+for n in $(seq 1 999); do (set -C; cat "$file" > "run.$n") 2>/dev/null && break; done
 turn=$(sed 's/.*"turn_id":"\([^"]*\)".*/\1/' "$file")
 owed=$(sed 's/.*"owed":{[^}]*"turn":"\([^"]*\)".*/\1/' "$file")
 if [ -f "hold.$n" ]; then read -r line || exit 1; fi
@@ -83,10 +83,10 @@ impl Script {
                 let n = path
                     .file_name()?
                     .to_str()?
-                    .strip_prefix("slot.")?
+                    .strip_prefix("run.")?
                     .parse()
                     .ok()?;
-                Some((n, path.join("request")))
+                Some((n, path))
             })
             .collect();
         slots.sort();
@@ -1280,13 +1280,27 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
         .await;
     assert_eq!(doc["asks"][0]["kind"], "build");
 
-    // While it waits, no turn of the task starts in the tree but its answer's.
+    // While it waits, nothing changes the tree: neither the round end of the
+    // turn that the restart cut short nor another worker's turn (review 12329
+    // item 7).
     let review = w
         .note("review", "look", "note.review", json!({"text":"look"}))
         .await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.note")
+                .iter()
+                .any(|e| e.body["note"] == "look" && e.body["state"] == "taken")
+        })
+        .await;
+    w.beats(1).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    let cut = w.h.doc(DOC).await["turn"].clone();
+    assert!(cut.is_object());
+    // Its answer releases the wait without a turn first. Then the round end
+    // runs, then the answer's turn, then the reviewer's.
     let (examples, _) = w.h.p.contracts.examples("note.test.v1").unwrap();
-    w.until(DOC, |d| d["turns"][1]["published"] == true).await;
-    let before = w.roles.runs().len();
     let tester = w.h.p.connect(&w.h.p.identity("tester"));
     let answer = Draft::new("note.test", examples[0].value["body"].clone())
         .id("answer")
@@ -1302,9 +1316,12 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     w.h.ack(&place).await;
     w.h.ack(&review).await;
     let runs = w.roles.runs();
+    assert_eq!(runs.len(), 4, "{runs:#?}");
+    assert!(runs[1].get("notes").is_none());
+    assert_eq!(runs[1]["owed"]["turn"], cut["end_id"]);
     let first = |run: &Value| run["notes"][0]["note"]["env"]["id"].clone();
-    assert_eq!(first(&runs[before]), "answer");
-    assert_eq!(first(&runs[before + 1]), "look");
+    assert_eq!(first(&runs[2]), "answer");
+    assert_eq!(first(&runs[3]), "look");
     assert_eq!(w.h.doc(DOC).await["asks"], json!([]));
     running.stop().await.unwrap();
     w.check();
@@ -1585,6 +1602,8 @@ async fn recovered_with_its_round_end_first(retained: bool) {
     doc["bindings"][0]["account"] = json!("login");
     doc["bindings"][0]["model"] = json!("model-a");
     doc.as_object_mut().unwrap().remove("handoff");
+    // No build is awaited: a wait would hold the recovery (review 12329 item 7).
+    doc["asks"] = json!([]);
     let turn = doc["turn"].clone();
     let doc_end_head = doc["turns"][0]["body"]["end_head"].clone();
     let hub = w.h.p.connect(&w.h.p.identity("bridge"));
@@ -2484,12 +2503,19 @@ async fn without_the_rules_a_stored_pin_with_a_login_is_not_stated_bound() {
 
 #[tokio::test(start_paused = true)]
 async fn a_topics_build_wait_keeps_the_tasks_tree_from_a_writer() {
-    let mut w = W::new().await;
-    w.roles.answers(quiet());
-    let running = w.start().await;
-    let open = w.h.send_task("open").await;
-    w.h.ack(&open).await;
-    // The topic's turn asked for a build of the task, which was accepted.
+    topic_build_wait(false).await;
+}
+
+/// The topic's ask is written while a queued writer, past the scan of the
+/// trees, reads its thread: the writer's admission sees it (review 12329
+/// item 7).
+#[tokio::test(start_paused = true)]
+async fn a_topics_build_wait_written_after_the_scan_keeps_the_writer_out() {
+    topic_build_wait(true).await;
+}
+
+/// The topic's turn asked for a build of the task, which was accepted.
+async fn topic_asks(w: &W) {
     let bridge: std::sync::Arc<dyn hgl_ai_kit::Hub> =
         std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host)));
     let live = bridge.doc_get(TOPIC).await.unwrap().unwrap();
@@ -2501,8 +2527,27 @@ async fn a_topics_build_wait_keeps_the_tasks_tree_from_a_writer() {
         .doc_update(TOPIC, asked, live.revision)
         .await
         .unwrap();
+}
+
+async fn topic_build_wait(after_scan: bool) {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    let open = w.h.send_task("open").await;
+    w.h.ack(&open).await;
+    if !after_scan {
+        topic_asks(&w).await;
+    }
     w.bind("impl", 1).await;
+    let lookup = after_scan.then(|| w.h.p.hub.gate(&format!("get:{THREAD}")));
     let work = w.assign("work").await;
+    if let Some(lookup) = lookup {
+        // The writer is past the scan, with the tree free, and reads its
+        // thread. The ask is written now.
+        lookup.reached().await;
+        topic_asks(&w).await;
+        lookup.open();
+    }
     w.h.p
         .hub
         .until(|hub| {
