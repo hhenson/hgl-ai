@@ -127,6 +127,7 @@ impl Decision {
         for pass in &self.passes {
             documents.extend(pass.records.iter().map(|(key, r)| (key.as_str(), *r)));
         }
+        documents.insert(&self.risk.key, self.risk.revision);
         for (key, revision) in documents {
             before.push(Before {
                 at: hub.stream_state(key).await?,
@@ -458,7 +459,9 @@ impl Gate<'_> {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
         let asked = self.asked.map_err(|why| anyhow::anyhow!("{why}"));
-        st.take(6, asked);
+        if let (Some(asked), Some((risk, _))) = (st.take(6, asked), &risk) {
+            st.take(6, risk.covered(&asked.issues));
+        }
         let (
             Some(facts),
             Some(review),

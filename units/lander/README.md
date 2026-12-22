@@ -85,14 +85,16 @@ refused until #2962.
 ### Attempt
 
 - **Places.** The attempt binds every event kind that the judge reads, the rules,
-  each work document and the set of owner threads. The hub is asked when each
+  each work document, the risk document and the set of owner threads. The hub is asked when each
   stream was made before the reads that count. `after` is a document's revision,
   the set's last sequence from that answer, or how far EVT was read.
 - **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
   tail read after the receiver first named it, with the time that EVT was made: in
   an EVT made again the place is taken anew. Evidence counts only after that place. So a branch that left a head and came back needs its evidence again, also
   if no event told of it.
-- **Issues.** The bound task only, until #3274.
+- **Issues.** The question names the task and each closing issue in the PR's own
+  repository, by the risk document. If the refreshed document names one more,
+  there is no attempt and the next look asks again.
 - **Count.** The first attempts of each repository are kept by outcome: landed,
   refused by the hub (with the place), refused for another reason, or unknown. An
   unknown one counts as a hub refusal, since a refusal under the receiver's locks
@@ -259,7 +261,11 @@ both refs before the next holder reconciles the missed push.
 - The forge must run the receiver (#3248, #3255) with `landing-attempt.v1` and with
   hub reads of every bound stream (`contracts/receiver/hub.toml`). `override merge`
   stays closed.
-- Live landing waits for #3274 (risk document, closing issues) and #2960.
+- Each refresh writes the risk document again, also when nothing changed. One
+  between the last read and the push gives a hub refusal, which counts. The count
+  keeps the refused subject.
+- The receiver does not cover the labels of a closing issue in another
+  repository. Only its events and the risk document do.
 - A change on the forge that is neither published to the hub nor among the
   receiver's facts, and that came before the question, is not seen.
 - A PR that was open before the lander first ran needs its evidence again: nothing

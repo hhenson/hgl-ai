@@ -109,6 +109,62 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
     Ok(())
 }
 
+/// The refresh names one more closing issue than the receiver was asked about.
+/// Events of another owner's issue with its name and number were read.
+#[tokio::test]
+async fn a_closing_issue_that_the_receiver_was_not_asked_about_starts_no_attempt() -> Result<()> {
+    let r = Rig::new().await?;
+    let known = [("demo".to_owned(), 77)].into();
+    for (issues, why) in [
+        (
+            vec![12],
+            Some("the forge's receiver was not asked about issue #77"),
+        ),
+        (vec![12, 77], None),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, mut peers) = queued(&hub, &r).await?;
+        peers.asked.issues = issues;
+        peers
+            .adaptor
+            .on_result(|doc| closes(doc, subject("acme/demo", 77, &[])));
+        let mut gate = peers.gate();
+        gate.issues = &known;
+        let position = async || Ok(9);
+        let sent = journal
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .await;
+        let Some(why) = why else {
+            sent?;
+            continue;
+        };
+        assert_eq!(sent.unwrap_err().to_string(), why);
+        assert!(journal.record().is_none());
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
+/// The hub does not say when the stream of a bound place was made.
+#[tokio::test]
+async fn a_bound_place_without_an_answer_starts_no_attempt() -> Result<()> {
+    let r = Rig::new().await?;
+    for stream in ["EVT", "KV_doc_rules", "KV_doc_owner", "KV_doc_forge"] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, peers) = queued(&hub, &r).await?;
+        hub.cut(&format!("stream:{stream}"), 0);
+        let gate = peers.gate();
+        let position = async || Ok(9);
+        let sent = journal
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .await;
+        assert!(sent.is_err(), "{stream}");
+        assert!(journal.record().is_none(), "{stream}");
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
 /// `through` is the tail when the forge was read. Other work published since
 /// the lander's own read puts it past that, and the attempt goes on.
 #[tokio::test]

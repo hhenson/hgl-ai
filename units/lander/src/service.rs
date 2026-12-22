@@ -630,8 +630,11 @@ impl Lander {
             main: "",
         };
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        // Its labels were read. The pull request itself is always covered.
-        let named: Vec<_> = ask.issue.into_iter().collect();
+        // The task and the closing issues, whose labels and state count. The
+        // receiver always covers the pull request itself.
+        let full = s.full(&ask.repo);
+        let (issues, own) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
+        let named: Vec<_> = own.into_iter().collect();
         let asked = match self
             .asked(&mut lane.visits, &lane.repo, remotes, (ask.pr, &named), 0)
             .await
@@ -641,7 +644,6 @@ impl Lander {
             Err(e) => Err(format!("{e:#}")),
         };
         let asked = asked.as_ref().map_err(String::as_str);
-        let issues = risk::issues(self.hub.as_ref(), &ask.repo, ask.pr).await?;
         let (mut view, task) = {
             let history = self.history.lock().await;
             let view = history.view(target, issues);

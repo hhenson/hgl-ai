@@ -1,5 +1,6 @@
 //! What the forge's receiver is told and asked, and what its refusals do.
 use super::*;
+use crate::adaptor::{closes, subject};
 use hgl_ai_lander::attempt::{self, digest};
 
 /// Run the loops until `done`, past each wait after an error.
@@ -48,6 +49,10 @@ async fn health(fleet: &Fleet, name: &str) -> Result<Value> {
 #[tokio::test]
 async fn an_attempt_states_every_place_that_the_judgement_read() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        closes(doc, subject("acme/demo", 77, &[]));
+        closes(doc, subject("other/demo", 78, &[]));
+    });
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
@@ -70,7 +75,8 @@ async fn an_attempt_states_every_place_that_the_judgement_read() -> Result<()> {
     );
     assert_eq!(land["visit"], visit_of(&fleet.rig.visit, 34));
     let evidence = &land["evidence"];
-    assert_eq!(evidence["issues"], json!([12]));
+    // The task and the closing issue here, not the one of another owner.
+    assert_eq!(evidence["issues"], json!([12, 77]));
     let settings = std::fs::read(fleet.dir.path().join("landing.toml"))?;
     assert_eq!(evidence["settings"], digest(&settings));
 
@@ -100,14 +106,15 @@ async fn an_attempt_states_every_place_that_the_judgement_read() -> Result<()> {
     names.sort();
     let gate = fleet.gates.lock().unwrap()[0].body["id"].clone();
     let work: Vec<_> = names.extract_if(.., |n| n.starts_with("doc.")).collect();
-    assert_eq!(work.len(), 4, "{work:?}");
+    assert_eq!(work.len(), 5, "{work:?}");
     assert_eq!(
         work[0],
         format!("doc.builder.build.{}", gate.as_str().unwrap())
     );
-    assert_eq!(work[1], "doc.owner.thread.>");
-    assert_eq!(work[2], "doc.rules.rules");
-    assert!(work[3].starts_with("doc.tester.run."));
+    assert_eq!(work[1], "doc.forge.risk.demo.34");
+    assert_eq!(work[2], "doc.owner.thread.>");
+    assert_eq!(work[3], "doc.rules.rules");
+    assert!(work[4].starts_with("doc.tester.run."));
     assert_eq!(
         names,
         [

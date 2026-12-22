@@ -111,20 +111,36 @@ fn proof(m: &Message, id: String) -> Result<Proof> {
     })
 }
 
-/// Every issue that the document names, so that their events are read.
+/// Every issue that the document names, so that their events are read, and
+/// the numbers of those in the pull request's own repository `full`, for the
+/// question to the forge's receiver. That refuses a number which is not
+/// there, so an issue that moved away or that only an older read named is not
+/// asked about.
 /// Without a usable document there is none, and nothing lands either.
-pub(crate) async fn issues(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Issues> {
+pub(crate) async fn issues(
+    hub: &dyn Hub,
+    repo: &str,
+    full: &str,
+    pr: u64,
+) -> Result<(Issues, BTreeSet<u64>)> {
     let doc = hub.doc_get(&key(repo, pr)?).await?;
     let value = doc.map(|d| d.value).unwrap_or_default();
-    let mut issues = Issues::new();
-    for part in ["read", "kept"] {
-        for s in value[part]["subjects"].as_array().into_iter().flatten() {
-            if let (Some(repo), Some(n)) = (s["full_repo"].as_str(), s["number"].as_u64()) {
-                issues.insert((short(repo), n));
-            }
-        }
-    }
-    Ok(issues)
+    let named = ["read", "kept"].map(|part| subjects(&value[part]));
+    let issues = named.into_iter().flatten();
+    let issues = issues.map(|(repo, n)| (short(repo), n)).collect();
+    Ok((issues, within(&value["read"], full, pr).collect()))
+}
+
+fn subjects(read: &Value) -> impl Iterator<Item = (&str, u64)> {
+    let all = read["subjects"].as_array().into_iter().flatten();
+    all.filter_map(|s| s["full_repo"].as_str().zip(s["number"].as_u64()))
+}
+
+/// The subjects in the repository `full` beside the pull request, which the
+/// receiver always covers. Another owner's repository of that name is not it.
+fn within(read: &Value, full: &str, pr: u64) -> impl Iterator<Item = u64> {
+    let own = subjects(read).filter(move |(repo, n)| *repo == full && *n != pr);
+    own.map(|(_, n)| n)
 }
 
 /// The events read so far, against which a document is current or not.
@@ -135,14 +151,28 @@ pub(crate) struct Read<'a> {
     pub seen: &'a Seen,
 }
 
-/// The document as it was found. The attempt is to bind both (#3273).
+/// The document as it was found. The attempt binds its key and revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct At {
     pub key: String,
     pub revision: Revision,
+    /// The issues that it names in the pull request's own repository.
+    issues: BTreeSet<u64>,
 }
 
 impl At {
+    /// The receiver answers for the issues that it was asked about. A newer
+    /// document can name more, whose labels no part of the attempt covers.
+    pub fn covered(&self, asked: &[u64]) -> Result<()> {
+        let missed = self.issues.iter().find(|n| !asked.contains(n));
+        ensure!(
+            missed.is_none(),
+            "the forge's receiver was not asked about issue #{}",
+            missed.copied().unwrap_or_default()
+        );
+        Ok(())
+    }
+
     /// The latest value still is the one judged.
     pub async fn verify(&self, hub: &dyn Hub) -> Result<()> {
         ensure!(
@@ -179,8 +209,12 @@ pub(crate) async fn labels(
         );
     }
     let labels = judge(&doc.value, t, full, read)?;
-    let revision = doc.revision;
-    Ok((At { key, revision }, labels))
+    let at = At {
+        key,
+        revision: doc.revision,
+        issues: within(&doc.value["read"], full, t.pr).collect(),
+    };
+    Ok((at, labels))
 }
 
 type Identity = (String, u64);
