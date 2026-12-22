@@ -23,7 +23,7 @@ use std::{
     sync::Arc,
 };
 
-mod cleanup;
+pub(crate) mod cleanup;
 
 #[derive(Deserialize)]
 pub struct Settings {
@@ -264,6 +264,12 @@ impl Lane {
         );
         Ok(Some(s))
     }
+    pub fn has_output(&self, id: &str) -> Result<bool> {
+        Ok(match self.indexed(id)? {
+            Some(dir) => dir.try_exists()?,
+            None => false,
+        })
+    }
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;
         crate::log::saved_redacted(
@@ -293,7 +299,8 @@ impl Lane {
             if let Some(path) = request {
                 cmd.arg("--request").arg(path);
             }
-            cmd.output()
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            crate::exec::launch::start_child(&mut cmd)?.wait_with_output()
         };
         // Legacy wrappers take the verb directly. The standalone v3
         // program requires the unit name and returns usage before dispatch.
@@ -524,6 +531,7 @@ impl Lane {
             input_root: root,
             inputs,
             sdk: self.cfg.sdk.clone(),
+            states: Default::default(),
         };
         Ok(Prepared {
             exec,

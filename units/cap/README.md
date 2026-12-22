@@ -57,6 +57,14 @@ fetch profile also denies `.git`, after every grant, and uses a private writable
 Seatbelt profiles cannot nest. When already confined, cap refuses a new
 profile or writable grant before starting the command.
 
+On macOS, while a sandboxed command runs, a process count that a fork or an exit made
+incomplete is a lower bound: the memory limit applies to what it saw. Two settings in
+`[cap]` of the host file govern such counts. `census_limit` (`"60s"`, `"0"` never) stops
+the command that long after its start or its last complete count. `census_retries` (8)
+incomplete counts in a row are repeated after 50 ms, the next ones after the ordinary
+500 ms. The file is read again at each such count, a bad value keeps the last good ones,
+and the error of a stopped command names the values in force.
+
 Run `sh ci/v3-gate.sh cap` from the repository root. The integration tier
 checks actual stderr against the schema, releases a blocked child after its
 warnings, checks tree shutdown and tries forbidden writes. Scope tests require

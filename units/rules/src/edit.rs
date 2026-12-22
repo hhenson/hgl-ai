@@ -5,7 +5,7 @@ use crate::{
     schema,
     screen::ScreenRule,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Message, hub};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,22 +21,81 @@ pub fn check_reason(reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// The owner channels: console, slack and the operator's command line.
-pub fn owner(m: &Message) -> bool {
-    matches!(m.env.sender.as_str(), "operator" | "console" | "slack")
+/// Who may ask for a change of a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asker {
+    /// The owner's channels: console and slack.
+    Owner,
+    /// The operator's command line.
+    Operator,
+    Controller,
+}
+use Asker::{Controller, Operator, Owner};
+
+/// Who may set which key. The first row that names a key counts, and a key without a row
+/// is set by [`ANYONE`]. To let another asker set a key, add it to the key's row.
+/// In a row `*` is one name of a map. Its key holds more than that field, so such a row
+/// limits only the field.
+const SETTERS: [(&str, &[Asker]); 11] = [
+    ("runbook", &[Owner, Operator]),
+    ("seat", &[Owner, Operator]),
+    ("context", &[Owner, Operator]),
+    ("screen_rules", &[Owner, Operator]),
+    ("review", &[Owner, Operator]),
+    // The controller reads the builder's figures and asks for a change (hgl-ai#3211).
+    ("builder", &[Owner, Operator]),
+    ("accounts.*.host", &[Owner, Operator]),
+    ("accounts.*.user", &[Owner, Operator]),
+    ("accounts.*.runtime", &[Owner, Operator]),
+    ("fleet.bridge_hosts", &[Owner, Operator]),
+    ("fleet.owner_only", &[Owner, Operator]),
+];
+const ANYONE: &[Asker] = &[Owner, Operator, Controller];
+
+fn asker(m: &Message) -> Option<Asker> {
+    match m.env.sender.as_str() {
+        "console" | "slack" => Some(Owner),
+        "operator" => Some(Operator),
+        sender
+            if sender.strip_prefix("bridge.").is_some_and(hub::is_host)
+                && m.env.role.as_deref() == Some("controller")
+                && matches!(
+                    m.env.from_seat(),
+                    Some(hub::Seat::Control { .. } | hub::Seat::Topic { .. })
+                ) =>
+        {
+            Some(Controller)
+        }
+        _ => None,
+    }
 }
 
-/// Whole sections only an owner channel changes: runbook policy, control
-/// seats, role context, screen policy and review policy.
-const OWNER_SECTIONS: [&str; 5] = ["runbook", "seat", "context", "screen_rules", "review"];
+/// The owner's channels and the operator's command line.
+pub fn owner(m: &Message) -> bool {
+    matches!(asker(m), Some(Owner | Operator))
+}
 
-/// A request key the controller may not name at all.
-fn owner_key(key: &str) -> bool {
-    let section = key.split_once('.').map_or(key, |(s, _)| s);
-    OWNER_SECTIONS.contains(&section)
-        || ["fleet.bridge_hosts", "fleet.owner_only"]
-            .iter()
-            .any(|f| key == *f || key.strip_prefix(f).is_some_and(|r| r.starts_with('.')))
+/// Who may set `key`, a request's key.
+fn setters(key: &str) -> &'static [Asker] {
+    SETTERS
+        .iter()
+        .find(|(row, _)| {
+            key.strip_prefix(row)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+        .map_or(ANYONE, |(_, who)| who)
+}
+
+fn refusal(key: &str, who: &[Asker]) -> String {
+    let who: Vec<_> = who
+        .iter()
+        .map(|a| match a {
+            Owner => "the owner",
+            Operator => "the operator",
+            Controller => "the controller",
+        })
+        .collect();
+    format!("only {} may set {key}", who.join(" and "))
 }
 
 pub fn check_attribution(b: &Value) -> Result<()> {
@@ -52,38 +111,23 @@ pub fn authorize(m: &Message) -> Result<()> {
     let b = &m.body;
     check_attribution(b)?;
     let key = b["key"].as_str().unwrap_or_default();
-    if owner(m) {
+    if m.env.sender == "deploy" {
+        let v = &b["value"];
+        ensure!(
+            b["by"] == "deploy"
+                && (key.starts_with("dispatch_hold.")
+                    && (v.is_null() || v["restart"] == true && v["by"] == "deploy")
+                    || key.starts_with("pins.")
+                        && v["by"] == "deploy"
+                        && v["build"].is_string()
+                        && v.get("until").is_none()),
+            "deploy may only change its restart hold or set a roll-back pin"
+        );
         return Ok(());
     }
-    match m.env.sender.as_str() {
-        "deploy" => {
-            let v = &b["value"];
-            ensure!(
-                b["by"] == "deploy"
-                    && (key.starts_with("dispatch_hold.")
-                        && (v.is_null() || v["restart"] == true && v["by"] == "deploy")
-                        || key.starts_with("pins.")
-                            && v["by"] == "deploy"
-                            && v["build"].is_string()
-                            && v.get("until").is_none()),
-                "deploy may only change its restart hold or set a roll-back pin"
-            );
-        }
-        sender
-            if sender.strip_prefix("bridge.").is_some_and(hub::is_host)
-                && m.env.role.as_deref() == Some("controller")
-                && matches!(
-                    m.env.from_seat(),
-                    Some(hub::Seat::Control { .. } | hub::Seat::Topic { .. })
-                ) =>
-        {
-            ensure!(
-                !owner_key(key),
-                "only the owner can set runbook, seat, context, screen_rules, review, fleet.bridge_hosts or fleet.owner_only"
-            );
-        }
-        _ => bail!("sender may not change rules"),
-    }
+    let who = asker(m).context("sender may not change rules")?;
+    let may = setters(key);
+    ensure!(may.contains(&who), refusal(key, may));
     Ok(())
 }
 
@@ -252,67 +296,52 @@ fn screen_rules(v: Option<&Value>) -> Option<Value> {
     ))
 }
 
-/// The owner-only configuration as its readers see it: each owner section
-/// (screen rules typed, with their defaults), each account's placement (host, user and runtime), the bridge hosts with
-/// their seats as sets, and the owner-only actions with their default.
-fn owner_view(doc: &Value) -> Vec<(&'static str, Value)> {
-    let mut out: Vec<_> = OWNER_SECTIONS
-        .iter()
-        .map(|s| {
-            // An empty reviewer group is a valid named selector. Never prune it.
-            if *s == "review" {
-                return (*s, doc[*s].clone());
-            }
-            let typed = (*s == "screen_rules")
-                .then(|| screen_rules(doc.get(*s)))
-                .flatten();
-            (*s, effective(typed.as_ref().or(doc.get(*s))))
-        })
-        .collect();
-    let accounts = match doc.get("accounts").and_then(Value::as_object) {
-        Some(rows) => Value::Object(
-            rows.iter()
-                .map(|(name, row)| {
-                    let place = ["host", "user", "runtime"].map(|f| row.get(f).cloned());
-                    (name.clone(), json!(place))
-                })
-                .collect(),
-        ),
-        None => doc.get("accounts").cloned().unwrap_or_default(),
-    };
-    out.push(("accounts", effective(Some(&accounts))));
-    let fleet = doc.get("fleet");
-    let hosts = fleet.and_then(|f| f.get("bridge_hosts"));
-    let hosts = hosts
-        .cloned()
-        .and_then(|v| serde_json::from_value::<BTreeMap<String, BTreeSet<String>>>(v).ok())
-        .map_or_else(|| hosts.cloned().unwrap_or_default(), |m| json!(m));
-    out.push(("fleet.bridge_hosts", effective(Some(&hosts))));
-    let actions = match fleet.and_then(|f| f.get("owner_only")) {
-        None | Some(Value::Null) => json!(crate::fleet::default_owner_only()),
-        Some(v) => v.clone(),
-    };
-    out.push(("fleet.owner_only", actions));
-    out
+/// What a row of [`SETTERS`] limits, as its readers see it: screen rules typed, with
+/// their defaults, the bridge hosts with their seats as sets, and the owner-only actions
+/// with their default.
+fn view(row: &str, doc: &Value) -> Value {
+    match row {
+        // An empty reviewer group is a valid named selector. Never prune it.
+        "review" => doc[row].clone(),
+        "screen_rules" => effective(screen_rules(doc.get(row)).as_ref().or(doc.get(row))),
+        "fleet.bridge_hosts" => {
+            let hosts = &doc["fleet"]["bridge_hosts"];
+            let sets = serde_json::from_value::<BTreeMap<String, BTreeSet<String>>>(hosts.clone());
+            effective(Some(&sets.map_or_else(|_| hosts.clone(), |m| json!(m))))
+        }
+        "fleet.owner_only" => match &doc["fleet"]["owner_only"] {
+            Value::Null => json!(crate::fleet::default_owner_only()),
+            v => v.clone(),
+        },
+        _ => effective(Some(&field(doc, row))),
+    }
 }
 
-/// Field edits, whole-section replacements and reverts from any sender other
-/// than an owner channel must leave the effective owner configuration as it was.
-pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
-    if owner(m) {
-        return Ok(());
+/// The value at a row's path: for `*`, of each name of the map.
+fn field(v: &Value, path: &str) -> Value {
+    let (name, rest) = path
+        .split_once('.')
+        .map_or((path, None), |(n, r)| (n, Some(r)));
+    let within = |v: &Value| rest.map_or_else(|| v.clone(), |rest| field(v, rest));
+    match v.as_object() {
+        Some(map) if name == "*" => {
+            Value::Object(map.iter().map(|(k, v)| (k.clone(), within(v))).collect())
+        }
+        _ => within(&v[name]),
     }
-    let changed: Vec<_> = owner_view(old)
-        .into_iter()
-        .zip(owner_view(doc))
-        .filter(|((_, a), (_, b))| a != b)
-        .map(|((name, _), _)| name)
-        .collect();
-    ensure!(
-        changed.is_empty(),
-        "only the owner can change {}",
-        changed.join(", ")
-    );
+}
+
+/// Field edits, whole-section replacements and reverts must leave what their asker may
+/// not set as it was, as its readers see it.
+pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
+    let asker = asker(m);
+    for (row, may) in SETTERS {
+        let allowed = asker.is_some_and(|a| may.contains(&a));
+        ensure!(
+            allowed || view(row, old) == view(row, doc),
+            refusal(row, may)
+        );
+    }
     Ok(())
 }
 

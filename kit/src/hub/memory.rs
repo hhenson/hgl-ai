@@ -33,10 +33,11 @@ use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, HOST_PREFIX, Hub, HubError,
-    Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat,
-    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_message_stream,
-    check_name, covers, is_host, matches, reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
+    HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
+    Seat, SendReceipt, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
+    check_message_stream, check_name, covers, event_step, first_after, gap_before, is_host,
+    matches, reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -118,6 +119,8 @@ struct State {
     order: u64,
     places: HashMap<&'static str, u64>,
     messages: Vec<Stored>,
+    /// (stream, seq) → order, also of a record since removed: a settlement outlives it.
+    orders: HashMap<(&'static str, u64), u64>,
     /// (stream, id) → (place, order): once for an id.
     ids: HashMap<(&'static str, String), (Place, u64)>,
     /// Every publish, note and request attempt (subject, id), in call order.
@@ -154,7 +157,8 @@ struct State {
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
-/// read and before it returns; `put:<doc>`, an update before it is written, and
+/// read and before it returns; `create:<doc>` and `put:<doc>`, a first write and an
+/// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
@@ -193,6 +197,7 @@ impl State {
             by: by.map(str::to_owned),
             order: self.order,
         };
+        self.orders.insert((stream, stored.place.seq), self.order);
         self.messages.push(stored.clone());
         stored
     }
@@ -477,6 +482,13 @@ impl MemoryHub {
     /// asked and the subject.
     pub fn unrouted(&self) -> Vec<(String, String)> {
         self.lock().unrouted.clone()
+    }
+
+    /// Drop the record at `place`, as the hub does once it is past its age, or an
+    /// administrator who purges it: its place is given to no other.
+    pub fn remove(&self, place: &Place) {
+        self.lock().messages.retain(|m| m.place != *place);
+        self.bump();
     }
 
     /// Give the message at `place` again to each consumer whose delivery of it is not
@@ -1185,12 +1197,8 @@ impl Hub for MemoryClient {
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         let state = self.hub.lock();
         let consumer = state.consumers.get(&format!("{identity}\0{durable}"));
-        let order = state
-            .messages
-            .iter()
-            .find(|m| m.place == *place)
-            .map(|m| m.order);
-        let (Some(order), Some(c)) = (order, consumer) else {
+        let order = state.orders.get(&(place.stream.as_str(), place.seq));
+        let (Some(&order), Some(c)) = (order, consumer) else {
             return Ok(false);
         };
         Ok(c.acked.contains(&order)
@@ -1229,6 +1237,40 @@ impl Hub for MemoryClient {
         Ok(message)
     }
 
+    async fn events_tail(&self) -> Result<Place> {
+        let seq = self.hub.lock().places.get(EVENTS).copied();
+        Ok(Place::new(EVENTS, seq.unwrap_or_default()))
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<EventStep> {
+        check_event_filters(filters)?;
+        for f in filters {
+            self.check_read(f)?;
+        }
+        let Some(first) = first_after(after, through)? else {
+            return Ok(EventStep::End);
+        };
+        let found = {
+            let state = self.hub.lock();
+            let mut events = state.messages.iter().filter(|m| m.place.stream == EVENTS);
+            events.find(|m| m.place.seq >= first).cloned()
+        };
+        if let Some(gap) = gap_before(first, found.as_ref().map(|m| m.place.seq), through) {
+            return Ok(gap);
+        }
+        let m = found.expect("no gap: an event at the first place");
+        let place = m.place.with_accepted_at(m.accepted_at);
+        if !filters.iter().any(|f| matches(f, &m.subject)) {
+            return Ok(EventStep::Passed(place));
+        }
+        Ok(event_step(&m.subject, &m.bytes, place))
+    }
+
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         check_doc(name)?;
         self.check_read(name)?;
@@ -1253,6 +1295,7 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.hub.pass(&format!("create:{name}")).await;
         self.write(name, DocWrite::Create(value))
     }
 
@@ -1410,6 +1453,22 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// The filters are what a bounded read reads, as a consumer's are: the events that it
+    /// passes by need no limit of their own, and are not given.
+    #[tokio::test]
+    async fn a_bounded_read_is_limited_by_its_filters() {
+        let (hub, _) = MemoryHub::scripted();
+        hub.reads("reader", &["evt.a.said".into()]);
+        let place = hub.inject("evt.b.said", b"{}".to_vec());
+        let reader = hub.connect("reader");
+        let through = reader.events_tail().await.unwrap();
+        let start = Place::new(EVENTS, 0);
+        let step = async |f: &str| reader.event_next(&[f.into()], &start, &through).await;
+        assert_eq!(step("evt.a.said").await, Ok(EventStep::Passed(place)));
+        assert!(matches!(step("evt.>").await, Err(HubError::Denied { .. })));
+        assert_eq!(hub.refused_reads(), [("reader".into(), "evt.>".into())]);
     }
 
     #[tokio::test]

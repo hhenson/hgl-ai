@@ -9,6 +9,11 @@ pub enum Restart {
     Refused,
     Done,
 }
+impl Restart {
+    pub(crate) fn finished(&self) -> bool {
+        matches!(self, Self::Done | Self::Refused)
+    }
+}
 
 pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
     ensure!(h.doc_get(&host_key(host)).await?.is_some(), "unknown host");
@@ -58,7 +63,7 @@ fn decide(
     prior: Option<&Restart>,
     up: Option<&Map<String, Value>>,
 ) -> Option<Restart> {
-    if matches!(prior, Some(Restart::Done | Restart::Refused)) {
+    if prior.is_some_and(Restart::finished) {
         return None;
     }
     let boot = match prior {
@@ -106,6 +111,7 @@ pub async fn step(
         }
     }
     let answers = p.drains.get(&options.host);
+    host.drop_restarts(&ids, answers);
     let mut pending = ids.clone();
     if host.services.contains("bridge") {
         pending.extend(answers.into_iter().flat_map(|m| m.keys().copied()));
@@ -202,6 +208,12 @@ impl FleetHealth {
         }
         self.active.insert(name.into(), issues);
     }
+
+    /// Forget hosts whose report was deleted.
+    pub fn retain(&mut self, known: impl Fn(&str) -> bool) {
+        self.active.retain(|name, _| known(name));
+        self.behind.retain(|name, _| known(name));
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +249,7 @@ mod tests {
             credential: PathBuf::new(),
             signer: None,
             agent: None,
+            file: None,
         };
         let mut stream = rules.requests("rules").await.unwrap();
         let plan = Plan::default();

@@ -80,18 +80,13 @@ pub(super) fn progress(
         .about(change(r))
 }
 pub(super) async fn mark(h: &dyn Hub, id: &str, flag: &str) -> Result<()> {
-    loop {
-        let mut d = get(h, id).await?;
-        if d.value[flag] == true {
-            return Ok(());
-        }
-        d.value[flag] = true.into();
-        match h.doc_update(&d.name, d.value, d.revision).await {
-            Ok(_) => return Ok(()),
-            Err(HubError::Conflict { .. }) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
+    amend(h, id, |r| {
+        let owed = r[flag] != true;
+        r[flag] = true.into();
+        Ok(owed)
+    })
+    .await
+    .map(drop)
 }
 pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
     if r["published"] == true {
