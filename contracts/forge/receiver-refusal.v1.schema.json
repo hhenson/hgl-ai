@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "nonce": {
-      "description": "The attempt's nonce. Absent where the receiver could not read the attempt.",
+      "description": "The attempt's nonce. Absent only where the receiver could not read the attempt, so never with `hub`: the lander finds the attempt of a line in the forge's log by it.",
       "type": "string",
       "minLength": 1,
       "maxLength": 128
@@ -26,5 +26,15 @@
       "required": ["stream", "subject", "after", "found"]
     }
   },
-  "required": ["reason"]
+  "required": ["reason"],
+  "oneOf": [
+    {
+      "description": "The hub went past a place of the attempt, which was read.",
+      "required": ["nonce", "hub"]
+    },
+    {
+      "description": "Every other reason (an empty enum admits no value).",
+      "properties": {"hub": {"enum": []}}
+    }
+  ]
 }

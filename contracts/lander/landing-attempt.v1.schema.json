@@ -33,7 +33,7 @@
           "enum": ["rules", "override"]
         },
         "evidence": {
-          "description": "What the rules were judged on. The receiver refuses if any of it has changed."
+          "description": "What the rules were judged on. The receiver refuses if any of it has changed, but it can compare `settings` only where the same file is on its host."
         }
       },
       "required": ["pr", "base", "head", "visit", "by"],
@@ -70,7 +70,7 @@
                   }
                 },
                 "settings": {
-                  "description": "SHA-256 of the landing settings file (file.lander.landing.v1) as its bytes were read.",
+                  "description": "SHA-256 of the landing settings file (file.lander.landing.v1) as its bytes were read. The lander always states it. The receiver compares it only where the same file is on its host.",
                   "type": "string",
                   "pattern": "^[0-9a-f]{64}$"
                 }

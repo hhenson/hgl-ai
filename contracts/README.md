@@ -134,8 +134,10 @@ lists every unit.
 rights from both files: what it writes from its names and its `hub.toml`, what it
 reads from its `unit.toml`. An `access` row with `r` adds a read, and the layout keeps
 it whatever `consumes` lists. The forge's `receiver` needs that: it has an identity but
-no `unit.toml`, so `contracts/receiver/hub.toml` lists its reads, and without those
-rows every landing is refused. No unit consumes `evt.receiver.*` or `doc.receiver.*`.
+no `unit.toml`, so `contracts/receiver/hub.toml` lists its reads. Once the layout gives
+each identity only its own reads (#2479), a landing by the rules that binds a stream with
+no row is refused; an override binds none. No unit consumes `evt.receiver.*` or
+`doc.receiver.*`.
 
 **Identities.** A unit has one hub identity, or, where it runs on every work host,
 one for each host, such as `bridge.<host>`. `sender` names it, and the hub checks
