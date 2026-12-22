@@ -32,8 +32,9 @@ paths. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 or `2m`. A running builder reads the table again, so a change needs no
 restart. A bad table is refused as a whole and the last good one stays in
 force, also over a restart. `builder waits [--host HOST]` prints what is
-in force on a builder (`doc.builder.waits.<host>`) and why its table was
-refused.
+in force on a builder (`doc.builder.waits.<host>`), the `owner` epoch of
+the start that wrote it, and why its table was refused. A refusal names
+the key and never its value.
 
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -52,6 +53,8 @@ and its removal. The proxy stages requested inputs in remote scratch.
 A checkout stays with its build until every remote command that may write
 there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every `waits.kept_retry` and at its next start.
+Not looked for after a normal end: a process that left its command's
+session (#3209).
 A restart applies the same rule to the records of the former builder. On
 macOS a step cannot be found once its cap has died. Its checkout is then
 refused, and the error names the record. A restart of the host clears it.

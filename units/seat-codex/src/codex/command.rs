@@ -1,5 +1,6 @@
-//! Codex arm of v2 command_with_env, model_args and the named permission profile.
-//! The outer sandbox belongs to cap. Never request a bypass here.
+//! Codex arm of v2 command_with_env and model_args, as v2 runs it under an outer sandbox.
+//! cap confines the run and names what it may write. Codex's own sandbox cannot start
+//! there, so every command would fail (hgl-ai#3018).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -18,8 +19,6 @@ pub struct TurnInput<'a> {
     /// The tree's `src/` (or the seat's inbox directory).
     pub cwd: &'a Path,
     pub capture: bool,
-    /// Writable beyond `cwd`: the task directory and the shared clone (worktree metadata).
-    pub writable: &'a [PathBuf],
 }
 
 /// The command line; the caller adds the login's directory.
@@ -30,9 +29,8 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
     if t.resume.is_some() {
         s(&mut a, &["resume"]);
     }
-    // `--strict-config`: a CLI that does not know `default_permissions` or
-    // `permissions` (no profiles) fails the turn instead of ignoring them and
-    // running read-only, without network (hgl-ai#59). `doctor` probes both.
+    // `--strict-config`: a CLI that does not know a setting below fails the turn
+    // instead of ignoring it.
     s(&mut a, &["--json", "--strict-config"]);
     s(&mut a, &["-m", t.model]);
     s(&mut a, &["-c", super::FILE_STORE]);
@@ -45,9 +43,8 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
         // Seats outside the capture scope keep their configured setting.
         s(&mut a, &["-c", "model_reasoning_summary=concise"]);
     }
-    for c in codex_profile(t.writable) {
-        s(&mut a, &["-c", &c]);
-    }
+    // Also turns approvals off: an unattended run has nobody to answer one.
+    s(&mut a, &["--dangerously-bypass-approvals-and-sandbox"]);
     s(&mut a, &["--skip-git-repo-check"]);
     // `exec resume` takes no `-C`; the cwd is the process's.
     match t.resume {
@@ -104,54 +101,6 @@ fn cargo_path(
     std::env::join_paths(parts).ok()
 }
 
-/// The Codex permission profile a turn runs under ([`codex_profile`]).
-pub const CODEX_PROFILE: &str = "hgl_task";
-
-/// The `-c` overrides that select [`CODEX_PROFILE`]: the whole disk readable, `writable`
-/// (the task directory and the clone) writable, and the network on.
-///
-/// A named profile, not `sandbox_mode = "workspace-write"` with
-/// `sandbox_workspace_write.writable_roots`: that legacy policy makes the `.git` of every
-/// writable root read-only and, where `.git` is a `gitdir:` pointer (a worktree), its target
-/// too. A task's `src/.git` points into the clone's `worktrees/`, so `index.lock` could not
-/// be created even with the clone writable (hgl-ai#29, codex-cli 0.172.0). A profile's
-/// paths are taken as given. `exec resume` honours it too, also for a session started
-/// under the legacy policy. Shared by the bridge's turns and `doctor`'s probe of them.
-pub fn codex_profile(writable: &[PathBuf]) -> Vec<String> {
-    let mut fs = vec![format!("{}=\"read\"", toml_str(":root"))];
-    fs.extend(
-        writable
-            .iter()
-            .map(|p| format!("{}=\"write\"", toml_str(&p.to_string_lossy()))),
-    );
-    vec![
-        format!("default_permissions={}", toml_str(CODEX_PROFILE)),
-        format!(
-            "permissions.{CODEX_PROFILE}.filesystem={{{}}}",
-            fs.join(",")
-        ),
-        format!("permissions.{CODEX_PROFILE}.network.enabled=true"),
-    ]
-}
-
-/// A TOML basic string.
-fn toml_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\t' => o.push_str("\\t"),
-            '\r' => o.push_str("\\r"),
-            c if c.is_control() => o.push_str(&format!("\\u{:04X}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,28 +114,18 @@ mod tests {
 
     #[test]
     fn codex_arguments() {
-        let w = [PathBuf::from("/w/w1/r-1"), PathBuf::from("/w/clones/r")];
         let t = TurnInput {
             prompt: b"PROMPT",
             model: "gpt-6.1-sol",
             effort: Some("high"),
             resume: None,
             cwd: Path::new("/w/w1/r-1/src"),
-            writable: &w,
             capture: true,
         };
-        let profile = [
-            "-c",
-            "default_permissions=\"hgl_task\"",
-            "-c",
-            "permissions.hgl_task.filesystem={\":root\"=\"read\",\"/w/w1/r-1\"=\"write\",\"/w/clones/r\"=\"write\"}",
-            "-c",
-            "permissions.hgl_task.network.enabled=true",
-        ];
         let c = command(Path::new("codex"), &t, &[]);
         assert_eq!(c.input, b"PROMPT");
         let fresh = strs(&c);
-        let want: Vec<&str> = [
+        let want = [
             "exec",
             "--json",
             "--strict-config",
@@ -198,18 +137,19 @@ mod tests {
             "model_reasoning_effort=high",
             "-c",
             "model_reasoning_summary=concise",
-        ]
-        .into_iter()
-        .chain(profile)
-        .chain(["--skip-git-repo-check", "-C", "/w/w1/r-1/src", "-"])
-        .collect();
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
+            "-C",
+            "/w/w1/r-1/src",
+            "-",
+        ];
         assert_eq!(fresh, want);
         let r = TurnInput {
             resume: Some("T1"),
             effort: None,
             ..t
         };
-        let want: Vec<&str> = [
+        let want = [
             "exec",
             "resume",
             "--json",
@@ -220,17 +160,17 @@ mod tests {
             r#"cli_auth_credentials_store="file""#,
             "-c",
             "model_reasoning_summary=concise",
-        ]
-        .into_iter()
-        .chain(profile)
-        .chain(["--skip-git-repo-check", "T1", "-"])
-        .collect();
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
+            "T1",
+            "-",
+        ];
         let resumed = strs(&command(Path::new("codex"), &r, &[]));
         assert_eq!(resumed, want);
-        // The legacy policy protects a worktree's gitdir (hgl-ai#29); it must not come back.
+        // An inner sandbox cannot start under cap, so no part of one is configured.
         for a in fresh.iter().chain(&resumed) {
             assert!(
-                !a.contains("sandbox") && !a.contains("writable_roots"),
+                !a.contains("permissions") && !a.contains("sandbox_") && !a.contains("writable"),
                 "{a}"
             );
         }
@@ -240,14 +180,12 @@ mod tests {
     /// seat outside `[turns]` keeps its configured setting on fresh and resumed commands.
     #[test]
     fn codex_reasoning_summary_is_only_requested_for_captured_turns() {
-        let w = [PathBuf::from("/w/w1/r-1")];
         let captured = TurnInput {
             prompt: b"PROMPT",
             model: "gpt-6.1-sol",
             effort: Some("high"),
             resume: None,
             cwd: Path::new("/x"),
-            writable: &w,
             capture: true,
         };
         let args = strs(&command(Path::new("codex"), &captured, &[]));
@@ -271,15 +209,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_profile_quotes_paths() {
-        let w = [PathBuf::from("/a b/\"q\"\\x")];
-        assert_eq!(
-            codex_profile(&w)[1],
-            r#"permissions.hgl_task.filesystem={":root"="read","/a b/\"q\"\\x"="write"}"#
-        );
-    }
-    #[test]
-
     fn cargo_path_keeps_service_tools_and_adds_cargo() {
         let path = cargo_path(Some("/usr/bin:/bin".into()), None, Some("/user".into())).unwrap();
         assert_eq!(
@@ -311,7 +240,6 @@ mod tests {
             effort: None,
             resume: None,
             cwd: Path::new("/x"),
-            writable: &[],
             capture: false,
         };
         let c = command(

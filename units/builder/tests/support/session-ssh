@@ -26,6 +26,7 @@ fi
 case $* in
   *'hgl-ai-boot '*) exit 0 ;;
   *' kill-record '*)
+    echo kill >> "$state/kills"
     # The nonces whose kill fails, or hangs, one a line; `all` for each.
     if [ -e "$state/kill-fails" ]; then
       while read -r nonce; do

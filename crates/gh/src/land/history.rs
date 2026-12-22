@@ -3,7 +3,7 @@ pub(crate) use crate::forge::git::{GitRead, run, run_as, success};
 use crate::{Error, Result};
 use std::path::Path;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prediction {
     Contained,
     Clean(String),
@@ -23,9 +23,6 @@ pub(crate) async fn fetch_commits_as(
     shas: &[&str],
     auth: GitRead<'_>,
 ) -> Result<tempfile::TempDir> {
-    for sha in shas {
-        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    }
     let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
     success(
         dir.path(),
@@ -39,24 +36,45 @@ pub(crate) async fn fetch_commits_as(
         None,
     )
     .await?;
+    fetch_into(dir.path(), url, shas, &[], auth).await?;
+    Ok(dir)
+}
+
+/// Fetch `shas` into the scratch repository at `path`. It has no refs, so Git offers the
+/// remote nothing of it by itself: `have` names commits it holds, and only what they lack
+/// is sent.
+pub(crate) async fn fetch_into(
+    path: &Path,
+    url: &str,
+    shas: &[&str],
+    have: &[&str],
+    auth: GitRead<'_>,
+) -> Result<()> {
+    for sha in shas.iter().chain(have) {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let tips: Vec<_> = have
+        .iter()
+        .map(|sha| format!("--negotiation-tip={sha}"))
+        .collect();
     let mut args = vec![
         "fetch",
         "--quiet",
         "--no-tags",
         "--no-write-fetch-head",
         "--no-auto-gc",
-        "--",
-        url,
     ];
+    args.extend(tips.iter().map(String::as_str));
+    args.extend(["--", url]);
     args.extend_from_slice(shas);
-    if !run_as(dir.path(), None, &args, None, auth)
+    if !run_as(path, None, &args, None, auth)
         .await?
         .status
         .success()
     {
         return Err(Error::Invalid("git fetch failed".into()));
     }
-    Ok(dir)
+    Ok(())
 }
 
 pub(crate) async fn merge_tree(path: &Path, head: &str, ahead: &str) -> Result<Prediction> {
@@ -205,7 +223,12 @@ pub(crate) async fn merged_tree_as(
     auth: GitRead<'_>,
 ) -> Result<Option<String>> {
     let dir = fetch_commits_as(url, &[head, base], auth).await?;
-    match merge_tree(dir.path(), base, head).await? {
+    merged_tree_in(dir.path(), head, base).await
+}
+
+/// As [`merged_tree_as`] in a scratch repository that has both commits.
+pub(crate) async fn merged_tree_in(path: &Path, head: &str, base: &str) -> Result<Option<String>> {
+    match merge_tree(path, base, head).await? {
         Prediction::Clean(tree) => Ok(Some(tree)),
         _ => Ok(None),
     }
@@ -221,11 +244,20 @@ pub(crate) async fn landing_paths(
     auth: GitRead<'_>,
 ) -> Result<Option<Vec<String>>> {
     let dir = fetch_commits_as(url, &[head, base], auth).await?;
-    let Prediction::Clean(tree) = merge_tree(dir.path(), base, head).await? else {
+    landing_paths_in(dir.path(), head, base).await
+}
+
+/// As [`landing_paths`] in a scratch repository that has both commits.
+pub(crate) async fn landing_paths_in(
+    path: &Path,
+    head: &str,
+    base: &str,
+) -> Result<Option<Vec<String>>> {
+    let Prediction::Clean(tree) = merge_tree(path, base, head).await? else {
         return Ok(None);
     };
     let diff = run(
-        dir.path(),
+        path,
         &[
             "diff",
             "--name-only",
@@ -320,33 +352,74 @@ impl Projection {
     }
 
     pub async fn advance(&mut self, head: &str) -> Result<Prediction> {
-        let path = self.dir.path();
-        if is_ancestor(path, &self.base, head).await? {
-            self.base = head.into();
-            self.parts.clear();
-            return Ok(Prediction::Contained);
+        let step = Step::take(self.dir.path(), &self.base, head).await?;
+        step.apply(head, &mut self.base, &mut self.parts);
+        Ok(step.prediction)
+    }
+}
+
+/// `head` joining the train at a base. Synthetic commits have fixed authors and dates, so
+/// the same pair always gives the same step.
+#[derive(Clone)]
+pub(crate) struct Step {
+    pub prediction: Prediction,
+    /// The synthetic commit of a clean merge.
+    commit: Option<String>,
+}
+
+impl Step {
+    pub(crate) async fn take(path: &Path, base: &str, head: &str) -> Result<Step> {
+        if is_ancestor(path, base, head).await? {
+            return Ok(Step {
+                prediction: Prediction::Contained,
+                commit: None,
+            });
         }
-        let prediction = merge_tree(path, head, &self.base).await?;
+        let prediction = merge_tree(path, head, base).await?;
+        let mut commit = None;
         if let Prediction::Clean(tree) = &prediction {
-            let commit = run(
+            let made = run(
                 path,
-                &hgl_ai_proto::build::train_commit_args(tree, head, &self.base),
+                &hgl_ai_proto::build::train_commit_args(tree, head, base),
                 None,
             )
             .await?;
-            if !commit.status.success() {
+            if !made.status.success() {
                 return Err(crate::invalid("could not create projected train commit"));
             }
-            let sha = std::str::from_utf8(commit.stdout.trim_ascii())
+            let sha = std::str::from_utf8(made.stdout.trim_ascii())
                 .map_err(|_| crate::invalid("invalid projected train commit"))?;
             hgl_ai_proto::check_head(sha)?;
-            if self.parts.is_empty() {
-                self.parts.push(self.base.clone());
-            }
-            self.parts.push(head.to_owned());
-            self.base = sha.into();
+            commit = Some(sha.to_owned());
         }
-        Ok(prediction)
+        Ok(Step { prediction, commit })
+    }
+
+    /// Move a base and the source commits it is made of past `head`. A conflict stays.
+    pub(crate) fn apply(&self, head: &str, base: &mut String, parts: &mut Vec<String>) {
+        match (&self.prediction, &self.commit) {
+            (Prediction::Contained, _) => {
+                *base = head.into();
+                parts.clear();
+            }
+            (_, Some(commit)) => {
+                if parts.is_empty() {
+                    parts.push(base.clone());
+                }
+                parts.push(head.to_owned());
+                base.clone_from(commit);
+            }
+            _ => {}
+        }
+    }
+
+    /// A clean step to `commit`, for a scripted projection.
+    #[cfg(test)]
+    pub(crate) fn clean(tree: String, commit: String) -> Step {
+        Step {
+            prediction: Prediction::Clean(tree),
+            commit: Some(commit),
+        }
     }
 }
 
@@ -355,16 +428,26 @@ pub(crate) fn below_compare_limit(count: usize) -> bool {
     count < crate::forge::github::COMPARE_FILE_LIMIT
 }
 
-/// GitHub cannot compare a scratch commit. Check both names of renames and
-/// require every path to match, as for a hosted comparison.
+/// [`skips_paths_read`], where an unread comparison skips nothing.
 pub(crate) async fn skips_paths(
     url: &str,
     base: &str,
     head: &str,
     patterns: &[regex::Regex],
 ) -> Result<bool> {
+    Ok(skips_paths_read(url, base, head, patterns).await? == Some(true))
+}
+
+/// GitHub cannot compare a scratch commit. Check both names of renames and
+/// require every path to match, as for a hosted comparison. `None`: Git gave no comparison.
+pub(crate) async fn skips_paths_read(
+    url: &str,
+    base: &str,
+    head: &str,
+    patterns: &[regex::Regex],
+) -> Result<Option<bool>> {
     if patterns.is_empty() {
-        return Ok(false);
+        return Ok(Some(false));
     }
     let diff = run(
         Path::new(url),
@@ -379,11 +462,50 @@ pub(crate) async fn skips_paths(
         None,
     )
     .await?;
+    if !diff.status.success() {
+        return Ok(None);
+    }
     let paths = diff.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
-    Ok(diff.status.success()
-        && !diff.stdout.is_empty()
-        && below_compare_limit(paths.clone().count())
-        && paths
-            .into_iter()
-            .all(|p| std::str::from_utf8(p).is_ok_and(|p| patterns.iter().any(|r| r.is_match(p)))))
+    Ok(Some(
+        !diff.stdout.is_empty()
+            && below_compare_limit(paths.clone().count())
+            && paths.into_iter().all(|p| {
+                std::str::from_utf8(p).is_ok_and(|p| patterns.iter().any(|r| r.is_match(p)))
+            }),
+    ))
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+mod tests {
+    use super::*;
+    use crate::testutil::forgejo::git::git;
+
+    #[tokio::test]
+    async fn an_unread_path_comparison_is_not_a_nonmatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        let commit = |file: &str| {
+            std::fs::write(repo.join(file), file).unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", file]);
+            git(repo, &["rev-parse", "HEAD"])
+        };
+        let base = commit("a.rs");
+        let head = commit("b.txt");
+        let held = repo.join(".git");
+        let url = held.to_str().unwrap();
+        let absent = "f".repeat(40);
+        for (pattern, head, read) in [
+            (r"\.txt$", &head, Some(true)),
+            (r"\.md$", &head, Some(false)),
+            (r"\.txt$", &absent, None),
+        ] {
+            let patterns = [regex::Regex::new(pattern).unwrap()];
+            let found = skips_paths_read(url, &base, head, &patterns).await.unwrap();
+            assert_eq!(found, read, "{pattern}");
+            let skips = skips_paths(url, &base, head, &patterns).await.unwrap();
+            assert_eq!(skips, read == Some(true), "{pattern}");
+        }
+    }
 }

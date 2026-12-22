@@ -97,6 +97,58 @@ async fn one_receipt_gives_one_fact_record_for_every_author() {
     }
 }
 
+// hgl-ai#2917: the controller's bridge and the reviewer's bridge share a
+// configured host but sign with their own registered keys. Placement alone
+// expects the other bridge's signature on the controller's request.
+#[tokio::test]
+async fn a_controller_sharing_a_host_signs_with_its_own_registered_user() {
+    use hgl_ai_install::users::{Registry, Role};
+    let refused =
+        || stamp("the review request signature does not match the registry key of controller");
+    for own in [true, false] {
+        let mut r = Box::pin(Rig::new()).await;
+        Box::pin(shared(&mut r)).await;
+        let mut ask = request(&r).await;
+        ask.body.push_str(" (shared host)");
+        let signer = if own { &*r.controller } else { &r.seat };
+        let seq = signer.send(&ask).await.unwrap().seq;
+        let main = r.fx.repos.base.clone();
+        Box::pin(publish_at(&r, &ask, seq, Verdict::Clean, "neon", &main)).await;
+
+        let mut users = Registry::default();
+        for (name, bus) in [("review", &r.seat), ("desk", &*r.controller)] {
+            users
+                .register(name, Role::Seat, &bus.nkey_public().unwrap(), false)
+                .unwrap();
+        }
+        let expect = [
+            (None, if own { refused() } else { BRIDGE }),
+            (Some("desk"), if own { BRIDGE } else { refused() }),
+            (
+                Some("absent"),
+                stamp(
+                    "no publisher authority for controller (no unique, unrevoked registry user for the review controller)",
+                ),
+            ),
+        ];
+        for (user, proof) in expect {
+            let seats = ["r3", r.s.controller.clone().as_str()].map(str::to_owned);
+            crate::live_tests::review_registry_as(
+                &r._hub,
+                &users,
+                &mut r.s,
+                &seats.each_ref().map(String::as_str),
+                user,
+            );
+            let read = report(&r).await;
+            let [fact] = read.receipts.as_slice() else {
+                panic!("{}", read.text());
+            };
+            assert_eq!(fact.proof, proof, "own {own}, user {user:?}");
+        }
+    }
+}
+
 fn short(sha: &str) -> &str {
     &sha[..12]
 }
@@ -963,7 +1015,7 @@ async fn an_original_gone_by_its_reread_keeps_an_unread_record() {
             Box::pin(crate::gate::policy::VerifiedReviews::check(
                 &r.lander,
                 &r.s,
-                &forge,
+                (&forge, &Default::default()),
                 "alpha",
                 7,
                 (&r.head, &r.fx.repos.base),

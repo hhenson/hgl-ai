@@ -1,5 +1,6 @@
 //! The `change` command: the change touches one unit, or the kit, or the contracts, or
-//! none of the three (rule 1 of `units/README.md`).
+//! none of the three (rule 1 of `units/README.md`). A batch (`batch.rs`) may touch more
+//! where each of its members alone keeps the rule.
 //!
 //! From v2: `crates/ci/src/select.rs` (`changed_from`, `usable`, `owner`,
 //! `CHANGED_ALL_ENV`), split: a changed path to its one owner is the core here, and the
@@ -15,6 +16,8 @@ use hgl_ai_kit::command::{Ctx, Done};
 use serde_json::json;
 
 use crate::{
+    batch::{self, Batch},
+    diff::Diff,
     finding::{Finding, Report},
     options::Options,
     source::Input,
@@ -109,6 +112,34 @@ fn allowed_together(touched: &BTreeSet<&str>) -> bool {
         })
 }
 
+/// Each area that a change touches, with the changed paths in it, in path order.
+fn areas<'a>(touched: &BTreeSet<&'a str>) -> BTreeMap<String, Vec<&'a str>> {
+    let mut areas: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for path in touched {
+        areas.entry(owner(path)).or_default().push(path);
+    }
+    areas
+}
+
+/// The one-area rule on one change: where it is broken, the first path of the second area
+/// and the names of the areas.
+fn crossing(diff: &Diff) -> Option<(String, String)> {
+    let touched = diff.touched();
+    let areas = areas(&touched);
+    let (_, second) = areas.iter().nth(1)?;
+    let adds_checks = diff.added.contains(CHECKS_MANIFEST);
+    let only_dependencies = touched.iter().any(|p| kit_dependency(p))
+        && touched.iter().all(|p| kit_dependency(p) || unit_lock(p));
+    if adds_checks || only_dependencies || allowed_together(&touched) {
+        return None;
+    }
+    let names: Vec<&str> = areas.keys().map(String::as_str).collect();
+    Some((second[0].to_owned(), names.join(" ")))
+}
+
+const ONE_AREA: &str =
+    "refused: a v3 change touches one of one unit, the kit, the contracts or the rest;";
+
 pub fn check(input: &Input) -> Result<Report> {
     if input.base.is_none() && input.git.is_none() {
         bail!("a change needs a base: --base REV, or a request with `base`");
@@ -120,11 +151,7 @@ pub fn check(input: &Input) -> Result<Report> {
             bail!("{path}: not a plain repository path");
         }
     }
-    // Each area, with the changed paths in it, in path order.
-    let mut areas: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for path in &touched {
-        areas.entry(owner(path)).or_default().push(path);
-    }
+    let areas = areas(&touched);
     let mut report = Report::new("change");
     report.set("areas", json!(areas.keys().collect::<Vec<_>>()));
     for (area, paths) in &areas {
@@ -138,22 +165,50 @@ pub fn check(input: &Input) -> Result<Report> {
             ));
         }
     }
-    if areas.len() > 1 {
-        let adds_checks = diff.added.contains(CHECKS_MANIFEST);
-        let only_dependencies = touched.iter().any(|p| kit_dependency(p))
-            && touched.iter().all(|p| kit_dependency(p) || unit_lock(p));
-        if !adds_checks && !only_dependencies && !allowed_together(&touched) {
-            let names: Vec<&str> = areas.keys().map(String::as_str).collect();
-            let (_, second) = areas.iter().nth(1).expect("more than one area");
-            report.push(Finding::new(
-                "one-area",
-                second[0],
-                format!(
-                    "refused: a v3 change touches one of one unit, the kit, the contracts or the rest; this one touches {}",
-                    names.join(" ")
-                ),
-            ));
+    // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075), and
+    // each must keep it, also where the members' sum does. A request gives trees and no
+    // commits, so it is never one.
+    let batch = match &input.git {
+        Some((root, base)) => batch::read(root, base)?,
+        None => Batch::No,
+    };
+    let crossed = crossing(&diff);
+    let message = match batch {
+        Batch::Of(members) => {
+            for member in &members {
+                let (at, (file, names)) = if let Some(crossed) = crossing(&member.own) {
+                    ("alone", crossed)
+                } else if let Some(crossed) = crossing(&member.landed) {
+                    ("merged onto the base", crossed)
+                } else {
+                    continue;
+                };
+                report.push(Finding::new(
+                    "one-area",
+                    file,
+                    format!(
+                        "{ONE_AREA} batch member #{} at {} {at} touches {names}",
+                        member.pr, member.head
+                    ),
+                ));
+            }
+            return Ok(report);
         }
+        // Refused whatever it touches: its sum may hide a member that crosses areas.
+        Batch::Unproven(why) => Some(format!(
+            "{ONE_AREA} this one touches {} and is no batch: {why}",
+            areas.keys().cloned().collect::<Vec<_>>().join(" ")
+        )),
+        Batch::No => crossed
+            .as_ref()
+            .map(|(_, names)| format!("{ONE_AREA} this one touches {names}")),
+    };
+    if let Some(message) = message {
+        let file = match crossed {
+            Some((file, _)) => file,
+            None => touched.first().map_or(".", |path| path).to_owned(),
+        };
+        report.push(Finding::new("one-area", file, message));
     }
     Ok(report)
 }

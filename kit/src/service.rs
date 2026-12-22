@@ -309,7 +309,7 @@ impl Service {
         let runner = Runner {
             ctx,
             unit: Arc::new(unit),
-            version: self.version,
+            up,
             ways: self.ways,
             overrides: self.overrides,
             retry: self.retry,
@@ -484,7 +484,7 @@ struct At {
 struct Runner<U> {
     ctx: Ctx,
     unit: Arc<U>,
-    version: String,
+    up: Up,
     ways: Vec<String>,
     overrides: Vec<u32>,
     retry: chrono::Duration,
@@ -862,7 +862,7 @@ impl<U: Unit> Runner<U> {
             _ if late => Reply::refused(LATE),
             "health" => {
                 let checks = self.checks().await;
-                Reply::value(way::health(&self.ctx.unit, &self.version, &checks))
+                Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
             _ => self.unit.request(&self.ctx, &m).await,
         }
@@ -1598,6 +1598,10 @@ impl Hub for Fence {
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.hub.fetch(id).await
+    }
+
+    async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+        self.hub.read_at(place).await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
