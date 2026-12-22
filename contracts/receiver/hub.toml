@@ -3,7 +3,9 @@
 # own: Git runs it in each landing push, and the forge adaptor's key could publish the
 # forge's facts. It reads the rows below, and writes one event, evt.receiver.report: what
 # a person has to look at after a push that landed or was killed (hgl-ai#3316). It
-# answers no request. No unit may consume evt.receiver.* or doc.receiver.*.
+# answers no request. Only the notifier consumes evt.receiver.report, to tell a person. No
+# unit decides anything by evt.receiver.* or doc.receiver.*, and no landing attempt binds
+# them.
 unit = "receiver"
 identity = "receiver"
 

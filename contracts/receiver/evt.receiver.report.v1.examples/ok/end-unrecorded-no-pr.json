@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "receiver-report-3",
+    "kind": "evt.receiver.report",
+    "v": 1,
+    "time": "20261222T165901Z",
+    "sender": "receiver",
+    "about": {
+      "repo": "hgl-ai"
+    }
+  },
+  "body": {
+    "what": "end_unrecorded",
+    "text": "the end of this push is not recorded: the record cannot be opened",
+    "at": "20261222T165900Z"
+  }
+}
