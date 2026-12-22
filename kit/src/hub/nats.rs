@@ -705,24 +705,36 @@ impl NatsHub {
                 return Err(conflict(r.0));
             }
         }
-        let bytes = |value: Value| serde_json::to_vec(&value).expect("a value is JSON").into();
+        let bytes = |value: Value| serde_json::to_vec(&value).expect("a value is JSON");
         let failed = |r: Revision, e: kv::UpdateError| match e.kind() {
             kv::UpdateErrorKind::WrongLastRevision => conflict(r.0),
             _ => conn.failed(&format!("writing {name}"), e),
         };
         let written = conn.guarded(&subject, async {
             match change {
+                // As async-nats' `create`, whose error does not keep what the hub said: a
+                // hub that is away or full would read as a refusal.
                 DocWrite::Create(value) => {
-                    store
-                        .create(key, bytes(value))
+                    let (value, new) = (bytes(value), Revision(0));
+                    match store.update(key, value.clone().into(), new.0).await {
+                        Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {}
+                        written => return written.map_err(|e| failed(new, e)),
+                    }
+                    let entry = store
+                        .entry(key)
                         .await
-                        .map_err(|e| match e.kind() {
-                            kv::CreateErrorKind::AlreadyExists => conflict(0),
-                            _ => conn.failed(&format!("creating {name}"), e),
-                        })
+                        .map_err(|e| conn.failed(&format!("reading {name}"), e))?;
+                    match entry {
+                        // Deleted: made again over what is left of it.
+                        Some(e) if e.operation != kv::Operation::Put => store
+                            .update(key, value.into(), e.revision)
+                            .await
+                            .map_err(|e| failed(new, e)),
+                        _ => Err(conflict(new.0)),
+                    }
                 }
                 DocWrite::Update(value, r) => store
-                    .update(key, bytes(value), r.0)
+                    .update(key, bytes(value).into(), r.0)
                     .await
                     .map_err(|e| failed(r, e)),
                 DocWrite::Delete(r) => store

@@ -696,6 +696,34 @@ async fn a_request_whose_reply_cannot_be_stored_now_is_kept() {
     service.stop().await.unwrap();
 }
 
+/// A document that the hub could not make is not refused: the hub is away, whether the
+/// key is new or was deleted, and it is made once the hub can (hgl-ai#2787).
+#[tokio::test]
+async fn a_document_that_cannot_be_stored_now_is_the_hub_away() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let gone = docs.doc_create("doc.docs.gone", json!(1)).await.unwrap();
+    docs.doc_delete("doc.docs.gone", gone).await.unwrap();
+    let held = docs.doc_create("doc.docs.held", json!(1)).await.unwrap();
+    set_full(&f, "KV_doc_docs", true).await;
+    for name in ["doc.docs.new", "doc.docs.gone"] {
+        let made = docs.doc_create(name, json!(2)).await;
+        assert!(
+            matches!(made, Err(HubError::Unreachable { .. })),
+            "{name}: {made:?}"
+        );
+    }
+    set_full(&f, "KV_doc_docs", false).await;
+    for name in ["doc.docs.new", "doc.docs.gone"] {
+        docs.doc_create(name, json!(2)).await.unwrap();
+        let again = docs.doc_create(name, json!(3)).await;
+        assert!(matches!(again, Err(HubError::Conflict { expected: 0, .. })));
+        assert_eq!(docs.doc_get(name).await.unwrap().unwrap().value, json!(2));
+    }
+    let kept = docs.doc_get("doc.docs.held").await.unwrap().unwrap();
+    assert_eq!((kept.value, kept.revision), (json!(1), held));
+}
+
 /// Fails its own check, or not: which of two processes it is.
 struct Checked(bool);
 
