@@ -307,6 +307,37 @@ async fn an_edit_delivered_during_the_last_read_stops_the_push() -> Result<()> {
     Ok(())
 }
 
+/// An event delivered while the mark commit is written, after every read.
+#[tokio::test]
+async fn news_delivered_while_the_mark_is_written_stops_the_push() -> Result<()> {
+    let r = Rig::new().await?;
+    let (hub, _) = MemoryHub::scripted();
+    let (mut journal, peers) = queued(&hub, &r).await?;
+    // Whether the workspace holds the mark commit of a landing.
+    let written = || {
+        let all = ["cat-file", "--batch-all-objects", "--batch"];
+        let mut git = std::process::Command::new("git");
+        let git = git.arg("--git-dir").arg(r.remote.ws.path()).args(all);
+        let objects = git.output().unwrap();
+        assert!(objects.status.success());
+        String::from_utf8_lossy(&objects.stdout).contains("\"land\":{")
+    };
+    let mut gate = peers.gate();
+    gate.news = &written;
+    let position = async || Ok(9);
+    let sent = journal
+        .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+        .await;
+    let why = sent.unwrap_err().to_string();
+    assert_eq!(why, "news of the change during the last checks");
+    assert!(attempts(&r.primary).is_empty());
+    unmoved(&r).await?;
+    // Nothing was pushed, so it does not count as an attempt.
+    journal.recover(&r.remote).await?;
+    assert!(journal.counted().is_empty());
+    Ok(())
+}
+
 /// The read asked for by the attempt finds a risk-high that no event showed.
 #[tokio::test]
 async fn an_ask_is_not_called_ready_before_its_own_read_is_judged() -> Result<()> {
