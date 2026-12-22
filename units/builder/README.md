@@ -28,15 +28,134 @@ compiler fingerprint), `tree` and `checks`. The last two are executable
 paths. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `resources`, `rust_default` and `remote` configure the executor.
 
+`[builder.waits]` sets the builder's waits, each a duration such as `30s`
+or `2m`. A running builder reads the table again, so a change needs no
+restart. A bad table is refused as a whole and the last good one stays in
+force, also over a restart. `builder waits [--host HOST]` prints what is
+in force on a builder (`doc.builder.waits.<host>`), the `owner` epoch of
+the start that wrote it, and why its table was refused. A refusal names
+the key and never its value.
+
+| Key | Default | Range | What it is |
+| --- | --- | --- | --- |
+| `reread` | `30s` | 1 s to 1 h | between two reads of this table |
+| `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
+| `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for; a running fetch keeps the one it started with |
+| `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
+| `cap_grace` | `25s` | 21 s to 5 min | for a former builder's cap to end its command after a TERM, at a start |
+| `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
+| `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
+| `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
+
+A start takes over each pending build record of its host by writing its
+owner revision (`owner`) in it. After that a former builder of the host
+cannot write the record. A build that the former builder still accepts goes
+to the new one, woken by `doc.builder.late.<host>`. The former builder
+accepts it only once that wake is written. The same wake has the new one
+free each checkout that tree still lists for an ended build, as does every
+start. A successor on another machine cannot see such a checkout, so the
+former builder also tries again every `waits.kept_retry`. Its stop waits for
+that, except where a command may still write there.
+
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
 `remote.checks` and `remote.cap` to paths on the executor. The lane checks
 all three commands there before taking ownership. Tree owns the checkout
 and its removal. The proxy stages requested inputs in remote scratch.
+A checkout stays with its build until every remote command that may write
+there is proven gone. The build answers at once, and the builder tries to
+free the checkout again every `waits.kept_retry` and at its next start.
+Not looked for after a normal end: a process that left its command's
+session (#3209).
+A restart applies the same rule to the records of the former builder. It
+stops each cap that still runs and, on Linux, all that it finds of the
+command. A checkout is free again once cap has reported its result
+(`records/<nonce>.out`). On macOS cap does this only after it has seen that
+nothing is left. On Linux the kernel must also show that the slice of that
+builder start (`app-hgl_ai_builder_<records>_<start>.slice`, or inside the slice that the
+builder itself is in, `HGL_AI_SLICE`) is empty: cap
+puts its scope there, and so does each cap that the command starts. A cap
+that was killed, or on Linux one that ran without a systemd scope, gives no
+proof. Not seen: a process that the user's service manager started for the
+command outside that slice. Without proof tree is not asked to make, copy
+or remove a checkout where the command may write, nor to make a new one if
+the command may write outside the listed checkouts. The error names the
+record. A restart of the host clears it, and no process gets a signal for
+it. A record that does not say in which start of the host it ran (from an
+older builder, or unreadable) counts from the builder start that first
+finds it (`records/<nonce>.boot`): restart the builder, then the host.
+Otherwise make sure that the command is gone, remove the record's `.json`
+file and restart the builder.
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
-For local step admission set `resources.concurrency`. An optional
-`resources.step_pool_gib` caps the pool after the host reserve.
+For local step admission set `resources.concurrency`, the builds at a time.
+Each figure of the admission rules is a setting, named as in v2 (whose
+`step_memory_gib` is `step_pool_gib` here). 0 switches its rule off, except for
+the three times in milliseconds, which are never off.
+
+| Figure | Default | Rule |
+| --- | --- | --- |
+| `step_pool_gib` | 0 | The pool's size, at most what the reserve leaves. |
+| `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | Memory the host keeps outside the pool. |
+| `step_backfill_seconds` | 120 | How long smaller requests may pass a waiting one. 0: always. |
+| `step_small_mib` | 1024 | A step that asks at most this with its least jobs may pass it after that too, while it does not fit. It then gets no more jobs than fit in this. |
+| `step_small_total_mib` | 4096 | What the steps that passed one this way hold together, over both builders in a handover. 0: none passes. |
+| `step_growth_percent` | 25 | Linux: the pool and `MemAvailable` each hold back this share of the growth still expected of all running steps. |
+| `step_growth_largest_percent` | 100 | The least held back, as a share of the largest growth of one step. |
+| `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it asks for. |
+| `step_peak_runs` | 10 | The passing runs that count as recent, at most 1000. 0: a step asks for its cap. |
+| `step_peaks_kept` | 50 | The passing runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
+| `step_min_jobs` | 2 | The least jobs of a step whose recipe sets no `min_jobs`. |
+| `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
+| `step_max_parallel` | 8 | The steps that one build runs at a time. |
+| `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
+| `step_cpu_burst_ms` | 250 | The same for the recent reading. |
+| `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
+| `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
+
+The host file's `resources` holds the figures at the start. It is install's,
+so only the owner changes it. The owner's channels and the operator change a
+figure while the builder runs, with one command:
+
+    hgl-ai rules set builder.step_backfill_seconds.HOST 60 --reason TEXT
+
+`null` in place of the value brings the host file's figure back, and `hgl-ai
+rules revert` undoes a change. The builder follows `doc.rules.rules` and
+applies a change to waiting steps at once. A running step keeps its grant.
+The builder checks all of a host's figures together: with a bad one, or with
+`builder` or a known figure in another shape, the last good set stays in
+force. A pool that is smaller than the host file's and too
+small for a built-in check is bad too, and the refusal names the check. A
+change of `concurrency` needs a restart.
+
+A step that asks for more than the pool ends as not run only if the pool was
+never that large since the builder started. Where a figure made the pool
+smaller, the step waits for a larger one and holds no other step back. Its
+build keeps its place among the builds at a time.
+
+`builder resources [HOST]` shows `doc.builder.resources.<host>`: the figures
+in force, since when and from which revision of the rules, the pool's bytes,
+what was refused and why, and the `rules_retry` in force. The builder logs
+each change with the old and the new value. A row that the hub does not take
+is written again later, and the figures change all the same.
+
+The builder processes of a lane share the peaks of their steps in
+`ledger/.peaks`, so a handover loses none. The newest runs are those whose
+step completed last; its time is in the build's summary (`peak_at_us`). A
+write that fails is tried again at each admission check and before the
+process ends. Their waiting steps form one line, by the time each joined: an
+earlier step that fits goes before a small step that would pass a protected
+request, in either process. What an earlier step asks for follows from the
+peaks and the figures at the time of each check.
+
+While the first ready step of a running build waits for memory, the build's
+`status.json` in its log directory has `admission`: the step, what holds it
+(`memory-pool`, `mem-available`, `backfill`, or `paused` during a handover
+or a cleanup), what it asks for and the pool's figures. A figure that was
+not measured is left out. The builder logs the same as one `waiting:` line.
+Both change only when the step or the reason changes or a figure moves by
+4 GiB or 16 cores. `build status` reads the hub's record, which has no live
+step state, so it does not show the wait.
 
 ## Grants
 
@@ -72,7 +191,30 @@ default empty). Match the peer's actual settings. The local row comes
 from the executor. Drain is a queue fallback. Retired and handing-over
 builders take no new work.
 
-Keep each service root outside checkouts. On every per-host instance
+While it takes requests, a builder writes `doc.builder.alive.<host>` every
+`waits.alive_every`, and at once when its waits or its remote executor
+change. Before it stops taking requests it withdraws the sign, so its peers take it
+as away at once. The sign says how long it holds (`waits.alive_for`) and whether the
+builder can run a build now (`runs`). Its age is by the hub's times alone: a
+reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
+the sign is too old, or while it does not run builds, the peers take the
+builder as away and give it no work. An artifact claim that it has not
+submitted moves to a live builder that can serve it. A submitted one stays.
+With no live builder for it, a request or a landed artifact ends as not run
+with the builders and the reason. Any builder finishes such a result if the
+one that wrote it stops. A release whose inputs only a builder that is away
+has ends the same way. `again` places it anew, and a builder that comes
+back does not run it by itself. This has no `no-builder` cause, which says
+that no builder could run it, whether up or away. The landed task's place
+stays until the retry has a result or no builder that could run it is left:
+each is retired or no longer in the host file. A read or retry of work on a
+builder whose sign is too old is refused with the reason. One without its
+executor still gives its logs and artifacts. The kit keeps the first
+destination of a request, so one passed on just before its builder goes down
+gets no answer: ask again under a new envelope id. Update all builders
+together, as one from before this rule gives no sign of life.
+
+Keep each service root outside checkouts, and checkouts outside it. On every per-host instance
 install each unit's landed recipe as `<root>/placement/<unit>`.
 Run `recipe activate UNIT --host HOST` on behalf of each instance to
 refresh that copy and keep a snapshot under `<root>/placement/<sha>/`.
@@ -97,15 +239,16 @@ presence at completion and startup. The destination rechecks local
 directories before admission and verifies versions and files at checkout.
 
 The kit forwards a shared request once. Reads and retries follow saved
-work. For a `no-builder` result or an unpinned release missing inputs,
-retry uses the original request and current inventory. A worker
-defaults to its own installed builder, a tree pins its
-host and a custom build follows the named artifact. Each landed platform
-has one hub claim. Its revision fences reassignment, submission and
-terminal settlement. The committed claim can restore a missing build
-record on restart. Each host waits for all platforms before removing
-its own task place. Completion wakes pending cleanups. A pending join
-also retries after 30 seconds if a wake fails or tree removal is busy.
+work. For a `no-builder` result, one whose builder was away, or an
+unpinned release missing inputs, retry uses the original request and
+current inventory. A worker defaults to its own installed builder, a
+tree pins its host and a custom build follows the named artifact. Each
+landed platform has one hub claim. Its revision fences reassignment,
+submission and terminal settlement. The committed claim can restore a
+missing build record on restart. Each host waits for all platforms
+before removing its own task place. Completion wakes pending cleanups. A
+pending join also retries after 30 seconds if a wake fails or tree
+removal is busy.
 
 ## Comparison base
 
@@ -135,7 +278,7 @@ the wrapper.
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list`, `log ID`, `speed`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--host HOST]`
+`list`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
@@ -151,7 +294,8 @@ any artifacts still used by a successful build of main.
 Until #2411, run `builder drain`, `retire`, `resume` and `handover` on
 the builder host as the service user with the same host file as `serve`.
 These four controls use the builder's hub identity to update its private
-control record at the revision read.
+control record at the revision read. For a builder that is down, run
+`drain`, `retire` or `resume` with `--host HOST` on one of its peers.
 A run returns the build id. There is no foreground build or wait command.
 
 ## Test programs

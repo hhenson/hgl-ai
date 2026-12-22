@@ -301,12 +301,18 @@ impl History {
             let pr = (n.sender == settings.coord_seat)
                 .then(|| sendback_pr(n, &key.repo, &head))
                 .flatten();
-            for p in pulls.iter().filter(|p| {
-                p.pr.row.repo == key.repo
-                    && pr.map_or(p.issue == n.issue || p.number() == n.issue, |pr| {
-                        p.number() == pr
-                    })
-            }) {
+            let named: Vec<_> = pulls
+                .iter()
+                .filter(|p| {
+                    p.pr.row.repo == key.repo
+                        && pr.map_or(p.issue == n.issue || p.number() == n.issue, |pr| {
+                            p.number() == pr
+                        })
+                })
+                .collect();
+            // A task may hold several pull requests: the head says which was sent back.
+            let at_head = named.iter().any(|p| p.pr.row.head == head);
+            for p in named.iter().filter(|p| !at_head || p.pr.row.head == head) {
                 let key = TaskKey {
                     repo: key.repo.clone(),
                     issue: p.number(),
@@ -1263,8 +1269,13 @@ impl Facts<'_> {
     /// names its pull request. A `ready` must come from the sender's implementor tree on
     /// the pull request's branch, and the pull request or that tree must be the task the
     /// note names, so a new pull request missing from the batch is not mistaken for an
-    /// old one.
+    /// old one. A `ready` at a pull request's present head is not old: a task holds
+    /// several pull requests, so one that names another task goes to the controller
+    /// (hgl-ai#3233).
     fn superseded(&self, n: &Note, key: &TaskKey, head: &str) -> Action {
+        if n.kind == Kind::Ready && self.pulls.iter().any(|p| p.current_head(&key.repo, head)) {
+            return self.forward();
+        }
         let receipt = match n.kind {
             Kind::Ready => None,
             Kind::Receipt => match state::routed_receipt(&self.settings.owner, n) {
@@ -1485,7 +1496,13 @@ impl Facts<'_> {
         let pulls: Vec<_> = infos
             .iter()
             .map(|pr| {
-                let issue = state::pr_task(&trees, &pr.row.repo, &pr.branch, pr.row.number);
+                let issue = state::pr_task(
+                    &trees,
+                    &pr.row.repo,
+                    &pr.branch,
+                    pr.row.number,
+                    &settings.branch_prefix,
+                );
                 Pull { pr, issue }
             })
             .collect();
@@ -3167,7 +3184,7 @@ async fn merge_review_current(
         return Ok(fallback);
     }
     let (trees, hosts) = tokio::try_join!(bus.trees(), bus.hosts())?;
-    let issue = state::pr_task(&trees, repo, branch, *pr);
+    let issue = state::pr_task(&trees, repo, branch, *pr, &s.branch_prefix);
     if state::current_seats(&trees, repo, branch, issue, &[], &[])
         != std::slice::from_ref(&n.sender)
     {
@@ -3662,7 +3679,7 @@ async fn execute<G: Gh>(
                 return Ok(ExecOutcome::done(line, sent));
             }
             let trees = bus.trees().await?;
-            let issue = state::pr_task(&trees, repo, branch, *pr);
+            let issue = state::pr_task(&trees, repo, branch, *pr, &s.branch_prefix);
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
@@ -3731,7 +3748,7 @@ async fn execute<G: Gh>(
                 }
                 Posting::Posted => {
                     let trees = bus.trees().await?;
-                    let issue = state::pr_task(&trees, repo, branch, *pr);
+                    let issue = state::pr_task(&trees, repo, branch, *pr, &s.branch_prefix);
                     if let Some(owner) = state::current_implementor(&trees, repo, issue) {
                         sendback.recipient.clone_from(&owner.seat);
                         sendback.issue = owner.task.issue;
@@ -6575,6 +6592,57 @@ mod tests {
         .await;
         // As with GitHub's unscripted runner: nothing is read from the forge.
         assert!(fx.api.calls().is_empty());
+    }
+
+    /// hgl-ai#3233: a task holds several pull requests, and a tree records one branch.
+    /// A `ready` at the present head of one is not the other's old head.
+    #[tokio::test]
+    async fn a_ready_at_a_present_head_is_never_superseded() {
+        let fx = Fixture::new(&["alpha"]);
+        let gh = fx.gh.clone();
+        fx.run(async {
+            let (first, second) = ("a".repeat(40), "b".repeat(40));
+            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+            let f = facts(
+                &mut s,
+                &mut infos,
+                &[
+                    (7, &first, "codex/q980-first"),
+                    (8, &second, "codex/q999-second"),
+                ],
+                &[(980, "codex/q980-first")],
+            );
+            assert!(matches!(
+                f.plan(&gh, &ready(980, &second)).await.unwrap(),
+                Action::Forward { to, .. } if to == f.settings.controller
+            ));
+        })
+        .await;
+    }
+
+    /// hgl-ai#3233: a sendback names the task, which may hold several pull requests;
+    /// only the one at its head was sent back.
+    #[test]
+    fn a_sendback_by_task_is_recorded_on_the_pull_request_at_its_head() {
+        let fx = Fixture::new(&["alpha"]);
+        let (first, second) = ("a".repeat(40), "b".repeat(40));
+        let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[
+                (7, &first, "codex/q980-first"),
+                (8, &second, "codex/q980-second"),
+            ],
+            &[(980, "codex/q980-first")],
+        );
+        let mut sendback = ready(980, &second);
+        sendback.kind = Kind::Sendback;
+        sendback.sender = f.settings.controller.clone();
+        let item = StreamNote::new(1, sendback);
+        f.history.record(item, None, &f.pulls, f.settings, &[]);
+        let sent_back: Vec<_> = f.history.pulls.keys().map(|key| key.issue).collect();
+        assert_eq!(sent_back, [8]);
     }
 
     /// hgl-ai#219 r6: r2's second opinion, answered after r1's review was requested,

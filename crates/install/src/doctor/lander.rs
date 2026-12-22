@@ -4,13 +4,14 @@ use super::{Check, PROBE};
 use crate::forge::{
     api::{Client, Req},
     probe,
+    provision::{configured_fields, protection_differences, push_names},
 };
 use crate::system::{LANDER_CONFIG, LANDER_UNIT};
 use crate::users::Role;
 use crate::{Cmd, System};
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, StateEntry, upgrade::BUILD_COMMIT};
-use hgl_ai_config::{Config, ForgeInstall, ForgeRole};
+use hgl_ai_config::{Config, ForgeInstall, ForgeProtection, ForgeRole};
 use hgl_ai_forge::{Settings, forge};
 use hgl_ai_proto::{LANDER_HEARTBEAT, land_lock_key};
 use serde::Deserialize;
@@ -534,31 +535,53 @@ async fn protections(sys: &dyn System, cfg: &Config, s: &Settings, repos: &[&str
             continue;
         }
         out.push(push_target(&http, &s.resolved_repo(repo), &admin).await);
-        out.push(protection(&http, f.owner(), repo, &admin, user).await);
+        let extra = push_users(cfg, repo);
+        out.push(protection(&http, f.owner(), repo, &admin, user, extra).await);
     }
     out
 }
 
-async fn protection(http: &Client, owner: &str, repo: &str, admin: &str, user: &str) -> Check {
+/// The configured users who may push `main` of `repo` beside the lander.
+fn push_users<'a>(cfg: &'a Config, repo: &str) -> &'a [String] {
+    cfg.forge
+        .as_ref()
+        .and_then(|f| f.repositories.get(repo))
+        .map_or(&[], |r| &r.protection.push_users)
+}
+
+async fn protection(
+    http: &Client,
+    owner: &str,
+    repo: &str,
+    admin: &str,
+    user: &str,
+    extra: &[String],
+) -> Check {
     let name = format!("lander protection {repo}");
     let path = format!("/repos/{owner}/{repo}/branch_protections/main");
     let Some(rule) = get(http, &path, admin).await else {
         return fail(name, "cannot read main protection");
     };
-    let expected = crate::forge::provision::landing_fields(user);
-    if expected.as_object().is_some_and(|fields| {
-        fields
-            .iter()
-            .all(|(key, wanted)| rule.get(key) == Some(wanted))
-    }) {
+    // Of the configuration only the extra push users count here: merges are the lander's.
+    let expected = configured_fields(
+        user,
+        &ForgeProtection {
+            push_users: extra.to_vec(),
+            ..Default::default()
+        },
+    );
+    let pushes = push_names(user, extra).join(", ");
+    if protection_differences(&rule, &expected).is_some_and(|d| d.is_empty()) {
         Check::ok(
             name,
-            format!("only {user} may push and merge, admins bound"),
+            format!("only {pushes} may push, only {user} may merge, admins bound"),
         )
     } else {
         fail(
             name,
-            "require lander-only push and merge, no teams or deploy keys, admins bound",
+            &format!(
+                "require push by {pushes} only, merge by {user} only, no teams or deploy keys, admins bound"
+            ),
         )
     }
 }

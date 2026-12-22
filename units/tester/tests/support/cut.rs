@@ -27,7 +27,13 @@ pub(crate) struct Cut {
     unreadable: Mutex<Option<(String, usize)>>,
     pub read_failed: Notify,
     pub create_failed: Notify,
+    pub publish_failed: Notify,
+    stalled: Mutex<Option<String>>,
+    pub publish_stalled: Notify,
+    competing: Mutex<Option<(String, usize, Change)>>,
 }
+
+type Change = Box<dyn Fn(&mut Value) + Send + Sync>;
 
 impl Cut {
     pub fn new(hub: Arc<dyn Hub>) -> Arc<Self> {
@@ -48,6 +54,10 @@ impl Cut {
             unreadable: Mutex::default(),
             read_failed: Notify::new(),
             create_failed: Notify::new(),
+            publish_failed: Notify::new(),
+            stalled: Mutex::default(),
+            publish_stalled: Notify::new(),
+            competing: Mutex::default(),
         })
     }
 
@@ -90,6 +100,29 @@ impl Cut {
         rx
     }
 
+    /// Another writer changes `name` just before its update number `skip`,
+    /// which then finds a newer revision.
+    #[cfg(feature = "integration")]
+    pub fn compete(
+        &self,
+        name: &str,
+        skip: usize,
+        change: impl Fn(&mut Value) + Send + Sync + 'static,
+    ) {
+        *self.competing.lock().unwrap() = Some((name.into(), skip, Box::new(change)));
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn competed(&self) -> bool {
+        self.competing.lock().unwrap().is_none()
+    }
+
+    /// From now on no event of `kind` gets an answer.
+    #[cfg(feature = "integration")]
+    pub fn stall_publish(&self, kind: &str) {
+        *self.stalled.lock().unwrap() = Some(kind.into());
+    }
+
     pub fn fail_read_after(&self, name: &str, skip: usize) {
         *self.unreadable.lock().unwrap() = Some((name.into(), skip));
     }
@@ -105,6 +138,21 @@ fn lost() -> HubError {
 #[async_trait]
 impl Hub for Cut {
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        let rival = self.competing.lock().unwrap().take_if(|(key, skip, _)| {
+            let due = key == name && *skip == 0;
+            if key == name && !due {
+                *skip -= 1;
+            }
+            due
+        });
+        if let Some((_, _, change)) = rival {
+            let mut doc = self.hub.doc_get(name).await?.unwrap();
+            change(&mut doc.value);
+            self.hub.doc_update(name, doc.value, doc.revision).await?;
+            let result = self.hub.doc_update(name, value, revision).await;
+            assert!(matches!(result, Err(HubError::Conflict { .. })));
+            return result;
+        }
         let replacing = value["replaced"]["override"].is_string();
         let result = self.hub.doc_update(name, value, revision).await;
         if replacing {
@@ -158,7 +206,15 @@ impl Hub for Cut {
         self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        self.hub.publish(event).await
+        if self.stalled.lock().unwrap().as_ref() == Some(&event.kind) {
+            self.publish_stalled.notify_one();
+            std::future::pending::<()>().await;
+        }
+        let sent = self.hub.publish(event).await;
+        if sent.is_err() {
+            self.publish_failed.notify_one();
+        }
+        sent
     }
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
         self.hub.send_note(seat, note).await

@@ -3,7 +3,11 @@ job = "Translates between the hub and the forge."
 platforms = ["linux-x86_64", "linux-arm64"]
 provides = [
   "evt.forge.issue.v1", "evt.forge.pr.v1", "evt.forge.comment.v1",
-  "evt.forge.review.v1", "override.forge.v1"
+  "evt.forge.review.v1", "override.forge.v1",
+  "doc.forge.risk.v1", "req.forge.refresh-risk.v1",
+  "receiver-answer.v1", "receiver-refusal.v1"
 ]
-consumes = ["evt.roles.ready.v1"]
+consumes = [
+  "evt.roles.ready.v1", "landing-attempt.v1", "receiver-question.v1"
+]
 commands = []

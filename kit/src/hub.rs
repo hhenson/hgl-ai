@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::Digest;
 
 use crate::clock::{Clock, Time, compact};
 
@@ -537,6 +538,21 @@ pub struct Message {
 struct Wire {
     env: Envelope,
     body: Value,
+}
+
+/// What `msg` fixed: the hex SHA-256 of its fixed envelope and its body. A request asked
+/// again under its id is the same request only where this is the same.
+pub(crate) fn binding(msg: &Message) -> String {
+    let mut env = msg.env.fixed();
+    if msg.env.passed
+        && let Some(fields) = env.as_object_mut()
+    {
+        // Only the unit's private pass subject can attest that the asker named no host.
+        fields.remove("host");
+    }
+    let fixed = serde_json::json!({ "env": env, "body": msg.body });
+    let digest = sha2::Sha256::digest(fixed.to_string().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 enum NoteTarget<'a> {
@@ -1065,6 +1081,39 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("reading by place is unsupported".into()))
     }
 
+    /// The last place that the hub gave an event, also of one that it no longer holds;
+    /// sequence zero before the first. Read once, it is the fixed upper place of a read
+    /// with [`Self::event_next`], which no later event moves.
+    async fn events_tail(&self) -> Result<Place> {
+        Err(HubError::Invalid("bounded reads are unsupported".into()))
+    }
+
+    /// The stream that holds what `of` names, asked of the hub at each call, in one
+    /// answer. `of` is one event filter (`evt.forge.pr`, `evt.builder.>`), or a document
+    /// or a filter over the documents of one unit (`doc.rules.fleet`,
+    /// `doc.owner.thread.>`). A stream that the hub does not have is an error, as is a
+    /// hub that does not answer.
+    async fn stream_state(&self, _of: &str) -> Result<StreamState> {
+        Err(HubError::Invalid("stream states are unsupported".into()))
+    }
+
+    /// One step of a read of the events after `after` up to and including `through`, a
+    /// place that [`Self::events_tail`] gave: the event at the next place, or the gap
+    /// there. Begin after sequence zero, and go on after [`EventStep::place`]. Each place
+    /// up to `through` is accounted for once, so a read with no [`EventStep::Gap`] is
+    /// complete. An event that none of `filters` (`evt.builder.>`) matches is only passed.
+    ///
+    /// It reads by place: no consumer is made, nothing is acknowledged, and what a
+    /// durable name is given stays as it was. One call to the hub for each step.
+    async fn event_next(
+        &self,
+        _filters: &[String],
+        _after: &Place,
+        _through: &Place,
+    ) -> Result<EventStep> {
+        Err(HubError::Invalid("bounded reads are unsupported".into()))
+    }
+
     /// The delivery of the message at `place` to `identity`'s durable name `durable`
     /// is settled: acknowledged or terminated, so it is not given again. It confirms a
     /// settlement whose settler stopped before it could write it down. Both hubs
@@ -1100,6 +1149,128 @@ pub trait Hub: Send + Sync {
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
     /// (`state_keys`).
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>>;
+}
+
+/// A stream as the hub has it now, and what was asked for as that stream names it
+/// ([`Hub::stream_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamState {
+    /// [`EVENTS`], or a unit's bucket as its stream, `KV_doc_<unit>`.
+    pub stream: String,
+    /// The subject or filter in the stream: `evt.forge.pr`, `$KV.doc_owner.thread.>`.
+    pub subject: String,
+    /// When the hub made the stream, to the nanosecond. A stream that was deleted and
+    /// made again has another time.
+    pub created: Time,
+    /// The last sequence that the stream gave, of any subject and also of a record that
+    /// it no longer holds; zero before the first.
+    pub last: u64,
+}
+
+/// One step of a bounded read of the events ([`Hub::event_next`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventStep {
+    /// The event at the next place.
+    Event(Box<Message>),
+    /// An event at the next place that the kit cannot read.
+    Unread(Malformed),
+    /// The stream holds an event at the next place, which no filter matches.
+    Passed(Place),
+    /// The stream holds no event from `first` to `last`, both included: aged out, purged
+    /// or lost. What was there is not known, so the read does not cover these places.
+    Gap { first: Place, last: Place },
+    /// The upper place is reached.
+    End,
+}
+
+impl EventStep {
+    /// The last place that this step covers: where the next step goes on from, and what a
+    /// reader keeps to go on from later. `None` at the end.
+    pub fn place(&self) -> Option<&Place> {
+        match self {
+            Self::Event(m) => Some(&m.place),
+            Self::Unread(m) => Some(&m.place),
+            Self::Passed(place) | Self::Gap { last: place, .. } => Some(place),
+            Self::End => None,
+        }
+    }
+}
+
+/// The step to the record at `place`, read as a delivery of it would be.
+fn event_step(subject: &str, bytes: &[u8], place: Place) -> EventStep {
+    match Message::decode_on(subject, bytes, place.clone()) {
+        Ok(m) => EventStep::Event(Box::new(m)),
+        Err(reason) => EventStep::Unread(Malformed {
+            subject: subject.to_owned(),
+            place,
+            bytes: bytes.to_vec(),
+            reason,
+        }),
+    }
+}
+
+/// The stream that holds what `of` names, and `of` as a subject of that stream
+/// ([`Hub::stream_state`]).
+fn stream_and_subject(of: &str) -> Result<(String, String)> {
+    if of.starts_with("evt.") {
+        check_event_filters(&[of.to_owned()])?;
+        return Ok((EVENTS.to_owned(), of.to_owned()));
+    }
+    let parts = of
+        .strip_prefix("doc.")
+        .and_then(|rest| rest.split_once('.'));
+    let good = |keys: &str| {
+        let last = keys.split('.').count() - 1;
+        let token =
+            |(i, t): (usize, &str)| t == "*" || (t == ">" && i == last) || check_kv_key(t).is_ok();
+        keys.split('.').enumerate().all(token)
+    };
+    match parts {
+        Some((unit, keys)) if is_token(unit) && good(keys) => {
+            let bucket = nats::bucket(unit);
+            Ok((format!("KV_{bucket}"), format!("$KV.{bucket}.{keys}")))
+        }
+        _ => Err(HubError::Invalid(format!(
+            "{of:?} is not a filter of evt. or of doc.<unit>."
+        ))),
+    }
+}
+
+/// Filters of events only, `evt.` and tokens, `*` for one and `>` for the rest.
+fn check_event_filters(filters: &[String]) -> Result<()> {
+    let good = |f: &str| {
+        let tokens: Vec<&str> = f.split('.').collect();
+        let last = tokens.len() - 1;
+        let token = |(i, t): (usize, &&str)| is_token(t) || *t == "*" || (*t == ">" && i == last);
+        tokens[0] == "evt" && last > 0 && tokens.iter().enumerate().all(token)
+    };
+    match filters.iter().find(|f| !good(f)) {
+        Some(f) => Err(HubError::Invalid(format!("{f:?} is not a filter of evt."))),
+        None => Ok(()),
+    }
+}
+
+/// The bounds of one step: the first sequence it may read, or `None` at the end. Both
+/// places are of the events.
+fn first_after(after: &Place, through: &Place) -> Result<Option<u64>> {
+    if let Some(p) = [after, through].into_iter().find(|p| p.stream != EVENTS) {
+        return Err(HubError::Invalid(format!("{p} is not a place of {EVENTS}")));
+    }
+    Ok((after.seq < through.seq).then(|| after.seq + 1))
+}
+
+/// The gap that a step from `first` finds, where the next event that the stream holds is
+/// at `found`: both hubs count it here.
+fn gap_before(first: u64, found: Option<u64>, through: &Place) -> Option<EventStep> {
+    let last = match found {
+        Some(seq) if seq == first => return None,
+        Some(seq) => through.seq.min(seq - 1),
+        None => through.seq,
+    };
+    Some(EventStep::Gap {
+        first: Place::new(EVENTS, first),
+        last: Place::new(EVENTS, last),
+    })
 }
 
 /// The unit a name belongs to: `evt.<unit>.x`, `req.<unit>.x`, `doc.<unit>.x`.
@@ -1198,6 +1369,49 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_a_subject_of_one_stream() {
+        for (of, stream, subject) in [
+            ("evt.forge.pr", "EVT", "evt.forge.pr"),
+            ("evt.*.up", "EVT", "evt.*.up"),
+            ("evt.>", "EVT", "evt.>"),
+            ("doc.rules.fleet", "KV_doc_rules", "$KV.doc_rules.fleet"),
+            ("doc.a-b.k/1=x.y", "KV_doc_a-b", "$KV.doc_a-b.k/1=x.y"),
+            (
+                "doc.owner.thread.>",
+                "KV_doc_owner",
+                "$KV.doc_owner.thread.>",
+            ),
+            ("doc.owner.*.open", "KV_doc_owner", "$KV.doc_owner.*.open"),
+        ] {
+            let got = stream_and_subject(of).unwrap();
+            assert_eq!(got, (stream.to_owned(), subject.to_owned()), "{of}");
+        }
+        for of in [
+            "",
+            "evt",
+            "evt.",
+            "evt.>.x",
+            "evt.a b",
+            "note.w1",
+            "req.rules.x",
+            "doc",
+            "doc.rules",
+            "doc.rules.",
+            "doc..x",
+            "doc.*.x",
+            "doc.>",
+            "doc.rules.a..b",
+            "doc.rules.>.x",
+            "doc.rules.a*",
+            "doc.rules.a b",
+            "$KV.doc_rules.fleet",
+        ] {
+            let got = stream_and_subject(of);
+            assert!(matches!(got, Err(HubError::Invalid(_))), "{of:?}: {got:?}");
+        }
+    }
+
+    #[test]
     fn only_a_request_can_name_a_fleet_host() {
         let env = |kind: &str, host: &str| {
             Draft::new(kind, Value::Null)
@@ -1281,6 +1495,7 @@ mod tests {
         let aside = crate::Aside {
             message: m.to_json(),
             place,
+            accepted_at: None,
             skip: None,
             unskip: None,
             extra: Map::new(),
@@ -1324,13 +1539,10 @@ mod tests {
     /// `envelope.v1`'s examples: each `ok` one is read, and no `bad` one.
     #[test]
     fn an_envelope_that_envelope_v1_refuses_is_not_read() {
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/common/envelope.v1.examples"
-        );
+        let dir = crate::testing::data::contracts().join("common/envelope.v1.examples");
         let mut seen = 0;
         for (kind, good) in [("ok", true), ("bad", false)] {
-            for entry in std::fs::read_dir(format!("{dir}/{kind}")).unwrap() {
+            for entry in std::fs::read_dir(dir.join(kind)).unwrap() {
                 let path = entry.unwrap().path();
                 let env: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                 let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));

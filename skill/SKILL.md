@@ -221,7 +221,8 @@ Use the JSON body below for `receipt`.
 - Every other build, test, probe and generated program runs under
   `hgl-ai cap SIZE --time DUR -- ...`: 32G for one compiler run or program,
   64G for a C++ build or a whole-workspace build or test. A hit cap is a finding;
-  never raise it yourself.
+  never raise it yourself. On Linux a cap waits until the host has room for it and says
+  so; `--time` starts after the wait. Ask for what the command needs, not more.
 - All scratch goes inside `$HGL_AI_TASK_DIR` (`TMPDIR` and `CARGO_TARGET_DIR`
   point there), never `/tmp`.
 - Never remove worktrees or branches; the bridge does on `landed` or `closed`.

@@ -1,0 +1,22 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "state": "refreshing",
+  "refreshing": {
+    "id": "rf-0001",
+    "through": 12,
+    "causes": [
+      "bound"
+    ]
+  },
+  "seen": {
+    "labels": [
+      {
+        "full_repo": "acme/demo",
+        "number": 12,
+        "label": "risk-high"
+      }
+    ],
+    "whole": true
+  }
+}

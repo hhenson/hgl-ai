@@ -1,0 +1,791 @@
+//! Per-original bridge evidence and the round stamp from routing/stamp.rs.
+//! Keep receipt history across heads, but only judge the current visit.
+use crate::{
+    Binding, Candidate, LandingSettings, Task, Worker,
+    events::commit,
+    redact::{bound, line, single_line},
+    review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
+    worker::valid_family as family,
+};
+use hgl_ai_kit::{Message, Seat, hub};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Proofs {
+    seen: BTreeMap<String, Seen>,
+    requests: BTreeMap<u64, Request>,
+    #[serde(default)]
+    observed: BTreeMap<String, EffortHistory>,
+    conflict: bool,
+    // Contradictory reviewer answers block the review stage for their PR
+    // and head, on every visit, but leave an independent architect signoff
+    // and other heads to be judged on their own evidence.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    review_conflicts: BTreeSet<(u64, String)>,
+    // The EVT place that triggered each request NOTE. Its answer names the
+    // NOTE, so no copy of that answer can precede this place.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    request_at: BTreeMap<u64, u64>,
+    // EVT history read for this task, by the place each read starts after.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    history: BTreeMap<u64, Read>,
+    // Unproved proofs already reported.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reported: BTreeSet<String>,
+}
+
+/// Every place through this one was read, and this task's proofs folded.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Read {
+    through: u64,
+    // The next place holds no readable event, and never will.
+    #[serde(default)]
+    gap: Option<u64>,
+}
+
+/// The history that a proof after its sender's cutoff still needs. An
+/// earlier copy of its original would be in `(from, cutoff]`: after the
+/// trigger of the request it answers, or anywhere for a proof without one.
+pub(crate) struct Unproved {
+    pub id: String,
+    pub seq: u64,
+    pub from: u64,
+    pub read: u64,
+    pub cutoff: u64,
+    pub gap: Option<u64>,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+struct EffortHistory {
+    at: u64,
+    available: bool,
+    evidence: Option<SeatEffort>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SeatEffort {
+    binding: Binding,
+    family: String,
+    effort: String,
+    conflict: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct Request {
+    head: String,
+    /// The Ready that it rests on. #2946 kept the place its visit started
+    /// after, which `Visit::holds` reads the same way.
+    visit: u64,
+    worker: Worker,
+    binding: Binding,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Seen {
+    seq: u64,
+    sender: String,
+    pr: u64,
+    head: String,
+    main: String,
+    // Absent only for a targeted finding with an unverified stamp.
+    reviewer: Option<Seat>,
+    #[serde(default, alias = "unverified_finding")]
+    original: String,
+    model: String,
+    family: String,
+    effort: Option<String>,
+    account: Option<String>,
+    request: Option<u64>,
+    verdict: String,
+    evidence: String,
+    base: Option<String>,
+}
+fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> {
+    let b = &m.body;
+    let s = m.env.from_seat().ok_or("no stamped seat")?;
+    let matches = match &s {
+        Seat::Worker { role, repo, issue } => {
+            !signoff
+                && m.env.account.is_some()
+                && m.env.model.is_some()
+                && b.get("receipt_checkout").is_some()
+                && repo == &t.repo
+                && *issue == t.issue
+                && (role == "review" || role.starts_with("review-"))
+        }
+        Seat::Control { .. } => signoff,
+        Seat::Topic { repo, issue, .. } => signoff && repo == &t.repo && *issue == t.issue,
+    };
+    let role = if signoff { "architect" } else { "reviewer" };
+    if !matches
+        || m.env.role.as_deref() != Some(role)
+        || serde_json::from_value::<Seat>(b["reviewer"].clone())
+            .ok()
+            .as_ref()
+            != Some(&s)
+    {
+        return Err("reviewer disagrees with bridge");
+    }
+    if !b["family"].as_str().is_some_and(family)
+        || !b["model"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || m.env
+            .model
+            .as_ref()
+            .is_some_and(|model| b["model"] != *model)
+        || b.get("receipt_identity")
+            .is_some_and(|i| *i != json!([role, b["family"], b["model"]]))
+        || !b["main"].as_str().is_some_and(commit)
+        || !b["evidence"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || !matches!(b["verdict"].as_str(), Some("clean" | "findings"))
+        || (signoff && (b["kind"] != "signoff" || b["verdict"] != "clean"))
+        || (!signoff && b.get("kind").is_some_and(|k| k != "review"))
+    {
+        return Err("invalid bridge receipt");
+    }
+    if let Some(c) = b.get("receipt_checkout")
+        && (c["main"] != b["main"]
+            || !c["request"].as_u64().is_some_and(|n| n > 0)
+            || !c["base"]
+                .as_str()
+                .is_some_and(|base| !base.is_empty() && (!hub::is_head(base) || base == b["main"])))
+    {
+        return Err("checkout disagrees with receipt");
+    }
+    Ok(match s {
+        Seat::Topic { name, .. } => Seat::Control { name },
+        _ => s,
+    })
+}
+
+/// What a send-back tells its author about one review.
+pub(crate) struct Objection {
+    pub seq: u64,
+    pub reviewer: String,
+    pub model: String,
+    pub summary: String,
+}
+
+impl Seen {
+    pub fn objection(&self, model_bytes: usize) -> Objection {
+        Objection {
+            seq: self.seq,
+            reviewer: self
+                .reviewer
+                .as_ref()
+                .map(Seat::written)
+                .unwrap_or_default(),
+            model: single_line(&self.model, model_bytes),
+            summary: self.evidence.clone(),
+        }
+    }
+
+    pub(crate) fn target(&self) -> (u64, String) {
+        (self.pr, self.head.clone())
+    }
+
+    fn signoff(&self) -> bool {
+        matches!(self.reviewer, Some(Seat::Control { .. }))
+    }
+
+    /// A signoff or checkout answer after its sender's revocation cutoff
+    /// still folds to an earlier original at or below it, which can be
+    /// delivered late.
+    fn revoked_before(&self, settings: &LandingSettings) -> Option<u64> {
+        (!self.original.is_empty())
+            .then(|| settings.cutoff_below(&self.sender, self.seq))
+            .flatten()
+    }
+
+    fn same_original(&self, other: &Seen) -> bool {
+        !self.original.is_empty() && self.original == other.original && self.seq < other.seq
+    }
+
+    // The bridge resolves a tier from its host configuration. Check the
+    // authenticated resolution against the seat's placement and any pins.
+    fn architect(&self, rules: &crate::Rules, name: &str) -> bool {
+        let Some(host) = self.sender.strip_prefix("bridge.") else {
+            return false;
+        };
+        let mut architects = rules
+            .seat
+            .iter()
+            .filter(|a| a.role.as_deref() == Some("architect"));
+        let Some(a) = architects.next() else {
+            return false;
+        };
+        if architects.next().is_some()
+            || a.name != name
+            || a.family.as_ref().is_some_and(|f| f != &self.family)
+            || rules
+                .models
+                .get(&self.model)
+                .is_some_and(|m| m.family != self.family)
+            || !matches!((&a.model, &a.tier), (Some(_), None) | (None, Some(_)))
+            || a.model.as_ref().is_some_and(|m| m != &self.model)
+        {
+            return false;
+        }
+        let login = if let Some(login) = &a.account {
+            if !rules
+                .accounts
+                .get(login)
+                .is_some_and(|account| account.host == host)
+            {
+                return false;
+            }
+            login
+        } else {
+            if a.runtime.is_none()
+                || !rules
+                    .fleet
+                    .bridge_hosts
+                    .get(host)
+                    .is_some_and(|seats| seats.contains(&a.name))
+            {
+                return false;
+            }
+            a.profile.as_ref().unwrap_or(&a.name)
+        };
+        self.account
+            .as_ref()
+            .is_none_or(|provided| provided == login)
+    }
+
+    pub fn read(m: &Message, task: &Task) -> anyhow::Result<Self> {
+        use anyhow::{Context, ensure};
+        let b = &m.body;
+        let a = m.env.about.as_ref().context("missing about")?;
+        let pr = a.pr.filter(|&n| n > 0).context("missing PR")?;
+        let head = a
+            .head
+            .as_deref()
+            .filter(|h| commit(h))
+            .context("bad head")?;
+        let signoff = m.env.kind == "evt.roles.signoff";
+        ensure!(
+            m.place.stream == hub::EVENTS
+                && m.place.seq > 0
+                && m.env.check().is_ok()
+                && m.env
+                    .sender
+                    .strip_prefix("bridge.")
+                    .is_some_and(hub::is_host)
+                && b["repo"] == task.repo
+                && b["pr"] == pr
+                && b["head"] == head,
+            "invalid review target"
+        );
+        let reviewer = match identity(m, task, signoff) {
+            Ok(seat) => Some(seat),
+            Err(_) if !signoff && b["verdict"] == "findings" => None,
+            Err(why) => anyhow::bail!(why),
+        };
+        let verified = reviewer.is_some();
+        // Compare complete checkout answers, including fields omitted from
+        // the round display. A bad stamp has only this key for duplicates.
+        let mut stamp = m.env.fixed();
+        stamp["id"] = Value::Null;
+        let bytes = serde_json::to_vec(&(stamp, b))?;
+        let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+        Ok(Self {
+            seq: m.place.seq,
+            sender: m.env.sender.clone(),
+            pr,
+            head: head.into(),
+            main: text("main"),
+            reviewer,
+            original: format!("{:x}", Sha256::digest(bytes)),
+            model: text("model"),
+            family: text("family"),
+            effort: b["receipt_effort"]
+                .as_str()
+                .filter(|s| verified && !s.trim().is_empty())
+                .map(str::to_owned),
+            account: m.env.account.clone().filter(|_| verified),
+            request: b["receipt_checkout"]["request"]
+                .as_u64()
+                .filter(|_| verified && !signoff),
+            verdict: text("verdict"),
+            evidence: line(&text("evidence")),
+            base: b["review_base"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+pub(crate) struct Checked<'a> {
+    pub change: Change,
+    pub receipts: Vec<Receipt>,
+    pub signed: bool,
+    /// This visit's findings from the reviewers that were asked, oldest first.
+    pub objections: Vec<&'a Seen>,
+    pub conflict: bool,
+    /// The newest finding has no later clean receipt.
+    pub open_finding: bool,
+    /// The newest place of a credited receipt or signoff at this head.
+    pub evidence: u64,
+    past: Vec<&'a Seen>,
+    requests: &'a BTreeMap<u64, Request>,
+}
+
+impl Proofs {
+    /// Keep `evidence_bytes` of the evidence for a later round.
+    pub fn record(&mut self, id: &str, mut seen: Seen, evidence_bytes: usize) {
+        seen.evidence = bound(seen.evidence, evidence_bytes);
+        if let Some(old) = self.seen.get_mut(id) {
+            let mut copy = seen;
+            // `original` covers the whole evidence. The part kept differs
+            // between exact copies once its setting has changed.
+            copy.evidence.clone_from(&old.evidence);
+            let first = old.seq.min(copy.seq);
+            copy.seq = old.seq;
+            if old != &copy {
+                if old.signoff() || copy.signoff() {
+                    self.conflict = true;
+                } else {
+                    self.review_conflicts.insert(old.target());
+                    self.review_conflicts.insert(copy.target());
+                }
+            }
+            old.seq = first;
+        } else {
+            self.conflict |= self.seen.values().any(|s| s.seq == seen.seq);
+            self.seen.insert(id.into(), seen);
+        }
+    }
+
+    /// An earlier copy of this original has already been folded.
+    fn has_earlier(&self, seen: &Seen, cutoff: u64) -> bool {
+        self.seen
+            .values()
+            .any(|s| s.seq <= cutoff && s.same_original(seen))
+    }
+
+    fn needs(&self, id: &str, s: &Seen, settings: &LandingSettings) -> Option<Unproved> {
+        let cutoff = s.revoked_before(settings)?;
+        let from = s
+            .request
+            .and_then(|q| self.request_at.get(&q).copied())
+            .unwrap_or(0);
+        let done = self.history.get(&from);
+        let read = done.map_or(from, |r| r.through);
+        (read < cutoff && !self.has_earlier(s, cutoff)).then(|| Unproved {
+            id: id.to_owned(),
+            seq: s.seq,
+            from,
+            read,
+            cutoff,
+            gap: done.and_then(|r| r.gap),
+        })
+    }
+
+    /// Proofs that earn no credit until their history has been read.
+    pub fn unproved(&self, settings: &LandingSettings) -> Vec<Unproved> {
+        self.seen
+            .iter()
+            .filter_map(|(id, s)| self.needs(id, s, settings))
+            .collect()
+    }
+
+    /// Fold the proofs found by reading on from `from` through `through`,
+    /// or up to the first place that could not be read.
+    pub fn folded(
+        &mut self,
+        from: u64,
+        through: u64,
+        gap: Option<u64>,
+        found: Vec<(String, Seen)>,
+        evidence_bytes: usize,
+    ) {
+        for (id, seen) in found {
+            self.record(&id, seen, evidence_bytes);
+        }
+        let through = gap.map_or(through, |at| at - 1);
+        self.history.insert(from, Read { through, gap });
+    }
+
+    /// Whether this proof has not been reported before.
+    pub fn report(&mut self, id: &str) -> bool {
+        self.reported.insert(id.to_owned())
+    }
+
+    pub fn mark_conflict(&mut self, signoff: bool, targets: &[(u64, String)]) {
+        if signoff {
+            self.conflict = true;
+        } else {
+            self.review_conflicts.extend(targets.iter().cloned());
+        }
+    }
+
+    pub fn sent(
+        &mut self,
+        seq: u64,
+        trigger: u64,
+        head: &str,
+        visit: u64,
+        worker: &Worker,
+        binding: &Binding,
+    ) {
+        let at = self.request_at.entry(seq).or_insert(trigger);
+        *at = (*at).min(trigger);
+        let r = Request {
+            visit,
+            head: head.into(),
+            worker: worker.clone(),
+            binding: binding.clone(),
+        };
+        self.conflict |= self
+            .requests
+            .insert(seq, r.clone())
+            .is_some_and(|old| old != r);
+    }
+
+    // The decision proved this reservation was accepted. Keep treating it
+    // as a binding while the bridge document catches up, even if the
+    // current stage has already been replaced by a wait or another stage.
+    pub fn restore(&self, snapshot: &mut crate::Snapshot) {
+        for r in self.requests.values() {
+            if snapshot.pending.get(&r.worker) == Some(&r.binding) {
+                snapshot.pending.remove(&r.worker);
+                let history = snapshot.workers.entry(r.worker.clone()).or_default();
+                history.written.insert(r.binding.number, r.binding.clone());
+                history.current = Some(r.binding.clone());
+                history.last_number = r.binding.number;
+                history.hosts.insert(r.binding.host.clone());
+            }
+        }
+    }
+
+    pub fn seat(&mut self, m: &Message, worker: &Worker, history: Option<&crate::History>) {
+        // A proposed number cannot become evidence later when a bind writes.
+        let v = &m.body;
+        // Activity does not change a binding. A release is for one
+        // particular copy, often the predecessor on another host.
+        let current = history.and_then(|h| h.current.as_ref());
+        let relevant = match v["state"].as_str() {
+            Some("released") => current.is_some_and(|b| {
+                v["binding"]["number"] == b.number
+                    && v["binding"]["host"] == b.host
+                    && v["host"] == b.host
+            }),
+            Some("bound") => {
+                current.is_some_and(|b| v["binding"]["number"] == b.number && v["host"] == b.host)
+            }
+            Some("cleared") => true,
+            _ => false,
+        };
+        if !relevant {
+            return;
+        }
+        let observation = history.and_then(|history| {
+            let b = history.current.as_ref()?;
+            if history.cleared
+                || history.observed != Some(b.number)
+                || v["state"] != "bound"
+                || v["role"] != "reviewer"
+                || v["seat"] != worker.parts()
+                || m.env.sender.strip_prefix("bridge.") != Some(&b.host)
+                || v["host"] != b.host
+                || v["account"] != json!(b.account)
+                || v["model"] != json!(b.model)
+                || serde_json::from_value::<Binding>(v["binding"].clone())
+                    .ok()
+                    .as_ref()
+                    != Some(b)
+            {
+                return None;
+            }
+            let family = v["family"].as_str()?;
+            let effort = v["effort"].as_str()?;
+            Some(SeatEffort {
+                binding: b.clone(),
+                family: family.into(),
+                effort: effort.into(),
+                conflict: false,
+            })
+        });
+        let record = self.observed.entry(worker.role.clone()).or_default();
+        // The last relevant event controls availability. An older contradictory
+        // observation still disqualifies this binding on delayed delivery.
+        if let Some(old) = &mut record.evidence
+            && let Some(new) = &observation
+            && old.binding == new.binding
+        {
+            old.conflict |= old.effort != new.effort || old.family != new.family;
+        }
+        if record.at < m.place.seq {
+            record.at = m.place.seq;
+            record.available = observation.is_some();
+            if let Some(new) = observation
+                && record
+                    .evidence
+                    .as_ref()
+                    .is_none_or(|old| old.binding != new.binding)
+            {
+                record.evidence = Some(new);
+            }
+        }
+    }
+
+    pub fn effort(
+        &self,
+        w: &Worker,
+        b: &Binding,
+        family: &str,
+        snapshot: &crate::Snapshot,
+    ) -> Fact<String> {
+        if let Some(record) = self.observed.get(&w.role)
+            && record.available
+            && let Some(e) = &record.evidence
+            && !e.conflict
+            && &e.binding == b
+            && e.family == family
+            && snapshot.workers.get(w).is_some_and(|h| {
+                !h.cleared && h.observed == Some(b.number) && h.current.as_ref() == Some(b)
+            })
+        {
+            Fact::Known(e.effort.clone())
+        } else {
+            Fact::Unknown("no matching current bridge seat effort".into())
+        }
+    }
+
+    /// With `carry`, also judge what the lander may count (#2409): receipts
+    /// after that place whatever `main` they saw, and those of the head
+    /// reviewed before this one as if a merge carried them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check<'a>(
+        &'a self,
+        task: &Task,
+        c: &Candidate,
+        history: &crate::review::History,
+        pool: &crate::Pool<'_>,
+        settings: &LandingSettings,
+        main: Option<&str>,
+        carry: Option<u64>,
+    ) -> Result<Checked<'a>, String> {
+        if self.conflict {
+            return Err("conflicting review evidence".into());
+        }
+        let rules = pool.rules;
+        let contributors = history.writers.contributors()?;
+        let after = history.ready_after();
+        let visit = history.visit();
+        let mut past = Vec::new();
+        let mut receipts = Vec::new();
+        let mut objections = Vec::new();
+        let mut signers = BTreeSet::new();
+        let mut answered = BTreeMap::new();
+        let mut revoked = BTreeSet::new();
+        let mut unrequested = BTreeSet::new();
+        let mut last_finding = None;
+        let mut earlier_finding = None;
+        let mut signed_at = 0;
+        let mut conflict = false;
+        let mut split = BTreeSet::new();
+        let receipt = |s: &Seen, seat: String, how: Carry| Receipt {
+            seq: s.seq,
+            seat,
+            family: s.family.clone(),
+            model: s.model.clone(),
+            effort: s
+                .effort
+                .clone()
+                .map_or_else(|| Fact::Unknown("not recorded".into()), Fact::Known),
+            runtime: Fact::Unknown("not recorded by receipt".into()),
+            verdict: s.verdict.clone(),
+            // A later writing turn revokes stage credit, while the
+            // original finding still sets the cutoff and round history.
+            proof: if c.writers.contains(&s.family) {
+                ProofFact::Refused("reviewer's family wrote the change".into())
+            } else {
+                ProofFact::Proven {
+                    kind: Proof::Bridge,
+                    note: None,
+                }
+            },
+            main: match (main, carry) {
+                (Some(main), _) if s.main == main => MainFact::Current,
+                // Possible, not proved. A stage that needs current `main`
+                // takes no receipt while `main` is unknown.
+                (_, Some(after)) if s.seq > after => MainFact::Disjoint,
+                _ => MainFact::NotCarried("requires current main".into()),
+            },
+            carry: how,
+        };
+        let mut proofs: Vec<_> = self.seen.iter().collect();
+        proofs.sort_by_key(|(_, s)| s.seq);
+        for (id, s) in proofs {
+            if s.pr != c.pr {
+                continue;
+            }
+            // Keep the earliest EVT place even when revocation excludes
+            // that original and a later copy carries a new event ID. A
+            // checkout answer is keyed by its request below; a signoff or
+            // an unverified finding only by its original.
+            if s.request.is_none() && !s.original.is_empty() && !unrequested.insert(&s.original) {
+                continue;
+            }
+            // Without its history this could be a copy of a revoked original.
+            // It earns no credit, but a finding still ends earlier credit.
+            let unproved = self.needs(id, s, settings).is_some();
+            if unproved && s.verdict != "findings" {
+                continue;
+            }
+            let answer = s.request.map(|q| (&s.sender, &s.head, q));
+            if settings.revoked(&s.sender, s.seq) {
+                revoked.extend(answer);
+                continue;
+            }
+            if answer.is_some_and(|key| revoked.contains(&key)) {
+                continue;
+            }
+            let here = s.head == c.head && s.seq > after;
+            // A verified checkout has one answer for this target, even if
+            // our request or binding history cannot give that answer credit.
+            if let Some(q) = s.request
+                && let Some(previous) = answered.insert((&s.head, q), &s.original)
+            {
+                // A return push needs fresh credit, but cannot repair two
+                // contradictory answers for this PR and head.
+                if previous.is_empty() || previous != &s.original {
+                    conflict |= s.head == c.head;
+                    split.insert(&s.head);
+                }
+                continue;
+            }
+            // The target and bridge authenticate the finding independently
+            // of any stage credit. A copied answer retains its first place.
+            if s.verdict == "findings" {
+                if here {
+                    last_finding = Some(s.seq);
+                } else if s.head != c.head {
+                    earlier_finding = Some(s.seq);
+                }
+            }
+            let Some(reviewer) = s.reviewer.as_ref().filter(|_| !unproved) else {
+                continue;
+            };
+            let key = reviewer.key()?;
+            if contributors.contains(&key) {
+                continue;
+            }
+            if let Seat::Control { name } = reviewer {
+                if here && s.base.is_none() && s.architect(rules, name) {
+                    signers.insert(s.family.clone());
+                    signed_at = s.seq;
+                }
+                continue;
+            }
+            let Some(request) = s.request.and_then(|q| self.requests.get(&q)) else {
+                continue;
+            };
+            let b = &request.binding;
+            if pool
+                .snapshot
+                .workers
+                .get(&request.worker)
+                .is_none_or(|h| h.cleared || h.written.get(&b.number) != Some(b))
+                || &request.worker.seat() != reviewer
+                || request.head != s.head
+                || b.account != s.account
+                || b.model.as_ref() != Some(&s.model)
+                || s.sender.strip_prefix("bridge.") != Some(&b.host)
+                || rules.family(&s.model).ok() != Some(s.family.as_str())
+                || s.base.is_some()
+            {
+                continue;
+            }
+            past.push(s);
+            if !here || !visit.as_ref().is_some_and(|v| v.holds(request.visit)) {
+                continue;
+            }
+            if s.verdict == "findings" {
+                objections.push(s);
+            }
+            receipts.push(receipt(s, key, Carry::Exact));
+        }
+        let evidence = receipts.iter().map(|r| r.seq).max().unwrap_or(0);
+        if let Some(after) = carry
+            && let Some(old) = past.iter().rev().find(|s| s.head != c.head)
+            && !split.contains(&old.head)
+            && !self.review_conflicts.contains(&(c.pr, old.head.clone()))
+        {
+            last_finding = last_finding.max(earlier_finding);
+            for s in past.iter().filter(|s| s.head == old.head && s.seq > after) {
+                let key = s.reviewer.as_ref().ok_or("missing reviewer")?.key()?;
+                receipts.push(receipt(s, key, Carry::Merge));
+            }
+            receipts.sort_by_key(|r| r.seq);
+        }
+        let signed = !signers.is_empty();
+        let change = Change {
+            repo: Fact::Known(task.repo.clone()),
+            authors: Fact::Known(c.writers.iter().cloned().collect()),
+            contributors: Fact::Known(contributors.into_iter().collect()),
+            signers: Fact::Known(signers.into_iter().collect()),
+            class: Fact::Known(format!("{:?}", c.class.complexity).to_ascii_lowercase()),
+            risk: Fact::Known(format!("{:?}", c.class.risk).to_ascii_lowercase()),
+            last_finding: Fact::Known(last_finding),
+        };
+        let open_finding = last_finding
+            .is_some_and(|at| !receipts.iter().any(|r| r.seq > at && r.verdict == "clean"));
+        Ok(Checked {
+            change,
+            receipts,
+            signed,
+            objections,
+            open_finding,
+            evidence: evidence.max(signed_at),
+            conflict: conflict || self.review_conflicts.contains(&(c.pr, c.head.clone())),
+            past,
+            requests: &self.requests,
+        })
+    }
+}
+
+impl Checked<'_> {
+    pub fn last_finding(&self) -> Option<u64> {
+        match self.change.last_finding {
+            Fact::Known(at) => at,
+            _ => None,
+        }
+    }
+
+    pub fn latest(&self, seat: &Seat, head: &str, binding: &Binding) -> Option<u64> {
+        self.past
+            .iter()
+            .filter(|s| s.head == head && s.reviewer.as_ref() == Some(seat))
+            .filter_map(|s| s.request)
+            .filter(|q| self.requests.get(q).is_some_and(|r| &r.binding == binding))
+            .max()
+    }
+
+    pub fn stamp(&self, reviewer: &Seat, c: &Candidate, task: &Task) -> Value {
+        let mine = self
+            .past
+            .iter()
+            .filter(|s| s.reviewer.as_ref() == Some(reviewer) && s.head != c.head);
+        let heads: BTreeSet<_> = mine.clone().map(|s| &s.head).collect();
+        let Some(latest) = mine.max_by_key(|s| s.seq) else {
+            return json!({"round":1});
+        };
+        let mut findings: Vec<_> = self
+            .past
+            .iter()
+            .filter(|s| s.head == latest.head && s.verdict == "findings")
+            .collect();
+        findings.sort_by_key(|s| s.seq);
+        let findings: Vec<_> = findings
+            .iter()
+            .take(6) // note.review.v2 holds at most six.
+            .map(|s| {
+                json!({"seq":s.seq,"reviewer":s.reviewer,
+            "link":format!("{}#{}",task.repo,c.pr),"text":s.evidence})
+            })
+            .collect();
+        json!({"round":heads.len()+1,"earlier":latest.head,"earlier_scope":[latest.main,latest.base],"findings":findings})
+    }
+}

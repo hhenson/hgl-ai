@@ -279,44 +279,100 @@ fn sha(value: Option<&str>) -> &str {
     value.filter(|v| check_head(v).is_ok()).unwrap_or("missing")
 }
 
+/// What a cited clean run proves.
+#[derive(Default)]
+struct Confirmed {
+    /// The builder's protected verdict confirms the run.
+    verified: bool,
+    /// The required verdict names it covers for this landing.
+    covers: BTreeSet<String>,
+}
+
+/// The landing a citation is checked for.
+struct Landing<'a> {
+    pr: u64,
+    head: &'a str,
+    main: &'a str,
+    tree: &'a str,
+    /// The active recipe revision the whole check holds.
+    recipe: Option<u64>,
+    cut: &'a crate::gate::release::Cut,
+}
+
 /// A seat may write run summaries. Use the summary to find the builder's
 /// protected verdict and bind the pass, tree and build ID to that evidence.
 /// The job can originate on another PR or a projected base.
+///
+/// A pass covers a required verdict only under the recipe the check holds; one of an older
+/// recipe on this very `main` is evidence, no more. A pass on another base covers one only
+/// as the gate itself would reuse it: this pull request's ordinary verdict, with no failure
+/// of the tree (hgl-ai#2932). Where the recipe compares against the base, nothing else
+/// confirms such a run either.
 ///
 /// A release cut is gated on the nightly's steps (hgl-ai#2441): only a pass with the
 /// builder's release scope counts for one, and none where the change cannot be classified.
 async fn confirmed_verdicts(
     bus: &Bus,
+    trees: &crate::builds::LandingTrees,
     run: &Summary,
-    main: &str,
-    cut: &crate::gate::release::Cut,
-) -> Result<BTreeSet<String>> {
-    let mut confirmed = BTreeSet::new();
+    landing: &Landing<'_>,
+) -> Result<Confirmed> {
+    let mut confirmed = Confirmed::default();
     let (Some(pr), Some(head), Some(base), Some(recipe)) =
         (run.issue, &run.head, &run.base, run.recipe_rev)
     else {
         return Ok(confirmed);
     };
-    // A projected pass can cover another base only if neither the cited
-    // recipe nor the current gate compares against that base.
-    if base != main {
-        for revision in [None, Some(recipe)] {
-            let Some(stored) = store::recipe_get(bus, &run.repo, revision)
+    let alias = (run.platform == Platform::Macos).then_some("mac");
+    let names = || std::iter::once(run.platform.as_str()).chain(alias);
+    let projected = base != landing.main;
+    let mut compares = false;
+    let mut reusable = BTreeSet::new();
+    if projected {
+        let Some(active) = landing.recipe else {
+            return Ok(confirmed);
+        };
+        for revision in BTreeSet::from([active, recipe]) {
+            let Some(stored) = store::recipe_get(bus, &run.repo, Some(revision))
                 .await
                 .map_err(crate::store_err)?
             else {
                 return Ok(confirmed);
             };
-            if crate::builds::requires_base(&stored.recipe, Some(run.platform)) {
-                return Ok(confirmed);
-            }
-            if stored.revision == recipe {
-                break;
+            compares |= crate::builds::requires_base(&stored.recipe, Some(run.platform));
+        }
+        for name in names() {
+            let passes = Box::pin(crate::builds::projected_passes(
+                bus,
+                trees,
+                &run.repo,
+                landing.pr,
+                name,
+                landing.head,
+                landing.main,
+                active,
+                landing.tree,
+                landing.cut,
+            ))
+            .await?;
+            if passes.iter().any(|v| {
+                v.id.as_ref() == Some(&run.id)
+                    && v.builder.as_ref() == Some(&run.host)
+                    && v.is_for(head, base)
+            }) {
+                reusable.insert(name);
             }
         }
     }
-    let alias = (run.platform == Platform::Macos).then_some("mac");
-    for name in std::iter::once(run.platform.as_str()).chain(alias) {
+    for name in names() {
+        let covers = if projected {
+            reusable.contains(name)
+        } else {
+            landing.recipe == Some(recipe)
+        };
+        if compares && !covers {
+            continue;
+        }
         for key_for in [
             verdict_key,
             full_verdict_key,
@@ -332,9 +388,12 @@ async fn confirmed_verdicts(
                 && v.builder.as_ref() == Some(&run.host)
                 && v.recipe == Some(recipe)
                 && v.tree == run.tree
-                && release_pass(cut, &v)
+                && release_pass(landing.cut, &v)
             {
-                confirmed.insert(name.to_owned());
+                confirmed.verified = true;
+                if covers {
+                    confirmed.covers.insert(name.to_owned());
+                }
                 break;
             }
         }
@@ -518,15 +577,21 @@ pub async fn verify_landing(
     let rules = s.gate_rules(repo);
     let main = forge.main_head(repo).await?;
     let tree = landing_tree(forge, s, repo, pr, head, &main).await?;
-    let pinned = Some((main.as_str(), tree.as_str()));
+    let pinned = |recipe| Pinned {
+        main: &main,
+        tree: &tree,
+        recipe,
+    };
     let ids = BTreeSet::new();
-    let verify_none = || {
+    let verify_none = |recipe| {
+        let pinned = Some(pinned(recipe));
         Box::pin(verify_inner(
             forge, s, bus, repo, pr, head, &ids, None, false, None, pinned,
         ))
     };
     if rules.verdicts.is_empty() {
-        let verified = verify_none().await;
+        // No verdict and no citation: no recipe decides anything here.
+        let verified = verify_none(None).await;
         return finish(
             forge,
             bus,
@@ -551,7 +616,7 @@ pub async fn verify_landing(
     let held = Some(recipe);
     match exempt(forge, s, bus, repo, head, &main, &rules, recipe).await {
         Ok(true) => {
-            let mut verified = verify_none().await;
+            let mut verified = verify_none(recipe).await;
             if let Ok(v) = &mut verified {
                 v.builds
                     .push("gate not needed: every changed path matches verdicts_skip_paths".into());
@@ -592,7 +657,17 @@ pub async fn verify_landing(
     let trees = crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token());
     let mut reads = Vec::new();
     let verified = Box::pin(gated(
-        forge, s, bus, &trees, repo, pr, head, pinned, recipe, &rules, &mut reads,
+        forge,
+        s,
+        bus,
+        &trees,
+        repo,
+        pr,
+        head,
+        pinned(Some(recipe)),
+        recipe,
+        &rules,
+        &mut reads,
     ))
     .await;
     finish(
@@ -612,12 +687,12 @@ async fn gated(
     repo: &str,
     pr: u64,
     head: &str,
-    pinned: Option<(&str, &str)>,
+    pinned: Pinned<'_>,
     recipe: u64,
     rules: &crate::GateRules,
     reads: &mut Vec<GateRead>,
 ) -> Result<Verified> {
-    let main = pinned.map(|(main, _)| main).unwrap_or_default();
+    let main = pinned.main;
     *reads = gate_reads(bus, trees, repo, pr, head, main, recipe, &rules.verdicts).await?;
     // Coverage follows the gate's own binding of each required name to its pass, so a
     // platform alias read through a shared dispatch keeps its name.
@@ -650,7 +725,7 @@ async fn gated(
         Some(&ids),
         false,
         None,
-        pinned,
+        Some(pinned),
     ))
     .await?;
     // Another decision of the gate since the first read, or a selected pass it no longer
@@ -674,6 +749,18 @@ async fn recipe_revision(bus: &Bus, repo: &str) -> Result<Option<u64>> {
         .await
         .map_err(crate::store_err)?
         .map(|r| r.revision))
+}
+
+/// Refuse unless the hub's active recipe revision is still `held`, the revision a check
+/// read or its absence.
+async fn recipe_unmoved(bus: &Bus, repo: &str, held: Option<u64>) -> Result<()> {
+    if recipe_revision(bus, repo).await? == held {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "recipe changed from {} during verification",
+        held.map_or("none".into(), |r| format!("r{r}"))
+    )))
 }
 
 /// The landing check's end: `main` must still be the `main` it read and, where it held
@@ -704,14 +791,7 @@ async fn finish(
     };
     // Last, after every other read: a recipe activated at any point refuses.
     let verified = match (verified, held) {
-        (Ok(v), Some(recipe)) => match recipe_revision(bus, repo).await {
-            Ok(now) if now != recipe => Err(invalid(format!(
-                "recipe changed from {} during verification",
-                recipe.map_or("none".into(), |r| format!("r{r}"))
-            ))),
-            Ok(_) => Ok(v),
-            Err(e) => Err(e),
-        },
+        (Ok(v), Some(recipe)) => recipe_unmoved(bus, repo, recipe).await.map(|()| v),
         (other, _) => other,
     };
     let why = match verified {
@@ -788,6 +868,20 @@ async fn builds_of(bus: &Bus, repo: &str, pr: u64, head: &str) -> Result<Vec<Str
     Ok(found)
 }
 
+/// What [`verify_landing`] read once and holds for its whole check. It rechecks `main` and
+/// the recipe itself, in [`finish`].
+#[derive(Clone, Copy)]
+struct Pinned<'a> {
+    main: &'a str,
+    tree: &'a str,
+    recipe: Option<u64>,
+}
+
+/// Verify the citations `ids` for `head` on one `main`, tree and active recipe revision:
+/// those `pinned`, else the ones read here. That revision alone classifies a release cut,
+/// finds failures and decides what a pass covers, and must still be active at the end, so
+/// no two passes count under different recipes (hgl-ai#2932). Each pass that covers a
+/// verdict is confirmed again at the end: a failure of the tree recorded meanwhile vetoes it.
 #[allow(clippy::too_many_arguments)]
 async fn verify_inner(
     forge: &impl Forge,
@@ -800,37 +894,31 @@ async fn verify_inner(
     builds_ids: Option<&BTreeSet<String>>,
     builds_none: bool,
     gate_rules: Option<&crate::GateRules>,
-    pinned: Option<(&str, &str)>,
+    pinned: Option<Pinned<'_>>,
 ) -> Result<Verified> {
     check_head(head).map_err(|_| invalid("give a full 40-hex head"))?;
     if pr == 0 {
         return Err(invalid("give the PR number"));
     }
-    let (main, tree) = if let Some((main, tree)) = pinned {
-        (main.to_owned(), tree.to_owned())
+    let (main, tree, recipe) = if let Some(p) = pinned {
+        (p.main.to_owned(), p.tree.to_owned(), p.recipe)
     } else {
         let main = forge.main_head(repo).await?;
+        let recipe = recipe_revision(bus, repo).await?;
         if builds_none
             && let Some(rules) = gate_rules
-            && !exempt(forge, s, bus, repo, head, &main, rules, None).await?
+            && !exempt(forge, s, bus, repo, head, &main, rules, recipe).await?
         {
             return Err(invalid(format!(
                 "refused: {repo}#{pr} requires gate build verdicts on a `Builds:` line (`Builds: none` is accepted only when every changed path matches `verdicts_skip_paths`)"
             )));
         }
         let tree = landing_tree(forge, s, repo, pr, head, &main).await?;
-        (main, tree)
+        (main, tree, recipe)
     };
+    let trees = crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token());
     // The cut of the change that lands, read as the gate reads it (hgl-ai#2441).
-    let cut = crate::gate::release::cut_of(
-        bus,
-        &crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token()),
-        repo,
-        head,
-        &main,
-        None,
-    )
-    .await?;
+    let cut = crate::gate::release::cut_of(bus, &trees, repo, head, &main, recipe).await?;
     let mut keys = if ids.iter().any(|id| id.len() == 6) {
         bus.build_keys("run.").await?
     } else {
@@ -841,10 +929,14 @@ async fn verify_inner(
     let mut confirmed = BTreeSet::new();
     let mut foreground_needs_gate = None;
     let names = s.gate_rules(repo).verdicts;
-    let failed = if builds_none || names.is_empty() || ids.is_empty() {
-        Failures::new()
-    } else {
-        Box::pin(failures(bus, repo, pr, head, &main, &tree, &names)).await?
+    let failed = match recipe {
+        Some(recipe) if !(builds_none || names.is_empty() || ids.is_empty()) => {
+            Box::pin(failures(
+                bus, &trees, repo, pr, head, &main, &tree, recipe, &names,
+            ))
+            .await?
+        }
+        _ => Failures::new(),
     };
     // A protected replacement also proves its historical failed ID after
     // ordinary retention has trimmed the row. Still require its pass below.
@@ -860,6 +952,16 @@ async fn verify_inner(
             keys.push(key);
         }
     }
+    let landing = Landing {
+        pr,
+        head,
+        main: &main,
+        tree: &tree,
+        recipe,
+        cut: &cut,
+    };
+    // The runs whose passes cover verdicts, and which.
+    let mut covering = Vec::new();
     let mut history = Vec::new();
     let mut superseded = BTreeSet::new();
     for raw_id in ids {
@@ -921,14 +1023,12 @@ async fn verify_inner(
             if clean_pass && !verified {
                 // A comparison may be valid in its own scope. Only a verified
                 // replacement can supply coverage for a failed gate.
-                let verdicts = Box::pin(confirmed_verdicts(bus, run, &main, &cut)).await?;
-                verified = !verdicts.is_empty();
-                if on_builds {
-                    confirmed.extend(
-                        verdicts
-                            .into_iter()
-                            .filter(|name| !failed.contains_key(name)),
-                    );
+                let mut found = Box::pin(confirmed_verdicts(bus, &trees, run, &landing)).await?;
+                verified = found.verified;
+                found.covers.retain(|name| !failed.contains_key(name));
+                if on_builds && !found.covers.is_empty() {
+                    confirmed.extend(found.covers.iter().cloned());
+                    covering.push((run.clone(), found.covers));
                 }
             }
             if verified {
@@ -940,7 +1040,7 @@ async fn verify_inner(
                     && let Some(rules) = gate_rules
                 {
                     foreground_needs_gate =
-                        Some(!exempt(forge, s, bus, repo, head, &main, rules, None).await?);
+                        Some(!exempt(forge, s, bus, repo, head, &main, rules, recipe).await?);
                 }
                 let advice = if on_builds_line && foreground_needs_gate == Some(true) {
                     format!("Use `hgl-ai build gate {repo} {pr}` and cite the required gate builds")
@@ -988,7 +1088,7 @@ async fn verify_inner(
             .filter(|name| !confirmed.contains(name.as_str()))
             .map(String::as_str)
             .collect();
-        if !missing.is_empty() && !exempt(forge, s, bus, repo, head, &main, rules, None).await? {
+        if !missing.is_empty() && !exempt(forge, s, bus, repo, head, &main, rules, recipe).await? {
             let release = release_hint(&cut);
             return Err(invalid(format!(
                 "refused: {repo}#{pr} tree {tree} on main {main} missing gate verdict citations for: {}{release}",
@@ -1001,6 +1101,20 @@ async fn verify_inner(
         return Err(invalid(format!(
             "refused: main moved during build verification from {main}"
         )));
+    }
+    // The uncited check reads the gate again itself, and then the recipe.
+    if pinned.is_none() {
+        for (run, covers) in &covering {
+            let again = Box::pin(confirmed_verdicts(bus, &trees, run, &landing)).await?;
+            if !covers.is_subset(&again.covers) {
+                return Err(invalid(format!(
+                    "refused: {repo}#{pr} tree {tree} on main {main}: build {} no longer covers its gate verdict",
+                    run.id
+                )));
+            }
+        }
+        // Last, after every other read: a recipe activated at any point refuses.
+        recipe_unmoved(bus, repo, recipe).await?;
     }
     Ok(Verified { main, tree, builds })
 }

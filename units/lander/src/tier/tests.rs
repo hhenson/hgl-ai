@@ -1,4 +1,5 @@
 use super::*;
+use crate::risk::{Issues, Stay};
 use hgl_ai_kit::Place;
 use serde_json::json;
 
@@ -6,15 +7,15 @@ fn paths<const N: usize>(items: [&str; N]) -> BTreeSet<String> {
     items.into_iter().map(String::from).collect()
 }
 
-fn labels(task: &[String], pull: &[String]) -> facts::Labels {
-    let mut issue = facts::LabelHistory::default();
-    let mut pr = facts::LabelHistory::default();
-    issue.replace(task.to_vec());
-    pr.replace(pull.to_vec());
-    facts::Labels {
-        issue,
-        pr,
-        after: 0,
+fn labels(task: &[String], pull: &[String]) -> Labels {
+    let subject = |names: &[String]| LabelHistory {
+        current: names.to_vec(),
+        high: has_label(names, "risk-high"),
+    };
+    Labels {
+        issue: subject(task),
+        pr: subject(pull),
+        ..Default::default()
     }
 }
 
@@ -228,8 +229,8 @@ fn fixture() -> (Target<'static>, Vec<Message>) {
 #[test]
 fn only_complete_current_forge_facts_count() {
     let (target, events) = fixture();
-    let check = |events: &[Message]| facts::labels(target, events);
-    assert_eq!(check(&events).unwrap().pr.current, ["tier-2"]);
+    let check = |events: &[Message]| facts::seen(target, events);
+    assert_eq!(check(&events).unwrap().stay, Stay::Opened);
     for i in 0..4 {
         let mut absent = events.to_vec();
         absent.remove(i);
@@ -251,15 +252,12 @@ fn only_complete_current_forge_facts_count() {
     let mut stale = events.clone();
     stale[1].env.about.as_mut().unwrap().head = Some("b".repeat(40));
     assert!(check(&stale).is_err());
-    let mut bad = events.clone();
-    bad[0].env.sender = "tester".into();
-    assert!(check(&bad).is_err());
     let mut removed = events.to_vec();
     removed.push(decode(
         include_bytes!("../../../../contracts/forge/evt.forge.pr.v1.examples/ok/unlabelled.json"),
         5,
     ));
-    assert!(check(&removed).unwrap().pr.current.is_empty());
+    assert!(check(&removed).unwrap().high.is_empty());
 }
 
 fn next(events: &mut Vec<Message>, index: usize) -> &mut Message {
@@ -280,7 +278,7 @@ fn push(events: &mut Vec<Message>, head: &str, push: u64) {
 #[test]
 fn draft_and_binding_are_independent_current_observations() {
     let (t, mut events) = fixture();
-    let check = |events: &[Message]| facts::labels(t, events);
+    let check = |events: &[Message]| facts::seen(t, events);
     // An early read can precede the binding but cannot supply one.
     events[3].place.seq = 3;
     events[2].place.seq = 4;
@@ -341,35 +339,36 @@ fn returning_head_requires_a_fresh_pair_in_either_order() {
             let mut replay = events.clone();
             push(&mut replay, t.head, stale);
             next(&mut replay, 3);
-            assert!(facts::labels(t, &replay).is_err());
+            assert!(facts::seen(t, &replay).is_err());
         }
         if read_first {
             next(&mut events, 3);
         } else {
             push(&mut events, t.head, 72);
         }
-        assert!(facts::labels(t, &events).is_err());
+        assert!(facts::seen(t, &events).is_err());
         let mut replay = events[if read_first { 2 } else { 3 }].clone();
         replay.place.seq = 8;
         events.push(replay);
-        assert!(facts::labels(t, &events).is_err());
+        assert!(facts::seen(t, &events).is_err());
         if read_first {
             push(&mut events, t.head, 72);
         } else {
             next(&mut events, 3);
         }
-        assert!(facts::labels(t, &events).is_ok());
+        assert!(facts::seen(t, &events).is_ok());
     }
 }
 
 #[test]
-fn a_reopen_needs_a_new_push_read_and_labels_and_preserves_risk() {
+fn a_reopen_needs_a_new_push_and_read_and_preserves_risk() {
     let (t, mut events) = fixture();
-    let check = |events: &[Message]| facts::labels(t, events);
+    let check = |events: &[Message]| facts::seen(t, events);
+    let high = Issues::from([(t.repo.to_owned(), t.pr)]);
     push(&mut events, t.head, 71);
     next(&mut events, 3);
     next(&mut events, 1).body["names"] = json!(["risk-high"]);
-    assert!(check(&events).unwrap().pr.high);
+    assert_eq!(check(&events).unwrap().high, high);
     let close = next(&mut events, 3);
     close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-18T17:00:00Z"});
     let mut merged = events.clone();
@@ -407,12 +406,10 @@ fn a_reopen_needs_a_new_push_read_and_labels_and_preserves_risk() {
         if !read_first {
             next(&mut fresh, 3);
         }
-        assert!(check(&fresh).is_err());
         next(&mut fresh, 1);
         for _ in 0..2 {
-            let labels = check(&fresh).unwrap();
-            assert_eq!(labels.pr.current, ["tier-2"]);
-            assert!(labels.pr.high);
+            let seen = check(&fresh).unwrap();
+            assert_eq!((seen.stay, &seen.high), (Stay::Push(73), &high));
             fresh.reverse();
         }
     }
@@ -435,12 +432,20 @@ fn risk_high_survives_omission_push_redelivery_and_restart_per_subject() {
     let files = paths(["docs/a"]);
     for (issue_high, pr_high) in [(true, false), (false, true), (true, true)] {
         let (mut t, mut events) = fixture();
-        assert!(
-            !gate
-                .assess(&files, &facts::labels(t, &events).unwrap())
-                .unwrap()
-                .review_receipt
-        );
+        // As the document has them, with what the events showed.
+        let assess = |seen: &Seen, tier: &str| {
+            let mut labels = labels(&["risk:ordinary".into()], &[tier.into()]);
+            labels.issue.high = seen.high.contains(&(t.repo.into(), t.issue));
+            labels.pr.high = seen.high.contains(&(t.repo.into(), t.pr));
+            gate.assess(&files, &labels)
+        };
+        let first = facts::seen(t, &events).unwrap();
+        assert!(!assess(&first, "tier-2").unwrap().review_receipt);
+        let expected: Issues = [(issue_high, t.issue), (pr_high, t.pr)]
+            .into_iter()
+            .filter(|(high, _)| *high)
+            .map(|(_, n)| (t.repo.to_owned(), n))
+            .collect();
         for (index, high) in [(0, issue_high), (1, pr_high)] {
             if high {
                 let raised = next(&mut events, index);
@@ -455,10 +460,10 @@ fn risk_high_survives_omission_push_redelivery_and_restart_per_subject() {
             }
             next(&mut events, index);
         }
-        let raised = facts::labels(t, &events).unwrap();
-        assert_eq!((raised.issue.high, raised.pr.high), (issue_high, pr_high));
+        let raised = facts::seen(t, &events).unwrap();
+        assert_eq!(raised.high, expected);
         assert!(
-            gate.assess(&files, &raised)
+            assess(&raised, "tier-2")
                 .unwrap_err()
                 .to_string()
                 .contains("minimum 3")
@@ -472,14 +477,14 @@ fn risk_high_survives_omission_push_redelivery_and_restart_per_subject() {
         let mut lost = events.clone();
         lost.remove(4);
         assert!(
-            facts::labels(t, &lost)
+            facts::seen(t, &lost)
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("incomplete EVT history")
         );
-        let raised = facts::labels(t, &events).unwrap();
-        assert!(gate.assess(&files, &raised).is_err());
+        let raised = facts::seen(t, &events).unwrap();
+        assert!(assess(&raised, "tier-2").is_err());
         let last_label = events.len() - 2;
         next(&mut events, last_label).body["names"] = json!(["tier-3"]);
         let mut old = events[last_label].clone();
@@ -487,13 +492,10 @@ fn risk_high_survives_omission_push_redelivery_and_restart_per_subject() {
         events.push(old);
         // Restart from the retained stream in arbitrary delivery order.
         events.reverse();
-        let restored = facts::labels(t, &events).unwrap();
+        let restored = facts::seen(t, &events).unwrap();
+        assert_eq!(restored.high, expected);
         assert_eq!(
-            (restored.issue.high, restored.pr.high),
-            (issue_high, pr_high)
-        );
-        assert_eq!(
-            gate.assess(&files, &restored).unwrap(),
+            assess(&restored, "tier-3").unwrap(),
             Assessment {
                 tier: 3,
                 review_receipt: true,
@@ -551,8 +553,9 @@ mod visits {
         let mut replay = events.to_vec();
         replay.sort_by_key(|m| m.place.seq);
         for _ in 0..2 {
+            let now = labels(&["risk:ordinary".into()], &["tier-2".into()]);
             let decision =
-                facts::labels(t, &replay).and_then(|l| gate.assess(&paths(["src/a"]), &l));
+                facts::seen(t, &replay).and_then(|_| gate.assess(&paths(["src/a"]), &now));
             if eligible {
                 assert_eq!(
                     decision.unwrap(),
@@ -756,14 +759,15 @@ fn task_scope_checks_exact_files_and_directory_boundaries() {
 }
 
 #[test]
-fn question_label_defaults_and_replacements_apply_to_both_subjects() {
-    for task in [true, false] {
+fn question_label_defaults_and_replacements_apply_to_every_subject() {
+    for subject in 0..3 {
         let assess = |configured: Option<&str>, name: &str| {
             let mut names = labels(&["risk:ordinary".into()], &["tier-2".into()]);
-            let subject = if task {
-                &mut names.issue
-            } else {
-                &mut names.pr
+            names.closing.push(LabelHistory::default());
+            let subject = match subject {
+                0 => &mut names.issue,
+                1 => &mut names.pr,
+                _ => &mut names.closing[0],
             };
             subject.current.push(name.into());
             let mut value = json!({"tier3_paths":[]});

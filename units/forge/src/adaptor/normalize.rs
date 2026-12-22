@@ -306,11 +306,16 @@ fn comment_fact(action: &str, number: u64, value: &Value) -> Result<ForgeFact, S
     })
 }
 
+/// The revision that `pull-request-edited` states.
+pub(super) fn pull_revision(pull: &Value) -> Result<Revision, StatusCode> {
+    revision(pull, &[&pull["title"], &pull["body"], &pull["base"]["ref"]])
+}
+
 fn pull_fact(action: &str, pull: &Value) -> Result<ForgeFact, StatusCode> {
     Ok(match action {
         "opened" | "reopened" => ForgeFact::PullRequestOpened,
         "edited" => ForgeFact::PullRequestEdited {
-            revision: revision(pull, &[&pull["title"], &pull["body"], &pull["base"]["ref"]])?,
+            revision: pull_revision(pull)?,
         },
         "closed" => ForgeFact::PullRequestClosed {
             closed_at: date(&pull["closed_at"])?,

@@ -261,6 +261,36 @@ fn pinned_settings_and_late_overrides_are_checked_together() {
     }
 }
 
+#[test]
+fn secret_files_and_directories_masked_from_the_service_are_named_not_shown() {
+    let dir = OwnedDir::new("forge-masked").unwrap();
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let ini = INI
+        .replace(
+            "SECRET_KEY = a",
+            "SECRET_KEY_URI = file:/etc/private-marker",
+        )
+        .replace("/var/lib/forgejo/repos", "private-marker/repos");
+    write(&root.join("app.ini"), &ini);
+    for (extra, field) in [
+        ("", None),
+        (
+            "InaccessiblePaths=/etc/private-marker",
+            Some("[security] SECRET_KEY_URI"),
+        ),
+        (
+            "ReadOnlyPaths=/var/lib/forgejo/private-marker",
+            Some("[repository] ROOT"),
+        ),
+    ] {
+        let unit = format!("{}{extra}\n", hardened_unit());
+        write(&root.join("forge.service"), &unit);
+        let text = check(root, &ini, &unit, field.is_none());
+        assert!(field.is_none_or(|field| text.contains(field)), "{text}");
+    }
+}
+
 // Compare the same syntax with systemd's offline unit parser where installed.
 // Only the disposable unit search path is used. No unit is installed or run.
 #[cfg(target_os = "linux")]

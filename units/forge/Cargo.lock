@@ -553,6 +553,7 @@ dependencies = [
  "hgl-ai-kit",
  "hmac",
  "libc",
+ "regex",
  "reqwest",
  "rustls",
  "serde",

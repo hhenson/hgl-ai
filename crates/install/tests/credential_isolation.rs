@@ -12,9 +12,13 @@ fn hub_deploy_checks_a_private_copy_and_restores_the_whole_set() {
     let root = tempfile::tempdir().unwrap();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packaging/hub-deploy/rehearse.sh");
+    // The deploy scripts sync each file. On a private tmpfs that never waits
+    // for the disk (hgl-ai#3127). It goes with its mount namespace.
     let status = Command::new("podman")
         .current_dir(root.path())
-        .args(["unshare", "sh"])
+        .args(["unshare", "unshare", "--mount", "sh", "-ec"])
+        .arg(r#"mount -t tmpfs -o mode=0755 tmpfs .; cd "$PWD"; exec sh "$1""#)
+        .arg("sh")
         .arg(script)
         .status()
         .expect("Linux deploy rehearsal needs rootless Podman");

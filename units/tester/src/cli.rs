@@ -13,7 +13,7 @@ use hgl_ai_kit::{
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
-    way::{SKIP, UNSKIP},
+    way::{self, SKIP, UNSKIP},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -52,7 +52,7 @@ impl Command for Test {
             return Ok(Done::new(json!(ways), ways.join("\n")));
         }
         if cmd == "recipe" && args.len() == 1 {
-            let r = crate::Recipe::parse(&std::fs::read_to_string(&args[0])?)?;
+            let r = crate::Recipe::parse(&crate::recipe::read(args[0].as_ref())?)?;
             return display(serde_json::to_value(r)?);
         }
         if cmd == "health" {
@@ -77,7 +77,8 @@ impl Command for Test {
             match cmd.as_str() {
                 "serve" => {
                     ensure!(args.is_empty(), "unexpected arguments");
-                    let cfg: Settings = settings::load_from(&path, "tester")?;
+                    let mut cfg: Settings = settings::load_from(&path, "tester")?;
+                    cfg.host_file = Some(path);
                     serve(hub, cfg).await
                 }
                 _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
@@ -100,7 +101,7 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
     let served: Result<()> = async {
         worker.start(h.clone()).await?;
         let mut running = Tester::service(h.clone())
-            .boot(h.clock().now(), Some(&host))
+            .boot(way::boot().context("cannot read boot")?, Some(&host))
             .start(Tester::new(contracts, worker.clone()))
             .await?;
         tokio::select! {

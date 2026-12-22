@@ -55,6 +55,9 @@ pub struct Settings {
     pub remote: Option<Remote>,
     #[serde(default)]
     pub resources: crate::config::Builder,
+    // Its own reader refuses a bad `waits` table without the rest.
+    #[serde(skip)]
+    pub waits: crate::waits::Live,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +108,11 @@ pub struct Lane {
     connection: std::sync::Mutex<Option<Connection>>,
     pub arch: String,
     workspaces: std::sync::Mutex<BTreeMap<String, Workspace>>,
+    /// The builds that asked tree for a checkout and have not given it back. tree can
+    /// give one that the build then has no workspace for.
+    taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// One for each checkout that was given back: see [`Lane::free_at`].
+    releases: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
     admission: Option<Arc<driver::admission::Host>>,
 }
 
@@ -127,6 +135,22 @@ pub(crate) fn generated_checks(purpose: &str) -> impl Iterator<Item = &'static s
         .filter(move |check| !main || *check != "change")
 }
 
+/// A built-in check as a step. It has no limit of its own, so it asks for the default.
+fn check_step(check: &str, run: &str) -> Result<crate::recipe::Step> {
+    let step = json!({"name":format!("checks-{check}"),"run":run});
+    Ok(serde_json::from_value(step)?)
+}
+
+/// The built-in check that asks for the most memory, and the bytes.
+pub(crate) fn largest_check() -> (String, u64) {
+    let checks = generated_checks("change").map(|check| {
+        let step = check_step(check, "").expect("a built-in check is a step");
+        (step.memcap_bytes(), step.name)
+    });
+    let (bytes, name) = checks.max().expect("there are built-in checks");
+    (name, bytes)
+}
+
 pub(crate) fn reserved_check(step: &crate::recipe::Step) -> bool {
     step.name.starts_with("checks-")
 }
@@ -145,9 +169,7 @@ pub(crate) fn add_checks(
             String::new()
         };
         let run = format!("{checks} {check}{base}");
-        steps.push(serde_json::from_value(
-            json!({"name":format!("checks-{check}"),"run":run}),
-        )?);
+        steps.push(check_step(check, &run)?);
     }
     ensure!(
         !recipe.steps.iter().any(reserved_check),
@@ -281,6 +303,7 @@ impl Lane {
                 conn.clone(),
             )
             .with_cap(remote.cap.as_deref().context("missing remote cap")?)
+            .with_waits(cfg.waits.clone())
             .with_checks(remote.checks.as_deref().context("missing remote checks")?);
             let lane = if shell {
                 router.connect(&conn).await.map_err(anyhow::Error::msg)?;
@@ -302,25 +325,29 @@ impl Lane {
         } else {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
+                .with_waits(cfg.waits.clone())
                 .rust_default(cfg.rust_default.clone())
                 .programs(std::iter::once(cfg.checks.clone()).chain(cfg.sccache.clone()))
                 .require_seatbelt(cfg!(target_os = "macos"));
             let local = if shell { local } else { local.recorded()? };
             if cfg.resources.concurrency > 0 {
-                admission = Some(driver::admission::Host::native(
+                let pool = driver::admission::Host::native(
                     cfg!(target_os = "macos"),
                     #[cfg(target_os = "macos")]
                     crate::exec::record::Records::new(cfg.root.join("records")),
-                    cfg.resources.step_pool_gib.unwrap_or(u32::MAX),
                     &cfg.resources,
                     &cfg.root.join("ledger"),
                     &cfg.root.join("logs"),
-                )?);
+                )?;
+                tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
+                admission = Some(pool);
             }
             Arc::new(local)
         };
         let lane = Self {
             workspaces: Default::default(),
+            taking: Default::default(),
+            releases: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
             cfg,
@@ -342,20 +369,48 @@ impl Lane {
         crate::build::check_build_id(user)?;
         Ok(self.cfg.root.join("shell-users").join(user))
     }
-    pub fn reclaim_shells(&self) -> Result<()> {
+    /// The step pool, on a native lane that has one.
+    pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
+        self.admission.as_ref()
+    }
+    /// Free the checkouts whose user is no build and has ended: a shell, or a recipe
+    /// activation whose command would not end. With `main`, only the main checkout of that
+    /// repository: a build that needs it waits for no other.
+    pub fn reclaim_shells(&self, main: Option<&str>) -> Result<()> {
         let dir = self.cfg.root.join("shell-users");
         if !dir.exists() {
             return Ok(());
         }
+        let mut users = Vec::new();
         for item in fs::read_dir(dir)? {
-            let item = item?;
-            let user = item
+            let user = item?
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("bad shell user"))?;
+            users.push(user);
+        }
+        if let Some(repo) = main
+            && !users.is_empty()
+        {
+            let key = format!("{}={repo}", self.cfg.host);
+            let rows = self.tree("list", &[], None)?;
+            let rows = rows.as_array().context("invalid tree list")?;
+            users.retain(|user| {
+                rows.iter().any(|row| {
+                    row["host"] == self.cfg.host
+                        && row["key"] == key
+                        && row["user"]["kind"] == "build"
+                        && row["user"]["build"] == *user
+                })
+            });
+        }
+        for user in users {
             let path = self.shell_marker(&user)?;
-            if let Some(_held) = crate::lock::FileLock::try_lock_existing(&path)? {
-                self.free_owned(&user)?;
+            // Another sweep can have removed the file, and its user made it again.
+            if let Some(held) = crate::lock::FileLock::try_lock_existing(&path)?
+                && held.is_at(&path)
+                && self.free_owned(&user)?
+            {
                 fs::remove_file(path)?;
             }
         }
@@ -382,6 +437,7 @@ impl Lane {
     }
     // At task end another service can have removed the place already.
     pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
+        self.settle_place(place)?;
         let (exit, result) = self.tree_command("remove", &[place], None)?;
         if exit == Some(1) && result["code"] == "not-on-forge" {
             return Err(NotOnForge(field(&result, "error")?.into()).into());
@@ -399,7 +455,7 @@ impl Lane {
         ensure!(out.ok, "cannot verify checkout ({})", args[0]);
         Ok(out.stdout.trim_end().into())
     }
-    pub(crate) fn fetch_main(&self, src: &str, repo: &str) -> Result<()> {
+    pub(crate) fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<()> {
         ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         // A task, main and recipe activation all update the same ref. Include
         // shell processes and proxied builds without locking unrelated repos.
@@ -408,14 +464,55 @@ impl Lane {
             .root
             .join("tree-fetch")
             .join(format!("{repo}.lock"));
-        let _held = crate::lock::FileLock::lock(&lock)?;
-        self.exec
-            .fetch_main(src, repo)
-            .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
+        let fetched = crate::exec::ResourceWait::unbounded("the fetch of main", cancel)
+            .lock(&lock)
+            .map_err(anyhow::Error::msg)
+            .and_then(|_held| {
+                self.exec
+                    .fetch_main(src, repo, cancel)
+                    .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
+            });
+        ensure!(!cancel.is_cancelled(), "ended");
+        fetched
     }
-    pub fn free(&self, key: &str, id: &str) -> Result<()> {
-        let workspace = self.workspaces.lock().unwrap().remove(id);
-        let cleanup = workspace.map(|ws| self.exec.cleanup(&ws)).transpose();
+    /// Give the tree back. `false`: a command of this build may still write in it, so it
+    /// stays the build's. The caller tries again later.
+    pub fn free(&self, key: &str, id: &str) -> Result<bool> {
+        self.free_at(key, id, None)
+    }
+
+    // Without a workspace the build failed while it took the tree, or before a restart.
+    // If `dir` is not known either, a command in any checkout counts.
+    fn free_at(&self, key: &str, id: &str, dir: Option<String>) -> Result<bool> {
+        // One at a time from the cleanup to the release. Else a second call for the same
+        // build could still clean when the next build has the checkout.
+        let release = {
+            let mut releases = self.releases.lock().unwrap();
+            releases.entry(key.to_owned()).or_default().clone()
+        };
+        let _one = release.lock().unwrap_or_else(|e| e.into_inner());
+        let workspace = self.workspaces.lock().unwrap().get(id).cloned();
+        let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
+        let settled = || {
+            self.exec
+                .settle(dir.as_deref())
+                .inspect_err(|error| {
+                    tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
+                })
+                .is_ok()
+        };
+        if !settled() {
+            return Ok(false);
+        }
+        let cleanup = workspace
+            .as_ref()
+            .map(|ws| self.exec.cleanup(ws))
+            .transpose();
+        // The cleanup's own commands count too.
+        if !settled() {
+            return Ok(false);
+        }
+        self.workspaces.lock().unwrap().remove(id);
         let (exit, result) = self.tree_command(
             "free",
             &[],
@@ -424,7 +521,7 @@ impl Lane {
         // On replay another user may have taken the tree already.
         // Our build owes no further release in that case.
         if exit == Some(1) && result["code"] == "in-use" {
-            return Ok(());
+            return Ok(true);
         }
         if exit != Some(0) {
             bail!("{}", field(&result, "error")?);
@@ -434,25 +531,112 @@ impl Lane {
             "invalid tree free result"
         );
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
-        Ok(())
+        self.taking.lock().unwrap().remove(id);
+        Ok(true)
+    }
+
+    /// Whether build `id` asked for a checkout here and may still have it.
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        self.taking.lock().unwrap().contains(id)
+    }
+
+    /// The builds that have a checkout on this host, by tree's own list.
+    pub(crate) fn build_users(&self) -> Result<std::collections::BTreeSet<String>> {
+        let rows = self.tree("list", &[], None)?;
+        let users = rows.as_array().context("invalid tree list")?.iter();
+        Ok(users
+            .filter(|row| row["host"] == self.cfg.host && row["user"]["kind"] == "build")
+            .filter_map(|row| row["user"]["build"].as_str())
+            .filter(|id| crate::build::check_build_id(id).is_ok())
+            .map(str::to_owned)
+            .collect())
     }
 
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
-    pub fn free_owned(&self, id: &str) -> Result<()> {
+    pub fn free_owned(&self, id: &str) -> Result<bool> {
+        let mut freed = true;
         let rows = self.tree("list", &[], None)?;
         for row in rows.as_array().context("invalid tree list")? {
             if row["host"] == self.cfg.host
                 && row["user"]["kind"] == "build"
                 && row["user"]["build"] == id
             {
-                self.free(field(row, "key")?, id)?;
+                let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
+                freed &= self.free_at(field(row, "key")?, id, dir)?;
+            }
+        }
+        if freed {
+            self.taking.lock().unwrap().remove(id);
+        }
+        Ok(freed)
+    }
+
+    /// Have tree move the checkout `key`, unless a former command may still write there.
+    fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
+        if self.exec.unsettled() {
+            let mut others = Vec::new();
+            let mut listed = false;
+            for (row, dir) in self.checkouts()? {
+                if row == key {
+                    self.settle(&dir?)?;
+                    listed = true;
+                } else if let Ok(dir) = dir {
+                    others.push(dir);
+                }
+            }
+            if !listed {
+                // Only tree knows where a new checkout goes: to none of the other ones,
+                // and to no directory of this service (README). A command that may write
+                // anywhere else may write there.
+                let service = self.cfg.root.canonicalize()?;
+                if self.ssh.is_none() && !others.iter().any(|o| Path::new(o).starts_with(&service))
+                {
+                    others.push(service.to_str().context("invalid root")?.into());
+                }
+                self.exec
+                    .settle_outside(&others)
+                    .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))?;
+            }
+        }
+        self.tree(cmd, &[], Some(request))
+    }
+
+    /// The key and directory of each checkout that tree lists for this host.
+    fn checkouts(&self) -> Result<Vec<(String, Result<String>)>> {
+        let rows = self.tree("list", &[], None)?;
+        let mut found = Vec::new();
+        for row in rows.as_array().context("invalid tree list")? {
+            if row["host"] == self.cfg.host {
+                let dir = self.checkout_dir(&json!({"dir":row["path"]}));
+                found.push((field(row, "key")?.to_owned(), dir));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Before tree removes the checkouts of `place`.
+    pub(crate) fn settle_place(&self, place: &str) -> Result<()> {
+        if self.exec.unsettled() {
+            for (key, dir) in self.checkouts()? {
+                if key
+                    .strip_prefix(place)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                {
+                    self.settle(&dir?)?;
+                }
             }
         }
         Ok(())
     }
 
-    pub fn take(&self, record: &Value) -> Result<(Workspace, String)> {
+    fn settle(&self, dir: &str) -> Result<()> {
+        self.exec
+            .settle(Some(dir))
+            .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))
+    }
+
+    pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -460,11 +644,12 @@ impl Lane {
         let main = matches!(field(record, "purpose")?, "artifact" | "release");
         let mut expected = format!("{}={repo}", self.cfg.host);
         let mut base_sha = None;
+        self.taking.lock().unwrap().insert(id.into());
         let result = if main {
-            self.tree(
+            self.change_tree(
                 "make",
-                &[],
-                Some(json!({"user":user,"kind":"main","repo":repo,"at":head})),
+                &expected,
+                json!({"user":user,"kind":"main","repo":repo,"at":head}),
             )?
         } else {
             let issue = task_issue(record).context("no task")?;
@@ -476,10 +661,10 @@ impl Lane {
                     .context("wrong task tree")?;
                 ensure!(matches!(purpose, "test" | "debug"), "invalid role tree");
                 expected = key.to_owned();
-                self.tree(
+                self.change_tree(
                     "copy",
-                    &[],
-                    Some(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"purpose":purpose,"at":head}),
                 )?
             } else if record["purpose"] == "custom"
                 && record["asked"]["request"]["env"]["about"]["head"]
@@ -487,10 +672,10 @@ impl Lane {
                     .is_some_and(|p| p != head)
             {
                 expected.push_str("=test");
-                self.tree(
+                self.change_tree(
                     "copy",
-                    &[],
-                    Some(json!({"task":task,"user":user,"purpose":"test","at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"purpose":"test","at":head}),
                 )?
             } else if let Some(base) = record["base"].as_str() {
                 crate::check_head(base)?;
@@ -510,26 +695,32 @@ impl Lane {
                     });
                 if worked {
                     expected.push_str("=gate");
-                    self.tree(
+                    self.change_tree(
                         "copy",
-                        &[],
-                        Some(json!({"task":task,"user":user,"purpose":"gate","merge":merge})),
+                        &expected,
+                        json!({"task":task,"user":user,"purpose":"gate","merge":merge}),
                     )?
                 } else {
-                    self.tree("make",&[],Some(json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge})))?
+                    self.change_tree(
+                        "make",
+                        &expected,
+                        json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge}),
+                    )?
                 }
             } else {
-                self.tree(
+                self.change_tree(
                     "make",
-                    &[],
-                    Some(json!({"task":task,"user":user,"at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"at":head}),
                 )?
             }
         };
         ensure!(result["key"] == expected, "tree gave another checkout");
         let dir = self.checkout_dir(&result)?;
+        // tree has named the place of a new checkout only now.
+        self.settle(&dir)?;
         let src = format!("{dir}/src");
-        self.fetch_main(&src, repo)?;
+        self.fetch_main(&src, repo, cancel)?;
         if main {
             self.git(&src, &["merge-base", "--is-ancestor", head, "origin/main"])?;
             ensure!(
@@ -636,14 +827,14 @@ impl Lane {
         );
         Ok(recipe)
     }
-    pub fn prepare(&self, record: &Value, packed: Value) -> Result<Prepared> {
+    pub fn prepare(&self, record: &Value, packed: Value, cancel: &Cancel) -> Result<Prepared> {
         let b = request::asked_body(&record["asked"]);
         let head = field(record, "head")?;
         let unit = field(record, "unit")?;
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let purpose = field(record, "purpose")?;
-        let (ws, tree_key) = self.take(record)?;
+        let (ws, tree_key) = self.take(record, cancel)?;
         let dir = format!("units/{unit}");
         let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
         let mut meta = Meta {
@@ -965,21 +1156,29 @@ impl Lane {
     }
     pub fn refresh_recipe(&self, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
+        // No build has this id. The marker keeps it until the checkout is free, also over
+        // a restart.
         let id = crate::build::new_build_id();
+        let marker = self.shell_marker(&id)?;
+        let _held = crate::lock::FileLock::lock_file(&marker)?;
         let build = (|| -> Result<()> {
-            let result = self.tree(
+            let result = self.change_tree(
                 "make",
-                &[],
-                Some(json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"})),
+                &format!("{}=hgl-ai", self.cfg.host),
+                json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"}),
             )?;
-            let src = &format!("{}/src", self.checkout_dir(&result)?);
-            self.fetch_main(src, "hgl-ai")?;
+            let dir = self.checkout_dir(&result)?;
+            self.settle(&dir)?;
+            let src = &format!("{dir}/src");
+            self.fetch_main(src, "hgl-ai", &Cancel::default())?;
             let head = self.git(src, &["rev-parse", "origin/main"])?;
             crate::check_head(&head)?;
             self.landed_recipe(src, unit, &head, true)?;
             Ok(())
         })();
-        self.free_owned(&id)?;
+        if self.free_owned(&id)? {
+            fs::remove_file(marker)?;
+        }
         build
     }
     fn landed_recipe(&self, src: &str, unit: &str, rev: &str, refresh: bool) -> Result<Recipe> {

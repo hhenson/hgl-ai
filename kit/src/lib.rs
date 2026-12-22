@@ -3,6 +3,10 @@
 //!
 //! It holds no message type but the envelope, the override and a message set aside.
 
+// `testing/data.rs` is of this crate's tests and of the test programs.
+#[cfg(test)]
+extern crate self as hgl_ai_kit;
+
 pub mod adaptor;
 pub mod clock;
 pub mod command;
@@ -16,9 +20,9 @@ pub mod way;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
 pub use hub::{
-    About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, Hub, HubError,
-    Malformed, Message, NoteInbox, Place, Revision, Revisions, Seat, SeatKind, SendReceipt,
-    key_token, read_key_token,
+    About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, EventStep, Hub,
+    HubError, Malformed, Message, NoteInbox, Place, Revision, Revisions, Seat, SeatKind,
+    SendReceipt, StreamState, key_token, read_key_token,
 };
 pub use lease::{
     Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,

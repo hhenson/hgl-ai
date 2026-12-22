@@ -12,6 +12,8 @@ Webhook, Ready and review thread slices of #2392. Copied from v2 at
 - `forgejo.rs` code comments, line conversations and review threads,
   `crates/gh/src/gate.rs` unresolved counts and their cases from
   `crates/gh/src/forge/tests/forgejo.rs` and `gate.rs`
+- `forgejo.rs` closing references, `tier_issue`, `issue_labels` and
+  `label_history`, and the owner rule of `crates/gh/src/tier.rs`
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
@@ -196,6 +198,80 @@ and later pushes can revisit earlier SHAs normally.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 
+## Risk evidence
+
+The adaptor keeps `doc.forge.risk.<repo>.<pr>` for each open PR
+(`contracts/forge/doc.forge.risk.v1`). It writes `refreshing`, reads the
+forge, and commits `read` at that revision. These begin an attempt: an
+event of the PR, its comments or its reviews; a changed inline comment;
+an event of an issue that the document names; a new binding; a request;
+an explicit `read`; and the start. Before the first request is served, the
+start marks every open PR and every retained document `refreshing`. The
+binding of a PR that is not open and has no document begins nothing.
+
+Before such an event is published, each document it concerns gets a new
+`refreshing`. If the hub does not take that write, the event is not
+published and the delivery fails. No result is committed until the event
+and its cursor are saved, also on recovery. A binding is held in the same
+way from before it is saved.
+
+`through` is the tail of EVT, asked of the hub before the first read of
+the forge in each attempt.
+
+The PR is read again at the end. If its head, latest push, base branch or
+commit, revision, labels or state moved, nothing is committed and the
+attempt begins again. The visit is `unknown` if the published cursor and
+the forge's own records do not agree on it. A fork PR's visit is unknown
+too. Only the forge's `closed` closes a PR. One that is not found, or that
+names another base repository, is not readable.
+
+A subject is one issue by its full repository name in lower case. The
+issue of the verified binding is the task. Closing issues are those whose
+timeline records this PR as closing them. A candidate that the forge
+answers with 404 is a mention. A comment with no `body` field makes the
+set unknown. `owner` is true only for the login and the verified account
+ID of the configured repository's owner, on every subject.
+
+The label history is `unknown`, never empty, if a page or a record of it
+is missing, if the labels changed during the read, or if it does not
+account for a label seen before. `seen` keeps each such label across
+partial reads, discarded attempts and restarts:
+
+- Every read that shows a label counts, also of the issue or PR itself,
+  and so does a webhook. An event that shows a label is published only
+  after the documents that name the issue have its row.
+- `from` is one more than `last`, the greatest ID in a timeline whose read
+  began after the label was seen. A removal before `from` clears nothing.
+  If a label is removed between the sighting and that read, the history
+  stays unknown until the label is added and removed again on the forge.
+- `names` are the references that led to the subject. If one leads
+  elsewhere later, the row follows it, also after the reference was out of
+  the set.
+- Labels are compared ignoring ASCII case only.
+
+An incomplete result keeps the last complete one in `kept`. It is not
+repeated by itself: the next event, request or start reads again. If the
+PR or the hub cannot be read, the document stays `refreshing` and the
+attempt is made again after `retry_s`. A result that leaves less than
+16 KiB below the kit's document limit is not committed. The document stays
+`refreshing` with the previous result, and those who asked are refused. A
+row of `seen` that does not fit is left out. `whole` is then false, and
+`seen.from` is the greatest `from` left out.
+
+`req.forge.refresh-risk` asks for a fresh attempt. It publishes no event.
+Answers are kept in `doc.forge.refreshed.*`. The document is deleted once
+the PR is closed and the task's issue is closed or no task is bound.
+
+```toml
+[forge.risk]
+references = 64  # the most issues a PR's texts may name
+retry_s = 30     # the wait after a read that failed
+```
+
+Both are read from the host file again at each attempt. A bad value
+changes nothing: the last good ones stay in force. The health check `risk`
+shows them, with what is wrong and the first PR without evidence.
+
 ## Receiver
 
 `hgl-ai-forge receive` is the forge's side of a landing (#2962). Git runs it as
@@ -204,9 +280,11 @@ writes nothing there but its own reports.
 The lander's push stays an ordinary `git push --atomic` of `main` and
 `refs/lander/mark`, so branch protection and writer rights are unchanged.
 
-The new mark commit states the attempt: the receiver's identity and, for a
-landing, the PR, base, head and visit. A landing by the rules adds the evidence:
-forge facts, hub places and the settings digest. An override omits the evidence.
+The new mark commit states the attempt (`landing-attempt.v1`): the receiver's
+identity and, for a landing, the PR, base, head and visit. A landing by the rules
+adds the evidence: forge facts, hub places and the settings digest. An override has
+none. Rules without evidence, an override with it and a version that the receiver
+does not know are refused. A field that it does not know is ignored.
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves the PR's
 real source repository and branch from it, and prepares a second Git transaction
@@ -264,12 +342,17 @@ comes first and refuses both refs, or follows both.
   it waits for. After `renew` no older attempt moves a ref. Run it where the
   forge's own process numbers are visible, not from outside its container.
 - **Mark:** only the lander can move it, always forward from the last one.
-- **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
-  the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its
-  `hgl-receiver` line gives the identity, head, visit and facts. Git's history
-  counts in seconds, so the answer waits until the second of the branch's newest
-  move is over. If the branch still moves after `check_limit`, or its newest move
-  is later than the clock, there is no answer and the reason says so.
+- **Question** (`receiver-question.v1`): the lander pushes any object to
+  `refs/lander/probe/<new id>` with the options `hgl-pr=N` and `hgl-issues=N,N`.
+  The push is always refused. Its `hgl-receiver` line (`receiver-answer.v1`) gives
+  the identity, head, visit and facts. Git's history counts in seconds, so the
+  answer waits until the second of the branch's newest move is over. If the branch
+  still moves after `check_limit`, or its newest move is later than the clock, there
+  is no answer and the reason says so.
+- **Refusal:** a refused push that moves the mark gets an `hgl-refused` line
+  (`receiver-refusal.v1`) with the attempt's nonce and the reason and, if the hub
+  has gone past a bound place, that place. Without readable settings, or if someone
+  other than the lander pushes, the attempt is not read and the line has no nonce.
 
 Set-up for repository ID `N`, as the forge's user. `STATE` is a private (0700)
 directory outside the repositories.
@@ -331,8 +414,9 @@ the operator has to look at the log or the stream.
 The file is read once for each hook that Git runs. A bad one keeps the last good
 settings, and `show` prints those in force. With neither, only pushes to the mark
 and to the branch in `STATE/receiver.main` are refused. `init` and each new good
-file write that name. If it is gone too, every push to a branch is refused. The reason for a refusal reaches the lander from `pre-receive`. If a
-change comes after that check, only the forge's log has the reason.
+file write that name. If it is gone too, every push to a branch is refused.
+The reason for a refusal reaches the lander from `pre-receive`. If a change comes
+after that check, it is certain only in the forge's log.
 
 Limits:
 - The hub has no `receiver` identity yet. Its contract file is a change of its

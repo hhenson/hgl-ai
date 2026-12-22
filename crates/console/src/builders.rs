@@ -686,6 +686,7 @@ mod tests {
             head: Some("abcdef1234567890abcdef1234567890abcdef12".into()),
             base: None,
             base_sha: None,
+            base_tree: None,
             dirty: false,
             host: "linux192".into(),
             platform: Platform::Linux,
