@@ -193,20 +193,34 @@ async fn bound(bridge: &NatsHub, binds: &mut Deliveries) -> Result<(Seat, String
     Ok((seat, login, model))
 }
 
-async fn noted(bridge: &NatsHub, seat: &Seat, kind: &str) -> Result<()> {
+/// Take the seat's next note, of this kind, and give its place.
+async fn noted(bridge: &NatsHub, seat: &Seat, kind: &str) -> Result<u64> {
     let durable = seat.key().map_err(anyhow::Error::msg)?.replace('.', "-");
     let mut notes = bridge.note_inbox(&durable, seat).await?.deliveries;
     let d = notes.next().await.context("no note")??;
-    assert_eq!(d.message.as_ref().ok().context("a note")?.env.kind, kind);
+    let note = d.message.as_ref().ok().context("a note")?;
+    assert_eq!(note.env.kind, kind);
+    let seq = note.place.seq;
     d.ack().await?;
-    Ok(())
+    Ok(seq)
 }
 
-/// Play the forge and the bridge from a ready issue to the request for its
-/// review, close it, and give the logins of the author and the reviewer.
+/// Wait until the lander's queue lists an ask for this pull request.
+async fn asked(operator: &NatsHub, pr: u64) -> Result<serde_json::Value> {
+    let mut queue = operator.doc_watch("doc.lander.queue.demo").await?;
+    loop {
+        let doc = queue.next().await.context("no queue")??;
+        let mut asks = doc.value["asks"].as_array().into_iter().flatten();
+        if let Some(ask) = asks.find(|a| a["pr"] == pr) {
+            return Ok(ask.clone());
+        }
+    }
+}
+
+/// Play the forge and the bridge from a ready issue through its clean review to
+/// the lander's ask, close it, and give the logins of the author and the reviewer.
 async fn first_review(
-    forge: &NatsHub,
-    bridge: &NatsHub,
+    [forge, bridge, operator]: [&NatsHub; 3],
     binds: &mut Deliveries,
     issue: u64,
 ) -> Result<[String; 2]> {
@@ -236,12 +250,16 @@ async fn first_review(
         head: Some(head.clone()),
         ..task.clone()
     };
-    let families = [("model-a", "claude"), ("model-c", "gpt")];
-    let family = families.iter().find(|(m, _)| *m == model);
+    let family = |model: &str| match model {
+        "model-a" | "model-b" => Ok("claude"),
+        "model-c" => Ok("gpt"),
+        "model-d" => Ok("gemini"),
+        _ => anyhow::bail!("no family for {model}"),
+    };
     let mut turn = of("bridge/evt.bridge.turn.v2.examples/ok/ended")?;
     turn["id"] = json!(format!("20261219T083000Z-one-impl-demo-{issue}-1-1"));
     turn["host"] = json!("one");
-    turn["family"] = json!(family.context("the author's model")?.1);
+    turn["family"] = json!(family(&model)?);
     turn["model"] = json!(model);
     turn["account"] = json!(login);
     turn["seat"] = json!(author);
@@ -259,9 +277,22 @@ async fn first_review(
         .from_parts(author, "implementor")
         .binding(&login, &model);
     bridge.publish(ready.about(change.clone())).await?;
-    let (reviewer, second, _) = bound(bridge, binds).await?;
-    noted(bridge, &reviewer, "note.review").await?;
-    // Other rules would move a review that is still open.
+    let (reviewer, second, model) = bound(bridge, binds).await?;
+    let request = noted(bridge, &reviewer, "note.review").await?;
+    let main = "b".repeat(40);
+    let receipt = json!({
+        "repo": "demo", "pr": issue + 100, "head": head, "main": main, "reviewer": reviewer,
+        "family": family(&model)?, "model": model, "verdict": "clean", "evidence": "Read whole.",
+        "receipt_checkout": {"request": request, "base": "main", "main": main},
+    });
+    let receipt = Draft::new("evt.roles.receipt", receipt)
+        .v(2)
+        .from_parts(reviewer.clone(), "reviewer")
+        .binding(&second, &model);
+    bridge.publish(receipt.about(change.clone())).await?;
+    let ask = asked(operator, issue + 100).await?;
+    assert_eq!((&ask["issue"], &ask["head"]), (&json!(issue), &json!(head)));
+    // Other rules would review a change that is still open again.
     let shut = json!({"kind": "pull-request-closed", "closed_at": "2026-12-20T09:00:00Z"});
     let shut = Draft::new("evt.forge.pr", shut).about(change);
     forge.publish(shut).await?;
@@ -445,6 +476,14 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     ] {
         front(words)?;
     }
+    // Not through the front, which passes its group word on.
+    let lander =
+        f.p.home
+            .join(".local/bin/v3/units/lander/bin/hgl-ai-lander");
+    assert_eq!(
+        command(lander.clone(), &["pending"])?,
+        "No open Land asks.\n"
+    );
     // The runbook's rules, first and later, once the bridge has reported their
     // logins.
     let key = f.base.join("nats/credentials/bridge.one.cred");
@@ -536,16 +575,14 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         let on = family.context("writer-family")?.detail.starts_with("on: ");
         assert_eq!(on, issue == 12);
         // Each finds its author, and then its reviewer, on the login meant.
-        let first = first_review(&adaptor, &bridge, &mut binds, issue);
+        let hubs = [&adaptor, &bridge, &operator];
+        let first = first_review(hubs, &mut binds, issue);
         let got = tokio::time::timeout(guard, first).await??;
         assert_eq!(got, [author, reviewer]);
+        let pending = command(lander.clone(), &["pending", "demo"])?;
+        let line = format!("demo#{} at {issue:040x} ", issue + 100);
+        assert!(pending.contains(&line), "{pending}");
     }
-
-    // Not through the front, which passes its group word on.
-    let lander =
-        f.p.home
-            .join(".local/bin/v3/units/lander/bin/hgl-ai-lander");
-    assert_eq!(command(lander, &["pending"])?, "No open Land asks.\n");
 
     // The first task's row comes after the first stage.
     let row = "[[program.forge.settings.ready]]\nrepo='demo'\nissue=1\nbranch='tasks/demo-1'\n\
