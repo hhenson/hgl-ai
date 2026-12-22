@@ -18,6 +18,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/admission.rs"]
+mod admission;
 #[path = "roll/attempts.rs"]
 mod attempts;
 #[path = "roll/evidence.rs"]
@@ -65,6 +67,7 @@ fn example(file: &str) -> Value {
 }
 
 struct Fleet {
+    memory: Option<MemoryHub>,
     clients: std::collections::BTreeMap<String, Arc<dyn Hub>>,
     opts: Options,
     schemas: Schemas,
@@ -98,6 +101,7 @@ impl Fleet {
             file: Some(file),
         };
         Self {
+            memory: None,
             clients: clients
                 .into_iter()
                 .map(|h| (h.identity().to_string(), h))
@@ -630,13 +634,14 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     hub.only("req.deploy.override", &["operator"]);
     hub.only("req.builder.override", &["operator"]);
     hub.only("req.tester.override", &["operator"]);
-    let f = Fleet::new(
+    let mut f = Fleet::new(
         IDS.iter()
             .chain(["operator"].iter())
             .map(|name| Arc::new(hub.connect(name)) as Arc<dyn Hub>)
             .collect(),
         key.public_key(),
     );
+    f.memory = Some(hub);
     let opts = Options {
         contracts: f.opts.contracts.clone(),
         repo: f.opts.repo.clone(),

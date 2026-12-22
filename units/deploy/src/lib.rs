@@ -14,7 +14,7 @@ pub mod slots;
 pub mod upgrade;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::testing::player::Contracts;
-use hgl_ai_kit::{Answer, Draft, Hub, Message, Reply, Revision, clock::utc_stamp};
+use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
 pub use requests::Requests;
@@ -57,6 +57,10 @@ async fn put(h: &dyn Hub, key: &str, value: Value, revision: Revision) -> Result
     } else {
         h.doc_update(key, value, revision).await?
     })
+}
+
+fn conflict(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(HubError::Conflict { .. }))
 }
 
 async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {

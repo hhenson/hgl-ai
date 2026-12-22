@@ -56,6 +56,17 @@ impl Options {
     }
 }
 
+// A lost revision means that another writer got further. Admit the request
+// again on its plan. The request ID there shows whether it was taken.
+async fn admitted<T, F: Future<Output = Result<T>>>(admit: impl Fn() -> F) -> Result<T> {
+    loop {
+        match admit().await {
+            Err(e) if conflict(&e) => {}
+            result => return result,
+        }
+    }
+}
+
 pub struct Deploy {
     pub schemas: Arc<Schemas>,
     pub options: Options,
@@ -993,13 +1004,13 @@ impl Unit for Deploy {
         }
     }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
-        match self.order(ctx.hub.as_ref(), m).await {
+        match admitted(|| self.order(ctx.hub.as_ref(), m)).await {
             Ok(()) => Reply::accepted(),
             Err(e) => Reply::refused(e.to_string()),
         }
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
-        let result: Result<_> = async {
+        let result: Result<_> = admitted(|| async {
             ensure!(
                 ov.way == "roll" && m.env.sender == "operator",
                 "unknown way"
@@ -1107,7 +1118,7 @@ impl Unit for Deploy {
                 set_aside: skipped,
                 ..Changed::default()
             })
-        }
+        })
         .await;
         match result {
             Ok(c) => WayOutcome::Done(c),
