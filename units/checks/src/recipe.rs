@@ -806,6 +806,10 @@ impl Recipe {
             {
                 return Err(at("on must be nonempty"));
             }
+            // An empty list names no system, so the step would never run.
+            if s.platforms.as_ref().is_some_and(Vec::is_empty) {
+                return Err(at("platforms must be nonempty"));
+            }
             if s.arch.as_ref().is_some_and(Vec::is_empty) {
                 return Err(at("arch must be nonempty"));
             }
@@ -1282,10 +1286,17 @@ on = ["main", "release"]
         let roundtrip: Recipe = toml::from_str(&toml::to_string(&r).unwrap()).unwrap();
         assert_eq!(roundtrip, r);
 
-        let empty = Recipe::parse("repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\non = []\n")
+        for list in ["on", "platforms", "arch"] {
+            let empty = Recipe::parse(&format!(
+                "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\n{list} = []\n"
+            ))
             .unwrap_err()
             .to_string();
-        assert!(empty.contains("on must be nonempty"), "{empty}");
+            assert!(
+                empty.contains(&format!("{list} must be nonempty")),
+                "{empty}"
+            );
+        }
 
         let bogus =
             Recipe::parse("repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\non = [\"pr\"]\n")

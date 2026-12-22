@@ -303,13 +303,24 @@ fn node(
             }
         }
     }
-    for name in new_props.keys().filter(|n| !old_props.contains_key(*n)) {
-        out.added.push(join(&join(at, "properties"), name));
-    }
     // An item, or a value of a map, has no other words only where no peer and no choice
     // speaks of this instance.
     let alone = !children_shared && peers.is_some_and(<[_]>::is_empty);
     let inner: Option<&[&Value]> = alone.then_some(&[]);
+    for (name, now) in new_props
+        .iter()
+        .filter(|(n, _)| !old_props.contains_key(*n))
+    {
+        let here = join(&join(at, "properties"), name);
+        // A map took any name with a value of its own schema: a name that is declared now
+        // takes no less. What it adds needs an example by its own name alone.
+        if let Some(was) = old.get("additionalProperties") {
+            let mut value = Comparison::default();
+            node(was, now, &here, children_shared, inner, &mut value);
+            out.refused.append(&mut value.refused);
+        }
+        out.added.push(here);
+    }
     match (old.get("items"), new.get("items")) {
         (Some(o), Some(n)) => node(o, n, &join(at, "items"), children_shared, inner, out),
         (None, Some(_)) => stricter(out, at, "items", "items is new".into()),
@@ -1199,6 +1210,31 @@ mod tests {
         let found = compare(&old, &new);
         assert!(found.refused.is_empty(), "{found:?}");
         assert_eq!(found.added, ["properties.a.properties.x", "properties.b"]);
+    }
+
+    #[test]
+    fn a_property_of_a_map_takes_what_the_map_took() {
+        let map = json!({"type": "object", "additionalProperties": {"type": "string"}});
+        for (value, refused) in [
+            (json!({"type": "integer"}), vec!["properties.n.type"]),
+            (
+                json!({"type": "string", "maxLength": 3}),
+                vec!["properties.n.maxLength"],
+            ),
+            (json!({"type": "string", "description": "n"}), vec![]),
+        ] {
+            let found = compare(&map, &with(map.clone(), "properties", json!({"n": value})));
+            let at: Vec<&str> = found.refused.iter().map(|c| c.at.as_str()).collect();
+            assert_eq!(at, refused, "{value}");
+            assert!(found.refused.iter().all(|c| c.kind == Kind::Stricter));
+            assert_eq!(found.added, ["properties.n"], "{value}");
+        }
+        // The name alone is added, not what it holds.
+        let map = with(map, "additionalProperties", props(json!({"a": {}})));
+        let n = json!({"n": props(json!({"a": {}, "b": {}}))});
+        let found = compare(&map, &with(map.clone(), "properties", n));
+        assert_eq!(found.added, ["properties.n"]);
+        assert!(found.refused.is_empty(), "{found:?}");
     }
 
     #[test]

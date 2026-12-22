@@ -233,6 +233,24 @@ fn boundary(b: Option<u8>, set: &str) -> bool {
         || (set.contains("0-9") && b.is_ascii_digit()))
 }
 
+/// Whether the path at `start` follows a one-letter option (`-L/…`) or a string escape
+/// (`\n/…`): the letter before it is then no part of a relative path.
+fn after_option_or_escape(text: &[u8], start: usize) -> bool {
+    let before = &text[..start];
+    if !text[start..].starts_with(b"/") {
+        return false;
+    }
+    match before {
+        [head @ .., b'-', letter] if letter.is_ascii_alphabetic() => {
+            let last = head.last().copied();
+            last != Some(b'/') && boundary(last, "a-z0-9_.-")
+        }
+        // `normalize` has halved each pair of backslashes, so they are not counted.
+        [.., b'\\', b'n' | b't' | b'r'] => true,
+        _ => false,
+    }
+}
+
 struct Finder<'a> {
     protocol: &'a BTreeSet<String>,
     text: &'a str,
@@ -248,7 +266,8 @@ impl Finder<'_> {
         while let Some(caps) = regex.captures_at(self.text, pos) {
             let matched = caps.get(0).unwrap();
             let bytes = self.text.as_bytes();
-            if !boundary(matched.start().checked_sub(1).map(|i| bytes[i]), left)
+            if !(boundary(matched.start().checked_sub(1).map(|i| bytes[i]), left)
+                || matches!(rule, Rule::Home) && after_option_or_escape(bytes, matched.start()))
                 || !boundary(bytes.get(matched.end()).copied(), right)
                 || (quoted && bytes[matched.start()] != bytes[matched.end() - 1])
             {
@@ -750,6 +769,33 @@ const WINDOWS: &str = "C:\\Users\\actual\\project";
             "/Users/example/cache",
         ] {
             assert!(!has(&found, skipped), "{skipped}: {found:#?}");
+        }
+    }
+
+    #[test]
+    fn a_home_path_after_an_option_or_an_escape_is_read() {
+        let read = |line: &str| found(&[("units/demo/build.sh", line)]);
+        for line in [
+            "cc -L /home/alice/lib",
+            "cc -L/home/alice/lib",
+            "cc -I/Users/alice/include",
+            r#"x="a\n/home/alice/state""#,
+            r#"x="a\t/home/alice/state""#,
+            r#"x="a\\\r/home/alice/state""#,
+        ] {
+            let found = read(line);
+            assert!(
+                found.len() == 1 && found[0].contains(" home /"),
+                "{line}: {found:?}"
+            );
+        }
+        for line in [
+            "cat units/home/alice/x",
+            "cat a-L/home/alice/x",
+            "cat a/-L/home/alice/x",
+            "cat --lib/home/alice/x",
+        ] {
+            assert!(read(line).is_empty(), "{line}: {:?}", read(line));
         }
     }
 
