@@ -138,5 +138,39 @@ pub fn pulls<'a>(
     pulls
 }
 
+/// Whether the source branch left this head after an EVT place and was pushed
+/// to it again since. `facts` come in the order of their places. A copy of an
+/// earlier push is no new one.
+pub fn came_back<'a>(
+    facts: impl Iterator<Item = &'a Message>,
+    (repo, pr, head): (&str, u64, &str),
+    after: u64,
+) -> bool {
+    let (mut left, mut newest) = (false, 0);
+    for m in facts {
+        let Some(a) = &m.env.about else { continue };
+        let (Some(at), "forge", PULLS) = (a.head.as_deref(), &*m.env.sender, &*m.env.kind) else {
+            continue;
+        };
+        if a.repo.as_deref() != Some(repo) || a.pr != Some(pr) {
+            continue;
+        }
+        let push = m.body["push"].as_u64();
+        if push.is_some_and(|n| n <= newest) {
+            continue;
+        }
+        newest = push.unwrap_or(newest);
+        if m.place.seq <= after {
+            continue;
+        }
+        if at != head {
+            left = true;
+        } else if left && push.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests;

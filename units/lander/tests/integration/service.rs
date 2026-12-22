@@ -1100,6 +1100,79 @@ async fn a_drop_is_answered_by_what_the_journal_kept() -> Result<()> {
     Ok(())
 }
 
+/// Drop the one entry that this request made.
+async fn dropped(fleet: &Fleet, request: &str, id: &str) -> Result<()> {
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":1,"id":request});
+    let body = json!({"way":"drop","item":item,"reason":"stuck"});
+    let drop = Draft::new("req.lander.override", body).id(id);
+    let reply = fleet.ask("operator", drop).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    assert_eq!(fleet.asks().await?, json!([]));
+    Ok(())
+}
+
+/// #3384: a request that was on its way when the operator dropped the head.
+#[tokio::test]
+async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
+    let refused = |reply: Reply| {
+        assert_eq!(reply.state, Said::Refused, "{reply:?}");
+        let why = reply.reason.unwrap();
+        assert!(why.contains("an operator dropped this head"), "{why}");
+    };
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    ask("console", "console-1").await?;
+    dropped(&fleet, "console-1", "drop-1").await?;
+    refused(ask("coordinator", "late-1").await?);
+    running.stop().await?;
+    drop(lander);
+    // The next run reads what the first one saved.
+    fleet.clock.advance(seconds(3600));
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    refused(ask("coordinator", "late-2").await?);
+    // A person's word admits it, and theirs alone.
+    assert_eq!(ask("console", "console-2").await?.state, Said::Accepted);
+    refused(ask("coordinator", "late-3").await?);
+    assert_eq!(fleet.asks().await?[0]["request"], "console-2");
+    assert_eq!(fleet.asks().await?[0]["revision"], 1);
+    dropped(&fleet, "console-2", "drop-2").await?;
+    // The branch leaves the head and comes back.
+    let forge = fleet.hub("forge");
+    let push = async |n: u64, head: &str| {
+        let about = About {
+            head: Some(head.into()),
+            ..fleet.landing().about.unwrap()
+        };
+        let body = json!({"kind":"pull-request-synchronized","push":n});
+        let event = Draft::new("evt.forge.pr", body).id(format!("push-{n}"));
+        forge.publish(event.about(about)).await
+    };
+    push(1001, &fleet.rig.staged.main).await?;
+    refused(ask("coordinator", "late-4").await?);
+    push(1002, &fleet.rig.staged.head).await?;
+    let reply = ask("coordinator", "land-again").await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    assert_eq!(fleet.asks().await?[0]["request"], "land-again");
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_drop_for_another_task_refuses_no_ask_for_the_right_one() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let mut wrong = fleet.landing().id("wrong");
+    wrong.about.as_mut().unwrap().issue = Some(13);
+    fleet.ask("console", wrong).await?;
+    dropped(&fleet, "wrong", "drop-1").await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_ask_for_the_wrong_task_ends_and_the_right_one_lands() -> Result<()> {
     for working in [false, true] {
@@ -1206,7 +1279,7 @@ async fn a_drop_while_an_ask_is_judged_sends_no_build_and_no_status() -> Result<
         // The next ask is judged after the dropped one is done with.
         let again = hub.gate("get:doc.rules.rules");
         fleet
-            .ask("coordinator", fleet.landing().id("land-34-2"))
+            .ask("console", fleet.landing().id("land-34-2"))
             .await?;
         again.reached().await;
         Ok::<_, anyhow::Error>(())
