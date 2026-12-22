@@ -624,25 +624,29 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         let h = self.proof.hub;
         let spent = self.now().saturating_sub(self.record.since_us).max(0) as u64;
-        let budget = VERIFY.saturating_sub(Duration::from_micros(spent));
-        wait_for_evidence(
-            budget.max(Duration::from_secs(30)),
-            Duration::from_secs(2),
-            || async {
-                let (p, _) = Plan::load(h).await.ok()?;
-                let up = self.started(&p, image).unwrap_or(up);
-                let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
-                let v = ask(h, request.host(&op.host)).await.ok()?;
-                // The helper stopped the other process before a restored one
-                // is asked. So that one can be built on a kit without IDs.
-                let own = if v["id"].is_null() {
-                    self.record.state == State::Restoring
-                } else {
-                    v["id"] == up["id"]
-                };
-                own.then(|| (up.clone(), v))
-            },
-        )
+        let mut budget = VERIFY.saturating_sub(Duration::from_micros(spent));
+        // A roll never passes after its deadline. A version already put back
+        // has no other to give way to, so an agent that was away still asks.
+        if self.record.state == State::Restoring {
+            budget = budget.max(Duration::from_secs(30));
+        }
+        if budget.is_zero() {
+            return None;
+        }
+        wait_for_evidence(budget, Duration::from_secs(2), || async {
+            let (p, _) = Plan::load(h).await.ok()?;
+            let up = self.started(&p, image).unwrap_or(up);
+            let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
+            let v = ask(h, request.host(&op.host)).await.ok()?;
+            // The helper stopped the other process before a restored one
+            // is asked. So that one can be built on a kit without IDs.
+            let own = if v["id"].is_null() {
+                self.record.state == State::Restoring
+            } else {
+                v["id"] == up["id"]
+            };
+            own.then(|| (up.clone(), v))
+        })
         .await
     }
 

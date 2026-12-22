@@ -87,14 +87,18 @@ async fn restored(f: &Fleet, local: &Fake, answers: &[Answer]) -> usize {
     up(f, "restored", OLD).await;
     let p = f.tick().await;
     let (asked, pin) = tokio::join!(
-        apply(f, &p, local, answers),
+        async {
+            let asked = apply(f, &p, local, answers).await;
+            // Checked here: a host left broken never asks for the pin.
+            assert_eq!(
+                (state(f).await.as_str(), installed(f).await),
+                ("idle", json!(OLD))
+            );
+            asked
+        },
         f.answer("rules", PIN, json!({"changed":1}))
     );
     assert_eq!(pin.body["value"]["version"], OLD);
-    assert_eq!(
-        (state(f).await.as_str(), installed(f).await),
-        ("idle", json!(OLD))
-    );
     asked
 }
 
@@ -152,6 +156,41 @@ async fn an_answer_only_from_another_process_fails_the_roll_in_time() {
         restored(&f, &local, &answers).await;
         running.stop().await.unwrap();
     }
+}
+
+// The hub's clock stands still, so move the start of the stage instead.
+async fn in_stage_for(f: &Fleet, seconds: i64) {
+    let h = f.hub("deploy");
+    let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
+    let since = &mut doc.value["units"]["builder"]["since_us"];
+    *since = json!(since.as_i64().unwrap() - seconds * 1_000_000);
+    h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_answer_after_the_deadline_does_not_save_the_roll() {
+    // At 299 seconds the second question, two seconds on, is too late. At 300
+    // there is none.
+    for (spent, most) in [(299, 1), (300, 0), (400, 0)] {
+        let (f, running) = memory().await;
+        let (p, local) = verifying(&f).await;
+        in_stage_for(&f, spent).await;
+        let start = tokio::time::Instant::now();
+        let asked = apply(&f, &p, &local, &[says("old", true), says("new", true)]).await;
+        assert_eq!((asked, state(&f).await.as_str()), (most, "restoring"));
+        assert!(start.elapsed() <= std::time::Duration::from_secs(1));
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_process_is_still_asked_after_the_agent_was_away() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[says("new", false)]).await;
+    in_stage_for(&f, 400).await;
+    restored(&f, &local, &[says("restored", true)]).await;
+    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
