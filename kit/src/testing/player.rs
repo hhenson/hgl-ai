@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::clock::{parse_stamp, utc_stamp};
 use crate::hub::memory::MemoryHub;
-use crate::hub::{Hub, Message, Place, Seat, check_name, host_subject, is_host, unit_of};
+use crate::hub::{Hub, Message, Place, Seat, check_name, host_subject, is_host, matches, unit_of};
 use crate::testing::schema::Schemas;
 use crate::way::Reply;
 use crate::{Clock, ScriptedClock, Time};
@@ -452,7 +452,7 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
             "up" => Some("evt.*.up".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
             // The envelope alone: notes, whose bodies it leaves to another.
-            "envelope" => Some("note.>".to_owned()),
+            _ if id == ENVELOPE => Some("note.>".to_owned()),
             s if s.starts_with("evt.") => Some(s.to_owned()),
             s if s.starts_with("doc.") => Some(format!("{s}.>")),
             s if s.starts_with("note.") => Some("note.>".to_owned()),
@@ -509,15 +509,60 @@ fn reply_to(replies: &BTreeMap<String, Reply>, request: &Message) -> Reply {
     replies.get(&id).cloned().unwrap_or_else(Reply::accepted)
 }
 
-/// Send the note of `env` to `seat`: a control seat's name, or a seat's key.
-fn address(seat: &str, env: &mut serde_json::Map<String, Value>) -> Result<(), String> {
-    if seat.contains('.') {
-        env.remove("to");
-        env.insert("to_parts".into(), json!(Seat::from_key(seat)?));
-    } else {
-        env.insert("to".into(), seat.into());
+/// The seat that `seat` names: a control seat by its name alone, or any by its key.
+fn seat_of(seat: &str) -> Result<Seat, String> {
+    match seat.contains('.') {
+        true => Seat::from_key(seat),
+        false => {
+            let name = seat.to_owned();
+            let seat = Seat::Control { name };
+            seat.check().map(|()| seat)
+        }
     }
+}
+
+/// Send the note of `env` to `seat`, whatever it was to: a control seat by its name, any
+/// other by its parts, as `envelope.v1` has them.
+fn address(seat: &str, env: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    env.remove("to");
+    env.remove("to_parts");
+    match seat_of(seat)? {
+        Seat::Control { name } => env.insert("to".into(), name.into()),
+        parts => env.insert("to_parts".into(), json!(parts)),
+    };
     Ok(())
+}
+
+/// A seat, as [`Player::seat`] names one, whose notes `filters` read: `own` where they
+/// read it, else one of any kind with the parts that a filter fixes. `None`: they read
+/// the notes of no seat.
+pub(super) fn seat_read(filters: &[String], own: &str) -> Option<String> {
+    if filters.iter().any(|f| matches(f, &format!("note.{own}"))) {
+        return Some(own.to_owned());
+    }
+    let models = [
+        PLAYED_SEAT,
+        "control.played-to",
+        "topic.played-to.played.1",
+        "worker.impl.played.1",
+    ];
+    let fill = |filter: &str, model: &str| {
+        let (mut seat, mut model) = (Vec::new(), model.split('.'));
+        for t in filter.split('.') {
+            match (t, model.next()?) {
+                (">", m) => {
+                    seat.push(m);
+                    seat.extend(model.by_ref());
+                }
+                ("*", m) => seat.push(m),
+                (t, _) => seat.push(t),
+            }
+        }
+        let seat = model.next().is_none().then(|| seat.join("."))?;
+        seat_of(&seat).is_ok().then_some(seat)
+    };
+    let mut notes = filters.iter().filter_map(|f| f.strip_prefix("note."));
+    notes.find_map(|f| models.iter().find_map(|model| fill(f, model)))
 }
 
 /// The hub in memory with the contracts at hand.

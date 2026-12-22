@@ -168,8 +168,9 @@ fixtures in place of its examples.
 A unit that names `envelope.v1` in its `consumes`, and has no static filter of notes,
 takes notes of any kind by inboxes that it opens as it runs, and reads their envelopes
 alone. The player waits for the first inbox, so `prepare` gives what opens it, and gives
-each inbox a note of a kind that no contract names, and the first the `ok` examples of the
-notes in `consumes`. The unit is to take each and not terminate it; it may hold it. The
+each inbox that is open, one opened meanwhile too, a note of a kind that no contract names,
+and the first the `ok` examples of the notes in `consumes`. That inbox is to take each and
+not terminate it; it may hold it. A wildcard is given the note of a seat that it reads. The
 `bad` examples are in `not_run`: it reads no body. A `consumes` with neither `envelope.v1`
 nor a note grants no inbox. An event that a unit also provides, and has no filter for, is
 its own, which it fetches by its id: no example is given.

@@ -102,9 +102,19 @@ pub struct Write {
     pub writer: String,
 }
 
+/// A durable that a unit has open to read notes by ([`MemoryHub::note_readers`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NoteReader {
+    /// The identity and its durable name.
+    consumer: String,
+    pub filters: Vec<String>,
+}
+
 #[derive(Default)]
 struct Consumer {
     note_filters: Vec<String>,
+    /// The streams of it that its readers hold.
+    open: usize,
     // All outstanding NOTE orders, including returns and deliveries from
     // previous filters. Events on the same durable have a separate floor.
     pending_notes: BTreeSet<u64>,
@@ -542,31 +552,33 @@ impl MemoryHub {
             .collect()
     }
 
-    /// The note filters of each durable that `unit` reads notes by, in the order of the
-    /// durables' names: the inboxes that it has opened.
-    pub fn note_inboxes(&self, unit: &str) -> Vec<Vec<String>> {
+    /// Each durable by which `unit` reads notes and whose stream it holds now, in the
+    /// order of their names: the inboxes that it has open.
+    pub fn note_readers(&self, unit: &str) -> Vec<NoteReader> {
         let state = self.lock();
         let mut found: Vec<_> = state
             .consumers
             .iter()
             .filter(|(name, c)| {
                 let (who, _) = name.split_once('\0').unwrap_or((name, ""));
-                !c.note_filters.is_empty() && state.unit(who).as_deref() == Some(unit)
+                c.open > 0 && !c.note_filters.is_empty() && state.unit(who).as_deref() == Some(unit)
             })
-            .map(|(name, c)| (name, c.note_filters.clone()))
+            .map(|(name, c)| NoteReader {
+                consumer: name.clone(),
+                filters: c.note_filters.clone(),
+            })
             .collect();
         found.sort();
-        found.into_iter().map(|(_, filters)| filters).collect()
+        found
     }
 
-    /// How often the message at `place` was given to a reader.
-    pub fn given(&self, place: &Place) -> u64 {
+    /// How often `reader` was given the message at `place`.
+    pub fn given(&self, reader: &NoteReader, place: &Place) -> u64 {
         let state = self.lock();
-        let order = state.messages.iter().find(|m| m.place == *place);
-        order.map_or(0, |m| {
-            let given = state.consumers.values().map(|c| c.delivered.get(&m.order));
-            given.flatten().sum()
-        })
+        let order = state.orders.get(&(place.stream.as_str(), place.seq));
+        let consumer = state.consumers.get(&reader.consumer);
+        let given = order.zip(consumer).and_then(|(o, c)| c.delivered.get(o));
+        given.copied().unwrap_or_default()
     }
 
     pub fn progress_count(&self, place: &Place) -> usize {
@@ -617,7 +629,8 @@ impl MemoryHub {
         inbox: Option<String>,
     ) -> Deliveries {
         let rx = self.changed.subscribe();
-        futures::stream::try_unfold((self.clone(), rx), move |(hub, mut rx)| {
+        let open = Open::new(self, &consumer);
+        futures::stream::try_unfold((self.clone(), rx, open), move |(hub, mut rx, open)| {
             let (consumer, filters, inbox) = (consumer.clone(), filters.clone(), inbox.clone());
             async move {
                 loop {
@@ -672,7 +685,7 @@ impl MemoryHub {
                             delivered,
                             Box::new(acker),
                         );
-                        return Ok(Some((d, (hub, rx))));
+                        return Ok(Some((d, (hub, rx, open))));
                     }
                     if rx.changed().await.is_err() {
                         return Ok(None);
@@ -700,6 +713,38 @@ impl MemoryHub {
     fn record(&self, place: &Place, e: Ev) {
         self.lock().events.push((place.clone(), e));
         self.bump();
+    }
+}
+
+/// One stream of a consumer, open until its reader drops it.
+struct Open {
+    hub: MemoryHub,
+    consumer: String,
+}
+
+impl Open {
+    fn new(hub: &MemoryHub, consumer: &str) -> Self {
+        let open = Self {
+            hub: hub.clone(),
+            consumer: consumer.to_owned(),
+        };
+        open.count(|n| n + 1);
+        open
+    }
+
+    fn count(&self, f: impl FnOnce(usize) -> usize) {
+        {
+            let mut state = self.hub.lock();
+            let c = state.consumers.entry(self.consumer.clone()).or_default();
+            c.open = f(c.open);
+        }
+        self.hub.bump();
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.count(|n| n - 1);
     }
 }
 
@@ -1202,7 +1247,6 @@ impl Hub for MemoryClient {
                 .entry(name.clone())
                 .or_default()
                 .note_filters = notes;
-            self.hub.bump();
         }
         Ok(self.hub.deliveries(name, filters.to_vec(), None))
     }
@@ -1223,7 +1267,6 @@ impl Hub for MemoryClient {
         }
         let (opened_pending, opened_through) = (c.pending_notes.len(), c.note_through);
         drop(state);
-        self.hub.bump();
         Ok(NoteInbox {
             opened_pending,
             opened_through,

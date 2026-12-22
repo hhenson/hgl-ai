@@ -5,6 +5,7 @@
 //! it consumes. [`documents`] and [`files`] give the documents and files it consumes to the
 //! unit's reader.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use crate::hub::{Hub, Place, matches};
 use crate::service::{Handled, Running, Status};
 use crate::testing::hub_process::OwnedDir;
 use crate::testing::player::{
-    Answering, Contracts, ENVELOPE, Example, OPERATOR, Player, UnitToml, split_version,
+    Answering, Contracts, ENVELOPE, Example, OPERATOR, Player, UnitToml, seat_read, split_version,
 };
 use crate::way::{Reply, SKIP, State, UNSKIP};
 
@@ -27,14 +28,21 @@ use crate::way::{Reply, SKIP, State, UNSKIP};
 /// that runs from the pack's `tests/`; else the checkout that built it. A pack never falls
 /// back to the checkout.
 pub fn root() -> PathBuf {
-    root_of(&std::env::current_exe().expect("the path of this program"))
+    pack().unwrap_or_else(|| {
+        let kit = Path::new(env!("CARGO_MANIFEST_DIR"));
+        kit.parent().expect("a directory above it").to_owned()
+    })
 }
 
-fn root_of(program: &Path) -> PathBuf {
-    let dir = program.parent().filter(|d| d.ends_with("tests"));
-    let kit = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = dir.unwrap_or(kit).parent();
-    root.expect("a directory above it").to_owned()
+/// The directory of the pack that this test program runs from, which may be where another
+/// host has the checkout that built it; `None`: it runs from no pack.
+pub fn pack() -> Option<PathBuf> {
+    pack_of(&std::env::current_exe().expect("the path of this program"))
+}
+
+fn pack_of(program: &Path) -> Option<PathBuf> {
+    let tests = program.parent().filter(|d| d.ends_with("tests"))?;
+    tests.parent().map(Path::to_owned)
 }
 
 /// `contracts/common/` of [`root`]: the shapes every unit reads (`envelope.v1`,
@@ -194,16 +202,13 @@ where
         }
         let kind = id.rsplit_once(".v").map_or(id.as_str(), |(k, _)| k);
         // A note goes to the seat the unit reads; an event is read by its kind.
-        let note_seat = running
-            .filters()
-            .iter()
-            .find_map(|f| f.strip_prefix("note."));
-        let reads = match kind.starts_with("note.") {
-            true => note_seat.is_some(),
+        let note = kind.starts_with("note.");
+        let reads = match note {
+            true => running.filters().iter().any(|f| f.starts_with("note.")),
             false => running.filters().iter().any(|f| matches(f, kind)),
         };
         // Given to its inboxes, or its own event, which it fetches by its id.
-        if !reads && ((by_envelope && kind.starts_with("note.")) || unit.provides.contains(id)) {
+        if !reads && ((by_envelope && note) || (!note && unit.provides.contains(id))) {
             continue;
         }
         if !reads {
@@ -211,8 +216,13 @@ where
                 .push(format!("{name} consumes {id} but reads no subject of it"));
             continue;
         }
-        if let Some(seat) = note_seat.filter(|s| !s.contains(['*', '>'])) {
-            player.seat = seat.to_owned();
+        if note {
+            let Some(seat) = seat_read(running.filters(), &player.seat) else {
+                r.findings
+                    .push(format!("{name} reads {id} by no filter of a seat's notes"));
+                continue;
+            };
+            player.seat = seat;
         }
         if !play(&mut player, &mut running, &answering, id, &mut r).await {
             break;
@@ -247,11 +257,14 @@ where
 }
 
 /// The notes of a unit that takes them by their envelopes alone ([`ENVELOPE`]), given to the
-/// inboxes it opened as it runs: to each, one of a kind that no contract names; and to the
-/// first, each `ok` example of the notes that it consumes. It has each one given to it,
-/// and holds it or settles it as it does. It does not read their bodies, so a `bad` example
-/// is not given: it is in [`Report::not_run`]. The first inbox is waited for: the unit has
-/// what opens it, such as a seat, by the player's fixtures.
+/// inboxes that it has open: to each, also one that it opens meanwhile, one of a kind that
+/// no contract names; and to the first, each `ok` example of the notes that it consumes. It
+/// has each one given to it by that inbox, and holds it or settles it as it does. One
+/// closed before it took its note is waited for no more, and an example goes to the next.
+/// The unit does not read their bodies, so a `bad` example is not given: it is in
+/// [`Report::not_run`]. The first inbox is waited for: the unit has what opens it, such as
+/// a seat, by the player's fixtures. The last are those open once the unit, all given,
+/// has answered its health.
 async fn give_to_inboxes(
     player: &mut Player,
     running: &mut Running,
@@ -260,65 +273,111 @@ async fn give_to_inboxes(
     r: &mut Report,
 ) -> Vec<(String, Place)> {
     let mut given = Vec::new();
-    let hub = player.hub.clone();
+    let (hub, name, own) = (player.hub.clone(), &unit.name, player.seat.clone());
     let ended = |r: &mut Report| {
         r.findings
-            .push(format!("{} ended before it took a note", unit.name));
+            .push(format!("{name} ended before it took a note"));
     };
     // Refused, it is a finding already ([`Player::refused_reads`]).
-    let opened = |h: &MemoryHub| {
-        !h.note_inboxes(&unit.name).is_empty() || !player.refused_reads(unit).is_empty()
-    };
+    let opened =
+        |h: &MemoryHub| !h.note_readers(name).is_empty() || !player.refused_reads(unit).is_empty();
     if !on_the_hub(running, answering, &hub, opened).await {
         ended(r);
         return given;
     }
-    if hub.note_inboxes(&unit.name).is_empty() {
+    if hub.note_readers(name).is_empty() {
         return given;
     }
-    let mut notes = Vec::new();
-    for filters in hub.note_inboxes(&unit.name) {
-        // A wildcard takes the player's own seat.
-        let seat = filters[0].trim_start_matches("note.");
-        let seat = match seat.contains(['*', '>']) {
-            true => player.seat.clone(),
-            false => seat.to_owned(),
-        };
-        let note = json!({
-            "env": { "id": "", "kind": "note.x-kit-unread", "v": 1, "sender": OPERATOR,
-                     "time": utc_stamp(player.clock.now()) },
-            "body": {},
-        });
-        notes.push((format!("{ENVELOPE} to {seat}"), seat, note));
-    }
-    let first = notes[0].1.clone();
+    let mut examples = VecDeque::new();
     for id in unit.consumes.iter().filter(|id| id.starts_with("note.")) {
         match player.contracts.examples(id) {
             Ok((ok, bad)) => {
-                let example =
-                    |ex: Example| (ex.file.display().to_string(), first.clone(), ex.value);
-                notes.extend(ok.into_iter().map(example));
+                let example = |ex: Example| (ex.file.display().to_string(), ex.value);
+                examples.extend(ok.into_iter().map(example));
                 let files = bad.iter().map(|ex| ex.file.display().to_string());
                 r.not_run.extend(files);
             }
             Err(e) => r.findings.push(e),
         }
     }
-    for (from, seat, note) in notes {
-        player.seat = seat;
+    let mut met = BTreeSet::new();
+    // The unit has answered its health since the last note.
+    let mut answered = false;
+    loop {
+        let mut open = Vec::new();
+        for inbox in hub.note_readers(name) {
+            match seat_read(&inbox.filters, &own) {
+                Some(seat) => open.push((inbox, seat)),
+                None if met.insert(inbox.clone()) => r.findings.push(format!(
+                    "{name} reads notes by {:?}, which no seat's notes match",
+                    inbox.filters
+                )),
+                None => {}
+            }
+        }
+        let new = open.iter().find(|(inbox, _)| !met.contains(inbox));
+        let is_new = new.is_some();
+        let (inbox, seat, from, note) = match (new, open.first(), examples.front()) {
+            (Some((inbox, seat)), ..) => {
+                let note = json!({
+                    "env": { "id": "", "kind": "note.x-kit-unread", "v": 1, "sender": OPERATOR,
+                             "time": utc_stamp(player.clock.now()) },
+                    "body": {},
+                });
+                (inbox, seat, format!("{ENVELOPE} to {seat}"), note)
+            }
+            (None, Some((inbox, seat)), Some((from, note))) => {
+                (inbox, seat, from.clone(), note.clone())
+            }
+            _ if answered => break,
+            // What the last note has it open, it has opened by the time that it answers.
+            _ => {
+                let asked = player.ask(name, "health", json!({}));
+                let id = asked.expect("health is asked of any unit");
+                if wait(running, answering, |s| s.answered.contains(&id))
+                    .await
+                    .is_none()
+                {
+                    return given;
+                }
+                answered = true;
+                continue;
+            }
+        };
+        answered = false;
+        player.seat = seat.clone();
         let place = match player.give(&note, true) {
             Ok((_, place)) => place,
             Err(e) => {
                 r.findings.push(format!("{from}: {e}"));
+                match is_new {
+                    true => _ = met.insert(inbox.clone()),
+                    false => _ = examples.pop_front(),
+                }
                 continue;
             }
         };
-        if !on_the_hub(running, answering, &hub, |h| h.given(&place) > 0).await {
+        let took = |h: &MemoryHub| h.given(inbox, &place) > 0;
+        let done = |h: &MemoryHub| took(h) || !h.note_readers(name).contains(inbox);
+        if !on_the_hub(running, answering, &hub, done).await {
             ended(r);
-            break;
+            return given;
+        }
+        // Closed before it took it: if it opens again, it is a new one.
+        if !took(&hub) {
+            met.remove(inbox);
+            continue;
+        }
+        match is_new {
+            true => _ = met.insert(inbox.clone()),
+            false => _ = examples.pop_front(),
         }
         r.played.push(from.clone());
         given.push((from, place));
+    }
+    for (from, _) in examples {
+        r.findings
+            .push(format!("{from}: {name} has no inbox open to take it"));
     }
     given
 }
@@ -877,10 +936,12 @@ mod tests {
 
     #[test]
     fn a_program_of_a_pack_reads_the_pack() {
-        assert_eq!(root_of(Path::new("/p/tests/kit")), Path::new("/p"));
+        assert_eq!(pack_of(Path::new("/p/tests/kit")), Some("/p".into()));
+        // Also where the pack is at the path of the checkout.
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        assert_eq!(pack_of(&checkout.join("tests/kit")), Some(checkout.into()));
         for built in ["/t/debug/deps/kit-1", "/t/debug/kit"] {
-            assert_eq!(root_of(Path::new(built)), checkout);
+            assert_eq!(pack_of(Path::new(built)), None);
         }
     }
 

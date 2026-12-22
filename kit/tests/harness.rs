@@ -1919,7 +1919,7 @@ impl Drop for Rooms {
     }
 }
 
-/// `term`: it refuses each note instead.
+/// `term`: it refuses each note instead. One that the kit cannot read, it refuses anyway.
 async fn rooms(
     hub: std::sync::Arc<dyn hgl_ai_kit::Hub>,
     term: bool,
@@ -1946,7 +1946,7 @@ async fn rooms(
                 }
                 Some(d) = inboxes.next() => {
                     let d = d.unwrap();
-                    match term {
+                    match term || d.message.is_err() {
                         true => d.term().await.unwrap(),
                         false => d.ack().await.unwrap(),
                     }
@@ -1954,6 +1954,14 @@ async fn rooms(
             }
         }
     });
+    with_task(hub, task).await
+}
+
+/// A service whose task of its own reads the notes.
+async fn with_task(
+    hub: std::sync::Arc<dyn hgl_ai_kit::Hub>,
+    task: tokio::task::JoinHandle<()>,
+) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
     Service::new("rooms", "v1", hub)
         .boot(chrono::DateTime::UNIX_EPOCH, None)
         .started(chrono::DateTime::UNIX_EPOCH)
@@ -1961,8 +1969,8 @@ async fn rooms(
         .await
 }
 
-const ROOMS: &str =
-    "name = \"rooms\"\nconsumes = [\"envelope.v1\", \"note.assign.v1\", \"doc.keeper.shelf.v1\"]\n";
+/// The examples of `note.build.v1` are to a worker, by its parts.
+const ROOMS: &str = "name = \"rooms\"\nconsumes = [\"envelope.v1\", \"note.assign.v1\", \"note.build.v1\", \"doc.keeper.shelf.v1\"]\n";
 
 fn shelf(seats: &str) -> Fixtures {
     Fixtures::new().doc("doc.keeper.shelf.v1", "main", json!({ "of": seats }))
@@ -1987,6 +1995,7 @@ async fn a_unit_takes_notes_by_their_envelopes_in_inboxes_of_its_own() {
         "envelope.v1 to control.den",
         "envelope.v1 to control.desk",
         "note.assign.v1.examples/ok/",
+        "note.build.v1.examples/ok/build-before-named-tests.json",
     ] {
         assert!(played.contains(from), "{from}: {played}");
     }
@@ -2015,7 +2024,7 @@ async fn an_inbox_opened_later_is_read_by_the_manifest() {
     let running = rooms(player.connect("rooms"), false).await.unwrap();
     let hub = player.hub.clone();
     let open = async |n| {
-        let opened = |h: &MemoryHub| h.note_inboxes("rooms").len() == n;
+        let opened = |h: &MemoryHub| h.note_readers("rooms").len() == n;
         hub.until(|h| opened(h) || !h.refused_reads().is_empty())
             .await;
         assert!(opened(&hub), "{:?}", hub.refused_reads());
@@ -2030,15 +2039,22 @@ async fn an_inbox_opened_later_is_read_by_the_manifest() {
         .await
         .unwrap();
     open(2).await;
-    player.seat = "loft".into();
+    // By its name and by its key, whoever the note was to before.
+    let worker = json!({ "kind": "worker", "role": "impl", "repo": "r", "issue": 1 });
     let note = json!({
         "env": { "id": "", "kind": "note.note", "v": 1, "time": "20261218T000000Z",
-                 "sender": "operator" },
+                 "sender": "operator", "to_parts": worker },
         "body": {},
     });
-    let (_, place) = player.give(&note, true).unwrap();
-    hub.until(|h| !h.events(&place).is_empty()).await;
-    assert_eq!(hub.given(&place), 1);
+    let readers = hub.note_readers("rooms");
+    for seat in ["loft", "control.loft"] {
+        player.seat = seat.into();
+        let (_, place) = player.give(&note, true).unwrap();
+        hub.until(|h| !h.events(&place).is_empty()).await;
+        assert_eq!(hub.events(&place), [hgl_ai_kit::hub::memory::Ev::Ack]);
+        let given = readers.iter().map(|r| hub.given(r, &place));
+        assert_eq!(given.collect::<Vec<_>>(), [0, 1]);
+    }
     assert!(player.refused_reads(&unit).is_empty());
     running.stop().await.unwrap();
 }
@@ -2056,4 +2072,149 @@ async fn an_inbox_that_the_manifest_does_not_declare_is_refused() {
     assert!(matches!(opened, Err(hgl_ai_kit::HubError::Denied { .. })));
     let refused = player.refused_reads(&unit);
     assert!(refused[0].contains("rooms reads note.control.hall"));
+}
+
+/// The contract test of a unit that names `envelope.v1`, whose task has the hub.
+async fn notes_of<T>(
+    task: impl FnOnce(std::sync::Arc<dyn hgl_ai_kit::Hub>) -> T,
+) -> contract::Report
+where
+    T: Future<Output = ()> + Send + 'static,
+{
+    let toml = unit_toml("name = \"rooms\"\nconsumes = [\"envelope.v1\"]\n");
+    contract::service(&contracts(), &toml, |hub| {
+        let task = tokio::spawn(task(hub.clone()));
+        with_task(hub, task)
+    })
+    .await
+}
+
+fn control(name: &str) -> hgl_ai_kit::Seat {
+    hgl_ai_kit::Seat::Control { name: name.into() }
+}
+
+/// An inbox that a note has the unit open is given one too.
+#[tokio::test]
+async fn an_inbox_opened_by_the_last_note_is_played() {
+    use futures::StreamExt as _;
+    let report = notes_of(|hub| async move {
+        let mut desk = hub.note_inbox("desk", &control("desk")).await.unwrap();
+        desk.deliveries
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .ack()
+            .await
+            .unwrap();
+        // After the hub has said that desk took it, and by another task.
+        let opened = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            hub.note_inbox("loft", &control("loft")).await.unwrap()
+        });
+        let mut loft = opened.await.unwrap();
+        loft.deliveries
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .ack()
+            .await
+            .unwrap();
+        std::future::pending().await
+    })
+    .await;
+    report.assert_clean();
+    for from in ["envelope.v1 to control.desk", "envelope.v1 to control.loft"] {
+        assert!(report.played.iter().any(|p| p == from), "{report:?}");
+    }
+}
+
+/// An inbox that is not read has taken nothing, though another reader has its note; and
+/// one that the unit closes is waited for no more.
+#[tokio::test]
+async fn an_inbox_closed_before_it_takes_its_note_is_not_played() {
+    use futures::StreamExt as _;
+    let report = notes_of(|hub| async move {
+        let den = hub.note_inbox("den", &control("den")).await.unwrap();
+        let mut all = hub.consume("rest", &["note.>".into()]).await.unwrap();
+        // Den's own note, by the other reader.
+        all.next().await.unwrap().unwrap().ack().await.unwrap();
+        tokio::task::yield_now().await;
+        drop(den);
+        while let Some(d) = all.next().await {
+            d.unwrap().ack().await.unwrap();
+        }
+    })
+    .await;
+    report.assert_clean();
+    let notes: Vec<_> = report
+        .played
+        .iter()
+        .filter(|p| p.contains(" to "))
+        .collect();
+    assert_eq!(notes, ["envelope.v1 to played-to"]);
+}
+
+/// An inbox of a wildcard is given the note of a seat that it reads; one that reads no
+/// seat's is a finding.
+#[tokio::test]
+async fn a_wildcard_inbox_is_given_a_seat_that_it_reads() {
+    use futures::StreamExt as _;
+    use hgl_ai_kit::SeatKind::{Control, Topic, Worker};
+    let run = async |filters: Vec<String>| {
+        notes_of(|hub| async move {
+            let mut notes = hub.consume("notes", &filters).await.unwrap();
+            while let Some(d) = notes.next().await {
+                let d = d.unwrap();
+                match d.message.is_ok() {
+                    true => d.ack().await.unwrap(),
+                    false => d.term().await.unwrap(),
+                }
+            }
+        })
+        .await
+    };
+    for (filters, seat) in [
+        (Worker.note_filters(), "worker.impl.played.1"),
+        (Topic.note_filters(), "topic.played-to.played.1"),
+        (Control.note_filters(), "played-to"),
+        (vec!["note.control.*".into()], "control.played-to"),
+        (
+            vec!["note.worker.review.>".into()],
+            "worker.review.played.1",
+        ),
+    ] {
+        let report = run(filters).await;
+        report.assert_clean();
+        let from = format!("envelope.v1 to {seat}");
+        assert!(report.played.contains(&from), "{from}: {report:?}");
+    }
+    let findings = run(vec!["note.a.b".into()]).await.findings;
+    assert_eq!(
+        findings,
+        ["rooms reads notes by [\"note.a.b\"], which no seat's notes match"]
+    );
+}
+
+/// A note that a unit also provides is no less one that it must read.
+#[tokio::test]
+async fn a_note_that_a_unit_provides_and_does_not_read_is_found() {
+    let mut roots = contracts();
+    roots.push(data::contracts().join("roles"));
+    let toml = unit_toml(
+        "name = \"rooms\"\nprovides = [\"note.assign.v1\"]\nconsumes = [\"note.assign.v1\"]\n",
+    );
+    let start = |hub| with_task(hub, tokio::spawn(async {}));
+    let report = contract::service(&roots, &toml, start).await;
+    let found = "rooms consumes note.assign.v1 but reads no subject of it";
+    assert!(report.findings.iter().any(|f| f == found), "{report:?}");
+}
+
+/// Only the version of the envelope that the player gives notes by grants their reads.
+#[test]
+fn another_version_of_the_envelope_reads_no_note() {
+    use hgl_ai_kit::testing::player::reads_of;
+    assert_eq!(reads_of(&manifest("\"envelope.v1\"")), ["note.>"]);
+    assert!(reads_of(&manifest("\"envelope.v2\"")).is_empty());
 }
