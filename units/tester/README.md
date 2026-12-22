@@ -11,6 +11,7 @@ Named runs can repeat a test. Only release runs produce verdicts.
 Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
 The shared run path uses the landed #2406 port of v2
 `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`. See #2405 for the split.
+A step's `min_jobs` is v2's too (#3076, PR #3099).
 
 | v2 source | Tester |
 | --- | --- |
@@ -128,7 +129,10 @@ Pass the published source unchanged to `hgl-ai test log --step`.
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
 section with `host`, `root` and `contracts`.
-`resources` and `sdk` are optional. `HGL_AI_CAP` selects the cap program.
+`resources` and `sdk` are optional. `resources.step_min_jobs` (0 to 1024,
+default 2) is the least jobs of a step whose recipe sets no `min_jobs`, while
+memory allows. The tester logs the value at its start, and a restart applies a
+change. `HGL_AI_CAP` selects the cap program.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
