@@ -33,20 +33,40 @@ impl Cli {
         Ok(Cli { child, group })
     }
 
-    /// Wait for the exit, then end what is left of the group. Can be
-    /// cancelled and called again.
+    /// Wait for the exit and leave the CLI to be waited for: until then its
+    /// id, which is its group's, cannot name another process. Can be cancelled.
+    pub async fn exited(&self) -> io::Result<()> {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        use tokio::signal::unix::{SignalKind, signal};
+        let id = self.child.id().and_then(|p| i32::try_from(p).ok());
+        let Some(pid) = id.and_then(Pid::from_raw) else {
+            return Ok(());
+        };
+        let look = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        let mut changed = signal(SignalKind::child())?;
+        while waitid(WaitId::Pid(pid), look)?.is_none() {
+            changed.recv().await;
+        }
+        Ok(())
+    }
+
+    /// Wait for the exit, end what is left of the group, then release the
+    /// CLI's id. Can be cancelled and called again.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = self.child.wait().await;
-        self.reap().await;
-        status
+        if self.child.id().is_some() {
+            self.exited().await?;
+            self.reap().await;
+        }
+        self.child.wait().await
     }
 
     /// End the CLI with its whole group.
     pub async fn kill(&mut self) {
         self.signal();
         let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
-        self.reap().await;
+        if self.wait().await.is_err() {
+            let _ = self.child.wait().await;
+        }
     }
 
     /// Kill the group while the CLI is not yet waited for, so it is still its own.
@@ -85,7 +105,8 @@ pub(super) enum Failure {
     TimedOut,
 }
 
-/// Run `cmd` to its exit: whether it succeeded, and at most `limit` bytes of stdout.
+/// Run `cmd` to its exit within `timeout`: whether it succeeded, and at most
+/// `limit` bytes of stdout. The cleanup after the exit has its own bounds.
 pub(super) async fn output(
     cmd: Command,
     limit: usize,
@@ -93,28 +114,29 @@ pub(super) async fn output(
 ) -> Result<(bool, Vec<u8>), Failure> {
     let mut cli = Cli::spawn(cmd).map_err(Failure::Start)?;
     let mut stdout = cli.child.stdout.take().expect("piped");
-    let done = tokio::time::timeout(timeout, async {
-        let mut bytes = Vec::new();
-        let status = tokio::select! {
+    let mut bytes = Vec::new();
+    let exited = tokio::time::timeout(timeout, async {
+        tokio::select! {
             read = read(&mut stdout, &mut bytes, limit) => {
                 read?;
-                cli.wait().await
+                cli.exited().await
             }
-            status = cli.wait() => status,
+            exited = cli.exited() => exited,
         }
-        .map_err(Failure::Wait)?;
-        // What the CLI wrote before its exit is still in the pipe.
-        if let Ok(read) = tokio::time::timeout(DRAIN, read(&mut stdout, &mut bytes, limit)).await {
-            read?;
-        }
-        Ok((status.success(), bytes))
+        .map_err(Failure::Wait)
     })
     .await
     .unwrap_or(Err(Failure::TimedOut));
-    if done.is_err() {
+    if let Err(e) = exited {
         cli.kill().await;
+        return Err(e);
     }
-    done
+    let status = cli.wait().await.map_err(Failure::Wait)?;
+    // What the CLI wrote before its exit is still in the pipe.
+    if let Ok(read) = tokio::time::timeout(DRAIN, read(&mut stdout, &mut bytes, limit)).await {
+        read?;
+    }
+    Ok((status.success(), bytes))
 }
 
 // read_buf keeps what it read when the call is cancelled.

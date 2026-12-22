@@ -337,7 +337,7 @@ pub async fn run(
             && saved.is_ok()
             && let Some(id) = parser.session_id()
         {
-            saved = session::write_tag(&dir, &tag_of(id));
+            saved = session::save(&r.login, &r.binding, &dir, &tag_of(id));
             if saved.is_ok() {
                 started = true;
                 out(&json!({"line": "started", "session_id": id}));
@@ -374,15 +374,7 @@ pub async fn run(
     if saved.is_ok()
         && let Some(id) = &parsed.session_id
     {
-        let tag = tag_of(id);
-        saved = session::write_tag(&dir, &tag);
-        // A confined turn cannot reach the record. The next where clears it.
-        if saved.is_ok()
-            && let Err(e) = session::clear_forgotten(&r.login, &r.binding, &tag)
-            && e.kind() != std::io::ErrorKind::PermissionDenied
-        {
-            tracing::warn!("clearing the forgotten mark: {e}");
-        }
+        saved = session::save(&r.login, &r.binding, &dir, &tag_of(id));
     }
     if let Err(e) = saved {
         parsed.session_id = None;
@@ -403,7 +395,10 @@ pub async fn run(
         // #2395: the capture is not among the lines; a file holds it and the result line
         // names it. The file is in the binding's directory, since the adaptor reads none
         // of the run's environment (cmd.seat.run.v1 `env`), where the turn's directory is.
-        match write_capture(&dir, &capture.finish()) {
+        let written = dir
+            .check()
+            .and_then(|()| write_capture(&dir, &capture.finish()));
+        match written {
             Ok(file) => {
                 result.insert("capture".into(), file.to_string_lossy().into_owned().into());
             }

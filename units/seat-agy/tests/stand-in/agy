@@ -87,6 +87,8 @@ case "$input" in
   *quota*)
     echo '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota exceeded for the current plan","resets_at":"2026-12-03T13:55:17Z"}}'
     exit 3 ;;
+  *recovers*)
+    echo '{"event":"error","message":"rate limit exceeded, retrying"}' ;;
   *late-limit*)
     echo '{"event":"result","result":{"status":"ERROR","error":"failed","resets_at":"2026-12-03T13:55:17Z"}}'
     echo 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}' >&2

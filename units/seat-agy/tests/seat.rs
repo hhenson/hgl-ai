@@ -623,6 +623,79 @@ fn a_fresh_turn_after_forget_clears_its_session_from_the_record() {
     }
 }
 
+/// #2803: a turn that cannot reach the record, as under cap, still leaves its
+/// session unforgotten when the session is lost before the next where.
+#[test]
+fn a_session_saved_without_the_record_is_cleared_by_the_next_command() {
+    use hgl_ai_seat_agy::agy::session::TAG;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    let export = |session: &str| {
+        let out = h.root.join("out");
+        let req = json!({"account":"agy-a","binding":binding(1),"session":session,"out":out});
+        h.request("export", req).result()["code"].clone()
+    };
+    assert_eq!(export("C1"), "forgotten");
+    h.where_("agy-a", 1);
+    let record = dir.parent().unwrap().join(".forgotten");
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+    let ran = h.run("agy-a", 1, NEON, None, "go");
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(ran.code, 0, "{}", ran.stdout);
+    fs::remove_file(dir.join(TAG)).unwrap();
+    fs::remove_file(dir.join(NATIVE).join("conversations/C1.pb")).unwrap();
+    for session in ["C1", "gemini-4-neon-[impl-demo#12]"] {
+        assert_eq!(export(session), "no-session");
+    }
+}
+
+/// A turn outside cap can move its own directory. No other command gets the
+/// binding meanwhile, and the turn's tag and capture do not go to a new one.
+#[tokio::test]
+async fn a_turn_that_moves_its_binding_keeps_it_and_writes_nowhere_else() {
+    use hgl_ai_seat_agy::agy::run;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    let (cfg, mut ready) = turn(&h).await;
+    ready.capture = true;
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    let (ok, result) = run::run(&cfg, &ready, b"go", |line| {
+        if line["line"] == "started" {
+            fs::rename(&dir, h.root.join("moved")).unwrap();
+            let busy = h.request("where", req.clone());
+            assert!(
+                busy.stdout.contains("in use by another command"),
+                "{}",
+                busy.stdout
+            );
+            private_dir(&dir).unwrap();
+        }
+    })
+    .await;
+    assert!(!ok);
+    let error = result["error"].as_str().unwrap();
+    assert!(error.contains("directory was replaced"), "{error}");
+    assert!(result.get("capture").is_none() && result.get("session_id").is_none());
+    assert_eq!(dir.read_dir().unwrap().count(), 0);
+}
+
+/// #2805: a limit the CLI recovered from is not reported beside a clean result.
+#[test]
+fn a_recovered_turn_reports_no_limit() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let out = h.run("agy-a", 1, NEON, None, "recovers");
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(kinds(&out), ["started", "usage", "result"]);
+    assert_eq!(out.result()["quota"], false);
+    assert!(out.result().get("error").is_none());
+}
+
 /// A FIFO that the stand-in's processes read until the returned file closes.
 fn fifo(path: &Path) -> fs::File {
     let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();

@@ -134,15 +134,15 @@ fn cargo_path(
     cargo_home: Option<&OsStr>,
     home: Option<OsString>,
 ) -> Option<OsString> {
-    let path = path?;
-    let cargo = cargo_home
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            // v2's `AccountPaths::cargo_home`: `$HOME`'s `.cargo`.
-            home.filter(|p| !p.is_empty())
-                .map(|p| Path::new(&p).join(".cargo"))
-        })?;
+    let cargo_home = cargo_home.map(PathBuf::from).filter(|p| p.is_absolute());
+    // With no PATH the tools search the system's directories: keep them
+    // beside a configured Cargo.
+    let path = path.or_else(|| cargo_home.as_ref().map(|_| "/usr/bin:/bin".into()))?;
+    let cargo = cargo_home.or_else(|| {
+        // v2's `AccountPaths::cargo_home`: `$HOME`'s `.cargo`.
+        home.filter(|p| !p.is_empty())
+            .map(|p| Path::new(&p).join(".cargo"))
+    })?;
     if !cargo.is_absolute() {
         return None;
     }
@@ -252,6 +252,8 @@ mod tests {
         .unwrap();
         assert_eq!(std::env::split_paths(&path).count(), 2);
         assert!(cargo_path(None, None, Some("/user".into())).is_none());
+        let path = cargo_path(None, Some("/opt/rust".as_ref()), Some("/user".into()));
+        assert_eq!(path.unwrap(), "/usr/bin:/bin:/opt/rust/bin");
     }
 
     /// v2's `kimi_turn_gets_the_same_cargo_path_as_other_runtimes`, the agy case.

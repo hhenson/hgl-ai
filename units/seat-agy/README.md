@@ -73,19 +73,24 @@ and refuses opaque data. Real CLI layout, refresh and transfer remain for
 #2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
 
 One command at a time holds a binding: a turn to its end, `where`, `export`,
-`import` and `forget`. Another is refused at once (#2801). The lock is on the
-binding’s directory, the one place cap opens to a confined turn, where the turn
-could replace a lock file. A command that locked a directory `forget` has removed
-starts again on the one now there.
+`import` and `forget`. Another is refused at once (#2801). It locks
+`sessions/.locks/<binding>`, which stays when the directory is moved or removed,
+and the directory itself. Cap opens only the directory to a confined turn, which
+has that lock alone and cannot move it. A turn whose directory was replaced
+fails and writes no tag or capture there.
 
 An import keeps the previous conversation and tag in `.hgl-import` under the
 binding until it commits. If rollback fails, export and turns stay blocked.
-Retrying import restores the previous files before installing the new bundle.
-A turn can write there too: import discards a record it cannot recover and
-replaces whatever has the tag’s or conversation’s name, and forget removes the
-directory in any state. A redirected or blocked conversation directory still
-refuses an import. A turn that saves its session, or the next `where` after a
-confined one, clears that session from the forgotten record (#2803).
+Retrying import restores the previous files before installing the new bundle, and
+keeps them if that fails. A turn can write there too: a record that import would
+not have written is dropped, whatever has the tag’s or conversation’s name is
+replaced, and permissions the owner lost on the directories are given back.
+Forget removes the directory in any state. A redirected or blocked conversation
+directory still refuses an import.
+
+A turn that saves its session clears it from the forgotten record. A confined
+one cannot reach the record and leaves `.hgl-saved.json` in the binding for the
+next `where`, `export` or `forget` (#2803).
 
 Run `sh ci/v3-gate.sh seat-agy` from the repository root. The integration
 target embeds the stand-in, manifest and contract examples for relocated

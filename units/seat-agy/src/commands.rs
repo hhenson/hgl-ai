@@ -566,15 +566,16 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let account = str_of(req, "account");
     let login = login_of(cfg, account, Some("no-login"))?;
+    let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
+    // A busy binding is refused before the CLI is asked for its version.
+    let held = session::hold(&login, &b).map_err(unusable)?;
     let token = runtime(crate::agy::auth::active(cfg))?.map_err(|e| refuse(None, e.why))?;
     if token.is_none() {
         // A signed-out turn cannot start, so say it before cap does (#2806).
         // Leave no link to a stale token behind.
-        let unlinked = session::hold(&login, &b).and_then(|held| match held {
-            Some(dir) => session::link_login(&cfg.home, &dir, None),
-            None => Ok(()),
-        });
-        if let Err(e) = unlinked {
+        if let Some(dir) = held
+            && let Err(e) = session::link_login(&cfg.home, &dir, None)
+        {
             tracing::warn!("unlinking the binding's login: {e}");
         }
         return Err(refuse(
@@ -582,13 +583,14 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
             format!("the login of {account} is not signed in"),
         ));
     }
-    let dir = session::prepare(&login, &b)
-        .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
+    let dir = match held {
+        Some(held) => session::ready(held),
+        None => session::prepare(&login, &b),
+    }
+    .map_err(unusable)?;
     session::link_login(&cfg.home, &dir, token)
         .map_err(|e| refuse(None, format!("binding login: {e}")))?;
-    if let Err(e) = session::clear_kept(&login, &b, &dir) {
-        tracing::warn!("clearing the forgotten mark: {e}");
-    }
+    session::settle(&login, &b, &dir);
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
@@ -801,6 +803,27 @@ mod tests {
         let missing = json!({"account": "agy-b", "binding": worker()});
         assert_eq!(code(&where_(&cfg, &missing).unwrap_err()), "no-login");
         assert_eq!(code(&forget(&cfg, &missing).unwrap_err()), "no-login");
+    }
+
+    /// The missing program shows that the CLI is not asked for its version first.
+    #[test]
+    fn where_refuses_a_busy_binding_before_it_starts_the_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let native = cfg.home.join(crate::agy::auth::NATIVE);
+        hgl_ai_kit::adaptor::login::private_dir(&native).unwrap();
+        let token = native.join(crate::agy::auth::UNIFIED);
+        std::fs::write(&token, "fixture").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let req = json!({"account": "agy-a", "binding": worker()});
+        let login = cfg.checked("agy-a").unwrap();
+        let held = session::prepare(&login, &binding_of(&req).unwrap()).unwrap();
+        let busy = where_(&cfg, &req).unwrap_err().to_string();
+        assert!(busy.contains("in use by another command"), "{busy}");
+        drop(held);
+        let e = where_(&cfg, &req).unwrap_err().to_string();
+        assert!(e.contains("not installed"), "{e}");
     }
 
     #[test]

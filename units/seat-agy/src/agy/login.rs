@@ -193,12 +193,12 @@ pub async fn login(
         };
         let talk = async { tokio::try_join!(submit, drain(output), drain(diagnostic)) };
         // The exit ends it: no person is waited for, nor a helper that holds a pipe.
-        let status = tokio::select! {
+        tokio::select! {
             biased;
-            status = cli.wait() => status,
+            exited = cli.exited() => exited,
             told = talk => {
                 told?;
-                cli.wait().await
+                cli.exited().await
             }
         }
         .map_err(waiting)?;
@@ -206,21 +206,28 @@ pub async fn login(
             // An old token must not pass for this sign-in.
             return Err(failed("refused", "the CLI ended before it had the code"));
         }
-        Ok::<_, Failed>((status.success(), address))
+        Ok::<_, Failed>(address)
     };
     let done = tokio::select! {
         r = flow => Some(r),
         () = give_up => None,
     };
-    if !matches!(done, Some(Ok(_))) {
+    let shown = match done {
+        Some(Ok(address)) => address,
         // A sign-in that failed or was given up takes its CLI with it.
-        cli.kill().await;
-    }
-    let (ok, shown) = match done {
-        Some(r) => r?,
-        None => return Err(failed("timed-out", "the sign-in was not done in time")),
+        failure => {
+            cli.kill().await;
+            return Err(match failure {
+                Some(Err(e)) => e,
+                _ => failed("timed-out", "the sign-in was not done in time"),
+            });
+        }
     };
-    if !ok || !auth::safe_login(&dir) || !matches!(auth::active(cfg).await, Ok(Some(_))) {
+    let status = cli.wait().await.map_err(waiting)?;
+    if !status.success()
+        || !auth::safe_login(&dir)
+        || !matches!(auth::active(cfg).await, Ok(Some(_)))
+    {
         return Err(failed("refused", "the CLI did not sign the login in"));
     }
     Ok(json!({"account": account, "signed_in": true, "code": shown}))

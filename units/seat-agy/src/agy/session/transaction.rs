@@ -4,7 +4,7 @@
 //!
 //! A turn can write here and over the session files, so nothing in them may
 //! wedge import or forget (#2801). The caller holds the binding.
-use super::{TAG, conversation, local, read, stage, write};
+use super::{TAG, conversation, id_ok, local, read, stage, write};
 use std::{fs, io, os::unix::fs::PermissionsExt as _, path::Path};
 
 const WORK: &str = ".hgl-import";
@@ -78,28 +78,47 @@ fn restore(path: &Path, backup: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// Recovery accepts only a conversation id from the binding. It never uses
-// a saved path or publishes a saved record outside this turn-writable home.
+/// The conversation of a pending record. `None`: import never writes one like
+/// this, so a turn did, and there is nothing to restore. A read that fails
+/// says neither.
+fn pending(work: &Path) -> io::Result<Option<String>> {
+    for (name, needed) in [
+        ("id", true),
+        (PENDING, true),
+        ("data", false),
+        ("tag", false),
+    ] {
+        let file = work.join(name);
+        let regular = there(&file)? && file.symlink_metadata()?.is_file();
+        if !regular && (needed || there(&file)?) {
+            return Ok(None);
+        }
+    }
+    match read(&work.join("id"), 128) {
+        Ok(id) => Ok(String::from_utf8(id).ok().filter(|id| id_ok(id))),
+        // Its size, links or mode, which import would not have written.
+        Err(e) if e.raw_os_error().is_none() || e.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Restore the prior session and drop the record. A genuine record stays
+/// until its restore succeeds. Recovery accepts only a conversation id from the
+/// binding. It never uses a saved path or publishes a saved record outside
+/// this turn-writable home.
 pub(super) fn recover(dir: &Path) -> io::Result<()> {
     let work = dir.join(WORK);
     if there(&work)? && work.symlink_metadata()?.is_dir() {
-        let flag = work.join(PENDING);
-        if there(&flag)? {
-            let id = String::from_utf8(read(&work.join("id"), 128)?).map_err(io::Error::other)?;
+        open_up(&work)?;
+        if let Some(id) = pending(&work)? {
             restore(&conversation(dir, &id)?, &work.join("data"))?;
             restore(&dir.join(TAG), &work.join("tag"))?;
-            remove(&flag)?;
+            remove(&work.join(PENDING))?;
         }
     }
     remove(&work)
-}
-
-/// Recover the prior session, or drop a record that names none: a turn wrote it.
-pub(super) fn recover_or_discard(dir: &Path) -> io::Result<()> {
-    recover(dir).or_else(|e| {
-        tracing::warn!("discarding the import record: {e}");
-        remove(&dir.join(WORK))
-    })
 }
 
 pub(super) fn install(
