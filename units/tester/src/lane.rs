@@ -542,7 +542,7 @@ impl Lane {
             }
         }
         let text =
-            fs::read_to_string(pack.join("tests.toml")).context("missing packed tests.toml")?;
+            crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
         let mut recipe = Recipe::parse(&text)?;
         ensure!(
             recipe.repo == r["repo"] && recipe.unit.as_ref().is_none_or(|u| u == &r["unit"]),
