@@ -280,7 +280,7 @@ both refs before the next holder reconciles the missed push.
 
 ## Limits before live use
 
-- The forge must run the receiver (#3248, #3255) with `landing-attempt.v1` and with
+- The forge must run the receiver with `landing-attempt.v1` (#3358) and with
   hub reads of every bound stream (`contracts/receiver/hub.toml`). `override merge`
   stays closed.
 - Each refresh writes the risk document again, also when nothing changed. One
