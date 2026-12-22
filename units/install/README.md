@@ -272,9 +272,9 @@ forge again with the row and `replace = true`, then restart it. If its token was
 made without rows, it cannot write: see "Rights" below.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
-their own, with doctor, the operator's commands, a first review by the rules below
-and a later row. It joins units, so no suite runs it. Run it before a first start from a new
-release set.
+their own, with doctor, the operator's commands, a first review by the rules below,
+its clean receipt up to the lander's ask, and a later row. It joins units, so no
+suite runs it. Run it before a first start from a new release set.
 
 ## First rules
 
