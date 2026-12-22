@@ -173,6 +173,7 @@ mod tests {
             )),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let (b, c) = (client("second"), client("third"));
         let owner = p.connect("bridge.first");
