@@ -24,8 +24,8 @@ named in `#2398`):
   `age`, `Stale`, `window_minutes`, `stale`, `table` (collectors stay in the
   seat adaptors and bridge).
 - `crates/bus/src/usage.rs` -> `src/store.rs` and `src/fold.rs`: newest-wins
-  folding, exhaustion inheritance, live label overlay, `forget`, and same-login
-  `supersede` keyed by `(host, runtime, user, login)` for profile-less records.
+  folding (place-ordered here, see below), exhaustion inheritance, live label
+  overlay, `forget`, and same-login `supersede` keyed by `(host, runtime, user, login)` for profile-less records.
 - `crates/hgl-ai/src/cmd/usage.rs` -> `src/command.rs`: `show`, `label`, `forget`.
 - `src/schema.rs` and `build.rs`: copied from `units/state/` to validate
   contract schemas embedded at build time.
@@ -34,6 +34,11 @@ named in `#2398`):
 
 - `evt.bridge.account.v1` readings with `signed_in: false` succeed without
   writing `doc.usage.account.*`.
+- A login's readings, and which of its accounts is current (`replaced_by`), go by
+  `EVT` stream `place` alone. v2 went by `observed_at`, which a wrong clock or an
+  idle account's old log can set back or ahead. Two logins of one vendor account
+  still share one document, so between logins a reading must also have the newer
+  `observed_at`.
 - Readings and `rewrite` overrides are ordered on `EVT` stream `place`:
   `rewrite` records `doc.usage.rewrite.<request>` (idempotency and restart
   journal), keeps `place` on the `EVT` scale (`prev.place`), and `handle` lifts

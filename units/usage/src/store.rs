@@ -4,10 +4,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use hgl_ai_kit::{
-    Doc, Hub, HubError, Revision,
-    clock::{parse_stamp, utc_stamp},
-};
+use hgl_ai_kit::{Doc, Hub, HubError, Revision, clock::utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -291,43 +288,6 @@ pub async fn read_records(hub: &dyn Hub) -> Result<Vec<UsageRecord>> {
     Ok(records)
 }
 
-/// Whether `other` was reported before `rec` on the same login: an earlier `observed_at`,
-/// or the same second with a lower stream `place`. Adapted from v2 `crates/bus/src/usage.rs`.
-fn reported_before(old: &UsageRecord, rec: &UsageRecord, own_place: Option<u64>) -> bool {
-    match (parse_stamp(&old.observed_at), parse_stamp(&rec.observed_at)) {
-        (Some(old_at), Some(new_at)) if old_at == new_at => {
-            own_place.is_some_and(|own| old.place < own)
-        }
-        (Some(old_at), Some(new_at)) => old_at < new_at,
-        _ => false,
-    }
-}
-
-/// Ordering rank for a same-login record observed after `rec`: `(observed_at, unmarked, place)`.
-/// Adapted from v2 `crates/bus/src/usage.rs` (hgl-ai#1923).
-fn reported_after(
-    other: &UsageRecord,
-    rec: &UsageRecord,
-    own_place: Option<u64>,
-) -> Option<(hgl_ai_kit::Time, bool, u64)> {
-    let (Some(other_at), Some(rec_at)) = (
-        parse_stamp(&other.observed_at),
-        parse_stamp(&rec.observed_at),
-    ) else {
-        return None;
-    };
-    if other_at > rec_at {
-        Some((other_at, other.replaced_by.is_none(), other.place))
-    } else if other_at == rec_at
-        && other.replaced_by.is_none()
-        && own_place.is_some_and(|own| other.place > own)
-    {
-        Some((other_at, true, other.place))
-    } else {
-        None
-    }
-}
-
 fn same_login(a: &UsageRecord, b: &UsageRecord) -> bool {
     a.host == b.host
         && a.runtime == b.runtime
@@ -337,113 +297,98 @@ fn same_login(a: &UsageRecord, b: &UsageRecord) -> bool {
         && a.login == b.login
 }
 
+/// The other accounts that `rec`'s login has reported, without the forgotten ones.
+async fn login_siblings(
+    hub: &dyn Hub,
+    rec: &UsageRecord,
+    forgotten: &BTreeMap<String, Forgotten>,
+) -> Result<Vec<UsageRecord>> {
+    let own = rec.doc_name();
+    let mut out = Vec::new();
+    for name in hub
+        .doc_keys(&format!("{ACCOUNT_PREFIX}{}.", rec.runtime))
+        .await?
+    {
+        if name != own
+            && let Some(other) = load_winning_record(hub, &name).await?
+            && same_login(&other, rec)
+            && !is_forgotten(&other, forgotten)
+        {
+            out.push(other);
+        }
+    }
+    Ok(out)
+}
+
+/// The account that the login reported after `rec`, if any. A marked one is left out: the
+/// login has left it, and its place may be that of a rewrite and not of a report.
+fn reported_after<'a>(rec: &UsageRecord, siblings: &'a [UsageRecord]) -> Option<&'a UsageRecord> {
+    siblings
+        .iter()
+        .filter(|other| other.place > rec.place && other.replaced_by.is_none())
+        .max_by_key(|other| other.place)
+}
+
 /// Mark other accounts of the same `(host, runtime, user, login)` (profile-less) as replaced
-/// by `rec`, or mark `rec` itself replaced if a newer login is already held. Returns the
-/// `<runtime>.<account>` keys marked. Adapted from v2 `Bus::usage_supersede`.
+/// by `rec`, or mark `rec` itself replaced if the login reported another account later.
+/// "Later" is the stream place, never the sender's `observed_at` (hgl-ai#2984): an account
+/// that the login returns to can carry an older observation than the one it left. Returns
+/// the `<runtime>.<account>` keys marked. Adapted from v2 `Bus::usage_supersede`.
 pub async fn supersede(hub: &dyn Hub, rec: &UsageRecord) -> Result<Vec<String>> {
     rec.validate()?;
-    let mut marked = Vec::new();
     if rec.profile.is_some() {
-        return Ok(marked);
+        return Ok(Vec::new());
     }
     let forgotten = read_forgotten(hub).await?;
     let own = rec.doc_name();
-    let own_place = load_record(hub, &own).await?.and_then(|(held, _)| {
-        (held.host == rec.host
-            && held.profile.is_none()
-            && held.user == rec.user
-            && held.login == rec.login
-            && held.observed_at == rec.observed_at
-            && held.replaced_by.is_none()
-            && !is_forgotten(&held, &forgotten))
-        .then_some(held.place)
-    });
-
-    let prefix = format!("{ACCOUNT_PREFIX}{}.", rec.runtime);
-    let mut earlier = Vec::new();
-    let mut newest: Option<(hgl_ai_kit::Time, bool, u64, String)> = None;
-    for name in hub.doc_keys(&prefix).await? {
-        if name == own {
-            continue;
-        }
-        let Some(other) = load_winning_record(hub, &name).await? else {
-            continue;
-        };
-        if is_forgotten(&other, &forgotten)
-            || !same_login(&other, rec)
-            || other.account == rec.account
-        {
-            continue;
-        }
-        if let Some(rank) = reported_after(&other, rec, own_place) {
-            if newest
-                .as_ref()
-                .is_none_or(|best| rank > (best.0, best.1, best.2))
-            {
-                newest = Some((rank.0, rank.1, rank.2, other.account));
-            }
-        } else if other.replaced_by.as_deref() != Some(rec.account.as_str())
-            && reported_before(&other, rec, own_place)
-        {
-            earlier.push(name);
-        }
+    // Only a record that is still held, and not yet left by its login, marks or is marked.
+    let is_held = |held: &UsageRecord| {
+        same_login(held, rec) && held.place == rec.place && held.replaced_by.is_none()
+    };
+    if !load_record(hub, &own)
+        .await?
+        .is_some_and(|(held, _)| is_held(&held) && !is_forgotten(&held, &forgotten))
+    {
+        return Ok(Vec::new());
     }
 
-    if let Some((_, _, _, replacer)) = newest {
-        if own_place.is_some() {
-            let updated = update_cas(hub, &own, |doc| {
-                let Some(doc) = doc else {
-                    return Ok(None);
-                };
-                let Ok(mut held) = serde_json::from_value::<UsageRecord>(doc.value.clone()) else {
-                    return Ok(None);
-                };
-                if held.validate().is_err()
-                    || held.doc_name() != own
-                    || held.host != rec.host
-                    || held.profile.is_some()
-                    || held.user != rec.user
-                    || held.login != rec.login
-                    || held.observed_at != rec.observed_at
-                    || held.replaced_by.is_some()
-                {
-                    return Ok(None);
-                }
-                held.replaced_by = Some(replacer.clone());
-                Ok(Some(serde_json::to_value(&held)?))
-            })
-            .await?;
-            if updated.is_some() {
-                marked.push(rec.key());
-            }
-        }
-        return Ok(marked);
-    }
-
-    for name in earlier {
+    let is_earlier = |other: &UsageRecord| {
+        same_login(other, rec)
+            && other.place < rec.place
+            && other.replaced_by.as_deref() != Some(rec.account.as_str())
+    };
+    let siblings = login_siblings(hub, rec, &forgotten).await?;
+    let (targets, replacer) = match reported_after(rec, &siblings) {
+        Some(later) => (vec![rec], later.account.clone()),
+        None => (
+            siblings.iter().filter(|other| is_earlier(other)).collect(),
+            rec.account.clone(),
+        ),
+    };
+    let mut marked = Vec::new();
+    for target in targets {
+        let name = target.doc_name();
         let updated = update_cas(hub, &name, |doc| {
             let Some(doc) = doc else {
                 return Ok(None);
             };
-            let Ok(mut old) = serde_json::from_value::<UsageRecord>(doc.value.clone()) else {
+            let Ok(mut held) = serde_json::from_value::<UsageRecord>(doc.value.clone()) else {
                 return Ok(None);
             };
-            if old.validate().is_err()
-                || old.doc_name() != name
-                || !same_login(&old, rec)
-                || old.account == rec.account
-                || old.replaced_by.as_deref() == Some(rec.account.as_str())
-                || !reported_before(&old, rec, own_place)
-            {
+            let still = if name == own {
+                is_held(&held)
+            } else {
+                is_earlier(&held)
+            };
+            if held.validate().is_err() || held.doc_name() != name || !still {
                 return Ok(None);
             }
-            old.replaced_by = Some(rec.account.clone());
-            Ok(Some(serde_json::to_value(&old)?))
+            held.replaced_by = Some(replacer.clone());
+            Ok(Some(serde_json::to_value(&held)?))
         })
         .await?;
         if updated.is_some() {
-            let key = name.strip_prefix(ACCOUNT_PREFIX).unwrap_or(&name);
-            marked.push(key.to_owned());
+            marked.push(target.key());
         }
     }
     Ok(marked)

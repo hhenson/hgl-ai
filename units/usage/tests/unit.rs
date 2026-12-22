@@ -100,7 +100,7 @@ async fn usage_keeps_the_newest_observation_and_labels() {
     let msg1 = hub.fetch(&m1.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg1).await, hgl_ai_kit::Handled::Done);
 
-    // Older reading at a higher place is ignored.
+    // Another login's older reading at a higher place is ignored.
     let r_old = reading("host-2", "acct-1", "20261127T090000Z");
     let m2 = bridge.publish(send(&r_old, "e2")).await.unwrap();
     let msg2 = hub.fetch(&m2.id).await.unwrap().unwrap();
@@ -110,7 +110,7 @@ async fn usage_keeps_the_newest_observation_and_labels() {
     assert_eq!(got[0].host, "host-1");
     assert_eq!(got[0].observed_at, "20261127T100000Z");
 
-    // Equal observation is ignored as stale.
+    // Another login's equal observation is ignored as stale.
     let r_eq = reading("host-2", "acct-1", "20261127T100000Z");
     let m3 = bridge.publish(send(&r_eq, "e3")).await.unwrap();
     let msg3 = hub.fetch(&m3.id).await.unwrap().unwrap();
@@ -423,11 +423,11 @@ async fn usage_late_logins_and_same_second_ties() {
             .collect::<std::collections::BTreeMap<_, _>>()
     };
 
-    // Out of order: b (11:00) lands before a (10:00). a marks itself replaced by b.
+    // Out of order: b (place 2) lands before a (place 1). a marks itself replaced by b.
     let a = reading("host-1", "late-a", "20261127T100000Z");
     let b = reading("host-1", "late-b", "20261127T110000Z");
-    assert!(report(&b, 1).await.0.is_empty());
-    let (marked, _) = report(&a, 2).await;
+    assert!(report(&b, 2).await.0.is_empty());
+    let (marked, _) = report(&a, 1).await;
     assert_eq!(marked, [format!("codex.{}", a.account)]);
     let m = marks(store::read_records(&hub).await.unwrap());
     assert_eq!(m[&format!("codex.{}", b.account)], None);
@@ -436,15 +436,15 @@ async fn usage_late_logins_and_same_second_ties() {
         Some(b.account.as_str())
     );
 
-    // Multiple newer logins: picks newest unmarked (c at 12:00 over b at 11:00).
+    // Multiple later logins: picks the latest (c at place 13 over b at place 12).
     let z = reading("host-m", "z", "20261127T090000Z");
     let b2 = reading("host-m", "b2", "20261127T110000Z");
     let c2 = reading("host-m", "c2", "20261127T120000Z");
     let a2 = reading("host-m", "a2", "20261127T100000Z");
     report(&z, 10).await;
-    report(&b2, 11).await;
-    report(&c2, 12).await;
-    let (marked, _) = report(&a2, 13).await;
+    report(&b2, 12).await;
+    report(&c2, 13).await;
+    let (marked, _) = report(&a2, 11).await;
     assert_eq!(marked, [format!("codex.{}", a2.account)]);
     let m = marks(store::read_records(&hub).await.unwrap());
     assert_eq!(
@@ -483,14 +483,14 @@ async fn usage_late_logins_and_same_second_ties() {
     assert_eq!(m[&rd.key()].as_deref(), Some(re.account.as_str()));
     assert_eq!(m[&re.key()], None);
 
-    // Out-of-order against two newer same-second logins picks the unmarked one.
+    // Out-of-order against two later same-second logins picks the unmarked one.
     let s1 = reading("host-tie-newer", "tn1", "20261127T110000Z");
     let s2 = reading("host-tie-newer", "tn2", "20261127T110000Z");
     let early = reading("host-tie-newer", "tne", "20261127T100000Z");
-    report(&s1, 40).await;
-    assert_eq!(report(&s2, 41).await.0, [format!("codex.{}", s1.account)]);
+    report(&s1, 41).await;
+    assert_eq!(report(&s2, 42).await.0, [format!("codex.{}", s1.account)]);
     assert_eq!(
-        report(&early, 42).await.0,
+        report(&early, 40).await.0,
         [format!("codex.{}", early.account)]
     );
     let m = marks(store::read_records(&hub).await.unwrap());
@@ -504,13 +504,13 @@ async fn usage_late_logins_and_same_second_ties() {
     );
     assert_eq!(m[&format!("codex.{}", s2.account)], None);
 
-    // Stale own record marks nothing.
+    // An account's own earlier reading marks nothing.
     let mid = reading("host-self", "v", "20261127T110000Z");
     let newer_self = reading("host-self", "u", "20261127T120000Z");
     let old_self = reading("host-self", "u", "20261127T100000Z");
     report(&mid, 50).await;
     report(&newer_self, 51).await;
-    assert!(report(&old_self, 52).await.0.is_empty());
+    assert!(report(&old_self, 49).await.0.is_empty());
     let m = marks(store::read_records(&hub).await.unwrap());
     assert_eq!(m[&format!("codex.{}", newer_self.account)], None);
     assert_eq!(
@@ -526,7 +526,7 @@ async fn usage_late_logins_and_same_second_ties() {
         [format!("codex.{}", gone.account)]
     );
     let live = reading("host-fg", "fg-live", "20261127T170000Z");
-    assert!(report(&live, 61).await.0.is_empty());
+    assert!(report(&live, 59).await.0.is_empty());
     let m = marks(store::read_records(&hub).await.unwrap());
     assert_eq!(m[&format!("codex.{}", live.account)], None);
 
@@ -557,19 +557,18 @@ async fn usage_late_logins_and_same_second_ties() {
                     .unwrap();
                 let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
                 assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
+                (sent.place.seq, r.account)
             });
         }
-        set.join_all().await;
+        let current = set.join_all().await.into_iter().max().unwrap().1;
         let m = marks(store::read_records(&hub).await.unwrap());
-        assert_eq!(m[&format!("codex.{}", t3.account)], None, "round {round}");
-        assert!(
-            m[&format!("codex.{}", t1.account)].is_some(),
-            "round {round}"
-        );
-        assert!(
-            m[&format!("codex.{}", t2.account)].is_some(),
-            "round {round}"
-        );
+        for r in [&t1, &t2, &t3] {
+            assert_eq!(
+                m[&format!("codex.{}", r.account)].is_none(),
+                r.account == current,
+                "round {round}"
+            );
+        }
     }
     for round in 0..8u32 {
         let host = format!("tie3-{round}");
@@ -1180,8 +1179,8 @@ async fn rewrite_recomputes_when_target_moved_and_reading_redelivery_supersedes(
 
     let r1 = reading("host-race", "acct-old", "20261218T160000Z");
     let r2 = reading("host-race", "acct-new", "20261218T170000Z");
-    let rec1 = record_from(&r1, 5);
-    let rec2 = record_from(&r2, 6);
+    let rec1 = record_from(&r1, 1);
+    let rec2 = record_from(&r2, 1);
     hub.doc_create(&rec1.doc_name(), serde_json::to_value(&rec1).unwrap())
         .await
         .unwrap();
@@ -1191,10 +1190,13 @@ async fn rewrite_recomputes_when_target_moved_and_reading_redelivery_supersedes(
 
     // Simulate redelivery of r2 at its own place after a crash before supersede ran.
     let bridge = bus.connect("bridge");
-    let mut d = reading_draft(&r2);
-    d.body = strip_nulls(d.body);
-    let sent = bridge.publish(d.id("redeliv-r2")).await.unwrap();
-    // Publish a second reading so the doc has exact place == sent.place.seq.
+    for (r, id) in [(&r1, "deliv-r1"), (&r2, "redeliv-r2")] {
+        let mut d = reading_draft(r);
+        d.body = strip_nulls(d.body);
+        bridge.publish(d.id(id)).await.unwrap();
+    }
+    let sent = hub.fetch("redeliv-r2").await.unwrap().unwrap();
+    // The doc has the exact place of that reading.
     let mut rec2_at_place = rec2.clone();
     rec2_at_place.place = sent.place.seq;
     let rev = hub
@@ -1210,8 +1212,7 @@ async fn rewrite_recomputes_when_target_moved_and_reading_redelivery_supersedes(
     )
     .await
     .unwrap();
-    let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
-    assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
+    assert_eq!(svc.handle(&ctx, &sent).await, hgl_ai_kit::Handled::Done);
     let old_after: UsageRecord =
         serde_json::from_value(hub.doc_get(&rec1.doc_name()).await.unwrap().unwrap().value)
             .unwrap();
@@ -2142,4 +2143,130 @@ async fn f7_unreadable_rewrite_journal_does_not_block_other_accounts_or_start() 
         svc.way(&ctx, &req, &ov).await,
         hgl_ai_kit::WayOutcome::Refused(ref why) if why.contains("ov-f7-corrupt")
     ));
+}
+
+/// A hub whose bridges have an identity for each host, and the service on it.
+fn fixture() -> (MemoryHub, impl Hub + Clone, UsageService, hgl_ai_kit::Ctx) {
+    let (bus, _) = MemoryHub::scripted();
+    bus.unit("bridge", "bridge", true);
+    let hub = bus.connect("usage");
+    let ctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+    (bus, hub, UsageService::default(), ctx)
+}
+
+/// Publish `r` as its host's bridge and give it to the service; returns its stream place.
+async fn give(
+    bus: &MemoryHub,
+    svc: &UsageService,
+    ctx: &hgl_ai_kit::Ctx,
+    r: &AccountReading,
+    id: &str,
+) -> u64 {
+    let bridge = bus.connect(&format!("bridge.{}", r.host));
+    let mut d = reading_draft(r);
+    d.body = strip_nulls(d.body);
+    let sent = bridge.publish(d.id(id)).await.unwrap();
+    let msg = ctx.hub.fetch(&sent.id).await.unwrap().unwrap();
+    assert_eq!(svc.handle(ctx, &msg).await, hgl_ai_kit::Handled::Done);
+    sent.place.seq
+}
+
+async fn stored(hub: &dyn Hub, r: &AccountReading) -> UsageRecord {
+    store::load_record(hub, &usage_doc_name(r.runtime, &r.account))
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+}
+
+/// hgl-ai#2984, failure 1: a host's clock ran a day ahead and was corrected. The next
+/// reading has an earlier `observed_at` and a later place, and it counts.
+#[tokio::test]
+async fn a_corrected_clock_does_not_freeze_the_figures() {
+    let (bus, hub, svc, ctx) = fixture();
+
+    let mut ahead = reading("host-1", "clock", "20261219T120000Z");
+    ahead.buckets[0].used_pct = 100.0;
+    ahead.buckets[0].resets_at = Some("20261218T120500Z".into());
+    let first = give(&bus, &svc, &ctx, &ahead, "clock-ahead").await;
+    assert_eq!(stored(&hub, &ahead).await.buckets[0].used_pct, 100.0);
+
+    let mut corrected = reading("host-1", "clock", "20261218T121000Z");
+    corrected.buckets[0].used_pct = 5.0;
+    let second = give(&bus, &svc, &ctx, &corrected, "clock-right").await;
+    let held = stored(&hub, &corrected).await;
+    assert_eq!(held.buckets[0].used_pct, 5.0);
+    assert_eq!(held.collected_at, "20261218T121000Z");
+    assert_eq!(held.place, second);
+    assert!(held.exhaustion.is_empty());
+
+    // The first reading given again (redelivered or unskipped) keeps its place: no change.
+    let again = hub.fetch("clock-ahead").await.unwrap().unwrap();
+    assert_eq!(again.place.seq, first);
+    assert_eq!(svc.handle(&ctx, &again).await, hgl_ai_kit::Handled::Done);
+    assert_eq!(stored(&hub, &corrected).await, held);
+
+    // Another login of the same vendor account, idle since before: its older figures have
+    // the later place and still do not replace the newer ones.
+    let mut idle = reading("host-2", "clock", "20261218T090000Z");
+    idle.buckets[0].used_pct = 77.0;
+    give(&bus, &svc, &ctx, &idle, "clock-idle").await;
+    assert_eq!(stored(&hub, &corrected).await, held);
+}
+
+/// hgl-ai#2984, failure 2: a login goes back to an account whose newest rollout is older
+/// than that of the account it left. The account signed in now is the current one.
+#[tokio::test]
+async fn an_account_signed_in_again_with_an_older_observation_is_current() {
+    let (bus, hub, svc, ctx) = fixture();
+
+    let mut x = reading("host-1", "login-x", "20261218T120000Z");
+    x.buckets[0].used_pct = 100.0;
+    let mut y = reading("host-1", "login-y", "20261218T090000Z");
+    y.buckets[0].used_pct = 5.0;
+    give(&bus, &svc, &ctx, &x, "x-1").await;
+    // The second reading of y has the same observed_at: no turn has run on it yet.
+    for id in ["y-1", "y-2"] {
+        let place = give(&bus, &svc, &ctx, &y, id).await;
+        let held = stored(&hub, &y).await;
+        assert_eq!(held.replaced_by, None, "{id}");
+        assert_eq!(held.place, place, "{id}");
+        assert_eq!(
+            stored(&hub, &x).await.replaced_by.as_deref(),
+            Some(y.account.as_str()),
+            "{id}"
+        );
+    }
+
+    // The reading of x given again changes neither.
+    let before = (stored(&hub, &x).await, stored(&hub, &y).await);
+    let again = hub.fetch("x-1").await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &again).await, hgl_ai_kit::Handled::Done);
+    assert_eq!((stored(&hub, &x).await, stored(&hub, &y).await), before);
+
+    // A rewrite of x has a later place than y's last reading. It is no report of the login:
+    // y given again stays current.
+    let (req, ov) = rewrite_req("ov-x", "codex", &x.account, 0.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let (mut lifted, rev) = store::load_record(&hub, &usage_doc_name(x.runtime, &x.account))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(advance_override_place(&mut lifted, "ov-x", 50));
+    hub.doc_update(
+        &lifted.doc_name(),
+        serde_json::to_value(&lifted).unwrap(),
+        rev,
+    )
+    .await
+    .unwrap();
+    let again = hub.fetch("y-2").await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &again).await, hgl_ai_kit::Handled::Done);
+    assert_eq!(stored(&hub, &y).await.replaced_by, None);
 }
