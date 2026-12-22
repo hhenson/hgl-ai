@@ -246,6 +246,7 @@ schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
 check_limit = "10s"                 # for the whole check under the locks
+answer_wait = "2s"                  # for each lock to say that it was kept
 ```
 
 ```sh
@@ -264,8 +265,12 @@ change comes after that check, only the forge's log has the reason.
 Limits:
 - It does not compare hub revisions or the landing settings file yet. Live
   landing stays closed until it does (criterion 2 of #2962).
-- If a process that holds the locks is killed between the check and Git's commit,
-  the push can commit without them. The forge's log then names the PR and head.
+- If a process that holds the locks is killed (SIGKILL) between the check and
+  Git's commit, the push can commit without them. The forge's log then names the
+  PR and head, as it does if a lock gives no answer in `answer_wait`. If it was
+  the source's `git`, its `<branch>.lock` file stays until someone removes it.
+  SIGTERM, as from a restart of the forge, does not end these processes: they go
+  on until the push has ended.
 - While the locks are held, every write to the forge waits. After the check they
   have no time limit: Git moves `main` and the mark one after the other, and
   ending the push then could move only one.

@@ -3,8 +3,9 @@
 //!
 //! A hook ends before Git commits, so a second process keeps the locks. The
 //! `committed` or `aborted` hook tells it to let go. It also lets go when the
-//! push is gone: Git can then commit nothing more. It never ends a push itself,
-//! because Git moves main and the mark one after the other.
+//! push is gone: Git can then commit nothing more. Nothing else makes it let go,
+//! not even a restart of the forge. It never ends a push itself, because Git
+//! moves main and the mark one after the other.
 use super::{Config, Land, Place, facts, wait};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -71,46 +72,104 @@ pub(super) fn start(place: &Place, ask: &Request) -> Result<()> {
     }
     let mut said = String::new();
     BufReader::new(&mut out).read_line(&mut said)?;
+    ensure!(!said.is_empty(), "refused: the check ended with no answer");
     ensure!(said.trim() == HELD, "refused: {}", said.trim());
     Ok(())
 }
 
 /// Run by the `committed` or `aborted` hook. Returns once the locks are gone,
-/// so that the forge's own work after the push never waits for them. True if a
-/// holder kept them until now; most transactions have none.
-pub(super) fn release(place: &Place) -> bool {
+/// so that the forge's own work after the push does not wait for them. True if
+/// the holder says within `limit` that both were kept until now.
+pub(super) fn release(place: &Place, limit: Duration) -> bool {
     let kept = || -> Result<String> {
         let (_dir, path) = socket(place)?;
         let mut text = String::new();
-        UnixStream::connect(path)?.read_to_string(&mut text)?;
+        let mut holder = UnixStream::connect(path)?;
+        holder.set_read_timeout(Some(limit))?;
+        holder.read_to_string(&mut text)?;
         Ok(text)
     };
     kept().is_ok_and(|text| text == KEPT)
 }
 
-/// A Git transaction on the source branch that only verifies it. While it is
-/// prepared, no push, edit, deletion or rename can change the branch.
-struct SourceLock {
-    child: Child,
-    ask: Option<ChildStdin>,
-    say: BufReader<ChildStdout>,
+/// Block SIGTERM here and in the processes started from now on. A restart of
+/// the forge sends it to all of them at once. To ignore it is not enough: Git
+/// then still removes its lock.
+fn outlast_sigterm() -> Result<()> {
+    let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `sigemptyset` fills `set` before the other calls read it.
+    let blocked = unsafe {
+        libc::sigemptyset(set.as_mut_ptr()) == 0
+            && libc::sigaddset(set.as_mut_ptr(), libc::SIGTERM) == 0
+            && libc::sigprocmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut()) == 0
+    };
+    ensure!(blocked, "cannot block SIGTERM");
+    Ok(())
 }
 
-impl SourceLock {
-    fn take(cfg: &Config, at: &facts::Binding, head: &str) -> Result<Self> {
-        let ms = wait(&cfg.source_wait)?.as_millis();
-        let mut child = facts::git_in(&at.dir)
-            .args(["-c", &format!("core.filesRefLockTimeout={ms}")])
-            .args(["update-ref", "--stdin"])
+/// A process that holds a lock in a transaction of its own.
+pub(super) struct Locker {
+    pub child: Child,
+    pub ask: Option<ChildStdin>,
+    pub say: BufReader<ChildStdout>,
+}
+
+impl Locker {
+    pub fn start(cmd: &mut Command) -> Result<Self> {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut lock = Self {
+        Ok(Self {
             ask: child.stdin.take(),
             say: BufReader::new(child.stdout.take().context("no pipe")?),
             child,
+        })
+    }
+
+    /// End the transaction with `text`. The program says `want` only if it was
+    /// still open, so the lock was kept until now. Without that answer within
+    /// `limit` the process is ended: the forge must not wait for it for ever.
+    pub fn release(&mut self, text: &str, want: &str, limit: Duration) -> bool {
+        let mut end = || -> Result<bool> {
+            let ask = self.ask.as_mut().context("no pipe")?;
+            ask.write_all(text.as_bytes())?;
+            if ready([self.say.get_ref().as_raw_fd()], Some(limit))?.is_none() {
+                return Ok(false);
+            }
+            let mut line = String::new();
+            self.say.read_line(&mut line)?;
+            Ok(line.trim_end() == want)
         };
+        let kept = end().unwrap_or(false);
+        if !kept {
+            let _ = self.child.kill();
+        }
+        kept
+    }
+}
+
+impl Drop for Locker {
+    // Git and `sqlite3` give up an open transaction when their input ends.
+    fn drop(&mut self) {
+        drop(self.ask.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// A Git transaction on the source branch that only verifies it. While it is
+/// prepared, no push, edit, deletion or rename can change the branch.
+struct SourceLock(Locker);
+
+impl SourceLock {
+    fn take(cfg: &Config, at: &facts::Binding, head: &str) -> Result<Self> {
+        let ms = wait(&cfg.source_wait)?.as_millis();
+        let mut lock = Locker::start(
+            facts::git_in(&at.dir)
+                .args(["-c", &format!("core.filesRefLockTimeout={ms}")])
+                .args(["update-ref", "--stdin"]),
+        )?;
         let ask = lock.ask.as_mut().context("no pipe")?;
         write!(ask, "start\nverify {} {head}\nprepare\n", at.branch)?;
         ask.flush()?;
@@ -122,20 +181,11 @@ impl SourceLock {
                 "the head moved, or its branch is in use"
             );
         }
-        Ok(lock)
+        Ok(Self(lock))
     }
-}
 
-/// The process still runs, so what it locked is locked.
-pub(super) fn alive(child: &mut Child) -> bool {
-    matches!(child.try_wait(), Ok(None))
-}
-
-impl Drop for SourceLock {
-    // Git gives up a prepared transaction when its input ends.
-    fn drop(&mut self) {
-        drop(self.ask.take());
-        let _ = self.child.wait();
+    fn release(mut self, limit: Duration) -> bool {
+        self.0.release("abort\n", "abort: ok", limit)
     }
 }
 
@@ -161,6 +211,18 @@ fn ready<const N: usize>(fds: [i32; N], limit: Option<Duration>) -> Result<Optio
     Ok(fds.iter().position(|f| f.revents != 0))
 }
 
+/// Wait for the hook that says how the transaction ended, or for the end of the
+/// push: then `None`. An interrupted wait starts again.
+fn ended(line: &UnixListener, push: &OwnedFd) -> Option<UnixStream> {
+    loop {
+        match ready([line.as_raw_fd(), push.as_raw_fd()], None) {
+            Ok(Some(0)) => return line.accept().ok().map(|(hook, _)| hook),
+            Ok(Some(_)) => return None,
+            Ok(None) | Err(_) => {}
+        }
+    }
+}
+
 pub(super) fn serve(place: &Place, text: &str) -> Result<()> {
     match held(place, text) {
         Ok(()) => Ok(()),
@@ -173,32 +235,31 @@ pub(super) fn serve(place: &Place, text: &str) -> Result<()> {
 }
 
 fn held(place: &Place, text: &str) -> Result<()> {
+    outlast_sigterm()?;
     let ask: Request = serde_json::from_str(text)?;
     let land = &ask.land;
     let cfg = &ask.cfg;
+    let limit = wait(&cfg.answer_wait)?;
     let push = pidfd(place.push)?;
     // Every write of the forge waits from here: rebinding, dismissal, labels.
     let mut db = facts::Database::open(cfg, "BEGIN IMMEDIATE")?;
     let at = facts::bind(&mut db, cfg, &ask.dir, ask.repo, land.pr)?;
-    let mut source = SourceLock::take(cfg, &at, &land.head)?;
+    let source = SourceLock::take(cfg, &at, &land.head)?;
     at.source(&mut db, ask.repo, land.pr, &land.issues)?
         .require(land)?;
     let (_dir, path) = socket(place)?;
     // Left by a holder that was killed. The number is free, so its push ended.
     let _ = std::fs::remove_file(&path);
     let line = UnixListener::bind(&path)?;
-    println!("{HELD}");
-    std::io::stdout().flush()?;
-    let told = match ready([line.as_raw_fd(), push.as_raw_fd()], None)? {
-        Some(0) => Some(line.accept()?.0),
-        _ => None,
-    };
-    let kept = alive(&mut source.child) && db.alive();
-    drop(source);
-    drop(db);
+    // Git goes on only if its hook reads this. An error here still refuses.
+    let mut out = std::io::stdout();
+    writeln!(out, "{HELD}")?;
+    out.flush()?;
+    let hook = ended(&line, &push);
+    let kept = [source.release(limit), db.release(limit)] == [true; 2];
     let _ = std::fs::remove_file(&path);
     // The hook reads until the connection closes.
-    if let Some(mut hook) = told
+    if let Some(mut hook) = hook
         && kept
     {
         hook.write_all(KEPT.as_bytes())?;

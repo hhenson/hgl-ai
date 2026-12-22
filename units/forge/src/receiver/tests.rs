@@ -14,6 +14,7 @@ fn a_bad_figure_is_refused_and_the_defaults_are_stated() {
     assert_eq!(cfg.schema, [305]);
     for bad in [
         "check_limit = \"0\"",
+        "answer_wait = \"0\"",
         "source_wait = \"soon\"",
         "database_wait = \"600h\"",
         "schema = []",
