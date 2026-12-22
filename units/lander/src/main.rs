@@ -1,7 +1,10 @@
-//! Read-only land pending. The service and override entry points remain closed.
+//! Land pending and operator requests. The landing service is separate.
 use anyhow::{Result, bail, ensure};
 use hgl_ai_kit::{UtcClock, command, hub, hub::nats::NatsHub, settings};
-use hgl_ai_lander::queue::{PendingLandAsk, read_pending};
+use hgl_ai_lander::{
+    overrides,
+    queue::{PendingLandAsk, read_pending},
+};
 use std::sync::Arc;
 
 #[derive(serde::Deserialize)]
@@ -21,13 +24,26 @@ impl command::Command for Land {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
-        ensure!(ctx.request.is_none(), "pending takes no request");
-        let repo = match ctx.args.as_slice() {
-            [cmd] if cmd == "pending" => None,
-            [cmd, repo] if cmd == "pending" && !repo.starts_with('-') && hub::is_repo(repo) => {
-                Some(repo.as_str())
+        let (repo, request) = match ctx.args.as_slice() {
+            [cmd, args @ ..] if cmd == "override" => {
+                if args.is_empty() && ctx.request.is_none() {
+                    return Ok(command::Done::new(
+                        serde_json::json!(overrides::WAYS),
+                        overrides::WAYS.join("\n"),
+                    ));
+                }
+                (None, Some(overrides::draft(args, ctx.request.as_ref())?))
             }
-            _ => bail!("expected land pending [REPO]"),
+            [cmd, args @ ..] if cmd == "pending" => {
+                ensure!(ctx.request.is_none(), "pending takes no request");
+                let repo = match args {
+                    [] => None,
+                    [repo] if !repo.starts_with('-') && hub::is_repo(repo) => Some(repo.as_str()),
+                    _ => bail!("expected land pending [REPO]"),
+                };
+                (repo, None)
+            }
+            _ => bail!("expected land pending or override"),
         };
         let cfg: Settings = settings::load_from(&ctx.host_file()?, self.unit())?;
         tokio::runtime::Builder::new_current_thread()
@@ -40,6 +56,9 @@ impl command::Command for Land {
                     Arc::new(UtcClock),
                 )
                 .await?;
+                if let Some(draft) = request {
+                    return overrides::send(&hub, draft).await;
+                }
                 let asks = read_pending(&hub, repo).await?;
                 let text = if asks.is_empty() {
                     "No open Land asks.".into()

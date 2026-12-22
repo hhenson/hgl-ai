@@ -1,8 +1,18 @@
 //! Real JetStream, a played coordinator and the pending executable.
 use super::*;
 use futures::StreamExt;
-use hgl_ai_kit::{Draft, ScriptedClock, clock::parse_stamp};
+use hgl_ai_kit::{Draft, Reply, ScriptedClock, clock::parse_stamp};
 use std::{fs, process::Command};
+
+fn program() -> Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let tests = exe.parent().unwrap();
+    Ok(if tests.ends_with("tests") {
+        tests.parent().unwrap().join("bin/hgl-ai-lander")
+    } else {
+        env!("CARGO_BIN_EXE_hgl-ai-lander").into()
+    })
+}
 
 #[tokio::test]
 async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()> {
@@ -19,13 +29,11 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
             credential
         ),
     )?;
-    let exe = std::env::current_exe()?;
-    let tests = exe.parent().unwrap();
-    let program = if tests.ends_with("tests") {
-        tests.parent().unwrap().join("bin/hgl-ai-lander")
-    } else {
-        env!("CARGO_BIN_EXE_hgl-ai-lander").into()
-    };
+    let program = program()?;
+    assert_eq!(
+        run_ways(&program)?,
+        json!(["merge", "drop", "skip", "unskip"])
+    );
     let run = |args: &[&str], code: i32| -> Result<Value> {
         let out = Command::new(&program)
             .arg("--host-file")
@@ -85,7 +93,54 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
     next.enqueue(replay, intake).await?;
     again.ack().await?;
     assert_eq!(run(&["pending", "demo"], 0)?[0]["revision"], 1);
-    assert_eq!(next.withdraw(&item).await?, Withdrawal::Removed);
+    // Play the service end of the operator command. Never infer the ask
+    // from the current PR or from the override request ID.
+    let mut command = tokio::process::Command::new(&program);
+    command
+        .kill_on_drop(true)
+        .arg("--host-file")
+        .arg(&settings)
+        .arg("--json")
+        .args([
+            "override",
+            "drop",
+            "demo#34",
+            row["head"].as_str().unwrap(),
+            "--ask-id",
+            &m.env.id,
+            "--at",
+            "1",
+            "--id",
+            "drop-1",
+            "--reason",
+            "head moved",
+        ]);
+    let output = command.output();
+    tokio::pin!(output);
+    let drop_request = tokio::select! {
+        result = &mut output => panic!("override ended before delivery {result:?}"),
+        next = reopened.next() => next.unwrap()?,
+    };
+    let drop_msg = drop_request.message.as_ref().unwrap();
+    assert_eq!(drop_msg.env.sender, "operator");
+    assert_eq!(drop_msg.env.kind, "req.lander.override");
+    assert_eq!(drop_msg.env.id, "drop-1");
+    assert_eq!(
+        drop_msg.body,
+        json!({"way":"drop","item":item,"reason":"head moved"})
+    );
+    assert_eq!(
+        next.withdraw(&drop_msg.body["item"]).await?,
+        Withdrawal::Removed
+    );
+    h2.answer(drop_msg, Reply::done().body("drop-1")).await?;
+    drop_request.ack().await?;
+    let out = output.await?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout)?,
+        Reply::done().body("drop-1")
+    );
     assert_eq!(run(&["pending"], 0)?, json!([]));
     assert!(next.release().await?);
     drop(first);
@@ -96,4 +151,12 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
     }
     assert!(run(&["pending"], 10)?["error"].is_string());
     Ok(())
+}
+
+fn run_ways(program: &std::path::Path) -> Result<Value> {
+    let out = Command::new(program)
+        .args(["override", "--json"])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    Ok(serde_json::from_slice(&out.stdout)?)
 }

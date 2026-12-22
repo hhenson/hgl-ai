@@ -4,6 +4,7 @@ pub mod evidence;
 pub mod git;
 pub mod journal;
 pub mod landing;
+pub mod overrides;
 pub mod queue;
 mod redact;
 pub mod review_facts;

@@ -1,7 +1,16 @@
 # Lander
 
-Port in progress for #2410. The executable supports read-only `pending [REPO]`.
-There is no runnable landing service yet.
+Port in progress for #2410. The executable supports read-only `pending [REPO]`
+and the operator client for `override`. There is no runnable landing service yet.
+
+`override` alone lists the ways. Use `override merge REPO#PR HEAD` or
+`override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
+from `pending`. The kit also supports `skip ID` and `unskip ID`. Each request
+takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
+whole body with `override --request FILE`. If the outcome is unknown, repeat
+the same request with `--id ID` using the override ID in the diagnostic.
+The service checks authority and applies the request. The JetStream test
+plays that peer for a drop.
 
 Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 
