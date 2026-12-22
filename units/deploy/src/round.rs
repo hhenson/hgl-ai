@@ -27,7 +27,7 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
-const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
+pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
     hub: &'a dyn Hub,
@@ -58,6 +58,7 @@ impl<'h> Store<'h> {
             options.host == f.op().host && self.name == host_key(&options.host),
             "wrong order subject"
         );
+        self.refresh(options).await?;
         let unit = &f.op().unit;
         let record = self.host.units.remove(unit).context("missing unit")?;
         let hub = self.hub;
@@ -81,6 +82,13 @@ impl<'h> Store<'h> {
         result?;
         // Even an already completed or still reserved order is a live round.
         if self.revision == revision {
+            self.save().await?;
+        }
+        Ok(())
+    }
+    // Save at once: what follows can fail, and a bad file can come next.
+    async fn refresh(&mut self, options: &Options) -> Result<()> {
+        if self.host.limits.refresh(options.file.as_deref()) {
             self.save().await?;
         }
         Ok(())
@@ -165,6 +173,10 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
                 .with_context(|| format!("cannot bootstrap {unit}"))?;
         }
     }
+    let (plan, _) = Plan::load(h.as_ref()).await?;
+    // The save below stores the limits.
+    let _ = host.limits.refresh(options.file.as_deref());
+    host.prune(&plan)?;
     let mut store = Store {
         hub: h.as_ref(),
         name,
@@ -187,6 +199,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
             let local = cfg.units.get(unit).context("unknown unit")?;
             store.apply(&p, options, &schemas, local).await?;
         } else {
+            store.refresh(options).await?;
             if let Some(path) = restart::step(h.as_ref(), &mut store.host, &p, options).await? {
                 store.save().await?;
                 local::reboot(&path).await?;
@@ -226,6 +239,15 @@ impl Deployer<'_, '_> {
             .units
             .insert(unit.clone(), std::mem::take(&mut self.record));
         let result = self.store.save().await;
+        self.record = self.store.host.units.remove(unit).unwrap();
+        result
+    }
+    // Every unit's journal can make room, so the host needs this record too.
+    fn make_room(&mut self) -> Result<()> {
+        let unit = &self.flight.op().unit;
+        let units = &mut self.store.host.units;
+        units.insert(unit.clone(), std::mem::take(&mut self.record));
+        let result = self.store.host.make_room();
         self.record = self.store.host.units.remove(unit).unwrap();
         result
     }
@@ -376,9 +398,11 @@ impl Deployer<'_, '_> {
             );
             return self.reconcile(false).await;
         }
-        if self.record.journal.results.contains_key(id) {
+        if self.record.journal.taken(id) {
             bail!("repeated completed order");
         }
+        self.record.prune(&op.unit, self.plan);
+        self.make_room()?;
         if serde_json::to_vec(&self.store.host)?.len() + serde_json::to_vec(&self.record)?.len()
             > ADMIT_LIMIT
         {
