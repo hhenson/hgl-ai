@@ -24,7 +24,8 @@ const SEAT: &str = "doc.bridge.seat.control.desk";
 const TOPIC: &str = "doc.bridge.seat.topic.desk.demo.12";
 const CLEAN: &str = "control-seat-topic.json";
 fn contracts() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts")
+    // From the unit's own directory, which a packed test has too (pack.sh).
+    PathBuf::from("../../contracts")
 }
 fn unit() -> UnitToml {
     UnitToml::load(Path::new("unit.toml")).unwrap()
@@ -79,6 +80,8 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         models: Default::default(),
         adaptors: Default::default(),
         tuning: Default::default(),
+        hub: None,
+        logins: Default::default(),
         file: None,
     }
 }
@@ -524,6 +527,39 @@ fn restart() -> Value {
     h.as_object_mut().unwrap().remove("seats");
     h["restart"] = json!(true);
     h
+}
+
+/// The program ends with its seat loop, so that its service manager starts it
+/// again: a service that only answers requests would hold the seats of nobody.
+#[tokio::test(start_paused = true)]
+async fn a_served_bridge_ends_with_an_error_when_its_seat_loop_stops() {
+    let h = H::new(json!([])).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serve = |stopped: tokio::sync::oneshot::Receiver<()>| {
+        let hub = h.p.connect(&h.p.identity("bridge"));
+        let stop = async { stopped.await.unwrap() };
+        tokio::spawn(Bridge::serve(hub, h.opts.clone(), h.p.clock.now(), stop))
+    };
+    let served = serve(stopped);
+    h.state("idle", None).await;
+    let refresh = h.p.hub.gate(&format!("put:{SEAT}"));
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    refresh.reached().await;
+    h.p.clock.advance(chrono::Duration::seconds(61));
+    let error = format!("{:#}", served.await.unwrap().unwrap_err());
+    assert!(error.contains("seat loop stopped"), "{error}");
+    assert!(error.contains("refresh overdue"), "{error}");
+    drop(stop);
+
+    // A stop is no error.
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let seen = h.events("evt.bridge.seat").len();
+    let served = serve(stopped);
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
+        .await;
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
 }
 
 #[tokio::test(start_paused = true)]

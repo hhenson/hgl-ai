@@ -204,6 +204,8 @@ mod tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now())

@@ -12,6 +12,7 @@ mod events;
 mod lock;
 mod note_send;
 mod prepared;
+mod program;
 mod recovery;
 mod replies;
 mod requests;
@@ -32,6 +33,7 @@ use hgl_ai_kit::{
     hub::new_id, testing::player::Contracts,
 };
 use lock::FileLock;
+pub use program::Program;
 use replies::Senders;
 use role_service::{Job, TurnOut};
 use serde::Deserialize;
@@ -39,6 +41,7 @@ use serde_json::{Value, json};
 use service::RunRequest;
 use std::{
     collections::{BTreeMap, VecDeque},
+    future::Future,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -62,9 +65,27 @@ pub struct Options {
     pub adaptors: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub tuning: Tuning,
+    /// How the program reaches the hub. `Bridge::start` is given its hub.
+    #[serde(default)]
+    pub hub: Option<kit::settings::HubSettings>,
+    /// The logins that install registered on this host, by account.
+    #[serde(default)]
+    pub logins: BTreeMap<String, Login>,
     /// The host file that these are of. `tuning` follows it.
     #[serde(skip)]
     pub file: Option<PathBuf>,
+}
+
+/// `[bridge.logins.<account>]`, as install writes it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    pub runtime: String,
+    /// The operating-system user whose login it is.
+    pub user: String,
+    /// Whether the adaptor could keep the login in a directory of its own as
+    /// install registered it. `describe` says what holds now.
+    pub login_dir: bool,
 }
 
 impl Options {
@@ -376,7 +397,19 @@ impl Bridge {
         opts: Options,
         boot: Time,
     ) -> kit::hub::Result<kit::Running> {
-        service::start(hub, opts, boot).await
+        Ok(service::start(hub, opts, boot).await?.0)
+    }
+
+    /// Serve until `stop`, or until the seat loop or the request service ends,
+    /// which is an error: nothing here starts them again. A stop cuts running
+    /// turns short, as a crash does, and the next start recovers them.
+    pub async fn serve(
+        hub: Arc<dyn Hub>,
+        opts: Options,
+        boot: Time,
+        stop: impl Future<Output = ()>,
+    ) -> Result<()> {
+        service::serve(hub, opts, boot, stop).await
     }
 
     async fn serve_inbox(

@@ -8,9 +8,10 @@ pub(super) struct RunRequest {
 
 struct Inbox {
     requests: mpsc::Sender<RunRequest>,
-    task: tokio::task::JoinHandle<Result<()>>,
+    task: tokio::task::JoinHandle<()>,
     bus: Bus,
     shown: tuning::Shown,
+    programs: program::Programs,
 }
 
 impl Drop for Inbox {
@@ -27,7 +28,7 @@ impl Unit for Inbox {
         } else {
             Check::ok("seats", "watching rules")
         };
-        vec![seats, self.shown.check()]
+        vec![seats, self.shown.check(), self.programs.check()]
     }
 
     /// A bind is for the bridge of the host that it names.
@@ -94,11 +95,40 @@ pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
     })
 }
 
+pub(super) async fn serve(
+    hub: Arc<dyn Hub>,
+    opts: Options,
+    boot: Time,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
+    tokio::pin!(stop);
+    let (mut running, ended) = tokio::select! {
+        started = start(hub, opts, boot) => started?,
+        () = &mut stop => return Ok(()),
+    };
+    tokio::select! {
+        biased;
+        () = &mut stop => Ok(running.stop().await?),
+        // The service's end closes its status channel, which ends this wait.
+        _ = running.wait(|_| false) => {
+            running.join().await.context("the request service stopped")?;
+            anyhow::bail!("the request service stopped")
+        }
+        ended = ended => {
+            // No request is taken for a loop that is gone.
+            running.stop_unless(std::future::ready(())).await;
+            ended.unwrap_or(Ok(())).context("the seat loop stopped")?;
+            anyhow::bail!("the seat loop stopped")
+        }
+    }
+}
+
+/// The service, and how its seat loop ended once it has.
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
     opts: Options,
     boot: Time,
-) -> kit::hub::Result<kit::Running> {
+) -> kit::hub::Result<(kit::Running, oneshot::Receiver<Result<()>>)> {
     let host = opts.host.clone();
     if hub.identity() != format!("bridge.{host}") || !kit::hub::is_seat(&host) || host.contains('_')
     {
@@ -128,6 +158,7 @@ pub(super) async fn start(
     };
     let shown = tuning::Shown::default();
     shown.set(opts.tuning, None);
+    let programs = program::Programs::of(&opts);
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
@@ -143,17 +174,18 @@ pub(super) async fn start(
         shown: shown.clone(),
     };
     let replay_bus = bus.clone();
+    let (ends, ended) = oneshot::channel();
     let task = tokio::spawn(async move {
         let result = tokio::select! {
             result = bridge.serve_inbox(rules, rx) => result,
             result = requests::serve_replays(replay_bus) => result,
         };
         if let Err(e) = &result {
-            tracing::error!("seat loop stopped: {e}");
+            tracing::error!("seat loop stopped: {e:#}");
         }
-        result
+        let _ = ends.send(result);
     });
-    Service::new("bridge", env!("CARGO_PKG_VERSION"), hub)
+    let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), hub)
         .boot(boot, Some(&host))
         .started(bus.hub.clock().now())
         .start(Inbox {
@@ -161,8 +193,10 @@ pub(super) async fn start(
             task,
             bus,
             shown,
+            programs,
         })
-        .await
+        .await?;
+    Ok((running, ended))
 }
 
 // Private outbox, keyed by host. A hold id is never reused. A stopped
@@ -575,6 +609,8 @@ mod tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
@@ -781,6 +817,8 @@ mod tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
@@ -1023,6 +1061,8 @@ mod tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();

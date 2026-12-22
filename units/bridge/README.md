@@ -2,8 +2,44 @@
 
 Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`, including #2376.
 
+## The program
+
+`hgl-ai-bridge [serve]` serves this host's seats (`src/program.rs`). It takes no
+other words. It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
+and of it `[bridge]` alone, which install writes (#2412):
+
+- `host`, `roles`, `data_dir` and `contracts`, as below;
+- `[bridge.hub]`: `url`, and `credential`, the path of the key file of
+  `bridge.<host>`;
+- `[bridge.logins.<account>]`: `runtime`, `user` and `login_dir`. So far only
+  the health check reads them.
+
+An unknown key is refused. The staged files are the program, that file, the key,
+the `contracts` directory, the `roles` program, and a `seat-<runtime>` on `PATH`
+for each login's runtime. `roles` and the adaptors get the program's environment.
+
+One bridge serves from a data directory: it holds `bridge.lock` there, and a
+second one ends at once. The boot that it states is the machine's, so a restart
+of the program is not a new boot, and a stopped drain stays stopped.
+
+SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
+crash, and the next start recovers them. It ends with an error, for its service
+manager to start it again, when the seat loop or the request service stops or
+the hub cannot be reached (exit 10).
+
+`hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
+`credential`, `contracts` and `programs`. A running bridge answers
+`req.bridge.health` with `seats`, `settings` and `programs`. A missing `roles`
+fails; a missing adaptor is a warning, since only its runtime is out.
+
+`tests/integration.rs` runs the built program on a live hub with the contracts'
+rights, with scripts for `roles` and the seat adaptor. `pack.sh` packs the
+program, and the tests with the files that they read.
+
+## The library
+
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
-`Options`. The kit reads the `[bridge]` table with `Options::load`.
+`Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
 It names `host`, the `roles` program, `data_dir` for the local seat lock
 and activity, and the `contracts` directory for schema checks. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
