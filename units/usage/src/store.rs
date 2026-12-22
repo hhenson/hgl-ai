@@ -1,7 +1,7 @@
 //! Hub document storage helpers for `doc.usage.account.*`, `doc.usage.label.*` and
 //! `doc.usage.forgotten.*`, adapted from v2 `crates/bus/src/usage.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use hgl_ai_kit::{Doc, Hub, HubError, Revision, clock::utc_stamp};
@@ -15,13 +15,22 @@ use crate::record::{
 const ACCOUNT_PREFIX: &str = "doc.usage.account.";
 const LABEL_PREFIX: &str = "doc.usage.label.";
 const FORGOTTEN_PREFIX: &str = "doc.usage.forgotten.";
+pub(crate) const REWRITE_PREFIX: &str = "doc.usage.rewrite.";
 
 /// Private tombstone marking forgotten keys for an account because `Hub` has no delete.
 /// A key stays forgotten while its `doc.usage.account.<key>` `place` is `<=` the stored
 /// place; a newer `evt.bridge.account` reading restores visibility automatically.
+///
+/// So does an operator's `rewrite` that the `forget` did not know of (hgl-ai#2985): it
+/// keeps the record's place until its own event arrives, and the record names it in
+/// `operator`. The write of the record is then the only one that a crash can lose.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forgotten {
     pub keys: BTreeMap<String, u64>,
+    /// The `rewrite` requests forgotten with those keys: held in a record, or journalled
+    /// and not finished.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub requests: BTreeSet<String>,
 }
 
 /// Update `name` with compare-and-set retries until `transform` returns `Ok(None)`.
@@ -167,6 +176,32 @@ pub fn is_record_forgotten(record: &UsageRecord, forgotten: &Forgotten) -> bool 
         .keys
         .get(&record.key())
         .is_some_and(|&place| record.place <= place)
+        && held_requests(record).all(|request| forgotten.requests.contains(request))
+}
+
+/// The `rewrite` requests whose figures `record` holds.
+fn held_requests(record: &UsageRecord) -> impl Iterator<Item = &String> {
+    record
+        .operator
+        .iter()
+        .flat_map(|op| op.windows.iter().map(|w| &w.request))
+}
+
+/// The requests of the unfinished `rewrite` journals, by the document that each writes.
+async fn pending_rewrites(hub: &dyn Hub) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut out = BTreeMap::<_, BTreeSet<_>>::new();
+    for key in hub.doc_keys(REWRITE_PREFIX).await? {
+        if let Some(doc) = hub.doc_get(&key).await?
+            && doc.value["state"] == "pending"
+            && let Some(target) = doc.value["target"].as_str()
+            && let Some(request) = doc.value["request_id"].as_str()
+        {
+            out.entry(target.to_owned())
+                .or_default()
+                .insert(request.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 pub fn is_forgotten(record: &UsageRecord, forgotten: &BTreeMap<String, Forgotten>) -> bool {
@@ -175,7 +210,8 @@ pub fn is_forgotten(record: &UsageRecord, forgotten: &BTreeMap<String, Forgotten
         .is_some_and(|f| is_record_forgotten(record, f))
 }
 
-/// Mark every live `doc.usage.account.*.<account>` record forgotten at its current place.
+/// Mark every live `doc.usage.account.*.<account>` record forgotten at its current place,
+/// with the rewrites made on it so far, also one that a stopped service has yet to finish.
 /// Labels stay in `doc.usage.label.<account>`. Returns the forgotten `<runtime>.<account>` keys.
 pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>> {
     check_account(account)?;
@@ -184,8 +220,10 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
         .await?
         .and_then(|d| serde_json::from_value::<Forgotten>(d.value).ok())
         .unwrap_or_default();
+    let pending = pending_rewrites(hub).await?;
     let suffix = format!(".{account}");
     let mut to_forget = BTreeMap::new();
+    let mut requests = BTreeSet::new();
     for name in hub.doc_keys(ACCOUNT_PREFIX).await? {
         if !name.ends_with(&suffix) {
             continue;
@@ -199,15 +237,13 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
         if record.account != account {
             continue;
         }
-        let key = record.key();
-        if existing
-            .keys
-            .get(&key)
-            .is_some_and(|&place| record.place <= place)
-        {
+        let unfinished = pending.get(&name).cloned().unwrap_or_default();
+        if is_record_forgotten(&record, &existing) && unfinished.is_subset(&existing.requests) {
             continue;
         }
-        to_forget.insert(key, record.place);
+        requests.extend(held_requests(&record).cloned());
+        requests.extend(unfinished);
+        to_forget.insert(record.key(), record.place);
     }
     if to_forget.is_empty() {
         return Ok(Vec::new());
@@ -224,6 +260,7 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
                 .and_modify(|p| *p = (*p).max(*place))
                 .or_insert(*place);
         }
+        marker.requests.extend(requests.iter().cloned());
         Ok(Some(json!(marker)))
     })
     .await?;
@@ -327,6 +364,32 @@ fn reported_after<'a>(rec: &UsageRecord, siblings: &'a [UsageRecord]) -> Option<
         .iter()
         .filter(|other| other.place > rec.place && other.replaced_by.is_none())
         .max_by_key(|other| other.place)
+}
+
+/// What an operator's `rewrite` starts from: `record` as held or, where it was forgotten,
+/// without the holds, exhaustion and forecast that were forgotten with it. Its windows and
+/// its reached limit stay (also one that a forgotten hold had set aside), so that the
+/// coordinator can judge the account and the rewrite can set the limit aside. `supersede` passes over a forgotten record, so an account that
+/// its login has left since then is marked here.
+pub async fn rewrite_base(hub: &dyn Hub, record: &UsageRecord) -> Result<UsageRecord> {
+    let mut base = record.clone();
+    let forgotten = read_forgotten(hub).await?;
+    if is_forgotten(record, &forgotten) {
+        if let Some(limit) = base
+            .operator
+            .take()
+            .and_then(|mut op| op.limit_reached.pop())
+        {
+            base.limit_reached.get_or_insert(limit.limit);
+        }
+        base.exhaustion.clear();
+        base.forecast.clear();
+        if base.replaced_by.is_none() {
+            let siblings = login_siblings(hub, record, &forgotten).await?;
+            base.replaced_by = reported_after(record, &siblings).map(|r| r.account.clone());
+        }
+    }
+    Ok(base)
 }
 
 /// Mark other accounts of the same `(host, runtime, user, login)` (profile-less) as replaced

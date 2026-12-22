@@ -48,7 +48,11 @@ named in `#2398`):
   `doc.usage.label.<account>` and clears `label` on matching account records,
   and `usage forget` writes a private tombstone in `doc.usage.forgotten.<account>`
   hiding the record from `usage show`/`usage forget` until a newer event lifts
-  `place` above the tombstone. `coordinator` reads `doc.usage.account.*`
+  `place` above the tombstone, or a later `rewrite` brings it back. The tombstone
+  names the rewrites that it covers, so the rewrite's one write of the record is
+  enough. The record returns without the holds, exhaustion and forecast that were
+  forgotten, with its other windows as last reported: name each wrong window in the
+  rewrite. `coordinator` reads `doc.usage.account.*`
   directly and does not consult `doc.usage.forgotten.*` until kit delete
   support or a contract mark is added.
 - Deferred to the post-`#2636` slice of `#2398`: `doc.usage.model.*`,

@@ -2270,3 +2270,186 @@ async fn an_account_signed_in_again_with_an_older_observation_is_current() {
     assert_eq!(svc.handle(&ctx, &again).await, hgl_ai_kit::Handled::Done);
     assert_eq!(stored(&hub, &y).await.replaced_by, None);
 }
+
+/// The override's own event, as the kit publishes it after a `rewrite` that was done.
+fn override_event(request: &str, r: &AccountReading, place: u64) -> Message {
+    Message::decode(
+        &serde_json::to_vec(&json!({
+            "env": {
+                "id": format!("evt-{request}"),
+                "kind": "evt.usage.override",
+                "v": 1,
+                "time": "20261218T170001Z",
+                "sender": "usage"
+            },
+            "body": {
+                "request": request,
+                "by": "operator",
+                "way": "rewrite",
+                "item": { "runtime": r.runtime, "id": r.account },
+                "reason": "test rewrite",
+                "outcome": "done"
+            }
+        }))
+        .unwrap(),
+        Place::new("EVT", place),
+    )
+    .unwrap()
+}
+
+/// hgl-ai#2985: a rewrite made after `forget` holds against the next reading, and brings
+/// back no hold or exhaustion that was forgotten.
+#[tokio::test]
+async fn a_rewrite_after_forget_holds() {
+    let (bus, hub, svc, ctx) = fixture();
+    let bucket = |window: &str, used_pct: f64, resets_at: &str| UsageBucket {
+        scope: "all".into(),
+        window: window.into(),
+        used_pct,
+        resets_at: Some(resets_at.into()),
+    };
+    let mut r = reading("host-1", "forgot", "20261218T160000Z");
+    r.buckets = vec![
+        bucket("5h", 100.0, "20261218T200000Z"),
+        bucket("week", 30.0, "20261221T000000Z"),
+    ];
+    r.exhaustion = vec![UsageExhaustion {
+        scope: "all".into(),
+        window: "month".into(),
+        observed_at: "20261218T160000Z".into(),
+        resets_at: "20270101T000000Z".into(),
+    }];
+    r.limit_reached = Some("primary".into());
+    give(&bus, &svc, &ctx, &r, "forgot-1").await;
+    // An earlier hold on the week is forgotten with the record.
+    let (rec, rev) = store::load_record(&hub, &usage_doc_name(r.runtime, &r.account))
+        .await
+        .unwrap()
+        .unwrap();
+    let week = [bucket("week", 99.0, "20261221T000000Z")];
+    let held = apply_rewrite(&rec, "ov-week", &week).unwrap();
+    hub.doc_update(&rec.doc_name(), serde_json::to_value(&held).unwrap(), rev)
+        .await
+        .unwrap();
+    store::forget_account(&hub, &r.account).await.unwrap();
+    assert!(store::read_records(&hub).await.unwrap().is_empty());
+
+    let (req, ov) = rewrite_req("ov-5h", "codex", &r.account, 0.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let shown = store::read_records(&hub).await.unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].buckets[0].used_pct, 0.0);
+    assert!(shown[0].exhaustion.is_empty());
+    assert_eq!(shown[0].operator.as_ref().unwrap().windows.len(), 1);
+    let event = override_event("ov-5h", &r, 5);
+    assert_eq!(svc.handle(&ctx, &event).await, hgl_ai_kit::Handled::Done);
+    assert_eq!(stored(&hub, &r).await.place, 5);
+
+    // The vendor still says 100% inside the hold, at a place after the override's.
+    for n in 0..5 {
+        let mut other = reading("host-9", &format!("fill-{n}"), "20261218T160000Z");
+        other.login = format!("codex-{n}");
+        give(&bus, &svc, &ctx, &other, &format!("fill-{n}")).await;
+    }
+    r.observed_at = "20261218T170000Z".into();
+    r.exhaustion.clear();
+    let place = give(&bus, &svc, &ctx, &r, "forgot-2").await;
+    let after = stored(&hub, &r).await;
+    assert_eq!(after.place, place);
+    assert_eq!(after.buckets[0].used_pct, 0.0);
+    assert_eq!(after.buckets[1].used_pct, 30.0);
+    assert!(after.exhaustion.is_empty());
+    assert_eq!(after.limit_reached, None);
+    assert_eq!(after.operator.unwrap().windows[0].request, "ov-5h");
+
+    // A forget after the rewrite still wins.
+    store::forget_account(&hub, &r.account).await.unwrap();
+    assert!(
+        !store::read_records(&hub)
+            .await
+            .unwrap()
+            .iter()
+            .any(|x| x.account == r.account)
+    );
+}
+
+/// hgl-ai#2985: the service stops between two writes of a rewrite made after `forget`. The
+/// restart finishes it once. A `forget` made while it was stopped came later and wins.
+#[tokio::test]
+async fn a_rewrite_after_forget_survives_a_restart_between_its_writes() {
+    for (n, (point, forget_again)) in [("target", false), ("target", true), ("done", false)]
+        .into_iter()
+        .enumerate()
+    {
+        let (bus, hub, svc, ctx) = fixture();
+        let r = reading("host-1", &format!("stop-{n}"), "20261218T160000Z");
+        give(&bus, &svc, &ctx, &r, "stop-1").await;
+        store::forget_account(&hub, &r.account).await.unwrap();
+
+        // Stop the service at the write: it is held there and dropped, as a crash would.
+        let (req, ov) = rewrite_req("ov-stop", "codex", &r.account, 0.0, "20261218T200000Z");
+        let gate = bus.gate(&match point {
+            "target" => format!("put:{}", usage_doc_name(r.runtime, &r.account)),
+            _ => format!("wrote:{}", usage_doc_name(r.runtime, &r.account)),
+        });
+        {
+            let way = svc.way(&ctx, &req, &ov);
+            tokio::pin!(way);
+            tokio::select! {
+                biased;
+                _ = &mut way => panic!("the rewrite was not stopped"),
+                () = gate.reached() => {}
+            }
+        }
+        let journal = hub.doc_get(&rewrite_doc_name("ov-stop")).await.unwrap();
+        assert_eq!(journal.unwrap().value["state"], "pending", "{point}");
+        if forget_again {
+            store::forget_account(&hub, &r.account).await.unwrap();
+        }
+
+        let mut revisions = Vec::new();
+        for _ in 0..2 {
+            let running = hgl_ai_usage::start(Arc::new(hub.clone())).await.unwrap();
+            running.stop().await.unwrap();
+            let journal = hub.doc_get(&rewrite_doc_name("ov-stop")).await.unwrap();
+            assert_eq!(journal.unwrap().value["state"], "done", "{point}");
+            let (rec, rev) = store::load_record(&hub, &usage_doc_name(r.runtime, &r.account))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rec.buckets[0].used_pct, 0.0);
+            assert_eq!(rec.operator.unwrap().windows.len(), 1);
+            revisions.push(rev);
+        }
+        assert_eq!(revisions[0], revisions[1], "{point}: finished once");
+        let shown = store::read_records(&hub).await.unwrap().len();
+        assert_eq!(shown, usize::from(!forget_again), "{point}");
+    }
+}
+
+/// hgl-ai#2985: `supersede` passes over a forgotten account, so a rewrite that brings one
+/// back marks it where its login has moved to another account since.
+#[tokio::test]
+async fn a_rewrite_after_forget_does_not_bring_back_an_account_its_login_left() {
+    let (bus, hub, svc, ctx) = fixture();
+    let left = reading("host-1", "left", "20261218T160000Z");
+    let current = reading("host-1", "current", "20261218T161000Z");
+    give(&bus, &svc, &ctx, &left, "left-1").await;
+    store::forget_account(&hub, &left.account).await.unwrap();
+    give(&bus, &svc, &ctx, &current, "current-1").await;
+    assert_eq!(stored(&hub, &left).await.replaced_by, None);
+
+    let (req, ov) = rewrite_req("ov-left", "codex", &left.account, 0.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    assert_eq!(
+        stored(&hub, &left).await.replaced_by.as_deref(),
+        Some(current.account.as_str())
+    );
+    assert_eq!(stored(&hub, &current).await.replaced_by, None);
+}

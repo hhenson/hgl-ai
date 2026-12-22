@@ -23,7 +23,6 @@ use crate::schema;
 use crate::store;
 
 const REWRITE_WAY: &str = "rewrite";
-const REWRITE_PREFIX: &str = "doc.usage.rewrite.";
 
 /// Idempotency and crash-recovery journal for a `rewrite` override (`doc.usage.rewrite.<id>`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,7 +114,7 @@ impl UsageService {
     /// Settle pending rewrite journals (all, or those for `target`). Caller holds `write_lock`.
     /// Unreadable journals are logged and passed over so one bad entry cannot stall other accounts.
     async fn settle_pending(&self, hub: &dyn Hub, target_filter: Option<&str>) -> Result<()> {
-        for key in hub.doc_keys(REWRITE_PREFIX).await? {
+        for key in hub.doc_keys(store::REWRITE_PREFIX).await? {
             let Some(doc) = hub.doc_get(&key).await? else {
                 continue;
             };
@@ -327,7 +326,8 @@ impl UsageService {
             let before_val = doc.value.clone();
             let before_rec: UsageRecord = serde_json::from_value(before_val.clone())
                 .with_context(|| format!("reading {target}"))?;
-            let after_rec = match apply_rewrite(&before_rec, &req.env.id, &buckets) {
+            let base = store::rewrite_base(hub, &before_rec).await?;
+            let after_rec = match apply_rewrite(&base, &req.env.id, &buckets) {
                 Ok(r) => r,
                 Err(e) => {
                     let reason = e.to_string();
@@ -531,7 +531,20 @@ impl UsageService {
 
                     // Another writer changed the target before our update ran: recompute
                     // against the current record and update the pending journal entry.
-                    let next_rec = match apply_rewrite(&current_rec, &request_id, &buckets) {
+                    let base = match store::rewrite_base(hub, &current_rec).await {
+                        Ok(base) => base,
+                        Err(e)
+                            if retry_hub
+                                && e.downcast_ref::<HubError>().is_some_and(is_retryable) =>
+                        {
+                            tokio::task::yield_now().await;
+                            (journal_rev, journal) =
+                                read_journal(hub, journal_key, retry_hub).await?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let next_rec = match apply_rewrite(&base, &request_id, &buckets) {
                         Ok(r) => r,
                         Err(e) => {
                             let reason = e.to_string();
