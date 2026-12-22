@@ -619,12 +619,61 @@ async fn main_disjoint_global_overlap_shared_then_reverted_and_renamed() -> Resu
 #[path = "integration/tier.rs"]
 mod tier;
 
+fn frozen_rules() -> Result<Value> {
+    let mut doc: Value = serde_json::from_str(DEC14)?;
+    doc["freezes"] = json!({"demo":{"reason":"release","by":"owner","at":"20261218T000000Z"}});
+    Ok(doc)
+}
+
+#[tokio::test]
+async fn a_repository_freeze_blocks_before_save_until_its_exact_end() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, peers) = dispatch_inputs(&r, &hub).await?;
+    let mut doc = frozen_rules()?;
+    doc["freezes"]["demo"]["until"] = json!("20261218T000001Z");
+    let rev = hub
+        .connect("rules")
+        .doc_create("doc.rules.rules", doc)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let dispatch = async |journal: &mut Journal| {
+        journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(9),
+            )
+            .await
+    };
+    let refusal = dispatch(&mut journal).await.unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        format!("repository frozen at rules r{rev}")
+    );
+    assert!(journal.record().is_none());
+    assert!(!journal.queue().asks()[0].under_way);
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    clock.advance(chrono::Duration::seconds(1));
+    dispatch(&mut journal).await?;
+    assert_eq!(journal.record().unwrap().review.revision, Some(rev.0));
+    journal.finish(&r.remote).await?;
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
+    Ok(())
+}
+
 #[tokio::test]
 async fn changed_evidence_after_save_requires_reconciliation_without_a_push() -> Result<()> {
     for change in [
         "tail",
         "work",
         "rules",
+        "freeze",
         "settings",
         "takeover",
         "revocation",
@@ -651,6 +700,11 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
             if !first.replace(false) {
                 match change {
                     "tail" => return Ok(10),
+                    "freeze" => {
+                        rules
+                            .doc_update("doc.rules.rules", frozen_rules()?, rev)
+                            .await?;
+                    }
                     "rules" => {
                         rules
                             .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, rev)
@@ -674,6 +728,10 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
             .dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
             .await;
         let refusal = result.unwrap_err().to_string();
+        if change == "freeze" {
+            let updated = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+            assert_eq!(refusal, format!("repository frozen at rules r{updated}"));
+        }
         if change == "revocation" {
             for detail in [
                 "first missing",

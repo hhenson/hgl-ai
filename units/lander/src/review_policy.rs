@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_kit::{Doc, Hub};
+use hgl_ai_kit::{Doc, Hub, Time, clock::parse_stamp, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -726,6 +726,7 @@ mod tests {
 pub struct PolicyDoc {
     revision: u64,
     rows: Result<Policy, String>,
+    freezes: BTreeMap<String, Option<Time>>,
 }
 
 impl PolicyDoc {
@@ -746,6 +747,7 @@ impl PolicyDoc {
 
     fn retained(current: &Doc, kept: Option<&Doc>) -> Self {
         let revision = current.revision.0;
+        let mut freezes = BTreeMap::new();
         let rows = (|| {
             let kept = kept.ok_or("no retained rules revision")?;
             if revision == 0
@@ -759,9 +761,35 @@ impl PolicyDoc {
             if !crate::schema::accepts("doc.rules.v2", &current.value) {
                 return Err("invalid rules document".into());
             }
+            // As in units/rules/src/validate.rs, check calendar stamps as
+            // well as their shape. An invalid end cannot release a freeze.
+            if let Some(entries) = current.value["freezes"].as_object() {
+                for (repo, row) in entries {
+                    if !hub::is_repo(repo) || row["at"].as_str().and_then(parse_stamp).is_none() {
+                        return Err("invalid repository freeze".into());
+                    }
+                    let until = row
+                        .get("until")
+                        .map(|v| v.as_str().and_then(parse_stamp).ok_or("invalid freeze end"))
+                        .transpose()?;
+                    freezes.insert(repo.clone(), until);
+                }
+            }
             Policy::decode(current.value.get("review").ok_or("review rows missing")?)
         })();
-        Self { revision, rows }
+        Self {
+            revision,
+            rows,
+            freezes,
+        }
+    }
+
+    // A repository freeze prohibits landing. Dispatch holds cover the
+    // start of a seat's turn and do not change the review judgement.
+    pub(crate) fn frozen(&self, repo: &str, now: Time) -> bool {
+        self.freezes.iter().any(|(name, end)| {
+            name.eq_ignore_ascii_case(repo) && end.is_none_or(|until| now < until)
+        })
     }
 
     pub fn revision(&self) -> u64 {
@@ -776,6 +804,7 @@ impl PolicyDoc {
         Self {
             revision,
             rows: Policy::parse(text),
+            freezes: BTreeMap::new(),
         }
     }
 }
@@ -787,7 +816,7 @@ mod retained_tests {
         review_facts::{Change, Fact},
         review_judge::{Outcome, judge},
     };
-    use hgl_ai_kit::{Revision, Time, hub::memory::MemoryHub};
+    use hgl_ai_kit::{Revision, hub::memory::MemoryHub};
     use serde_json::json;
 
     fn document() -> Doc {
@@ -865,18 +894,21 @@ mod retained_tests {
         rejected(&PolicyDoc {
             revision: 0,
             rows: Ok(p.clone()),
+            freezes: BTreeMap::new(),
         });
         let mut missing = p.clone();
         missing.reviewers.clear();
         rejected(&PolicyDoc {
             revision: 1,
             rows: Ok(missing),
+            freezes: BTreeMap::new(),
         });
         let mut empty = p;
         empty.rule[0].path[0].stage.clear();
         rejected(&PolicyDoc {
             revision: 1,
             rows: Ok(empty),
+            freezes: BTreeMap::new(),
         });
     }
 
@@ -892,6 +924,31 @@ mod retained_tests {
             let mut kept = d.clone();
             change(&mut kept);
             rejected(&PolicyDoc::retained(&d, Some(&kept)));
+        }
+    }
+
+    #[test]
+    fn repository_freezes_are_checked_at_the_retained_revision() {
+        let mut d = document();
+        let now = parse_stamp("20261218T090000Z").unwrap();
+        let row = json!({"at":"20261218T080000Z","by":"owner","reason":"release"});
+        d.value["freezes"] = json!({"Demo":row,"demo-extra":row});
+        d.value["freezes"]["Demo"]["until"] = json!("20261218T090000Z");
+        let policy = PolicyDoc::retained(&d, Some(&d));
+        assert!(policy.rows().is_ok());
+        assert!(policy.frozen("demo", now - chrono::Duration::nanoseconds(1)));
+        assert!(!policy.frozen("demo", now));
+        assert!(!policy.frozen("other", now));
+        assert!(policy.frozen("demo-extra", now + chrono::Duration::days(1)));
+        let mut stale = d.clone();
+        stale.value["freezes"] = json!({});
+        rejected(&PolicyDoc::retained(&d, Some(&stale)));
+        for key in ["at", "until"] {
+            for bad in [Value::Null, json!("20260230T090000Z")] {
+                let mut invalid = d.clone();
+                invalid.value["freezes"]["Demo"][key] = bad;
+                rejected(&PolicyDoc::retained(&invalid, Some(&invalid)));
+            }
         }
     }
 

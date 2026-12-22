@@ -166,9 +166,11 @@ async fn published_work_and_decision_survive_interruption_after_push() -> Result
     assert!(run.h.fetch(&saved.landed_id()).await?.is_none());
     let rules = run.live.connect("rules", run.clock.clone()).await?;
     let rev = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
-    rules
-        .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, rev)
-        .await?;
+    // A freeze holds future landings. It cannot undo an atomic move or
+    // suppress publication of the original judgement.
+    let mut changed: Value = serde_json::from_str(DEC19)?;
+    changed["freezes"] = frozen_rules()?["freezes"].take();
+    rules.doc_update("doc.rules.rules", changed, rev).await?;
 
     run.takeover("second").await?;
     let landed = run.journal.recover(&run.rig.remote).await?.unwrap();

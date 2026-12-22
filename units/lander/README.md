@@ -21,6 +21,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   before and after withdrawal. The test injects intake time pending #2915.
 - `crates/proto/src/review_{facts,policy,judge}.rs` supply the judgement and dated
   fixtures. Check the rules document against its retained hub revision.
+  Check repository freezes from that same revision on each gate pass.
+  An optional end releases the freeze when the hub clock reaches it.
+  A later freeze leaves recovery of an already pushed merge intact.
   The TOML policy reader runs in tests only.
 - `build.rs` and `schema.rs` copy the rules unit's contract reader. The binary
   includes schemas from this tree and resolves their references without a checkout.

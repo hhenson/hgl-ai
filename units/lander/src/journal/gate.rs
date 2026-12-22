@@ -101,11 +101,18 @@ impl Gate<'_> {
         );
         let assess = async || {
             let policy = PolicyDoc::read(hub).await;
-            facts.require_review(judge(
+            let review = facts.require_review(judge(
                 policy.as_ref().map_err(String::as_str),
                 &facts.change,
                 &facts.receipts,
-            ))
+            ))?;
+            let rules = policy.map_err(anyhow::Error::msg)?;
+            ensure!(
+                !rules.frozen(target.repo, hub.clock().now()),
+                "repository frozen at rules r{}",
+                rules.revision()
+            );
+            Ok::<_, anyhow::Error>(review)
         };
         let review = assess().await?;
 
