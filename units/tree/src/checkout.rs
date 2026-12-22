@@ -464,26 +464,14 @@ impl Trees {
         tips: &[String],
     ) -> Result<bool> {
         let src = dir.join("src");
-        // A detached merge made here can be reproduced from its two pushed parents.
-        if file.review
-            && head == file.start
-            && let (Some(base), Some(topic)) = (&file.main, &file.head)
-            && base != topic
-            && self
-                .git
-                .run(
-                    &src,
-                    ["--no-replace-objects", "show", "-s", "--format=%P", head],
-                )?
-                .trim()
-                == format!("{base} {topic}")
-        {
-            for oid in [base, topic] {
-                if !self.is_pushed(&src, oid, tips)? {
-                    return Ok(false);
-                }
-            }
-        } else if !self.is_pushed(&src, head, tips)? {
+        // A detached merge made here counts only as the exact merge of its two
+        // pushed parents: a hook may have changed it.
+        let pushed = if file.review && head == file.start {
+            self.partial_pushed(&src, head, tips)?
+        } else {
+            self.is_pushed(&src, head, tips)?
+        };
+        if !pushed {
             return Ok(false);
         }
         if let Some(tip) = self.local_tip(&src, file)? {
@@ -591,9 +579,10 @@ impl Trees {
                 f.sessions = old.sessions;
             }
             write_task(dir, &f)?;
-            // The commits were proved above. Their branch can go before the
-            // user frees the tree, when its pull request closes (hgl-ai#2634).
-            if p.suffix != Some("gate") {
+            // The branch can go before the user frees the tree, when its pull
+            // request closes (hgl-ai#2634). A hook may have changed the merge:
+            // keep only a pushed commit or the exact merge of pushed parents.
+            if p.suffix != Some("gate") && self.partial_pushed(&dir.join("src"), &f.start, &tips)? {
                 p.keep_head(&f.start)?;
             }
             Ok(f)

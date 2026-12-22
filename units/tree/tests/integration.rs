@@ -645,6 +645,56 @@ fn a_review_of_the_working_tree_keeps_its_proof_past_the_close() {
 }
 
 #[test]
+fn a_replay_that_a_hook_changed_is_not_kept_as_proved() {
+    use std::os::unix::fs::PermissionsExt;
+    let commit = "git commit --quiet -m hooked";
+    // The same two parents, with other content.
+    let rewrite = "git update-ref HEAD $(git commit-tree $(git write-tree) \
+        -p HEAD^1 -p HEAD^2 -m hooked)";
+    for change in [commit, rewrite] {
+        let f = Fixture::new();
+        f.topic();
+        f.free(KEY, turn("impl"));
+        let hook = f.root.join("work/clones/demo/hooks/post-merge");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = format!("#!/bin/sh\necho keep > hooked && git add hooked && {change}\n");
+        fs::write(&hook, script).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let replay = json!({"purpose":"debug","task":task(),"user":turn("debug"),
+            "merge":f.merge(),"from_build":ID});
+        let debug = dir(&f.ok(&["copy"], replay));
+        let src = debug.join("src");
+        f.git
+            .run(&src, ["cat-file", "-e", "HEAD:hooked"])
+            .expect("the hook committed");
+        let proof = debug.join("pushed-head.json");
+        assert!(!proof.exists(), "make: {change}");
+        f.free(&format!("{KEY}=debug"), turn("debug"));
+        assert!(!proof.exists(), "free: {change}");
+        f.err(&["remove", KEY], Value::Null, "not-on-forge");
+        assert!(src.join("hooked").is_file());
+        let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+        assert!(saved["salvage"].is_string(), "{saved}");
+    }
+}
+
+#[test]
+fn a_published_local_tip_leaves_the_proof_of_a_closed_head() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    f.free(KEY, turn("impl"));
+    let src = worker.join("src");
+    f.git.run(&src, ["checkout", "--detach", &f.head]).unwrap();
+    f.git.run(&src, ["branch", "-f", "topic", &f.base]).unwrap();
+    let review = json!({"task":task(),"user":turn("review"),"at":f.head});
+    assert_eq!(dir(&f.ok(&["make"], review)), worker);
+    f.delete_topic();
+    f.free(KEY, turn("review"));
+    f.ok(&["remove", KEY], Value::Null);
+    assert!(!worker.exists());
+}
+
+#[test]
 fn a_reviewers_own_work_holds_the_place_after_the_close() {
     for work in ["commit", "edit", "branch"] {
         let f = Fixture::new();
