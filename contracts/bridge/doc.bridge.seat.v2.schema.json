@@ -94,6 +94,13 @@
           },
           "description": "Added: every note the turn admitted, written before it starts, so a restart failure names them (evt.bridge.turn notes). Empty only for a turn with no note: a probe, a round end alone, and a turn that the `ready` override started (`override` then names its request)."
         },
+        "matched": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/properties/asks/items"
+          },
+          "description": "Public ask snapshots keyed by admitted note envelope id. In one guarded seat revision record turn.notes and each checked match and remove exactly those waits from asks. Each key must occur once in turn.notes and an ask can be consumed only once. On restart use the saved snapshot for that same note in cmd.roles.turn, never a later wait or the reply as evidence. Replay must not retire another wait or deliver a second time. Absent on older turns and where no wait was consumed."
+        },
         "end_id": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$",
@@ -142,6 +149,10 @@
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
             "description": "The requested work. A build or direct test takes body.id (build or run respectively). A helper takes the build or run named by evt.roles.asked. Compare separately from the envelope id."
           },
+          "ref_kind": {
+            "enum": ["build", "run"],
+            "description": "For debug, journal the field that supplied ref in the original evt.roles.asked and include it in the match. For older rows recover both from that event by its envelope id before admission. Without proof of the field, refuse the report. For tests the field is always build."
+          },
           "turn": {
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
@@ -151,7 +162,8 @@
             "$ref": "../builder/req.builder.run.v2.schema.json#/properties/head"
           },
           "purpose": {
-            "$ref": "../builder/req.builder.run.v2.schema.json#/properties/purpose"
+            "$ref": "../tester/req.tester.run.v1.schema.json#/properties/purpose",
+            "description": "Copy the explicit request purpose. A direct test can request nightly. For a build the reader requires a req.builder.run.v2 purpose allowed for this role, excluding nightly."
           },
           "platform": {
             "$ref": "../builder/req.builder.run.v2.schema.json#/properties/platform"
@@ -165,7 +177,7 @@
           "kind"
         ]
       },
-      "description": "The seat's outstanding asks across turns and bindings. A reply names the original id in env.about.ask. Before sending, the bridge journals the id, kind, turn, work ref and any requested head, purpose, platform and arch. A definitive refusal removes the wait. Uncertain submission or a not-run keeps the same id, as does a successful build pending tests. On admission under the current binding the bridge snapshots the answering note's matching row in cmd.roles.turn notes[].matched and removes just that wait. A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof."
+      "description": "Outstanding asks across turns and bindings. Before sending, journal the id, kind, turn, typed work ref and requested scope. A definitive refusal removes the wait. Uncertain submission, a not-run and a successful build pending tests retain it. Apply cmd.roles.turn match checks before admission under the current binding (turn.matched). A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof. For a legacy pending build recover missing scope only from the original saved request verified against the journal id, seat, task and build ref. Preserve omitted selectors. Normalize the handoff before admission as in handoff.v1. If scope cannot be proven, leave the wait pending, explicitly end it by id and reissue with a fresh envelope id. Never infer scope from the reply."
     },
     "bindings": {
       "type": "array",

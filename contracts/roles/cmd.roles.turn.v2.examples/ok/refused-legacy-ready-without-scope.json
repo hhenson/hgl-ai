@@ -1,0 +1,84 @@
+{
+  "args": ["--request", "turn.json", "--json"],
+  "exit": 1,
+  "request": {
+    "turn_id": "20261219T090000Z-host-a-impl-demo-12-1-2",
+    "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+    "role": "implementor",
+    "binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "session": "claude-opus-5-5-[impl-demo#12]"
+    },
+    "target": {"kind": "tree", "repo": "demo", "issue": 12},
+    "notes": [
+      {
+        "seq": 115929,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "test-relay-ready",
+            "kind": "note.test",
+            "v": 1,
+            "time": "20261219T085900Z",
+            "sender": "tester",
+            "about": {
+              "repo": "demo",
+              "issue": 12,
+              "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+              "ask": "req-0104-7c1e"
+            },
+            "to_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12}
+          },
+          "body": {
+            "id": "20261219-085600-cd0012",
+            "v": 1,
+            "host": "tester-a",
+            "platform": "linux",
+            "executor": "local",
+            "started_at": "20261219T085600Z",
+            "log_dir": "",
+            "build": "20261219-085000-4c2a19",
+            "kind": "release",
+            "purpose": "ready",
+            "repo": "demo",
+            "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+            "status": "pass",
+            "steps": [{"name": "unit", "status": "pass", "exit": 0}],
+            "tests": {"passed": 121, "failed": 0, "skipped": 0}
+          }
+        },
+        "matched": {
+          "id": "req-0104-7c1e",
+          "kind": "build",
+          "ref": "20261219-085000-4c2a19",
+          "turn": "20261219T083000Z-host-a-impl-demo-12-1-1"
+        }
+      }
+    ],
+    "handoff": {
+      "revision": 4,
+      "record": {
+        "model": {
+          "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+          "done": "Drain answers once; test added.",
+          "next": "Ready build.",
+          "open": "",
+          "found": "The ack path had no retry.",
+          "layer": [{"layer": "project", "line": "Drain: ack after publish, key by id.", "rests_on": "demo#12"}]
+        },
+        "role": {
+          "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+          "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+          "commits": ["0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"],
+          "asked": ["req-0104-7c1e"]
+        }
+      }
+    }
+  },
+  "result": {"code": "request", "error": "Unproven legacy request. End the wait and reissue before Ready."}
+}
