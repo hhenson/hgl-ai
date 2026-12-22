@@ -326,6 +326,10 @@ pub(crate) struct Host {
     usage: std::sync::mpsc::Sender<Usage>,
     #[cfg(target_os = "macos")]
     census_holds: AtomicUsize,
+    /// `step_census_seconds` in force. A watchdog reads it at every count, so never
+    /// behind a lock that is held over file access.
+    #[cfg(target_os = "macos")]
+    census_seconds: std::sync::atomic::AtomicU32,
     /// The figures in force; replaced only under the state lock.
     live: Mutex<Live>,
     sample: Sample,
@@ -507,6 +511,9 @@ impl Host {
     fn reload(&self, state: &mut State) {
         let former = self.live.lock().unwrap().reload();
         if let Some(former) = former {
+            #[cfg(target_os = "macos")]
+            self.census_seconds
+                .store(self.rules().figures.step_census_seconds, Ordering::SeqCst);
             let before = state.protection(former.backfill);
             self.waiters_changed(state, before);
         }
@@ -546,6 +553,8 @@ impl Host {
             usage,
             #[cfg(target_os = "macos")]
             census_holds: AtomicUsize::new(0),
+            #[cfg(target_os = "macos")]
+            census_seconds: rules.figures.step_census_seconds.into(),
             live: Mutex::new(Live::new(rules)),
             sample: Box::new(sample),
             profiles: false,
@@ -712,21 +721,20 @@ impl Host {
         }
     }
 
-    /// Dispatch one step at a time per build, saying why, until a probe passes.
-    #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn fall_back(&self, why: &str) {
-        self.fall_back_for(why, None);
+    /// Before a build whose census was lost starts again: it keeps parallel steps
+    /// unless the startup probe itself fails now (hgl-ai#3182).
+    pub(crate) fn recheck(&self) {
+        if let Some(probe) = self.probe.as_ref().filter(|_| self.profiling())
+            && let Err(e) = probe()
+        {
+            tracing::warn!("serial build steps: cannot verify process isolation: {e}");
+            self.fall_back(&format!("probe failed after a census abort: {e}"));
+        }
     }
 
-    /// As [`Self::fall_back`], only while step `id` still holds its permit: a census
-    /// loss reported after its step was released must not undo a later probe.
-    /// True when the pool entered serial mode, which reports the new mode.
-    #[cfg(any(target_os = "macos", test))]
-    fn fall_back_for(&self, why: &str, id: Option<u64>) -> bool {
+    /// Dispatch one step at a time per build, saying why, until a probe passes.
+    pub(crate) fn fall_back(&self, why: &str) {
         let mut state = self.state.lock().unwrap();
-        if id.is_some_and(|id| !state.running.contains_key(&id)) {
-            return false;
-        }
         let entered = {
             let mut serial = self.serial.lock().unwrap();
             serial.is_none() && {
@@ -769,7 +777,6 @@ impl Host {
             drop(state);
             self.report_mode();
         }
-        entered
     }
 
     pub(crate) fn cleanup_pending(&self) -> Option<String> {
@@ -1061,15 +1068,6 @@ impl Host {
             serial: Arc::default(),
         }
     }
-
-    /// The retry of a build whose census was lost: serial to its end, whatever the
-    /// pool's mode by then, as the failed step promised (hgl-ai#2364).
-    pub fn retry_build(self: &Arc<Self>) -> BuildAdmission {
-        BuildAdmission {
-            host: self.clone(),
-            serial: Arc::new(AtomicBool::new(self.profiles)),
-        }
-    }
 }
 
 /// Selected by the native lane. CLI runners and
@@ -1077,7 +1075,7 @@ impl Host {
 #[derive(Clone)]
 pub struct BuildAdmission {
     pub(super) host: Arc<Host>,
-    /// A census retry or a build granted an unprofiled step during fallback.
+    /// A build granted an unprofiled step during fallback.
     serial: Arc<AtomicBool>,
 }
 
@@ -1558,6 +1556,14 @@ impl SliceRegistration {
         }
     }
 
+    /// How long this step may run without a complete count, as the figures say now.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn census_limit(&self) -> Option<Duration> {
+        let host = self.host.upgrade().expect("live permit");
+        let seconds = host.census_seconds.load(Ordering::SeqCst);
+        (seconds != 0).then(|| Duration::from_secs(seconds.into()))
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn census_lost(&self, gap: &hgl_ai_cap::procs::macos::IncompleteCensus) {
         let host = self.host.upgrade().expect("live permit");
@@ -1578,14 +1584,9 @@ impl SliceRegistration {
     #[cfg(target_os = "macos")]
     fn publish_loss(&self, reason: String) {
         if let Some(host) = self.host.upgrade() {
-            let why = format!("census abort: {reason}");
             self.pause(reason);
-            // Off the watchdog and outside the locks: the abort count changed
-            // even when the pool was already serial. Entering serial mode
-            // already reported it, once.
-            if !host.fall_back_for(&why, Some(self.id)) {
-                host.report_mode();
-            }
+            // Off the watchdog and outside the locks: the abort count changed.
+            host.report_mode();
         }
         self.census.queued.store(false, Ordering::SeqCst);
     }
@@ -1606,7 +1607,7 @@ impl SliceRegistration {
             .get_ref()
             .is_some_and(|cause| cause.is::<hgl_ai_cap::procs::macos::IncompleteCensus>())
         {
-            return format!("retrying with serial steps: {error}");
+            return format!("starting the build again: {error}");
         }
         // A hard wait failure still leaves the record for takeover.
         let reason = format!("builder step profile fenced: {error}");
@@ -1734,12 +1735,6 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        if self.census.lost.load(Ordering::SeqCst) {
-            // The worker may still be queued, or unavailable. The leader
-            // has been reaped, so it is safe to wait for the transition.
-            self.host.fall_back("census abort");
-        }
         let mut state = self.host.state.lock().unwrap();
         #[cfg(target_os = "macos")]
         if state.draining {
@@ -3301,7 +3296,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn an_overlapping_census_loss_reports_its_count_while_already_serial() {
+    fn each_census_loss_reports_its_count_and_keeps_parallel_steps() {
         let mut host = Host::new(100, 4, false);
         Arc::get_mut(&mut host).unwrap().profiles = true;
         let reports = Arc::new(AtomicUsize::new(0));
@@ -3316,33 +3311,63 @@ mod tests {
         );
         a.registration().census_lost(&Default::default());
         host.flush_usage();
-        // Once each: entering serial mode reports the first loss itself.
         assert_eq!(reports.load(Ordering::SeqCst), 1);
-        assert!(host.mode().ends_with("; 1 census abort since start)"));
+        assert_eq!(
+            host.mode(),
+            "distinct step trees verified; 1 census abort since start"
+        );
         b.registration().census_lost(&Default::default());
         host.flush_usage();
         assert_eq!(reports.load(Ordering::SeqCst), 2);
-        assert!(host.mode().ends_with("; 2 census aborts since start)"));
-        drop((a, b));
+        assert!(host.mode().ends_with("; 2 census aborts since start"));
+        // Nothing is admitted until both trees are proved empty.
+        assert!(client.take(3, false).is_none());
+        drop(a);
+        assert!(client.take(3, false).is_none());
+        drop(b);
+        assert!(client.take(3, false).unwrap().track_profile);
+        assert_eq!(client.width(), 8);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_census_loss_reported_after_release_does_not_undo_a_probe() {
-        let mut host = Host::new(100, 4, false);
-        let pool = Arc::get_mut(&mut host).unwrap();
-        pool.profiles = true;
-        pool.probe = Some(Box::new(|| Ok(())));
+    fn a_changed_census_time_reaches_a_running_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let host = Host::new(1 << 30, 4, false);
         let permit = host.build().client(|| {}).take(1, false).unwrap();
         let registration = permit.registration();
-        // The watchdog marks the loss; its report is still queued for the worker.
-        registration.census.lost.store(true, Ordering::SeqCst);
-        host.census_holds.fetch_add(1, Ordering::SeqCst);
-        drop(permit);
-        assert_eq!(host.census_holds.load(Ordering::SeqCst), 0);
-        assert!(host.reprobe().unwrap().is_ok());
-        registration.publish_loss("late".into());
-        assert_eq!(host.mode(), "distinct step trees verified");
+        assert_eq!(registration.census_limit(), Some(Duration::from_secs(60)));
+        host.follow(&file);
+        let mut cfg = hgl_ai_config::Config::new("mac1");
+        cfg.builder.step_memory_gib = Some(1);
+        cfg.builder.step_census_seconds = Some(60);
+        cfg.save(&file).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        for (value, limit) in [
+            ("5", Some(5)),
+            ("\"off\"", None),
+            // A bad value keeps the last good one.
+            ("86401", None),
+            ("90", Some(90)),
+        ] {
+            let text = saved.replace(
+                "step_census_seconds = 60",
+                &format!("step_census_seconds = {value}"),
+            );
+            assert_ne!(text, saved);
+            // A rename, so that each version has its own inode.
+            let new = dir.path().join(format!("new-{}", value.trim_matches('"')));
+            std::fs::write(&new, text).unwrap();
+            std::fs::rename(&new, &file).unwrap();
+            host.reload(&mut host.state.lock().unwrap());
+            assert_eq!(
+                registration.census_limit(),
+                limit.map(Duration::from_secs),
+                "{}",
+                host.figures()
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -3428,7 +3453,7 @@ mod tests {
         assert!(!ledger.stale.load(std::sync::atomic::Ordering::SeqCst));
         other.repair().unwrap();
         assert!(other.cleanup_pending().unwrap().contains("outgoing"));
-        assert_eq!(host.build().width(), 1);
+        assert_eq!(host.build().width(), 8);
         assert!(host.cleanup_pending().unwrap().contains("incomplete"));
         assert!(client.take(1, false).is_none());
         assert!(peer.take(1, false).is_none());
@@ -3461,7 +3486,7 @@ mod tests {
         assert_eq!(records.live().unwrap(), 0);
         assert!(peer.take(1, false).is_none());
         let why = registration.profile_failure(&std::io::Error::other(lost));
-        assert!(why.contains("serial steps"));
+        assert!(why.starts_with("starting the build again: incomplete step process"));
         drop(permit);
         assert!(host.cleanup_pending().is_none());
         assert!(host.fence.get().is_none());

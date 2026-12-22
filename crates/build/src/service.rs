@@ -2096,8 +2096,6 @@ async fn execute_job(
         worktree: job.worktree.then(|| job.source.clone()).flatten(),
     };
     let mut retried = false;
-    // A census abort retries with serial steps, even if a probe passes meanwhile.
-    let mut serial_retry = false;
     // The head's record this gate leads (hgl-ai#2354).
     let mut led_head: Option<String> = None;
     // Leave the interrupted steps current until the next checkout starts.
@@ -2318,13 +2316,7 @@ async fn execute_job(
                 url: checkout.url.clone(),
                 active: job.recipe_rev.is_none(),
             }),
-            admission: lane.step_pool.as_ref().map(|pool| {
-                if serial_retry {
-                    pool.retry_build()
-                } else {
-                    pool.build()
-                }
-            }),
+            admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
@@ -2442,7 +2434,8 @@ async fn execute_job(
             return Some(stopped_after_closure(driven.summary));
         }
         if driven.unreachable {
-            // A census abort uses the fresh retry checkout in serial mode.
+            // A census abort uses the fresh retry checkout, with parallel steps
+            // unless the startup probe fails now (hgl-ai#3182).
             // Only a hard fence requires takeover before another attempt.
             // Shutdown can return the job to the inbox during the wait.
             // Redelivery must be able to recover the drive from local disk.
@@ -2462,7 +2455,9 @@ async fn execute_job(
                 ));
             }
             retried = true;
-            serial_retry = true;
+            if let Some(pool) = lane.step_pool.clone() {
+                blocking(move || pool.recheck()).await;
+            }
             if !wait_reachable(lane, cancel).await {
                 return stopped_at_deadline(lane, Some(driven.summary));
             }
@@ -5528,14 +5523,12 @@ time = "2m"
             assert!(!pending.reachable);
             assert_eq!(pending.reason, lane.step_pause());
             assert!(pending.reason.unwrap().contains("launch records"));
-            pool.fall_back("test");
             drop(permit);
             assert!(lane.record().reachable);
             assert_eq!(rx.try_recv().unwrap(), "distinct step trees verified");
             assert_eq!(
                 rx.try_recv().unwrap(),
-                "serial steps (cannot distinguish process trees: census abort: \
-                 incomplete step process or RSS census ([]); 1 census abort since start)"
+                "distinct step trees verified; 1 census abort since start"
             );
             assert!(rx.try_recv().is_err());
             assert!(lane.step_pause().is_none());

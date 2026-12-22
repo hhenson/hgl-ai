@@ -48,6 +48,7 @@ figures! {
     step_cpu_burst_ms = 250, 10..=60000;
     step_poll_ms = 1000, 100..=60000;
     step_reprobe_heartbeats = 32, 0..=1024;
+    step_census_seconds = 60, 0..=86400;
 }
 
 /// A figure is a whole number; `"off"` is 0.
