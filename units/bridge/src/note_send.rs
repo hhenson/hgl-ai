@@ -22,6 +22,8 @@ pub(super) struct Handler {
     pub turn: String,
     /// The command's turn, which its warnings name.
     pub job: String,
+    /// Whether this command's preparation was accepted.
+    pub accepted: std::sync::atomic::AtomicBool,
     warning: Arc<Mutex<Option<String>>>,
 }
 
@@ -66,12 +68,13 @@ impl Handler {
             doc,
             turn,
             job,
+            accepted: Default::default(),
             warning,
         }
     }
 
     /// Nothing goes out for a turn that the document no longer shows, as
-    /// after a bind wrote it over, nor for one that has not prepared. A
+    /// after a bind wrote it over, nor before its preparation is accepted. A
     /// control seat's lease is fenced by the revision of each of its own
     /// writes.
     async fn current(&self) -> Result<()> {
@@ -84,7 +87,10 @@ impl Handler {
 
     fn may_send(&self, turn: &Value) -> Result<()> {
         ensure!(turn["id"] == self.turn, "turn ended");
-        ensure!(self.prepared_turn(turn), "the turn has not prepared");
+        ensure!(
+            self.prepared_turn(turn),
+            "the turn's preparation is not accepted"
+        );
         Ok(())
     }
 
@@ -760,7 +766,10 @@ mod relay_tests {
         let request = json!({"kind":"req.forge.write","about":{"repo":"demo","issue":12},
             "body":examples[0].value["body"]});
         let refused = handler.send(&request).await.unwrap_err();
-        assert_eq!(refused.to_string(), "the turn has not prepared");
+        assert_eq!(
+            refused.to_string(),
+            "the turn's preparation is not accepted"
+        );
         assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
         let key = seat::document("worker.debug.demo.12");
         let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
@@ -768,7 +777,13 @@ mod relay_tests {
         next["turn"]["prepared"] = json!({});
         let hub = &handler.bus.hub;
         hub.doc_update(&key, next, live.revision).await.unwrap();
-        // Prepared, it goes and waits for its reply.
+        // Saved is not accepted.
+        assert!(handler.send(&request).await.is_err());
+        assert!(p.hub.sent_calls().is_empty());
+        handler
+            .accepted
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Accepted, it goes and waits for its reply.
         assert!(handler.send(&request).now_or_never().is_none());
     }
 
@@ -783,6 +798,9 @@ mod relay_tests {
         handler.cfg.role = "designer".into();
         let turn = "20261219T120000Z-one-desk-demo-12-1";
         (handler.turn, handler.job) = (turn.into(), turn.into());
+        handler
+            .accepted
+            .store(true, std::sync::atomic::Ordering::Release);
         let host = kit::testing::player::PLAYED_HOST;
         let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":host,"step":"s","request":"r"}],
