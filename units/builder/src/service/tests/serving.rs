@@ -544,3 +544,66 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     assert_eq!(row["in_force"]["figures"], start["in_force"]["figures"]);
     shown.0.abort();
 }
+
+/// The hub refuses a write of the row that shows the figures. The changes to the figures
+/// count all the same, and the row is written again after the wait in force.
+#[tokio::test(start_paused = true)]
+async fn figures_change_while_the_row_that_shows_them_cannot_be_written() {
+    const ROW: &str = "doc.builder.resources.host-a";
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_pool_gib = Some(32);
+        r.step_reserve_gib = Some(0);
+    })
+    .await;
+    let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+    let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let memory = MemoryHub::new(Arc::new(Waits {
+        clock: clock.clone(),
+        armed,
+    }));
+    let h: Bus = Arc::new(memory.connect("builder"));
+    let rules = memory.connect("rules");
+    let set = async |builder: Value| {
+        let name = "doc.rules.rules";
+        let value = json!({"builder":builder});
+        match rules.doc_get(name).await.unwrap() {
+            Some(d) => rules.doc_update(name, value, d.revision).await,
+            None => rules.doc_create(name, value).await,
+        }
+        .unwrap()
+        .0
+    };
+    let pool = |row: &Value| row["in_force"]["figures"]["step_pool_gib"].clone();
+    let follow = site.worker.follow_resources(h.clone()).await;
+    let mut rows = h.doc_watch(ROW).await.unwrap();
+    let mut next = async || soon("the row", rows.next()).await.unwrap().unwrap().value;
+    let mut armed = async || soon("the retry", waits.recv()).await.unwrap();
+    let row = next().await;
+    assert_eq!((pool(&row), &row["retry"]), (json!(32), &json!("30s")));
+
+    memory.cut(ROW, 0);
+    set(json!({"step_pool_gib":{"host-a":40}})).await;
+    // Armed once the write has failed.
+    assert_eq!(armed().await, chrono::Duration::seconds(30));
+    let good = set(json!({"step_pool_gib":{"host-a":48}})).await;
+    let row = next().await;
+    assert_eq!(pool(&row), 48, "{row}");
+    assert_eq!(row["in_force"]["rules_revision"], good);
+    // A value for no host is no reset of this host's.
+    let bad = set(json!({"step_pool_gib":40})).await;
+    let row = next().await;
+    assert_eq!(pool(&row), 48, "{row}");
+    assert_eq!(row["refused"]["rules_revision"], bad, "{row}");
+
+    let file = site.fixture.root.join("host.toml");
+    fs::write(file, "[builder.waits]\nrules_retry = '1m'\n").unwrap();
+    site.worker.lane.cfg.waits.reread();
+    assert_eq!(next().await["retry"], "60s");
+    memory.cut(ROW, 0);
+    set(json!({})).await;
+    assert_eq!(armed().await, chrono::Duration::seconds(60));
+    clock.advance(chrono::Duration::seconds(60));
+    let row = next().await;
+    assert_eq!((pool(&row), &row["refused"]), (json!(32), &Value::Null));
+    follow.abort();
+}

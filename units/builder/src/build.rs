@@ -279,6 +279,9 @@ pub struct StepSummary {
     pub cpu_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_bytes: Option<u64>,
+    /// When the builder had that peak, in microseconds of UTC. It orders the runs of a step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_at_us: Option<i64>,
     /// The memory cap it ran under; `None` where there is none (a Windows remote).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_bytes: Option<u64>,
@@ -336,6 +339,7 @@ impl StepSummary {
             start_offset_ms: None,
             cpu_ms: None,
             peak_bytes: None,
+            peak_at_us: None,
             cap_bytes: None,
             cache: None,
             cxx_cache: None,

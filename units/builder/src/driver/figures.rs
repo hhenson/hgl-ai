@@ -5,7 +5,7 @@ use crate::config::Builder;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-/// Each figure with its lowest and highest value.
+/// Each figure with its lowest and highest value in the rules document.
 pub(crate) const FIGURES: [(&str, u32, u32); 16] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
@@ -199,22 +199,37 @@ pub(super) fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u6
 fn check(cfg: &Builder) -> Result<(), String> {
     let set = json!(cfg);
     for (name, low, high) in FIGURES {
-        range(name, &set[name], low, high)?;
+        // Host files that were good before these figures had a range must stay so. More
+        // than the host's memory is no limit.
+        let high = match name {
+            "step_pool_gib" | "step_reserve_gib" => u32::MAX,
+            _ => high,
+        };
+        if !set[name].is_null() {
+            range(name, &set[name], low, high)?;
+        }
     }
     Ok(())
 }
 
 fn range(name: &str, value: &Value, low: u32, high: u32) -> Result<(), String> {
     let good = |n| (u64::from(low)..=u64::from(high)).contains(&n);
-    if value.is_null() || value.as_u64().is_some_and(good) {
+    if value.as_u64().is_some_and(good) {
         return Ok(());
     }
-    let shown: String = value.to_string().chars().take(40).collect();
-    Err(format!("{name} must be from {low} to {high}, not {shown}"))
+    Err(format!(
+        "{name} must be from {low} to {high}, not {}",
+        shown(value)
+    ))
+}
+
+fn shown(value: &Value) -> String {
+    value.to_string().chars().take(40).collect()
 }
 
 /// `start` with the figures that the rules document's `builder` section has for `host`,
-/// and the names there that this version does not know.
+/// and the names there that this version does not know. What is absent is as the start has
+/// it. What is there in another shape is an error, and never the same as absent.
 pub(crate) fn live(
     start: &Builder,
     section: &Value,
@@ -222,13 +237,26 @@ pub(crate) fn live(
 ) -> Result<(Builder, Vec<String>), String> {
     let mut set = json!(start);
     let mut unknown = Vec::new();
+    if !section.is_object() && !section.is_null() {
+        return Err(format!(
+            "builder must be a table of figures, not {}",
+            shown(section)
+        ));
+    }
     for (name, hosts) in section.as_object().into_iter().flatten() {
-        let value = &hosts[host];
-        if value.is_null() {
-            continue;
-        }
         let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) else {
-            unknown.push(crate::redact::single_line(name, 40));
+            if !hosts[host].is_null() {
+                unknown.push(crate::redact::single_line(name, 40));
+            }
+            continue;
+        };
+        let Some(hosts) = hosts.as_object() else {
+            return Err(format!(
+                "{name} must have a value for each host, not {}",
+                shown(hosts)
+            ));
+        };
+        let Some(value) = hosts.get(host) else {
             continue;
         };
         range(name, value, low, high)?;
@@ -317,6 +345,17 @@ mod tests {
         };
         let why = Rules::new(&bad, RAM).unwrap_err();
         assert_eq!(why, "step_poll_ms must be from 100 to 60000, not 0");
+        // Another shape is not the same as no value, which would bring the start's back.
+        for bad in [
+            json!(40),
+            json!([]),
+            json!("off"),
+            json!({"step_pool_gib":40}),
+            json!({"step_pool_gib":null}),
+            json!({"step_pool_gib":{"h":null}}),
+        ] {
+            assert!(live(&start, &bad, "h").is_err(), "{bad}");
+        }
         // In the host file a misspelt one is refused, as in v2.
         assert!(serde_json::from_value::<Builder>(json!({"step_growht_percent":1})).is_err());
         // The start's own values stay where the document names none for this host.
@@ -328,6 +367,21 @@ mod tests {
             json!(live(&start, &Value::Null, "h").unwrap().0),
             json!(start)
         );
+    }
+
+    /// Such a host file started before the figures had ranges.
+    #[test]
+    fn a_host_file_may_name_more_memory_than_the_live_range() {
+        let start = Builder {
+            step_pool_gib: Some(u32::MAX),
+            ..Default::default()
+        };
+        let none = Rules::new(&Builder::default(), RAM).unwrap();
+        assert_eq!(Rules::new(&start, RAM).unwrap().total, none.total);
+        let (cfg, _) = live(&start, &json!({"step_min_jobs":{"h":3}}), "h").unwrap();
+        assert_eq!(Rules::new(&cfg, RAM).unwrap().min_jobs, 3);
+        let section = json!({"step_pool_gib":{"h":u32::MAX}});
+        assert!(live(&start, &section, "h").is_err());
     }
 
     #[test]

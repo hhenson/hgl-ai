@@ -1385,7 +1385,8 @@ fn a_build_full_at_a_lowered_width_withdraws_its_request() {
         &[
             ("a", 1, Some("a")),
             ("b", 1, Some("b")),
-            ("large", 12, Some("c")),
+            ("c", 1, Some("c")),
+            ("large", 12, Some("d")),
         ],
     );
     let release = Gate::new();
@@ -1395,26 +1396,32 @@ fn a_build_full_at_a_lowered_width_withdraws_its_request() {
         }
         pass()
     });
-    // Whether the peer waited before the change, and after it.
-    let (mut held, mut after) = (None, None);
+    // Whether the peer waited before the change and after it, and whether the wait was
+    // still shown then. The steps end one after another whatever the build does.
+    let (mut held, mut after, mut shown) = (None, None, None);
+    let mut ended = 0;
     let result = build.run::<1>(&exec, &Cancel::default(), |s| {
         let waits = s.admission.as_ref().is_some_and(|w| w.step == "large");
-        match held {
-            None if waits => {
-                time(120);
-                held = Some(peer.take(1 << 30, false).is_none());
-                set_width(&host, 2);
-            }
-            Some(true) if !waits && after.is_none() => {
+        let passed = s.steps.iter().filter(|s| s.status == StepStatus::Pass);
+        let passed = passed.count();
+        if held.is_none() && waits {
+            time(120);
+            held = Some(peer.take(1 << 30, false).is_none());
+            set_width(&host, 2);
+            release.open();
+        } else if passed > ended && passed < 3 {
+            // The build has looked again since the first of them ended: two still ran.
+            if passed == 2 {
                 after = Some(peer.take(1 << 30, false).is_none());
-                release.open();
-                release.open();
+                shown = Some(waits);
             }
-            _ => {}
+            release.open();
         }
+        ended = passed;
     });
-    assert_eq!((held, after), (Some(true), Some(false)));
-    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    assert_eq!((held, after), (Some(true), Some(false)), "withdrawn");
+    assert_eq!(shown, Some(false), "and not reported");
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 4]);
 }
 
 /// After its report a waiting build looks again only when something wakes it, also

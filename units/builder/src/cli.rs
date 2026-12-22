@@ -188,6 +188,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     }
     worker.quiesce();
     worker.drained().await;
+    worker.share_peaks(h.as_ref()).await;
     ownership.abort();
     resources.abort();
     worker.shutdown_remote().await;

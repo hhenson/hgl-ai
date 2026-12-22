@@ -403,6 +403,7 @@ impl<'a> Schedule<'a> {
                 new.step != old.step
                     || new.reason != old.reason
                     || new.request_bytes != old.request_bytes
+                    || new.pool_bytes != old.pool_bytes
                     || new.ahead_bytes != old.ahead_bytes
                     || new.unread_steps != old.unread_steps
                     || match (new.idle_cores, old.idle_cores) {
@@ -435,9 +436,17 @@ impl<'a> Schedule<'a> {
         cancel.cancel();
     }
 
-    fn finished(&mut self, index: usize, done: Completion, ctx: &StepContext<'_>, cancel: &Cancel) {
+    fn finished(
+        &mut self,
+        index: usize,
+        mut done: Completion,
+        ctx: &StepContext<'_>,
+        cancel: &Cancel,
+    ) {
         let opts = ctx.opts;
         if let Some(policy) = &opts.admission {
+            let measured = done.summary.peak_bytes;
+            done.summary.peak_at_us = measured.map(|_| chrono::Utc::now().timestamp_micros());
             policy.host.record(
                 &super::peaks::namespace(&ctx.recipe.repo, ctx.recipe.unit.as_deref()),
                 &self.summary.id,
@@ -689,5 +698,38 @@ pub(super) fn run(
     Driven {
         summary: state.summary,
         unreachable: state.unreachable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::AdmissionWait;
+
+    #[test]
+    fn a_waits_report_changes_with_the_size_of_the_pool() {
+        let summary: Summary = serde_json::from_value(serde_json::json!({
+            "v":1, "id":"20261222-100000-aaaaaa", "host":"h", "repo":"demo",
+            "platform":"linux", "executor":"local", "status":"running",
+            "started_at":"20261222T100000Z", "log_dir":"", "steps":[]
+        }))
+        .unwrap();
+        let mut state = Schedule::new(Vec::new(), summary, Instant::now());
+        for (gib, changed) in [(40, true), (40, false), (36, true)] {
+            state.waiting = Some(AdmissionWait {
+                step: "large".into(),
+                reason: crate::build::AdmissionBlock::MemoryPool,
+                request_bytes: 32 << 30,
+                ahead_bytes: None,
+                pool_bytes: gib << 30,
+                charged_bytes: Some(16 << 30),
+                resident_bytes: None,
+                unread_steps: 0,
+                available_bytes: None,
+                idle_cores: None,
+            });
+            assert_eq!(state.wait_changed(), changed, "{gib}");
+        }
+        assert_eq!(state.summary.admission.unwrap().pool_bytes, 36 << 30);
     }
 }

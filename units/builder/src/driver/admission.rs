@@ -153,10 +153,46 @@ type Deadline = (Duration, Duration);
 
 /// What a waiting step asks for: at least `minimum`, and with `sizing` more as the free
 /// cores and memory allow more jobs.
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Ask {
+    /// As when it was last tried. `need` gives it as it is now.
     minimum: u64,
     sizing: Option<Sizing>,
+    /// `None` for a request of a fixed size.
+    #[serde(default)]
+    need: Option<Need>,
+}
+
+/// What sets the least that a step asks for besides the figures in force and its last
+/// peaks. Both can change while it waits, and neither of the builders tries it then.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Need {
+    repo: String,
+    step: String,
+    cap: u64,
+    /// `None` without a job estimate.
+    job_bytes: Option<u64>,
+    /// Its session must reserve the enforced limit.
+    limit: bool,
+}
+
+impl Need {
+    /// An estimated session step may use a smaller pool exclusively.
+    fn exclusive(&self, rules: &Rules) -> bool {
+        self.limit && self.cap > rules.total && self.job_bytes.is_some()
+    }
+
+    fn minimum(&self, peaks: &Peaks, rules: &Rules) -> u64 {
+        let expected = peaks
+            .expected(&self.repo, &self.step, rules.peak_runs, rules.margin)
+            .map(|bytes| bytes.min(self.cap));
+        match self.job_bytes {
+            Some(job) if self.exclusive(rules) => rules.total.max(job),
+            _ if self.limit => self.cap,
+            Some(job) => expected.unwrap_or(0).max(job),
+            None => expected.unwrap_or(self.cap),
+        }
+    }
 }
 
 impl From<u64> for Ask {
@@ -164,22 +200,31 @@ impl From<u64> for Ask {
         Self {
             minimum,
             sizing: None,
+            need: None,
         }
     }
 }
 
 impl Ask {
-    /// The bytes it takes at this capacity, not at the one that last refused it.
-    fn bytes(&self, free: Capacity, least: usize) -> u64 {
-        let jobs = |s: &Sizing| Some(s.job_bytes?.saturating_mul(free.sized(s, least) as u64));
-        self.minimum
-            .max(self.sizing.as_ref().and_then(jobs).unwrap_or(0))
+    /// The least it asks for now, and the bytes with its least number of jobs. Neither
+    /// depends on the idle cores: the two builders measure those at other times, and must
+    /// agree on whether it may start.
+    fn least(&self, peaks: &Peaks, rules: &Rules, free: Capacity) -> (u64, u64) {
+        let need = self.need.as_ref();
+        let minimum = need.map_or(self.minimum, |n| n.minimum(peaks, rules));
+        let busy = Capacity { cores: 0, ..free };
+        let jobs = |s: &Sizing| {
+            let jobs = busy.sized(s, rules.min_jobs) as u64;
+            Some(s.job_bytes?.saturating_mul(jobs))
+        };
+        let sized = self.sizing.as_ref().and_then(jobs).unwrap_or(0);
+        (minimum, minimum.max(sized))
     }
 }
 
 /// A waiting step's place in line: when it joined, when its backfill bound ends and
 /// what it asks for.
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Place {
     since: Duration,
     deadline: Duration,
@@ -295,7 +340,7 @@ impl Waiting {
         Place {
             since: self.since,
             deadline: self.since.saturating_add(remaining),
-            ask: self.ask,
+            ask: self.ask.clone(),
         }
     }
 
@@ -1179,6 +1224,25 @@ impl Host {
         move |at| seconds.store(at, Ordering::SeqCst)
     }
 
+    /// Give the lane's other process the peaks that it does not have yet. False when that
+    /// failed: each later check tries again, and the lane does before its process ends.
+    pub(crate) fn share_peaks(&self) -> bool {
+        self.publish_peaks(&mut self.state.lock().unwrap())
+    }
+
+    fn publish_peaks(&self, state: &mut State) -> bool {
+        let Some(l) = self.ledger.as_ref().filter(|_| state.peaks.unshared) else {
+            return true;
+        };
+        match l.gate() {
+            Ok(_gate) => state.peaks.sync(),
+            Err(e) => {
+                tracing::warn!("sharing step peaks: {e}");
+                false
+            }
+        }
+    }
+
     fn publish_dirty_waiter(&self, state: &mut State) {
         if state.waiter_dirty
             && let Some(l) = &self.ledger
@@ -1192,7 +1256,9 @@ impl Host {
 
     // The outgoing heartbeat stops before its last worker drains.
     pub(super) fn retry_waiter(&self) {
-        self.publish_dirty_waiter(&mut self.state.lock().unwrap());
+        let mut state = self.state.lock().unwrap();
+        self.publish_dirty_waiter(&mut state);
+        self.publish_peaks(&mut state);
     }
 
     fn remove_waiters(&self, state: &mut State, remove: impl Fn((u64, usize)) -> bool) {
@@ -1247,12 +1313,8 @@ impl Host {
 
     pub(super) fn record(&self, repo: &str, id: &str, step: &crate::build::StepSummary) {
         let mut state = self.state.lock().unwrap();
-        let ended = chrono::Utc::now().timestamp_micros();
-        if state.peaks.record(repo, id, ended, step)
-            && let Some(l) = &self.ledger
-            && let Err(e) = l.gate().and_then(|_gate| state.peaks.publish())
-        {
-            tracing::warn!("sharing step peaks: {e}");
+        if state.peaks.record(repo, id, step) {
+            self.publish_peaks(&mut state);
         }
     }
 
@@ -1469,24 +1531,16 @@ impl Client {
         }
         state.peaks.refresh();
         let rules = self.host.rules();
-        let expected = state
-            .peaks
-            .expected(repo, &step.name, rules.peak_runs, rules.margin)
-            .map(|bytes| bytes.min(step.memcap_bytes()));
-        // An estimated session step may use a smaller pool exclusively.
-        // Lower its enforced limit to that same grant at dispatch.
-        let exclusive = self.host.reserves_limit()
-            && step.memcap_bytes() > rules.total
-            && step.memory_per_job_mib.is_some();
-        let minimum = if exclusive {
-            rules.total.max(step.job_bytes())
-        } else if self.host.reserves_limit() {
-            step.memcap_bytes()
-        } else if step.memory_per_job_mib.is_some() {
-            expected.unwrap_or(0).max(step.job_bytes())
-        } else {
-            expected.unwrap_or_else(|| step.memcap_bytes())
+        let need = Need {
+            repo: repo.to_owned(),
+            step: step.name.clone(),
+            cap: step.memcap_bytes(),
+            job_bytes: step.memory_per_job_mib.map(|_| step.job_bytes()),
+            limit: self.host.reserves_limit(),
         };
+        // Its enforced limit is lowered to that same grant at dispatch.
+        let exclusive = need.exclusive(&rules);
+        let minimum = need.minimum(&state.peaks, &rules);
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
         if !state.queue.iter().any(|w| w.key == key) {
@@ -1507,7 +1561,12 @@ impl Client {
         // The part of its size that follows the capacity, as the closure below grants it.
         let sizing = (!self.host.reserves_limit() && step.memory_per_job_mib.is_some())
             .then(|| Sizing::new(step, starting));
-        let ask = Ask { minimum, sizing };
+        let need = Some(need);
+        let ask = Ask {
+            minimum,
+            sizing,
+            need,
+        };
         let permit = self.request(&mut state, index, ask, monotonic, true, |free| {
             // A pool that can profile sizes serial steps from idle cores too.
             let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
@@ -1577,7 +1636,7 @@ impl Client {
         ask: impl Into<Ask>,
         clock: impl Fn() -> Duration,
         queue: bool,
-        size: impl FnOnce(Capacity) -> (usize, u64),
+        size: impl Fn(Capacity) -> (usize, u64),
     ) -> Option<Permit> {
         let ask = ask.into();
         let minimum = ask.minimum;
@@ -1666,7 +1725,7 @@ impl Client {
         key: (u64, usize),
         minimum: u64,
         now: Duration,
-        size: impl FnOnce(Capacity) -> (usize, u64),
+        size: impl Fn(Capacity) -> (usize, u64),
     ) -> std::io::Result<Result<Permit, Blocked>> {
         let ledger = self.host.ledger.as_ref();
         if let Some(l) = ledger
@@ -1674,6 +1733,8 @@ impl Client {
         {
             l.publish_state(state)?;
         }
+        // An earlier step asks by the peaks that either builder has measured by now.
+        state.peaks.sync();
         let since = state.queue.iter().find(|w| w.key == key).map(|w| w.since);
         let (free, view, peers) = self.host.free(state, since, now)?;
         let rules = self.host.rules();
@@ -1705,7 +1766,11 @@ impl Client {
             .eligible()
             .take_while(|w| w.key != key)
             .map(|w| (own, w.place(rules.backfill)))
-            .chain(peers.iter().map(|(path, p)| (Some(path.as_path()), *p)))
+            .chain(
+                peers
+                    .iter()
+                    .map(|(path, p)| (Some(path.as_path()), p.clone())),
+            )
             .collect();
         line.sort_by_key(|(path, p)| (p.since, *path));
         let behind = |(path, ahead): (_, u64), request| {
@@ -1718,21 +1783,35 @@ impl Client {
         let mut protected = None;
         // The peer's first step that fits but is not past its bound.
         let mut early = None;
+        // As for each earlier step: with the least number of jobs.
+        let (_, least) = size(Capacity { cores: 0, ..free });
         for (path, place) in line {
-            let first = (path, place.ask.minimum);
-            let fits = place.ask.minimum <= free.bytes
-                && (protected.is_none() || may_pass(place.ask.bytes(free, rules.min_jobs)));
+            let (minimum, sized) = place.ask.least(&state.peaks, &rules, free);
+            // It cannot start before the pool grows again, which wakes it.
+            if minimum > total {
+                continue;
+            }
+            let first = (path, minimum);
+            let fits = minimum <= free.bytes && (protected.is_none() || may_pass(sized));
             let due = now >= place.deadline;
             if !fits && due {
                 protected.get_or_insert(first);
             }
             if fits && path != own && !due {
                 early.get_or_insert(first);
-            } else if fits || (protected.is_some() && !may_pass(minimum)) {
-                return behind(first, minimum);
+            } else if fits || (protected.is_some() && !may_pass(least)) {
+                return behind(first, least);
             }
         }
-        let (jobs, bytes) = size(free);
+        // A step that passes a protected request takes no more jobs than it may pass with.
+        let room = match protected {
+            Some(_) => rules.small.min(rules.passed.saturating_sub(view.passed)),
+            None => u64::MAX,
+        };
+        let (jobs, bytes) = size(Capacity {
+            bytes: free.bytes.min(room),
+            ..free
+        });
         if bytes > free.bytes {
             return refused(view.refuses(bytes), bytes, None);
         }
@@ -2496,6 +2575,7 @@ mod tests {
         drop((first, second));
         let mut passed = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
         passed.peak_bytes = Some(20 << 30);
+        passed.peak_at_us = Some(1);
         host.record("demo", "20261222-100000-aaaaaa", &passed);
         let large = a.admit(1, "demo", &step, 2).unwrap().unwrap();
         assert_eq!(host.state.lock().unwrap().reserved, 22 << 30);
@@ -2853,6 +2933,7 @@ mod tests {
         assert!(asks().starts_with(&format!("requests {} bytes", 40u64 << 30)));
         let mut done = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
         done.peak_bytes = Some(20 << 30);
+        done.peak_at_us = Some(1);
         outgoing.record("demo", "20261222-084810-e20dc0", &done);
         assert!(asks().starts_with(&format!("requests {} bytes", 22u64 << 30)));
     }
@@ -3229,20 +3310,27 @@ mod tests {
         let busy = other.take(60, false).unwrap();
         assert!(large.take(70, true).is_none());
         time(120);
-        // Over the small limit, by its estimate or once sized: waits as before,
-        // and holds back no small step behind it.
+        // Over the small limit by its estimate, or with its two jobs: waits as before, and
+        // holds back no small step behind it.
         let (middle, sized) = (client(), client());
         assert!(middle.take(6, true).is_none());
-        let ask = |bytes| {
+        let ask = |job| {
             let mut state = host.state.lock().unwrap();
+            let sizing = jobs_of(job, 6);
             let ask = Ask {
-                minimum: 1,
-                sizing: Some(jobs_of(1, bytes)),
+                minimum: job,
+                sizing: Some(sizing),
+                need: None,
             };
-            let size = |free| (1, ask.bytes(free, 2));
+            let size = |free: Capacity| {
+                let jobs = free.sized(&sizing, 2);
+                (jobs, job * jobs as u64)
+            };
             sized.request(&mut state, 0, ask, || Duration::ZERO, true, size)
         };
-        assert!(ask(6).is_none());
+        // The free cores allow it six jobs. It may pass with five.
+        assert_eq!(ask(1).unwrap().jobs, 5);
+        assert!(ask(3).is_none());
         let why = sized.blocked().unwrap();
         assert_eq!(
             (why.reason, why.request, why.ahead),
@@ -3259,6 +3347,90 @@ mod tests {
         drop(busy);
         assert!(other.take(1, false).is_none());
         assert!(large.take(70, true).is_some());
+    }
+
+    /// The peaks and the pool can change while a step waits and nobody tries it.
+    #[test]
+    fn a_waiting_step_asks_by_the_peaks_and_the_pool_of_now() {
+        const G: u64 = 1 << 30;
+        for peer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let available = Arc::new(Mutex::new(39 * G));
+            let ([a, b], time) = sharing_pools(dir.path(), &available, (G, 4 * G));
+            for pool in [&a, &b] {
+                let mut state = pool.state.lock().unwrap();
+                state.peaks.share(dir.path().join(PEAKS));
+                pool.rules.write().unwrap().peak_runs = 1;
+            }
+            // Without a peak it asks for its cap of 40 GiB.
+            let (waiting, host) = (a.build().client(|| {}), if peer { &b } else { &a });
+            let small = host.build().client(|| {});
+            assert!(waiting.admit(0, "demo", &step(""), 1).unwrap().is_none());
+            time(120);
+            drop(small.take(G, false).expect("the step does not fit"));
+            // In a pool below that it cannot start, and holds nothing back.
+            host.rules.write().unwrap().total = 30 * G;
+            drop(small.take(2 * G, false).expect("nothing is protected"));
+            host.rules.write().unwrap().total = 100 * G;
+            assert!(small.take(2 * G, false).is_none());
+            let mut run = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+            (run.peak_bytes, run.peak_at_us) = (Some(G / 2), Some(1));
+            host.record("demo", "20261222-100000-aaaaaa", &run);
+            assert!(
+                small.take(G, false).is_none(),
+                "now it fits, so it is first"
+            );
+            assert!(waiting.admit(0, "demo", &step(""), 1).unwrap().is_some());
+        }
+    }
+
+    /// The builders measure the idle cores at other times. This one sees 16, with which the
+    /// peer's step would be too large to pass. It can start all the same.
+    #[test]
+    fn a_peers_step_that_may_pass_is_first_at_any_number_of_idle_cores() {
+        const G: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let available = Arc::new(Mutex::new(0));
+        let ([a, b], time) = sharing_pools(dir.path(), &available, (G, 4 * G));
+        let (large, other) = (a.build().client(|| {}), b.build().client(|| {}));
+        assert!(large.take(56 * G, true).is_none());
+        let earlier = step("memory_per_job_mib=512");
+        let next = a.build().client(|| {});
+        assert!(next.admit(0, "demo", &earlier, 1).unwrap().is_none());
+        time(120);
+        *available.lock().unwrap() = 2 * G;
+        assert!(other.take(G, false).is_none());
+        assert_eq!(other.blocked().unwrap().reason, AdmissionBlock::Paused);
+        let grant = next.admit(0, "demo", &earlier, 1).unwrap().unwrap();
+        assert_eq!((grant.jobs, a.state.lock().unwrap().reserved), (2, G));
+    }
+
+    /// A peak that could not be shared when its step passed. No later step may pass.
+    #[test]
+    fn a_peak_that_could_not_be_shared_is_shared_at_the_next_check_or_at_the_end() {
+        for look in [
+            (|host, client| drop((client.take(1, false), host))) as fn(&Arc<Host>, &Client),
+            |host, _| host.retry_waiter(),
+            |host, _| assert!(host.share_peaks()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, peer) = (shared_pool(dir.path()), shared_pool(dir.path()));
+            // A directory in place of the file cannot be read or replaced.
+            let file = dir.path().join(PEAKS);
+            std::fs::create_dir(&file).unwrap();
+            for pool in [&host, &peer] {
+                pool.state.lock().unwrap().peaks.share(file.clone());
+            }
+            let mut run = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+            (run.peak_bytes, run.peak_at_us) = (Some(20), Some(1));
+            host.record("demo", "20261222-100000-aaaaaa", &run);
+            assert!(!host.share_peaks());
+            std::fs::remove_dir(&file).unwrap();
+            look(&host, &host.build().client(|| {}));
+            let mut state = peer.state.lock().unwrap();
+            state.peaks.refresh();
+            assert_eq!(state.peaks.expected("demo", "compile", 1, 0), Some(20));
+        }
     }
 
     /// The total counts both builder processes, and each may pass the other's
@@ -3407,10 +3579,10 @@ mod tests {
             let (large, sized, later) = (client(0), client(0), client(other));
             assert!(large.take(56 * GIB, true).is_none());
             time(120);
-            let step = step("memory_per_job_mib=512\njob_budget_mib=2048");
+            let step = step("memory_per_job_mib=512\njob_budget_mib=2048\nmin_jobs=4");
             assert!(sized.admit(0, "demo", &step, 1).unwrap().is_none());
             let why = sized.blocked().unwrap();
-            assert_eq!(why.request, 2 * GIB, "four jobs, too large to pass");
+            assert_eq!(why.request, 2 * GIB, "its four jobs are too large to pass");
             time(at);
             // At that size it holds back no small step.
             drop(later.take(GIB, false).unwrap());
@@ -4856,6 +5028,7 @@ mod tests {
         compile.memcap_gb = Some(12);
         let mut pass = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
         pass.peak_bytes = Some(23 << 29);
+        pass.peak_at_us = Some(1);
         host.record("demo", "20261222-100000-aaaaaa", &pass);
         let _permit = c.admit(0, "demo", &compile, 1).unwrap().unwrap();
         assert_eq!(host.state.lock().unwrap().reserved, 12 << 30);
