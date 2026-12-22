@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 pub struct ReviewPublishers {
     registry: Option<PathBuf>,
     coordinator_user: Option<String>,
+    controller_user: Option<String>,
     bridges: BTreeMap<String, BTreeSet<Seat>>,
 }
 
@@ -53,6 +54,7 @@ impl ReviewPublishers {
             .extend(cfg.seats.iter().map(|s| s.name.clone()));
         Self {
             coordinator_user: cfg.fleet.review_coordinator_user.clone(),
+            controller_user: cfg.fleet.review_controller_user.clone(),
             registry: cfg.fleet.review_registry.clone().or_else(|| {
                 cfg.server
                     .as_ref()
@@ -92,7 +94,8 @@ impl ReviewPublishers {
 
     /// [`Self::why_absent`] for a review request's sender: the controller,
     /// or a distinct coordinator, whose key comes only from the configured
-    /// coordinator user, never from bridge placement.
+    /// coordinator user, never from bridge placement. A configured controller
+    /// user likewise replaces the controller's placement.
     pub fn why_assigner_absent(
         &self,
         seat: &Seat,
@@ -137,6 +140,9 @@ impl ReviewPublishers {
                     "no review coordinator user configured"
                 };
             }
+            if seat == controller && self.controller_user.is_some() {
+                return "no unique, unrevoked registry user for the review controller";
+            }
             if seat == controller && self.host(seat).is_none() {
                 return "no unique, unrevoked registry user bound to the controller";
             }
@@ -178,11 +184,19 @@ impl ReviewPublishers {
         };
         for seat in self.bridges.values().flatten() {
             if (seat != coord || coord == controller)
+                && (seat != controller || self.controller_user.is_none())
                 && let Some(host) = self.host(seat)
                 && let Some(key) = unique(PublisherRole::Seat, Some(host), None)
             {
                 keys.insert(seat.clone(), vec![key]);
             }
+        }
+        // The named user stands in for the bridge on the controller's host,
+        // which can be another seat's bridge (hgl-ai#2917).
+        if let Some(user) = self.controller_user.as_deref()
+            && let Some(key) = unique(PublisherRole::Seat, Some(user), None)
+        {
+            keys.insert(controller.clone(), vec![key]);
         }
         // A dedicated bound controller can coexist with its ordinary bridge.
         // Unbound operator credentials never establish a seat.
@@ -300,5 +314,97 @@ mod tests {
             authority.why_absent(&controller),
             "review registry unreadable"
         );
+    }
+
+    /// The controller and `w1` on host `shared`, whose bridge signs with
+    /// `bridge`. The controller's own bridge is registered as `desk` and
+    /// signs with `own`.
+    fn shared_host() -> (ReviewPublishers, Registry, Seat, Seat) {
+        let controller = Seat::new("controller").unwrap();
+        let worker = Seat::new("w1").unwrap();
+        let mut cfg = Config::new("shared");
+        cfg.fleet
+            .bridge_hosts
+            .insert("shared".into(), [controller.clone(), worker.clone()].into());
+        cfg.fleet.review_controller_user = Some("desk".into());
+        let reg = toml::from_str(
+            r#"
+            [[user]]
+            name = "shared"
+            role = "seat"
+            nkey = "bridge"
+            [[user]]
+            name = "desk"
+            role = "seat"
+            nkey = "own"
+        "#,
+        )
+        .unwrap();
+        (ReviewPublishers::new(&cfg), reg, controller, worker)
+    }
+
+    // hgl-ai#2917: the controller's bridge shares its host with another
+    // bridge, so placement alone names the other bridge's key.
+    #[test]
+    fn a_named_controller_user_replaces_the_key_of_the_bridge_on_its_host() {
+        let (mut authority, mut reg, controller, worker) = shared_host();
+        let coord = Seat::new("coord").unwrap();
+        for coord in [&coord, &controller] {
+            let keys = authority.resolve(&reg, &controller, coord);
+            assert_eq!(keys[&controller], ["own"]);
+            assert_eq!(keys[&worker], ["bridge"]);
+        }
+        // A user bound to the controller seat still adds its key.
+        reg.user.push(
+            toml::from_str(
+                "name = 'bound'\nrole = 'controller'\nseat = 'controller'\nnkey = 'console'",
+            )
+            .unwrap(),
+        );
+        let keys = authority.resolve(&reg, &controller, &coord);
+        assert_eq!(keys[&controller], ["own", "console"]);
+        authority.controller_user = None;
+        let keys = authority.resolve(&reg, &controller, &coord);
+        assert_eq!(keys[&controller], ["bridge", "console"]);
+    }
+
+    #[test]
+    fn a_missing_revoked_or_duplicate_controller_user_gives_no_key() {
+        let user = |text: &str| toml::from_str::<User>(text).unwrap();
+        for case in [
+            "missing",
+            "other role",
+            "revoked name",
+            "revoked key",
+            "duplicate name",
+            "duplicate key",
+        ] {
+            let (authority, mut reg, controller, worker) = shared_host();
+            let revoked = |name: &str, nkey: &str| Revoked {
+                name: name.into(),
+                nkey: nkey.into(),
+            };
+            match case {
+                "missing" => reg.user.retain(|u| u.name != "desk"),
+                "other role" => reg.user[1].role = PublisherRole::Coord,
+                "revoked name" => reg.revoking.push(revoked("desk", "old")),
+                "revoked key" => reg.revoking.push(revoked("old", "own")),
+                "duplicate name" => reg
+                    .user
+                    .push(user("name = 'desk'\nrole = 'seat'\nnkey = 'second'")),
+                _ => reg
+                    .user
+                    .push(user("name = 'copy'\nrole = 'coord'\nnkey = 'own'")),
+            }
+            let coord = Seat::new("coord").unwrap();
+            let keys = authority.resolve(&reg, &controller, &coord);
+            assert_eq!(keys.get(&controller), None, "{case}");
+            assert_eq!(keys[&worker], ["bridge"], "{case}");
+            assert_eq!(
+                authority.absent_in_as(&reg, &controller, Some((&controller, &coord))),
+                "no unique, unrevoked registry user for the review controller",
+                "{case}"
+            );
+        }
     }
 }

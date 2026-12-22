@@ -55,6 +55,10 @@ pub struct Fleet {
     /// Registered coordinator user allowed to publish as the configured coordinator.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_coordinator_user: Option<String>,
+    /// Registered seat user whose key authenticates the controller seat, in place of the
+    /// user of the bridge that shares its host (hgl-ai#2917).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_controller_user: Option<String>,
     /// Use pinned recipe thresholds for scheduled foreground-build alerts
     /// after a retention-capable coordinator is available for rollback.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -82,6 +86,7 @@ impl Default for Fleet {
             bridge_hosts: BTreeMap::new(),
             review_registry: None,
             review_coordinator_user: None,
+            review_controller_user: None,
             foreground_recipe_alerts: false,
             builder_drains: BTreeMap::new(),
             priority_idle_minutes: std::num::NonZeroU32::new(30).unwrap(),
