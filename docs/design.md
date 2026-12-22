@@ -169,6 +169,16 @@ failover_cooldown = "1h"               # back to the primary binding after a fai
 disk_alert_every = "1h"                # a low or critical disk alert repeats this often (PROTO-26)
 reclaim = "dry-run"                    # the daily reclaim pass of build output (PROTO-27): dry-run or off
 target_budget_gb = 50                  # decimal GB before a task tree's build dir is named in disk alerts
+# turn_cpus = 4                        # cores of one agent turn's tree on Linux (its slice); default no limit
+
+# [cap]                                # when `hgl-ai cap` starts a command (Linux, ROLE-17); read live
+# total_gib = 400                      # GiB all running caps may ask for together
+# reserve_gib = 20                     # GiB available when a cap starts, beside
+# start_percent = 25                   # this part of its size
+# block_for = "300s"                   # a waiting cap keeps later ones from starting this long; "0" is off
+# recheck = "2s"                       # a waiting cap checks again this often
+# report_every = "1m"                  # it says what it waits for this often
+# slice_wait = "1s"                    # the last processes of an ended cap have this long before its slice is left to them
 
 # [bridge]
 # work = "agent"                       # who commits and pushes a task branch (PROTO-28): agent, assist, bridge

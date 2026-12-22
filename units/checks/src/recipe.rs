@@ -8,6 +8,7 @@
 //! the fields that `contracts/builder/file.builder.recipe.v1` and `step.v1` add are
 //! `unit`, `left_out`, and a step's `arch`, `target` and `package`; `release` (hgl-ai#2441)
 //! is v2's, with its checks, and `Step::applies` is carried (private) for them;
+//! a step's `min_jobs` (hgl-ai#3076) is v2's too, with its check;
 //! `tests.toml` is read as `file.tester.tests.v1`: the same, with `unit` and none of
 //! `inert`, `source`, `git`, `generated`, `release` and `left_out`. Not carried: what
 //! plans or runs a build (`plan`, `run_for`, `time_limit`, `budget`, `memcap_bytes`,
@@ -457,6 +458,10 @@ pub struct Step {
     /// Optional working budget for inner jobs, leaving room for other processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_budget_mib: Option<u32>,
+    /// Fewest inner jobs to grant while memory allows, however busy the host
+    /// is at dispatch: a grant never grows, so a long step keeps it for life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_jobs: Option<u32>,
     /// Cargo output group for an audited concurrent recipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_group: Option<String>,
@@ -836,6 +841,21 @@ impl Recipe {
                     "job_budget_mib requires memory_per_job_mib and must fit one job",
                 ));
             }
+            if let Some(jobs) = s.min_jobs {
+                let budget = s
+                    .job_budget_mib
+                    .map_or(s.memcap_gb.unwrap_or(DEFAULT_MEMCAP_GB) << 30, |mib| {
+                        u64::from(mib) << 20
+                    });
+                if jobs == 0
+                    || s.memory_per_job_mib
+                        .is_none_or(|job| u64::from(jobs) > budget / (u64::from(job) << 20))
+                {
+                    return Err(at(
+                        "min_jobs must be at least 1, requires memory_per_job_mib and must fit the job budget",
+                    ));
+                }
+            }
             if let Some(t) = &s.time
                 && parse_duration(t).is_none_or(|d| d == 0)
             {
@@ -1165,7 +1185,25 @@ time = "40m"
         assert!(parse("job_budget_mib=1").is_err());
         assert!(parse("memory_per_job_mib=1\njob_budget_mib=1025\nmemcap_gb=1").is_err());
         assert!(parse("memory_per_job_mib=2\njob_budget_mib=1").is_err());
-        let opted = parse("parallel_safe=true\nmemory_per_job_mib=2\njob_budget_mib=2").unwrap();
+        for (fields, ok) in [
+            ("min_jobs=2", false),
+            ("min_jobs=0\nmemory_per_job_mib=512", false),
+            (
+                "min_jobs=4\nmemory_per_job_mib=512\njob_budget_mib=2048",
+                true,
+            ),
+            (
+                "min_jobs=5\nmemory_per_job_mib=512\njob_budget_mib=2048",
+                false,
+            ),
+            // Without a job budget the step limit bounds it.
+            ("min_jobs=2\nmemory_per_job_mib=512\nmemcap_gb=1", true),
+            ("min_jobs=3\nmemory_per_job_mib=512\nmemcap_gb=1", false),
+        ] {
+            assert_eq!(parse(fields).is_ok(), ok, "{fields}");
+        }
+        let opted = parse("parallel_safe=true\nmemory_per_job_mib=2\njob_budget_mib=2\nmin_jobs=1")
+            .unwrap();
         assert_eq!(
             Recipe::parse(&toml::to_string(&opted).unwrap()).unwrap(),
             opted
@@ -1306,6 +1344,9 @@ on = ["main", "release"]
     fn a_tests_recipe_names_nothing_a_build_reads() {
         let step = "[[step]]\nname = 'a'\nrun = 'tests/unit'\n";
         assert!(Recipe::parse_tests(&format!("repo = 'x'\nunit = 'tree'\n{step}")).is_ok());
+        let jobs = format!("repo = 'x'\n{step}memory_per_job_mib = 512\nmin_jobs = 8\n");
+        let kept = Recipe::parse_tests(&jobs).unwrap();
+        assert_eq!(kept.steps[0].min_jobs, Some(8));
         for extra in [
             "inert = []\n",
             "[[left_out]]\nwhat = 'package'\npackage = 'z'\nby = 'o'\non = '2026-12-18'\nwhy = 'w'\n",

@@ -15,17 +15,21 @@ hgl-ai hold list
 ```
 
 A value is JSON. Use null to remove it. A request file holds the body of
-`req.rules.set.v1`. A stale conditional write exits 3. The owner channels
-are console, slack and operator. Only they may change `runbook`, `seat`,
-`context`, `screen_rules`, `review`, an account's host, user or runtime,
-`fleet.bridge_hosts` or `fleet.owner_only`. The controller may not name
-those keys. Its field edits, replacements and reverts must leave their
-effective values unchanged. Review rows compare in full because even an
-empty selector can name a group. Elsewhere absent, null and empty maps
-are equal at any depth, screen rules compare with their defaults, bridge seats are
-sets, and an absent `owner_only` is the default list. Deploy can set
-a roll-back pin and manage its own restart holds. A bridge stamps the
-controller role. Holds expire on scheduler ticks.
+`req.rules.set.v1`. A stale conditional write exits 3.
+
+`SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
+without a row is open to the owner (console, slack), the operator and the
+controller. The rows for the owner and the operator alone are `runbook`,
+`seat`, `context`, `screen_rules`, `review`, `builder` (the builder's
+figures), an account's host, user or runtime, `fleet.bridge_hosts` and
+`fleet.owner_only`. To widen one, add the asker to its row. The controller
+may not name those keys. Its field edits, replacements and reverts must
+leave their effective values unchanged. Review rows compare in full because
+even an empty selector can name a group. Elsewhere absent, null and empty
+maps are equal at any depth, screen rules compare with their defaults,
+bridge seats are sets, and an absent `owner_only` is the default list.
+Deploy can set a roll-back pin and manage its own restart holds. A bridge
+stamps the controller role. Holds expire on scheduler ticks.
 
 The document's revision is the bucket sequence. A journal reserves each
 change by compare-and-set. On restart or retry the writer finishes the

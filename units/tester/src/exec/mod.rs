@@ -127,6 +127,28 @@ pub struct Workspace {
     pub tmp: String,
 }
 
+impl Workspace {
+    /// `text` with every path below this workspace moved to the same place in `to`.
+    pub(crate) fn rebase(&self, to: &Self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for (from, to) in [(&self.src, &to.src), (&self.build, &to.build)] {
+            if from == to {
+                continue;
+            }
+            let mut parts = out.split(from.as_str());
+            let mut moved = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                // A longer name that starts the same is another path.
+                let whole = !part.starts_with(|c: char| c.is_alphanumeric() || "._-".contains(c));
+                moved.push_str(if whole { to } else { from });
+                moved.push_str(part);
+            }
+            out = moved;
+        }
+        out
+    }
+}
+
 /// Short, unique within this plan, including on case-insensitive hosts.
 pub(crate) fn step_tmp(root: &str, index: usize) -> String {
     format!("{root}/s{index}")
@@ -145,6 +167,8 @@ pub struct StepSpec {
     /// A supervisor-prepared directory on the execution host. Internal preflight
     /// commands keep their executor's own temporary directory.
     pub scratch: Option<String>,
+    /// Every step this one is declared to build on, in recipe order.
+    pub after: Vec<String>,
     pub name: String,
     pub script: String,
     /// Relative to the checkout.
@@ -221,6 +245,19 @@ pub trait Executor: Send + Sync {
     fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
         Ok(ws.tmp.clone())
     }
+    /// Give an attempt of `step` its workspace: the checkout with the changes of
+    /// the steps it is declared to build on, and of no other step or attempt.
+    fn attempt(
+        &self,
+        ws: &Workspace,
+        _step: &StepSpec,
+        _cancel: &Cancel,
+    ) -> Result<Workspace, HostError> {
+        Ok(ws.clone())
+    }
+    /// The last attempt of `step` is over. `keep` its changes for a step that
+    /// builds on it.
+    fn settle(&self, _step: &StepSpec, _keep: bool) {}
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
     /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from
@@ -307,6 +344,22 @@ mod tests {
         assert!(wildcard("*.xml", "ctest.xml"));
         assert!(wildcard("t?st-*.xml", "test-1.xml"));
         assert!(!wildcard("*.xml", "ctest.xml.bak"));
+    }
+
+    #[test]
+    fn a_step_environment_follows_its_workspace() {
+        let ws = |src: &str, build: &str| Workspace {
+            src: src.into(),
+            build: build.into(),
+            tmp: "/t".into(),
+        };
+        let from = ws("/r/pack", "/r/out");
+        let to = ws("/r/s0/pack", "/r/s0/out");
+        assert_eq!(
+            from.rebase(&to, "/r/out/bin:/r/pack:/r/pack/a:/r/outer:/usr/bin"),
+            "/r/s0/out/bin:/r/s0/pack:/r/s0/pack/a:/r/outer:/usr/bin"
+        );
+        assert_eq!(from.rebase(&from, "/r/out"), "/r/out");
     }
 
     #[test]

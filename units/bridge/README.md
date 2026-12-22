@@ -1,11 +1,18 @@
 # bridge
 
-Slice 1 of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`, including #2376.
+Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`, including #2376.
 
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
 `Options`. The kit reads the `[bridge]` table with `Options::load`.
 It names `host`, the `roles` program, `data_dir` for the local seat lock
-and activity, and the `contracts` directory for schema checks.
+and activity, and the `contracts` directory for schema checks. `adaptors`
+names the seat program of a runtime where it is not `seat-<runtime>`.
+`[bridge.tuning]` sets the slice 2 figures, none of them 0:
+`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10) and
+`late_note_s` (30). The file is read again at each beat of 30 s, so a change
+needs no restart. A file that does not parse, or a value that is not valid,
+leaves the last good ones in force. The health check `settings` shows those,
+and why the file's are not taken.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
@@ -15,7 +22,137 @@ The bridge also accepts the parts subject `note.control.<name>`.
 Only the envelope is inspected. The bridge publishes `taken` as it
 queues a local note. Its id hashes the control seat and note id so a
 restart during a hold preserves the event without exceeding the hub
-id limit. The control seat has no topic here.
+id limit.
+
+## Workers and topics
+
+`doc.bridge.seat.<key>` of a worker or a topic has its bindings. The last one
+that is not void is in force. Every rule on them is a function of the document
+read, and every write is guarded by its revision.
+
+- `bindings.rs`: `req.bridge.bind`, debts, and which copies may go.
+- `work.rs`: a turn's request, its guarded start, and the one write that ends
+  it. A bind can move the seat between any two writes, so the bridge checks
+  the turn or the binding again at each. An end that `--over` decided is
+  published by the binding bridge alone.
+- `bound.rs`: the inbox of each worker bound here, and one turn at a time in a
+  tree. Another worker's open debt keeps the tree for round ends alone. A
+  wait for a build or test run, a worker's, a topic's or the control seat's,
+  holds it from all work. A topic's record written here is read, not the
+  watch's copy; a control document being written holds every tree a pass.
+  A turn is admitted with the seats' and the task's topics' records held
+  through its deciding write, so an ask is seen there or written after it.
+  The topics are those that the seats served here list, tracked or not, and
+  an idle one counts as it is though its desk moved.
+  A worker's own waits hold its recovery, its notes and the tree until the
+  answer of each or its task's closure is here: one answered build starts no
+  turn under another. An ask goes only at its note's guarded admission, so
+  other notes wait behind it, also after a restart. The turn's reservation
+  saves the ids of the asks that its note ends (`answers`), so a restart or a
+  bind ends them though the hub let the note go. An ask that names no task is
+  of its worker's. An end or a done that is not published yet keeps the tree
+  for round ends alone, as the debt did.
+  A worker's durable has one name, but the kit scopes it to the bridge's
+  identity, so the next host is given the retained notes again. The note's
+  document decides: a note with an end is acknowledged and not run, once a
+  fresh read shows that end published. Each host settles its own copy, also
+  one whose binding is void and released, and holds it through a failed read.
+- `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
+  next beat. The adaptor is not run for a binding that no turn ran under.
+- `topics.rs`: a control seat's note that names a task runs in the topic's
+  document and session. The topic follows the seat's row at its next note.
+  An end-wait for it goes to the host that serves its desk, whatever host the
+  topic's binding still names. It asks for runs of its own task only.
+  Without a last turn the clearing drops the ending note. A topic's close
+  that ended busy or was cut short runs again under the seat's lease, unless
+  the seat or the topic is held; the topic takes no other note until it
+  ends. The seat's own asks that a topic note answers settle before the
+  topic's admission or closing write, under the seat's record held through
+  it, and only once no send of them is publishing.
+
+A new session starts at `task-only`, with the task's thread in one text,
+read under the state's key tokens. Its parts must agree on task and fold. A
+worker or a topic waits while the text is not whole. A reviewer is given the
+thread and the notes before beside a saved session too: roles decides whether
+its round starts anew. A turn's
+family is the rules' `models.<model>.family`, and a model without a row takes
+no work. Only a topic binding that names no model takes its row's `family`. A
+binding that no turn could run under, such as a pin with a login, is neither
+stated nor served, with or without readable rules. Each binding that a bind
+wrote is stated once by the host that holds it, also after a move.
+
+A bound turn runs `roles turn --request FILE --json --prepared-v1`. Once it
+has the tree, and before it acts, roles says on the turn's private endpoint
+what it may write and where it starts (`cmd.bridge.prepared.v1`). One guarded
+write saves that, the start and the checkpoint of the debt it recovered; then
+the start is published, the ownership is read again, and the reply is
+`accepted`. The same preparation again is accepted as a repeat, after the same
+two steps. `refused` is said only where the document shows that nothing was
+saved for the turn. Every other failure is an `error`, which grants nothing.
+The bridge guesses no head.
+
+Both halves of a turn keep the saved binding, head and `can_write`. The end
+of a turn that never prepared is decided with its start in one write: both
+write nothing, and it owes nothing. One that says it acted all the same, by
+its messages alone too, is a crash, and none of its messages goes. Its relay
+sends nothing before the preparation is saved. A result of a model that the
+turn prepared not to run is a crash that proves no binding. A turn whose
+private fields are lost is recovered from its published start. A writer's end claims that the forge has an unmoved head only where a
+round end, a done or the carried head shows it; else it owes that head, also
+when a bind displaced it. An owing end states the head committed for it, and
+none where the commit itself was refused. The debt of a turn that states no
+writing, a probe's, is private: its end names none, and its payment removes
+it with no done. A close run again admits no note, so its start names none:
+State sets that start aside and takes the end.
+
+The bridge runs alone the newest owed round end that no
+run took up. If the forge refuses it again, the next note's turn takes it
+up, with the refusal and the committed head. A turn that takes up a writer's
+debt, also a Ready pass, prepares only with its checkpoint, and a pushed one
+has its handoff at the pushed head. Where the forge refuses every path that is
+left, the checkpoint is at the debt's own start with no commit: the debt stays
+owed there until a push covers it. The first head that roles names
+`committed` is the debt's checkpoint, though its list of commits is empty: a
+later refusal never moves it, and only a push of that head pays it. A result
+that names another head changes nothing. A push
+also pays the committed debts before it, each at its own head: those of its
+host, and those that a pushed writer's start stands on, whatever host owes
+them. The first writer of a carried task states its `carried` and `wrote`,
+also where a later bind did not repeat them. An ended or closing task's debt is
+tried again each hour, and the
+clearing waits for it. A closing note waits while its host owes work. A
+closing turn that ended busy, or that a restart cut short, runs again after
+30 s on a free tree, with the note it kept, and the task ends with the one
+that ran. A close whose notes did not all go, whose result shows no action,
+or that a bind displaced runs again; each note keeps an id per
+close and place, so none goes twice. Work that `--over` left behind stays owed on its
+host and keeps the tree there. A restart that cut a turn short runs the
+turn's round end alone first, then states the turn failed.
+
+A bridge ends its run whose turn a bind took over or back. A bind after a
+note's write settles its answers, and the note does not run. A handoff record
+that neither the live document nor a running turn names is removed at take.
+A run alone or a close run again starts only for the document's own turn. A worker
+whose document cannot be read holds its task's tree. A bind whose
+outcome a failure left unknown is answered at its deadline from
+the document. A cleared worker keeps its inbox for ten quiet beats, then
+marks `cleared_by.drained` and closes it. The bridge's `late-notes` inbox
+naks a cleared worker's note until it drains, then drops it, and terminates
+the rest; a clearing not yet marked is naked too. A note delivered again
+whose turn's end is not yet published is acknowledged after it is, as is
+the note of a turn whose end a bind decided. A binding accepted at bind
+time is stated though the rules change; only a pin's host-alone rule is
+checked again. A restart drain answers stopped once each worker here is over, can
+run nothing, or has stated held.
+
+Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
+`first`, `notice`, `closing_note`, `answers`, `prepared` (what roles said, whole),
+`proved` (the forge has its start head) and `retained` (its start was found
+published); in a decided one `prepared` and, until it is published, `began`,
+its start; `closing.message`; `cleared_by.revision`, the clearing that is
+published, and `cleared_by.drained`.
+
+Not here yet: `full` and `replay`, `evt.bridge.account`, `bridge status`.
 
 ## Source and changes
 
@@ -100,10 +237,23 @@ draft remains pending until its holder and sender support the same replay
 protocol. Upgrade a legacy holder before resuming that seat's replay.
 
 The contract tests use the kit command player and memory hub. The
-manifest names six note kinds and two role events read by ID. The kit
+manifest names the note kinds and role events read by ID. The kit
 player only recognizes static filters (#2540). The tests check its
 diagnostics and exercise both the dynamic inbox and event recovery
-under manifest read limits. Live delivery order and seat history are
+under manifest read limits. `tests/contracts/workers.rs` runs one or two
+bridges with a scripted `roles` and seat adaptor. Live delivery order and seat history are
 tracked in #2538 and #2539.
 
 The `integration` feature reserves the later live hub tier.
+
+## v2 tests
+
+- `ended.rs:158` `ends_persist_and_expire`: ends and clearing persist in the
+  seat document (`a_worker_is_cleared_after_its_landed_turn`). Expiry is
+  dropped: a cleared seat's document is the record.
+- `assign_drops.rs:128` `drops_persist_and_expire`: a drop is the note
+  document's end (`a_quiet_cleared_worker_is_drained_and_its_late_notes_still_drop`).
+  Expiry is dropped for the same reason.
+- `cleanup.rs:288` `owed_removals_survive_a_restart`: tree removal is the
+  tree unit's. A clearing that a stop cut short is finished after restart
+  (`a_cleared_topic_that_no_mark_names_is_finished_after_a_restart`).
