@@ -8,6 +8,7 @@ use super::{Config, Land, Place, facts, wait};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::File,
     io::{BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -30,8 +31,13 @@ pub(super) struct Request {
 
 const HELD: &str = "held";
 
-fn socket(place: &Place) -> PathBuf {
-    place.state.join(format!("{}.sock", place.push))
+/// Where the push's holder listens. A socket's address has room for about 100
+/// bytes and the state directory's path can be longer, so the address goes
+/// through a descriptor of that directory. It is valid while the file is open.
+fn socket(place: &Place) -> Result<(File, PathBuf)> {
+    let dir = File::open(&place.state)?;
+    let path = format!("/proc/self/fd/{}/{}.sock", dir.as_raw_fd(), place.push);
+    Ok((dir, path.into()))
 }
 
 /// Run by the `prepared` hook. Returns once everything is held and checked.
@@ -61,7 +67,8 @@ pub(super) fn start(place: &Place, ask: &Request) -> Result<()> {
 /// so that the forge's own work after the push never waits for them.
 pub(super) fn release(place: &Place) -> Result<()> {
     // Most transactions hold nothing.
-    if let Ok(mut line) = UnixStream::connect(socket(place)) {
+    let (_dir, path) = socket(place)?;
+    if let Ok(mut line) = UnixStream::connect(path) {
         line.read_to_end(&mut Vec::new())?;
     }
     Ok(())
@@ -171,7 +178,7 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let source = SourceLock::take(&cfg, &at, &land.head)?;
     at.source(&mut db, ask.repo, land.pr, &land.issues)?
         .require(land)?;
-    let path = socket(place);
+    let (_dir, path) = socket(place)?;
     // Left by a holder that was killed. The number is free, so its push ended.
     let _ = std::fs::remove_file(&path);
     let line = UnixListener::bind(&path)?;
