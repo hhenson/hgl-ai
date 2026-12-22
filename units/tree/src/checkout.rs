@@ -289,9 +289,38 @@ impl Trees {
     /// A stop after a detached merge may leave no task.json to vouch for
     /// its start. Require both advertised parents and reproduce the tree.
     pub(crate) fn partial_pushed(&self, src: &Path, head: &str, tips: &[String]) -> Result<bool> {
+        Ok(self.is_pushed(src, head, tips)? || self.exact_merge(src, head, None, tips)?)
+    }
+
+    /// With a task record, a merge must also join the commits it names, in
+    /// order: a hook can move HEAD to an exact merge of other commits.
+    fn start_pushed(
+        &self,
+        src: &Path,
+        file: &TaskFile,
+        head: &str,
+        tips: &[String],
+    ) -> Result<bool> {
         if self.is_pushed(src, head, tips)? {
             return Ok(true);
         }
+        match (&file.main, &file.head) {
+            (Some(base), Some(topic)) if file.review && head == file.start && base != topic => {
+                self.exact_merge(src, head, Some((base, topic)), tips)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `head` is the unchanged merge that `add_review` makes of two
+    /// pushed parents: those `named`, or else the ones `head` itself has.
+    fn exact_merge(
+        &self,
+        src: &Path,
+        head: &str,
+        named: Option<(&str, &str)>,
+        tips: &[String],
+    ) -> Result<bool> {
         let info = self.git.run(
             src,
             [
@@ -309,7 +338,8 @@ impl Trees {
         let Some((base, topic)) = parents.split_once(' ') else {
             return Ok(false);
         };
-        if check_head(base).is_err()
+        if named.is_some_and(|named| named != (base, topic))
+            || check_head(base).is_err()
             || check_head(topic).is_err()
             || *subject != format!("Review merge of {} onto {}", &topic[..12], &base[..12])
             || !self.is_pushed(src, base, tips)?
@@ -464,14 +494,7 @@ impl Trees {
         tips: &[String],
     ) -> Result<bool> {
         let src = dir.join("src");
-        // A detached merge made here counts only as the exact merge of its two
-        // pushed parents: a hook may have changed it.
-        let pushed = if file.review && head == file.start {
-            self.partial_pushed(&src, head, tips)?
-        } else {
-            self.is_pushed(&src, head, tips)?
-        };
-        if !pushed {
+        if !self.start_pushed(&src, file, head, tips)? {
             return Ok(false);
         }
         if let Some(tip) = self.local_tip(&src, file)? {
@@ -581,8 +604,10 @@ impl Trees {
             write_task(dir, &f)?;
             // The branch can go before the user frees the tree, when its pull
             // request closes (hgl-ai#2634). A hook may have changed the merge:
-            // keep only a pushed commit or the exact merge of pushed parents.
-            if p.suffix != Some("gate") && self.partial_pushed(&dir.join("src"), &f.start, &tips)? {
+            // keep only a pushed commit or the exact merge of the named commits.
+            if p.suffix != Some("gate")
+                && self.start_pushed(&dir.join("src"), &f, &f.start, &tips)?
+            {
                 p.keep_head(&f.start)?;
             }
             Ok(f)

@@ -644,22 +644,29 @@ fn a_review_of_the_working_tree_keeps_its_proof_past_the_close() {
     assert!(!worker.exists());
 }
 
+/// The clone's post-merge hook runs `script` in the checkout that merged.
+fn post_merge(f: &Fixture, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = f.root.join("work/clones/demo/hooks/post-merge");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
 fn a_replay_that_a_hook_changed_is_not_kept_as_proved() {
-    use std::os::unix::fs::PermissionsExt;
     let commit = "git commit --quiet -m hooked";
-    // The same two parents, with other content.
+    // The same parents, author and subject, with other content.
     let rewrite = "git update-ref HEAD $(git commit-tree $(git write-tree) \
-        -p HEAD^1 -p HEAD^2 -m hooked)";
+        -p HEAD^1 -p HEAD^2 -m \"$(git show -s --format=%B)\")";
     for change in [commit, rewrite] {
         let f = Fixture::new();
         f.topic();
         f.free(KEY, turn("impl"));
-        let hook = f.root.join("work/clones/demo/hooks/post-merge");
-        fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        let script = format!("#!/bin/sh\necho keep > hooked && git add hooked && {change}\n");
-        fs::write(&hook, script).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        post_merge(
+            &f,
+            &format!("echo keep > hooked && git add hooked && {change}"),
+        );
         let replay = json!({"purpose":"debug","task":task(),"user":turn("debug"),
             "merge":f.merge(),"from_build":ID});
         let debug = dir(&f.ok(&["copy"], replay));
@@ -667,6 +674,21 @@ fn a_replay_that_a_hook_changed_is_not_kept_as_proved() {
         f.git
             .run(&src, ["cat-file", "-e", "HEAD:hooked"])
             .expect("the hook committed");
+        if change == rewrite {
+            let made = f
+                .git
+                .run(&src, ["show", "-s", "--format=%P %ae %s", "HEAD"])
+                .unwrap();
+            let (base, head) = (&f.base, &f.head);
+            assert_eq!(
+                made.trim(),
+                format!(
+                    "{base} {head} tree@example.invalid Review merge of {} onto {}",
+                    &head[..12],
+                    &base[..12]
+                )
+            );
+        }
         let proof = debug.join("pushed-head.json");
         assert!(!proof.exists(), "make: {change}");
         f.free(&format!("{KEY}=debug"), turn("debug"));
@@ -676,6 +698,55 @@ fn a_replay_that_a_hook_changed_is_not_kept_as_proved() {
         let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
         assert!(saved["salvage"].is_string(), "{saved}");
     }
+}
+
+/// An exact merge made here, but of other commits than this replay names.
+#[test]
+fn a_replay_that_a_hook_moved_to_another_merge_is_not_kept_as_proved() {
+    let f = Fixture::new();
+    let replay = |purpose: &str, merge: Value| {
+        json!({"purpose":purpose,"task":task(),"user":turn(purpose),
+            "merge":merge,"from_build":ID})
+    };
+    let earlier = f.head(&dir(&f.ok(&["copy"], replay("test", f.merge()))));
+    f.free(&format!("{KEY}=test"), turn("test"));
+    let base = commit(&f.git, &f.seed, "newer", "new", "advance");
+    f.git.run(&f.seed, ["push", "origin", "main"]).unwrap();
+    post_merge(&f, &format!("git checkout --quiet --detach {earlier}"));
+    let merge = json!({"head":f.head,"base":base});
+    let debug = dir(&f.ok(&["copy"], replay("debug", merge)));
+    assert_eq!(f.head(&debug), earlier);
+    let proof = debug.join("pushed-head.json");
+    assert!(!proof.exists(), "make");
+    f.free(&format!("{KEY}=debug"), turn("debug"));
+    assert!(!proof.exists(), "free");
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    assert!(saved["salvage"].is_string(), "{saved}");
+}
+
+#[test]
+fn salvage_saves_a_named_merge_whose_branch_went() {
+    let f = Fixture::new();
+    let replay = json!({"purpose":"debug","task":task(),"user":turn("debug"),
+        "merge":f.merge(),"from_build":ID});
+    let debug = dir(&f.ok(&["copy"], replay));
+    let merged = f.head(&debug);
+    f.git
+        .run(
+            &debug.join("src"),
+            ["push", "origin", "HEAD:refs/heads/merged"],
+        )
+        .unwrap();
+    f.free(&format!("{KEY}=debug"), turn("debug"));
+    let review = json!({"task":task(),"user":turn("review"),"at":merged});
+    assert_eq!(f.head(&dir(&f.ok(&["make"], review))), merged);
+    f.git
+        .run(&f.seed, ["push", "origin", "--delete", "merged"])
+        .unwrap();
+    f.free(KEY, turn("review"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    assert!(saved["salvage"].is_string(), "{saved}");
 }
 
 #[test]
