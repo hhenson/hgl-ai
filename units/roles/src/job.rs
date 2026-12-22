@@ -219,6 +219,14 @@ impl Job {
                         && item.note["body"].is_object(),
                     "bad or foreign delivery"
                 );
+                if let Some(conflict) = conflict(item) {
+                    ensure!(
+                        conflict["base"]
+                            .as_str()
+                            .is_some_and(|b| crate::check_head(b).is_ok()),
+                        "bad conflict base"
+                    );
+                }
                 if e["kind"] == "note.test" {
                     ensure!(
                         e["sender"] == "tester"
@@ -329,6 +337,15 @@ impl Job {
                 .then_some(n)
         })
     }
+    /// The commit of `main` to merge, where the newest send-back names a real conflict.
+    pub fn conflict(&self) -> Option<&str> {
+        let newest = self
+            .items()
+            .iter()
+            .filter(|i| i.note["env"]["kind"] == "note.sendback")
+            .max_by_key(|i| i.seq)?;
+        conflict(newest)?["base"].as_str()
+    }
     pub fn make(&self) -> Value {
         let user = json!({"kind":"turn","seat":self.seat,"turn":self.turn_id});
         if let Some(review) = &self.review {
@@ -358,6 +375,12 @@ impl Job {
         });
         json!({"kind":"task","task":self.task(),"user":user,"create":create})
     }
+}
+
+fn conflict(item: &Item) -> Option<&Value> {
+    (item.note["env"]["kind"] == "note.sendback")
+        .then(|| item.note["body"].get("conflict"))
+        .flatten()
 }
 
 #[cfg(test)]

@@ -12,6 +12,8 @@ use std::{
 };
 hgl_ai_kit::command_player_test!();
 mod close;
+mod conflict;
+mod ended;
 mod review;
 
 fn roots() -> [PathBuf; 1] {
@@ -80,7 +82,10 @@ impl Fixture {
             .unwrap();
         script(
             &root.join("bin/hgl-ai"),
-            r#"
+            &format!(
+                "root=.{}{}",
+                ended::HOLD,
+                r#"
 case "$1" in
 tree)
     if [ "$2" = remove ]; then
@@ -139,7 +144,8 @@ cap)
     fi
     exit "$code" ;;
 *) exit 2 ;;
-esac"#,
+esac"#
+            ),
         );
         let f = Self {
             _tmp: tmp,
@@ -284,6 +290,8 @@ exec "$0.player" "$@""#,
         );
     }
     let xdg = f.root.join("custom-config");
+    let set = "[roles]\nforge_answer = \"2m\"\n";
+    fs::write(f.root.join("explicit.toml"), set).unwrap();
     for (flag, expected) in [(None, "env.toml"), (Some("explicit.toml"), "explicit.toml")] {
         let mut cmd = f.command(&assign());
         cmd.env("XDG_CONFIG_HOME", &xdg)
@@ -299,6 +307,9 @@ exec "$0.player" "$@""#,
             assert_eq!(got, format!("{expected}\n{}\n", xdg.display()), "{child}");
         }
     }
+    // The role reads its own waits there too, and keeps the last good ones.
+    let kept = read(f.root.join("state/hgl-ai/roles/settings.json"));
+    assert_eq!(kept, json!({"forge_answer":120}));
 }
 
 #[test]
@@ -510,6 +521,67 @@ fn a_dead_turn_keeps_its_link_and_the_followup_resumes() {
             .windows(2)
             .any(|w| w == ["--resume", "continued"])
     );
+}
+
+impl Fixture {
+    fn fifo(&self, name: &str) {
+        let made = Command::new("mkfifo").arg(self.root.join(name)).status();
+        assert!(made.unwrap().success());
+    }
+
+    /// Kill the role of `j` while its run goes on, and leave that run a last edit to make
+    /// when it is told to end.
+    fn orphan(&self, j: &Value) {
+        for name in ["started", "never"] {
+            self.fifo(name);
+        }
+        self.adaptor(
+            r#"trap 'echo last >>"$9/file"; echo ended >run-ended; exit 1' TERM
+# Its role's pipes are gone: a word on stderr would kill the shell before its trap.
+exec 2>/dev/null
+echo up >started
+cat never || :"#,
+        );
+        let mut role = self
+            .command(j)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let up = fs::read_to_string(self.root.join("started")).unwrap();
+        assert_eq!(up, "up\n");
+        role.kill().unwrap();
+        role.wait().unwrap();
+        assert!(!self.root.join("run-ended").exists());
+        self.adaptor("exec run/program \"$@\"");
+    }
+}
+
+/// hgl-ai#2989: cap and the model go on when only their role is killed.
+#[test]
+fn a_run_that_outlived_its_role_ends_before_its_work_is_committed() {
+    for alone in [true, false] {
+        let f = Fixture::new();
+        let mut j = assign();
+        f.orphan(&j);
+        j["owed"] = json!({"turn":"evt-killed"});
+        j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+        if alone {
+            j.as_object_mut().unwrap().remove("notes");
+        }
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        assert_eq!(r["owed_end"]["pushed"], true, "{r}");
+        // The commit holds the last thing that the old run wrote.
+        let owed = r["owed_end"]["head"].as_str().unwrap();
+        assert_eq!(
+            f.git
+                .run(&f.src, ["show", &format!("{owed}:file")])
+                .unwrap(),
+            "change\nlast\n"
+        );
+        assert_eq!(f.run.runs().len(), usize::from(!alone));
+    }
 }
 
 #[test]
