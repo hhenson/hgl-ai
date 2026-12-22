@@ -319,17 +319,13 @@ pub async fn collect(src: &Sources<'_>, host: &str, login: &str) -> Result<Usage
 /// standard output. Never relay a CLI diagnostic, which may contain an OAuth URL or
 /// credential.
 async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt as _;
-    const LIMIT: u64 = 128 * 1024;
-    let base = unattended::command(src.claude, src.env, super::UNATTENDED)
+    use super::child::{Failure, output};
+    const LIMIT: usize = 128 * 1024;
+    let mut cmd = unattended::command(src.claude, src.env, super::UNATTENDED)
         .map_err(|_| Skipped::new("cannot prepare CLI"))?;
-    let mut cmd = tokio::process::Command::from(base);
-    cmd.env(super::VARIABLE, src.dir);
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    cmd.env(super::VARIABLE, src.dir)
+        .args(args)
+        .stderr(std::process::Stdio::null());
     if let Some(h) = src
         .env
         .iter()
@@ -339,34 +335,16 @@ async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped>
     {
         cmd.current_dir(h);
     }
-    let mut child = cmd.spawn().map_err(|e| {
-        Skipped::new(if e.kind() == std::io::ErrorKind::NotFound {
-            "CLI is not installed"
-        } else {
-            "could not start CLI"
+    let (ok, bytes) = output(cmd, LIMIT, src.timeout).await.map_err(|e| {
+        Skipped::new(match e {
+            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => "CLI is not installed",
+            Failure::Start(_) => "could not start CLI",
+            Failure::Read(_) => "could not read CLI output",
+            Failure::Wait(_) => "could not wait for CLI",
+            Failure::TooLarge => "CLI output too large",
+            Failure::TimedOut => "CLI check timed out",
         })
     })?;
-    let (ok, bytes) = tokio::time::timeout(src.timeout, async {
-        let mut bytes = Vec::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| Skipped::new("could not read CLI output"))?;
-        if bytes.len() as u64 > LIMIT {
-            return Err(Skipped::new("CLI output too large"));
-        }
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| Skipped::new("could not wait for CLI"))?;
-        Ok((status.success(), bytes))
-    })
-    .await
-    .map_err(|_| Skipped::new("CLI check timed out"))??;
     if !ok {
         return Err(Skipped::new(if args == ["auth", "status"] {
             "not signed in"
