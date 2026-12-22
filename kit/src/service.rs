@@ -446,6 +446,9 @@ enum Hold {
 struct Held {
     message: Value,
     place: Place,
+    /// When the hub took the message, which its place does not write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_at: Option<crate::Time>,
     why: String,
     hold: Hold,
     /// The hub identity whose delivery it is, under the unit's durable name: only that
@@ -715,6 +718,7 @@ impl<U: Unit> Runner<U> {
         let held = to_value(&Held {
             message: m.to_json(),
             place: m.place.clone(),
+            accepted_at: m.accepted_at(),
             why: why.to_owned(),
             hold,
             consumer: self.ctx.hub.identity().to_owned(),
@@ -1250,6 +1254,7 @@ impl<U: Unit> Runner<U> {
         let aside = Aside {
             message: held.message.clone(),
             place: held.place.clone(),
+            accepted_at: held.accepted_at,
             skip: Some(request.to_owned()),
             unskip: None,
             extra: Default::default(),

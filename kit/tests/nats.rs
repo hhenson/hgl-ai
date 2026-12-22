@@ -91,6 +91,7 @@ impl Nats {
         units.push(unit("intake", &ask("req.intake.x", "asker")));
         units.push(unit("late", &ask("req.late.x", "asker2")));
         units.push(unit("due", &ask("req.due.x", "asker3")));
+        units.push(unit("aside", &ask("req.aside.override", "asker")));
         let mut ids: Vec<&str> = vec![
             "stamp",
             "once",
@@ -113,6 +114,7 @@ impl Nats {
             "intake",
             "late",
             "due",
+            "aside",
         ];
         ids.extend(["per-host.host-a", "per-host.host-b", "per-host.host-c"]);
         let hub = LaidOut::start(&layout(&units), &ids).await;

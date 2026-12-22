@@ -273,6 +273,10 @@ pub struct Aside {
     /// `{"env": ..., "body": ...}` as the hub held it.
     pub message: Value,
     pub place: Place,
+    /// When the hub took it ([`Message::accepted_at`]), whole: a field that `aside.v1`
+    /// does not name. `None` in one that an earlier kit wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<Time>,
     /// The `skip` that set it aside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip: Option<String>,
@@ -301,9 +305,14 @@ pub struct Taken {
 }
 
 impl Aside {
+    /// The message as the hub first gave it, with its place and the time it was taken.
     pub fn message(&self) -> Result<Message, String> {
         let bytes = serde_json::to_vec(&self.message).map_err(|e| e.to_string())?;
-        Message::decode(&bytes, self.place.clone())
+        let mut place = self.place.clone();
+        if let Some(taken) = self.accepted_at {
+            place = place.with_accepted_at(taken);
+        }
+        Message::decode(&bytes, place)
     }
 }
 
