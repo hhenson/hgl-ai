@@ -216,7 +216,11 @@ impl Tester {
 #[async_trait]
 impl Unit for Tester {
     async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
-        vec![hgl_ai_kit::Check::ok("tester", &self.jobs.lane.cfg.host)]
+        let lane = &self.jobs.lane;
+        vec![
+            hgl_ai_kit::Check::ok("tester", &lane.cfg.host),
+            lane.figures_check(),
+        ]
     }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
         if let Err(e) = self.check(m) {

@@ -135,7 +135,10 @@ Pass the published source unchanged to `hgl-ai test log --step`.
 section with `host`, `root` and `contracts`.
 `resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
-artifact or a recipe. The service logs the value at its start. `HGL_AI_CAP` selects the cap program.
+artifact or a recipe. The running service reads it again before each read,
+so a change needs no restart. A value out of range, or a file that does not
+load, keeps the last good one. The service's own `health` shows the value in
+force, and the log has each change. `HGL_AI_CAP` selects the cap program.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index

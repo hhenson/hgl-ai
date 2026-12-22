@@ -56,6 +56,30 @@ fn an_inherited_report_is_counted_in_no_repetition() {
     }
 }
 
+/// Neither the length nor the time tells that the program wrote the report again.
+#[test]
+fn an_inherited_report_written_again_in_place_is_judged() {
+    let seed = r#"<testsuite><testcase name="case"><skipped/></testcase></testsuite>"#;
+    let fail = seed.replace("skipped", "failure");
+    for (now, status) in [(seed, StepStatus::Pass), (&fail, StepStatus::Fail)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("pack")).unwrap();
+        let report = root.join("pack/report.xml");
+        std::fs::write(&report, seed).unwrap();
+        let old = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH);
+        let file = std::fs::File::options().write(true).open(&report).unwrap();
+        file.set_times(old).unwrap();
+        // The output alone would pass each repetition.
+        let script = format!(
+            "#!/bin/sh\nprintf %s '{now}' >report.xml\nTZ=UTC touch -t 197001010000 report.xml\necho '{XML}'\n"
+        );
+        let budget = crate::exec::launch::PIPED_LOG_BYTES;
+        let done = packed_completion(root, &recipe("junit"), &script, 2, budget);
+        assert_eq!(done.summary.status, status, "{now}");
+    }
+}
+
 #[test]
 fn a_repetition_without_a_report_is_not_a_pass() {
     for parser in ["junit", "catch2"] {

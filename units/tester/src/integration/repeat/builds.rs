@@ -224,9 +224,110 @@ async fn a_night_waits_for_a_host_that_cannot_read_the_builders_contract() {
     }
 }
 
+/// The reader is open and has judged a document when its files go.
+#[tokio::test]
+async fn a_night_waits_when_a_contract_goes_missing_after_its_first_use() {
+    for lost in [
+        "contracts/builder/doc.builder.build.v2.schema.json",
+        "contracts/builder/summary.v1.schema.json",
+        "contracts",
+    ] {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (built, server) = pack(&p).await;
+        let good = "20261219-110000-abcdef";
+        artifact(&p, &built, good, |_| {}).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        let mut tick = tick(&p);
+        deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
+        w.drained().await;
+        let (lost, away) = (dir.path().join(lost), dir.path().join("away"));
+        std::fs::rename(&lost, &away).unwrap();
+        // One that no reader accepts, so that the open one has to answer.
+        artifact(&p, &built, "20261219-120000-000001", |d| {
+            d.as_object_mut().unwrap().remove("asked");
+        })
+        .await;
+        tick["env"]["id"] = "01K0G2PV8FB4W2D7Q9TS5XN6RD".into();
+        let before = service.wait(|_| true).await.handled.len();
+        let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
+        let status = service
+            .wait(|s| s.stuck.is_some() || s.handled.len() > before)
+            .await;
+        let (_, why) = status.stuck.expect("the tick waits");
+        assert!(why.starts_with("cannot check build documents"), "{why}");
+        let plan = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
+        let h = p.connect("tester");
+        assert!(h.doc_get(&plan).await.unwrap().is_none());
+
+        std::fs::rename(&away, &lost).unwrap();
+        p.clock.advance(chrono::Duration::minutes(1));
+        service
+            .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
+            .await;
+        w.drained().await;
+        let plan = h.doc_get(&plan).await.unwrap().unwrap().value;
+        assert_eq!(plan["runs"].as_array().unwrap().len(), 1);
+        server.abort();
+    }
+}
+
+fn host_file(dir: &Path, wait: u32) -> String {
+    let contracts = dir.join("contracts");
+    format!(
+        "[tester]\nhost='test-a'\nroot={dir:?}\ncontracts={contracts:?}\nartifact_wait_seconds={wait}\n"
+    )
+}
+
+/// A worker with the settings that its host file has now.
+fn configured(path: &Path) -> Worker {
+    let mut cfg: crate::lane::Settings = hgl_ai_kit::settings::load_from(path, "tester").unwrap();
+    cfg.host_file = Some(path.into());
+    Worker::new(Lane::new(cfg).unwrap())
+}
+
+#[tokio::test]
+async fn only_a_good_host_file_changes_the_figures_that_the_service_shows() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.toml");
+    let good = |wait| host_file(dir.path(), wait);
+    std::fs::write(&path, good(60)).unwrap();
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: p.connect("tester"),
+    };
+    let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), configured(&path));
+    for (text, force, taken) in [
+        (Some(good(60)), 60, true),
+        (Some(good(90)), 90, true),
+        (Some(good(0)), 90, false),
+        (Some(good(3601)), 90, false),
+        // Cut short, it would otherwise give the default.
+        (Some("[tester]\nhost='test-a'\n".into()), 90, false),
+        (Some(good(200) + "token='secret\n"), 90, false),
+        (None, 90, false),
+        (Some(good(300)), 300, true),
+    ] {
+        match &text {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        let shown = tester.checks(&ctx).await;
+        let line = shown.iter().find(|c| c.name == "figures").unwrap().line();
+        let want = format!("artifact_wait_seconds={force}");
+        assert!(line.contains(&want), "{text:?}: {line}");
+        assert_eq!(line.starts_with("ok"), taken, "{text:?}: {line}");
+        assert!(!line.contains("secret"), "{line}");
+    }
+}
+
 #[tokio::test]
 async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
-    for (wait, planned) in [(None, 0), (Some(60), 1)] {
+    // The wait at the start of the service, the one set while it runs, and the runs.
+    for (first, wait, planned) in [(300, 300, 0), (60, 60, 1), (300, 60, 1), (60, 300, 0)] {
         let e = Examples::new();
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -239,17 +340,14 @@ async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
         let hub = p.connect("builder");
         let mut asked = hub.requests("builder").await.unwrap();
 
-        let contracts = dir.path().join("contracts");
-        Examples::write(&contracts);
-        let mut cfg = json!({"host":"test-a","root":dir.path(),"contracts":contracts});
-        if let Some(wait) = wait {
-            cfg["artifact_wait_seconds"] = wait.into();
-        }
-        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
-        let w = Worker::new(lane);
+        Examples::write(&dir.path().join("contracts"));
+        let path = dir.path().join("host.toml");
+        std::fs::write(&path, host_file(dir.path(), first)).unwrap();
+        let w = configured(&path);
         let h = p.connect("tester");
         w.start(h.clone()).await.unwrap();
         let mut service = serve(h.clone(), &e, &w).await;
+        std::fs::write(&path, host_file(dir.path(), wait)).unwrap();
         let tick = tick(&p);
         let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
         let ask = asked.next().await.unwrap().unwrap();
@@ -271,7 +369,11 @@ async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
             .await;
         let plan = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
         let plan = h.doc_get(&plan).await.unwrap().unwrap().value;
-        assert_eq!(plan["runs"].as_array().unwrap().len(), planned, "{wait:?}");
+        assert_eq!(
+            plan["runs"].as_array().unwrap().len(),
+            planned,
+            "{first} {wait}"
+        );
         service.stop().await.unwrap();
     }
 }
