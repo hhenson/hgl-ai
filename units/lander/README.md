@@ -215,9 +215,8 @@ both refs before the next holder reconciles the missed push.
   `kit/` or another path waits: its gate is not chosen yet.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
-- Not done: `land check`, `evt.lander.landed` for a merge made by hand,
-  repositories that follow another (#3111), and a run against the
-  coordinator's own code (#2660).
+- Not done: `land check`, `evt.lander.landed` for a merge made by hand
+  and repositories that follow another (#3111).
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.
@@ -226,6 +225,14 @@ both refs before the next holder reconciles the missed push.
   with the same repository name and number blocks even if the namespace
   differs. Full identities, closing issues and owner removal need forge
   evidence (#2392, #2930).
-- EVT retains 14 days. The first start must read it from place 1, so the
-  lander has to be installed before the first event ages out. Evidence pages
-  accumulate.
+- EVT retains 14 days and the judge needs it from place 1. There is no
+  starting place to set: nothing can show what an unread place held.
+  1. Start the lander within 14 days of the hub's first event.
+  2. Before the first landing, its `evidence` health check must be ok: read
+     through the newest place, with none missing.
+  3. If place 1 is gone by then, nothing lands. Ask the architect. Do not
+     set a place by hand.
+
+  A range lost later stops every landing (#3257). Evidence pages accumulate.
+- Labels and links from before the hub existed are in no event. Live landing
+  also waits until the lander reads the risk document (#2930).
