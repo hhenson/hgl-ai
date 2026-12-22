@@ -137,7 +137,7 @@ mod unreadable {
     //! A helper as `ssh-agent` is: in a session of its own, and closed to other processes
     //! of its user (hgl-ai#3038). It is this program, run again.
     use super::*;
-    use hgl_ai_kit::adaptor::proc::{Limits, TreeId, reap_since, started};
+    use hgl_ai_kit::adaptor::proc::{Limits, Since, TreeId, reap_since, started};
     use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
     use std::time::Duration;
@@ -161,6 +161,19 @@ mod unreadable {
         }
     }
 
+    /// Whether this process may read any other of its user, a closed one too
+    /// (`CAP_SYS_PTRACE`, the 19th): none is then unreadable, and there is nothing to test.
+    fn reads_all() -> bool {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let caps = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
+        let caps = u64::from_str_radix(caps.unwrap().trim(), 16).unwrap();
+        let all = caps & (1 << 19) != 0;
+        if all {
+            eprintln!("not run: with CAP_SYS_PTRACE every helper can be read");
+        }
+        all
+    }
+
     /// Ends the helper that a test started.
     struct Helper(i32);
 
@@ -178,6 +191,9 @@ mod unreadable {
 
     #[tokio::test]
     async fn one_that_a_run_left_is_not_reported_as_reaped() {
+        if reads_all() {
+            return;
+        }
         let _alone = HELPER.write().await;
         let d = OwnedDir::new("kit-proc").unwrap();
         // The shell reads the pid from the pipe, so the run ends once the helper is closed.
@@ -202,9 +218,12 @@ mod unreadable {
         assert!(!r.reaped);
     }
 
-    /// One that was there before the run is not of it.
+    /// One that was there before the run is not of it, also where both started in one tick.
     #[tokio::test]
     async fn one_from_before_the_run_does_not_count() {
+        if reads_all() {
+            return;
+        }
         let _alone = HELPER.write().await;
         let d = OwnedDir::new("kit-proc").unwrap();
         let ready = d.path().join("ready");
@@ -228,9 +247,18 @@ mod unreadable {
             marker: Some(marker("before")),
             pgid: None,
         };
-        let reaped = async |since| reap_since(&tree, since, Duration::ZERO, Duration::ZERO).await;
-        assert!(!reaped(Some(at)).await);
-        assert!(reaped(Some(at + 1)).await && reaped(None).await);
+        let reaped = async |since: Option<(u64, &[i32])>| {
+            let since = since.map(|(tick, before)| Since {
+                tick,
+                before: before.iter().copied().collect(),
+            });
+            reap_since(&tree, since.as_ref(), Duration::ZERO, Duration::ZERO).await
+        };
+        assert!(!reaped(Some((at, &[]))).await);
+        assert!(reaped(Some((at, &[pid]))).await);
+        // An older one had its number.
+        assert!(!reaped(Some((at - 1, &[pid]))).await);
+        assert!(reaped(Some((at + 1, &[]))).await && reaped(None).await);
         drop(helper);
         child.wait().unwrap();
     }

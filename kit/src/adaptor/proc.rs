@@ -14,6 +14,7 @@
 //! is **tree**'s; the Seatbelt wrapper is **cap**'s. With them go `Stop` and the
 //! `Ended` variants that only they see (cmd.seat.run.v1 leaves them out).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
@@ -235,6 +236,7 @@ pub async fn run(
         marker: Some(marker.to_string()),
         pgid: None,
     };
+    let before = imp::pids();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -254,6 +256,7 @@ pub async fn run(
     tree.pgid = i32::try_from(child.id()).ok();
     // Read before it is waited for, so its pid is still its own.
     let since = tree.pgid.and_then(started);
+    let since = since.map(|tick| Since { tick, before });
     let mut guard = Guard { tree: tree.clone() };
     if let Some(mut w) = child.stdin.take() {
         let input = spec.input.clone();
@@ -304,7 +307,7 @@ pub async fn run(
     })
     .await;
     drop(lrx);
-    let reaped = reap_since(&tree, since, limits.kill_grace, REAP_WAIT).await;
+    let reaped = reap_since(&tree, since.as_ref(), limits.kill_grace, REAP_WAIT).await;
     if reaped {
         guard.disarm();
     }
@@ -408,11 +411,26 @@ pub async fn reap(t: &TreeId, grace: Duration, wait: Duration) -> bool {
     reap_since(t, None, grace, wait).await
 }
 
-/// [`reap`], of a run whose CLI started at `since` ([`started`]): a process of this user
-/// and control group that started no earlier, and whose environment cannot be read, may be of the run. It is
+/// The start of a run's CLI, which a process of the run is no older than.
+#[derive(Debug, Clone)]
+pub struct Since {
+    /// When it started ([`started`]).
+    pub tick: u64,
+    /// The processes that were there before it. A tick is long enough for one of them and
+    /// the CLI to start in the same.
+    pub before: BTreeSet<i32>,
+}
+
+/// [`reap`], of a run whose CLI started at `since`: a process of this user and control
+/// group that is no older, and whose environment cannot be read, may be of the run. It is
 /// never signalled. It has the `grace` to go, as one that is just ending does; then the
 /// answer is `false`.
-pub async fn reap_since(t: &TreeId, since: Option<u64>, grace: Duration, wait: Duration) -> bool {
+pub async fn reap_since(
+    t: &TreeId,
+    since: Option<&Since>,
+    grace: Duration,
+    wait: Duration,
+) -> bool {
     let initial = imp::listing(t, since);
     if initial.gone() {
         return true;
@@ -434,7 +452,7 @@ pub async fn reap_since(t: &TreeId, since: Option<u64>, grace: Duration, wait: D
 /// The processes of the tree once `done` holds of them, or after `d`.
 async fn listed_within(
     t: &TreeId,
-    since: Option<u64>,
+    since: Option<&Since>,
     d: Duration,
     done: fn(&Listing) -> bool,
 ) -> Listing {
@@ -472,11 +490,18 @@ fn signal_group(t: &TreeId, sig: libc::c_int) {
 #[cfg(target_os = "linux")]
 mod imp {
     //! The group and the marker's carriers, from `/proc`.
-    use super::{Listing, MARKER, TreeId, signal_group};
+    use super::{Listing, MARKER, Since, TreeId, signal_group};
     use std::collections::BTreeSet;
     use std::io::Read as _;
 
-    pub(super) fn listing(t: &TreeId, since: Option<u64>) -> Listing {
+    /// Every process there is.
+    pub(super) fn pids() -> BTreeSet<i32> {
+        let rd = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        rd.filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
+    pub(super) fn listing(t: &TreeId, since: Option<&Since>) -> Listing {
         if t.marker.is_none() && t.pgid.is_none() {
             return Listing::default();
         }
@@ -574,14 +599,18 @@ mod imp {
     /// earlier than the run, such as an agent that keeps its memory from other processes.
     /// One of another user or group, as of another service or another capped run, is not
     /// of this run.
-    fn may_be_since(since: Option<u64>, pid: i32) -> bool {
+    fn may_be_since(since: Option<&Since>, pid: i32) -> bool {
         // SAFETY: getuid(2) only returns a number.
         let me = unsafe { libc::getuid() };
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
         let uid = status
             .lines()
             .find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().next());
-        since.is_some_and(|run| started(pid).is_some_and(|p| p >= run))
+        let no_older = |run: &Since| {
+            started(pid)
+                .is_some_and(|p| p > run.tick || (p == run.tick && !run.before.contains(&pid)))
+        };
+        since.is_some_and(no_older)
             && uid.is_some_and(|u| u.parse() == Ok(me))
             && group_of(&pid.to_string()) == group_of("self")
             // The environment of one that has ended cannot be read either.
@@ -604,9 +633,14 @@ mod imp {
     //! Without `/proc`: the run's process group, by signal 0. v2 listed it with libproc
     //! (`hgl_ai_cap::procs`), cap's crate, which a unit does not link; a group that
     //! answers signal 0 still has a member.
-    use super::{Listing, TreeId, signal_group};
+    use super::{Listing, Since, TreeId, signal_group};
+    use std::collections::BTreeSet;
 
-    pub(super) fn listing(t: &TreeId, _: Option<u64>) -> Listing {
+    pub(super) fn pids() -> BTreeSet<i32> {
+        BTreeSet::new()
+    }
+
+    pub(super) fn listing(t: &TreeId, _: Option<&Since>) -> Listing {
         let Some(g) = t.pgid.filter(|g| *g > 1) else {
             return Listing::default();
         };
