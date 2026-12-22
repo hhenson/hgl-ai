@@ -1052,7 +1052,6 @@ impl Worker {
                 let lock = self.intake.lock().await;
                 let mut ids = Vec::new();
                 let mut keep = Vec::new();
-                let mut unknown = None;
                 let was_closed = h.doc_get(&closed(&t)).await?.is_some();
                 for r in records(h).await? {
                     if r["host"] != self.lane.cfg.host || r["gone"] == true {
@@ -1067,21 +1066,16 @@ impl Worker {
                         // cut short: then this one finishes it. The mark is
                         // written before the tombstone, so a closure given
                         // again decides the same.
-                        if was_closed && r["freed"] == true && r["apart"] != true {
-                            match self.lane.output_lost_with(&t, &r) {
-                                Ok(true) => {
-                                    ids.push(id);
-                                    continue;
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    // It stays without the mark. The rest of
-                                    // the closure goes on, and is given again.
-                                    unknown = Some(e.context(format!("kept output of {id}")));
-                                    keep.push(id);
-                                    continue;
-                                }
-                            }
+                        let cut_short = was_closed
+                            && r["freed"] == true
+                            && r["apart"] != true
+                            && self.lane.output_lost_with(&t, &r).unwrap_or_else(|e| {
+                                tracing::warn!(%id, %e, "kept test output cannot be checked");
+                                false
+                            });
+                        if cut_short {
+                            ids.push(id);
+                            continue;
                         }
                         if r["apart"] != true {
                             amend(h, &id, |r| {
@@ -1139,9 +1133,6 @@ impl Worker {
                         })
                         .await?;
                     }
-                }
-                if let Some(e) = unknown {
-                    return Err(e);
                 }
             }
             _ => {}

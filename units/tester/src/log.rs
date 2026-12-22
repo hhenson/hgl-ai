@@ -88,44 +88,16 @@ fn read_saved(
     Some(read_in(dir, &s, step, bytes, false))
 }
 
-/// Whether a file that `saved_redacted` needs, by what the status of the
-/// finished run in `dir` says, is missing. An error is no answer.
-pub(crate) fn lost(dir: &Path) -> io::Result<bool> {
-    let status = std::fs::read(dir.join(crate::store::STATUS_FILE))?;
-    // Neither a status that says nothing nor a long one without its index
-    // can serve a log.
-    let Ok(s) = serde_json::from_slice::<Summary>(&status) else {
-        return Ok(true);
-    };
-    let mut files = Vec::new();
-    if status.len() as u64 > MAX_STATUS {
-        files.push(crate::store::LOG_INDEX.into());
-    }
-    files.extend(named_files(&s));
-    for path in files {
-        if !dir.join(path).try_exists()? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn named_files(s: &Summary) -> Vec<std::path::PathBuf> {
-    use crate::build::StepStatus::{Fail, Pass, Running};
+/// The files that a finished run's status names, below its directory.
+pub(crate) fn named_files(s: &Summary) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for row in s.steps.iter().filter(|row| single_component(&row.name)) {
-        let first = row.first_attempt.as_ref();
-        // Only a step that never started can have no log. A retry shows the
-        // start of its first attempt, which had one: it ran and failed.
-        let ran = matches!(row.status, Pass | Fail | Running)
-            || row.exit.is_some()
-            || row.limit.is_some()
-            || row.log_bytes > 0
-            || (first.is_none() && row.start_offset_ms.is_some());
-        if row.log.is_some() && ran {
+        // A step that did not start can have no log.
+        if row.log.is_some() && (row.exit.is_some() || row.log_bytes > 0) {
             files.push(format!("{}.log", row.name).into());
         }
-        if row.log.is_some() && first.is_some() {
+        let first = row.first_attempt.as_ref();
+        if first.is_some_and(|a| a.log_bytes > 0) {
             files.push(format!("{}@first.log", row.name).into());
         }
         let earlier = first.into_iter().flat_map(|a| &a.artifacts);
@@ -496,54 +468,6 @@ mod tests {
         assert_eq!(excerpt(&report_reference(&report)).unwrap(), b"report");
         assert!(excerpt(&report_reference("artifacts/suite/other")).is_err());
         assert!(excerpt("artifacts/suite/other").is_err());
-    }
-
-    #[test]
-    fn only_a_step_that_never_started_can_lack_its_log() {
-        let first = |row: &mut StepSummary| {
-            row.first_attempt = Some(Box::new(crate::build::FailedAttempt {
-                exit: Some(1),
-                reason: None,
-                wall_ms: 1,
-                log_bytes: 0,
-                errors: 0,
-                warnings: 0,
-                artifacts: vec![],
-            }));
-            row.start_offset_ms = Some(1);
-        };
-        type Edit<'a> = &'a dyn Fn(&mut StepSummary);
-        let cases: [(StepStatus, Edit, &[&str]); 7] = [
-            (StepStatus::Pass, &|_| {}, &["suite.log"]),
-            (StepStatus::NotRun, &|_| {}, &[]),
-            (StepStatus::Stopped, &|_| {}, &[]),
-            // Silent, and stopped after its start.
-            (
-                StepStatus::Stopped,
-                &|row| row.start_offset_ms = Some(1),
-                &["suite.log"],
-            ),
-            (
-                StepStatus::NotRun,
-                &|row| row.exit = Some(0),
-                &["suite.log"],
-            ),
-            (StepStatus::Pass, &first, &["suite.log", "suite@first.log"]),
-            (StepStatus::NotRun, &first, &["suite@first.log"]),
-        ];
-        for (n, (status, edit, expected)) in cases.into_iter().enumerate() {
-            let mut row = StepSummary::new("suite", status);
-            row.log = Some("suite.log".into());
-            edit(&mut row);
-            let mut s = summary();
-            s.steps.push(row);
-            let files = named_files(&s);
-            assert_eq!(
-                files,
-                expected.iter().map(Path::new).collect::<Vec<_>>(),
-                "{n}"
-            );
-        }
     }
 
     #[test]

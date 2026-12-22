@@ -292,11 +292,8 @@ impl Lane {
     /// Whether part of what a completed run left is there no more. An error is
     /// no answer: only what is known to be missing counts.
     pub fn output_lost(&self, r: &Value) -> Result<bool> {
-        let dir = match self.indexed(field(r, "id")?) {
-            Ok(Some(dir)) => dir,
-            Err(e) if e.is::<std::io::Error>() => return Err(e),
-            // No index, or one that leads to no output.
-            Ok(None) | Err(_) => return Ok(true),
+        let Some(dir) = self.indexed(field(r, "id")?)? else {
+            return Ok(true);
         };
         if !dir.try_exists()? {
             return Ok(true);
@@ -306,7 +303,16 @@ impl Lane {
             let steps = r["steps"].as_array().is_some_and(|s| !s.is_empty());
             return Ok(steps || !r["recipe_rev"].is_null());
         }
-        Ok(crate::log::lost(&dir)?)
+        // One that cannot be parsed names nothing.
+        let Some(s) = crate::store::read_status(&dir) else {
+            return Ok(false);
+        };
+        for path in crate::log::named_files(&s) {
+            if !dir.join(path).try_exists()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// The same for a run in the directory of task `t`, which can be closed to
     /// its owner until it is cleaned up.
