@@ -5,6 +5,7 @@ use std::fs;
 
 const PLACE: &str = "host-a=hgl-ai=12";
 const RETRY: chrono::Duration = chrono::Duration::minutes(7);
+const BUILT: &str = "evt.builder.built";
 
 /// One slot, one task checkout and a recipe of the test's own.
 struct Site {
@@ -831,4 +832,110 @@ async fn figures_are_followed_into_a_rules_bucket_made_again() {
     let later = rules.doc_update(name, kept(300), new).await.unwrap();
     assert_eq!(next().await, (300, Some(later.0)));
     follow.abort();
+}
+
+/// hgl-ai#3465: the kit fences the hub of an unskipped landing once its handler returns,
+/// and the build that the handler queued is claimed only after that.
+#[tokio::test]
+async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler() {
+    for per_host in [false, true] {
+        let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        if per_host {
+            site.memory.unit("builder", "builder", true);
+            site.h = Arc::new(site.memory.connect("builder.host-a"));
+        }
+        let root = &site.fixture.root;
+        let main = "host-a=hgl-ai";
+        let src = site.fixture.linked("main", "main", &site.fixture.head);
+        site.fixture.play("make", main, &src);
+        let free = json!({"key":main,"freed":true});
+        fs::write(root.join("free.json"), free.to_string()).unwrap();
+        // Of all waits, only that for a claim that failed has this length.
+        let waits = "[builder.waits]\nowner_retry = '7m'\n";
+        fs::write(root.join("host.toml"), waits).unwrap();
+        site.worker.lane.cfg.waits.reread();
+
+        let ownership = site.worker.start(site.h.clone()).await.unwrap();
+        let examples = crate::integration::examples::Examples::new();
+        let contracts = Contracts::open(&examples.roots()).unwrap();
+        let mut service = Builder::service(site.h.clone())
+            .start(Builder::new(contracts, site.worker.clone()))
+            .await
+            .unwrap();
+        site.worker.admit();
+        if per_host {
+            let alive = "doc.builder.alive.host-a";
+            let mut signs = site.h.doc_watch(alive).await.unwrap();
+            signs.next().await.unwrap().unwrap();
+        }
+
+        let mut event: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-rules.json"
+        ))
+        .unwrap();
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            arch => arch,
+        };
+        let platform = format!("{}-{arch}", std::env::consts::OS);
+        event["body"]["merge"]["resulting_main"] = site.fixture.head.clone().into();
+        event["body"]["units"] = json!([{"unit":"demo","platforms":[platform]}]);
+        let bytes = serde_json::to_vec(&event).unwrap();
+        let landed = Message::decode(&bytes, hgl_ai_kit::Place::new("EVT", 1)).unwrap();
+        let id = next_id(&landed, &format!("demo-{platform}"));
+        let name = key(&id);
+
+        // The first write of the landing fails, so the event is stuck and then skipped.
+        let first = if per_host {
+            format!("doc.builder.artifact-owner.{id}")
+        } else {
+            name.clone()
+        };
+        site.memory.cut(&first, 0);
+        site.memory.inject("evt.lander.landed", bytes);
+        service.wait(|s| s.stuck.is_some()).await;
+        site.memory.only("req.builder.override", &["operator"]);
+        let operator = site.memory.connect("operator");
+        let until = operator.clock().now() + chrono::Duration::minutes(5);
+        let ask = |way: &str| {
+            let body = json!({"way":way,"item":{"id":event["env"]["id"]},"reason":"a test"});
+            let draft = Draft::new("req.builder.override", body).v(2).id(way);
+            operator.request(draft, until)
+        };
+        let answered = |answer: hgl_ai_kit::hub::Result<hgl_ai_kit::Answer>| {
+            let hgl_ai_kit::Answer::Reply(reply) = answer.unwrap() else {
+                panic!("no reply")
+            };
+            assert_eq!(reply.body["state"], "done", "{}", reply.body);
+        };
+        answered(ask("skip").await);
+        assert!(site.h.doc_get(&name).await.unwrap().is_none());
+
+        // Once the handler creates the queued build, only its job reads the record.
+        let queued = site.memory.gate(&format!("create:{name}"));
+        let claim = async {
+            queued.reached().await;
+            let claim = site.memory.gate(&format!("get:{name}"));
+            queued.open();
+            claim
+        };
+        let (answer, claim) = tokio::join!(ask("unskip"), claim);
+        answered(answer);
+        claim.reached().await;
+        assert!(site.memory.stored().iter().all(|s| s.subject != BUILT));
+        claim.open();
+
+        let failed = async { while site.armed.recv().await.unwrap() != RETRY {} };
+        tokio::select! {
+            () = site.worker.drained() => {}
+            () = failed => panic!("the claim failed on the hub of the handler"),
+        }
+        let row = site.saved(&id).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["published"], true, "{row}");
+        let sent = site.memory.stored();
+        assert_eq!(sent.iter().filter(|s| s.subject == BUILT).count(), 1);
+        service.stop().await.unwrap();
+        ownership.abort();
+    }
 }

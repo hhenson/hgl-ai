@@ -409,6 +409,7 @@ impl Worker {
     }
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
         self.check_identity(h.as_ref())?;
+        *self.own.lock().unwrap() = Some(h.clone());
         let owner = owner_doc(&self.lane.cfg.host);
         let (epoch, generation) = claim(h.as_ref(), &owner).await?;
         self.generation
