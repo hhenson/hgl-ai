@@ -1161,20 +1161,7 @@ impl CapChild {
             } else {
                 figures()
             };
-            if let Some(gap) =
-                census.observe(&sample, overdue, !exited, stopping, elapsed, figures)?
-            {
-                let Some(pause) = &mut pause else {
-                    // Startup probes have no job or reservation to retain.
-                    return Err(io::Error::other(gap));
-                };
-                if lost.is_none() || gap.sweep_error().is_some() {
-                    lost = Some(gap);
-                }
-                // Retry stale ledger publication even if the cause is unchanged
-                // and the outgoing builder no longer has a heartbeat.
-                pause(lost.as_ref().expect("observed census loss"));
-            }
+            let gap = census.observe(&sample, overdue, !exited, stopping, elapsed, figures)?;
             // Retry a fork/exit race on the next poll, as often as the figures say.
             next = if census.repeat(figures) {
                 now
@@ -1184,7 +1171,8 @@ impl CapChild {
             let now = Instant::now();
             // A cleanup delay cannot create a new timeout or erase a
             // limit already observed while the step was running.
-            if !cleaning_up && !out.limit_reached() && !out.stopped {
+            let ended = out.limit_reached() || out.stopped;
+            if !cleaning_up && !ended {
                 if self.stop.load(Ordering::SeqCst) {
                     out.stopped = true;
                 } else if !exited && expired(now) {
@@ -1192,6 +1180,21 @@ impl CapChild {
                 } else if sample.rss > self.spec.mem_bytes {
                     out.memory_limit = true;
                     out.oom_kills = sample.members.len() as u64 + u64::from(!exited);
+                }
+            }
+            if let Some(gap) = gap {
+                if let Some(pause) = &mut pause {
+                    if lost.is_none() || gap.sweep_error().is_some() {
+                        lost = Some(gap);
+                    }
+                    // Retry stale ledger publication even if the cause is unchanged
+                    // and the outgoing builder no longer has a heartbeat.
+                    pause(lost.as_ref().expect("observed census loss"));
+                } else if ended || !(out.limit_reached() || out.stopped) {
+                    // `cap` itself has no reservation to retain: dropping the child
+                    // stops its tree. A limit or a stop that this same count found is
+                    // the result, and its cleanup starts a strict count of its own.
+                    return Err(io::Error::other(gap));
                 }
             }
             if exited && sample.complete() && sample.members.is_empty() {

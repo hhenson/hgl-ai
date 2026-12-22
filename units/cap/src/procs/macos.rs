@@ -691,6 +691,46 @@ mod tests {
             assert_eq!(attempts, 2);
         }
 
+        /// As the `cap` command runs it, with nobody to tell of a lost census: the first
+        /// count is incomplete and past the limit, the later ones are complete.
+        fn lost_at_once(rss: u64, timeout: bool) -> io::Result<crate::CapOutcome> {
+            let (_dir, child) = child_with_missing_marker(&std::process::Command::new("cat"));
+            let mut first = true;
+            child
+                .supervise_profile(
+                    None,
+                    |_| timeout,
+                    |_, _| {
+                        if std::mem::take(&mut first) {
+                            Sample {
+                                rss,
+                                ..gap(Gap::NewProcess)
+                            }
+                        } else {
+                            Sample::new()
+                        }
+                    },
+                    || CensusFigures {
+                        limit: Some(Duration::ZERO),
+                        ..NO_LIMIT
+                    },
+                    None,
+                    || true,
+                )
+                .map(|(out, _)| out)
+        }
+
+        #[test]
+        fn a_limit_found_by_the_count_that_loses_the_census_is_the_result() {
+            for timeout in [false, true] {
+                let out = lost_at_once(if timeout { 1 } else { 2 << 30 }, timeout).unwrap();
+                assert_eq!((out.memory_limit, out.time_limit), (!timeout, timeout));
+                assert_ne!(out.status, 0);
+            }
+            let error = lost_at_once(1, false).unwrap_err();
+            assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+        }
+
         /// A tree that forks and exits at every count, over a real leader. `rss` is what
         /// each incomplete count still sees, and the leader's input closes after `counts`.
         fn churn(

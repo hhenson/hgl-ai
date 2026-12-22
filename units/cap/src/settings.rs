@@ -1,8 +1,10 @@
 //! `[cap]` of the host file. `cap` has no service to tell it of a change, so a run
 //! reads the file again whenever the setting decides something (hgl-ai#3182).
-use hgl_ai_kit::settings::{ConfigError, load_from, parse_duration};
+use hgl_ai_kit::settings::{ConfigError, parse_at, parse_duration};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Default, Deserialize)]
@@ -20,6 +22,21 @@ pub(crate) struct Census {
     limit: Duration,
     retries: u32,
     refused: Option<String>,
+}
+
+/// The watchdog reads the file between its counts, so nothing at that path may hold it
+/// up: opening a FIFO without a writer would block, and a device may never end.
+fn read_regular(path: &Path) -> io::Result<String> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 impl Census {
@@ -51,15 +68,15 @@ impl Census {
         let Some(file) = &self.file else {
             return Ok((default.limit, default.retries));
         };
-        let set: Settings = match load_from(file, "cap") {
-            Ok(set) => set,
-            Err(ConfigError::Read { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Settings::default()
-            }
-            Err(e) => return Err(e.to_string()),
-        };
+        let set: Settings = match read_regular(file) {
+            Ok(text) => parse_at(&text, file, "cap"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(source) => Err(ConfigError::Read {
+                path: file.clone(),
+                source,
+            }),
+        }
+        .map_err(|e| e.to_string())?;
         let limit = match set.census_limit {
             None => default.limit,
             Some(s) => {
@@ -114,6 +131,14 @@ mod tests {
             let refused = format!("{shown}, the last good values; the host file is refused: ");
             assert!(text.starts_with(&refused) && !text.contains('\n'), "{text}");
         }
+        // Without a writer, a plain open of a FIFO would never return.
+        std::fs::remove_file(&file).unwrap();
+        let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads one live NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert_eq!(census.read(), changed);
+        assert!(census.text().contains("the host file is refused: "));
+        std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, "[cap]\ncensus_limit = \"0\"\ncensus_retries = 0\n").unwrap();
         assert_eq!(census.read(), (None, 0));
         std::fs::remove_file(&file).unwrap();
