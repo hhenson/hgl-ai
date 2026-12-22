@@ -1649,9 +1649,18 @@
       "items": {
         "type": "string",
         "pattern": "^[^A-Z]*$",
-        "description": "A repository name: v2's validate_repo_names, lower case (lib.rs); v2 also needs it in github.repos."
+        "description": "A repository name: v2's validate_repo_names, lower case (lib.rs); it is also in `repos`, where that is set."
       },
       "description": "v2's [github] queue_priority: the owner's priorities, first first."
+    },
+    "repos": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$",
+        "description": "A repository name: v2's check_repo, lower case (validate_repo_names, crates/config/src/lib.rs), so each has one storage key."
+      },
+      "description": "Added (hgl-ai#2705): v2's [github] repos, the configured repositories in their order. The queue uses the order for its ties: priority first, then the repositories of queue_priority in list order, then created_at oldest first, then this order, then the number (doc.state.task `queue`; v2's order and prioritise, crates/gh/src/backlog.rs). Absent: no order is configured, and a reader keeps its own fixed one. Two rules need words that the schema does not have, so rules enforces them at a set and at a revert: no name comes twice, and where `repos` is set each name of queue_priority is in it."
     },
     "freezes": {
       "type": "object",
