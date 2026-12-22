@@ -136,7 +136,8 @@ the command line.
    `hgl-v3-places`. Review the script and run it as root with the same
    reviewed installer binary as its only argument. It verifies the digest,
    publishes the helper and sudo rule on their respective filesystems and
-   provisions `/opt/hgl-v3/places`. Only the bridge can add registry entries.
+   provisions `/opt/hgl-v3/places`. A retry finishes a directory that an
+   interrupted run left empty. Only the bridge can add registry entries.
    Shared tree and role launchers and the further user's confined turn
    use umask 007 for new checkout files. Bridge, login and transfer commands
    retain umask 077. Keep both homes and login directories private. Login

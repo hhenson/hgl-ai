@@ -4,7 +4,7 @@ use crate::{
     client::Host,
     sys::{Cmd, RealSystem, System},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use std::{
     fs::{self, File},
@@ -53,16 +53,32 @@ pub fn shared(host: &Host) -> bool {
         == Some(ROOT)
 }
 
+fn has_mode(path: &Path, gid: u32, mode: u32) -> Result<bool> {
+    let m = path
+        .symlink_metadata()
+        .with_context(|| format!("cannot inspect task places: {}", path.display()))?;
+    Ok(m.is_dir()
+        && m.uid() == unsafe { libc::geteuid() }
+        && m.gid() == gid
+        && m.mode() & 0o7777 == mode)
+}
+
 fn directory(path: &Path, gid: u32, mode: u32) -> Result<()> {
-    let m = path.symlink_metadata()?;
     ensure!(
-        m.is_dir()
-            && m.uid() == unsafe { libc::geteuid() }
-            && m.gid() == gid
-            && m.mode() & 0o7777 == mode,
-        "unsafe task places"
+        has_mode(path, gid, mode)?,
+        "unsafe task places: {}",
+        path.display()
     );
     Ok(())
+}
+
+// What an interrupted `registry` leaves of a directory it had just made:
+// empty, private and, on Linux, with the setgid bit of its parent.
+fn unfinished(path: &Path, gid: u32) -> Result<bool> {
+    Ok(
+        has_mode(path, gid, 0o700 | REGISTRY_MODE & 0o2000)?
+            && fs::read_dir(path)?.next().is_none(),
+    )
 }
 
 pub fn verify(create: bool) -> Result<()> {
@@ -81,8 +97,11 @@ fn registry(root: &Path, gid: u32, create: bool) -> Result<()> {
     directory(root, gid, REGISTRY_MODE)?;
     for name in [".tasks", ".main"] {
         let parent = root.join(name);
-        if create && !parent.try_exists()? {
+        let missing = create && !parent.try_exists()?;
+        if missing {
             fs::DirBuilder::new().mode(0o700).create(&parent)?;
+        }
+        if missing || create && unfinished(&parent, gid)? {
             fs::set_permissions(&parent, fs::Permissions::from_mode(REGISTRY_MODE))?;
         }
         directory(&parent, gid, REGISTRY_MODE)?;
@@ -186,6 +205,117 @@ mod fixtures {
         fs::set_permissions(root.join(".tasks"), fs::Permissions::from_mode(TASK_MODE))?;
         assert!(registry(root, gid, false).is_err());
         assert!(probe("../bad").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn registry_finishes_only_an_empty_directory_that_it_left() -> Result<()> {
+        let temp = hgl_ai_kit::testing::hub_process::OwnedDir::new("unfinished")?;
+        let root = temp.path();
+        let gid = unsafe { libc::getegid() };
+        std::os::unix::fs::chown(root, None, Some(gid))?;
+        let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        mode(root, REGISTRY_MODE)?;
+        let left = 0o700 | REGISTRY_MODE & 0o2000;
+        for name in [".tasks", ".main"] {
+            // The first step alone, as a killed run leaves it.
+            let dir = root.join(name);
+            if dir.try_exists()? {
+                fs::remove_dir(&dir)?;
+            }
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            assert_eq!(dir.metadata()?.mode() & 0o7777, left);
+            let refused = |create| -> bool {
+                let e = registry(root, gid, create).unwrap_err().to_string();
+                e == format!("unsafe task places: {}", dir.display())
+            };
+            // A check alone changes nothing.
+            assert!(refused(false));
+            fs::write(dir.join("file"), "")?;
+            assert!(refused(true));
+            fs::remove_file(dir.join("file"))?;
+            for other in [0o2755, 0o2770, 0o1700, 0o500] {
+                mode(&dir, other)?;
+                assert!(refused(true), "{other:o}");
+            }
+            fs::remove_dir(&dir)?;
+            let target = root.join("target");
+            fs::DirBuilder::new().mode(0o700).create(&target)?;
+            std::os::unix::fs::symlink(&target, &dir)?;
+            assert!(refused(true));
+            fs::remove_file(&dir)?;
+            fs::remove_dir(&target)?;
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            registry(root, gid, true)?;
+            registry(root, gid, false)?;
+        }
+        assert!(!unfinished(root, gid.wrapping_add(1))?);
+        Ok(())
+    }
+
+    // The owner's script needs root. Run its own lines for the places with
+    // stand-ins for the account commands and a scratch directory.
+    #[test]
+    fn root_script_finishes_only_an_empty_directory_that_it_left() -> Result<()> {
+        let temp = hgl_ai_kit::testing::hub_process::OwnedDir::new("root-places")?;
+        let places = temp.path().join("places");
+        let script = include_str!("further-user.sh");
+        let start = script.find("bridge=$(id").context("places")?;
+        let end = script.find("publish() {").context("publish")?;
+        let lines = script[start..end]
+            .replace("@BRIDGE@", "worker")
+            .replace("@REGISTRY_MODE@", "750");
+        let run = |owner: &str| -> Result<(bool, String)> {
+            let text = format!(
+                r#"set -efu
+umask 077
+places=$1 owner=$2 group=root
+if [ "$owner" = 501 ]; then group=hgl-v3-places; fi
+id() {{ echo 501; }}
+chown() {{ [ "$1 $2" = "worker:hgl-v3-places $places" ]; owner=501 group=hgl-v3-places; }}
+owner_mode() {{ echo "$owner $(command stat -c %a "$1" 2>/dev/null || command stat -f %Lp "$1")"; }}
+stat() {{ echo "$group"; }}
+{lines}
+echo "$owner $group""#
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", &text, "sh"])
+                .arg(&places)
+                .arg(owner)
+                .output()?;
+            let error = String::from_utf8(out.stderr)?;
+            if !out.status.success() {
+                ensure!(
+                    error == format!("unsafe task places: {}\n", places.display()),
+                    "{error}"
+                );
+            }
+            Ok((out.status.success(), String::from_utf8(out.stdout)?))
+        };
+        let done = (true, "501 hgl-v3-places\n".to_owned());
+        let mode = || -> Result<u32> { Ok(places.metadata()?.mode() & 0o777) };
+        let set = |mode| fs::set_permissions(&places, fs::Permissions::from_mode(mode));
+        assert_eq!(run("0")?, done);
+        assert_eq!((run("501")?, mode()?), (done.clone(), 0o750));
+        // Left before the chown, and between it and the chmod.
+        for owner in ["0", "501"] {
+            set(0o700)?;
+            assert_eq!((run(owner)?, mode()?), (done.clone(), 0o750));
+        }
+        for (owner, other) in [("502", 0o700), ("0", 0o755), ("0", 0o750), ("501", 0o770)] {
+            set(other)?;
+            assert!(!run(owner)?.0, "{owner} {other:o}");
+            assert_eq!(mode()?, other);
+        }
+        set(0o700)?;
+        fs::write(places.join("file"), "")?;
+        assert!(!run("0")?.0 && !run("501")?.0);
+        fs::remove_file(places.join("file"))?;
+        fs::remove_dir(&places)?;
+        let target = temp.path().join("target");
+        fs::DirBuilder::new().mode(0o700).create(&target)?;
+        std::os::unix::fs::symlink(&target, &places)?;
+        assert!(!run("0")?.0);
         Ok(())
     }
 }
