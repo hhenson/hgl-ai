@@ -808,6 +808,9 @@ async fn during_dispatch(concerns: bool) -> Result<()> {
         assert!(stated(&hub, LANDED).is_empty());
     } else {
         assert_ne!(fleet.on(MAIN).await?, s.main);
+        // At the first attempt.
+        let missed = |w: &Value| w["attempt"]["state"] == "Missed";
+        assert!(!hub.writes().iter().any(|w| missed(&w.value)));
         assert_eq!(
             hub.sent_calls().iter().filter(|(k, _)| k == LANDED).count(),
             1
