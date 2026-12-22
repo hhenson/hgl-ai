@@ -575,7 +575,7 @@ impl Worker {
     async fn submit(&self, h: &dyn Hub, r: Value) -> Result<Reply> {
         // Startup recovery and committed replacements have their own
         // retry loops. A delivery must reconcile a lost reply in place.
-        let delivery = r["replaces"].is_null();
+        let delivery = !plan::is_replacement(&r);
         self.queue(h, r, delivery).await
     }
 
@@ -607,7 +607,7 @@ impl Worker {
             }
         };
         ensure!(
-            !self.intake.lock().await.contains(id) || r["replaces"].is_string(),
+            !self.intake.lock().await.contains(id) || plan::is_replacement(&r),
             "replacement id reserved"
         );
         let queued = match h.doc_create(&key(id), r.clone()).await {
@@ -1011,6 +1011,9 @@ impl Worker {
         match ov.way.as_str() {
             "end" => {
                 let ended = retry_unreachable(h.as_ref(), id, || self.end(h.as_ref(), id)).await?;
+                // One that was applied left the run without a result, so
+                // its redelivery never comes here with one.
+                ensure!(!judged(&ended.value), "run already has a result");
                 change.revision = Some(ended.revision.0);
                 change.after = Some(ended.value)
             }

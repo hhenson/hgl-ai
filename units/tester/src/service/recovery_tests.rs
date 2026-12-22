@@ -144,11 +144,8 @@ async fn check_ended(p: &Player, h: &dyn Hub, id: &str, root: &Path) {
         r["tester_owned"] != true
     );
     let messages: Vec<_> = p.hub.stored().iter().map(|m| m.decode().unwrap()).collect();
-    assert_eq!(messages.len(), 2, "{messages:?}");
-    assert_eq!(messages[0].env.kind, "evt.tester.run");
-    assert_eq!(messages[0].body["event"], "ended");
-    assert_eq!(messages[0].body["passed"], false);
-    assert_eq!(messages[1].env.kind, "evt.tester.not_run");
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].env.kind, "evt.tester.not_run");
 }
 
 #[tokio::test]
@@ -317,6 +314,25 @@ async fn restart_releases_claim_when_owner_died_publishing_index() {
         if legacy {
             std::fs::write(&index, []).unwrap();
         }
+        worker(root.path()).start(h.clone()).await.unwrap();
+        check_ended(&p, h.as_ref(), id, root.path()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_started_run_that_did_not_run_ends_once_across_recovery() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let (run, _) = running(&p, h.as_ref(), false).await;
+    let id = field(&run, "id").unwrap();
+    let w = worker(root.path());
+    p.hub.cut("evt.tester.not_run", 0);
+    let ended = Err(anyhow::anyhow!("ended"));
+    assert!(w.finish(h.as_ref(), id, &ended).await.is_err());
+    assert!(p.hub.stored().is_empty());
+    for _ in 0..2 {
         worker(root.path()).start(h.clone()).await.unwrap();
         check_ended(&p, h.as_ref(), id, root.path()).await;
     }
@@ -623,4 +639,59 @@ async fn closure_converges_with_publication_and_answers_logs_from_its_tombstone(
     assert_eq!(saved["sent_end"], "rival");
     assert_eq!(saved["status"], "pass");
     assert_eq!(w.request(h.as_ref(), &log).await.unwrap(), reply);
+}
+
+#[tokio::test]
+async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let (own, summary) = running(&p, h.as_ref(), false).await;
+    let mut runs = vec![(own.clone(), true)];
+    for (n, purpose, about) in [
+        (1, "gate", json!({"repo":"demo","pr":12})),
+        (2, "artifact", json!({"repo":"demo","issue":12,"pr":34})),
+        (3, "release", json!({"repo":"demo","issue":12})),
+        (4, "nightly", json!({"repo":"demo","issue":12})),
+    ] {
+        let mut run = own.clone();
+        run["id"] = format!("20261218-111111-00000{n}").into();
+        run["purpose"] = purpose.into();
+        run["about"] = about;
+        // None of these has an asker who waits for a note.
+        run.as_object_mut().unwrap().remove("notify");
+        run["asked"] = json!({"event":{"kind":"evt.builder.built","purpose":purpose}});
+        h.doc_create(&key(field(&run, "id").unwrap()), run.clone())
+            .await
+            .unwrap();
+        runs.push((run, false));
+    }
+    let mut dirs = Vec::new();
+    for (run, _) in &runs {
+        let mut summary = summary.clone();
+        summary.id = field(run, "id").unwrap().into();
+        dirs.push(w.lane.take(run).unwrap());
+        w.finish(h.as_ref(), &summary.id.clone(), &Ok(summary))
+            .await
+            .unwrap();
+    }
+    w.handle(h.as_ref(), &closure(&p)).await.unwrap();
+    for ((run, bound), dir) in runs.iter().zip(dirs) {
+        let id = field(run, "id").unwrap();
+        let saved = get(h.as_ref(), id).await.unwrap().value;
+        assert_eq!(saved["status"], "pass");
+        assert_eq!(saved["gone"] == true, *bound, "{saved}");
+        assert_eq!(dir.exists(), !bound, "{saved}");
+        let ended: Vec<_> = p
+            .hub
+            .stored()
+            .iter()
+            .map(|m| m.decode().unwrap())
+            .filter(|m| m.env.kind == "evt.tester.run" && m.body["run"] == id)
+            .collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].body["task"].is_object(), *bound, "{saved}");
+    }
 }

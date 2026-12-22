@@ -3,6 +3,10 @@
 //!
 //! It holds no message type but the envelope, the override and a message set aside.
 
+// `testing/data.rs` is of this crate's tests and of the test programs.
+#[cfg(test)]
+extern crate self as hgl_ai_kit;
+
 pub mod adaptor;
 pub mod clock;
 pub mod command;

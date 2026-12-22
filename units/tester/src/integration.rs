@@ -230,11 +230,13 @@ echo "test $1 ... ok"
     assert_eq!(events(&p, "evt.tester.verdict").len(), 3);
     assert_eq!(events(&p, "note.test").len(), 1);
     let runs = events(&p, "evt.tester.run");
-    assert_eq!(runs.len(), 10);
-    assert_eq!(runs[9].body["run"], runs[8].body["run"]);
-    assert_eq!(runs[9].body["event"], "ended");
-    assert_eq!(runs[9].body["passed"], false);
-    assert_eq!(runs[9].body["counts"]["passed"], 0);
+    // Four runs started and ended. The fifth started and was not run.
+    assert_eq!(runs.len(), 9);
+    assert_eq!(runs[8].body["event"], "started");
+    assert_eq!(
+        runs[8].body["run"],
+        events(&p, "evt.tester.not_run")[0].body["id"]
+    );
     let mut again = fixture(&p, "req.tester.again.v1", "deploy.json");
     again["body"]["id"] = events(&p, "evt.tester.not_run")[0].body["id"].clone();
     assert_eq!(

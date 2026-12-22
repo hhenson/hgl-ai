@@ -51,6 +51,7 @@ pub fn summary(job: &BuildJob, host: &str, status: BuildStatus, wall_ms: u64) ->
         head: Some(job.head.clone()),
         base: job.base.clone(),
         base_sha: None,
+        base_tree: None,
         dirty: false,
         host: host.into(),
         platform: Platform::Linux,
