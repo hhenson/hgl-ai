@@ -6120,3 +6120,56 @@ async fn a_verdict_retires_its_seats_wait_however_the_seat_is_named() {
         }
     }
 }
+
+fn stamped(mut v: Value, parts: Value) -> Value {
+    v["env"].as_object_mut().unwrap().remove("seat");
+    v["env"]["role"] = json!("implementor");
+    v["env"]["seat_parts"] = parts;
+    v
+}
+
+#[tokio::test]
+async fn stamped_seat_parts_name_the_task_and_must_agree_with_it() {
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let topic = json!({"kind":"topic","name":"architect","repo":"demo","issue":12});
+    for parts in [worker, topic] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut blocked = stamped(example("evt.roles.blocked.v1", "blocked"), parts);
+        for about in [
+            json!({"repo":"demo","issue":13}),
+            json!({"repo":"other","issue":12}),
+            json!({"repo":"other"}),
+        ] {
+            blocked["env"]["about"] = about;
+            assert_eq!(
+                p.handle(&c, &msg(blocked.clone(), 1)).await,
+                Handled::Refused("invalid event".into())
+            );
+        }
+        assert!(picture(&c).await.is_empty());
+        for (about, seq) in [(json!({}), 1), (json!({"repo":"demo","issue":12}), 2)] {
+            blocked["env"]["about"] = about;
+            apply(&p, &c, blocked.clone(), seq).await;
+            let task = get(&c, "task.demo.12").await;
+            assert_eq!(task["state"]["for"], "owner");
+            assert_eq!(task["folded"]["place"], seq);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stamped_seat_must_be_the_seat_that_admits_the_note() {
+    let turn = example("evt.bridge.turn.v2", "started");
+    let seat = turn["body"]["seat"].clone();
+    let mut other = seat.clone();
+    other["role"] = json!("review");
+    let (_, c) = context();
+    let p = Projector::default();
+    assert!(matches!(
+        p.handle(&c, &msg(stamped(turn.clone(), other), 1)).await,
+        Handled::Refused(_)
+    ));
+    apply(&p, &c, stamped(turn, seat), 1).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+}

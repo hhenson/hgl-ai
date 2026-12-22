@@ -137,6 +137,11 @@ impl<'a> Event<'a> {
             &Value::Null
         }
     }
+    // The worker or topic that the bridge stamped on a role's message, in
+    // place of the legacy seat name.
+    fn seat_parts(&self) -> Option<Value> {
+        self.msg.env.seat_parts.as_ref().map(|parts| json!(parts))
+    }
     // req.builder.run.v2 uses issue for a gate's PR, and for a role's
     // task otherwise. The builder copies it to either result summary.
     fn gate_pr(&self) -> Option<u64> {
@@ -172,6 +177,7 @@ impl<'a> Event<'a> {
                     .then(|| Task::read(self.b))
                     .flatten(),
             )
+            .chain(self.seat_parts().as_ref().and_then(Task::read))
     }
     fn task(&self) -> Option<Task> {
         self.tasks().next()
@@ -513,6 +519,8 @@ impl Recipient {
             let seat = &e.b["seat"];
             if (to.is_object() && note_address(to) != note_address(seat))
                 || (to.is_string() && legacy.is_some_and(|s| to != s))
+                || e.seat_parts()
+                    .is_some_and(|parts| fleet::address(&parts) != fleet::address(seat))
             {
                 return None;
             }
