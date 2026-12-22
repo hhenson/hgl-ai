@@ -51,6 +51,15 @@ fn fixtures(player: &mut Player) {
     ready["issue"] = event["body"]["number"].clone();
     let mut rules = example("rules/doc.rules.v2.examples/ok/v3-accounts-mix-and-holds.json");
     rules["mix"][0]["class"] = json!("complex");
+    for (i, offer) in rules["mix"][0]["models"]
+        .clone()
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        rules["models"][offer["model"].as_str().unwrap()] = json!({"family":format!("family-{i}")});
+    }
     let mut f = Fixtures::new()
         .doc("doc.state.task.v1", "ready", ready)
         .doc("doc.rules.v2", "rules", rules.clone())
@@ -104,16 +113,11 @@ impl Notes for Inbox {
 }
 
 fn dispatch() -> Dispatch {
-    let rules = example("rules/doc.rules.v2.examples/ok/v3-accounts-mix-and-holds.json");
-    let families = rules["mix"][0]["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (m["model"].as_str().unwrap().into(), format!("family-{i}")))
-        .collect();
     Dispatch {
-        families,
+        landing: serde_json::from_value(example(
+            "lander/file.lander.landing.v1.examples/ok/tiers-and-bar.json",
+        ))
+        .unwrap(),
         bind_seconds: 30,
         notes: Arc::new(Inbox(false)),
     }
@@ -299,10 +303,13 @@ async fn timeline_part(p: &Player, events: &[&Message], part: usize, parts: usiz
 #[tokio::test]
 async fn no_independent_final_review_parks_the_task_and_names_the_reason() {
     let (mut p, unit, ctx, m) = setup().await;
-    let mut d = dispatch();
-    for family in d.families.values_mut() {
-        *family = "only".into();
-    }
+    let d = dispatch();
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        for row in r["models"].as_object_mut().unwrap().values_mut() {
+            row["family"] = json!("only");
+        }
+    })
+    .await;
     assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
     let stored = p.hub.stored();
     assert_eq!(stored.len(), 1);
@@ -1674,4 +1681,66 @@ async fn replay_after_a_task_switch_cannot_reserve_an_ended_ask() {
         }
         assert!(answering.findings().is_empty());
     }
+}
+
+#[path = "contracts/review.rs"]
+mod review;
+
+#[test]
+fn landing_settings_contract() {
+    contract::files(&contracts(), &manifest(), |_, value| {
+        serde_json::from_value::<hgl_ai_coordinator::LandingSettings>(value.clone())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .assert_clean();
+}
+
+#[tokio::test]
+async fn retained_closed_and_landed_pulls_take_no_slot_and_an_open_pull_takes_one() {
+    let (p, unit, ctx, mut m) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    for key in ctx.hub.doc_keys("doc.state.pr.").await.unwrap() {
+        revise(&p, "state", &key, |r| r["repo"] = json!("other")).await;
+    }
+    for (number, mark) in [
+        (40, "closed"),
+        (41, "landed"),
+        (42, "open"),
+        (42, "open-again"),
+    ] {
+        let mut pr = example("state/doc.state.pr.v1.examples/ok/with-task.json");
+        pr["number"] = json!(number);
+        match mark {
+            "closed" => pr["closed"] = json!(true),
+            "landed" => pr["landed"] = json!({"seq":1}),
+            _ => (),
+        }
+        p.connect("state")
+            .doc_create(&format!("doc.state.pr.{mark}"), pr)
+            .await
+            .unwrap();
+    }
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["fleet"] = json!({"open_prs":{"hgl-ai":1}})
+    })
+    .await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(
+        p.hub.stored()[0].decode().unwrap().body["reason"],
+        "cap reached: hgl-ai 1 of 1"
+    );
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["fleet"]["open_prs"]["hgl-ai"] = json!(2)
+    })
+    .await;
+    m.place.seq += 1;
+    m.env.id.push('x');
+    fold(&p, &m).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(
+        p.hub.stored().last().unwrap().decode().unwrap().env.kind,
+        "note.assign"
+    );
+    assert!(answering.findings().is_empty());
 }

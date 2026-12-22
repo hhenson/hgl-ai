@@ -131,6 +131,13 @@ impl Ingress {
                 match self.read(hub, repo, number, None).await {
                     Ok(()) => (),
                     Err(StatusCode::LOCKED) => deferred.push((repo, number)),
+                    // A provider read (including ref activity for a moved
+                    // PR) can fail independently of the open list. Retry
+                    // that item from scratch after the workers start.
+                    Err(StatusCode::BAD_GATEWAY) => {
+                        tracing::warn!(repo=%repo.repo, number, "deferring forge snapshot");
+                        deferred.push((repo, number));
+                    }
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit")
                     }
@@ -142,7 +149,7 @@ impl Ingress {
     }
 
     // Only the identity is deferred. The startup snapshot can itself
-    // be stale by the time the kit has recovered the prior unskip.
+    // be stale by the time a prior unskip or provider read recovers.
     pub(super) async fn refresh(&self, repo: &ForgejoForge, number: u64) {
         let hub = self.hub.as_ref();
         let key = record::key(&repo.repo, number);
@@ -212,12 +219,13 @@ impl Ingress {
             Some((before, row)) if before == revision().await? => row,
             _ => fetch().await?,
         };
-        let (facts, payload) = self.snapshot(repo, number, issue).await?;
+        let (facts, payload) = self.snapshot(hub, repo, number, issue).await?;
         record::publish(hub, repo, facts, &payload, request).await
     }
 
     async fn snapshot(
         &self,
+        hub: &dyn Hub,
         repo: &ForgejoForge,
         number: u64,
         issue: Value,
@@ -229,9 +237,7 @@ impl Ingress {
         let pull = issue["pull_request"].is_object();
         let (item, kind) = if pull {
             (
-                repo.pr_value(&repo.repo, number, MAX_JSON)
-                    .await
-                    .map_err(|_| fail)?,
+                self.live_pull(hub, repo, number).await?,
                 Delivery::PullRequest,
             )
         } else {
@@ -277,7 +283,7 @@ impl Ingress {
         mut facts: Vec<Event>,
     ) -> std::result::Result<Vec<Event>, StatusCode> {
         let normalize = |delivery: Delivery| {
-            delivery.normalize(repo, &self.main_branch, &self.review_bot, payload)
+            delivery.normalize(repo, &self.main_branch, &self.review_bot, payload, None)
         };
         let observed = normalize(kind).await?;
         facts.extend(observed.events);
@@ -293,16 +299,66 @@ impl Ingress {
                 facts.extend(normalize(label).await?.events);
             }
         }
-        super::threads::observe(
-            repo,
-            kind,
-            payload,
-            &self.review_bot,
-            &observed.reviews,
-            &mut facts,
-        )
-        .await?;
+        super::threads::observe(self, repo, kind, payload, &observed.reviews, &mut facts).await?;
         Ok(facts)
+    }
+
+    // All callers hold the PR lock. Save the live head before timeline,
+    // label or thread lookups can fail, and never use a signed payload's
+    // historical head as the live observation.
+    pub(super) async fn live_pull(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+    ) -> std::result::Result<Value, StatusCode> {
+        Ok(self.tracked_pull(hub, repo, number).await?.0)
+    }
+
+    async fn tracked_pull(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+    ) -> std::result::Result<(Value, Option<String>), StatusCode> {
+        record::resume(hub, &record::key(&repo.repo, number)).await?;
+        let item = repo
+            .pr_value(&repo.repo, number, MAX_JSON)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if item["number"] == number
+            && item["state"] == "open"
+            && let Some(head) = crate::sha_at(&item, "/head/sha")
+        {
+            let assignment = self.ready.iter().find(|row| row.tracks(repo, &item));
+            // A scan or webhook can see the same lagging PR index as
+            // Ready. Keep the exact tip and retry the entire snapshot
+            // before exposing a head or a thread count for the old tip.
+            if let Some(row) = assignment {
+                row.recover_claim(hub, repo, number, &item).await?;
+                let tip = row
+                    .branch_tip(repo)
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                if head != tip {
+                    let branch = record::Observation::Branch {
+                        head: &tip,
+                        verified_open: true,
+                    };
+                    record::observe_cursor(hub, repo, number, branch).await?;
+                    record::observe_cursor(hub, repo, number, record::Observation::Index(&item))
+                        .await?;
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+            }
+            let observation = record::Observation::Snapshot {
+                pull: &item,
+                assigned: assignment.is_some(),
+            };
+            let (_, progress) = record::observe_cursor(hub, repo, number, observation).await?;
+            return Ok((item, progress.empty_opening));
+        }
+        Ok((item, None))
     }
 }
 
@@ -340,13 +396,17 @@ impl Delivery {
             }
             _ => return Ok((self, payload, vec![])),
         };
-        let item = if pull {
-            repo.pr_value(&repo.repo, number, MAX_JSON).await
+        let (item, empty_opening) = if pull {
+            ingress
+                .tracked_pull(ingress.hub.as_ref(), repo, number)
+                .await?
         } else {
-            repo.get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
+            let issue = repo
+                .get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
                 .await
-        }
-        .map_err(|_| fail)?;
+                .map_err(|_| fail)?;
+            (issue, None)
+        };
         if item["number"] != number || (!pull && item["pull_request"].is_object()) {
             return Err(fail);
         }
@@ -365,10 +425,29 @@ impl Delivery {
                     .is_some_and(|s| s.eq_ignore_ascii_case(&full))
             };
             if local(&payload[key]) && local(&item) {
+                let empty_opening = if item["state"] == "closed" {
+                    let hub = ingress.hub.as_ref();
+                    let saved = record::saved_opening(hub, repo, number).await?;
+                    if saved.is_none()
+                        && let Some(row) = ingress.ready.iter().find(|row| row.tracks(repo, &item))
+                    {
+                        row.recover_claim(hub, repo, number, &item).await?
+                    } else {
+                        saved
+                    }
+                } else {
+                    empty_opening
+                };
                 // Bound the timeline proof by the signed revision even if
                 // the current read has already advanced or closed.
                 pushes = self
-                    .normalize(repo, &ingress.main_branch, &ingress.review_bot, &payload)
+                    .normalize(
+                        repo,
+                        &ingress.main_branch,
+                        &ingress.review_bot,
+                        &payload,
+                        empty_opening.as_deref(),
+                    )
                     .await?
                     .events;
             }

@@ -93,14 +93,101 @@ either a commit or deferral, send a fresh Ready.
 The adaptor retries transient lookup failures and reports unreadable
 documents to the kit. Publication retries release the PR
 lock during backoff so other deliveries for that PR can receive HTTP 423.
-For each open item blocked during startup, the adaptor watches for the
-completion receipt and reads the current state again before publishing
-any changes.
+During startup, an unfinished unskip or a provider read failure for an
+individual open item defers that item while the workers start. The
+adaptor waits for any required completion receipt and rereads current
+state before publishing changes. An unavailable activity feed still
+blocks Ready for the affected PR.
 
 A fresh PR snapshot carries the issue, PR and head together, with
-`files` and `whole`. A prior webhook stays in the stream. The snapshot
-uses the same ordered batch and recovery as an explicit read. Only
-this verified snapshot supplies the association.
+`files` and `whole`. A prior webhook stays in the stream. Ready publishes
+an opening for a new PR or a supplement at the same head. A head move
+requires a synchronized event with the latest verified timeline push ID.
+Ready and signed webhooks share the push receipt. A return to an older
+head needs a new push ID. If the timeline lags the live PR, Ready retries.
+Before any Ready publication, including a same-head supplement, the
+adaptor matches the timeline to the branch updates in the repository
+activity feed since PR creation. An opening may have no push row.
+While a PR is closed, branch updates appear only in the activity feed.
+An ordered close and reopen can account for those updates before the
+next push row. They count as visits and cannot supply a push ID.
+The adaptor matches the close and reopen timeline comment IDs to
+the PR's status actions in the activity feed. The reopen action orders
+branch visits even when the delivery arrives after further pushes.
+A failed history read leaves the closure available for retry.
+Without matching actions, Ready keeps the earliest possible placement
+of a published push and defers if the feed runs ahead of the timeline.
+Push rows within each open period must match consecutive ref updates.
+The last period ends at the live tip. A force push checks both endpoints,
+and an empty range still takes one update. A verified push keeps its
+activity position across retries and restarts.
+Missing or inconsistent history defers publication. The pending batch
+saves both the timeline position and the branch update count.
+
+Both histories can lag the live branch. Tracking starts on the assigned
+branch even if a scan or hook published the opening before the first
+binding. Until the PR is verified, Ready saves exact task branch tips
+on the create claim before listing PRs, even if the create reply supplied
+a number. A create response with identical head and base establishes
+an empty opening. Forgejo can record the corresponding branch action
+after creation without an opening timeline row. The adaptor checks
+that the first action connects the preceding tip to that exact head
+before excluding it from the post-opening updates.
+
+For a lost reply or another changed head, the adaptor uses branch
+activity immediately before creation to identify the opening. A
+different reported tip still counts as an observation. Once the
+repository, branch, writer and marker match, Ready, scans and hooks
+can replay those tips under the PR lock. Each cursor
+update saves the replay position too. Before the first publication the
+cursor holds observations only. A scan that publishes the first opening
+keeps any unverified moves pending.
+Ready checks the branch again before comparison and on the final
+check, including a tip that supersedes the request.
+
+For assigned branches, scans and webhooks also check the exact ref.
+A PR snapshot that disagrees with the ref waits for retry. A known head
+can explain a lagging index, but a newer PR revision at that same head
+can indicate a return. The adaptor saves the latest disagreeing revision
+across restarts. A revision at the prior head before the first verified
+push can reflect an edit. When the revision and push share a second,
+an earlier title row cannot identify which visit the snapshot saw.
+The tied push stays ineligible. A verified push to a distinct head in
+a later second can resolve the tie when the timeline orders the title
+edit before the push. Otherwise the histories must show the return.
+
+For an older cursor, the adaptor recovers the published head
+from its opening event or a matching snapshot digest and stores it
+with the first observation. An expired event with a different digest
+still requires a verified push. The adaptor checks the digest before
+comparison can fail. The original opening in the activity feed cannot
+identify the head of a later expired cursor.
+
+A published head change raises the minimum update count by at least one
+and records any moves missing from the timeline. Only updates through
+the observed head count toward its position. A later update in the feed
+belongs to a subsequent head. If consecutive live changes outrun both
+histories, Ready waits for a signed synchronization. Its timeline ID
+must be the latest across all authors, and both histories must cover
+the observed visits in order before Ready supplies the comparison.
+
+The adaptor saves the first live move before checking the histories
+or normalizing a signed hook. If the read fails, a retry can still
+verify the same head. A subsequent change must account for that first
+move and its preceding head, even after restart. Forgejo exposes the
+live SHA without a push ID. A delayed hook and both histories can agree
+on an earlier visit to that SHA. During a gap, a return to the preceding
+head or any repeated head stays deferred even if the feeds catch up.
+To resume, push a distinct commit. Both histories must cover the pending
+moves in order and show exactly one update to that head since the saved
+timeline position. When `needs_sync` is set, the adaptor must also
+process that commit's signed `pull_request` synchronization webhook.
+Redeliver it if necessary. Ready for that commit remains deferred until
+the sync succeeds, even with both histories complete. Send or retry
+Ready to supply the comparison. The verified sync survives restart
+and later pushes can revisit earlier SHAs normally.
+The snapshot uses the same ordered batch and recovery as an explicit read.
+Only this verified snapshot supplies the association.
 
 ## Webhooks
 
@@ -111,13 +198,19 @@ on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.
 Comment edits supersede creation and a delete receipt
 prevents resurrection. A same-repository sync records proved pushes at
-the signed revision followed by the current PR if it differs. If a close
-or merge is already on the stream, a late push goes only in its durable
-`doc.forge.seen.*` receipt, with the timeline ID and original head.
-Publishing a v1 sync there would move the head after closure. For an
+the signed revision followed by the current PR if it differs. If a later
+push, close or merge is already on the stream, the late push goes only in
+its durable `doc.forge.seen.*` receipt, with the timeline ID and original
+head. The same applies to a hook for a different head when a bound cursor
+matches the live head or has an unconfirmed live move. Publishing that
+push could restore an obsolete head and count a move twice. For an
 unmerged PR, the close timeline ID distinguishes closures that share a
 `closed_at` timestamp. The adaptor reads `refs/pull/N/head` on first
 observation of a closed PR and reuses the recorded head for that closure.
+Closing preserves both pending observations and the closing head.
+If the PR closed before its first open read, a late sync can recover
+the empty opening from the saved create response after checking the PR
+number, repository, branches, writer and task marker.
 Missing or conflicting ref or timeline evidence fails the read for retry.
 A fork sync uses only the base repository's current PR. A merge outside
 `main_branch` records an ordinary closure.

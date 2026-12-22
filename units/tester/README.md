@@ -3,6 +3,9 @@
 Runs the packed programs of a passing unit build. A release run reads
 the whole platform recipe in `artifacts/pack/tests.toml`. Nightly ticks
 select the night-only suites on the newest artifact of each unit.
+Before queuing any run, the tester saves the tick's selections and run
+IDs in a private hub document. Redelivery uses that plan even if newer
+artifacts have arrived.
 Named runs can repeat a test. Only release runs produce verdicts.
 
 Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
@@ -19,7 +22,12 @@ The shared run path uses the landed #2406 port of v2
 | build command | cli and render |
 
 The kit owns delivery. The hub run document holds the frozen ask and
-result. The admission document points at the run that did the work.
+result. During `unskip`, the handler queues the run through the kit's
+fenced hub. After a create conflict or lost acknowledgement, event intake
+retries transient reads on the hub clock and checks the saved ask.
+The worker claims the run by ID on its own connection. Restart
+or redelivery picks up a queued run if the handoff was interrupted.
+The admission document points at the run that did the work.
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock
@@ -36,9 +44,31 @@ same `--thread THREAD` if supplied. For a request file, retry with
 `test override --request FILE --id ID` using the unchanged file.
 Run `test override` alone to list the available ways offline.
 
-The first `again` delivery binds the request ID, fixed envelope and body
-to one retry ID in a private hub document. Renewing the timestamp, deadline
-or reply inbox returns that same run.
+For `run`, `again` and `log`, the request deadline stops both in-flight
+reads and retries, including reads after a definite binding conflict.
+Before queuing work, `run` and `again` save the submission with the request
+ID in a private hub document. After a lost acknowledgement, an empty
+read can race a delayed write. At expiry the tester tries to write an
+expiry marker under the same condition. If the submission won, the
+tester finishes it. If the marker won, it blocks the delayed write and
+a renewed request can replace the marker by revision.
+
+Before a binding write the tester indexes the key, host and expected
+revision in a private document. The index alone cannot start work.
+Startup discovery and retries share a limit of 16 concurrent binding
+reads. An intent can outlive its writer even if no binding was sent.
+The worker rechecks unresolved keys on the hub clock, backing off from
+one second to one minute until a write arrives or the worker stops.
+These reads need no JetStream pull consumers. Listing either fixed
+binding prefix does need a consumer, so the worker retries the listing
+on the hub clock if capacity runs out. Invalid binding contents are
+reported once per scan.
+
+While a run create awaits acknowledgement, the tester reads the row to
+answer renewals and reject collisions. For an absent row, point reads
+continue on the hub clock while a watch opens and waits. The tester
+also rechecks the row when setup finishes, even on denial. A visible
+row or the writer releasing its permit ends the wait.
 
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending

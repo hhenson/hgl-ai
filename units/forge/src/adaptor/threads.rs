@@ -231,10 +231,10 @@ async fn read(
 }
 
 pub(super) async fn observe(
+    ingress: &super::Ingress,
     repo: &ForgejoForge,
     kind: Delivery,
     payload: &Value,
-    configured: &str,
     evidence: &review::Evidence,
     facts: &mut Vec<Event>,
 ) -> std::result::Result<(), StatusCode> {
@@ -244,10 +244,7 @@ pub(super) async fn observe(
     let pull = match kind {
         Delivery::PullRequest | Delivery::PullLabel => &payload["pull_request"],
         Delivery::Review(_) | Delivery::Threads | Delivery::Comment { pull: true } => {
-            current = repo
-                .pr_value(&repo.repo, pr, MAX_JSON)
-                .await
-                .map_err(|_| upstream)?;
+            current = ingress.live_pull(ingress.hub.as_ref(), repo, pr).await?;
             if current["number"] != pr {
                 return Err(upstream);
             }
@@ -273,7 +270,7 @@ pub(super) async fn observe(
     let edit = (matches!(kind, Delivery::Threads | Delivery::Comment { pull: true })
         && payload["action"] == "edited")
         .then_some(&payload["comment"]);
-    let counts = read(repo, pr, configured, edit)
+    let counts = read(repo, pr, &ingress.review_bot, edit)
         .await
         .ok()
         .filter(|c| c.confirms(kind, payload, evidence));
@@ -284,7 +281,14 @@ pub(super) async fn observe(
             .map(|(c, h)| c.at(h));
         match &mut event.forge {
             ForgeFact::Review { blocking, .. } => *blocking = count,
-            ForgeFact::PullRequestSynchronized { .. } => event.push_blocking = count,
+            ForgeFact::PullRequestSynchronized { .. } => {
+                event.push_blocking = count;
+                // A Ready push is itself the live snapshot. Publication
+                // pairs it with this count, with no second head to refresh.
+                if event.binding.is_some() {
+                    return Ok(());
+                }
+            }
             _ => (),
         }
     }

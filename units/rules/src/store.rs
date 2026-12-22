@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const JOURNAL: &str = "doc.rules.journal";
+const RECOVERY_REASON: &str = "recover missing rules";
 pub enum Input<'a> {
     Initialize,
     Request(&'a Message),
@@ -28,6 +29,10 @@ struct Plan {
     document: Value,
     event: Value,
     fingerprint: String,
+    // Only the rules writer sets this, after authorization and validation.
+    // Older plans carry no authenticated evidence of who changed review.
+    #[serde(default)]
+    review_checked: bool,
 }
 
 pub async fn cas(
@@ -58,18 +63,81 @@ async fn once(h: &dyn Hub, key: &str, value: Value) -> Result<bool> {
     }
     Ok(true)
 }
+// A bucket write can be visible before finish archives it. Never restore a
+// review policy from that write alone, or from a different revision's event.
+fn check_archive(n: u64, document: &Value, archive: Option<&Doc>) -> Result<()> {
+    if document.get("review").is_some() {
+        let kept = &archive.context("missing review history")?.value;
+        let event = &kept["event"];
+        ensure!(
+            kept["review_checked"] == true
+                && event["revision"] == n
+                && schema::accepts("evt.rules.changed.v1", event),
+            "invalid review history"
+        );
+        // The contract permits older events without by or line. This
+        // writer always supplies both, even for expiry and recovery.
+        edit::check_attribution(event)?;
+        let verb = kept["verb"].as_str().context("missing review verb")?;
+        let origin_matches = match (verb, event.get("request"), event.get("reverted_to")) {
+            ("set" | "unset", Some(_), None) | ("revert", Some(_), Some(_)) => true,
+            ("revert", None, Some(_)) => {
+                event["by"] == "rules" && event["reason"] == RECOVERY_REASON
+            }
+            ("ended", None, None) => event["by"] == "rules",
+            _ => false,
+        };
+        ensure!(
+            origin_matches && kept.get("request") == Some(&event["request"]),
+            "inconsistent review origin"
+        );
+        ensure!(
+            event["line"] == decision_line(event, verb, Revision(n)),
+            "inconsistent review decision line"
+        );
+    }
+    ensure!(
+        archive.is_none_or(|d| d.value["document"] == *document),
+        "revision differs from archive"
+    );
+    Ok(())
+}
+
+// The base writer stored exactly the document and event. Recognize that
+// shape only for repair of a settled head, never as proof for any reader.
+fn legacy_review(n: u64, document: &Value, archive: &Doc) -> bool {
+    let kept = &archive.value;
+    let event = &kept["event"];
+    document.get("review").is_some()
+        && kept.as_object().is_some_and(|fields| fields.len() == 2)
+        && kept["document"] == *document
+        && event["revision"] == n
+        && schema::accepts("evt.rules.changed.v1", event)
+        && edit::check_attribution(event).is_ok()
+        && event["line"].is_string()
+}
+
+// The public current read checks the independent archive even after the
+// notification ages out of EVT. Historical reads use the same comparison.
+pub async fn current(h: &dyn Hub) -> Result<Doc> {
+    let doc = h.doc_get(RULES).await?.context("rules not initialized")?;
+    if doc.value.get("review").is_some() {
+        let archive = h.doc_get(&revision_key(doc.revision.0)).await?;
+        check_archive(doc.revision.0, &doc.value, archive.as_ref())?;
+    }
+    Ok(doc)
+}
+
 pub async fn at(h: &dyn Hub, n: u64) -> Result<Value> {
     let archived = h.doc_get(&revision_key(n)).await?;
-    if let Some(doc) = h.doc_get_at(RULES, Revision(n)).await? {
-        ensure!(
-            archived.is_none_or(|d| d.value["document"] == doc.value),
-            "revision differs from archive"
-        );
-        return Ok(doc.value);
-    }
-    archived
-        .and_then(|d| d.value.get("document").cloned())
-        .context("unknown rules revision")
+    let document = h
+        .doc_get_at(RULES, Revision(n))
+        .await?
+        .map(|d| d.value)
+        .or_else(|| archived.as_ref()?.value.get("document").cloned())
+        .context("unknown rules revision")?;
+    check_archive(n, &document, archived.as_ref())?;
+    Ok(document)
 }
 pub async fn log(h: &dyn Hub) -> Result<Vec<Value>> {
     let mut revisions: Vec<_> = h
@@ -142,12 +210,15 @@ async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Revis
         schema::accepts("evt.rules.changed.v1", &event),
         "invalid change event"
     );
-    let new_archive = once(
-        h,
-        &revision_key(revision.0),
-        json!({"document":plan.document,"event":event}),
-    )
-    .await?;
+    let mut archive = json!({"document":plan.document,"event":event});
+    if plan.document.get("review").is_some() {
+        archive["review_checked"] = json!(plan.review_checked);
+        archive["verb"] = verb;
+        // Explicit null distinguishes automatic recovery or expiry from
+        // an edit whose request id was lost from the retained event.
+        archive["request"] = event["request"].clone();
+    }
+    let new_archive = once(h, &revision_key(revision.0), archive).await?;
     let id = format!("rules-rev-{revision}");
     // Only recovery after the archive write may need to scan the stream.
     if new_archive || h.fetch(&id).await?.is_none() {
@@ -217,12 +288,20 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         if let Some(j) = &journal
             && j.value.get("plan").is_some()
         {
-            finish(
-                h,
-                j.revision,
-                serde_json::from_value(j.value["plan"].clone())?,
-            )
-            .await?;
+            let plan: Plan = serde_json::from_value(j.value["plan"].clone())?;
+            if !plan.review_checked {
+                // A legacy plan may already have replaced RULES. Compare
+                // with its base, not today's bucket value or the claimed by.
+                ensure!(
+                    plan.document.get("review").is_none()
+                        && (plan.base.0 == 0 || at(h, plan.base.0).await?.get("review").is_none()),
+                    "pending review change lacks authorization evidence"
+                );
+            }
+            if plan.document.get("review").is_some() {
+                validate::typed(&plan.document)?;
+            }
+            finish(h, j.revision, plan).await?;
             continue;
         }
         if let Some(j) = &journal
@@ -246,14 +325,16 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             }
             bail!("rules changed outside the journal")
         }
-        if base.0 != 0
-            && journal.is_some()
-            && let Some(archive) = h.doc_get(&revision_key(base.0)).await?
-        {
-            ensure!(
-                archive.value["document"] == old,
-                "current rules differ from archive"
-            );
+        let mut legacy = false;
+        if base.0 != 0 && (journal.is_some() || old.get("review").is_some()) {
+            let archive = h.doc_get(&revision_key(base.0)).await?;
+            legacy = journal.is_some()
+                && archive
+                    .as_ref()
+                    .is_some_and(|a| legacy_review(base.0, &old, a));
+            if !legacy {
+                check_archive(base.0, &old, archive.as_ref())?;
+            }
         }
         let mut stamp = utc_stamp(h.clock().now());
         let (document, mut event) = match input {
@@ -282,7 +363,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                         .context("invalid archive")?
                         .keys()
                         .collect::<Vec<_>>();
-                    let event = json!({"verb":"revert","keys":keys,"by":"rules","reason":"recover missing rules","reverted_to":n});
+                    let event = json!({"verb":"revert","keys":keys,"by":"rules","reason":RECOVERY_REASON,"reverted_to":n});
                     (restored, event)
                 } else {
                     let initial: Value = serde_json::from_str(include_str!("defaults.json"))?;
@@ -302,6 +383,9 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 else {
                     return Ok(Reply::done());
                 };
+                // Only an actual expiry would carry unverified review into
+                // a new revision. A no-op tick must not stall later events.
+                ensure!(!legacy, "hold expiry needs owner repair of legacy review");
                 let id = ended.id;
                 let reason = format!("until {}", ended.until.as_ref().unwrap());
                 holds.remove(|h| h.id == id);
@@ -313,6 +397,10 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 )
             }
             Input::Request(m) => {
+                ensure!(
+                    !legacy || (edit::owner(m) && m.body["key"] == "review"),
+                    "owner must replace or remove unverified legacy review"
+                );
                 if let Some(saved) = h.doc_get(&receipt(&m.env.id)).await? {
                     ensure!(
                         saved.value["fingerprint"] == fingerprint,
@@ -334,8 +422,9 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 // unchanged even when the caller's snapshot is stale.
                 if let Some(expected) = m.body["if_revision"].as_u64()
                     && base.0 != expected
-                    && !(m.body.get("key").is_some()
-                        && plan.as_ref().is_ok_and(|(next, _)| next == &old))
+                    && (legacy
+                        || m.body.get("key").is_none()
+                        || !plan.as_ref().is_ok_and(|(next, _)| next == &old))
                 {
                     let result =
                         json!({"state":"stale","stale":{"expected":expected,"current":base}});
@@ -355,7 +444,8 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         } else {
             validate::document(h, &document, &old, &event).await?;
         }
-        if document == old && event.get("reverted_to").is_none() {
+        // Reaffirming identical legacy rows still needs a new checked revision.
+        if !legacy && document == old && event.get("reverted_to").is_none() {
             let result = json!({"state":"unchanged","revision":base});
             let id = event["request"].as_str().context("missing request id")?;
             if let Some(reply) =
@@ -371,6 +461,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             document,
             event,
             fingerprint: fingerprint.clone(),
+            review_checked: true,
         };
         let entry = json!({"plan":plan});
         ensure!(

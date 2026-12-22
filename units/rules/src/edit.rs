@@ -3,10 +3,12 @@
 use crate::{
     dispatch_hold::{Hold, Holds, KEY, MAX_HOLDS},
     schema,
+    screen::ScreenRule,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{Message, hub};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn line(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
@@ -19,16 +21,41 @@ pub fn check_reason(reason: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn authorize(m: &Message) -> Result<()> {
-    let b = &m.body;
+/// The owner channels: console, slack and the operator's command line.
+pub fn owner(m: &Message) -> bool {
+    matches!(m.env.sender.as_str(), "operator" | "console" | "slack")
+}
+
+/// Whole sections only an owner channel changes: runbook policy, control
+/// seats, role context, screen policy and review policy.
+const OWNER_SECTIONS: [&str; 5] = ["runbook", "seat", "context", "screen_rules", "review"];
+
+/// A request key the controller may not name at all.
+fn owner_key(key: &str) -> bool {
+    let section = key.split_once('.').map_or(key, |(s, _)| s);
+    OWNER_SECTIONS.contains(&section)
+        || ["fleet.bridge_hosts", "fleet.owner_only"]
+            .iter()
+            .any(|f| key == *f || key.strip_prefix(f).is_some_and(|r| r.starts_with('.')))
+}
+
+pub fn check_attribution(b: &Value) -> Result<()> {
     check_reason(b["reason"].as_str().unwrap_or_default())?;
     ensure!(line(b["by"].as_str().unwrap_or_default(), 64), "invalid by");
     if let Some(t) = b.get("thread") {
         ensure!(line(t.as_str().unwrap_or_default(), 128), "invalid thread")
     }
+    Ok(())
+}
+
+pub fn authorize(m: &Message) -> Result<()> {
+    let b = &m.body;
+    check_attribution(b)?;
     let key = b["key"].as_str().unwrap_or_default();
+    if owner(m) {
+        return Ok(());
+    }
     match m.env.sender.as_str() {
-        "operator" | "console" | "slack" => (),
         "deploy" => {
             let v = &b["value"];
             ensure!(
@@ -51,8 +78,8 @@ pub fn authorize(m: &Message) -> Result<()> {
                 ) =>
         {
             ensure!(
-                key != "seat" && !key.starts_with("fleet.bridge_hosts."),
-                "only the owner can set seat or fleet.bridge_hosts"
+                !owner_key(key),
+                "only the owner can set runbook, seat, context, screen_rules, review, fleet.bridge_hosts or fleet.owner_only"
             );
         }
         _ => bail!("sender may not change rules"),
@@ -184,15 +211,108 @@ fn write(doc: &mut Value, key: &str, value: &Value, deploy: bool) -> Result<()> 
     Ok(())
 }
 
-/// Whole-fleet replacements and reverts may carry owner fields through unchanged.
-pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
-    if m.env.sender.starts_with("bridge.") {
-        ensure!(
-            old.get("seat") == doc.get("seat")
-                && old["fleet"].get("bridge_hosts") == doc["fleet"].get("bridge_hosts"),
-            "only the owner can change seat or fleet.bridge_hosts"
-        );
+// Drop null members and empty maps at every depth: a reader sees no
+// difference. Array elements and empty lists are kept.
+fn prune(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), prune(v)))
+                .filter(|(_, v)| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(prune).collect()),
+        v => v.clone(),
     }
+}
+
+// Absent, null and empty are one effective value.
+fn effective(v: Option<&Value>) -> Value {
+    match v.map(prune) {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::Array(a)) if a.is_empty() => Value::Null,
+        Some(Value::Object(o)) if o.is_empty() => Value::Null,
+        Some(v) => v,
+    }
+}
+
+// A screen rule as its reader parses it, with its defaults filled in.
+fn screen_rules(v: Option<&Value>) -> Option<Value> {
+    let rules = v?.as_object()?;
+    Some(Value::Object(
+        rules
+            .iter()
+            .map(|(id, rule)| {
+                let typed = serde_json::from_value::<ScreenRule>(rule.clone())
+                    .ok()
+                    .and_then(|r| serde_json::to_value(r).ok());
+                (id.clone(), typed.unwrap_or_else(|| rule.clone()))
+            })
+            .collect(),
+    ))
+}
+
+/// The owner-only configuration as its readers see it: each owner section
+/// (screen rules typed, with their defaults), each account's placement (host, user and runtime), the bridge hosts with
+/// their seats as sets, and the owner-only actions with their default.
+fn owner_view(doc: &Value) -> Vec<(&'static str, Value)> {
+    let mut out: Vec<_> = OWNER_SECTIONS
+        .iter()
+        .map(|s| {
+            // An empty reviewer group is a valid named selector. Never prune it.
+            if *s == "review" {
+                return (*s, doc[*s].clone());
+            }
+            let typed = (*s == "screen_rules")
+                .then(|| screen_rules(doc.get(*s)))
+                .flatten();
+            (*s, effective(typed.as_ref().or(doc.get(*s))))
+        })
+        .collect();
+    let accounts = match doc.get("accounts").and_then(Value::as_object) {
+        Some(rows) => Value::Object(
+            rows.iter()
+                .map(|(name, row)| {
+                    let place = ["host", "user", "runtime"].map(|f| row.get(f).cloned());
+                    (name.clone(), json!(place))
+                })
+                .collect(),
+        ),
+        None => doc.get("accounts").cloned().unwrap_or_default(),
+    };
+    out.push(("accounts", effective(Some(&accounts))));
+    let fleet = doc.get("fleet");
+    let hosts = fleet.and_then(|f| f.get("bridge_hosts"));
+    let hosts = hosts
+        .cloned()
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, BTreeSet<String>>>(v).ok())
+        .map_or_else(|| hosts.cloned().unwrap_or_default(), |m| json!(m));
+    out.push(("fleet.bridge_hosts", effective(Some(&hosts))));
+    let actions = match fleet.and_then(|f| f.get("owner_only")) {
+        None | Some(Value::Null) => json!(crate::fleet::default_owner_only()),
+        Some(v) => v.clone(),
+    };
+    out.push(("fleet.owner_only", actions));
+    out
+}
+
+/// Field edits, whole-section replacements and reverts from any sender other
+/// than an owner channel must leave the effective owner configuration as it was.
+pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
+    if owner(m) {
+        return Ok(());
+    }
+    let changed: Vec<_> = owner_view(old)
+        .into_iter()
+        .zip(owner_view(doc))
+        .filter(|((_, a), (_, b))| a != b)
+        .map(|((name, _), _)| name)
+        .collect();
+    ensure!(
+        changed.is_empty(),
+        "only the owner can change {}",
+        changed.join(", ")
+    );
     Ok(())
 }
 

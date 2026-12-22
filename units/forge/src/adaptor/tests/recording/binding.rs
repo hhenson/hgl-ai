@@ -37,6 +37,15 @@ fn pull(number: u64, branch: &str) -> Value {
 
 struct Forge {
     pulls: Vec<Value>,
+    open_items: Value,
+    timeline: Value,
+    timeline_unavailable: bool,
+    status_actions: Vec<(usize, &'static str, u64)>,
+    opening: &'static str,
+    ref_updates: Vec<&'static str>,
+    activity_actor: u64,
+    activity_unavailable: bool,
+    pull_unavailable: bool,
     posts: usize,
     lose_reply: bool,
     delay_commit: bool,
@@ -62,6 +71,15 @@ impl Default for Forge {
     fn default() -> Self {
         Self {
             pulls: vec![pull(39, "another")],
+            open_items: json!([{"number":40}]),
+            timeline: json!([push(81, HEAD)]),
+            timeline_unavailable: false,
+            status_actions: vec![],
+            opening: HEAD,
+            ref_updates: vec![],
+            activity_actor: 8,
+            activity_unavailable: false,
+            pull_unavailable: false,
             posts: 0,
             lose_reply: false,
             delay_commit: false,
@@ -83,6 +101,47 @@ impl Default for Forge {
             actor: 7,
         }
     }
+}
+
+fn push(id: u64, head: &str) -> Value {
+    json!({"type":"pull_push","id":id,"user":{"id":8},"created_at":DATE,
+        "body":json!({"is_force_push":false,"commit_ids":[head]}).to_string()})
+}
+
+impl Forge {
+    fn first_push(&mut self) {
+        self.timeline = json!([push(81, HEAD), push(82, NEXT)]);
+        self.ref_updates = vec![NEXT];
+    }
+}
+
+fn activities(f: &Forge) -> Vec<Value> {
+    let actor = f.activity_actor;
+    let action = |id: usize, before: &str, after: &str| {
+        json!({"id":id, "op_type":"commit_repo","act_user_id":actor,"ref_name":format!("refs/heads/{BRANCH}"),
+            "content":json!({"CompareURL":format!("{REPO}/compare/{before}...{after}"),
+                "HeadCommit":{"Sha1":after}}).to_string()})
+    };
+    let mut feed = vec![
+        action(11, BASE, f.opening),
+        json!({"id":12, "op_type":"create_pull_request", "act_user_id":7,
+            "content":json!(["40","Task #12"]).to_string()}),
+    ];
+    let mut prior = f.opening;
+    for i in 0..=f.ref_updates.len() {
+        for &(at, op, comment) in &f.status_actions {
+            if at == i {
+                feed.push(json!({"id":11 + feed.len(), "op_type":op, "act_user_id":7,
+                    "content":"[\"40\",\"\"]", "comment_id":comment}));
+            }
+        }
+        if let Some(head) = f.ref_updates.get(i) {
+            feed.push(action(11 + feed.len(), prior, head));
+            prior = head;
+        }
+    }
+    feed.reverse();
+    feed
 }
 
 fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
@@ -112,6 +171,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 made[side]["repo"]["full_name"] = json!(format!("Owner/{name}"));
             }
             made["body"] = input["body"].clone();
+            made["title"] = input["title"].clone();
+            made["head"]["sha"] = json!(f.opening);
+            f.head = f.opening;
             f.posts += 1;
             if f.delay_commit {
                 f.in_flight = Some(made);
@@ -129,8 +191,27 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         assert_eq!(req.method, Method::Get);
         let value = match path {
             "issues/12" => f.issue.clone(),
-            "issues?state=open&limit=50" => json!([{"number":40}]),
+            "issues?state=open&limit=50" => f.open_items.clone(),
+            "issues/41" => issue(41),
             "issues/40" => json!({"number":40,"pull_request":{}}),
+            "issues/40/timeline?page=0" if f.timeline_unavailable => {
+                return Ok(Reply::new(503, ""));
+            }
+            "issues/40/timeline?page=0" => f.timeline.clone(),
+            "activities/feeds?page=1&limit=50" | "activities/feeds?page=2&limit=50" => {
+                if f.activity_unavailable {
+                    return Ok(Reply::new(503, ""));
+                }
+                let feed = activities(&f);
+                let (newer, older) = feed.split_at(feed.len() - 1);
+                let page = if path.contains("page=1") {
+                    newer
+                } else {
+                    older
+                };
+                return Ok(Reply::new(200, json!(page).to_string())
+                    .with_header("x-total-count", feed.len().to_string()));
+            }
             "pulls/40/reviews?limit=50" => json!([]),
             "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
                 return Ok(Reply::new(503, ""));
@@ -145,7 +226,11 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     .with_header("x-total-count", f.pulls.len().to_string()));
             }
             "pulls?state=all&limit=50" => json!(f.pulls),
+            "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
             "pulls/40" => f.pulls.iter().find(|p| p["number"] == 40).unwrap().clone(),
+            "git/refs/pull/40/head" => {
+                json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":head}}])
+            }
             "git/refs/heads/main" if f.task_refs.is_some() => json!([
                 {"ref":"refs/heads/main","object":{"type":"commit","sha":f.main}},
                 {"ref":"refs/heads/main-next","object":{"type":"commit","sha":NEXT}}
@@ -270,6 +355,7 @@ async fn first_ready_recovers_lost_create_after_early_webhook_and_restart() {
         );
     }
     let bound = &messages[4];
+    assert_eq!(bound.body["kind"], "pull-request-opened");
     assert_ne!(messages[1].env.id, bound.env.id);
     let about = bound.env.about.as_ref().unwrap();
     assert_eq!(
@@ -302,6 +388,11 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
     let service = start(&bus, &state);
     let old = ready_note(&service);
     assert_eq!(apply(&service, &old).await, Handled::Done);
+    let first = bus.stored()[1].decode().unwrap();
+    assert_eq!(first.body["kind"], "pull-request-opened");
+    assert_eq!(first.env.about.unwrap().issue, Some(12));
+    assert_eq!(first.body["files"], json!(["units/demo/src/lib.rs"]));
+    assert_eq!(first.body["whole"], true);
     let mut msg = ready_note(&service);
     msg.body = json!({"text":"older role without branch"});
     let about = msg.env.about.as_mut().unwrap();
@@ -311,11 +402,29 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
         let mut f = state.lock().unwrap();
         f.head = NEXT;
         f.pulls[1]["head"]["sha"] = json!(NEXT);
+        f.first_push();
+        f.path = "units/demo/src/new.rs";
     }
     let restarted = start(&bus, &state);
     assert_eq!(apply(&restarted, &msg).await, Handled::Done);
+    assert_eq!(apply(&restarted, &msg).await, Handled::Done);
     assert_eq!(apply(&restarted, &old).await, Handled::Done);
-    let latest = bus.stored()[4].decode().unwrap().env.about.unwrap();
+    let bound = bus.stored()[4].decode().unwrap();
+    assert_eq!(bound.body["kind"], "pull-request-synchronized");
+    assert_eq!(bound.body["push"], 82);
+    assert_eq!(bound.body["files"], json!(["units/demo/src/new.rs"]));
+    assert_eq!(bound.body["whole"], true);
+    let dir = contracts();
+    assert!(
+        contract::check(
+            &[dir.path().to_owned()],
+            "evt.forge.pr.v1",
+            &bound.to_json()
+        )
+        .is_empty()
+    );
+    let latest = bound.env.about.unwrap();
+    assert_eq!(latest.pr, Some(40));
     assert_eq!(latest.head.as_deref(), Some(NEXT));
     assert_eq!(latest.issue, Some(12));
     for change in ["stamp", "closed", "foreign", "retarget", "paths"] {
@@ -453,3 +562,4 @@ mod claim;
 mod recovery;
 
 mod skip;
+mod transitions;

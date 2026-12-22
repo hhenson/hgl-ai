@@ -181,6 +181,11 @@ pub fn typed(doc: &Value) -> Result<()> {
     if let Some(v) = doc.get("runbook") {
         Runbook::parse(&v.to_string()).map_err(anyhow::Error::msg)?;
     }
+    if let Some(v) = doc.get("review") {
+        let policy: crate::review_policy::Policy =
+            serde_json::from_value(v.clone()).context("invalid review policy")?;
+        policy.validate().map_err(anyhow::Error::msg)?;
+    }
     if let Some(v) = doc.get("usage_dispatch") {
         let policy: Policy = serde_json::from_value(v.clone()).context("invalid usage policy")?;
         policy.validate().map_err(anyhow::Error::msg)?;

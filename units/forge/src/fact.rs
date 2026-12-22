@@ -27,6 +27,9 @@ pub(crate) struct Event {
 pub(crate) struct Binding {
     pub issue: u64,
     pub files: Vec<String>,
+    /// Provider ordering evidence staged with the comparison, off wire.
+    pub position: Option<u64>,
+    pub updates: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

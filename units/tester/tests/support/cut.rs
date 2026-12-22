@@ -1,0 +1,260 @@
+//! Drop the replacement write's response and fail its first readback.
+//! The memory hub's own cut can independently prevent the write itself.
+use async_trait::async_trait;
+use futures::StreamExt;
+use hgl_ai_kit::{
+    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
+    Seat, SendReceipt, Time, hub::Result,
+};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Notify, oneshot};
+
+pub(crate) struct Cut {
+    hub: Arc<dyn Hub>,
+    create_reply: Mutex<Option<(String, oneshot::Receiver<()>)>>,
+    watch_gap: Mutex<Option<String>>,
+    pub creating: Notify,
+    open_watch: Notify,
+    watch_setup: Mutex<Option<oneshot::Receiver<()>>>,
+    pub setup_pending: Notify,
+    full_list: Mutex<Option<String>>,
+    delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
+    readback: Mutex<Option<String>>,
+    pub empty_read: Notify,
+    denied_watches: Mutex<Option<String>>,
+    pub watch_denied: Notify,
+    unreadable: Mutex<Option<(String, usize)>>,
+    pub read_failed: Notify,
+    pub create_failed: Notify,
+}
+
+impl Cut {
+    pub fn new(hub: Arc<dyn Hub>) -> Arc<Self> {
+        Arc::new(Self {
+            hub,
+            create_reply: Mutex::default(),
+            watch_gap: Mutex::default(),
+            creating: Notify::new(),
+            open_watch: Notify::new(),
+            watch_setup: Mutex::default(),
+            setup_pending: Notify::new(),
+            full_list: Mutex::default(),
+            delayed: Mutex::default(),
+            readback: Mutex::default(),
+            empty_read: Notify::new(),
+            denied_watches: Mutex::default(),
+            watch_denied: Notify::new(),
+            unreadable: Mutex::default(),
+            read_failed: Notify::new(),
+            create_failed: Notify::new(),
+        })
+    }
+
+    pub fn fail_next_read(&self, name: &str) {
+        self.fail_read_after(name, 0);
+    }
+
+    pub fn hold_create_reply(&self, name: &str) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.create_reply.lock().unwrap() = Some((name.into(), rx));
+        tx
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn deny_watches(&self, prefix: &str) {
+        *self.denied_watches.lock().unwrap() = Some(prefix.into());
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn commit_during_watch(&self, name: &str) {
+        *self.watch_gap.lock().unwrap() = Some(name.into());
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn hold_watch_setup(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.watch_setup.lock().unwrap() = Some(rx);
+        tx
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn exhaust_next_listing(&self, prefix: &str) {
+        *self.full_list.lock().unwrap() = Some(prefix.into());
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn delay_create(&self, name: &str) -> oneshot::Receiver<Value> {
+        let (tx, rx) = oneshot::channel();
+        *self.delayed.lock().unwrap() = Some((name.into(), tx));
+        rx
+    }
+
+    pub fn fail_read_after(&self, name: &str, skip: usize) {
+        *self.unreadable.lock().unwrap() = Some((name.into(), skip));
+    }
+}
+
+fn lost() -> HubError {
+    HubError::Unreachable {
+        url: "memory".into(),
+        reason: "lost response".into(),
+    }
+}
+
+#[async_trait]
+impl Hub for Cut {
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        let replacing = value["replaced"]["override"].is_string();
+        let result = self.hub.doc_update(name, value, revision).await;
+        if replacing {
+            self.fail_next_read(name);
+            return Err(lost());
+        }
+        result
+    }
+
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        if self
+            .unreadable
+            .lock()
+            .unwrap()
+            .take_if(|(key, skip)| {
+                if key != name {
+                    return false;
+                }
+                if *skip == 0 {
+                    return true;
+                }
+                *skip -= 1;
+                false
+            })
+            .is_some()
+        {
+            self.read_failed.notify_one();
+            return Err(lost());
+        }
+        let doc = self.hub.doc_get(name).await?;
+        if doc.is_none()
+            && self
+                .readback
+                .lock()
+                .unwrap()
+                .take_if(|k| k == name)
+                .is_some()
+        {
+            self.empty_read.notify_one();
+        }
+        Ok(doc)
+    }
+
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        self.hub.publish(event).await
+    }
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn requests(&self, unit: &str) -> Result<Deliveries> {
+        self.hub.requests(unit).await
+    }
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer(request, body).await
+    }
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.hub.consume(durable, filters).await
+    }
+    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.hub.fetch(id).await
+    }
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        if let Some((_, tx)) = self.delayed.lock().unwrap().take_if(|(k, _)| k == name) {
+            *self.readback.lock().unwrap() = Some(name.into());
+            tx.send(value).unwrap();
+            return Err(lost());
+        }
+        if self.watch_gap.lock().unwrap().as_deref() == Some(name) {
+            self.creating.notify_one();
+            self.open_watch.notified().await;
+        }
+        let revision = self.hub.doc_create(name, value).await.inspect_err(|e| {
+            if matches!(e, HubError::Unreachable { .. }) {
+                self.create_failed.notify_one();
+            }
+        })?;
+        let held = self
+            .create_reply
+            .lock()
+            .unwrap()
+            .take_if(|(k, _)| k == name);
+        if let Some((_, reply)) = held {
+            reply.await.map_err(|_| lost())?;
+        }
+        Ok(revision)
+    }
+    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        let gap = self.watch_gap.lock().unwrap().take_if(|k| k == name);
+        let mut rows = self.hub.doc_watch(name).await?;
+        if gap.is_some() {
+            // Model an absent KV entry followed by stream status including
+            // the new row. The watch starts at the following sequence.
+            assert!(self.hub.doc_get(name).await?.is_none());
+            self.open_watch.notify_one();
+            let skipped = rows.next().await.unwrap()?;
+            assert_eq!(skipped.value["status"], "queued");
+            let setup = self.watch_setup.lock().unwrap().take();
+            if let Some(resume) = setup {
+                self.setup_pending.notify_one();
+                resume.await.map_err(|_| lost())?;
+            }
+        }
+        if self
+            .denied_watches
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|prefix| name.starts_with(prefix))
+        {
+            self.watch_denied.notify_one();
+            return Err(HubError::Invalid("consumer limit reached".into()));
+        }
+        Ok(rows)
+    }
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        if self
+            .full_list
+            .lock()
+            .unwrap()
+            .take_if(|p| p == prefix)
+            .is_some()
+        {
+            return Err(HubError::Invalid(
+                "opening KV_tester/reader: JetStream error: maximum consumers limit reached (code 400, error code 10026)".into()
+            ));
+        }
+        self.hub.doc_keys(prefix).await
+    }
+}

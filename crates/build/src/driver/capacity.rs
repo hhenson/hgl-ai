@@ -63,6 +63,12 @@ impl<T: Copy> CpuWindow<T> {
         let average = self.average.idle.map_or(cores, |(n, _)| n);
         self.recent.idle.map_or(average, |(n, _)| n.min(average))
     }
+
+    /// Whether the last reading came from a tick delta, not the whole-host
+    /// assumption before the first valid one (hgl-ai#2904).
+    pub fn measured(&self) -> bool {
+        self.average.idle.is_some() || self.recent.idle.is_some()
+    }
 }
 
 impl CpuWindow {
@@ -101,6 +107,9 @@ impl CpuWindow {
 pub(super) struct Capacity {
     pub bytes: u64,
     pub cores: usize,
+    /// `cores` came from a valid idle-tick delta, not a fixed share or the
+    /// whole host before the first delta (hgl-ai#2904).
+    pub idle_measured: bool,
     /// Only grants launched by this tick are covered by the recent delta.
     pub since: Option<Duration>,
 }
@@ -117,17 +126,16 @@ impl Capacity {
         Ok(Self {
             bytes: available.saturating_sub(reserve),
             cores,
+            idle_measured: true,
             since: None,
         })
     }
 
-    /// Each step charges its greater of expected peak and resident bytes.
-    /// MemAvailable already excludes the latter, so deduct only future growth.
-    pub fn deduct(&mut self, pool: &mut u64, expected: u64, before: u64, after: u64, jobs: usize) {
-        *pool = pool.saturating_sub(expected.max(before).max(after));
-        self.bytes = self
-            .bytes
-            .saturating_sub(expected.saturating_sub(before.min(after)));
+    /// The pool pays each step's charge. MemAvailable already excludes its
+    /// residency, so it pays only the growth still expected.
+    pub fn deduct(&mut self, pool: &mut u64, hold: Hold, jobs: usize) {
+        *pool = pool.saturating_sub(hold.charged);
+        self.bytes = self.bytes.saturating_sub(hold.growth);
         self.cores = self.cores.saturating_sub(jobs);
     }
 
@@ -142,6 +150,51 @@ impl Capacity {
         cores
             .min((self.bytes.min(budget) / step.job_bytes()) as usize)
             .max(1)
+    }
+}
+
+/// What a running step holds (hgl-ai#2904).
+///
+/// The pool charges its resident bytes plus the growth still expected: how far
+/// its reservation exceeds the most it has held so far, not its whole
+/// reservation for the whole run. MemAvailable, the safety limit, still pays
+/// regrowth up to the whole grant, since a step past one peak can reach
+/// another while a competing grant runs. Without both reads around the
+/// MemAvailable sample (no slice yet, a relaunch, or a failed read) a step gets
+/// no RSS credit: both pay the larger of its grant and the most it has held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Hold {
+    /// Charged against the pool.
+    pub charged: u64,
+    /// Resident now: the larger of the reads either side of MemAvailable,
+    /// `None` without both.
+    pub resident: Option<u64>,
+    /// Charged against MemAvailable, which counted only the smaller read.
+    pub growth: u64,
+    /// The larger read that succeeded, 0 without one: the most it is known to
+    /// hold, kept as its peak even when the other read failed.
+    pub seen: u64,
+}
+
+impl Hold {
+    pub fn new(reserved: u64, reached: u64, before: Option<u64>, after: Option<u64>) -> Self {
+        let seen = before.max(after).unwrap_or(0);
+        let Some((before, after)) = before.zip(after) else {
+            let whole = reserved.max(reached).max(seen);
+            return Self {
+                charged: whole,
+                resident: None,
+                growth: whole,
+                seen,
+            };
+        };
+        let resident = before.max(after);
+        Self {
+            charged: resident.saturating_add(reserved.saturating_sub(reached.max(resident))),
+            resident: Some(resident),
+            growth: reserved.max(resident) - before.min(after),
+            seen,
+        }
     }
 }
 
@@ -220,12 +273,26 @@ mod tests {
     }
 
     #[test]
+    fn idle_cores_are_unmeasured_until_the_first_tick_delta() {
+        let mut cpu = CpuWindow::default();
+        let mut read = |ms, line| {
+            let n = cpu.update(128, Duration::from_millis(ms), line).unwrap();
+            (n, cpu.measured())
+        };
+        assert_eq!(read(0, "cpu 0 0 0 0"), (128, false));
+        assert_eq!(read(100, "cpu 12800 0 0 0"), (128, false));
+        assert_eq!(read(251, "cpu 32128 0 0 0"), (0, true));
+    }
+
+    #[test]
     fn live_capacity_counts_rss_once_and_leaves_headroom() {
         let mut free = Capacity::linux(112, 24 << 30, "MemAvailable:   117440512 kB").unwrap();
         let mut pool = 160 << 30;
-        free.deduct(&mut pool, 27 << 30, 21 << 30, 21 << 30, 20);
+        let rising = Hold::new(27 << 30, 0, Some(21 << 30), Some(21 << 30));
+        free.deduct(&mut pool, rising, 20);
         assert_eq!((pool, free.bytes, free.cores), (133 << 30, 82 << 30, 92));
-        free.deduct(&mut pool, 2 << 30, 4 << 30, 4 << 30, 8);
+        let small = Hold::new(2 << 30, 0, Some(4 << 30), Some(4 << 30));
+        free.deduct(&mut pool, small, 8);
         assert_eq!((pool, free.bytes), (129 << 30, 82 << 30));
         assert_eq!(
             Capacity::linux(8, 4096, "MemAvailable: 1 kB")
@@ -234,6 +301,35 @@ mod tests {
             0
         );
         assert!(Capacity::linux(8, 0, "MemFree: 99 kB").is_err());
+    }
+
+    #[test]
+    fn a_step_past_its_peak_holds_its_residency_and_the_growth_still_expected() {
+        const G: u64 = 1 << 30;
+        let read = |before: u64, after: u64| (Some(before * G), Some(after * G));
+        let hold = |reserved: u64, reached: u64, (before, after): (Option<u64>, Option<u64>)| {
+            Hold::new(reserved * G, reached * G, before, after)
+        };
+        let parts = |h: Hold| (h.charged / G, h.resident.map(|r| r / G), h.growth / G);
+        // Not started, or no slice: the whole reservation, in both pools.
+        assert_eq!(parts(hold(12, 0, (None, None))), (12, None, 12));
+        // Rising: still the reservation; MemAvailable already holds the residency.
+        assert_eq!(parts(hold(12, 3, read(4, 5))), (12, Some(5), 8));
+        // It reached 11 of its 12 and fell back to 3: the pool charges 3 held
+        // plus 1 to come; MemAvailable still covers regrowth to the grant.
+        assert_eq!(parts(hold(12, 11, read(3, 3))), (4, Some(3), 9));
+        // Above its reservation: what it holds, and no growth.
+        assert_eq!(parts(hold(12, 13, read(14, 14))), (14, Some(14), 0));
+        // A read that moved across the sample: MemAvailable pays the difference.
+        assert_eq!(parts(hold(12, 12, read(2, 5))), (5, Some(5), 10));
+        // A failed read after a good one: no RSS credit and no peak discount,
+        // and at least the most it was seen to hold, the good half included.
+        assert_eq!(parts(hold(12, 11, (Some(3 * G), None))), (12, None, 12));
+        assert_eq!(parts(hold(12, 11, (None, Some(3 * G)))), (12, None, 12));
+        assert_eq!(parts(hold(12, 14, (None, None))), (14, None, 14));
+        assert_eq!(parts(hold(12, 11, (Some(16 * G), None))), (16, None, 16));
+        assert_eq!(parts(hold(12, 11, (None, Some(16 * G)))), (16, None, 16));
+        assert_eq!(hold(12, 11, (None, Some(16 * G))).seen, 16 * G);
     }
 
     #[test]

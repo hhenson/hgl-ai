@@ -12,6 +12,124 @@ enum Input {
 #[derive(Default)]
 pub(super) struct Bundle(BTreeMap<PathBuf, Input>);
 
+const MANIFESTS: &str = "manifests";
+const RELEASE_LIST: &str = "release/release.toml";
+pub(super) const READERS: [&str; 2] = ["deploy", "deploy-agent"];
+
+fn reader_file(host: &Host, app: &str) -> PathBuf {
+    host.base.join("services").join(format!("{app}.toml"))
+}
+
+fn location(cfg: &toml::Table) -> Option<&toml::Value> {
+    cfg.get("deploy")?.get("manifests")
+}
+
+fn reader_settings(host: &Host, app: &str) -> Result<toml::Table> {
+    let text = host
+        .managed
+        .read(&reader_file(host, app))?
+        .context("missing service file")?;
+    toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid service file"))
+}
+
+pub(super) fn located(host: &Host, app: &str) -> Result<bool> {
+    let root = host.base.join(MANIFESTS);
+    Ok(location(&reader_settings(host, app)?).and_then(|v| v.as_str()) == root.to_str())
+}
+
+fn setting<'a>(table: &'a toml::Table, key: &str) -> Result<&'a str> {
+    table
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .with_context(|| format!("missing deploy setting {key}"))
+}
+
+// A pinned profile cannot be completed later. Without these deploy either
+// does not load or rejects every order.
+fn check_deploy(settings: &toml::Table) -> Result<()> {
+    setting(settings, "repo")?;
+    // Deploy's own HostKeys: unknown fields refuse to load.
+    #[derive(Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    #[derive(Default)]
+    struct Keys {
+        install: Vec<String>,
+        restart: Vec<String>,
+    }
+    let keys: Keys = match settings.get("keys") {
+        Some(value) => value
+            .clone()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("deploy setting keys holds install and restart only"))?,
+        None => Keys::default(),
+    };
+    for key in keys.install.iter().chain(&keys.restart) {
+        // Deploy verifies a signer as a user key (units/deploy/src/proto.rs).
+        ensure!(
+            key.starts_with('U') && nkeys::KeyPair::from_public_key(key).is_ok(),
+            "deploy setting keys needs public user keys"
+        );
+    }
+    ensure!(
+        !keys.install.is_empty(),
+        "missing deploy setting keys.install"
+    );
+    ensure!(
+        !keys.install.iter().any(|key| keys.restart.contains(key)),
+        "deploy install and restart keys overlap"
+    );
+    Ok(())
+}
+
+// Deploy's required `[deploy.agent]` fields. Its platform is what the host
+// reports and what deploy checks a manifest against.
+fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
+    let agent = settings
+        .get("agent")
+        .and_then(|v| v.as_table())
+        .context("missing agent settings")?;
+    let absolute = |t: &toml::Table, key: &str| -> Result<()> {
+        ensure!(
+            Path::new(setting(t, key)?).is_absolute(),
+            "agent setting {key} must be absolute"
+        );
+        Ok(())
+    };
+    ensure!(
+        setting(agent, "platform")? == platform(),
+        "agent platform is not {}",
+        platform()
+    );
+    absolute(agent, "lock")?;
+    absolute(agent, "reboot")?;
+    let units = agent
+        .get("units")
+        .and_then(|v| v.as_table())
+        .context("missing agent units")?;
+    for unit in units.values() {
+        let unit = unit.as_table().context("invalid agent unit")?;
+        for key in ["helper", "stage", "binary"] {
+            absolute(unit, key)?;
+        }
+        setting(unit, "artifact")?;
+        ensure!(
+            unit.get("service").is_some_and(|v| v.is_bool()),
+            "missing deploy setting service"
+        );
+    }
+    Ok(units.keys().cloned().collect())
+}
+
+fn reviewed(policy: &Policy, what: &str) -> Result<String> {
+    let bytes = image(&policy.path, false)?;
+    ensure!(
+        bytes.len() <= 1 << 20 && digest(&bytes) == policy.sha256,
+        "{what} digest mismatch"
+    );
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid {what}"))
+}
+
 fn arg(path: &Path) -> Result<String> {
     Ok(shell_quote(path.to_str().context("bad launch path")?))
 }
@@ -174,15 +292,173 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
 
     pub(super) fn skill(&mut self, host: &Host, name: &str, policy: &Policy) -> Result<()> {
         ensure!(is_host(name), "invalid skill name");
-        let bytes = image(&policy.path, false)?;
-        ensure!(
-            bytes.len() <= 1 << 20 && digest(&bytes) == policy.sha256,
-            "skill digest mismatch"
-        );
         self.add(
             host.commands().join("skills").join(name).join("SKILL.md"),
-            Input::Text(String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid skill"))?),
+            Input::Text(reviewed(policy, "skill")?),
         )
+    }
+
+    // Deploy resolves an order's version to `<commit>/<unit>/unit.toml` and a
+    // package's inputs to `<commit>/release/release.toml` below one root.
+    pub(super) fn manifests(
+        &mut self,
+        host: &Host,
+        versions: &BTreeMap<String, BTreeMap<String, Policy>>,
+    ) -> Result<()> {
+        for (version, files) in versions {
+            ensure!(
+                is_head(version) && !files.is_empty(),
+                "invalid manifest version"
+            );
+            ensure!(
+                files.contains_key("release/unit.toml") == files.contains_key(RELEASE_LIST),
+                "stage the release manifest and list together"
+            );
+            for (name, policy) in files {
+                let text = reviewed(policy, "manifest")?;
+                if name == RELEASE_LIST {
+                    let list: toml::Table = toml::from_str(&text)
+                        .map_err(|_| anyhow::anyhow!("invalid release list"))?;
+                    ensure!(
+                        crate::reader::accepts(
+                            "file.release.release.v1",
+                            &serde_json::to_value(list)?
+                        ),
+                        "invalid release list"
+                    );
+                } else {
+                    ensure!(
+                        *name == format!("{}/unit.toml", unit_manifest(&text)?.name),
+                        "manifest does not match its unit"
+                    );
+                }
+                self.add(
+                    host.base.join(MANIFESTS).join(version).join(name),
+                    Input::Text(text),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // Refuse a version nobody reviewed. An interrupted stage leaves files
+    // without pins, which its retry supplies again, and temporary names.
+    pub(super) fn reconcile(&self, host: &Host, settings: &Settings) -> Result<()> {
+        let root = host.base.join(MANIFESTS);
+        match root.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            found => found?,
+        };
+        let entries = |dir: &Path| -> Result<Vec<PathBuf>> {
+            host.managed
+                .dir(dir)
+                .context("unsafe manifest archive entry")?;
+            fs::read_dir(dir)?.map(|e| Ok(e?.path())).collect()
+        };
+        for version in entries(&root)? {
+            for unit in entries(&version)? {
+                for file in entries(&unit)? {
+                    let name = file.file_name().and_then(|v| v.to_str());
+                    let key = file.strip_prefix(&host.home)?.to_str();
+                    ensure!(
+                        name.is_some_and(|v| v.starts_with(".hgl-v3-"))
+                            || self.0.contains_key(&file)
+                            || key.is_some_and(|key| settings.files.contains_key(key)),
+                        "unreviewed archived manifest {:?}",
+                        file.strip_prefix(&root)?
+                    );
+                }
+                host.managed.release_below(&root);
+            }
+            host.managed.release_below(&root);
+        }
+        Ok(())
+    }
+
+    // Readers staged before the archive existed have no location, and new
+    // versions alone would not reach them. Supply it with everything else
+    // unchanged. A location set by hand moves only with its own profile.
+    pub(super) fn locate_readers(&mut self, host: &Host, settings: &Settings) -> Result<()> {
+        for app in READERS {
+            let path = reader_file(host, app);
+            if !settings.program.contains_key(app) || self.0.contains_key(&path) {
+                continue;
+            }
+            if located(host, app)? {
+                continue;
+            }
+            let mut cfg = reader_settings(host, app)?;
+            ensure!(
+                location(&cfg).is_none(),
+                "{app} reads manifests elsewhere, stage its program again without that setting"
+            );
+            let table = cfg
+                .get_mut("deploy")
+                .and_then(|v| v.as_table_mut())
+                .context("invalid service file")?;
+            table.insert(
+                MANIFESTS.into(),
+                host.base.join(MANIFESTS).display().to_string().into(),
+            );
+            if app == "deploy-agent" {
+                self.check_agent(host, settings, table)?;
+            }
+            self.add(path, Input::Text(toml::to_string(&cfg)?))?;
+        }
+        Ok(())
+    }
+
+    fn check_agent(&self, host: &Host, settings: &Settings, table: &toml::Table) -> Result<()> {
+        check_deploy(table)?;
+        for unit in agent_units(table)? {
+            ensure!(
+                self.archived(host, settings, &unit)?,
+                "no archived {} manifest for {unit}",
+                platform()
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_manifests(&self, host: &Host, settings: &Settings) -> bool {
+        let root = host.base.join(MANIFESTS);
+        let staged = settings.files.keys().map(|key| host.home.join(key));
+        self.0
+            .keys()
+            .cloned()
+            .chain(staged)
+            .any(|path| path.starts_with(&root))
+    }
+
+    // Look at this input and at versions staged before it.
+    fn archived(&self, host: &Host, settings: &Settings, unit: &str) -> Result<bool> {
+        let root = host.base.join(MANIFESTS);
+        let staged = settings.files.keys().map(|key| host.home.join(key));
+        for path in self.0.keys().cloned().chain(staged) {
+            let dir = path.parent().and_then(Path::file_name);
+            if !path.starts_with(&root)
+                || !path.ends_with("unit.toml")
+                || dir.is_none_or(|name| name != unit)
+            {
+                continue;
+            }
+            let text = match self.0.get(&path) {
+                Some(Input::Text(text)) => text.clone(),
+                _ => host
+                    .managed
+                    .read(&path)?
+                    .context("missing staged manifest")?,
+            };
+            host.managed.release_below(&root);
+            if unit_manifest(&text)?
+                .platforms
+                .iter()
+                .any(|p| p == platform())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn service(
@@ -253,10 +529,17 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
                 )?;
                 set("hub", s.endpoint.clone().into())?;
                 set("credential", credential.display().to_string().into())?;
+                set(
+                    "manifests",
+                    host.base.join(MANIFESTS).display().to_string().into(),
+                )?;
                 if role == "deploy-agent" {
                     ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
+                    self.check_agent(host, settings, &p.settings)?;
                     " agent"
                 } else {
+                    check_deploy(&p.settings)?;
+                    setting(&p.settings, "signer")?;
                     " serve"
                 }
             }
@@ -287,10 +570,18 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
         Ok(())
     }
 
-    pub(super) fn install(self, host: &Host, s: &mut Settings) -> Result<()> {
-        // Validate the entire input and existing targets first. Publish the
-        // no-argument service launchers last. A retry reuses matching files.
+    #[cfg(all(test, feature = "integration"))]
+    fn install(self, host: &Host, s: &mut Settings) -> Result<()> {
+        self.check(host, s)?.publish(host)
+    }
+
+    // Validate the entire input and existing targets before publication.
+    // A retry reuses matching files.
+    pub(super) fn check(self, host: &Host, s: &mut Settings) -> Result<Ready> {
+        let archive = host.base.join(MANIFESTS);
+        let has_manifests = self.has_manifests(host, s);
         let mut pending = vec![];
+        let mut moved = BTreeMap::new();
         for (path, input) in self.0 {
             let relative = path.strip_prefix(&host.home)?;
             let mut dir = host.home.clone();
@@ -317,22 +608,92 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
             let pin = Pin {
                 sha,
                 executable: !matches!(input, Input::Text(_)),
+                next: None,
             };
             let key = relative.to_str().context("invalid destination")?.to_owned();
-            if let Some(old) = s.files.insert(key, pin.clone()) {
-                ensure!(old == pin, "staged artifact changed");
+            if let Some(old) = s.files.insert(key.clone(), pin.clone())
+                && old != pin
+            {
+                ensure!(relocated(host, &path, &input)?, "staged artifact changed");
+                // Nothing to read at the new location yet. A repeated stage
+                // leaves the reader as it is.
+                if !has_manifests {
+                    let app = path.file_stem().and_then(|v| v.to_str());
+                    let current = reader_settings(host, app.context("invalid destination")?)?;
+                    ensure!(
+                        location(&current).is_none(),
+                        "supply the reviewed manifests to move a deploy location set by hand"
+                    );
+                    s.files.insert(key, old);
+                    continue;
+                }
+                moved.insert(key, pin.sha);
+                pending.push((path, input));
+                continue;
             }
             match path.symlink_metadata() {
                 Ok(_) => pin.verify(&host.managed, &path)?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => pending.push((path, input)),
                 Err(e) => return Err(e.into()),
             }
+            host.managed.release_below(&archive);
         }
+        Ok(Ready { pending, moved })
+    }
+}
+
+// The one permitted change of a pinned file: where a deploy reader finds
+// its manifests, with all its other settings equal.
+fn relocated(host: &Host, path: &Path, input: &Input) -> Result<bool> {
+    let Some(app) = READERS.iter().find(|app| path == reader_file(host, app)) else {
+        return Ok(false);
+    };
+    let Input::Text(text) = input else {
+        return Ok(false);
+    };
+    let mut old = reader_settings(host, app)?;
+    let mut new: toml::Table = toml::from_str(text)?;
+    for cfg in [&mut old, &mut new] {
+        if let Some(table) = cfg.get_mut("deploy").and_then(|v| v.as_table_mut()) {
+            table.remove(MANIFESTS);
+        }
+    }
+    Ok(old == new)
+}
+
+/// Checked input still to be written, and the digests of pinned files it
+/// replaces.
+pub(super) struct Ready {
+    pending: Vec<(PathBuf, Input)>,
+    moved: BTreeMap<String, String>,
+}
+
+impl Ready {
+    pub(super) fn expect(&self, prior: &mut Settings) -> bool {
+        for (key, sha) in &self.moved {
+            if let Some(pin) = prior.files.get_mut(key) {
+                pin.next = Some(sha.clone());
+            }
+        }
+        !self.moved.is_empty()
+    }
+
+    // The archive sorts before the services. No-argument launchers go last.
+    pub(super) fn publish(self, host: &Host) -> Result<()> {
+        let archive = host.base.join(MANIFESTS);
+        let mut pending = self.pending;
         pending.sort_by_key(|(path, _)| path.starts_with(host.base.join("bin")));
         for (path, input) in pending {
             let bytes = match input {
                 Input::Text(text) => {
-                    host.managed.write(&path, &text, None)?;
+                    let key = path.strip_prefix(&host.home)?.to_str();
+                    let previous = if key.is_some_and(|key| self.moved.contains_key(key)) {
+                        host.managed.read(&path)?
+                    } else {
+                        None
+                    };
+                    host.managed.write(&path, &text, previous.as_deref())?;
+                    host.managed.release_below(&archive);
                     continue;
                 }
                 Input::Program(src, sha) => {
@@ -356,11 +717,23 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
 pub(super) struct Pin {
     sha: String,
     executable: bool,
+    /// The replacement while its rename and this record can disagree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
 }
 impl Pin {
     fn verify(&self, managed: &Managed, path: &Path) -> Result<()> {
+        let sha = self.current(managed, path)?;
+        ensure!(
+            self.sha == sha || self.next.as_ref() == Some(&sha),
+            "staged artifact drift"
+        );
+        Ok(())
+    }
+
+    fn current(&self, managed: &Managed, path: &Path) -> Result<String> {
         managed.dir(path.parent().context("missing parent")?)?;
-        let sha = if self.executable {
+        Ok(if self.executable {
             digest(&image(path, true)?)
         } else {
             digest(
@@ -369,13 +742,29 @@ impl Pin {
                     .context("missing private file")?
                     .as_bytes(),
             )
-        };
-        ensure!(self.sha == sha, "staged artifact drift");
-        Ok(())
+        })
     }
 }
 
-pub(super) fn verify(managed: &Managed, home: &Path, settings: &Settings) -> Result<()> {
+// After an interruption take the side of the rename that is on disk. Both
+// were accepted when this host was opened.
+pub(super) fn settle(host: &Host, settings: &mut Settings) -> Result<()> {
+    for (key, pin) in &mut settings.files {
+        if pin.next.is_some() {
+            pin.sha = pin.current(&host.managed, &host.home.join(key))?;
+            pin.next = None;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify(
+    managed: &Managed,
+    base: &Path,
+    home: &Path,
+    settings: &Settings,
+) -> Result<()> {
+    let archive = base.join(MANIFESTS);
     for (path, pin) in &settings.files {
         let p = Path::new(path);
         ensure!(
@@ -384,6 +773,7 @@ pub(super) fn verify(managed: &Managed, home: &Path, settings: &Settings) -> Res
             "unsafe staged path"
         );
         pin.verify(managed, &home.join(p))?;
+        managed.release_below(&archive);
     }
     Ok(())
 }
@@ -392,7 +782,33 @@ pub(super) fn verify(managed: &Managed, home: &Path, settings: &Settings) -> Res
 pub(crate) mod fixtures {
     use super::*;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
-    use std::process::Command;
+    use std::process::{Command, ExitStatus};
+
+    /// Runs a fixture program to its exit status. A program exec'd while any process
+    /// holds it open for writing fails with ETXTBSY before it runs: a sibling test's
+    /// fork can inherit the descriptor these fixtures or `Bundle::install` used to
+    /// write it, until that child execs (hgl-ai#1083, #1961). Nothing ran, so a retry
+    /// is side-effect-free; the failed exec and a yield are the pacing, not a clock.
+    trait Run {
+        fn run(&mut self) -> std::io::Result<ExitStatus>;
+    }
+
+    impl Run for Command {
+        fn run(&mut self) -> std::io::Result<ExitStatus> {
+            let mut busy = None;
+            for _ in 0..200 {
+                match self.status() {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        busy = Some(e);
+                        std::thread::yield_now();
+                    }
+                    other => return other,
+                }
+            }
+            Err(busy.unwrap_or_else(|| std::io::Error::other("busy")))
+        }
+    }
+
     fn shared_host(dir: &OwnedDir) -> Result<Host> {
         let home = dir.path().canonicalize()?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
@@ -449,7 +865,7 @@ pub(crate) mod fixtures {
         assert!(
             Command::new(host.base.join("bin/roles"))
                 .arg(&checkout)
-                .status()?
+                .run()?
                 .success()
         );
         let further = OwnedDir::new("further")?;
@@ -472,20 +888,20 @@ pub(crate) mod fixtures {
             crate::further::target(&peer, "claude", true)?
                 .arg("run")
                 .arg(&checkout)
-                .status()?
+                .run()?
                 .success()
         );
         assert!(
             crate::further::target(&peer, "claude", false)?
                 .arg("usage")
-                .status()?
+                .run()?
                 .success()
         );
         assert!(
             Command::new(host.base.join("bin/bridge"))
                 .current_dir(&checkout)
                 .env("PRIVATE", host.home.join("private"))
-                .status()?
+                .run()?
                 .success()
         );
         for home in [&host.home, &peer] {
@@ -529,7 +945,7 @@ pub(crate) mod fixtures {
                 cmd.arg("tree");
             }
             let place = home.join(name);
-            assert!(cmd.arg(&place).status()?.success());
+            assert!(cmd.arg(&place).run()?.success());
             assert_eq!(place.metadata()?.mode() & 0o777, 0o770);
             assert_eq!(place.join("file").metadata()?.mode() & 0o777, 0o660);
         }
@@ -539,6 +955,332 @@ pub(crate) mod fixtures {
     #[test]
     fn zero_arg_workers_get_distinct_hub_settings_and_direct_tools() -> Result<()> {
         stage_workers(&crate::hub::contracts()?)?;
+        Ok(())
+    }
+
+    fn fixture_key() -> String {
+        Credential::generate("deploy").unwrap().public_key()
+    }
+
+    // Every field deploy requires of an agent (units/deploy/src/local.rs).
+    fn agent_profile(platform: &str) -> String {
+        format!(
+            "repo='example'\n[keys]\ninstall=['{key}']\nrestart=[]\n[agent]\nplatform='{platform}'\nlock='/fixture/lock'\nreboot='/fixture/reboot'\n[agent.units.tree]\nhelper='/fixture/helper'\nstage='/fixture/stage'\nbinary='/fixture/tree'\nartifact='compile/hgl-ai-tree'\nservice=false\n",
+            key = fixture_key(),
+        )
+    }
+
+    // An archive batch that would make the host file unreadable is refused
+    // before any of it is published. The last good generation still opens.
+    #[test]
+    fn a_host_record_over_its_read_limit_is_refused_before_publication() -> Result<()> {
+        let dir = OwnedDir::new("record-limit")?;
+        let host = shared_host(&dir)?;
+        let home = host.home.clone();
+        drop(host);
+        let text = format!("name='tree'\njob='x'\nplatforms=['{}']\n", platform());
+        let path = home.join("reviewed");
+        fs::write(&path, &text)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let versions = |range: std::ops::Range<u32>| {
+            range
+                .map(|n| {
+                    let files = BTreeMap::from([(
+                        "tree/unit.toml".to_owned(),
+                        Policy {
+                            path: path.clone(),
+                            sha256: digest(text.as_bytes()),
+                        },
+                    )]);
+                    (format!("{n:040x}"), files)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let stage = |range, limit: Option<usize>| -> Result<()> {
+            let mut host = Host::open_at(home.clone(), true)?;
+            if let Some(limit) = limit {
+                host.record_limit = limit;
+            }
+            let mut settings: Settings = match host.tables.get("install") {
+                Some(v) => v.clone().try_into()?,
+                None => Settings::default(),
+            };
+            let mut bundle = Bundle::default();
+            bundle.manifests(&host, &versions(range))?;
+            bundle.reconcile(&host, &settings)?;
+            let ready = bundle.check(&host, &mut settings)?;
+            host.preflight(&settings)?;
+            ready.publish(&host)?;
+            host.save(&settings)
+        };
+        stage(0..2, None)?;
+        let file = home.join("host.toml");
+        let good = fs::read_to_string(&file)?;
+        let e = stage(2..40, Some(good.len() + 1024)).unwrap_err();
+        assert!(e.to_string().contains("host file would exceed"), "{e}");
+        assert_eq!(fs::read_to_string(&file)?, good);
+        let archive = home.join(MANIFESTS);
+        let published = fs::read_dir(&archive)?
+            .filter(|v| v.as_ref().unwrap().path().join("tree/unit.toml").exists())
+            .count();
+        assert_eq!(published, 2);
+        let host = Host::open_at(home.clone(), true)?;
+        let settings: Settings = host.tables["install"].clone().try_into()?;
+        host.check_manifests(&settings)?;
+        drop(host);
+        // The same versions in smaller batches.
+        stage(2..20, None)?;
+        stage(20..40, None)?;
+        assert_eq!(fs::read_dir(&archive)?.count(), 40);
+        Ok(())
+    }
+
+    // Stop a reader's move after each durable step and open the host again.
+    #[test]
+    fn readers_without_a_location_move_across_restarts() -> Result<()> {
+        let s: Stage = toml::from_str(
+            "host='two'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n",
+        )?;
+        for app in READERS {
+            let dir = OwnedDir::new("reader-move")?;
+            let mut host = shared_host(&dir)?;
+            let home = host.home.clone();
+            let write = |name: &str, text: &str| -> Result<PathBuf> {
+                let path = home.join(name);
+                fs::write(&path, text)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                Ok(path)
+            };
+            let code = "#!/bin/sh\nexit 0\n";
+            let text = format!("name='tree'\njob='x'\nplatforms=['{}']\n", platform());
+            let versions = BTreeMap::from([(
+                "a".repeat(40),
+                BTreeMap::from([(
+                    "tree/unit.toml".to_owned(),
+                    Policy {
+                        path: write("reviewed", &text)?,
+                        sha256: digest(text.as_bytes()),
+                    },
+                )]),
+            )]);
+            let program = Program {
+                path: write("entry", code)?,
+                manifest: "unit.toml".into(),
+                sha256: digest(code.as_bytes()),
+                settings: {
+                    let signer = if app == "deploy" {
+                        "signer='/fixture/signer'\n"
+                    } else {
+                        ""
+                    };
+                    toml::from_str(&format!("{signer}{}", agent_profile(platform())))?
+                },
+            };
+            // The file as staged before the archive existed.
+            let file = reader_file(&host, app);
+            let mut settings = Settings::default();
+            let mut bundle = Bundle::default();
+            bundle.manifests(&host, &versions)?;
+            bundle.service(&host, &s, app, "deploy", &program, &mut settings)?;
+            bundle
+                .0
+                .retain(|path, _| !path.starts_with(home.join(MANIFESTS)));
+            let Some(Input::Text(old)) = bundle.0.get_mut(&file) else {
+                anyhow::bail!("missing service text")
+            };
+            let mut cfg: toml::Table = toml::from_str(old)?;
+            let wanted = old.clone();
+            cfg["deploy"].as_table_mut().unwrap().remove(MANIFESTS);
+            *old = toml::to_string(&cfg)?;
+            let old = old.clone();
+            bundle.install(&host, &mut settings)?;
+            host.save(&settings)?;
+            drop(host);
+
+            let open = || Host::open_at(home.clone(), true);
+            for step in ["announced", "published", "saved", "repeated"] {
+                let mut host = open()?;
+                let mut settings: Settings = host.tables["install"].clone().try_into()?;
+                settle(&host, &mut settings)?;
+                let prior = (host.tables.clone(), settings.clone());
+                let mut bundle = Bundle::default();
+                bundle.manifests(&host, &versions)?;
+                bundle.reconcile(&host, &settings)?;
+                bundle.locate_readers(&host, &settings)?;
+                let ready = bundle.check(&host, &mut settings)?;
+                host.announce(prior, &ready)?;
+                if step == "announced" {
+                    assert_eq!(fs::read_to_string(&file)?, old);
+                    drop(host);
+                    // Only the announced replacement is accepted.
+                    write(file.strip_prefix(&home)?.to_str().unwrap(), "changed")?;
+                    assert!(open().is_err());
+                    write(file.strip_prefix(&home)?.to_str().unwrap(), &old)?;
+                    continue;
+                }
+                ready.publish(&host)?;
+                assert_eq!(fs::read_to_string(&file)?, wanted);
+                if step != "published" {
+                    host.save(&settings)?;
+                    host.check_manifests(&settings)?;
+                }
+            }
+            let host = open()?;
+            let settings: Settings = host.tables["install"].clone().try_into()?;
+            assert!(settings.files.values().all(|pin| pin.next.is_none()));
+            drop(host);
+            write(file.strip_prefix(&home)?.to_str().unwrap(), &old)?;
+            assert!(open().is_err());
+        }
+        Ok(())
+    }
+
+    // A seat home without a hub, as on a remote host. Resolve the version as
+    // deploy does. tests/integration.rs starts a played agent from its launcher.
+    #[test]
+    fn remote_agent_settings_resolve_the_manifest_of_an_exact_version() -> Result<()> {
+        let dir = OwnedDir::new("remote-agent")?;
+        let host = shared_host(&dir)?;
+        let home = &host.home;
+        let input = |name: &str, text: &str| -> Result<Policy> {
+            let path = home.join(name);
+            fs::write(&path, text)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            Ok(Policy {
+                path,
+                sha256: digest(text.as_bytes()),
+            })
+        };
+        let manifest = |platform: &str| format!("name='tree'\njob='x'\nplatforms=['{platform}']\n");
+        let code = "#!/bin/sh\nexit 0\n";
+        let entry = input("played-agent", code)?;
+        let agent = |settings: &str| -> Result<Program> {
+            Ok(Program {
+                path: entry.path.clone(),
+                manifest: "unit.toml".into(),
+                sha256: entry.sha256.clone(),
+                settings: toml::from_str(settings)?,
+            })
+        };
+        let s: Stage = toml::from_str(
+            "host='two'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n",
+        )?;
+        let good = input("good", &manifest(platform()))?;
+        let foreign = input("foreign", &manifest("windows-x86_64"))?;
+        let version = "a".repeat(40);
+        let archive = |policy: &Policy| {
+            BTreeMap::from([(
+                version.clone(),
+                BTreeMap::from([("tree/unit.toml".to_owned(), policy.clone())]),
+            )])
+        };
+        let profile = agent_profile(platform());
+        let profile = profile.as_str();
+        let mut settings = Settings::default();
+        let mut stage = |bundle: &mut Bundle, text: &str| -> Result<()> {
+            bundle.service(
+                &host,
+                &s,
+                "deploy-agent",
+                "deploy",
+                &agent(text)?,
+                &mut settings,
+            )
+        };
+        // Neither a missing manifest nor one for another platform will do.
+        let mut refused = |bundle: &mut Bundle, text: &str, reason: &str| {
+            let e = stage(bundle, text).expect_err(text).to_string();
+            assert!(e.contains(reason), "{reason}: {e}");
+        };
+        refused(&mut Bundle::default(), profile, "manifest for tree");
+        let mut bundle = Bundle::default();
+        bundle.manifests(&host, &archive(&foreign))?;
+        refused(&mut bundle, profile, "manifest for tree");
+        // The archive holds this platform, which is not what deploy would report.
+        let key = profile.split("install=['").nth(1).unwrap()[..56].to_owned();
+        let other = agent_profile("linux-riscv");
+        for (text, reason) in [
+            (other.as_str(), "agent platform is not"),
+            (
+                profile.split("[agent]").next().unwrap(),
+                "missing agent settings",
+            ),
+            (
+                &profile.replace("repo='example'\n", ""),
+                "missing deploy setting repo",
+            ),
+            (
+                &profile.replace("install=", "# "),
+                "missing deploy setting keys.install",
+            ),
+            (
+                &profile.replace("install=['U", "install=['S"),
+                "needs public user keys",
+            ),
+            (
+                // One character changed, so only the checksum differs.
+                &{
+                    let last = if key.ends_with('A') { "B" } else { "A" };
+                    profile.replace(&key, &format!("{}{last}", &key[..55]))
+                },
+                "needs public user keys",
+            ),
+            (
+                &profile.replace("restart=[]", "restart=[]\nrestarts=[]"),
+                "install and restart only",
+            ),
+            (
+                &profile.replace("restart=[]", &format!("restart=['{key}']")),
+                "keys overlap",
+            ),
+            (
+                profile.split("[agent.units").next().unwrap(),
+                "missing agent units",
+            ),
+            (
+                &profile.replace("/fixture/helper", "helper"),
+                "helper must be absolute",
+            ),
+            (
+                &profile.replace("service=false\n", ""),
+                "deploy setting service",
+            ),
+        ] {
+            let mut bundle = Bundle::default();
+            bundle.manifests(&host, &archive(&good))?;
+            refused(&mut bundle, text, reason);
+        }
+        for (setting, reason) in [
+            ("signer='/key'\n", "agent cannot sign"),
+            ("manifests='/elsewhere'\n", "reserved service setting"),
+        ] {
+            let mut bundle = Bundle::default();
+            bundle.manifests(&host, &archive(&good))?;
+            refused(&mut bundle, &format!("{setting}{profile}"), reason);
+        }
+        let mut bundle = Bundle::default();
+        bundle.manifests(&host, &archive(&good))?;
+        stage(&mut bundle, profile)?;
+        bundle.install(&host, &mut settings)?;
+
+        let cfg: toml::Table = toml::from_str(&fs::read_to_string(
+            home.join("services/deploy-agent.toml"),
+        )?)?;
+        assert_eq!(cfg["deploy"]["host"].as_str(), Some("two"));
+        assert_eq!(
+            cfg["deploy"]["credential"].as_str(),
+            home.join("credentials/deploy-agent.cred").to_str()
+        );
+        assert!(fs::read_to_string(home.join("bin/deploy-agent"))?.ends_with(" agent\n"));
+        let read = |version: &str| {
+            let root = Path::new(cfg["deploy"]["manifests"].as_str().unwrap());
+            fs::read_to_string(root.join(version).join("tree/unit.toml"))
+        };
+        assert_eq!(read(&version)?, manifest(platform()));
+        assert!(read(&"b".repeat(40)).is_err());
+        // A later stage finds versions already in place.
+        assert!(Bundle::default().archived(&host, &settings, "tree")?);
+        assert!(!Bundle::default().archived(&host, &settings, "cap")?);
         Ok(())
     }
 
@@ -558,6 +1300,7 @@ pub(crate) mod fixtures {
             _lock: files::DirectoryLock::acquire(File::open(&base)?)?,
             previous: None,
             tables: toml::Table::new(),
+            record_limit: crate::managed::READ_LIMIT,
         };
         let settings = install_workers(host, layout)?;
         let file = base.join("host.toml");
@@ -668,8 +1411,8 @@ if [ "$1" = builder ]; then checks change; fi
             cmd.env_clear()
                 .env("HOME", &home)
                 .env("EXPECTED_FILE", &file);
-            assert!(cmd.status()?.success());
-            assert!(!cmd.arg("other").status()?.success());
+            assert!(cmd.run()?.success());
+            assert!(!cmd.arg("other").run()?.success());
         }
         Ok(settings)
     }

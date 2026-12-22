@@ -16,8 +16,14 @@ hgl-ai hold list
 
 A value is JSON. Use null to remove it. A request file holds the body of
 `req.rules.set.v1`. A stale conditional write exits 3. The owner channels
-are console, slack and operator. Only they may change `seat` or
-`fleet.bridge_hosts`, including by replacement or revert. Deploy can set
+are console, slack and operator. Only they may change `runbook`, `seat`,
+`context`, `screen_rules`, `review`, an account's host, user or runtime,
+`fleet.bridge_hosts` or `fleet.owner_only`. The controller may not name
+those keys. Its field edits, replacements and reverts must leave their
+effective values unchanged. Review rows compare in full because even an
+empty selector can name a group. Elsewhere absent, null and empty maps
+are equal at any depth, screen rules compare with their defaults, bridge seats are
+sets, and an absent `owner_only` is the default list. Deploy can set
 a roll-back pin and manage its own restart holds. A bridge stamps the
 controller role. Holds expire on scheduler ticks.
 
@@ -26,6 +32,35 @@ change by compare-and-set. On restart or retry the writer finishes the
 pending document, immutable archive, event and request receipt before
 taking another edit. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
+
+## Review history
+
+Set `review` as JSON or edit `review.reviewers.NAME`. Every edit and
+revert checks the whole resulting policy. Older documents may omit it.
+
+For #2410 and #2658, compare `doc.rules.rules` at positive revision N
+with `hgl-ai rules show --json` under the reader's identity. Require
+success, the same `revision`, an identical `document` and present
+`review` rows. The command validates the rows and checks the entire
+snapshot against the immutable archive. It requires the writer's check,
+attribution and a decision line matching the retained `evt.rules.changed.v1`
+body and revision. The archive keeps the actual verb and request ID
+separately. An automatic recovery has a null request ID. This works
+after the live notification expires.
+Missing, unreadable or inconsistent evidence leaves required review
+unproved. Repeat before dispatch and judge again if N changed.
+
+Only the rules writer records `review_checked` after authorization and
+validation. Startup stops on a legacy pending plan that adds, carries or
+removes review, even after the bucket write. Its author text cannot prove
+owner authority. Older plans without review on either side can still finish.
+
+With a settled legacy revision and matching archive, the service starts
+but leaves review unproved. An owner can set the whole `review` section
+again or remove it with null. Even identical rows get a fresh validated
+revision. The old revision stays unproved. Other edits and due hold
+expirations wait for repair. Ticks with nothing to expire let subsequent
+account reports through.
 
 ## Source
 
@@ -40,3 +75,12 @@ schema reader follows the state unit. No v2 package is linked.
 The mix replaces pools and capability cells (#2445). Control seats use
 account and model rows. The bridge supplies login observations. The
 scheduler owns firing and the notifier owns delivery.
+
+Review rows (#2900) come from v2 `0cb43f9d704156dfccfe040feea0f391d7b18663`,
+`crates/proto/src/review_policy.rs` and `review_facts.rs`. Carried strict
+types, closed values, `Policy::validate`, both dated fixtures and their
+tests, malformed rows, and revision agreement cases. The JSON schema
+replaces TOML shape checks. Rules already owns versioning and attribution,
+so the separate PolicyDoc envelope, TOML parser limits and storage key
+tests stay in v2. Receipt facts, glob matching and judging belong to
+the consumers.

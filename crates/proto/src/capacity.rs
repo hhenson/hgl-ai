@@ -32,6 +32,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub feature_intake: bool,
     pub observed: i64,
+    /// Expected time between publications, including round work. Readers allow twice this age.
     pub cadence_secs: u64,
     /// HGL_NOTES creation time from the broker. A cursor only applies to this stream.
     #[serde(default)]

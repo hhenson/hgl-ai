@@ -3,14 +3,31 @@ use super::*;
 use hgl_ai_kit::{Hub, Running};
 use std::sync::Arc;
 
-mod cut;
+use crate::cut;
 mod overrides;
 mod replay;
+mod requests;
+mod unskip;
 
 async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {
+    let recipe = b"repo='demo'
+unit='builder'
+[[step]]
+name='unit'
+run='tests/check'
+parser='cargo'
+[[step]]
+name='night'
+on=['nightly']
+run='tests/check'
+parser='cargo'
+";
     let files = BTreeMap::from([
-        ("artifacts/pack/tests.toml".into(), b"repo='demo'\nunit='builder'\n[[step]]\nname='unit'\nrun='tests/check'\nparser='cargo'\n".to_vec()),
-        ("artifacts/pack/tests/check".into(), b"#!/bin/sh\necho 'test unit ... ok'\n".to_vec()),
+        ("artifacts/pack/tests.toml".into(), recipe.to_vec()),
+        (
+            "artifacts/pack/tests/check".into(),
+            b"#!/bin/sh\necho 'test unit ... ok'\n".to_vec(),
+        ),
     ]);
     let mut built = fixture(p, "evt.builder.built.v1", "gate-task.json");
     let b = &mut built["body"];
@@ -277,12 +294,7 @@ async fn renewed_again_returns_the_first_custom_run_after_ack_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let h = p.connect("tester");
     let (built, server) = pack(&p).await;
-    let mut original = fixture(&p, "req.tester.run.v1", "custom.json");
-    original["env"]["about"] = built["env"]["about"].clone();
-    original["body"]["repo"] = "demo".into();
-    original["body"]["build"] = built["body"]["id"].clone();
-    original["body"]["steps"] = json!(["unit"]);
-    original["body"]["times"] = 1.into();
+    let original = requests::custom(&p, &built);
     let mut old = crate::plan::request(h.as_ref(), "test-a", &message(&original))
         .await
         .unwrap();
@@ -297,8 +309,28 @@ async fn renewed_again_returns_the_first_custom_run_after_ack_and_restart() {
     .unwrap();
     let mut req = fixture(&p, "req.tester.again.v1", "coordinator.json");
     req["body"]["id"] = old["id"].clone();
-    let (w, mut service) = start(&p, &e, dir.path()).await;
-    let first = ask(&mut p, &mut service, "req.tester.again.v1", &req).await;
+    req["env"]["until"] = "20261218T164601Z".into();
+    let cut = cut::Cut::new(h.clone());
+    let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    let binding = format!("doc.tester.again.{}", req["env"]["id"].as_str().unwrap());
+    drop(cut.hold_create_reply(&binding));
+    cut.fail_next_read(&binding);
+    let place = p.give_raw("req.tester.again.v1", &req).unwrap();
+    requests::interrupted(&mut service, &cut, &place).await;
+    assert!(events(&p, "evt.tester.run").is_empty());
+    // Unlike a definite conflict, a lost acknowledgement must still be
+    // resolved at expiry. The first attempt to queue the run also fails.
+    let key = "doc.tester.run.20261218-164107-5c9956";
+    p.hub.cut(key, 0);
+    p.clock.set(message(&req).env.until.unwrap());
+    tokio::select! {
+        _ = cut.create_failed.notified() => {}
+        _ = service.wait(|s| s.settled.contains(&place)) => panic!("abandoned uncertain binding"),
+    }
+    assert!(h.doc_get(key).await.unwrap().is_none());
+    assert!(!service.status().settled.contains(&place));
+    p.clock.advance(chrono::Duration::seconds(1));
+    let first = answer(&p, &mut service, &req, 0, place).await;
     assert_eq!(first.state, State::Accepted, "{first:?}");
     assert!(!first.repeated);
     assert_eq!(first.value, Some(json!({"id":"20261218-164107-5c9956"})));

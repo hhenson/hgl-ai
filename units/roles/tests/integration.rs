@@ -11,6 +11,7 @@ use std::{
     process::{Command, Stdio},
 };
 hgl_ai_kit::command_player_test!();
+mod close;
 mod review;
 
 fn roots() -> [PathBuf; 1] {
@@ -37,6 +38,7 @@ struct Fixture {
     git: Git,
     tree: CommandPlayer,
     free: CommandPlayer,
+    remove: CommandPlayer,
     cap: CommandPlayer,
     location: CommandPlayer,
     run: CommandPlayer,
@@ -69,6 +71,7 @@ impl Fixture {
         };
         let tree = player("tree", "cmd.tree.make.v1", "implement.json");
         let free = player("free", "cmd.tree.free.v1", "gate-builder.json");
+        let remove = player("remove", "cmd.tree.remove.v2", "removed.json");
         let location = player("location", "cmd.seat.where.v1", "where.json");
         let cap = player("cap", "cmd.cap.run.v1", "passed.json");
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
@@ -80,7 +83,14 @@ impl Fixture {
             r#"
 case "$1" in
 tree)
-    if [ "$2" = free ]; then
+    if [ "$2" = remove ]; then
+        echo "$*" >>removals
+        # Hold tree until roles stops it, or answer outside the examples.
+        if [ -p hold ]; then echo held >started; exec cat hold; fi
+        if [ -f remove-answer ]; then cat remove-answer; exit "$(cat remove-exit)"; fi
+        shift 2
+        exec remove/program "$@"
+    elif [ "$2" = free ]; then
         free/program "$@" >released || { cat released; exit 1; }
         sed 's/=gate"/"/' released
     elif [ -f task-main ]; then
@@ -139,6 +149,7 @@ esac"#,
             git,
             tree,
             free,
+            remove,
             cap,
             location,
             run,

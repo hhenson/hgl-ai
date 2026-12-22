@@ -56,8 +56,51 @@ the command line.
    runs `builder serve`, the tester runs `test serve`, each with its own
    `[hub]`, `[tree]` and unit settings. Deploy takes `serve` or `agent`.
    Both are local to the hub. Other service inputs must support a
-   zero-argument start. With per-host worker contracts, use the qualified
-   principal in the profile. The local worker launcher keeps its short name.
+   zero-argument start. With per-host worker contracts, use the
+   qualified principal in the profile. The local worker launcher keeps
+   its short name.
+
+   Supply deploy's reviewed manifests by landing commit under
+   `[manifests.<commit>]`. Each `"<unit>/unit.toml"` or
+   `"release/release.toml"` key takes an absolute `path` and `sha256`.
+   The release list and `"release/unit.toml"` go together. Staging keeps
+   them under `manifests` in the base and sets that location for both
+   deploy roles. Leave the `manifests` setting out of their profiles.
+   The two roles need different versions:
+
+   - The agent checks each order's target version of its own units.
+     Whenever the wanted set includes `release`, an ordinary order for
+     any unit rechecks that whole set, so an agent with only `tree` also
+     needs the wanted release pair. A signed or override order of
+     `release` needs its own. Each unit in `agent.units` needs a version
+     for this host's platform before the agent is staged.
+   - The service makes the same checks for the whole fleet, and checks
+     compatibility between units. Supply the target's wanted version and
+     the version it replaces on each host. For every other unit on any
+     host supply the wanted, installed and prior (rollback) versions.
+     Staging cannot see the fleet, so compare the archive with
+     `doc.deploy.set` and the host reports before a roll.
+
+   Both profiles need `repo` and `keys.install` with public user NKeys.
+   `keys` holds only `install` and `restart`, which stay disjoint. The
+   service needs `signer` and the agent its complete `[agent]` table. A
+   pinned profile cannot be completed later. Each archived file adds a
+   pin to the host file, which stays under 16 MiB. Staging refuses a
+   batch that would cross it before publishing any file. Before a
+   rollout stage a table with only the new versions. A staged version
+   never changes. Take the files from the landing commit: staging checks
+   the digest, contract and unit but cannot confirm the commit. An
+   archived file without a review stops staging and fails doctor,
+   including when no deploy role is staged. After an interruption repeat
+   the same table.
+
+   A deploy role staged before this archive receives the location with
+   the first versions, so supply every version it needs in that table
+   and restart the role afterwards. Until then repeating the service's
+   program leaves it unchanged, and the agent's is refused. If
+   `manifests` was set by hand, stage the versions together with the
+   program and without that setting. The deploy agent on macOS remains
+   refused (#2777).
 
    The command tree is `.local/bin/v3` under the role home, inside cap's
    existing read grant. Only commands, manifests and reviewed skills go

@@ -1,4 +1,6 @@
 //! v2's command and store cases at the new request boundary.
+mod review;
+
 use super::*;
 use hgl_ai_kit::{Draft, Place, ScriptedClock, State, hub::memory::MemoryHub};
 use serde_json::{Value, json};
@@ -184,6 +186,274 @@ async fn owner_only_across_replacement_removal_and_revert() {
     m.env.sender = "other".into();
     m.env.role = Some("controller".into());
     refuse(&ctx, &m).await;
+}
+
+fn from(sender: &str, mut m: Message) -> Message {
+    m.env.sender = sender.into();
+    m
+}
+fn revert(id: &str, revision: &Value) -> Message {
+    message(
+        "operator",
+        id,
+        json!({"by":"op","reason":"undo","revert":revision}),
+    )
+}
+// A refusal leaves the document, its revision and its history as they were.
+async fn refuse_intact(ctx: &Ctx, m: &Message) {
+    let log = store::log(ctx.hub.as_ref()).await.unwrap();
+    let revision = ctx.hub.doc_get(RULES).await.unwrap().map(|d| d.revision);
+    refuse(ctx, m).await;
+    let mut stale = m.clone();
+    stale.env.id = format!("{}-stale", m.env.id);
+    stale.body["if_revision"] = json!(0);
+    refuse(ctx, &stale).await;
+    assert_eq!(store::log(ctx.hub.as_ref()).await.unwrap(), log);
+    assert_eq!(
+        ctx.hub.doc_get(RULES).await.unwrap().map(|d| d.revision),
+        revision
+    );
+    assert!(
+        ctx.hub
+            .doc_get(&store::receipt(&stale.env.id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn each_owner_field_changes_only_through_an_owner_channel() {
+    let ctx = with_model().await;
+    assert_eq!(
+        Rules.handle(&ctx, &login("b", 2, true)).await,
+        Handled::Done
+    );
+    let account = current(&ctx).await["accounts"]["a"].clone();
+    let rule = fleet()["screen_rules"]["r1"].clone();
+    let mut retired = rule.clone();
+    retired["retired_at"] = json!("20261218T123000Z");
+    let place = json!({"repo":"hgl-ai","path":"context/implementor"});
+    let mut actions = json!(fleet::default_owner_only());
+    actions[0] = json!("release tags only");
+    let cases = [
+        ("runbook", fleet()["runbook"].clone()),
+        ("seat", json!([control()])),
+        ("context.layers.implementor", place.clone()),
+        (
+            "context",
+            json!({"layers":{"implementor":place},"distil":["architect"]}),
+        ),
+        ("screen_rules.r1", rule.clone()),
+        ("screen_rules", json!({"r1":retired})),
+        ("accounts.b", account.clone()),
+        ("fleet.bridge_hosts.build-a", json!(["control"])),
+        ("fleet", json!({"bridge_hosts":{"build-b":["control"]}})),
+        ("fleet", json!({"owner_only":actions})),
+    ];
+    for (i, (key, value)) in cases.into_iter().enumerate() {
+        let m = set(&format!("c{i}"), key, value);
+        refuse_intact(&ctx, &controller(m.clone())).await;
+        let sender = ["operator", "console", "slack"][i % 3];
+        let done = ok(&ctx, &from(sender, m)).await;
+        assert_eq!(done["state"], "changed", "{key} from {sender}");
+    }
+    // Every owner field is now set: a controller may neither clear nor
+    // replace one, and an owner's identical write is no revision.
+    let doc = current(&ctx).await;
+    for (key, value) in [
+        ("runbook", Value::Null),
+        ("seat", Value::Null),
+        ("context", json!({})),
+        ("screen_rules", json!({})),
+        ("accounts.b", Value::Null),
+        ("fleet", json!({})),
+    ] {
+        refuse_intact(&ctx, &controller(set("clear", key, value))).await;
+    }
+    for key in [
+        "runbook",
+        "seat",
+        "context",
+        "screen_rules",
+        "accounts",
+        "fleet",
+    ] {
+        let same = ok(&ctx, &set(&format!("same-{key}"), key, doc[key].clone())).await;
+        assert_eq!(same["state"], "unchanged", "{key}");
+    }
+    // The controller still tunes an account's limits, not its placement.
+    let mut limits = account.clone();
+    limits["workers"] = json!(2);
+    ok(
+        &ctx,
+        &controller(set("limits", "accounts.a", limits.clone())),
+    )
+    .await;
+    for field in ["host", "user", "runtime"] {
+        let mut moved = limits.clone();
+        moved[field] = json!("other");
+        refuse_intact(&ctx, &controller(set("move", "accounts.a", moved))).await;
+    }
+    refuse_intact(&ctx, &controller(set("drop", "accounts", Value::Null))).await;
+    assert_eq!(current(&ctx).await["accounts"]["a"], limits);
+}
+
+#[tokio::test]
+async fn a_controller_revert_keeps_the_owner_fields_or_is_refused() {
+    let (_, ctx) = fixture();
+    let first = ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
+    let rule = fleet()["screen_rules"]["r1"].clone();
+    ok(&ctx, &set("rule", "screen_rules.r1", rule)).await;
+    let ruled = ok(&ctx, &controller(set("cap2", "tasks_in_hand", json!(2)))).await;
+    ok(&ctx, &controller(set("cap3", "tasks_in_hand", json!(3)))).await;
+    ok(&ctx, &set("book", "runbook", fleet()["runbook"].clone())).await;
+    // Back past the owner's runbook and screen rule: refused whole.
+    for to in [&first, &ruled] {
+        refuse_intact(&ctx, &controller(revert("undo", &to["revision"]))).await;
+    }
+    assert_eq!(current(&ctx).await["tasks_in_hand"], 3);
+    // An owner change since then is the same for every reader: allowed.
+    ok(&ctx, &set("unbook", "runbook", Value::Null)).await;
+    let back = ok(&ctx, &controller(revert("undo", &ruled["revision"]))).await;
+    assert_eq!(back["state"], "changed");
+    assert_eq!(current(&ctx).await["tasks_in_hand"], 2);
+    let log = store::log(ctx.hub.as_ref()).await.unwrap();
+    assert_eq!(log.last().unwrap()["keys"], json!(["tasks_in_hand"]));
+    // The owner may revert the screen rule away.
+    ok(&ctx, &from("console", revert("owner", &first["revision"]))).await;
+    assert!(current(&ctx).await.get("screen_rules").is_none());
+}
+
+// r15 on #2918: an owner edit that leaves only nested defaults behind
+// still lets the controller revert its own change; a real one does not.
+#[tokio::test]
+async fn a_controller_revert_compares_nested_owner_defaults_by_effective_value() {
+    let core = json!({"repo":"hgl-ai","path":"context/core"});
+    let place = json!({"repo":"hgl-ai","path":"context/implementor"});
+    let rule = fleet()["screen_rules"]["r1"].clone();
+    assert!(rule.get("mode").is_none());
+    let mut shadow = rule.clone();
+    shadow["mode"] = json!("shadow");
+    let mut reply = shadow.clone();
+    reply["reply"] = json!("");
+    let mut changed = rule.clone();
+    changed["when"] = json!("a different policy");
+    type Edits = Vec<(&'static str, Value)>;
+    let cases: [(Value, Edits, bool); 6] = [
+        (
+            json!({"context":{"core":core}}),
+            vec![
+                ("context.layers.implementor", place.clone()),
+                ("context.layers.implementor", Value::Null),
+            ],
+            true,
+        ),
+        (
+            json!({"context":{"core":core}}),
+            vec![("context.layers.implementor", place.clone())],
+            false,
+        ),
+        (
+            json!({"screen_rules":{"r1":rule}}),
+            vec![("screen_rules.r1", shadow)],
+            true,
+        ),
+        (
+            json!({"screen_rules":{"r1":rule}}),
+            vec![("screen_rules.r1", reply)],
+            true,
+        ),
+        (
+            json!({"screen_rules":{"r1":rule}}),
+            vec![("screen_rules.r1", changed)],
+            false,
+        ),
+        (
+            json!({"runbook":fleet()["runbook"]}),
+            vec![("runbook", {
+                let mut b = fleet()["runbook"].clone();
+                b["text"] = json!("- A different standing rule.\n");
+                b
+            })],
+            false,
+        ),
+    ];
+    for (i, (start, edits, allowed)) in cases.into_iter().enumerate() {
+        let (_, ctx) = fixture();
+        for (key, value) in start.as_object().unwrap() {
+            ok(&ctx, &set("start", key, value.clone())).await;
+        }
+        let saved = ok(&ctx, &set("one", "tasks_in_hand", json!(1))).await;
+        ok(&ctx, &controller(set("two", "tasks_in_hand", json!(2)))).await;
+        for (n, (key, value)) in edits.into_iter().enumerate() {
+            ok(&ctx, &set(&format!("owner{n}"), key, value)).await;
+        }
+        let undo = controller(revert("undo", &saved["revision"]));
+        if allowed {
+            assert_eq!(ok(&ctx, &undo).await["state"], "changed", "case {i}");
+            assert_eq!(current(&ctx).await["tasks_in_hand"], 1, "case {i}");
+        } else {
+            refuse_intact(&ctx, &undo).await;
+            assert_eq!(current(&ctx).await["tasks_in_hand"], 2, "case {i}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn controller_fleet_edits_compare_owner_fields_by_effective_value() {
+    let (_, ctx) = fixture();
+    ok(
+        &ctx,
+        &controller(set("plain", "fleet", json!({"feature_intake":true}))),
+    )
+    .await;
+    // Explicitly empty hosts and the default owner-only list are no change.
+    let defaults =
+        json!({"feature_intake":true,"bridge_hosts":{},"owner_only":fleet::default_owner_only()});
+    let same = ok(&ctx, &controller(set("defaults", "fleet", defaults))).await;
+    assert_eq!(same["state"], "changed");
+    let host = set("host", "fleet.bridge_hosts.build-a", json!(["b", "a"]));
+    ok(&ctx, &from("slack", host)).await;
+    // Seats are a set: their order is no change.
+    let reordered = json!({"feature_intake":false,"bridge_hosts":{"build-a":["a","b"]}});
+    ok(&ctx, &controller(set("order", "fleet", reordered))).await;
+    // Removing the last host leaves an empty map, which equals none.
+    ok(
+        &ctx,
+        &set("last", "fleet.bridge_hosts.build-a", Value::Null),
+    )
+    .await;
+    assert_eq!(current(&ctx).await["fleet"]["bridge_hosts"], json!({}));
+    ok(
+        &ctx,
+        &controller(set("after", "fleet", json!({"feature_intake":true}))),
+    )
+    .await;
+    let again = ok(
+        &ctx,
+        &controller(set("again", "fleet", json!({"feature_intake":true}))),
+    )
+    .await;
+    assert_eq!(again["state"], "unchanged");
+    ok(
+        &ctx,
+        &controller(set("cap", "fleet.open_prs.demo", json!(3))),
+    )
+    .await;
+    assert_eq!(
+        current(&ctx).await["fleet"],
+        json!({"feature_intake":true,"open_prs":{"demo":3}})
+    );
+    // An edit that changes an owner field with an ordinary one is refused whole.
+    let mixed = json!({"feature_intake":false,"open_prs":{"demo":3},"owner_only":["release tags"]});
+    refuse_intact(&ctx, &controller(set("mixed", "fleet", mixed))).await;
+    refuse_intact(
+        &ctx,
+        &controller(set("owner_only", "fleet.owner_only", json!(["x"]))),
+    )
+    .await;
+    assert_eq!(current(&ctx).await["fleet"]["feature_intake"], true);
 }
 
 #[tokio::test]

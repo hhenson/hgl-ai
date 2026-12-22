@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    hub::{cred::Credential, is_host, new_id},
+    hub::{cred::Credential, is_head, is_host, new_id},
     testing::player::UnitToml,
 };
 #[cfg(all(test, feature = "integration"))]
@@ -31,7 +31,11 @@ pub struct Stage {
     machine: String,
     user: String,
     endpoint: String,
+    #[serde(default)]
     program: BTreeMap<String, Program>,
+    /// Landing commit, then `<unit>/unit.toml` or `release/release.toml`.
+    #[serde(default)]
+    manifests: BTreeMap<String, BTreeMap<String, Policy>>,
     landing: Option<Policy>,
     tree: Option<Tree>,
     #[serde(default)]
@@ -60,7 +64,7 @@ pub struct Policy {
     pub path: PathBuf,
     pub sha256: String,
 }
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub host: String,
@@ -120,7 +124,7 @@ impl Settings {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Login {
     pub user: String,
     pub runtime: String,
@@ -135,6 +139,8 @@ pub struct Host {
     _lock: files::DirectoryLock,
     previous: Option<String>,
     pub tables: toml::Table,
+    /// Each open reads the host file whole.
+    record_limit: usize,
 }
 
 fn identity(tool: &str, arg: &str) -> Result<String> {
@@ -230,7 +236,7 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
             .clone()
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid install record"))?;
-        launch::verify(managed, home, &settings)?;
+        launch::verify(managed, base, home, &settings)?;
     } else {
         let host = tables
             .get("bridge")
@@ -243,6 +249,28 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
         );
     }
     Ok(())
+}
+
+fn platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos-arm64"
+    } else if cfg!(target_arch = "aarch64") {
+        "linux-arm64"
+    } else {
+        "linux-x86_64"
+    }
+}
+
+fn unit_manifest(text: &str) -> Result<UnitToml> {
+    let value: toml::Table =
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid manifest"))?;
+    ensure!(
+        crate::reader::accepts("file.unit.v1", &serde_json::to_value(&value)?),
+        "invalid unit contract"
+    );
+    value
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid manifest"))
 }
 
 fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
@@ -300,6 +328,7 @@ impl Host {
             _lock: lock,
             previous,
             tables,
+            record_limit: crate::managed::READ_LIMIT,
         })
     }
 
@@ -318,19 +347,36 @@ impl Host {
         Ok(settings)
     }
 
-    pub fn save(&mut self, settings: &Settings) -> Result<()> {
-        // Kit readers see only their own table. Rebuild the bridge view on
-        // every save, including logins installed before bridge staging.
-        let bridge = self
-            .tables
+    // Kit readers see only their own table. Rebuild the bridge view on
+    // every save, including logins installed before bridge staging.
+    fn record(&self, tables: &mut toml::Table, settings: &Settings) -> Result<String> {
+        let bridge = tables
             .entry("bridge".to_owned())
             .or_insert_with(|| toml::Table::new().into())
             .as_table_mut()
             .context("invalid bridge settings")?;
         bridge.insert("logins".into(), toml::Value::try_from(&settings.logins)?);
-        self.tables
-            .insert("install".into(), toml::Value::try_from(settings)?);
-        let text = toml::to_string(&self.tables)?;
+        tables.insert("install".into(), toml::Value::try_from(settings)?);
+        let text = toml::to_string(tables)?;
+        ensure!(
+            text.len() <= self.record_limit,
+            "the host file would exceed {} bytes",
+            self.record_limit
+        );
+        Ok(text)
+    }
+
+    // Before publication: a saved record that no open can read would leave
+    // the published files without their pins.
+    fn preflight(&self, settings: &Settings) -> Result<()> {
+        self.record(&mut self.tables.clone(), settings).map(drop)
+    }
+
+    pub fn save(&mut self, settings: &Settings) -> Result<()> {
+        let mut tables = std::mem::take(&mut self.tables);
+        let text = self.record(&mut tables, settings);
+        self.tables = tables;
+        let text = text?;
         let journal = self.base.join(".host-generation");
         let before = self.managed.read(&journal)?;
         if Some(&text) != self.previous.as_ref() {
@@ -438,6 +484,45 @@ impl Host {
         Ok((keys, hosts, name))
     }
 
+    // Name the replacement of a pinned file in the prior record first. A
+    // restart then accepts the file on either side of its rename.
+    fn announce(
+        &mut self,
+        (tables, mut settings): (toml::Table, Settings),
+        ready: &launch::Ready,
+    ) -> Result<()> {
+        if !ready.expect(&mut settings) {
+            return Ok(());
+        }
+        let incoming = std::mem::replace(&mut self.tables, tables);
+        self.save(&settings)?;
+        self.tables = incoming;
+        Ok(())
+    }
+
+    /// Deploy reads any version it finds, so each file needs a pin, and each
+    /// staged reader has to look there.
+    pub fn has_archive(&self, settings: &Settings) -> bool {
+        launch::Bundle::default().has_manifests(self, settings)
+            || self.base.join("manifests").symlink_metadata().is_ok()
+    }
+
+    pub fn check_manifests(&self, settings: &Settings) -> Result<()> {
+        let staged = launch::Bundle::default();
+        staged.reconcile(self, settings)?;
+        ensure!(
+            staged.has_manifests(self, settings),
+            "no archived manifests"
+        );
+        for app in launch::READERS {
+            ensure!(
+                !settings.program.contains_key(app) || launch::located(self, app)?,
+                "{app} reads its manifests elsewhere"
+            );
+        }
+        Ok(())
+    }
+
     pub fn stage(&mut self, s: Stage) -> Result<()> {
         ensure!(
             is_host(&s.host)
@@ -455,7 +540,10 @@ impl Host {
                         .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
             "invalid hub endpoint"
         );
-        ensure!(!s.program.is_empty(), "no reviewed programs");
+        ensure!(
+            !s.program.is_empty() || !s.manifests.is_empty(),
+            "no reviewed programs or manifests"
+        );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
             ensure!(
@@ -466,6 +554,8 @@ impl Host {
         } else {
             Settings::bootstrap(&s.host, &s.user, &s.endpoint)
         };
+        launch::settle(self, &mut settings)?;
+        let prior = (self.tables.clone(), settings.clone());
         if !cfg!(target_os = "macos") {
             ensure!(
                 self.tables
@@ -512,17 +602,12 @@ impl Host {
         for (name, policy) in &s.skills {
             bundle.skill(self, name, policy)?;
         }
+        // Agents check these when their launchers are added below.
+        bundle.manifests(self, &s.manifests)?;
+        bundle.reconcile(self, &settings)?;
         for (role, input) in &s.program {
             let manifest = fs::read_to_string(&input.manifest)?;
-            let value: toml::Table =
-                toml::from_str(&manifest).map_err(|_| anyhow::anyhow!("invalid manifest"))?;
-            ensure!(
-                crate::reader::accepts("file.unit.v1", &serde_json::to_value(&value)?),
-                "invalid unit contract"
-            );
-            let unit: UnitToml = value
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid manifest"))?;
+            let unit = unit_manifest(&manifest)?;
             let name = unit.name.as_str();
             ensure!(
                 is_host(name) && !name.starts_with(|c: char| c.is_ascii_digit()),
@@ -538,15 +623,8 @@ impl Host {
                     ),
                 "unknown unit"
             );
-            let platform = if cfg!(target_os = "macos") {
-                "macos-arm64"
-            } else if cfg!(target_arch = "aarch64") {
-                "linux-arm64"
-            } else {
-                "linux-x86_64"
-            };
             ensure!(
-                !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform),
+                !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
             let service = account.is_some_and(|u| u.identity.is_some());
@@ -693,9 +771,15 @@ impl Host {
                 }
             }
         }
-        bundle.install(self, &mut settings)?;
+        if !s.manifests.is_empty() {
+            bundle.locate_readers(self, &settings)?;
+        }
+        let ready = bundle.check(self, &mut settings)?;
+        self.preflight(&settings)?;
+        self.announce(prior, &ready)?;
+        ready.publish(self)?;
         self.save(&settings)?;
-        report!("staged reviewed programs, activation remains separate");
+        report!("staged reviewed inputs, activation remains separate");
         Ok(())
     }
 }

@@ -750,3 +750,34 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         );
     }
 }
+
+/// hgl-ai#2913: a Ready pass stored before base markers bound Ready reuse
+/// may cover a marked recipe with no prepared base. At the same head and
+/// main it answers no gate; a pass under the current policy still does.
+#[tokio::test(start_paused = true)]
+async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let (head, main) = ("a".repeat(40), "b".repeat(40));
+    let ready = json!({"repo":"demo","unit":"demo","head":head,"purpose":"ready"});
+    use sha2::{Digest, Sha256};
+    let old = hex::encode(Sha256::digest(
+        w.lane.ready_input(&ready, &main).unwrap().to_string(),
+    ));
+    let current = w.lane.ready_key(&ready, &main).unwrap();
+    assert_ne!(old, current);
+    let mut gate = record(SECOND, "running");
+    gate["purpose"] = "gate".into();
+    gate["base"] = main.clone().into();
+    gate["asked"] = json!({"request":{"body":
+        {"repo":"demo","unit":"demo","head":head,"base":main,"purpose":"gate"}}});
+    std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
+    for (stored, answers) in [(old, false), (current, true)] {
+        let (_, h) = hub();
+        let mut proof = record(FIRST, "pass");
+        proof["ready_key"] = stored.into();
+        h.doc_create(&key(FIRST), proof).await.unwrap();
+        let answer = w.ready_gate(h.as_ref(), &gate).await.unwrap();
+        assert_eq!(answer.is_some(), answers);
+    }
+}

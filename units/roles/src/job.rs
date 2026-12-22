@@ -64,6 +64,37 @@ pub fn build_id(s: &str) -> bool {
     matches(s, r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 }
 
+/// The handoff record in force, as a turn request carries it.
+pub fn check_handoff(h: &Value) -> Result<()> {
+    let role = &h["record"]["role"];
+    ensure!(
+        h["revision"].is_u64()
+            && role["turn"].as_str().is_some_and(turn_id)
+            && role.get("asked").is_none_or(|v| v
+                .as_array()
+                .is_some_and(|a| a.iter().all(|i| i.as_str().is_some_and(id))))
+            && role
+                .get("commits")
+                .is_none_or(|v| v.as_array().is_some_and(|a| a
+                    .iter()
+                    .all(|i| i.as_str().is_some_and(|s| crate::check_head(s).is_ok()))))
+            && role.get("owed").is_none_or(Value::is_boolean)
+            && h["record"].get("model").is_none_or(|m| {
+                m["turn"].as_str().is_some_and(turn_id)
+                    && ["done", "next", "open", "found"].iter().all(|k| {
+                        m.get(*k)
+                            .is_none_or(|t| t.as_str().is_some_and(|t| t.chars().count() <= 4000))
+                    })
+                    && m.get("layer").is_none_or(Value::is_array)
+            })
+            && role["head"]
+                .as_str()
+                .is_some_and(|s| crate::check_head(s).is_ok()),
+        "bad handoff record"
+    );
+    Ok(())
+}
+
 impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
         let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
@@ -119,27 +150,7 @@ impl Job {
             );
         }
         if let Some(h) = &j.handoff {
-            let role = &h["record"]["role"];
-            ensure!(
-                h["revision"].is_u64()
-                    && role["turn"].as_str().is_some_and(turn_id)
-                    && role.get("asked").is_none_or(|v| v
-                        .as_array()
-                        .is_some_and(|a| a.iter().all(|i| i.as_str().is_some_and(id))))
-                    && role
-                        .get("commits")
-                        .is_none_or(|v| v.as_array().is_some_and(|a| a
-                            .iter()
-                            .all(|i| i.as_str().is_some_and(|s| crate::check_head(s).is_ok()))))
-                    && role.get("owed").is_none_or(Value::is_boolean)
-                    && h["record"]
-                        .get("model")
-                        .is_none_or(|m| m["turn"].as_str().is_some_and(turn_id))
-                    && role["head"]
-                        .as_str()
-                        .is_some_and(|s| crate::check_head(s).is_ok()),
-                "bad handoff record"
-            );
+            check_handoff(h)?;
         }
         if let Some(t) = &j.thread {
             ensure!(
