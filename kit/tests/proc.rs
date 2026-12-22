@@ -8,6 +8,10 @@ use hgl_ai_kit::adaptor::proc::{
 };
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 
+/// A helper that cannot be read counts against each run beside it: a test that starts one
+/// holds this alone, and one that needs its run reaped shares it.
+static HELPER: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 async fn run_plain(spec: &CmdSpec) -> hgl_ai_kit::adaptor::proc::Run {
     run(
         spec,
@@ -45,6 +49,7 @@ async fn the_turn_note_token_is_masked_on_stdout_and_stderr() {
 
 #[tokio::test]
 async fn lines_exit_and_stderr() {
+    let _none = HELPER.read().await;
     let d = OwnedDir::new("kit-proc").unwrap();
     let mut got = Vec::new();
     let script = "echo \"$FIRST_LINE\"; printf 'b\\nc'; echo oops >&2; exit 3";
@@ -86,6 +91,7 @@ async fn an_over_long_line_is_skipped_not_fatal() {
 /// sleep (hgl-ai#1941).
 #[tokio::test]
 async fn helpers_left_after_a_clean_exit_are_reaped() {
+    let _none = HELPER.read().await;
     let d = OwnedDir::new("kit-proc").unwrap();
     let f = d.path().join("pids");
     let script = format!(
@@ -124,4 +130,108 @@ async fn spawn_failures_that_a_retry_cannot_fix() {
     // A missing directory may be made again: retried.
     let r = run_plain(&sh("true", &d.path().join("gone"))).await;
     assert!(matches!(r.ended, Ended::SpawnFailed(_)), "{:?}", r.ended);
+}
+
+#[cfg(target_os = "linux")]
+mod unreadable {
+    //! A helper as `ssh-agent` is: in a session of its own, and closed to other processes
+    //! of its user (hgl-ai#3038). It is this program, run again.
+    use super::*;
+    use hgl_ai_kit::adaptor::proc::{Limits, TreeId, reap_since, started};
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    const READY: &str = "KIT_PROC_HELPER_READY";
+
+    /// Not a test: the helper, where [`READY`] names the file that it opens once closed. It
+    /// ends when it is killed.
+    #[test]
+    fn helper() {
+        let Some(ready) = std::env::var_os(READY) else {
+            return;
+        };
+        // SAFETY: each call changes only this process.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 0), 0);
+            std::fs::write(ready, std::process::id().to_string()).unwrap();
+            loop {
+                libc::pause();
+            }
+        }
+    }
+
+    /// Ends the helper that a test started.
+    struct Helper(i32);
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            // SAFETY: kill(2) only sends a signal, to this test's own process.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    fn command() -> Vec<std::ffi::OsString> {
+        let exe = std::env::current_exe().unwrap();
+        vec![exe.into(), "--exact".into(), "unreadable::helper".into()]
+    }
+
+    #[tokio::test]
+    async fn one_that_a_run_left_is_not_reported_as_reaped() {
+        let _alone = HELPER.write().await;
+        let d = OwnedDir::new("kit-proc").unwrap();
+        // The shell reads the pid from the pipe, so the run ends once the helper is closed.
+        let script = "mkfifo ready; setsid \"$@\" </dev/null >/dev/null 2>&1 & \
+            read -r pid <ready; echo \"$pid\"";
+        let mut spec = sh(script, d.path());
+        spec.args.push("sh".into());
+        spec.args.extend(command());
+        spec.env.push((READY.into(), "ready".into()));
+        let mut pid = None;
+        let limits = Limits {
+            kill_grace: Duration::ZERO,
+            ..limits()
+        };
+        let m = marker("unreadable");
+        let r = run(&spec, &[], &Masker::default(), limits, &m, |l| {
+            pid = l.parse().ok();
+        })
+        .await;
+        let helper = Helper(pid.expect("the helper's pid"));
+        assert!(r.ended.success() && alive(helper.0), "{r:?}");
+        assert!(!r.reaped);
+    }
+
+    /// One that was there before the run is not of it.
+    #[tokio::test]
+    async fn one_from_before_the_run_does_not_count() {
+        let _alone = HELPER.write().await;
+        let d = OwnedDir::new("kit-proc").unwrap();
+        let ready = d.path().join("ready");
+        let made = Command::new("mkfifo").arg(&ready).status().unwrap();
+        assert!(made.success());
+        let [program, args @ ..] = &command()[..] else {
+            unreachable!()
+        };
+        let mut child = Command::new(program)
+            .args(args)
+            .env(READY, &ready)
+            .process_group(0)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let helper = Helper(pid);
+        assert_eq!(std::fs::read_to_string(&ready).unwrap(), pid.to_string());
+        let at = started(pid).unwrap();
+        let tree = TreeId {
+            marker: Some(marker("before")),
+            pgid: None,
+        };
+        let reaped = async |since| reap_since(&tree, since, Duration::ZERO, Duration::ZERO).await;
+        assert!(!reaped(Some(at)).await);
+        assert!(reaped(Some(at + 1)).await && reaped(None).await);
+        drop(helper);
+        child.wait().unwrap();
+    }
 }

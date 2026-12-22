@@ -252,6 +252,8 @@ pub async fn run(
     };
     // The CLI leads its own session, and so its process group.
     tree.pgid = i32::try_from(child.id()).ok();
+    // Read before it is waited for, so its pid is still its own.
+    let since = tree.pgid.and_then(started);
     let mut guard = Guard { tree: tree.clone() };
     if let Some(mut w) = child.stdin.take() {
         let input = spec.input.clone();
@@ -302,7 +304,7 @@ pub async fn run(
     })
     .await;
     drop(lrx);
-    let reaped = reap(&tree, limits.kill_grace, REAP_WAIT).await;
+    let reaped = reap_since(&tree, since, limits.kill_grace, REAP_WAIT).await;
     if reaped {
         guard.disarm();
     }
@@ -390,6 +392,8 @@ struct Listing {
     pids: Vec<i32>,
     // What could not be read can block completion but cannot authorize a signal.
     inconclusive: bool,
+    /// The processes that make it so.
+    unread: Vec<i32>,
 }
 
 impl Listing {
@@ -401,30 +405,44 @@ impl Listing {
 /// SIGTERM what is left of the tree, wait up to `grace`, SIGKILL, wait up to `wait`.
 /// `true` when nothing of it is left.
 pub async fn reap(t: &TreeId, grace: Duration, wait: Duration) -> bool {
-    let initial = imp::listing(t);
-    if initial.pids.is_empty() {
-        return initial.gone();
-    }
-    imp::signal(t, libc::SIGTERM);
-    if gone_within(t, grace).await {
-        return true;
-    }
-    imp::signal(t, libc::SIGKILL);
-    if gone_within(t, wait).await {
-        return true;
-    }
-    tracing::error!(left = ?members(t), "could not verify run cleanup after SIGKILL");
-    false
+    reap_since(t, None, grace, wait).await
 }
 
-async fn gone_within(t: &TreeId, d: Duration) -> bool {
+/// [`reap`], of a run whose CLI started at `since` ([`started`]): a process of this user
+/// and control group that started no earlier, and whose environment cannot be read, may be of the run. It is
+/// never signalled. It has the `grace` to go, as one that is just ending does; then the
+/// answer is `false`.
+pub async fn reap_since(t: &TreeId, since: Option<u64>, grace: Duration, wait: Duration) -> bool {
+    let initial = imp::listing(t, since);
+    if initial.gone() {
+        return true;
+    }
+    if !initial.pids.is_empty() {
+        imp::signal(t, libc::SIGTERM);
+    }
+    let mut left = listed_within(t, since, grace, Listing::gone).await;
+    if !left.pids.is_empty() {
+        imp::signal(t, libc::SIGKILL);
+        left = listed_within(t, since, wait, |l| l.pids.is_empty()).await;
+    }
+    if !left.gone() {
+        tracing::error!(left = ?left.pids, unread = ?left.unread, "could not verify run cleanup");
+    }
+    left.gone()
+}
+
+/// The processes of the tree once `done` holds of them, or after `d`.
+async fn listed_within(
+    t: &TreeId,
+    since: Option<u64>,
+    d: Duration,
+    done: fn(&Listing) -> bool,
+) -> Listing {
     let end = Instant::now() + d;
     loop {
-        if imp::listing(t).gone() {
-            return true;
-        }
-        if Instant::now() >= end {
-            return false;
+        let listing = imp::listing(t, since);
+        if done(&listing) || Instant::now() >= end {
+            return listing;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -432,7 +450,13 @@ async fn gone_within(t: &TreeId, d: Duration) -> bool {
 
 /// Live (non-zombie) processes of the tree, never this process.
 pub fn members(t: &TreeId) -> Vec<i32> {
-    imp::listing(t).pids
+    imp::listing(t, None).pids
+}
+
+/// When `pid` started, in the kernel's ticks since the boot; `None` where it is gone, or
+/// where the system has no `/proc`.
+pub fn started(pid: i32) -> Option<u64> {
+    imp::started(pid)
 }
 
 /// Send `sig` to the run's process group, if it has one.
@@ -452,7 +476,7 @@ mod imp {
     use std::collections::BTreeSet;
     use std::io::Read as _;
 
-    pub(super) fn listing(t: &TreeId) -> Listing {
+    pub(super) fn listing(t: &TreeId, since: Option<u64>) -> Listing {
         if t.marker.is_none() && t.pgid.is_none() {
             return Listing::default();
         }
@@ -483,15 +507,21 @@ mod imp {
                 if forking {
                     continue;
                 }
-                if t.pgid.is_some_and(|g| g == pgrp)
-                    || marker.as_ref().is_some_and(|m| has_env(pid, m))
-                {
+                if t.pgid.is_some_and(|g| g == pgrp) {
                     out.insert(pid);
+                } else if let Some(m) = &marker {
+                    match has_env(pid, m) {
+                        Ok(true) => _ = out.insert(pid),
+                        Ok(false) => {}
+                        Err(_) if may_be_since(since, pid) => result.unread.push(pid),
+                        Err(_) => {}
+                    }
                 }
             }
         } else {
             result.inconclusive = true;
         }
+        result.inconclusive |= !result.unread.is_empty();
         result.pids = out
             .into_iter()
             .filter(|p| {
@@ -501,11 +531,25 @@ mod imp {
         result
     }
 
-    /// `(state, ppid, pgrp)`.
-    fn stat(pid: i32) -> Option<(char, i32, i32)> {
+    fn group_of(pid: &str) -> Option<String> {
+        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
+    }
+
+    /// The fields of `/proc/PID/stat` from the third, `state`, on.
+    fn fields(pid: i32) -> Option<String> {
         let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // `pid (comm) state ppid pgrp ...`; comm may hold spaces and parens.
-        let rest = &s[s.rfind(')')? + 1..];
+        Some(s[s.rfind(')')? + 1..].to_owned())
+    }
+
+    /// The 22nd field, `starttime`.
+    pub(super) fn started(pid: i32) -> Option<u64> {
+        fields(pid)?.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    /// `(state, ppid, pgrp)`.
+    fn stat(pid: i32) -> Option<(char, i32, i32)> {
+        let rest = fields(pid)?;
         let mut f = rest.split_whitespace();
         let state = f.next()?.chars().next()?;
         let ppid = f.next()?.parse().ok()?;
@@ -513,19 +557,39 @@ mod imp {
         Some((state, ppid, pgrp))
     }
 
-    fn has_env(pid: i32, needle: &[u8]) -> bool {
-        let Ok(f) = std::fs::File::open(format!("/proc/{pid}/environ")) else {
-            return false;
-        };
+    /// Whether `needle` is in the environment of `pid`; the error where the kernel does
+    /// not let this process read it. One that has gone has none.
+    fn has_env(pid: i32, needle: &[u8]) -> std::io::Result<bool> {
         let mut buf = Vec::new();
-        if f.take(1 << 20).read_to_end(&mut buf).is_err() {
-            return false;
+        let read = std::fs::File::open(format!("/proc/{pid}/environ"))
+            .and_then(|f| f.take(1 << 20).read_to_end(&mut buf));
+        match read {
+            Ok(_) => Ok(buf.split(|b| *b == 0).any(|kv| kv == needle)),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(e),
+            Err(_) => Ok(false),
         }
-        buf.split(|b| *b == 0).any(|kv| kv == needle)
+    }
+
+    /// A live process of this user and of this process's control group that started no
+    /// earlier than the run, such as an agent that keeps its memory from other processes.
+    /// One of another user or group, as of another service or another capped run, is not
+    /// of this run.
+    fn may_be_since(since: Option<u64>, pid: i32) -> bool {
+        // SAFETY: getuid(2) only returns a number.
+        let me = unsafe { libc::getuid() };
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let uid = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().next());
+        since.is_some_and(|run| started(pid).is_some_and(|p| p >= run))
+            && uid.is_some_and(|u| u.parse() == Ok(me))
+            && group_of(&pid.to_string()) == group_of("self")
+            // The environment of one that has ended cannot be read either.
+            && stat(pid).is_some_and(|(s, _, _)| s != 'Z' && s != 'X')
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
-        for pid in listing(t).pids {
+        for pid in listing(t, None).pids {
             // SAFETY: kill(2) only sends a signal; no memory is shared.
             unsafe {
                 libc::kill(pid, sig);
@@ -542,7 +606,7 @@ mod imp {
     //! answers signal 0 still has a member.
     use super::{Listing, TreeId, signal_group};
 
-    pub(super) fn listing(t: &TreeId) -> Listing {
+    pub(super) fn listing(t: &TreeId, _: Option<u64>) -> Listing {
         let Some(g) = t.pgid.filter(|g| *g > 1) else {
             return Listing::default();
         };
@@ -550,8 +614,12 @@ mod imp {
         let alive = unsafe { libc::killpg(g, 0) } == 0;
         Listing {
             pids: if alive { vec![g] } else { Vec::new() },
-            inconclusive: false,
+            ..Listing::default()
         }
+    }
+
+    pub(super) fn started(_: i32) -> Option<u64> {
+        None
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
