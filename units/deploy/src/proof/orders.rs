@@ -3,7 +3,7 @@
 use super::*;
 use hgl_ai_kit::Place;
 
-const REPO: &str = "hgl-ai";
+const REPO: &str = "demo";
 const RELEASE: &str = "f";
 
 #[derive(Clone, Copy)]
