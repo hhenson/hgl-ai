@@ -636,12 +636,12 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
     }
 }
 
-struct LinkedFixture {
+pub(crate) struct LinkedFixture {
     _temp: tempfile::TempDir,
-    root: std::path::PathBuf,
+    pub root: std::path::PathBuf,
     common: std::path::PathBuf,
-    lane: Lane,
-    head: String,
+    pub lane: Lane,
+    pub head: String,
     empty: String,
 }
 
@@ -650,7 +650,7 @@ impl LinkedFixture {
         Self::with_recipe("repo='hgl-ai'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n").await
     }
 
-    async fn with_recipe(recipe: &str) -> Self {
+    pub async fn with_recipe(recipe: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let origin = root.join("origin");
@@ -702,7 +702,7 @@ impl LinkedFixture {
 
     // Register a detached worktree of the fixture's bare repository.
     // Git reads the backlinks and shares objects and remote-tracking refs.
-    fn linked(&self, name: &str, dir: &str, head: &str) -> std::path::PathBuf {
+    pub fn linked(&self, name: &str, dir: &str, head: &str) -> std::path::PathBuf {
         let common = &self.common;
         let src = self.root.join("tree root: shared").join(dir).join("src");
         let registration = common.join("worktrees").join(name);
@@ -728,7 +728,7 @@ impl LinkedFixture {
         src
     }
 
-    fn play(&self, command: &str, key: &str, src: &Path) {
+    pub fn play(&self, command: &str, key: &str, src: &Path) {
         fs::write(
             self.root.join(format!("{command}-response.json")),
             json!({"key":key,"dir":src.parent().unwrap()}).to_string(),

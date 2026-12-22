@@ -1,6 +1,8 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
 mod hosts;
+#[cfg(feature = "integration")]
+mod serving;
 use futures::FutureExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
 
@@ -114,6 +116,33 @@ async fn fresh_waits_for_the_new_record_and_checks_its_inputs() {
     }
 }
 
+/// hgl-ai#3024: the stop comes after the follower has read the leader's record.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_follower_leaves_a_queued_leader_at_a_stop_and_keeps_a_running_one() {
+    for (status, leaves) in [("queued", true), ("running", false)] {
+        let (_, h) = hub();
+        h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+        let leader = record(FIRST, status);
+        let written = h.doc_create(&key(FIRST), leader).await.unwrap();
+        let follower = record(THIRD, "running");
+        let (cancel, shutdown) = (Cancel::default(), Cancel::default());
+        let free = async { Ok(()) };
+        let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, free);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        shutdown.cancel();
+        if leaves {
+            assert!(matches!(waiting.await.unwrap(), Admitted::Successor));
+            continue;
+        }
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let mut passed = record(FIRST, "pass");
+        passed["fingerprint"] = CLAIM.into();
+        h.doc_update(&key(FIRST), passed, written).await.unwrap();
+        assert!(matches!(waiting.await.unwrap(), Admitted::Answer(..)));
+    }
+}
+
 async fn worker(root: &std::path::Path) -> Worker {
     let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
     Worker::new(Lane::new(cfg).await.unwrap())
@@ -133,6 +162,55 @@ async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
     assert_eq!(ended.value["status"], "not-run");
     assert_eq!(ended.value["not_run_cause"], "ended");
     worker.drained().await;
+}
+
+struct Activation;
+impl Admin for Activation {
+    fn remove_place(&self, _: &str) -> Result<Value> {
+        unreachable!()
+    }
+    fn refresh(&self, unit: &str) -> Result<()> {
+        assert_eq!(unit, "demo");
+        Ok(())
+    }
+}
+
+/// hgl-ai#3023
+#[tokio::test(start_paused = true)]
+async fn an_activation_during_a_main_build_leaves_its_end_answerable() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await.with_admin(Arc::new(Activation));
+    let way = |body: Value| {
+        let ov: Override = serde_json::from_value(body.clone()).unwrap();
+        let m = json!({"env":{"id":"ask","v":2,"kind":"req.builder.override",
+            "time":"20261218T172001Z","sender":"operator"},"body":body});
+        let m =
+            Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap();
+        let (worker, h) = (worker.clone(), h.clone());
+        async move { worker.way(h, &m, &ov).await }
+    };
+    let activate = json!({"way":"recipe","item":{"id":"demo"},"reason":"landed"});
+    let mut build = record(FIRST, "queued");
+    build["purpose"] = "artifact".into();
+    build["head"] = "1".repeat(40).into();
+    h.doc_create(&key(FIRST), build).await.unwrap();
+    // The build is held just after it took the main tree.
+    let gate = memory.gate(&format!("wrote:{}", key(FIRST)));
+    worker.dispatch(h.clone(), FIRST.into());
+    gate.reached().await;
+    let error = way(activate.clone())
+        .now_or_never()
+        .expect("the activation waits for the build")
+        .unwrap_err();
+    assert!(error.to_string().contains("main tree"), "{error}");
+    let end = way(json!({"way":"end","item":{"id":FIRST},"reason":"stop"}));
+    let (ended, ()) = tokio::join!(end, async { gate.open() });
+    let ended = ended.unwrap().after.unwrap();
+    assert_eq!(ended["not_run_cause"], "ended", "{ended}");
+    worker.drained().await;
+    let done = way(activate).await.unwrap();
+    assert_eq!(done.after, Some(json!({"unit":"demo"})));
 }
 
 #[tokio::test(start_paused = true)]
@@ -192,7 +270,8 @@ async fn a_follower_yields_its_tree_before_the_fresh_build_starts() {
     let waiting = record(THIRD, "running");
     let cancel = Cancel::default();
     let (released, observed) = tokio::sync::oneshot::channel();
-    let follower = admit_while(h.as_ref(), &waiting, CLAIM, &cancel, async {
+    let running = Cancel::default();
+    let follower = admit_while(h.as_ref(), &waiting, CLAIM, &cancel, &running, async {
         released.send(()).unwrap();
         Ok(())
     });
@@ -203,7 +282,76 @@ async fn a_follower_yields_its_tree_before_the_fresh_build_starts() {
             .unwrap();
     };
     let (result, ()) = tokio::join!(follower, fresh);
-    assert_eq!(result.unwrap().unwrap().0.id, SECOND);
+    let Admitted::Answer(result, _) = result.unwrap() else {
+        panic!("the fresh build answers")
+    };
+    assert_eq!(result.id, SECOND);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handover_leaves_a_follower_of_unstarted_work_to_the_successor() {
+    // The leader is queued, or named by the replaced record and not written yet.
+    for written in [true, false] {
+        // The stop comes before the wait, or during it.
+        for early in [true, false] {
+            let (_, h) = hub();
+            h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+            let mut old = record(FIRST, "pass");
+            old["replaced"] = json!({"by":SECOND});
+            h.doc_create(&key(FIRST), old).await.unwrap();
+            if written {
+                let mut fresh = record(SECOND, "queued");
+                fresh.as_object_mut().unwrap().remove("fingerprint");
+                h.doc_create(&key(SECOND), fresh).await.unwrap();
+            }
+            let follower = record(THIRD, "running");
+            let (cancel, shutdown) = (Cancel::default(), Cancel::default());
+            if early {
+                shutdown.cancel();
+            }
+            let mut released = false;
+            let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, async {
+                released = true;
+                Ok(())
+            });
+            let answer = {
+                tokio::pin!(waiting);
+                if !early {
+                    assert!(waiting.as_mut().now_or_never().is_none());
+                    shutdown.cancel();
+                }
+                waiting.now_or_never().expect("the follower still waits")
+            };
+            assert!(matches!(answer.unwrap(), Admitted::Successor));
+            assert!(released);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handover_still_gives_a_follower_its_running_leaders_result() {
+    let (_, h) = hub();
+    h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    let rev = h
+        .doc_create(&key(FIRST), record(FIRST, "running"))
+        .await
+        .unwrap();
+    let follower = record(SECOND, "running");
+    let (cancel, shutdown) = (Cancel::default(), Cancel::default());
+    let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, async {
+        Ok(())
+    });
+    tokio::pin!(waiting);
+    assert!(waiting.as_mut().now_or_never().is_none());
+    shutdown.cancel();
+    assert!(waiting.as_mut().now_or_never().is_none());
+    h.doc_update(&key(FIRST), record(FIRST, "pass"), rev)
+        .await
+        .unwrap();
+    let Admitted::Answer(result, how) = waiting.await.unwrap() else {
+        panic!("the running build answers")
+    };
+    assert_eq!((result.id.as_str(), how), (FIRST, ReuseKind::Attached));
 }
 
 #[cfg(feature = "integration")]

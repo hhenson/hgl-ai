@@ -1,0 +1,160 @@
+//! The worker with real local builds, on a scripted hub.
+use super::*;
+use crate::integration::LinkedFixture;
+use std::fs;
+
+const PLACE: &str = "host-a=hgl-ai=12";
+
+/// One slot, one task checkout and a recipe of the test's own.
+struct Site {
+    fixture: LinkedFixture,
+    memory: MemoryHub,
+    h: Bus,
+    worker: Worker,
+}
+
+impl Site {
+    async fn new(recipe: &str) -> Self {
+        let recipe = format!("repo='hgl-ai'\nunit='demo'\n{recipe}");
+        let mut fixture = LinkedFixture::with_recipe(&recipe).await;
+        let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
+        fixture.play("make", PLACE, &src);
+        let free = json!({"key":PLACE,"freed":true});
+        fs::write(fixture.root.join("free.json"), free.to_string()).unwrap();
+        fixture.lane.cfg.resources.concurrency = 1;
+        let (memory, h) = hub();
+        let worker = Worker::new(Lane::new(fixture.lane.cfg.clone()).await.unwrap());
+        Self {
+            fixture,
+            memory,
+            h,
+            worker,
+        }
+    }
+
+    fn ask(&self, id: &str) -> Value {
+        let head = &self.fixture.head;
+        let body = json!({"id":id,"repo":"hgl-ai","issue":12,"unit":"demo","head":head,
+            "purpose":"ready"});
+        let asked = json!({"request":{"env":{"id":format!("ask-{id}")},"body":body}});
+        self.worker.initial(self.h.as_ref(), id, asked)
+    }
+
+    async fn submit(&self, id: &str) {
+        let ask = self.ask(id);
+        self.worker.submit(self.h.clone(), ask).await.unwrap();
+    }
+
+    async fn saved(&self, id: &str) -> Value {
+        get(self.h.as_ref(), id).await.unwrap().value
+    }
+
+    async fn ended(&self, id: &str) -> Value {
+        let mut updates = self.h.doc_watch(&key(id)).await.unwrap();
+        loop {
+            let row = updates.next().await.unwrap().unwrap().value;
+            if !pending(&row) {
+                return row;
+            }
+        }
+    }
+}
+
+/// Paused time moves only while nothing runs, so a wait that nothing can end
+/// ends here at once.
+async fn soon<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(3600), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{what} waits for ever"))
+}
+
+/// hgl-ai#3024
+#[tokio::test(start_paused = true)]
+async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.submit(FIRST).await;
+    let old = site.ended(FIRST).await;
+    assert_eq!(old["status"], "pass", "{old}");
+    site.worker.drained().await;
+
+    // SECOND finds FIRST's result. Another build takes the slot, and only
+    // then is FIRST replaced: its fresh build queues behind that slot.
+    let gate = site
+        .memory
+        .gate(&format!("get:{}", field(&old, "fingerprint").unwrap()));
+    site.submit(SECOND).await;
+    gate.reached().await;
+    let slot = site.worker.slots.acquire().await.unwrap();
+    let mut fresh = site.ask(THIRD);
+    fresh["replaces"] = FIRST.into();
+    let first = get(site.h.as_ref(), FIRST).await.unwrap();
+    let mut replaced = first.value;
+    replaced["replaced"] = json!({"by":THIRD,"override":"fresh"});
+    replaced["replacement"] = fresh.clone();
+    site.h
+        .doc_update(&key(FIRST), replaced, first.revision)
+        .await
+        .unwrap();
+    site.worker.submit(site.h.clone(), fresh).await.unwrap();
+    gate.open();
+
+    site.worker.quiesce();
+    drop(slot);
+    soon("the handover", site.worker.drained()).await;
+    for id in [SECOND, THIRD] {
+        let row = site.saved(id).await;
+        assert_eq!(row["status"], "queued", "{row}");
+        assert!(row["taking_tree"].is_null(), "{row}");
+    }
+
+    let next = Worker::new(Lane::new(site.fixture.lane.cfg.clone()).await.unwrap());
+    next.reconcile_runs(site.h.clone()).await.unwrap();
+    soon("the successor", next.drained()).await;
+    let fresh = site.saved(THIRD).await;
+    assert_eq!(fresh["status"], "pass", "{fresh}");
+    assert!(fresh["reused"].is_null(), "{fresh}");
+    let follower = site.saved(SECOND).await;
+    assert_eq!(follower["status"], "pass", "{follower}");
+    assert_eq!(follower["reused"]["from"], THIRD);
+}
+
+/// hgl-ai#3025
+#[tokio::test(start_paused = true)]
+async fn a_build_outlives_the_progress_that_the_hub_does_not_take() {
+    let progress = "evt.builder.progress";
+    for all in [false, true] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        if all {
+            (0..64).for_each(|_| site.memory.cut(progress, 0));
+        } else {
+            site.memory.cut(progress, 1);
+        }
+        site.submit(FIRST).await;
+        let row = site.ended(FIRST).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        site.worker.drained().await;
+        let sent = site.memory.stored();
+        assert_eq!(sent.iter().any(|s| s.subject == progress), !all);
+    }
+}
+
+#[tokio::test]
+async fn an_end_still_stops_a_step_that_runs() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='mkfifo never && read x < never'\n").await;
+    site.submit(FIRST).await;
+    let started = |m: &MemoryHub| {
+        m.stored().iter().any(|s| {
+            s.subject == "evt.builder.progress"
+                && s.decode().unwrap().body["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["name"] == "step" && f["value"] == "lint")
+        })
+    };
+    site.memory.until(started).await;
+    let row = site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["not_run_cause"], "ended", "{row}");
+    site.worker.drained().await;
+}
