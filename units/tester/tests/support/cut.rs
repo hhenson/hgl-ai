@@ -27,6 +27,7 @@ pub(crate) struct Cut {
     unreadable: Mutex<Option<(String, usize)>>,
     pub read_failed: Notify,
     pub create_failed: Notify,
+    pub publish_failed: Notify,
     competing: Mutex<Option<(String, usize, Change)>>,
 }
 
@@ -51,6 +52,7 @@ impl Cut {
             unreadable: Mutex::default(),
             read_failed: Notify::new(),
             create_failed: Notify::new(),
+            publish_failed: Notify::new(),
             competing: Mutex::default(),
         })
     }
@@ -194,7 +196,11 @@ impl Hub for Cut {
         self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
-        self.hub.publish(event).await
+        let sent = self.hub.publish(event).await;
+        if sent.is_err() {
+            self.publish_failed.notify_one();
+        }
+        sent
     }
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
         self.hub.send_note(seat, note).await

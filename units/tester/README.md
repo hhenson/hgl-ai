@@ -72,6 +72,11 @@ continue on the hub clock while a watch opens and waits. The tester
 also rechecks the row when setup finishes, even on denial. A visible
 row or the writer releasing its permit ends the wait.
 
+Progress is sent beside the run, in order and under fixed IDs. While the
+program runs, an event the hub did not take is retried on the hub clock.
+At the program's end each one left gets one attempt. None of this can
+change the outcome or stop the program.
+
 Each run saves its outcome before releasing its workspace. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending
 sends and ends interrupted work as not run. A recorded task closure

@@ -8,8 +8,10 @@ impl Worker {
         cancel: Cancel,
     ) -> Result<Summary> {
         let r = r.clone();
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
+        let (send, queued) = tokio::sync::mpsc::unbounded_channel();
+        let (over, stop) = tokio::sync::watch::channel(false);
+        let telling = tokio::spawn(tell(h, field(&r, "id")?.to_owned(), queued, stop));
+        let result = tokio::task::spawn_blocking(move || {
             let mut running = BTreeSet::<String>::new();
             let mut seq = 0;
             let times = u64::from(job.opts.times);
@@ -41,9 +43,8 @@ impl Worker {
                 for suite in changes {
                     let p = publish::progress(&r, seq, s.tests.passed, s.tests.failed, left, suite);
                     seq += 1;
-                    if runtime.block_on(h.publish(p)).is_err() {
-                        cancel.cancel()
-                    }
+                    // Only an end or a closure stops the program.
+                    let _ = send.send(p);
                 }
                 running = now;
             };
@@ -72,6 +73,41 @@ impl Worker {
             }
             Ok(d.summary)
         })
-        .await?
+        .await;
+        // No progress may follow the run's end, nor hold it back for long.
+        over.send_replace(true);
+        let _ = telling.await;
+        result?
+    }
+}
+
+/// Send a run's progress in order, each under its own id. The hub's absence
+/// says nothing about the tests, so it delays these events and nothing else.
+async fn tell(
+    h: Bus,
+    id: String,
+    mut queued: tokio::sync::mpsc::UnboundedReceiver<Draft>,
+    mut over: tokio::sync::watch::Receiver<bool>,
+) {
+    while let Some(draft) = queued.recv().await {
+        let send = || async {
+            h.publish(draft.clone()).await?;
+            Ok(())
+        };
+        let sent = tokio::select! {
+            biased;
+            _ = async { drop(over.wait_for(|over| *over).await) } => None,
+            sent = retry_unreachable(h.as_ref(), &id, send) => Some(sent),
+        };
+        let sent = match sent {
+            Some(sent) => sent,
+            None => send().await,
+        };
+        if let Err(e) = sent {
+            tracing::warn!(%id, %e, "progress not published");
+            if *over.borrow() {
+                return;
+            }
+        }
     }
 }

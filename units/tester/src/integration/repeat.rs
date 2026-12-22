@@ -8,6 +8,7 @@ mod builds;
 mod converge;
 mod lineage;
 mod overrides;
+mod progress;
 mod replay;
 mod requests;
 mod unskip;
