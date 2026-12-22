@@ -46,6 +46,30 @@ async fn live_evidence_must_survive_claim_and_a_known_unsent_claim_can_be_reused
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_corrupt_comparison_reply_is_deferred_and_not_refused() {
+    // The tree body is a proxy's page, or the commit count has no header.
+    for criss_cross in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            corrupt: true,
+            criss_cross,
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        assert_eq!(state.lock().unwrap().posts, 0);
+        {
+            let mut f = state.lock().unwrap();
+            f.corrupt = false;
+            f.criss_cross = false;
+        }
+        assert_eq!(apply(&service, &msg).await, Handled::Done);
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn fixed_commit_range_over_page_limit_is_refused_but_transport_failure_is_deferred() {
     for capped in [true, false] {
         let (bus, _) = MemoryHub::scripted();

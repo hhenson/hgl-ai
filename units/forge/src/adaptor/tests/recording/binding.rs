@@ -63,6 +63,8 @@ struct Forge {
     fail_after_post: bool,
     oversize: bool,
     criss_cross: bool,
+    /// Comparison reads get a proxy's page or lose their count, with HTTP 200.
+    corrupt: bool,
     capped: bool,
     unavailable: bool,
     main: &'static str,
@@ -102,6 +104,7 @@ impl Default for Forge {
             fail_after_post: false,
             oversize: false,
             criss_cross: false,
+            corrupt: false,
             capped: false,
             unavailable: false,
             main: BASE,
@@ -291,6 +294,12 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     .collect::<Vec<_>>();
                 return Ok(Reply::new(200, json!(commits).to_string())
                     .with_header("x-total-count", "50001"));
+            }
+            _ if path.starts_with("commits?") && path.contains("&limit=1&") && f.corrupt => {
+                return Ok(Reply::new(200, json!([{"sha":BASE}]).to_string()));
+            }
+            _ if path.starts_with("git/trees/") && f.corrupt => {
+                return Ok(Reply::new(200, "<html>Bad gateway</html>"));
             }
             _ if path.starts_with("commits?") && f.criss_cross => {
                 if path.contains("&limit=1&") {

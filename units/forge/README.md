@@ -54,7 +54,9 @@ names the branch, and a stated one must agree. The
 adaptor checks the open issue, required label, branch, main and complete
 changed paths from the unique merge base. A comparison with inconsistent
 tree pages, incompatible Git modes or an oversized encoded snapshot is
-refused before creation. The v2 branch cases use all states here because
+refused before creation. An HTTP 200 that is not the answer asked for,
+such as a proxy's error page, a truncated body or a missing count, proves
+nothing and is retried. The v2 branch cases use all states here because
 even a closed PR spends the branch. The comparison cases cover range
 parents and recursive trees. Merge commit verification, statuses
 and root-only reads are outside this slice.
