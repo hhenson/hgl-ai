@@ -214,13 +214,20 @@ dismissed review or a changed label either comes first and refuses both refs,
 or follows both.
 
 - **Visit:** a digest of the newest move in the source branch's reflog, which Git
-  writes with the ref. A return to the same commit is another visit. If Git has
-  expired that entry, the attempt is refused.
-- **Facts:** a digest of the state and labels of the PR and the named issues,
-  the reviews with their dismissal, and resolved threads. An override omits it.
+  writes with the ref. A return to the same commit is another visit, and so is a
+  branch that was deleted and made again. If Git has expired that entry, the
+  attempt is refused.
+- **Facts:** a digest of the state and labels of the PR and the named issues, the
+  PR's title and text, the reviews with their text and dismissal, and the code
+  threads with their text and resolution. An override omits it.
 - **Identity:** from a seed in the state directory, the machine, the file system
-  and the repository's inode. A copy or a restored backup has another one, and
-  refuses every mark that names the original.
+  and the repository's inode. A copy has another one, and refuses every mark that
+  names the original.
+- **Record:** the state directory keeps where `main` and the mark last went. If
+  they are elsewhere, a backup was put back in place or someone moved them
+  outside the forge. Every question and every push to them is then refused until
+  the operator has checked the repository and run `renew N`. That gives it
+  another identity, so older attempts stay refused.
 - **Mark:** only the lander can move it, always forward from the last one.
 - **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
   the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its
@@ -238,7 +245,7 @@ main = "main"                       # the rest are the defaults
 schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
-hold_limit = "10s"                  # then the push itself is ended
+check_limit = "10s"                 # for the whole check under the locks
 ```
 
 ```sh
@@ -249,16 +256,25 @@ exec hgl-ai-forge receive --config FILE --state STATE --push $PPID "$1"
 exec hgl-ai-forge receive --config FILE --state STATE --push $PPID pre-receive
 ```
 
-The file is read on every run. A bad one keeps the last good settings, and
-`show` prints those in force. The reason for a refusal reaches the lander from `pre-receive`. If a
+The file is read once for each hook that Git runs. A bad one keeps the last good
+settings, and `show` prints those in force. With neither, only pushes to `main`
+and the mark are refused. The reason for a refusal reaches the lander from `pre-receive`. If a
 change comes after that check, only the forge's log has the reason.
 
 Limits:
 - It does not compare hub revisions or the landing settings file yet. Live
   landing stays closed until it does (criterion 2 of #2962).
-- If the process that holds the locks is killed with SIGKILL between the check
-  and Git's commit, the push can commit without them.
-- While the locks are held, every write to the forge waits.
+- If a process that holds the locks is killed between the check and Git's commit,
+  the push can commit without them. The forge's log then names the PR and head.
+- While the locks are held, every write to the forge waits. After the check they
+  have no time limit: Git moves `main` and the mark one after the other, and
+  ending the push then could move only one.
+- If the state directory is restored with the repository, as with a whole host,
+  the record shows nothing. Run `renew N` after every such restore.
+- If the host stops after a check and before Git's hook has recorded how the push
+  ended, the record allows both ends until the next push. A backup from just
+  before that push then passes.
+- The source's file system must say when a file was made.
 - It reads Forgejo's own tables. After an upgrade that changes their version it
   refuses landings until `schema` allows the new one.
 - A repository without the hook stores a question's ref and gives no answer. The

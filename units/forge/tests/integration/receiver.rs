@@ -5,7 +5,14 @@ use hgl_ai_forge::receiver::{Answer, Attempt, Land, MARK, Source};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
-    os::unix::{fs::PermissionsExt, net::UnixDatagram, process::CommandExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            fs::{OpenOptionsExt, PermissionsExt},
+            net::UnixDatagram,
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
 };
@@ -31,6 +38,30 @@ fn ok(cmd: &mut Command) -> String {
 fn write(path: &Path, text: &str, mode: u32) {
     std::fs::write(path, text).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Wait until `fd` can be read, or until the process ends: then false.
+fn readable(fd: &impl AsRawFd, process: u32) -> bool {
+    let Some(process) = pidfd(process) else {
+        return false;
+    };
+    let mut fds = [fd.as_raw_fd(), process.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: `fds` holds two valid entries for the length of the call.
+    assert!(unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } > 0);
+    fds[0].revents != 0
+}
+
+/// None if the process has already ended and was reaped.
+fn pidfd(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: the call takes two integers. What it returns is ours alone.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32;
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
+    }
 }
 
 struct Forge {
@@ -117,6 +148,11 @@ impl Forge {
             .unwrap();
         let mut buf = [0; 512];
         loop {
+            assert!(
+                readable(&ready, server.id()),
+                "the forge ended: {}",
+                std::fs::read_to_string(root.join("web.log")).unwrap()
+            );
             let n = ready.recv(&mut buf).unwrap();
             if String::from_utf8_lossy(&buf[..n]).contains("READY=1") {
                 break;
@@ -165,6 +201,7 @@ fn tls() -> rustls::ClientConfig {
 /// One repository with an open pull request whose source may be in a fork.
 struct Repo<'a> {
     forge: &'a Forge,
+    id: u64,
     name: String,
     source: String,
     base: String,
@@ -188,6 +225,7 @@ impl<'a> Repo<'a> {
         }
         let mut r = Self {
             forge,
+            id: made["id"].as_u64().unwrap(),
             name: name.into(),
             source: "owner".into(),
             base: String::new(),
@@ -223,7 +261,7 @@ impl<'a> Repo<'a> {
             .api("writer", "POST", &format!("{full}/pulls"), ask)
             .await;
         r.merge = r.commit("lander", &[&r.base, &r.head]);
-        r.install(made["id"].as_u64().unwrap());
+        r.install();
         r.receiver = r.probe(None).receiver;
         r.mark = r.mark_after("", None);
         ok(r.push("lander", "owner", &format!("{}:{MARK}", r.mark)));
@@ -288,31 +326,40 @@ impl<'a> Repo<'a> {
         Box::leak(Box::new(self.push_many(who, owner, &[spec])))
     }
 
-    fn install(&self, id: u64) {
+    fn settings(&self, more: &str) {
+        let root = self.forge.dir.path().display();
+        let text = format!(
+            "[receiver]\nlander = 2\nrepositories = \"{root}/repos\"\ndatabase = \"{root}/forge.db\"\n{more}"
+        );
+        write(&self.state().join("receiver.toml"), &text, 0o600);
+    }
+
+    /// `init` or `renew`, as the operator runs it.
+    fn receive(&self, what: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-forge"));
+        cmd.args(["receive", "--config"]);
+        cmd.arg(self.state().join("receiver.toml"));
+        cmd.arg("--state").arg(self.state());
+        cmd.args(["--push", "1", what, &self.id.to_string()]);
+        cmd
+    }
+
+    fn install(&self) {
         let state = self.state();
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let root = self.forge.dir.path().display();
-        let settings = format!(
-            "[receiver]\nlander = 2\nrepositories = \"{root}/repos\"\ndatabase = \"{root}/forge.db\"\n"
-        );
-        write(&state.join("receiver.toml"), &settings, 0o600);
+        self.settings("");
+        ok(&mut self.receive("init"));
         let run = format!(
             "{} receive --config {s}/receiver.toml --state {s}",
             env!("CARGO_BIN_EXE_hgl-ai-forge"),
             s = state.display()
         );
-        ok(Command::new("sh").args(["-c", &format!("{run} --push 1 init {id}")]));
         let hooks = self.bare("owner").join("hooks");
-        // A refusal passes no barrier. Say so to a test that waits at one.
-        let fail = format!(
-            "fail() {{ for b in before held late; do [ ! -p {s}/$b ] || echo refused > {s}/$b.at; done; exit 1; }}",
-            s = state.display()
-        );
         write(
             &hooks.join("pre-receive.d/receiver"),
             &format!(
-                "#!/bin/sh\n{fail}\nin=$(cat)\nprintf '%s\\n' \"$in\" | {run} --push $PPID pre-receive || fail\n\
+                "#!/bin/sh\nin=$(cat)\nprintf '%s\\n' \"$in\" | {run} --push $PPID pre-receive || exit 1\n\
                  case \"$in\" in *{MAIN}*) [ -p {s}/late ] && {{ echo > {s}/late.at; read x < {s}/late; }};; esac\nexit 0\n",
                 s = state.display()
             ),
@@ -321,10 +368,10 @@ impl<'a> Repo<'a> {
         write(
             &hooks.join("reference-transaction"),
             &format!(
-                "#!/bin/sh\n{fail}\nin=$(cat)\n\
+                "#!/bin/sh\nin=$(cat)\n\
                  stop() {{ [ -p {s}/$1 ] || return 0; echo $PPID > {s}/$1.at; read x < {s}/$1; }}\n\
                  case \"$1 $in\" in prepared*{MAIN}*) stop before;; esac\n\
-                 printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals || fail\n\
+                 printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals || exit 1\n\
                  case \"$1 $in\" in prepared*{MAIN}*) stop held;; esac\n\
                  [ $1 != committed ] || printf '%s\\n' \"$in\" >> {s}/committed\n\
                  exit 0\n",
@@ -412,15 +459,23 @@ impl<'a> Repo<'a> {
         }
     }
 
-    /// The process that receives the push now stands at the barrier.
-    fn reached(&self, barrier: &str) -> i32 {
-        let at = self.state().join(format!("{barrier}.at"));
-        let mut text = String::new();
-        std::fs::File::open(at)
-            .unwrap()
-            .read_to_string(&mut text)
+    /// The process that receives the push now stands at the barrier. A push
+    /// that ends first never gets there.
+    fn reached(&self, barrier: &str, push: &mut Child) -> u32 {
+        let mut at = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(self.state().join(format!("{barrier}.at")))
             .unwrap();
-        assert_ne!(text.trim(), "refused", "{}", self.refusals());
+        if !readable(&at, push.id()) {
+            let mut said = String::new();
+            let mut err = push.stderr.take().unwrap();
+            err.read_to_string(&mut said).unwrap();
+            panic!("no push at {barrier:?}: {said}{}", self.refusals());
+        }
+        let mut text = [0; 32];
+        let n = at.read(&mut text).unwrap();
+        let text = std::str::from_utf8(&text[..n]).unwrap();
         text.trim().parse().unwrap_or_default()
     }
 
@@ -445,26 +500,19 @@ impl<'a> Repo<'a> {
     }
 
     /// Move the source, as Git does under any writer, without the pull ref.
+    /// Without `to` it is deleted.
     fn move_source(&self, to: &str, from: &str) {
-        let work = self.work();
-        let bare = self.bare(&self.source);
-        let mut fetch = Command::new("git");
-        fetch
-            .arg("--git-dir")
-            .arg(bare)
-            .args(["fetch", "-q", "--no-write-fetch-head"]);
-        ok(fetch.arg(work).arg(to));
-        let out = self.local(
-            &self.source,
-            &[
-                "-c",
-                "core.logAllRefUpdates=true",
-                "update-ref",
-                TASK,
-                to,
-                from,
-            ],
-        );
+        let mut args = vec!["-c", "core.logAllRefUpdates=true", "update-ref"];
+        if to.is_empty() {
+            args.extend(["-d", TASK, from]);
+        } else {
+            let mut fetch = Command::new("git");
+            fetch.arg("--git-dir").arg(self.bare(&self.source));
+            fetch.args(["fetch", "-q", "--no-write-fetch-head"]);
+            ok(fetch.arg(self.work()).arg(to));
+            args.extend([TASK, to, from]);
+        }
+        let out = self.local(&self.source, &args);
         assert!(out.status.success(), "{}", text(&out));
     }
 }
@@ -475,7 +523,7 @@ impl<'a> Repo<'a> {
 async fn a_source_change_that_wins_refuses_both_refs() {
     let forge = Forge::start().await;
     for (n, change) in [
-        "move", "delete", "return", "fork", "rename", "close", "rebase",
+        "move", "delete", "return", "again", "fork", "rename", "close", "rebase",
     ]
     .into_iter()
     .enumerate()
@@ -483,8 +531,8 @@ async fn a_source_change_that_wins_refuses_both_refs() {
         let r = Repo::new(&forge, &format!("first{n}"), change == "fork").await;
         let mark = r.mark_after(&r.mark, Some(r.land()));
         r.arm("before");
-        let push = Repo::spawn(&mut r.landing(&mark));
-        r.reached("before");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        r.reached("before", &mut push);
         let next = r.commit("writer", &[&r.head]);
         let pull = json!({"state": "closed"});
         let api = format!("repos/owner/{}", r.name);
@@ -495,8 +543,7 @@ async fn a_source_change_that_wins_refuses_both_refs() {
                 "the head moved"
             }
             "delete" => {
-                let out = r.local("owner", &["update-ref", "-d", TASK, &r.head]);
-                assert!(out.status.success());
+                r.move_source("", &r.head);
                 assert_eq!(r.at("refs/pull/1/head"), r.head);
                 "the head moved"
             }
@@ -504,6 +551,16 @@ async fn a_source_change_that_wins_refuses_both_refs() {
                 r.move_source(&next, &r.head);
                 r.move_source(&r.head, &next);
                 assert_eq!(r.at(TASK), r.head);
+                "since the attempt's visit"
+            }
+            "again" => {
+                // Deleted and made again in the second in which it was made.
+                let log = r.bare("owner").join("logs").join(TASK);
+                let same = std::fs::read(&log).unwrap();
+                r.move_source("", &r.head);
+                assert!(!log.exists());
+                r.move_source(&r.head, NONE);
+                std::fs::write(&log, same).unwrap();
                 "since the attempt's visit"
             }
             "rename" => {
@@ -556,8 +613,8 @@ async fn an_accepted_landing_commits_before_a_competing_change() {
         let r = Repo::new(&forge, name, fork).await;
         let mark = r.mark_after(&r.mark, Some(r.land()));
         r.arm("held");
-        let push = Repo::spawn(&mut r.landing(&mark));
-        r.reached("held");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        r.reached("held", &mut push);
         let next = r.commit("writer", &[&r.head]);
         for args in [
             vec!["update-ref", TASK, &r.base, &r.head],
@@ -698,7 +755,7 @@ async fn a_wrong_or_missing_guard_moves_nothing() {
 #[tokio::test]
 async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
     let forge = Forge::start().await;
-    for change in ["dismiss", "label"] {
+    for change in ["dismiss", "label", "edit", "title"] {
         let r = Repo::new(&forge, change, false).await;
         let api = format!("repos/owner/{}", r.name);
         let issue = forge
@@ -710,7 +767,7 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
             )
             .await["number"]
             .to_string();
-        let review = json!({"event": "APPROVED", "commit_id": r.head});
+        let review = json!({"event": "APPROVED", "commit_id": r.head, "body": "P2: slow"});
         let review = forge
             .api("owner", "POST", &format!("{api}/pulls/1/reviews"), review)
             .await["id"]
@@ -723,12 +780,28 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
         };
         let mark = r.mark_after(&r.mark, Some(land.clone()));
         r.arm("before");
-        let push = Repo::spawn(&mut r.landing(&mark));
-        r.reached("before");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        r.reached("before", &mut push);
         if change == "dismiss" {
             let path = format!("{api}/pulls/1/reviews/{review}/dismissals");
             forge
                 .api("owner", "POST", &path, json!({"message": "no"}))
+                .await;
+        } else if change == "edit" {
+            let mut find = Command::new("sqlite3");
+            find.args(["-readonly", "-init", "/dev/null"]);
+            find.arg(forge.path("forge.db"));
+            let comment = ok(find.arg(format!(
+                "SELECT id FROM comment WHERE type = 22 AND review_id = {review};"
+            )));
+            let path = format!("{api}/issues/comments/{comment}");
+            forge
+                .api("owner", "PATCH", &path, json!({"body": "P1: slow"}))
+                .await;
+        } else if change == "title" {
+            let path = format!("{api}/pulls/1");
+            forge
+                .api("writer", "PATCH", &path, json!({"title": "more work"}))
                 .await;
         } else {
             let label = json!({"name": "risk-high", "color": "#ff0000"});
@@ -768,8 +841,8 @@ async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
     let mut r = Repo::new(&forge, "late", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land()));
     r.arm("late");
-    let push = Repo::spawn(&mut r.landing(&mark));
-    r.reached("late");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    r.reached("late", &mut push);
     let fence = r.mark_after(&r.mark, None);
     ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
     r.mark = fence;
@@ -794,43 +867,200 @@ async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
     assert_eq!(r.at(MARK), last);
 }
 
-/// Wait for the end of a process that is not a child of the test.
-fn gone(pid: i32) {
-    // SAFETY: both calls take integers and one valid entry. A process that has
-    // already ended gives no descriptor, and there is nothing to wait for.
+/// End a process that is not a child of the test, and wait until it is gone.
+fn end(pid: u32, signal: i32) {
+    let Some(process) = pidfd(pid) else { return };
+    let mut entry = libc::pollfd {
+        fd: process.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the calls take integers and one valid entry.
     unsafe {
-        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32;
-        if fd >= 0 {
-            let mut entry = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(libc::poll(&mut entry, 1, -1), 1);
-            libc::close(fd);
-        }
+        assert_eq!(libc::kill(pid as i32, signal), 0);
+        assert_eq!(libc::poll(&mut entry, 1, -1), 1);
     }
 }
 
 /// The holder ends with the push it serves. An unfinished push leaves no lock.
 #[tokio::test]
-async fn a_killed_push_or_an_overdue_one_lets_go_without_landing() {
+async fn a_killed_push_lets_go_without_landing() {
     let forge = Forge::start().await;
     let r = Repo::new(&forge, "killed", false).await;
-    let settings = r.state().join("receiver.toml");
-    let text = std::fs::read_to_string(&settings).unwrap();
-    write(&settings, &format!("{text}hold_limit = \"1s\"\n"), 0o600);
     let mark = r.mark_after(&r.mark, Some(r.land()));
     r.arm("held");
-    let push = Repo::spawn(&mut r.landing(&mark));
-    // The holder ends the push at its limit. Only then does the hook go on.
-    gone(r.reached("held"));
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    end(r.reached("held", &mut push), libc::SIGTERM);
     r.open("held");
     assert!(!push.wait_with_output().unwrap().status.success());
-    r.assert_unmoved("overdue");
+    r.assert_unmoved("killed");
+    // No hook said how that push ended. The next one still goes on.
+    ok(&mut r.landing(&mark));
+    r.assert_landed(&mark);
     let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
     assert_eq!(r.at(TASK), next);
+}
+
+/// Time runs out only while Git can still abort both refs.
+#[tokio::test]
+async fn a_check_that_takes_too_long_moves_nothing() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "slow", false).await;
+    r.settings("check_limit = \"1s\"\ndatabase_wait = \"1h\"\n");
+    let mark = r.mark_after(&r.mark, Some(r.land()));
+    // The forge's own writes for this push come before the lock.
+    r.arm("before");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    r.reached("before", &mut push);
+    let mut writer = Command::new("sqlite3")
+        .args(["-batch", "-bail", "-init", "/dev/null"])
+        .arg(forge.path("forge.db"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ask = writer.stdin.take().unwrap();
+    writeln!(ask, ".timeout 30000\nBEGIN IMMEDIATE;\n.print held").unwrap();
+    let mut said = [0; 5];
+    writer
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut said)
+        .unwrap();
+    r.open("before");
+    assert!(!push.wait_with_output().unwrap().status.success());
+    r.assert_unmoved("slow");
+    assert!(r.refusals().contains("took too long"), "{}", r.refusals());
+    drop(ask);
+    assert!(writer.wait().unwrap().success());
+    r.settings("");
+    ok(&mut r.landing(&mark));
+    r.assert_landed(&mark);
+}
+
+/// Git commits without asking again, so the loss can only be reported.
+#[tokio::test]
+async fn a_landing_that_lost_its_locks_is_reported() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "lost", false).await;
+    let mark = r.mark_after(&r.mark, Some(r.land()));
+    r.arm("held");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let server = r.reached("held", &mut push);
+    let run = format!("\0--push\0{server}\0hold\0");
+    let holder = std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().to_str()?.parse::<u32>().ok())
+        .find(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|line| line.ends_with(run.as_bytes()))
+        });
+    end(holder.unwrap(), libc::SIGKILL);
+    assert!(!r.refusals().contains("locks were lost"));
+    r.open("held");
+    assert!(push.wait_with_output().unwrap().status.success());
+    r.assert_landed(&mark);
+    let said = r.refusals();
+    let line = format!(
+        "pull request 1 landed at {}, but its locks were lost",
+        r.head
+    );
+    assert!(said.contains(&line), "{said}");
+}
+
+/// The forge moves a repository's directory before its own database write,
+/// which waits for the receiver.
+#[tokio::test]
+async fn a_source_repository_renamed_under_its_lock_keeps_no_lock() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "moved", true).await;
+    let mark = r.mark_after(&r.mark, Some(r.land()));
+    r.arm("held");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    r.reached("held", &mut push);
+    let (old, new) = (r.bare("writer"), forge.path("repos/writer/other.git"));
+    std::fs::rename(&old, &new).unwrap();
+    let lock = |dir: &Path| dir.join(format!("{TASK}.lock")).exists();
+    assert!(lock(&new));
+    r.open("held");
+    let out = push.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    r.assert_landed(&mark);
+    assert!(!lock(&new));
+}
+
+/// The directory stays, so the identity does too. Its refs are old.
+#[tokio::test]
+async fn a_backup_put_back_in_place_is_refused_until_renewed() {
+    let forge = Forge::start().await;
+    let mut r = Repo::new(&forge, "restored", false).await;
+    let bare = r.bare("owner");
+    let backup = bare.with_extension("backup");
+    ok(Command::new("cp").arg("-a").arg(&bare).arg(&backup));
+    let landed = r.mark_after(&r.mark, Some(r.land()));
+    ok(&mut r.landing(&landed));
+    r.assert_landed(&landed);
+    for part in ["refs", "logs", "packed-refs"] {
+        let (from, to) = (backup.join(part), bare.join(part));
+        ok(Command::new("rm").arg("-rf").arg(&to));
+        if from.exists() {
+            ok(Command::new("cp").arg("-a").arg(from).arg(to));
+        }
+    }
+    r.assert_unmoved("restored");
+    let fence = format!("{}:{MARK}", r.mark_after(&r.mark, None));
+    let probe = format!("{}:refs/lander/probe/x", r.base);
+    let main = format!("{}:{MAIN}", r.merge);
+    for (who, refs) in [
+        ("lander", vec![fence.as_str()]),
+        ("lander", vec![main.as_str(), &format!("{landed}:{MARK}")]),
+        ("lander", vec![probe.as_str()]),
+    ] {
+        let out = r.push_many(who, "owner", &refs).output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            text(&out).contains("not where this receiver left it"),
+            "{}",
+            text(&out)
+        );
+        assert!(!text(&out).contains("hgl-receiver "));
+        r.assert_unmoved("restored");
+    }
+    ok(&mut r.receive("renew"));
+    let renewed = r.probe(None).receiver;
+    assert_ne!(renewed, r.receiver);
+    r.receiver = renewed;
+    let out = r.push("lander", "owner", &fence).output().unwrap();
+    assert!(text(&out).contains("names another receiver"));
+    let mark = r.mark_after(&r.mark, Some(r.land()));
+    ok(&mut r.landing(&mark));
+    r.assert_landed(&mark);
+}
+
+#[tokio::test]
+async fn unreadable_settings_stop_only_the_guarded_refs() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "unread", false).await;
+    let mark = r.mark_after(&r.mark, Some(r.land()));
+    for name in ["receiver.toml", "receiver.good.toml"] {
+        std::fs::remove_file(r.state().join(name)).unwrap();
+    }
+    let next = r.commit("writer", &[&r.head]);
+    ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+    let main = format!("{}:{MAIN}", r.merge);
+    for refs in [vec![main.clone()], vec![main, format!("{mark}:{MARK}")]] {
+        let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+        let out = r.push_many("lander", "owner", &refs).output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            text(&out).contains("no last good settings"),
+            "{}",
+            text(&out)
+        );
+        r.assert_unmoved("unreadable");
+    }
 }
 
 /// A full copy of the repository's files, state and marks is not the primary.
