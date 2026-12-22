@@ -208,6 +208,12 @@ impl FleetHealth {
         }
         self.active.insert(name.into(), issues);
     }
+
+    /// Forget hosts whose report was deleted.
+    pub fn retain(&mut self, known: impl Fn(&str) -> bool) {
+        self.active.retain(|name, _| known(name));
+        self.behind.retain(|name, _| known(name));
+    }
 }
 
 #[cfg(test)]
