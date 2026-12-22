@@ -3,7 +3,7 @@
 use crate::{
     Binding, Candidate, LandingSettings, Task, Worker,
     events::commit,
-    redact::single_line,
+    redact::{bound, line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
     worker::valid_family as family,
 };
@@ -286,7 +286,7 @@ impl Seen {
                 .as_u64()
                 .filter(|_| verified && !signoff),
             verdict: text("verdict"),
-            evidence: single_line(&text("evidence"), 1200),
+            evidence: line(&text("evidence")),
             base: b["review_base"].as_str().map(str::to_owned),
         })
     }
@@ -303,9 +303,14 @@ pub(crate) struct Checked<'a> {
 }
 
 impl Proofs {
-    pub fn record(&mut self, id: &str, seen: Seen) {
+    /// Keep `evidence_bytes` of the evidence for a later round.
+    pub fn record(&mut self, id: &str, mut seen: Seen, evidence_bytes: usize) {
+        seen.evidence = bound(seen.evidence, evidence_bytes);
         if let Some(old) = self.seen.get_mut(id) {
             let mut copy = seen;
+            // `original` covers the whole evidence. The part kept differs
+            // between exact copies once its setting has changed.
+            copy.evidence.clone_from(&old.evidence);
             let first = old.seq.min(copy.seq);
             copy.seq = old.seq;
             if old != &copy {
@@ -364,9 +369,10 @@ impl Proofs {
         through: u64,
         gap: Option<u64>,
         found: Vec<(String, Seen)>,
+        evidence_bytes: usize,
     ) {
         for (id, seen) in found {
-            self.record(&id, seen);
+            self.record(&id, seen, evidence_bytes);
         }
         let through = gap.map_or(through, |at| at - 1);
         self.history.insert(from, Read { through, gap });
@@ -699,7 +705,7 @@ impl Checked<'_> {
         findings.sort_by_key(|s| s.seq);
         let findings: Vec<_> = findings
             .iter()
-            .take(6)
+            .take(6) // note.review.v2 holds at most six.
             .map(|s| {
                 json!({"seq":s.seq,"reviewer":s.reviewer,
             "link":format!("{}#{}",task.repo,c.pr),"text":s.evidence})

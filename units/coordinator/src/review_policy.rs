@@ -809,7 +809,7 @@ mod retained_tests {
             risk: Fact::Unknown("missing".into()),
             last_finding: Fact::Known(None),
         };
-        let j = judge(Ok(doc), &change, &[]);
+        let j = judge(Ok(doc), &change, &[], 1);
         assert!(matches!(j.outcome, Outcome::Unreadable(_)), "{j}");
         assert!(
             j.to_string()

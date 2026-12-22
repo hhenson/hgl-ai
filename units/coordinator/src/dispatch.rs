@@ -26,6 +26,8 @@ pub struct Settings {
     pub hub: HubSettings,
     pub landing: std::path::PathBuf,
     pub bind_seconds: u32,
+    /// Read by [`crate::Live`], which judges each value alone.
+    pub tuning: Option<toml::Value>,
 }
 
 #[async_trait]
@@ -60,6 +62,7 @@ pub struct Dispatch {
     pub notes: std::sync::Arc<dyn Notes>,
     pub landing: crate::LandingSettings,
     pub bind_seconds: u32,
+    pub tuning: crate::Live,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,6 +174,7 @@ impl Journal {
         hub: &dyn Hub,
         task: &Task,
         trigger: Option<u64>,
+        history_reads: usize,
     ) -> Result<(Self, Option<Revision>)> {
         let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
             Some((mut journal, revision)) => {
@@ -193,7 +197,7 @@ impl Journal {
             .row
             .review
             .writers
-            .recover(hub, task, trigger)
+            .recover(hub, task, trigger, history_reads)
             .await?;
         Ok((journal, revision))
     }
@@ -347,8 +351,12 @@ impl Dispatch {
                 rows.push(row);
             }
         }
+        let reads = self.tuning.get().history_reads;
         for row in &mut rows {
-            row.review.writers.recover(hub, &row.task, None).await?;
+            row.review
+                .writers
+                .recover(hub, &row.task, None, reads)
+                .await?;
         }
         ensure!(
             hub.doc_get(KEY)
@@ -540,7 +548,8 @@ impl Dispatch {
             worker.helper() && hgl_ai_kit::hub::is_id(ask),
             "invalid helper ask"
         );
-        let (mut journal, revision) = Journal::load(hub, &worker.task, None).await?;
+        let (mut journal, revision) =
+            Journal::load(hub, &worker.task, None, self.tuning.get().history_reads).await?;
         ensure!(
             !journal
                 .row
@@ -579,7 +588,8 @@ impl Dispatch {
 
     /// Transfer the reservation to the task's open asks in one pool revision.
     pub async fn open_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
-        let (mut journal, revision) = Journal::load(hub, &worker.task, None).await?;
+        let (mut journal, revision) =
+            Journal::load(hub, &worker.task, None, self.tuning.get().history_reads).await?;
         let reserved = journal.release_ask(worker, ask);
         let open = journal
             .row
@@ -598,7 +608,8 @@ impl Dispatch {
 
     /// A coordinator cancellation has the same scope as the helper's done.
     pub async fn cancel_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
-        let (mut journal, revision) = Journal::load(hub, &worker.task, None).await?;
+        let (mut journal, revision) =
+            Journal::load(hub, &worker.task, None, self.tuning.get().history_reads).await?;
         journal.end_ask(worker, ask);
         journal.save(hub, revision).await?;
         Ok(())
@@ -819,7 +830,9 @@ impl Dispatch {
         task: Task,
         initial: Option<crate::pull::Pull>,
     ) -> Result<Handled> {
-        let (mut journal, revision) = Journal::load(hub, &task, Some(m.place.seq)).await?;
+        let tuning = self.tuning.get();
+        let (mut journal, revision) =
+            Journal::load(hub, &task, Some(m.place.seq), tuning.history_reads).await?;
         let trigger = m.place.seq;
         // A skipped delivery may still owe its publication. A later step
         // must never supersede an ID that the hub hasn't recorded.
@@ -857,7 +870,8 @@ impl Dispatch {
                 false
             }
             Fact::Receipt(_, proof) => {
-                row.proofs.record(&m.env.id, *proof);
+                row.proofs
+                    .record(&m.env.id, *proof, tuning.round_evidence_bytes);
                 false
             }
             Fact::Ready(_) => {
@@ -1014,9 +1028,10 @@ impl Unit for Dispatch {
                 "check rules and coordinator settings",
             ),
         };
-        vec![check]
+        vec![check, self.tuning.check()]
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        self.tuning.refresh();
         // A duplicate can arrive while the original delivery is set aside.
         // Resolve its first EVT place before ordering, dedup or publication.
         let original = match ctx.hub.fetch(&m.env.id).await {

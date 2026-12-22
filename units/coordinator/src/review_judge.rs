@@ -1,4 +1,4 @@
-//! The judge (hgl-ai#2526, comment 90732 section 5): `judge(policy, change, receipts)`,
+//! The judge (hgl-ai#2526, comment 90732 section 5): `judge(policy, change, receipts, limit)`,
 //! a pure function of the policy in force and the facts ([`crate::review_facts`]). No I/O,
 //! no bus or forge type, and no family, model, runtime or rule in code: the document names
 //! them all. Code keeps one behaviour of its own: an unknown fact never satisfies a
@@ -14,9 +14,6 @@ use serde::{Deserialize, Serialize};
 use crate::redact::single_line;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
 use crate::review_policy::{Exclusion, MainNeed, Path, Policy, PolicyDoc, Rule, Stage, When, glob};
-
-/// The most stage assignments one path's search tries before it gives up as missing.
-pub const SEARCH_LIMIT: usize = 100_000;
 
 /// Recorded text bound in a judgement line.
 const SHOWN: usize = 128;
@@ -171,13 +168,9 @@ impl fmt::Display for Judgement {
 }
 
 /// Judge `receipts` for `change` under `policy`, the document in force (`Err`: none, with
-/// the reason; see [`crate::review_policy::PolicyDoc::retained`]).
-pub fn judge(policy: Result<&PolicyDoc, &str>, change: &Change, receipts: &[Receipt]) -> Judgement {
-    judge_with(policy, change, receipts, SEARCH_LIMIT)
-}
-
-/// [`judge`] with `limit` assignments per path.
-pub(crate) fn judge_with(
+/// the reason; see [`crate::review_policy::PolicyDoc::retained`]). A path's search gives up
+/// as missing after `limit` stage assignments ([`crate::Tuning::review_search_limit`]).
+pub fn judge(
     policy: Result<&PolicyDoc, &str>,
     change: &Change,
     receipts: &[Receipt],
@@ -822,6 +815,7 @@ pub(crate) fn alternatives_for<T>(
     change: &Change,
     receipts: &[Receipt],
     judgement: &Judgement,
+    limit: usize,
     mut pick: impl FnMut(&Path, usize, &mut dyn FnMut(&Receipt) -> Option<String>) -> Result<T, String>,
 ) -> Result<T, String> {
     let Outcome::Stage { rule, path, .. } = &judgement.outcome else {
@@ -841,7 +835,7 @@ pub(crate) fn alternatives_for<T>(
         .filter(|p| p.id == *path)
         .chain(rule.path.iter().filter(|p| p.id != *path))
     {
-        let mut search = Search::new(policy, p, &change, receipts, SEARCH_LIMIT);
+        let mut search = Search::new(policy, p, &change, receipts, limit);
         let Found::Miss(attempt) = search.run() else {
             return Err("unproved missing stage".into());
         };
@@ -868,7 +862,7 @@ pub(crate) fn alternatives_for<T>(
         let result = pick(p, index, &mut refuses);
         if search.cut {
             return Err(format!(
-                "rule {} path {} stage {}: review search limit reached",
+                "rule {} path {} stage {}: review search limit of {limit} assignments reached",
                 rule.id, p.id, stage.id
             ));
         }

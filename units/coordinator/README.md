@@ -8,6 +8,7 @@ from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`. Sources are
 
 The kit runs the service. The host file supplies `[coordinator.hub]`,
 `coordinator.bind_seconds` and `coordinator.landing` (the shared landing TOML).
+`[coordinator.tuning]` holds figures that change live (see below).
 The rules supply the mix, model families and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct
@@ -52,6 +53,31 @@ is wired.
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
 memory with kit seat parts for worker messages. Live delivery tests follow
 in the last slice.
+
+## Live figures
+
+`[coordinator.tuning]` of the host file. Every key is optional.
+
+| Key | Default | Range | What it bounds |
+| --- | --- | --- | --- |
+| `history_reads` | 64 | 1 to 1024 | EVT places asked for at once while history is read |
+| `review_search_limit` | 100000 | 1 to 10000000 | Stage assignments the judge tries on one path. Past it the review is escalated, and the reason names the limit |
+| `round_evidence_bytes` | 1200 | 64 to 1200 | Evidence of one finding kept for a later round's note. `note.review.v2` allows no more |
+| `escalation_bytes` | 1024 | 64 to 16384 | Reason in an escalation's decision and note |
+
+The coordinator reads the file again for each message and health check, so
+a change needs no restart. A waiting review uses a new search limit at its
+next event. Any rules change routes every waiting review. A bad value keeps
+the last good one of its key. A file that cannot be read whole keeps them
+all. After a restart a bad value has no last good one, so its default
+applies. The health check `tuning` shows the values in force and warns of
+each bad one.
+
+Text already kept or published stays as it was cut. A new bound neither
+turns an exact copy into a conflict nor repeats an order. The lander has
+its own judge. Keep `review_search_limit` the same there once it has the
+setting: a path that one judge proves within its limit can be missing in
+the other.
 
 ## Review inputs
 
@@ -106,7 +132,7 @@ table tests use #2410's port of the three proto review modules at
 Each candidate has separate review and architect orders. Judge authenticated
 receipts against the retained rules revision, try the closest path's first
 miss, then the remaining paths in policy order. Try other equally long
-prefixes within the path's search budget. Apply stage constraints and
+prefixes within the path's search budget (`review_search_limit`). Apply stage constraints and
 writer independence before preferences. Include carried families from the
 first worker start on binding 1 at the root, even if main has reached it.
 For older rows, recover start order from retained bridge events using
@@ -153,7 +179,7 @@ An assignment would change task admission.
 Receipts must match the sent request and its historical binding. Compare
 the fixed envelope without the event ID and the complete body for
 checkout conflicts before applying local binding checks. Bound the
-evidence shown in round notes. Only
+evidence shown in round notes (`round_evidence_bytes`). Only
 the original receipt supplies its effort. Effort-constrained selection
 requires a bound seat event corroborated by bridge history. A fresh binding
 cannot satisfy an effort constraint until #2948. Runtime selectors wait

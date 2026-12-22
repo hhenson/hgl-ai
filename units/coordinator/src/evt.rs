@@ -5,15 +5,14 @@ use anyhow::Result;
 use futures::StreamExt;
 use hgl_ai_kit::{Hub, Message, Place, hub::EVENTS};
 
-// Places asked for ahead of the one being read.
-const AHEAD: usize = 64;
-
-/// Read every EVT place after `after` through `through`, in order. Gives
-/// the first place that holds no readable event, where the read stops.
+/// Read every EVT place after `after` through `through`, in order, with
+/// `ahead` places asked for at once. Gives the first place that holds no
+/// readable event, where the read stops.
 pub async fn read_history(
     hub: &dyn Hub,
     after: u64,
     through: u64,
+    ahead: usize,
     mut each: impl FnMut(Message),
 ) -> Result<Option<u64>> {
     let mut places = futures::stream::iter(after..through)
@@ -21,7 +20,7 @@ pub async fn read_history(
             let place = Place::new(EVENTS, before + 1);
             (place.seq, hub.read_at(&place).await)
         })
-        .buffered(AHEAD);
+        .buffered(ahead);
     while let Some((seq, read)) = places.next().await {
         match read? {
             Some(m) => each(m),

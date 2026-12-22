@@ -244,7 +244,8 @@ fn agreed(
             carry: Carry::Exact,
         })
         .collect();
-    judge(Ok(doc), &change, &facts).outcome
+    let limit = hgl_ai_coordinator::Tuning::default().review_search_limit;
+    judge(Ok(doc), &change, &facts, limit).outcome
 }
 
 #[tokio::test]
@@ -1076,3 +1077,6 @@ mod originals;
 
 #[path = "routing/writers.rs"]
 mod writers;
+
+#[path = "routing/tuning.rs"]
+mod tuning;

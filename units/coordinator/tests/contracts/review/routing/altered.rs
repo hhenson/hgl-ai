@@ -9,6 +9,8 @@ pub(super) struct Altered {
     pub race: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
     // EVT places the stream no longer holds.
     pub expired: std::collections::BTreeSet<u64>,
+    // Reads by place in hand now, and the most at once.
+    pub reads: Arc<Mutex<(usize, usize)>>,
 }
 
 impl Altered {
@@ -17,6 +19,7 @@ impl Altered {
             hub: ctx.hub.clone(),
             race: Mutex::new(None),
             expired: Default::default(),
+            reads: Default::default(),
         }
     }
 
@@ -101,7 +104,16 @@ impl hgl_ai_kit::Hub for Altered {
         if !self.holds(place) {
             return Ok(None);
         }
-        self.hub.read_at(place).await
+        {
+            let mut reads = self.reads.lock().unwrap();
+            reads.0 += 1;
+            reads.1 = reads.1.max(reads.0);
+        }
+        // Let every read asked for beside this one begin.
+        tokio::task::yield_now().await;
+        let read = self.hub.read_at(place).await;
+        self.reads.lock().unwrap().0 -= 1;
+        read
     }
     async fn settled(
         &self,

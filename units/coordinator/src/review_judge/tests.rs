@@ -4,6 +4,12 @@
 use super::*;
 use crate::review_policy::{DEC14, DEC19};
 
+const LIMIT: usize = 100_000;
+
+fn judge(policy: Result<&PolicyDoc, &str>, change: &Change, receipts: &[Receipt]) -> Judgement {
+    super::judge(policy, change, receipts, LIMIT)
+}
+
 fn doc(text: &str, revision: u64) -> PolicyDoc {
     PolicyDoc::fixture(text, revision)
 }
@@ -736,7 +742,7 @@ fn search_prunes_starved_stages_and_names_a_cut_search() {
     receipts.push(neon(11, "newest"));
     // Seven unrestricted stages and the newest receipt kept for the eighth: each stage
     // tries the newest, is pruned at once, and takes the next (15 tries, not 151,200).
-    let j = judge_with(Ok(&doc(&text, 1)), &gpt_change(), &receipts, 15);
+    let j = super::judge(Ok(&doc(&text, 1)), &gpt_change(), &receipts, 15);
     let Outcome::Holds { stages, .. } = &j.outcome else {
         panic!("{j}");
     };
@@ -752,7 +758,7 @@ fn search_prunes_starved_stages_and_names_a_cut_search() {
     let order = [neon(10, "r1"), neon(30, "r2"), carbon(20, "r9")];
     let full = judge(Ok(&doc(DEC19, 1)), &gpt_change(), &order);
     assert!(full.holds(), "{full}");
-    let cut = judge_with(Ok(&doc(DEC19, 1)), &gpt_change(), &order, 1);
+    let cut = super::judge(Ok(&doc(DEC19, 1)), &gpt_change(), &order, 1);
     assert_eq!(
         cut.to_string(),
         "missing (policy r1, rule gpt-only, path first-then-carbon: search limit of 1 \
@@ -839,7 +845,7 @@ family_not_in = ["stage:first"]
     ];
     let j = judge(Ok(&policy), &c, &receipts);
     let final_review = carbon(3, "final");
-    let selected = alternatives_for(&policy, &c, &receipts, &j, |_, stage, refuses| {
+    let selected = alternatives_for(&policy, &c, &receipts, &j, LIMIT, |_, stage, refuses| {
         assert_eq!(stage, 1);
         assert!(refuses(&carbon(3, "older")).is_some());
         refuses(&final_review).map_or(Ok(()), Err)

@@ -285,6 +285,7 @@ impl Writers {
         hub: &dyn Hub,
         task: &Task,
         trigger: Option<u64>,
+        history_reads: usize,
     ) -> anyhow::Result<()> {
         self.uncovered = false;
         self.unreadable = false;
@@ -411,7 +412,7 @@ impl Writers {
                 && self.legacy.gap.is_none()
             {
                 let mut turns = Vec::new();
-                self.legacy.gap = crate::evt::read_history(hub, first - 1, bound, |m| {
+                self.legacy.gap = crate::evt::read_history(hub, first - 1, bound, history_reads, |m| {
                     let ours = matches!(crate::events::fact(&m), Ok(crate::events::Fact::Turn(t)) if t == *task);
                     if ours || retained.iter().any(|(id, _)| *id == m.env.id) {
                         turns.push(m);

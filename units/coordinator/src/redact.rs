@@ -50,9 +50,18 @@ pub fn escape(s: &str) -> String {
         .into_owned()
 }
 
+/// Mask sensitive text and escape control characters.
+pub fn line(s: &str) -> String {
+    escape(&redact(s))
+}
+
 /// Mask sensitive text, escape control characters and bound the rendered bytes.
 pub fn single_line(s: &str, max_bytes: usize) -> String {
-    let mut escaped = escape(&redact(s));
+    bound(line(s), max_bytes)
+}
+
+/// Bound the bytes of a rendered [`line`].
+pub fn bound(mut escaped: String, max_bytes: usize) -> String {
     if escaped.len() > max_bytes {
         let suffix = if max_bytes >= 3 { "…" } else { "" };
         let mut end = max_bytes - suffix.len();

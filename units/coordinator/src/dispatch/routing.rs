@@ -8,9 +8,11 @@ use crate::{
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
     review_judge::{Outcome, alternatives_for, judge},
     review_policy::PolicyDoc,
+    tuning::Tuning,
 };
 use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 enum Delivery {
     Sent,
@@ -43,6 +45,9 @@ struct Intent {
     action: String,
     recipient: Option<Seat>,
     reason: String,
+    // Digest of an escalation's reason before its bound, which can change.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    whole: String,
     #[serde(default)]
     missing: Option<Missing>,
     reviewer: Option<(Worker, Binding)>,
@@ -87,19 +92,23 @@ impl Intent {
             action: action.into(),
             recipient,
             reason,
+            whole: String::new(),
             missing: None,
             reviewer: None,
             stamp: None,
             answered: None,
         }
     }
-    fn escalate(c: &Candidate, rules: &Rules, why: String) -> Self {
-        Self::new(
-            c,
-            "escalate",
-            control(rules, "controller"),
-            single_line(&why, 1024),
-        )
+    fn escalate(c: &Candidate, rules: &Rules, why: String, max_bytes: usize) -> Self {
+        Self {
+            whole: format!("{:x}", Sha256::digest(&why)),
+            ..Self::new(
+                c,
+                "escalate",
+                control(rules, "controller"),
+                single_line(&why, max_bytes),
+            )
+        }
     }
 }
 
@@ -117,7 +126,7 @@ impl Order {
             && old.head == want.head
             && old.recipient == want.recipient
             && old.missing == want.missing
-            && (old.missing.is_some() || old.reason == want.reason)
+            && (old.missing.is_some() || old.whole == want.whole)
     }
 
     fn step(&self) -> Option<Bind<'_>> {
@@ -191,6 +200,7 @@ fn plan_item(
     checked: &Checked<'_>,
     pool: &Pool<'_>,
     main: Option<&str>,
+    tuning: Tuning,
 ) -> Result<Option<Intent>, String> {
     if checked.conflict {
         return Err("conflicting evidence for review request".into());
@@ -198,7 +208,12 @@ fn plan_item(
     if !c.assessment.review_receipt || checked.findings {
         return Ok(None);
     }
-    let judgement = judge(Ok(doc), &checked.change, &checked.receipts);
+    let judgement = judge(
+        Ok(doc),
+        &checked.change,
+        &checked.receipts,
+        tuning.review_search_limit,
+    );
     let Outcome::Stage {
         rule, path, stage, ..
     } = &judgement.outcome
@@ -214,6 +229,7 @@ fn plan_item(
         &checked.change,
         &checked.receipts,
         &judgement,
+        tuning.review_search_limit,
         |path, index, refuses| {
             let stage = &path.stage[index].id;
             // MainNeed::Any is independent of a baseline. A checkout alone
@@ -266,7 +282,7 @@ fn plan_item(
         },
     )
     .or_else(|why| {
-        let mut pass = Intent::escalate(c, pool.rules, why);
+        let mut pass = Intent::escalate(c, pool.rules, why, tuning.escalation_bytes);
         pass.missing = Some(Missing {
             rule: rule.clone(),
             path: path.clone(),
@@ -333,6 +349,7 @@ impl Dispatch {
     /// this unit was given them. A place that EVT no longer holds leaves
     /// the proof without credit, and one decision says so.
     async fn prove(&self, hub: &dyn Hub, task: &Task, j: &mut Journal) -> Result<bool> {
+        let tuning = self.tuning.get();
         let mut changed = false;
         loop {
             let unproved = j.row.proofs.unproved(&self.landing);
@@ -348,21 +365,29 @@ impl Dispatch {
                 return Ok(changed);
             };
             let mut found = Vec::new();
-            let gap = crate::evt::read_history(hub, next.read, next.cutoff, |m| {
-                if let Ok(Fact::Receipt(t, seen)) = fact(&m)
-                    && t == *task
-                {
-                    found.push((m.env.id, *seen));
-                }
-            })
-            .await?;
-            j.row.proofs.folded(next.from, next.cutoff, gap, found);
+            let gap =
+                crate::evt::read_history(hub, next.read, next.cutoff, tuning.history_reads, |m| {
+                    if let Ok(Fact::Receipt(t, seen)) = fact(&m)
+                        && t == *task
+                    {
+                        found.push((m.env.id, *seen));
+                    }
+                })
+                .await?;
+            j.row.proofs.folded(
+                next.from,
+                next.cutoff,
+                gap,
+                found,
+                tuning.round_evidence_bytes,
+            );
             changed = true;
         }
     }
 
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
-        let (mut j, rev) = Journal::load(hub, task, None).await?;
+        let tuning = self.tuning.get();
+        let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
@@ -446,7 +471,12 @@ impl Dispatch {
                 signoff = Some(if independent {
                     Intent::new(&c, "signoff", signer, "architect bar applies".into())
                 } else {
-                    Intent::escalate(&c, &rules, "no independent architect configured".into())
+                    Intent::escalate(
+                        &c,
+                        &rules,
+                        "no independent architect configured".into(),
+                        tuning.escalation_bytes,
+                    )
                 });
             }
             if c.assessment.review_receipt {
@@ -456,10 +486,10 @@ impl Dispatch {
                     "rules changed during review"
                 );
                 review = match checked
-                    .and_then(|facts| plan_item(&j.row, &c, &doc, &facts, &pool, main))
+                    .and_then(|facts| plan_item(&j.row, &c, &doc, &facts, &pool, main, tuning))
                 {
                     Ok(want) => want,
-                    Err(e) => Some(Intent::escalate(&c, &rules, e)),
+                    Err(e) => Some(Intent::escalate(&c, &rules, e, tuning.escalation_bytes)),
                 };
             }
         }

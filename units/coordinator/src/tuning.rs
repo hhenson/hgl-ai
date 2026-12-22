@@ -1,0 +1,247 @@
+//! The unit's figures: `[coordinator.tuning]` of the host file, each with a
+//! default and a range. The file is read again for each message and each
+//! health check, so a change needs no restart. A bad value keeps the last
+//! good one of its own key, and the health check names both.
+use crate::Settings;
+use hgl_ai_kit::{Check, settings};
+use std::{
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::{Mutex, PoisonError},
+};
+
+const FIX: &str = "correct [coordinator.tuning] in the host file";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tuning {
+    /// EVT places asked for at once while history is read.
+    pub history_reads: usize,
+    /// Stage assignments the judge tries on one path before it gives up.
+    pub review_search_limit: usize,
+    /// Bytes of one finding's evidence kept for a later round's note.
+    pub round_evidence_bytes: usize,
+    /// Bytes of an escalation's reason in its decision and note.
+    pub escalation_bytes: usize,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            history_reads: 64,
+            review_search_limit: 100_000,
+            round_evidence_bytes: 1200,
+            escalation_bytes: 1024,
+        }
+    }
+}
+
+struct Key {
+    name: &'static str,
+    range: RangeInclusive<usize>,
+    slot: fn(&mut Tuning) -> &mut usize,
+}
+
+const KEYS: [Key; 4] = [
+    Key {
+        name: "history_reads",
+        range: 1..=1024,
+        slot: |t| &mut t.history_reads,
+    },
+    Key {
+        name: "review_search_limit",
+        range: 1..=10_000_000,
+        slot: |t| &mut t.review_search_limit,
+    },
+    Key {
+        name: "round_evidence_bytes",
+        // note.review.v2 refuses a longer finding text.
+        range: 64..=1200,
+        slot: |t| &mut t.round_evidence_bytes,
+    },
+    Key {
+        name: "escalation_bytes",
+        range: 64..=16_384,
+        slot: |t| &mut t.escalation_bytes,
+    },
+];
+
+impl Tuning {
+    /// Take each good value of the table, and the default of each key it
+    /// leaves out. Gives what is wrong with the rest, which stay as they are.
+    fn apply(&mut self, table: Option<&toml::Value>) -> Vec<String> {
+        let empty = toml::Table::new();
+        let table = match table {
+            None => &empty,
+            Some(toml::Value::Table(t)) => t,
+            Some(_) => return vec!["tuning is not a table".into()],
+        };
+        let mut bad = Vec::new();
+        for Key { name, range, slot } in &KEYS {
+            let given = match table.get(*name) {
+                None => {
+                    *slot(self) = *slot(&mut Self::default());
+                    continue;
+                }
+                Some(toml::Value::Integer(n)) => {
+                    if let Some(n) = usize::try_from(*n).ok().filter(|n| range.contains(n)) {
+                        *slot(self) = n;
+                        continue;
+                    }
+                    n.to_string()
+                }
+                Some(other) => format!("a {}", other.type_str()),
+            };
+            bad.push(format!(
+                "{name} is {given}, not an integer from {} to {}",
+                range.start(),
+                range.end()
+            ));
+        }
+        for name in table.keys() {
+            if !KEYS.iter().any(|k| k.name == name) {
+                bad.push(format!("unknown key {}", crate::redact::line(name)));
+            }
+        }
+        bad
+    }
+
+    fn shown(mut self) -> String {
+        let mut default = Self::default();
+        KEYS.iter()
+            .map(|k| {
+                let (now, default) = (*(k.slot)(&mut self), *(k.slot)(&mut default));
+                format!("{} {now} (default {default})", k.name)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The values in force. Without a file, the defaults.
+#[derive(Default)]
+pub struct Live {
+    path: Option<PathBuf>,
+    state: Mutex<InForce>,
+}
+
+#[derive(Default)]
+struct InForce {
+    tuning: Tuning,
+    bad: Vec<String>,
+}
+
+impl Live {
+    pub fn at(path: PathBuf) -> Self {
+        let live = Self {
+            path: Some(path),
+            ..Self::default()
+        };
+        live.refresh();
+        live
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, InForce> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn get(&self) -> Tuning {
+        self.state().tuning
+    }
+
+    /// Read the file again. One that cannot be read whole, such as one half
+    /// written, changes nothing.
+    pub fn refresh(&self) {
+        let Some(path) = &self.path else { return };
+        let read = settings::load_from::<Settings>(path, "coordinator");
+        let mut state = self.state();
+        state.bad = match read {
+            Ok(s) => state.tuning.apply(s.tuning.as_ref()),
+            // The parser's error can quote the file, so it is not shown.
+            Err(_) => vec!["the host file does not hold valid coordinator settings".into()],
+        };
+    }
+
+    /// The values in force, and what the file asks for in vain.
+    pub fn check(&self) -> Check {
+        self.refresh();
+        let state = self.state();
+        let shown = state.tuning.shown();
+        if state.bad.is_empty() {
+            Check::ok("tuning", shown)
+        } else {
+            let bad = state.bad.join("; ");
+            Check::warn("tuning", format!("{bad}; in force: {shown}"), FIX)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(text: &str) -> toml::Value {
+        toml::Value::Table(toml::from_str(text).unwrap())
+    }
+
+    #[test]
+    fn each_key_is_taken_alone_and_a_bad_value_keeps_the_last_good_one() {
+        let mut t = Tuning::default();
+        let good = "history_reads = 8\nreview_search_limit = 500000\n\
+                    round_evidence_bytes = 400\nescalation_bytes = 2048";
+        assert!(t.apply(Some(&table(good))).is_empty());
+        let first = Tuning {
+            history_reads: 8,
+            review_search_limit: 500_000,
+            round_evidence_bytes: 400,
+            escalation_bytes: 2048,
+        };
+        assert_eq!(t, first);
+
+        // Good keys beside bad ones still apply.
+        let mixed = "history_reads = 0\nreview_search_limit = -1\n\
+                     round_evidence_bytes = 1201\nescalation_bytes = 512\nother = 1";
+        let bad = t.apply(Some(&table(mixed)));
+        assert_eq!(
+            t,
+            Tuning {
+                escalation_bytes: 512,
+                ..first
+            }
+        );
+        assert_eq!(
+            bad,
+            [
+                "history_reads is 0, not an integer from 1 to 1024",
+                "review_search_limit is -1, not an integer from 1 to 10000000",
+                "round_evidence_bytes is 1201, not an integer from 64 to 1200",
+                "unknown key other",
+            ]
+        );
+        for value in ["\"9\"", "9.0", "true", "[9]"] {
+            let bad = t.apply(Some(&table(&format!("history_reads = {value}"))));
+            assert_eq!((t.history_reads, bad.len()), (8, 1), "{value}");
+        }
+        let before = t;
+        assert_eq!(t.apply(Some(&toml::Value::Integer(3))).len(), 1);
+        assert_eq!(t, before);
+
+        // A key taken out of the file, or the whole table, is the default.
+        assert!(t.apply(None).is_empty());
+        assert_eq!(t, Tuning::default());
+    }
+
+    #[test]
+    fn the_ends_of_each_range_and_the_defaults_are_accepted() {
+        for k in &KEYS {
+            for n in [*k.range.start(), *k.range.end()] {
+                let mut t = Tuning::default();
+                assert!(
+                    t.apply(Some(&table(&format!("{} = {n}", k.name))))
+                        .is_empty()
+                );
+                assert_eq!(*(k.slot)(&mut t), n);
+            }
+            assert!(k.range.contains((k.slot)(&mut Tuning::default())));
+        }
+    }
+}

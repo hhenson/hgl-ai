@@ -49,9 +49,11 @@ async fn history_shows_what_the_durable_passed_by() {
     let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
     let read = async |after, through| {
         let mut ids = Vec::new();
-        let gap = read_history(&hub, after, through, |m| ids.push((m.place.seq, m.env.id)))
-            .await
-            .unwrap();
+        let gap = read_history(&hub, after, through, 4, |m| {
+            ids.push((m.place.seq, m.env.id))
+        })
+        .await
+        .unwrap();
         (gap, ids)
     };
 
