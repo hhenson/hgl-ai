@@ -31,19 +31,32 @@ pub fn nonce_carriers(nonce: &str) -> Vec<Process> {
 /// F3).
 pub fn kill_carriers(nonce: &str) -> usize {
     let mut signalled = std::collections::BTreeSet::new();
-    let end = Instant::now() + crate::SHELL_GRACE;
+    kill_found(&mut signalled, crate::SHELL_GRACE, || nonce_carriers(nonce));
+    signalled.len()
+}
+
+/// KILL to all that `find` finds, until it finds none or `grace` is over. What the first
+/// look finds gets its KILL in any case: on a busy host one look can take longer.
+fn kill_found(
+    signalled: &mut std::collections::BTreeSet<u32>,
+    grace: Duration,
+    find: impl Fn() -> Vec<Process>,
+) {
+    let end = Instant::now() + grace;
     loop {
-        let left = nonce_carriers(nonce);
-        if left.is_empty() || Instant::now() >= end {
+        let left = find();
+        if left.is_empty() {
             break;
         }
         for p in &left {
             signalled.insert(p.pid());
             let _ = p.signal(libc::SIGKILL);
         }
+        if Instant::now() >= end {
+            break;
+        }
         std::thread::sleep(crate::POLL);
     }
-    signalled.len()
 }
 
 /// The session a recorded command leads: its id (the leader's pid), the leader's
@@ -93,6 +106,32 @@ pub fn session_members(session: &Session) -> Vec<Process> {
     session.members(session.leader_lives())
 }
 
+/// TERM to the session's recorded leader. Whether it ran and got it.
+pub(crate) fn stop_leader(session: &Session) -> bool {
+    leads(session) && Process::open(session.sid).is_ok_and(|p| p.signal(libc::SIGTERM).is_ok())
+}
+
+/// Whether the recorded leader exits within `grace`.
+pub(crate) fn leader_exits(session: &Session, grace: Duration) -> bool {
+    let end = Instant::now() + grace;
+    while leads(session) {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(crate::POLL);
+    }
+    true
+}
+
+/// A zombie has exited: nobody has reaped it yet.
+fn leads(session: &Session) -> bool {
+    session.sid > 1
+        && session.leader_lives()
+        && procs::list()
+            .iter()
+            .any(|p| p.pid == session.sid && !p.zombie)
+}
+
 /// TERM to [`session_members`], KILL to those still there after `grace`. How many
 /// processes were signalled. It proves nothing about a process that left the session.
 pub fn empty_session(session: &Session, grace: Duration) -> usize {
@@ -124,17 +163,29 @@ fn drain_session(session: &Session, grace: Duration, ours: bool) -> usize {
     while Instant::now() < end && !session.members(ours).is_empty() {
         std::thread::sleep(crate::POLL);
     }
-    let end = Instant::now() + crate::SHELL_GRACE;
-    loop {
-        let left = session.members(ours);
-        if left.is_empty() || Instant::now() >= end {
-            break;
-        }
-        for p in &left {
-            signalled.insert(p.pid());
-            let _ = p.signal(libc::SIGKILL);
-        }
-        std::thread::sleep(crate::POLL);
-    }
+    kill_found(&mut signalled, crate::SHELL_GRACE, || session.members(ours));
     signalled.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hgl-ai#3007: on a busy host one look at the processes can outlast the grace.
+    #[test]
+    fn a_look_longer_than_the_grace_still_kills_what_it_found() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut signalled = Default::default();
+        kill_found(&mut signalled, Duration::ZERO, || {
+            vec![Process::open(child.id()).unwrap()]
+        });
+        assert!(signalled.contains(&child.id()));
+        // Without the kill it ends by itself here, as its input closes.
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
 }

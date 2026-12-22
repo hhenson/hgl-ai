@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::cap::{CapSpec, Method};
 use crate::container::{self, NONCE_ENV};
 
-use super::record::{Container, Held, Record, Records};
+use super::record::{Container, Dead, Held, Record, Records};
 use super::{Cancel, StepRun};
 
 impl Method {
@@ -53,6 +53,11 @@ impl Method {
 /// How long a recorded command's leftovers have between TERM and KILL.
 const GRACE: Duration = Duration::from_secs(5);
 
+/// How long a former holder's cap has after its TERM to end its command: its own grace,
+/// once for the command and once for what the command left.
+const CAP_GRACE: Duration = Duration::from_secs(25);
+const _: () = assert!(CAP_GRACE.as_secs() > 2 * CapSpec::DEFAULT_KILL_AFTER.as_secs());
+
 /// The most bytes of a piped child's output kept in its log.
 const PIPED_LOG_BYTES: u64 = 64 << 20;
 
@@ -68,6 +73,11 @@ pub struct Launcher {
 struct Recorder {
     records: Records,
     method: Method,
+    /// Whether another process's environment can be read, so that the nonce finds every
+    /// process of a command: not on macOS.
+    sees_nonce: bool,
+    /// Former holders' records whose command is not proven gone. Their locks stay held.
+    kept: std::sync::Mutex<Vec<Dead>>,
 }
 
 /// One command about to start, recorded or not.
@@ -109,8 +119,19 @@ impl Launcher {
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
                 method,
+                sees_nonce: cfg!(not(target_os = "macos")),
+                kept: Default::default(),
             })),
         }
+    }
+
+    /// A launcher that cannot find a command by its nonce, as on macOS.
+    #[cfg(test)]
+    pub(crate) fn without_nonces(dir: PathBuf) -> Launcher {
+        let mut launcher = Self::recorded(dir, Method::Rlimit);
+        let recorder = launcher.recorder.as_mut().and_then(Arc::get_mut);
+        recorder.expect("a new launcher").sees_nonce = false;
+        launcher
     }
 
     pub fn records(&self) -> Option<&Records> {
@@ -158,25 +179,31 @@ impl Launcher {
     }
     /// Take over the commands of former holders, before anything is cleaned: kill what
     /// each record's container holds, then remove the records proven empty (a slice), and
-    /// those that prove nothing (a session) after the kill. A slice that does not empty
-    /// keeps its record for the next start. Records live processes hold are left alone.
+    /// those that prove nothing (a session) after the kill. A record whose command may
+    /// still run is kept: [`Launcher::settle`] answers for its roots. Records live
+    /// processes hold are left alone.
     pub fn take_over(&self) -> io::Result<Survey> {
         let Some(r) = &self.recorder else {
             return Ok(Survey::default());
         };
         let mut s = Survey::default();
-        for dead in r.records.dead()? {
+        let mut found = std::mem::take(&mut *r.kept());
+        found.extend(r.records.dead()?);
+        // Each cap gets its TERM first, so that they end their commands side by side.
+        let stopping: Vec<bool> = found.iter().map(Dead::stop_cap).collect();
+        for (dead, stopping) in found.into_iter().zip(stopping) {
             s.dead += 1;
             let Some(record) = dead.record.clone() else {
                 s.unproven.push(None);
-                dead.remove()?;
+                s.killed += container::kill_carriers(dead.nonce());
+                r.settled(dead, true)?;
                 continue;
             };
             match &record.container {
                 Container::Slice { .. } | Container::Scope { .. } => {
                     s.killed += container::kill_carriers(&record.nonce);
                     s.unproven.push(Some(record.roots.clone()));
-                    dead.remove()?;
+                    r.settled(dead, true)?;
                 }
                 #[cfg(target_os = "macos")]
                 Container::Profile { sid, leader, .. } => {
@@ -186,23 +213,98 @@ impl Launcher {
                     dead.remove()?;
                 }
                 Container::Session { sid, leader } => {
+                    // Without a session id the command never got its permit.
+                    let mut ended = sid.is_none() || rebooted(*leader);
                     if let Some(sid) = sid {
                         let session = container::Session {
                             sid: *sid,
                             leader: *leader,
                             nonce: &record.nonce,
                         };
+                        // cap runs its command in another session, so only cap or the
+                        // nonce can end it. A cap that exits by itself ended it.
+                        ended |= stopping && container::leader_exits(&session, CAP_GRACE);
+                        s.killed += usize::from(stopping);
                         s.killed += container::empty_session(&session, GRACE);
                     }
+                    if r.sees_nonce {
+                        s.killed += container::kill_carriers(&record.nonce);
+                    }
                     s.unproven.push(Some(record.roots.clone()));
-                    dead.remove()?;
+                    r.settled(dead, ended)?;
                 }
             }
         }
-        s.live = r.records.live()?;
+        // The kept ones are locked by this process.
+        s.live = r.records.live()?.saturating_sub(r.kept().len());
         Ok(s)
     }
+
+    /// Whether no former holder's command may still write in `dir` (anywhere, for
+    /// `None`). One that the nonce finds is killed again; the error names the record.
+    pub fn settle(&self, dir: Option<&str>) -> io::Result<()> {
+        let Some(r) = &self.recorder else {
+            return Ok(());
+        };
+        let mut unproven = None;
+        // Not in the loop's head, where the lock would be held through the loop.
+        let kept = std::mem::take(&mut *r.kept());
+        for dead in kept {
+            if r.sees_nonce {
+                container::kill_carriers(dead.nonce());
+            }
+            let name = dead.path();
+            let touches = dead.record.as_ref().is_none_or(|record| {
+                record.roots.iter().any(|root| {
+                    dir.is_none_or(|dir| {
+                        Path::new(root).starts_with(dir) || Path::new(dir).starts_with(root)
+                    })
+                })
+            });
+            if !r.settled(dead, false)? && touches {
+                unproven.get_or_insert(name);
+            }
+        }
+        match unproven {
+            None => Ok(()),
+            Some(name) => Err(io::Error::other(format!(
+                "the command of a former builder may still run (record {})",
+                name.display()
+            ))),
+        }
+    }
 }
+
+impl Recorder {
+    fn kept(&self) -> std::sync::MutexGuard<'_, Vec<Dead>> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remove the record of a command that is gone, or keep it. Where the nonce finds the
+    /// command's processes it decides, else `ended`. Whether the command is gone.
+    fn settled(&self, dead: Dead, ended: bool) -> io::Result<bool> {
+        let gone = if self.sees_nonce {
+            container::nonce_carriers(dead.nonce()).is_empty()
+        } else {
+            ended
+        };
+        if gone {
+            dead.remove()?;
+        } else {
+            tracing::warn!(record = %dead.path().display(), "a former builder's command may still run");
+            self.kept().push(dead);
+        }
+        Ok(gone)
+    }
+}
+
+/// Whether the host started again after the process with start token `leader` began: the
+/// tokens only rise until then, and this process is later.
+fn rebooted(leader: Option<u64>) -> bool {
+    let own = crate::procs::Process::open(std::process::id()).and_then(|p| p.start_token());
+    leader.is_some_and(|leader| own.is_ok_and(|own| own < leader))
+}
+
 pub(crate) fn new_nonce() -> io::Result<String> {
     use std::io::Read as _;
     let mut bytes = [0u8; 16];
@@ -1422,5 +1524,111 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    /// A record that a dead builder left for a session that `leader` led.
+    fn left(dir: &Path, nonce: &str, sid: u32, leader: Option<u64>) -> PathBuf {
+        let records = Records::new(dir.join("records"));
+        let container = Container::Session {
+            sid: Some(sid),
+            leader,
+        };
+        let record = Record {
+            nonce: nonce.into(),
+            what: "step".into(),
+            owner: 1,
+            container,
+            roots: vec![dir.join("place/build").display().to_string()],
+        };
+        drop(records.create(record).unwrap());
+        dir.join(format!("records/{nonce}.json"))
+    }
+
+    /// hgl-ai#3007: without the nonce only cap's own exit proves that its step is gone.
+    #[test]
+    fn a_step_that_cannot_be_found_keeps_its_record_and_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = |name: &str| dir.path().join(name).display().to_string();
+        // cap died with the builder: no process has this id and token.
+        let nonce = new_nonce().unwrap();
+        let record = left(dir.path(), &nonce, std::process::id(), Some(1));
+        let launcher = Launcher::without_nonces(dir.path().join("records"));
+        let survey = launcher.take_over().unwrap();
+        assert_eq!((survey.dead, survey.live, survey.killed), (1, 0, 0));
+        assert!(record.is_file());
+        let why = launcher.settle(Some(&place("place"))).unwrap_err();
+        assert!(why.to_string().contains(record.to_str().unwrap()), "{why}");
+        assert!(launcher.settle(None).is_err());
+        launcher.settle(Some(&place("other"))).unwrap();
+        // The next start finds it again.
+        drop(launcher);
+        let launcher = Launcher::without_nonces(dir.path().join("records"));
+        launcher.take_over().unwrap();
+        assert!(launcher.settle(Some(&place("place"))).is_err());
+        drop(launcher);
+        // A leader later than this process is from before a restart of the host.
+        std::fs::remove_file(&record).unwrap();
+        left(dir.path(), &nonce, std::process::id(), Some(u64::MAX));
+        let launcher = Launcher::without_nonces(dir.path().join("records"));
+        launcher.take_over().unwrap();
+        launcher.settle(None).unwrap();
+        assert!(!record.exists());
+    }
+
+    /// hgl-ai#3007: cap starts its step in another session, and the step ignores TERM.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn a_takeover_ends_a_step_that_outlives_its_cap() {
+        use std::os::unix::process::CommandExt as _;
+        for cap_lives in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            // Of this run alone: the kill looks at every process of the host.
+            let nonce = new_nonce().unwrap();
+            let fifo = |name: &str| {
+                let path = dir.path().join(name);
+                assert!(
+                    Command::new("mkfifo")
+                        .arg(&path)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                path.display().to_string()
+            };
+            let (started, never) = (fifo("started"), fifo("never"));
+            let step = format!("trap '' TERM; echo > {started}; read -r _ < {never}");
+            let mut cap = Command::new("/bin/sh");
+            // It exits on TERM and leaves the step, as a killed cap does.
+            cap.args(["-c", r#"trap 'exit 143' TERM; setsid sh -c "$1" & wait"#])
+                .args(["cap", &step])
+                .env(NONCE_ENV, &nonce);
+            // SAFETY: setsid is async-signal-safe and has no arguments.
+            unsafe {
+                cap.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            let mut cap = cap.spawn().unwrap();
+            let leader = leader_token(cap.id()).unwrap();
+            std::fs::read(&started).unwrap();
+            if !cap_lives {
+                cap.kill().unwrap();
+                cap.wait().unwrap();
+            }
+            let record = left(dir.path(), &nonce, cap.id(), Some(leader));
+            assert!(!container::nonce_carriers(&nonce).is_empty());
+            let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+            let survey = launcher.take_over().unwrap();
+            let left = container::nonce_carriers(&nonce).len();
+            container::kill_carriers(&nonce);
+            assert_eq!(
+                (left, record.exists()),
+                (0, false),
+                "cap lives: {cap_lives}, {survey:?}"
+            );
+            launcher.settle(None).unwrap();
+            let _ = cap.wait();
+        }
     }
 }

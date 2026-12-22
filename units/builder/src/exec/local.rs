@@ -1830,6 +1830,12 @@ cargo fetch --offline --locked --target "$host""#;
         out
     }
 
+    fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
+        self.launcher
+            .settle(dir)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
         self.source_holds
             .lock()

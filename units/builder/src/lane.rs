@@ -417,10 +417,14 @@ impl Lane {
     /// Give the tree back. `false`: a command of this build may still write in it, so it
     /// stays the build's. The caller tries again later.
     pub fn free(&self, key: &str, id: &str) -> Result<bool> {
-        // Without a workspace the build failed while it took the tree. Its directory
-        // is not known here, so a command in any checkout counts.
+        self.free_at(key, id, None)
+    }
+
+    // Without a workspace the build failed while it took the tree, or before a restart.
+    // If `dir` is not known either, a command in any checkout counts.
+    fn free_at(&self, key: &str, id: &str, dir: Option<String>) -> Result<bool> {
         let workspace = self.workspaces.lock().unwrap().remove(id);
-        let dir = workspace.as_ref().and_then(|ws| ws.job.clone());
+        let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
         let cleanup = workspace
             .as_ref()
             .map(|ws| self.exec.cleanup(ws))
@@ -464,7 +468,8 @@ impl Lane {
                 && row["user"]["kind"] == "build"
                 && row["user"]["build"] == id
             {
-                freed &= self.free(field(row, "key")?, id)?;
+                let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
+                freed &= self.free_at(field(row, "key")?, id, dir)?;
             }
         }
         Ok(freed)
@@ -546,6 +551,9 @@ impl Lane {
         };
         ensure!(result["key"] == expected, "tree gave another checkout");
         let dir = self.checkout_dir(&result)?;
+        self.exec
+            .settle(Some(&dir))
+            .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))?;
         let src = format!("{dir}/src");
         self.fetch_main(&src, repo)?;
         if main {

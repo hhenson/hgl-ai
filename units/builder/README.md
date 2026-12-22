@@ -36,6 +36,11 @@ and its removal. The proxy stages requested inputs in remote scratch.
 A checkout stays with its build until every remote command that may write
 there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every 30 seconds and at its next start.
+A restart applies the same rule to the records of the former builder. On
+macOS a step cannot be found once its cap has died. Its checkout is then
+refused, and the error names the record. A restart of the host clears it.
+Otherwise make sure that the step is gone, remove the record's `.json` file
+and restart the builder.
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional

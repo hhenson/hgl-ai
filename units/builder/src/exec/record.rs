@@ -334,6 +334,35 @@ impl Dead {
         profile_tree(&self.dir, &self.nonce)
     }
 
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    pub fn path(&self) -> PathBuf {
+        file(&self.dir, &self.nonce, "json")
+    }
+
+    /// Send TERM to the recorded cap, which then ends its command. Whether it lived.
+    pub(crate) fn stop_cap(&self) -> bool {
+        let Some(Record {
+            nonce,
+            container:
+                Container::Session {
+                    sid: Some(sid),
+                    leader,
+                },
+            ..
+        }) = &self.record
+        else {
+            return false;
+        };
+        crate::container::stop_leader(&crate::container::Session {
+            sid: *sid,
+            leader: *leader,
+            nonce,
+        })
+    }
+
     /// Its command has ended and its container is empty, or its roots are replaced.
     pub fn remove(self) -> io::Result<()> {
         remove(&self.dir, &self.nonce, &self.lock)

@@ -407,6 +407,8 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     let exec = lane.exec.clone();
     remote.set("kill-fails", "all\n");
     let (nonce, _) = remote.step(&*exec, |_, _, cancel| cancel.cancel());
+    let why = lane.take(&record).map(|_| ()).unwrap_err().to_string();
+    assert!(why.starts_with("the checkout is not free"), "{why}");
     let examples = examples::Examples::new();
     let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
     let hub = player.connect("builder");
@@ -464,7 +466,10 @@ fn a_start_drains_a_record_that_is_empty_or_cut_off() {
     let dir = remote.root.join("records/1.1");
     fs::create_dir_all(&dir).unwrap();
     let empty = "0123456789abcdef0123456789abcdef";
-    let cut = "f123456789abcdef0123456789abcdef";
+    // Of this run alone: the kill looks at every process of the host.
+    let cut = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+    let cut = cut.trim().replace('-', "");
+    let cut = cut.as_str();
     let record = |nonce: &str| dir.join(format!("{nonce}.json"));
     fs::write(record(empty), "").unwrap();
     fs::write(record(cut), "{\"nonce\":\"f123").unwrap();
