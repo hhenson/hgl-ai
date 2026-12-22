@@ -235,6 +235,22 @@ pub(crate) struct Review<'a> {
 }
 
 impl<'a> Review<'a> {
+    fn delta_covered(&self, on_main: impl Fn(&str) -> bool) -> bool {
+        self.event.body.get("review_base").is_none() || self.base().is_some_and(on_main)
+    }
+
+    pub(crate) fn reviewed_main(&self, on_main: impl Fn(&str) -> bool) -> Option<&'a str> {
+        if self.signoff
+            || self.seat.is_err()
+            || self.writer_family
+            || self.event.body["verdict"] != "clean"
+            || !self.delta_covered(on_main)
+        {
+            return None;
+        }
+        self.event.body["main"].as_str()
+    }
+
     pub(crate) fn base(&self) -> Option<&'a str> {
         self.seat.as_ref().ok()?;
         if self.writer_family {
@@ -443,7 +459,7 @@ impl<'a> Checked<'a> {
             let b = &m.body;
             let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
             let delta = b.get("review_base");
-            let proven = delta.is_none() || review.base().is_some_and(&on_main);
+            let proven = review.delta_covered(&on_main);
             let result = review.seat;
             if review.signoff {
                 if result.is_ok() && proven {

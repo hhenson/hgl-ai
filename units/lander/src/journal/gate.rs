@@ -3,7 +3,7 @@
 use super::{GateUnit, LandAsk, Remotes, Staged};
 use crate::{
     builds::{DispatchPass, Want},
-    evidence::{Checked, Review, Target, Writers, complete_originals, reviews},
+    evidence::{Checked, Review, Target, Writers, complete_originals, main_carries, reviews},
     git::full_head,
     review_facts::MainFact,
     review_judge::{Judgement, judge},
@@ -91,13 +91,36 @@ impl Gate<'_> {
             &mut on_main,
         )
         .await?;
+        let settings = std::fs::read_to_string(self.settings)?;
+        let file: Value =
+            toml::from_str(&settings).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
+        let global = crate::tier::global_paths(&file, target.repo)?;
+        // One proof per distinct reviewed main, scoped to this gate pass.
+        // The judge still decides independently for each original and stage.
+        let mut mains = BTreeMap::new();
+        for reviewed in reviews
+            .eligible
+            .iter()
+            .filter_map(|r| r.reviewed_main(|s| on_main.contains(s)))
+        {
+            if reviewed != target.main && !mains.contains_key(reviewed) {
+                let fact =
+                    main_carries(&remote.ws, target.head, reviewed, target.main, &global).await?;
+                mains.insert(reviewed, fact);
+            }
+        }
         let facts = Checked::from_originals(
             target,
             &originals,
             writers,
             reviews,
             |s| on_main.contains(s),
-            |_| MainFact::NotCarried("requires current main".into()),
+            |s| {
+                mains
+                    .get(s)
+                    .cloned()
+                    .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
+            },
         );
         let assess = async || {
             let policy = PolicyDoc::read(hub).await;
@@ -116,9 +139,6 @@ impl Gate<'_> {
         };
         let review = assess().await?;
 
-        let settings = std::fs::read_to_string(self.settings)?;
-        let file: Value =
-            toml::from_str(&settings).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
         let row = &file["github"]["gate"][&ask.repo]["units"][self.unit];
         let platforms: Vec<String> = serde_json::from_value(row["verdicts"].clone())?;
         ensure!(
@@ -153,8 +173,8 @@ impl Gate<'_> {
                     .await?,
             );
         }
-        let tier = remote
-            .landing_tier(
+        let (tier, tier_settings) = remote
+            .landing_tier_snapshot(
                 target,
                 mark,
                 self.events,
@@ -163,6 +183,7 @@ impl Gate<'_> {
                 current_evt,
             )
             .await?;
+        ensure!(tier_settings == settings, "landing settings changed");
         match tier.bar {
             // The judgement above already requires the separate clean review.
             Some(crate::tier::Bar::Architect) => facts.require_signoff()?,

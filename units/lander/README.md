@@ -46,6 +46,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   copy of the fixed envelope (apart from its ID) and body keeps the first
   place too. Revocation excludes that original before Git checks. A missing
   stage or sign-off reports the excluded sender and place.
+  For a review of this head against an earlier main, prove disjointness
+  separately for every distinct reviewed main. As in v2, the repository's
+  `global_paths` extend `.github/`, `Cargo.toml` and `Cargo.lock`.
+  The landing file has no separate fleet override. The staged tree still
+  needs a gate pass against current main.
   Conflicting answers block dispatch. Findings on the target from an
   unrevoked bridge still set the cutoff when a review cannot earn credit.
   The hub authenticates the bridge. Match the envelope role and seat parts,

@@ -44,12 +44,21 @@ struct Tier {
 #[serde(default)]
 struct Gate {
     tier3_paths: Option<Vec<String>>,
+    global_paths: Vec<String>,
     tiers: BTreeMap<String, Tier>,
     review_receipt: Option<bool>,
     owner_bar: bool,
     owner_question_labels: Option<Vec<String>>,
     bar: Bar,
     signoff_paths: Vec<String>,
+}
+
+// v2 Settings::gate_rules adds each repository's prefixes to the fleet
+// defaults. file.lander.landing.v1 carries the per-repository additions.
+pub(crate) fn global_paths(settings: &Value, repo: &str) -> Result<Vec<String>> {
+    let mut paths = Gate::read(settings, repo)?.global_paths;
+    paths.extend([".github/", "Cargo.toml", "Cargo.lock"].map(String::from));
+    Ok(paths)
 }
 
 const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
@@ -224,6 +233,23 @@ impl Remotes {
         scope: &[&str],
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<Assessment> {
+        let (assessment, _) = self
+            .landing_tier_snapshot(t, mark, events, settings, scope, current_evt)
+            .await?;
+        Ok(assessment)
+    }
+
+    // Dispatch must compare the actual settings used for tier and bar
+    // with those used for disjointness and platform selection.
+    pub(crate) async fn landing_tier_snapshot(
+        &self,
+        t: Target<'_>,
+        mark: &str,
+        events: &[Message],
+        settings: &Path,
+        scope: &[&str],
+        current_evt: impl AsyncFnOnce() -> Result<u64>,
+    ) -> Result<(Assessment, String)> {
         ensure!(
             hub::is_repo(t.repo)
                 && t.issue > 0
@@ -256,6 +282,6 @@ impl Remotes {
             through == Some(current_evt().await?),
             "landing evidence is not current"
         );
-        Ok(result)
+        Ok((result, text))
     }
 }

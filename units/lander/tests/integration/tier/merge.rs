@@ -345,3 +345,114 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<()> {
+    let mut r = Rig::new().await?;
+    let outside = r.staged.head.clone();
+    r.staged = sibling(&r, false).await?;
+    let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
+    let (hub, _) = MemoryHub::scripted();
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    let rules = hub.connect("rules");
+    let revision = rules
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+
+    peers.events[2].body["files"] = json!(["units/base.rs"]);
+    peers.events[4].body["start_head"] = json!(base);
+    let reviewed = |m: &mut Message, main: &str| {
+        m.body["main"] = json!(main);
+        m.body["receipt_checkout"]["main"] = json!(main);
+    };
+    reviewed(&mut peers.events[5], &base);
+    let dispatch = async |journal: &mut Journal, peers: &Peers| {
+        let mut gate = peers.gate();
+        gate.scope = &["units/"];
+        journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(peers.events.len() as u64),
+            )
+            .await
+    };
+
+    // Dec 14 asks for current main even when the changes are disjoint.
+    let err = dispatch(&mut journal, &peers).await.unwrap_err();
+    assert!(err.to_string().contains("needs current"), "{err}");
+    rules
+        .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, revision)
+        .await?;
+    let mut carbon = peers.events[5].clone();
+    carbon.place.seq = 10;
+    carbon.env.id = "final".into();
+    carbon.env.account = Some("review-b".into());
+    carbon.env.model = Some("gemini-4-carbon".into());
+    carbon.body["model"] = json!("gemini-4-carbon");
+    carbon.body["reviewer"]["role"] = json!("review-final");
+    carbon.env.seat_parts = Some(serde_json::from_value(carbon.body["reviewer"].clone())?);
+    carbon.body["receipt_checkout"]["request"] = json!(21);
+    peers.events.push(carbon);
+
+    // Disjointness for one answer cannot establish it for the other.
+    for (index, stage) in [(5, "first"), (9, "final")] {
+        reviewed(&mut peers.events[index], &outside);
+        let err = dispatch(&mut journal, &peers)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("{stage} missing")) && err.contains("not on main"),
+            "{err}"
+        );
+        reviewed(&mut peers.events[index], &base);
+    }
+    let path = peers.settings.path();
+    let initial = fs::read_to_string(path)?;
+    fs::write(
+        path,
+        initial.replace(
+            "tier3_paths=[]",
+            "tier3_paths=[]\nglobal_paths=['contracts/']",
+        ),
+    )?;
+    let err = dispatch(&mut journal, &peers).await.unwrap_err();
+    assert!(
+        err.to_string().contains("main changed contracts/other.rs"),
+        "{err}"
+    );
+    assert!(journal.record().is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+
+    // Neither a writer-family receipt nor a mismatched stamp earns a
+    // Git comparison. Attempting to read this tree as a commit would fail.
+    for i in [11, 12] {
+        let mut invalid = peers.events[5].clone();
+        invalid.env.id = format!("invalid-{i}");
+        invalid.place.seq = i;
+        invalid.body["receipt_checkout"]["request"] = json!(i);
+        reviewed(&mut invalid, &r.staged.tree);
+        if i == 11 {
+            invalid.body["family"] = json!("gpt");
+        } else {
+            invalid.env.model = Some("mismatched".into());
+        }
+        peers.events.push(invalid);
+    }
+    fs::write(path, initial)?;
+    dispatch(&mut journal, &peers).await?;
+    let id = journal.record().unwrap().landed_id();
+    journal.finish(&r.remote).await?;
+    let landed = h.fetch(&id).await?.unwrap();
+    assert_eq!(landed.body["review"]["stages"][0]["seq"], 6);
+    assert_eq!(landed.body["review"]["stages"][1]["seq"], 10);
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
+    Ok(())
+}

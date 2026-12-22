@@ -15,6 +15,22 @@ fn labels(task: &[String], pull: &[String]) -> facts::Labels {
 }
 
 #[test]
+fn repository_global_paths_extend_the_defaults_for_review_carry() {
+    let mut file = json!({"landing":{"overriders":[]},"github":{"gate":{"demo":{}}}});
+    let defaults = [".github/", "Cargo.toml", "Cargo.lock"];
+    assert_eq!(global_paths(&file, "demo").unwrap(), defaults);
+    file["github"]["gate"]["demo"]["global_paths"] = json!([]);
+    assert_eq!(global_paths(&file, "demo").unwrap(), defaults);
+    file["github"]["gate"]["demo"]["global_paths"] = json!(["contracts/"]);
+    assert_eq!(
+        global_paths(&file, "demo").unwrap(),
+        ["contracts/", ".github/", "Cargo.toml", "Cargo.lock"]
+    );
+    file["github"]["gate"]["demo"]["global_paths"] = json!([""]);
+    assert!(global_paths(&file, "demo").is_err());
+}
+
+#[test]
 fn shared_landing_examples_and_invalid_settings() {
     macro_rules! example {
         ($name:literal) => {
