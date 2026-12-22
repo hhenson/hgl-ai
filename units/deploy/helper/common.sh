@@ -153,7 +153,10 @@ pair() {
         abandon)
             case $selection in
                 "start "*) "$manager" abandon "$incoming"; select_slot "$old"; incoming=$old ;;
-                "switch "*) die 'switch in progress' ;;
+                # A cut-off drain. The old slot can be stopped already, so
+                # finish the switch. The new one can be down. It starts below,
+                # from the binary that was put back.
+                "switch "*) "$manager" retire "$old" "$incoming"; select_slot "$incoming" ;;
             esac
             "$manager" restore "$incoming" ;;
     esac

@@ -56,6 +56,17 @@ impl Options {
     }
 }
 
+// A lost revision means that another writer got further. Admit the request
+// again on its plan. The request ID there shows whether it was taken.
+async fn admitted<T, F: Future<Output = Result<T>>>(admit: impl Fn() -> F) -> Result<T> {
+    loop {
+        match admit().await {
+            Err(e) if conflict(&e) => {}
+            result => return result,
+        }
+    }
+}
+
 pub struct Deploy {
     pub schemas: Arc<Schemas>,
     pub options: Options,
@@ -301,10 +312,13 @@ impl Deploy {
             let request = f.request.clone();
             let op = op.clone();
             let moved = r.build == op.build;
+            let interrupted = r.interrupted.as_deref() == Some(f.id());
             p.flight = None;
             p.unprovided.clear();
             if !moved {
-                if let Some(id) = request {
+                if let Some(id) = request
+                    && !(interrupted && p.order_again(&id))
+                {
                     let why = r.reason.as_deref().unwrap_or("the roll failed");
                     p.close(&id, why, &stamp(h));
                 }
@@ -700,18 +714,22 @@ impl Proof<'_> {
                     && a.seq != 0
                     && a.without.is_empty()
                     && p.latest_attempt(&a.unit, &a.version, &a.platform, None)
-                        .is_some_and(|(_, latest)| latest.seq > a.seq)
+                        .is_some_and(|(latest, _)| *latest != id)
                     && !p.pinned_build(&id)
                 {
                     p.retries.remove(&id);
                 }
                 continue;
             };
+            // The producer can have accepted an ask whose answer was lost.
+            // Until there is an answer, each tick asks under the same ID.
+            let refused = p.refused_retries.get(&id).copied().unwrap_or_default();
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
                 .v(if unit == "builder" { 2 } else { 1 })
-                .id(digest((&p.tick, &id, &unit)));
+                .id(digest(("again", &unit, &id, refused)));
             let reply = request_reply(self.hub, draft).await?;
             if reply.state == hgl_ai_kit::State::Refused {
+                p.refused_retries.insert(id.clone(), refused + 1);
                 if matches!(
                     reply.reason.as_deref(),
                     Some("build is still in force" | "run is still in force")
@@ -753,12 +771,19 @@ impl Proof<'_> {
         Ok(())
     }
 
-    fn manifest(&self, unit: &str, version: &str) -> Result<hgl_ai_kit::testing::player::UnitToml> {
+    // The archive has one directory for each landing.
+    fn manifest(
+        &self,
+        plan: &Plan,
+        unit: &str,
+        version: &str,
+    ) -> Result<hgl_ai_kit::testing::player::UnitToml> {
         ensure!(
             hgl_ai_kit::hub::is_head(version) && hgl_ai_kit::hub::is_id(unit),
             "invalid manifest name"
         );
-        let path = self.manifests.join(version).join(unit).join("unit.toml");
+        let landing = self.manifests.join(plan.head(unit, version));
+        let path = landing.join(unit).join("unit.toml");
         let value: toml::Value = toml::from_str(
             &std::fs::read_to_string(path)
                 .with_context(|| format!("missing manifest {unit} {version}"))?,
@@ -784,7 +809,7 @@ impl Proof<'_> {
                 .is_some_and(|platforms| platforms.iter().any(|p| p == platform)),
             "{unit} {version} not landed on {platform}"
         );
-        let manifest = self.manifest(unit, version)?;
+        let manifest = self.manifest(plan, unit, version)?;
         ensure!(
             manifest.platforms.iter().any(|p| p == platform),
             "unsupported platform {platform} for {unit} {version}"
@@ -801,7 +826,7 @@ impl Proof<'_> {
         plan: &Plan,
     ) -> Result<Set<String>> {
         let new = self.target_manifest(plan, &op.unit, &op.version, &hosts[&op.host].platform)?;
-        let old = self.manifest(&op.unit, &op.prior)?;
+        let old = self.manifest(plan, &op.unit, &op.prior)?;
         // No external requirement and no withdrawn contract means there
         // is no dependency on another unit's manifest.
         if new
@@ -837,7 +862,7 @@ impl Proof<'_> {
             if *name == op.unit {
                 continue;
             }
-            let target = self.manifest(name, version)?;
+            let target = self.manifest(plan, name, version)?;
             providers.insert(name, offered(&target.provides));
         }
         let mut instances = Vec::new();
@@ -847,6 +872,7 @@ impl Proof<'_> {
                     continue;
                 }
                 let installed = self.manifest(
+                    plan,
                     name,
                     r.installed
                         .as_deref()
@@ -862,7 +888,7 @@ impl Proof<'_> {
                 let prior = r
                     .prior
                     .as_ref()
-                    .map(|v| self.manifest(name, v))
+                    .map(|v| self.manifest(plan, name, v))
                     .transpose()?;
                 if let Some(prior) = &prior {
                     known.extend(offered(&prior.provides));
@@ -966,16 +992,20 @@ impl Unit for Deploy {
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         let kind = &m.env.kind;
-        let (contract, v) = if kind.ends_with(".up") {
-            ("up".to_owned(), 1)
-        } else {
-            (kind.clone(), if kind == "evt.bridge.drain" { 2 } else { 1 })
+        let (contract, versions) = match kind.as_str() {
+            "evt.bridge.drain" => (kind.as_str(), 2..=2),
+            "evt.builder.built" => (kind.as_str(), 1..=2),
+            up if up.ends_with(".up") => ("up", 1..=1),
+            _ => (kind.as_str(), 1..=1),
         };
-        if m.env.v != v
+        if !versions.contains(&m.env.v)
             || self
                 .schemas
-                .check(&format!("{contract}.v{v}"), &m.body)
+                .check(&format!("{contract}.v{}", m.env.v), &m.body)
                 .is_err()
+            || (kind == "evt.builder.built"
+                && (proof::check_asker(&m.body).is_err()
+                    || (m.env.v == 1 && !m.body["notify_parts"].is_null())))
             || (kind == "evt.lander.landed"
                 && m.env
                     .about
@@ -993,13 +1023,13 @@ impl Unit for Deploy {
         }
     }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
-        match self.order(ctx.hub.as_ref(), m).await {
+        match admitted(|| self.order(ctx.hub.as_ref(), m)).await {
             Ok(()) => Reply::accepted(),
             Err(e) => Reply::refused(e.to_string()),
         }
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
-        let result: Result<_> = async {
+        let result: Result<_> = admitted(|| async {
             ensure!(
                 ov.way == "roll" && m.env.sender == "operator",
                 "unknown way"
@@ -1107,7 +1137,7 @@ impl Unit for Deploy {
                 set_aside: skipped,
                 ..Changed::default()
             })
-        }
+        })
         .await;
         match result {
             Ok(c) => WayOutcome::Done(c),
