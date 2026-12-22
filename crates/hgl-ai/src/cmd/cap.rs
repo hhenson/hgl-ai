@@ -8,7 +8,7 @@ use hgl_ai_cap::CapSpec;
 #[cfg(target_os = "linux")]
 use hgl_ai_cap::{
     PREFIX, SHARE_ENV, SLICE_ENV,
-    admission::{Host, Inside, Share},
+    admission::{Host, Inside, Nested, Share},
 };
 
 use super::Ctx;
@@ -103,7 +103,8 @@ enum Admission {
 }
 
 /// Wait for the host to have room (hgl-ai#3051). No share for a cap inside an admitted
-/// one, or inside a step the builder's pool admitted: each is held to that one's limit.
+/// one's slice, or inside a step the builder's pool admitted: each is held to that one's
+/// limit.
 #[cfg(target_os = "linux")]
 fn admit(bytes: u64, reserve: Option<u64>) -> std::io::Result<Admission> {
     let var = |name| std::env::var(name).ok();
@@ -111,9 +112,11 @@ fn admit(bytes: u64, reserve: Option<u64>) -> std::io::Result<Admission> {
         return Ok(Admission::Exempt);
     }
     let host = Host::native(reserve)?;
-    if let Some(inside) = host.join(var(SHARE_ENV).as_deref(), var(SLICE_ENV).as_deref())? {
-        return Ok(Admission::Inside(inside));
+    let say = |line| eprintln!("{PREFIX}: {line}");
+    let (share, slice) = (var(SHARE_ENV), var(SLICE_ENV));
+    match host.join(share.as_deref(), slice.as_deref(), say)? {
+        Nested::Inside(inside) => Ok(Admission::Inside(inside)),
+        Nested::Loose => host.admit_now(bytes, say).map(Admission::Share),
+        Nested::Outside => host.admit(bytes, say).map(Admission::Share),
     }
-    host.admit(bytes, |line| eprintln!("{PREFIX}: {line}"))
-        .map(Admission::Share)
 }

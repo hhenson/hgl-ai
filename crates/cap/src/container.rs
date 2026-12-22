@@ -142,11 +142,7 @@ pub fn step_slices_supported() -> bool {
 /// Anonymous resident bytes of this step and its nested scopes. The kernel
 /// accounts shared pages once and excludes reclaimable file cache.
 pub fn step_rss(name: &str) -> Option<u64> {
-    anon(&container_cgroup(name, None)?)
-}
-
-/// Anonymous bytes charged to a cgroup and everything under it.
-pub(crate) fn anon(dir: &std::path::Path) -> Option<u64> {
+    let dir = container_cgroup(name, None)?;
     std::fs::read_to_string(dir.join("memory.stat"))
         .ok()?
         .lines()

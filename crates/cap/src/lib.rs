@@ -465,11 +465,10 @@ fn make_cap_slice(id: &str, spec: &CapSpec) -> Option<String> {
     made.then_some(name)
 }
 
-/// The anonymous bytes in the slice of each of these admitted caps, any user's; `None`
-/// where there is no slice or it cannot be read. The ids are found by name, since the
-/// process that made a slice may be gone.
+/// The cgroup of the slice of each of these admitted caps, any user's; `None` where there
+/// is none. They are found by name, since the process that made a slice may be gone.
 #[cfg(target_os = "linux")]
-fn cap_slices_anon(ids: &[String]) -> Vec<Option<u64>> {
+fn cap_slices(ids: &[String]) -> Vec<Option<PathBuf>> {
     let ends: Vec<String> = ids
         .iter()
         .map(|id| format!("-{}.slice", cap_level(id)))
@@ -493,7 +492,7 @@ fn cap_slices_anon(ids: &[String]) -> Vec<Option<u64>> {
             }
             if let Some(at) = ends.iter().position(|end| name.ends_with(end)) {
                 if found[at].is_none() {
-                    found[at] = container::anon(&entry.path());
+                    found[at] = Some(entry.path());
                     left = left.saturating_sub(1);
                 }
             } else {
@@ -1911,7 +1910,7 @@ pub struct Admitted {
 
 /// [`run`] for a cap the host has admitted. The caps inside it take no share of their own,
 /// so their sum must stay within its size: they join a slice of this cap that has its
-/// limit. Without a slice the [`Method::Rlimit`] watchdog counts the whole tree.
+/// limit. Without a slice each of them needs a share too ([`admission::Nested::Loose`]).
 pub fn run_admitted(spec: &CapSpec, argv: &[OsString], share: &Admitted) -> io::Result<i32> {
     run_in(spec, Method::detect(), argv, Some(share))
 }

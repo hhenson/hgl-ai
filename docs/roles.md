@@ -728,17 +728,19 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   sanitizer runs (ASan, TSan) use `hgl-ai cap --no-address-limit`, which keeps the
   resident-memory watchdog. A tree in `/dev/shm` counts as memory; whoever makes
   one removes it when the run ends (the cap does not).
-  On Linux a cap starts only when the host can hold it (hgl-ai#3051): its size must
-  fit in `MemAvailable`, less `[limits] cap_reserve_gib` (default a quarter of RAM) and
-  less what the caps already running, of every user, may still grow to. Else it waits
-  and says for what and how long; `--time` starts with the command. What running caps
-  hold counts only after 4 s of checks, as the kernel's figure is late. A cap that has
-  waited five minutes goes before later ones. A cap whose process is gone frees its
-  share at once. A cap inside an admitted one, of any size, does not wait: the outer
-  cap's slice holds them all to its size, so ask for the sum outside. Nor does a cap in
-  a build step the builder's pool admitted. Set the reserve above the builder's
-  `step_reserve_gib` (default 24) by at least its largest step. If the host cannot be
-  read, or could never hold the cap, nothing runs and the status is 125.
+  On Linux a cap starts only when the host can hold it (hgl-ai#3051): its size must fit
+  in `MemAvailable`, less `[limits] cap_reserve_gib` (default a quarter of RAM) and less
+  what the caps already running, of every user, may still grow to. Else it waits and
+  says for what and how long; `--time` starts with the command. What running caps hold
+  is credited only as far as it cannot be cache, so with much cache on the host they are
+  charged in full. A cap that has waited five minutes goes before later ones. A cap
+  whose process is gone frees its share at once. A cap inside an admitted one, of any
+  size, does not wait: the outer cap's slice holds them all to its size, so ask for the
+  sum outside. Where no slice can be made, a cap inside needs its own room at once or is
+  refused (125). Nor does a cap in a build step the builder's pool admitted. Set the
+  reserve above the builder's `step_reserve_gib` (default 24) by at least its largest
+  step. If the host cannot be read, or could never hold the cap, nothing runs and the
+  status is 125.
   `packaging/memcap` is `hgl-ai cap` under its old name.
   `[limits] turn_cpus` limits the CPU time of a turn's slice, builds included, to that
   many cores. The bridge is outside every turn's slice, so its own work is not slowed.

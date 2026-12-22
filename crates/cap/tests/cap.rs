@@ -11,6 +11,8 @@ use std::io::{BufRead as _, Read};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use hgl_ai_cap::admission::Nested;
 use hgl_ai_cap::{CapCommand, CapSpec, Method, STATUS_KILL, STATUS_TERM};
 
 const HELPER: &str = "HGL_AI_CAP_TEST_HELPER";
@@ -134,15 +136,19 @@ fn helper() {
             drop(v);
             std::process::exit(0);
         }
-        // Inside an admitted cap: leaves a cap running behind it.
+        // Inside an admitted cap: leaves this many caps running behind it.
         #[cfg(target_os = "linux")]
-        ["leaves", space] => {
-            let mut left = helper_cmd(&format!("left:{space}"))
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let lines = std::io::BufReader::new(left.stdout.take().unwrap()).lines();
-            assert!(lines.map_while(Result::ok).any(|l| l.contains("joined")));
+        ["leaves", space, count] => {
+            let leave = |_| {
+                let mut left = helper_cmd(&format!("left:{space}"))
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let lines = std::io::BufReader::new(left.stdout.take().unwrap()).lines();
+                assert!(lines.map_while(Result::ok).any(|l| l.contains("joined")));
+                left
+            };
+            let _left: Vec<_> = (0..count.parse::<u32>().unwrap()).map(leave).collect();
             std::process::exit(0);
         }
         // The cap it leaves: runs until stdin closes.
@@ -150,13 +156,22 @@ fn helper() {
         ["left", space] => {
             let var = |name| std::env::var(name).ok();
             let (share, slice) = (var(hgl_ai_cap::SHARE_ENV), var(hgl_ai_cap::SLICE_ENV));
-            let _inside = shared_host(space)
-                .join(share.as_deref(), slice.as_deref())
-                .unwrap()
-                .expect("in the outer cap");
-            println!("joined");
-            let argv = ["sh", "-c", "read -r _"].map(Into::into);
-            hgl_ai_cap::run(&CapSpec::new(64 * MIB), &argv).unwrap();
+            let host = shared_host(space);
+            let nested = host.join(share.as_deref(), slice.as_deref(), |_| ());
+            let argv = ["/bin/sh", "-c", "read -r _"].map(Into::into);
+            let spec = CapSpec::new(64 * MIB);
+            match nested.unwrap() {
+                Nested::Inside(_held) => {
+                    println!("joined");
+                    hgl_ai_cap::run(&spec, &argv).unwrap();
+                }
+                Nested::Loose => {
+                    let share = host.admit_now(30 << 30, |_| ()).unwrap();
+                    println!("joined");
+                    hgl_ai_cap::run_admitted(&spec, &argv, &share.admitted()).unwrap();
+                }
+                Nested::Outside => panic!("not in the outer cap"),
+            }
             std::process::exit(0);
         }
         _ => panic!("unknown helper mode {mode}"),
@@ -756,8 +771,8 @@ fn an_admitted_cap_holds_the_caps_inside_it() {
     assert!(text.contains(&format!("limit {}", 1024 * MIB)), "{text}");
     let credit = text.lines().find_map(|l| l.strip_prefix("credit "));
     let credit: u64 = credit.unwrap().parse().unwrap();
-    // Two copies would be 1200M. No lower bound: the kernel's figure can be 2 s old.
-    assert!(credit < 750 * MIB, "{text}");
+    // Two copies would be 1200M.
+    assert!((600 * MIB..750 * MIB).contains(&credit), "{text}");
     let dir = format!("/sys/fs/cgroup{}", slice.display());
     assert!(!std::path::Path::new(&dir).exists(), "{dir}");
 }
@@ -772,26 +787,62 @@ fn a_cap_left_running_keeps_the_share_of_the_outer_one() {
         return;
     }
     let space = format!("hgl-ai-cap-left-{}", std::process::id());
-    let mut outer = helper_cmd(&format!("admitted:{space}:leaves:{space}"))
+    // All there is for caps, so not beside the outer cap's 1G.
+    let said = wait_for_caps_left(&space, 1, 70 << 30, helper_cmd);
+    assert!(said[0].contains("(1G pid "), "{said:?}");
+}
+
+/// hgl-ai#3051: where no slice can be made, caps left running by an admitted one have
+/// shares of their own, as nothing holds them together.
+#[cfg(target_os = "linux")]
+#[test]
+fn caps_left_running_without_a_slice_have_their_own_shares() {
+    let space = format!("hgl-ai-cap-loose-{}", std::process::id());
+    // Each of the two took 30G, and 10G is left.
+    let said = wait_for_caps_left(&space, 2, 11 << 30, |mode| {
+        let mut cmd = helper_cmd(mode);
+        // No systemd-run here.
+        cmd.env("PATH", "/nonexistent");
+        cmd
+    });
+    assert!(said[0].contains("room for 10G"), "{said:?}");
+    assert!(said[0].contains("(30G pid "), "{said:?}");
+}
+
+/// Run an admitted cap that leaves `count` caps running, then ask for `bytes`, which do not
+/// fit until those end: what the wait said.
+#[cfg(target_os = "linux")]
+fn wait_for_caps_left(
+    space: &str,
+    count: u32,
+    bytes: u64,
+    helper: impl Fn(&str) -> Command,
+) -> Vec<String> {
+    let mut outer = helper(&format!("admitted:{space}:leaves:{space}:{count}"))
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut stdin = outer.stdin.take();
     let mut stderr = outer.stderr.take().unwrap();
-    assert!(outer.wait().unwrap().success());
-    // All there is for caps, so not beside the outer cap's 1G.
+    let status = outer.wait().unwrap();
+    if !status.success() {
+        drop(stdin.take());
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).unwrap();
+        panic!("{status}: {text}");
+    }
     let mut said = Vec::new();
-    let share = shared_host(&space).admit(70 << 30, |line| {
+    let share = shared_host(space).admit(bytes, |line| {
         if stdin.take().is_some() {
-            // The cap left behind has the other end of stderr until it ends.
+            // The caps left behind have the other end of stderr until they end.
             stderr.read_to_end(&mut Vec::new()).unwrap();
         }
         said.push(line);
     });
     share.unwrap();
     assert_eq!(said.len(), 2, "{said:?}");
-    assert!(said[0].contains("(1G pid "), "{said:?}");
+    said
 }
 
 /// hgl-ai#3051: a turn's slice gets its CPU limit, over the command and the caps inside
