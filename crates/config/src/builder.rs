@@ -830,6 +830,9 @@ duration = "30m"
         assert!(validate(&off, "host").is_ok());
         assert!(read("step_backfill_seconds = \"none\"").is_err());
         assert!(read("step_backfill_seconds = -1").is_err());
+        // Valid before the figures had ranges, so still valid.
+        let old = "step_backfill_seconds = 172800\nstep_peak_margin_percent = 1001";
+        assert!(validate(&read(old).unwrap(), "host").is_ok());
         // A sampling time has no off.
         let poll = validate(&read("step_poll_ms = \"off\"").unwrap(), "host");
         assert_eq!(

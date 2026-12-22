@@ -51,7 +51,8 @@ struct State {
     peaks: Peaks,
     wakes: BTreeMap<u64, Wake>,
     // A coordinator can be blocked by width before requesting any permit.
-    // Keep its mode subscription across one-shot capacity notifications.
+    // Keep its subscription to mode and figure changes across one-shot
+    // capacity notifications.
     mode_wakes: BTreeMap<u64, Wake>,
     /// The most each live step slice has been seen to hold, local or a peer's.
     reached: BTreeMap<String, u64>,
@@ -503,13 +504,25 @@ impl Host {
     }
 
     /// Put a changed file's figures in force: peers get the deadlines they give, and
-    /// every waiting build looks again.
+    /// every build looks again, also one that only its width held back.
     fn reload(&self, state: &mut State) {
-        let former = self.live.lock().unwrap().reload();
-        if let Some(former) = former {
-            let before = state.protection(former.backfill);
-            self.waiters_changed(state, before);
+        let Some(former) = self.live.lock().unwrap().reload() else {
+            return;
+        };
+        let longest = self.rules().figures.step_reprobe_heartbeats;
+        if longest != former.figures.step_reprobe_heartbeats {
+            // A countdown begun under the former bound ends within the new one.
+            // While probing is off it stands still.
+            if longest > 0 {
+                let mut reprobe = self.reprobe.lock().unwrap();
+                reprobe.0 = reprobe.0.min(longest);
+                reprobe.1 = reprobe.1.min(longest);
+            }
+            // The report reads the mode, never the pool's state.
+            self.report_mode();
         }
+        let before = state.protection(former.backfill);
+        self.mode_changed(state, before);
     }
 
     fn with_rules(
@@ -627,8 +640,10 @@ impl Host {
                 // The backoff, not the countdown: the text changes only when a probe
                 // ends, which reports it.
                 let (_, every, failed) = self.reprobe.lock().unwrap().clone();
+                let off = self.rules().figures.step_reprobe_heartbeats == 0;
                 let next = match (self.probe.is_some(), failed) {
                     (false, _) => String::new(),
+                    (true, _) if off => "; probing is off".into(),
                     (true, None) => "; probing again".into(),
                     (true, Some(e)) => {
                         let e = brief(&e);
@@ -658,8 +673,7 @@ impl Host {
     /// serial step get profiled, parallel steps again. `Some` when a probe ran.
     pub(crate) fn reprobe(&self) -> Option<std::io::Result<()>> {
         let probe = self.probe.as_ref()?;
-        let longest = self.rules().figures.step_reprobe_heartbeats;
-        if longest == 0
+        if self.rules().figures.step_reprobe_heartbeats == 0
             || !self.profiles
             || !self.is_serial()
             || !self.settled(&self.state.lock().unwrap())
@@ -692,6 +706,8 @@ impl Host {
             Ok(())
         });
         if let Err(e) = &result {
+            // The bound may have changed while the probe ran.
+            let longest = self.rules().figures.step_reprobe_heartbeats.max(1);
             let mut reprobe = self.reprobe.lock().unwrap();
             reprobe.1 = (reprobe.1 * 2).min(longest);
             reprobe.0 = reprobe.1;
@@ -982,9 +998,12 @@ impl Host {
         }
     }
 
-    // The outgoing heartbeat stops before its last worker drains.
+    // The outgoing heartbeat stops before its last worker drains, so its
+    // waiting builds also look for changed figures.
     pub(super) fn retry_waiter(&self) {
-        self.publish_dirty_waiter(&mut self.state.lock().unwrap());
+        let mut state = self.state.lock().unwrap();
+        self.reload(&mut state);
+        self.publish_dirty_waiter(&mut state);
     }
 
     fn remove_waiters(&self, state: &mut State, remove: impl Fn((u64, usize)) -> bool) {
@@ -1047,7 +1066,8 @@ impl Host {
 
     pub(super) fn record(&self, repo: &str, id: &str, step: &hgl_ai_proto::build::StepSummary) {
         let mut state = self.state.lock().unwrap();
-        if state.peaks.record(repo, id, step)
+        let ended = hgl_ai_proto::utc_now_stamp();
+        if state.peaks.record(repo, id, ended, step)
             && let Some(l) = &self.ledger
             && let Err(e) = l.gate().and_then(|_gate| state.peaks.publish())
         {
@@ -1143,9 +1163,7 @@ impl BuildAdmission {
         let id = state.next_id;
         state.next_id += 1;
         let wake: Wake = Arc::new(wake);
-        if self.host.profiles {
-            state.mode_wakes.insert(id, wake.clone());
-        }
+        state.mode_wakes.insert(id, wake.clone());
         Client {
             host: self.host.clone(),
             serial: self.serial.clone(),
@@ -1197,6 +1215,20 @@ impl Client {
             .remove_waiters(&mut state, |(id, index)| id == self.id && blocked(index));
     }
 
+    /// The build runs all the steps its width allows, perhaps since a figure lowered
+    /// it: none of its requests can be granted, so none may hold back another build.
+    /// A request suspended by the serial fallback holds nothing back and stays.
+    pub(super) fn withdraw_all(&self) {
+        let mut state = self.host.state.lock().unwrap();
+        let eligible: Vec<_> = state
+            .eligible()
+            .map(|w| w.key)
+            .filter(|k| k.0 == self.id)
+            .collect();
+        self.host
+            .remove_waiters(&mut state, |k| eligible.contains(&k));
+    }
+
     #[cfg(test)]
     pub fn admit(
         &self,
@@ -1230,9 +1262,10 @@ impl Client {
             (self.wake)();
             return Ok(None);
         }
-        if width == 1 && self.host.profiles {
-            // A dependency or group can make an earlier step eligible
-            // after fallback. Only this step can run next for this build.
+        if width == 1 {
+            // A dependency or group can make an earlier step eligible after
+            // the width fell to one. Only this step can run next for this build,
+            // and a later one left in the queue would hold it back for good.
             self.host
                 .remove_waiters(&mut state, |k| k.0 == self.id && k.1 != index);
         }
@@ -2898,6 +2931,104 @@ mod tests {
         assert!(new.take(1, false).is_some());
         assert_eq!(outgoing.state.lock().unwrap().reserved, 60);
         drop(busy);
+    }
+
+    fn write_figures(file: &std::path::Path, set: impl FnOnce(&mut hgl_ai_config::Builder)) {
+        let mut cfg = hgl_ai_config::Config::new("lab1");
+        cfg.builder.step_memory_gib = Some(1);
+        set(&mut cfg.builder);
+        cfg.save(file).unwrap();
+    }
+
+    /// r5 on #3152: a build full at its width asks for no permit, so nothing told it
+    /// that the width was raised, and the outgoing builder has no heartbeat.
+    #[test]
+    fn a_raised_width_reaches_a_full_build_on_the_ledger_wake() {
+        let (dir, conf) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut host = shared_pool(dir.path());
+        Arc::get_mut(&mut host).unwrap().allows_slices = true;
+        let file = conf.path().join("config.toml");
+        write_figures(&file, |b| b.step_max_parallel = Some(1));
+        host.follow(&file);
+        host.retry_waiter();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = host.build().client(move || tx.send(()).unwrap());
+        let _running = client.take(10, false).unwrap();
+        assert_eq!(client.width(), 1);
+        host.retry_waiter();
+        assert!(rx.try_recv().is_err(), "nothing changed");
+        write_figures(&file, |b| b.step_max_parallel = Some(2));
+        host.retry_waiter();
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(client.width(), 2);
+    }
+
+    /// r5 on #3152: a file made readable in place keeps its inode, time and size.
+    #[test]
+    fn a_refused_file_is_read_again_without_a_new_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let host = Host::new(1 << 30, 16, true);
+        host.follow(&file);
+        write_figures(&file, |b| b.step_growth_percent = Some(100));
+        let usable = std::fs::read_to_string(&file).unwrap();
+        let write = |text: &str| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::write(&file, text).unwrap();
+            let open = std::fs::File::options().write(true).open(&file).unwrap();
+            let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+            open.set_modified(at).unwrap();
+            let meta = open.metadata().unwrap();
+            (meta.ino(), meta.mtime(), meta.size())
+        };
+        let refused = write(&usable.replace("percent = 100", "percent = 101"));
+        host.retry_waiter();
+        assert!(host.figures().contains("refused"), "{}", host.figures());
+        assert_eq!(write(&usable), refused);
+        host.retry_waiter();
+        let now = host.figures();
+        assert!(now.contains("step_growth_percent=100 "), "{now}");
+        assert!(!now.contains("refused"), "{now}");
+    }
+
+    /// r5 on #3152: a lowered bound left the countdown begun under the former one.
+    #[test]
+    fn a_changed_probe_bound_applies_to_the_current_countdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let mut host = Host::new(1 << 30, 12, false);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.probe = Some(Box::new(|| Err(std::io::Error::other("no profile"))));
+        let reports = Arc::new(AtomicUsize::new(0));
+        let seen = reports.clone();
+        let _ = host.on_mode.set(Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        host.fall_back("census abort");
+        let probed = (0..31).filter(|_| host.reprobe().is_some()).count();
+        assert_eq!(probed, 5);
+        assert!(host.mode().contains("probing every 32 heartbeats"));
+        host.follow(&file);
+        let set = |bound| {
+            let before = reports.load(Ordering::SeqCst);
+            write_figures(&file, |b| b.step_reprobe_heartbeats = Some(bound));
+            host.retry_waiter();
+            assert_eq!(reports.load(Ordering::SeqCst), before + 1);
+        };
+        set(1);
+        assert!(host.mode().contains("probing every 1 heartbeats"));
+        assert!(host.reprobe().is_some());
+        set(0);
+        let mode = host.mode();
+        assert!(
+            mode.contains("; probing is off") && !mode.contains("every"),
+            "{mode}"
+        );
+        assert!(host.reprobe().is_none());
+        set(4);
+        assert!(host.reprobe().is_some());
+        assert!(host.mode().contains("probing every 2 heartbeats"));
     }
 
     #[test]
