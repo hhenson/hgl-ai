@@ -13,6 +13,7 @@ pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
     let pulls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let list = pulls.clone();
     let created = pulls.clone();
+    let rate_limited = Arc::new(AtomicBool::new(true));
     router
         .route("/api/v1/user",get(||async {r#"{"id":7}"#}))
         .route("/api/v1/repos/owner/demo/issues/41/timeline", get(|| async { "[]" }))
@@ -41,6 +42,10 @@ pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
             let rows=list.lock().unwrap();
             ([("x-total-count",rows.len().to_string())],json!(*rows).to_string())
         }).post(move |body:String|async move{
+            // The deferred Ready must recover from a rejected create on the live hub.
+            if rate_limited.swap(false, Ordering::SeqCst) {
+                return (axum::http::StatusCode::TOO_MANY_REQUESTS, String::new());
+            }
             let input:Value=serde_json::from_str(&body).unwrap();
             let repo=json!({"full_name":"owner/demo"});
             let pr=json!({"number":41,"state":"open","merged":false,"user":{"id":7},

@@ -179,6 +179,32 @@ fn oversized_error(path: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn create_distinguishes_connection_refusal_rejection_and_a_lost_response() {
+    // Reserve a port without listening. No other process can accept this POST.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let http = Http::new().unwrap();
+    let post = |url| Request::write(Method::Post, url, None, None, 1024);
+    assert!(matches!(
+        http.send_create(post(&url)).await,
+        Err(Error::NotSent)
+    ));
+
+    let (base, _) = serve(|_| {
+        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{"
+            .to_vec()
+    })
+    .await;
+    assert_eq!(http.send_create(post(&base)).await.unwrap().status, 429);
+
+    let (base, seen) = serve(|_| Vec::new()).await;
+    let err = http.send_create(post(&base)).await.unwrap_err();
+    assert!(!matches!(err, Error::NotSent));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_status_only_post_keeps_created_when_the_response_body_breaks() {
     let (base, _) = serve(|_| {
         b"HTTP/1.1 201 Created\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{".to_vec()
@@ -257,4 +283,43 @@ async fn without_idle_pool_completes_a_request() {
         .unwrap();
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body, "ok");
+}
+
+#[tokio::test]
+async fn stalled_tls_setup_does_not_spend_a_create() {
+    assert!(matches!(stalled_create("https").await, Error::NotSent));
+}
+
+#[tokio::test]
+async fn stalled_response_after_transmission_keeps_creation_uncertain() {
+    assert!(matches!(
+        stalled_create("http").await,
+        Error::Response { msg, .. } if msg == "timed out"
+    ));
+}
+
+async fn stalled_create(scheme: &str) -> Error {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("{scheme}://{}", listener.local_addr().unwrap());
+    let http = Http::new().unwrap();
+    let mut post = http.send_create(Request::write(Method::Post, &url, None, None, 1024));
+    let receive = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut prefix = [0; 5];
+        stream.read_exact(&mut prefix).await.unwrap();
+        if scheme == "https" {
+            assert_eq!(prefix[0], 22); // TLS handshake
+        } else {
+            assert_eq!(&prefix, b"POST ");
+        }
+        stream
+    };
+    // Keep the socket open. Let virtual time advance only once the peer
+    // has seen the handshake or the HTTP request, respectively.
+    let _peer = tokio::select! {
+        stream = receive => stream,
+        result = &mut post => panic!("create ended before peer read: {result:?}"),
+    };
+    tokio::time::pause();
+    post.await.unwrap_err()
 }

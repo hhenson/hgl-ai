@@ -36,6 +36,61 @@ async fn ask(bus: &MemoryHub, way: &str) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refused_ready_survives_a_failed_fifo_advance_and_restart() {
+    let (bus, _) = MemoryHub::scripted();
+    setup(&bus);
+    let state = Arc::new(StdMutex::new(Forge {
+        rejected: Some(Ok(Reply::new(429, ""))),
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.clone();
+    let cursor = format!("doc.forge.retry.{}", crate::fact::digest(&("demo", 12)));
+    // Use an existing cursor so the update gate observes even a failed write.
+    hub.doc_create(&cursor, json!(0)).await.unwrap();
+    let mut running = serve(&ingress).await;
+    send(&bus, "first").await;
+    let status = running
+        .wait(|s| !s.handled.is_empty() || s.stuck.is_some())
+        .await;
+    assert!(status.stuck.is_none(), "{status:?}");
+    assert_eq!(status.handled[0].2, Handled::Done);
+    running.stop().await.unwrap();
+    assert_eq!(state.lock().unwrap().posts, 1);
+
+    state.lock().unwrap().rejected = Some(Ok(Reply::new(422, "")));
+    bus.cut(&cursor, 0);
+    let failed = bus.gate(&format!("wrote:{cursor}"));
+    let workers = ready::workers(&ingress);
+    failed.reached().await;
+    drop(workers);
+    assert_eq!(hub.doc_get(&cursor).await.unwrap().unwrap().value, 0);
+    assert_eq!(state.lock().unwrap().posts, 2);
+
+    let restarted = start(&bus, &state);
+    let advanced = bus.gate(&format!("wrote:{cursor}"));
+    let workers = ready::workers(&restarted);
+    advanced.reached().await;
+    assert_eq!(hub.doc_get(&cursor).await.unwrap().unwrap().value, 1);
+    assert_eq!(state.lock().unwrap().posts, 2);
+    assert!(!bus.stored().iter().any(|m| m.subject == "evt.forge.pr"));
+    advanced.open();
+    let fresh = ready_note(&restarted);
+    assert_eq!(
+        ready::handle(&restarted, restarted.hub.as_ref(), &fresh).await,
+        Handled::Done
+    );
+    assert_eq!(state.lock().unwrap().posts, 3);
+    assert_eq!(state.lock().unwrap().pulls[1]["number"], 40);
+    let first = hub.fetch("first").await.unwrap().unwrap();
+    assert!(matches!(
+        apply(&restarted, &first).await,
+        Handled::Refused(_)
+    ));
+    drop(workers);
+}
+
+#[tokio::test(start_paused = true)]
 async fn persistent_write_failure_can_be_skipped_and_unskip_must_actually_publish() {
     let (bus, _) = MemoryHub::scripted();
     setup(&bus);
