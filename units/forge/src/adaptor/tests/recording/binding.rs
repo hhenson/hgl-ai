@@ -35,6 +35,8 @@ fn pull(number: u64, branch: &str) -> Value {
         "head":{"repo":{"full_name":REPO},"ref":branch,"sha":HEAD},"labels":[]})
 }
 
+type Change = (&'static str, usize, fn(&mut Forge));
+
 struct Forge {
     pulls: Vec<Value>,
     open_items: Value,
@@ -71,7 +73,7 @@ struct Forge {
     /// The status of each context at the head.
     statuses: Vec<&'static str>,
     /// Before the n-th read from now of a path that starts so, this happens.
-    change: Option<(&'static str, usize, fn(&mut Forge))>,
+    change: Option<Change>,
 }
 
 impl Default for Forge {
