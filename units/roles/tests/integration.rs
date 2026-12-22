@@ -12,6 +12,7 @@ use std::{
 };
 hgl_ai_kit::command_player_test!();
 mod close;
+mod ended;
 mod review;
 
 fn roots() -> [PathBuf; 1] {
@@ -80,7 +81,10 @@ impl Fixture {
             .unwrap();
         script(
             &root.join("bin/hgl-ai"),
-            r#"
+            &format!(
+                "root=.{}{}",
+                ended::HOLD,
+                r#"
 case "$1" in
 tree)
     if [ "$2" = remove ]; then
@@ -139,7 +143,8 @@ cap)
     fi
     exit "$code" ;;
 *) exit 2 ;;
-esac"#,
+esac"#
+            ),
         );
         let f = Self {
             _tmp: tmp,
@@ -280,6 +285,8 @@ exec "$0.player" "$@""#,
         );
     }
     let xdg = f.root.join("custom-config");
+    let set = "[roles]\nforge_answer = \"2m\"\n";
+    fs::write(f.root.join("explicit.toml"), set).unwrap();
     for (flag, expected) in [(None, "env.toml"), (Some("explicit.toml"), "explicit.toml")] {
         let mut cmd = f.command(&assign());
         cmd.env("XDG_CONFIG_HOME", &xdg)
@@ -295,6 +302,9 @@ exec "$0.player" "$@""#,
             assert_eq!(got, format!("{expected}\n{}\n", xdg.display()), "{child}");
         }
     }
+    // The role reads its own waits there too, and keeps the last good ones.
+    let kept = read(f.root.join("state/hgl-ai/roles/settings.json"));
+    assert_eq!(kept, json!({"forge_answer":120}));
 }
 
 #[test]

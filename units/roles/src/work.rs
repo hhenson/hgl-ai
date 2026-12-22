@@ -452,7 +452,7 @@ impl Trees {
     }
 
     /// `hgl-ai work checkpoint`: commit every change with `text` as the message and push.
-    pub fn work_checkpoint(
+    pub async fn work_checkpoint(
         &self,
         dir: &Path,
         file: &TaskFile,
@@ -460,20 +460,21 @@ impl Trees {
         rules: &Rules,
     ) -> Result<std::result::Result<Done, Refused>> {
         self.work_step(dir, file, Some(text), rules, Until::Push)
+            .await
     }
 
     /// The turn end: commit what the turn left (`wip:` subject), adopt the agent's own
     /// commits, push. A refusal leaves the tree as it is and is recorded for the next prompt.
-    pub fn work_turn_end(
+    pub async fn work_turn_end(
         &self,
         dir: &Path,
         file: &TaskFile,
         rules: &Rules,
     ) -> Result<std::result::Result<Done, Refused>> {
-        self.work_step(dir, file, None, rules, Until::Push)
+        self.work_step(dir, file, None, rules, Until::Push).await
     }
 
-    pub(crate) fn work_step(
+    pub(crate) async fn work_step(
         &self,
         dir: &Path,
         file: &TaskFile,
@@ -482,11 +483,12 @@ impl Trees {
         until: Until,
     ) -> Result<std::result::Result<Done, Refused>> {
         self.tracked_step(dir, file, text, rules, until, &mut None)
+            .await
     }
 
     // Record the exact boundary between selecting a committed head and
     // attempting remote I/O, including errors looking up the remote.
-    pub(crate) fn tracked_step(
+    pub(crate) async fn tracked_step(
         &self,
         dir: &Path,
         file: &TaskFile,
@@ -497,7 +499,9 @@ impl Trees {
     ) -> Result<std::result::Result<Done, Refused>> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
-        let out = self.step_locked(dir, file, text, rules, until, &mut rec, committed);
+        let out = self
+            .step_locked(dir, file, text, rules, until, &mut rec, committed)
+            .await;
         // A test stop is a kill: nothing after it runs.
         #[cfg(test)]
         if matches!(&out, Err(TreeError::Invalid(m)) if m.starts_with("stopped ")) {
@@ -533,7 +537,7 @@ impl Trees {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn step_locked(
+    async fn step_locked(
         &self,
         dir: &Path,
         file: &TaskFile,
@@ -776,7 +780,7 @@ impl Trees {
                 pushed: false,
             }));
         }
-        match self.push_owed(dir, &src, file, branch, &head, rec)? {
+        match self.push_owed(dir, &src, file, branch, &head, rec).await? {
             Ok(pushed) => Ok(Ok(Done {
                 commit,
                 head,
@@ -1336,20 +1340,18 @@ impl Trees {
     /// Origin's branch head, fetched into its tracking ref; `None` when origin has no such
     /// branch. Exact name only. Without the clone lock, which a turn's sandbox cannot
     /// write: the fetch names one ref, and git locks it.
-    fn origin_head(&self, _file: &TaskFile, branch: &str) -> Result<Option<String>> {
+    async fn origin_head(&self, _file: &TaskFile, branch: &str) -> Result<Option<String>> {
         let clone = self.checkout.clone();
         let heads = format!("refs/heads/{branch}");
         let listed = self
             .git
-            .run_bytes_env(&clone, args(&["ls-remote", "origin", &heads]), &[])?;
+            .remote(&clone, args(&["ls-remote", "origin", &heads]))
+            .await?;
         let found = listed
-            .split(|&b| b == b'\n')
-            .filter_map(|line| {
-                let mut it = line.splitn(2, |&b| b == b'\t');
-                Some((it.next()?, it.next()?))
-            })
-            .find(|(_, name)| *name == heads.as_bytes())
-            .map(|(sha, _)| String::from_utf8_lossy(sha).trim().to_string());
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| *name == heads)
+            .map(|(sha, _)| sha.trim().to_string());
         let Some(sha) = found else {
             return Ok(None);
         };
@@ -1357,12 +1359,13 @@ impl Trees {
             .map_err(|_| TreeError::Invalid("origin listed an invalid head".into()))?;
         let tracking = format!("+{heads}:refs/remotes/origin/{branch}");
         self.git
-            .run(&clone, args(&["fetch", "--quiet", "origin", &tracking]))?;
+            .remote(&clone, args(&["fetch", "--quiet", "origin", &tracking]))
+            .await?;
         Ok(Some(sha))
     }
 
     /// Push `head` unless origin has it. Fast-forward only. `Ok(true)`: pushed now.
-    fn push_owed(
+    async fn push_owed(
         &self,
         dir: &Path,
         src: &Path,
@@ -1372,7 +1375,7 @@ impl Trees {
         rec: &mut WorkRecord,
     ) -> Result<std::result::Result<bool, Refused>> {
         let is_ancestor = |a: &str, b: &str| self.holds(src, b, a);
-        let remote = self.origin_head(file, branch)?;
+        let remote = self.origin_head(file, branch).await?;
         if let Some(r) = &remote {
             if self.holds(src, r, head)? {
                 // Origin has it: pushed by an earlier step or by the agent itself.
@@ -1405,14 +1408,16 @@ impl Trees {
         }
         let mut a = args(&["push", "--porcelain", "--no-verify", "origin"]);
         a.push(format!("{head}:refs/heads/{branch}"));
-        let out = self.git.output(src, &a)?;
+        // A push ended before its answer may have landed: it stays owed, and the next try
+        // asks origin first.
+        let out = self.git.remote_output(src, &a).await?;
         if out.ok {
             rec.pushed = Some(head.to_string());
             rec.pending = None;
             write_work(dir, rec)?;
             return Ok(Ok(true));
         }
-        let now = self.origin_head(file, branch).ok().flatten();
+        let now = self.origin_head(file, branch).await.ok().flatten();
         if now.as_deref() == Some(head) {
             rec.pushed = Some(head.to_string());
             rec.pending = None;
@@ -1446,7 +1451,7 @@ impl Trees {
     }
 
     /// `hgl-ai work status`.
-    pub fn work_status(&self, dir: &Path, file: &TaskFile) -> Result<Status> {
+    pub async fn work_status(&self, dir: &Path, file: &TaskFile) -> Result<Status> {
         let (Some(branch), false) = (file.branch.as_deref(), file.review) else {
             return Err(TreeError::Invalid("not an implementor tree".into()));
         };
@@ -1464,6 +1469,7 @@ impl Trees {
         let head = self.rev(&src, "HEAD")?;
         let pushed = self
             .origin_head(file, branch)
+            .await
             .map_err(|e| single_line(&e.to_string(), 300));
         let status = self.git.run_bytes_env(
             &src,

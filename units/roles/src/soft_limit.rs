@@ -1,6 +1,8 @@
 //! v2 soft_limit::beside. The bridge now takes the warning over stdout
 //! and authenticates the reply. Only cap owns the hard deadline.
-use crate::job::Job;
+//! A turn-level end applies outside the model's run too, to a step that waits on the
+//! forge or on tree (hgl-ai#2992).
+use crate::{child::Stop, job::Job};
 use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
 use serde_json::{Value, json};
 use std::os::fd::BorrowedFd;
@@ -78,16 +80,24 @@ pub async fn input(reader: &mut dyn BufRead, fd: Option<BorrowedFd<'_>>, tx: mps
     }
 }
 
-struct Control<'a> {
+/// The control lines of one turn.
+pub struct Control<'a> {
     job: &'a Job,
+    replies: Replies,
+    /// Ends the child of a [`Control::step`].
+    pub stop: Stop,
+    ended: Option<String>,
     hard_at: Instant,
     current: Option<String>,
     next: Option<Instant>,
 }
 impl<'a> Control<'a> {
-    fn new(job: &'a Job) -> Self {
+    pub fn new(job: &'a Job, replies: Replies) -> Self {
         Self {
             job,
+            replies,
+            stop: Stop::new(&crate::Env::new()),
+            ended: None,
             hard_at: Instant::now() + Duration::from_secs(HARD_SECS),
             current: None,
             next: None,
@@ -112,10 +122,7 @@ impl<'a> Control<'a> {
     }
     fn apply(&mut self, answer: &Value) -> Option<String> {
         let now = Instant::now();
-        if now >= self.hard_at
-            || answer["turn"] != self.job.turn_id
-            || answer.get("v").is_some_and(|v| v != 1)
-        {
+        if answer["turn"] != self.job.turn_id || answer.get("v").is_some_and(|v| v != 1) {
             return None;
         }
         let reason = answer["reason"]
@@ -123,7 +130,9 @@ impl<'a> Control<'a> {
             .filter(|r| (1..=512).contains(&r.chars().count()))?;
         let scoped = answer.get("warning").is_some();
         if scoped
-            && (self.current.is_none() || self.current.as_deref() != answer["warning"].as_str())
+            && (now >= self.hard_at
+                || self.current.is_none()
+                || self.current.as_deref() != answer["warning"].as_str())
         {
             return None;
         }
@@ -141,34 +150,62 @@ impl<'a> Control<'a> {
             _ => None,
         }
     }
-}
 
-pub async fn beside<T>(
-    turn: impl Future<Output = T>,
-    job: &Job,
-    mut replies: Replies,
-    mut limits: mpsc::Receiver<String>,
-    out: &mut dyn Write,
-    stop: impl FnOnce(),
-) -> (T, Option<String>) {
-    let mut control = Control::new(job);
-    tokio::pin!(turn);
-    loop {
-        let event = tokio::select! {
-            biased;
-            done=&mut turn=>return (done,None),
-            Some(line)=limits.recv()=>control.event(&line),
-            _=tokio::time::sleep_until(control.next.unwrap_or(control.hard_at)),if control.next.is_some()=>control.event("still running after go-on"),
-            Some(answer)=replies.recv()=>{
-                if let Some(reason)=control.apply(&answer){
-                    stop();
-                    return (turn.await,Some(reason))
+    /// The failure of a turn whose [`Control::step`] was ended: its reason and its ending.
+    pub fn ended(&self) -> Option<(String, Value)> {
+        let reason = self.ended.as_ref()?;
+        Some((
+            format!("controller ended: {reason}"),
+            json!({"kind":"controller-ended","reason":reason}),
+        ))
+    }
+
+    /// Wait for a step outside the model's run. An end stops the step's child, and the step
+    /// then returns by itself: what it records stays whole.
+    pub async fn step<T>(&mut self, step: impl Future<Output = T>) -> T {
+        self.stop.set(false);
+        tokio::pin!(step);
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut step => return done,
+                Some(answer) = self.replies.recv() => {
+                    if let Some(reason) = self.apply(&answer) {
+                        self.ended.get_or_insert(reason);
+                        self.stop.set(true);
+                    }
                 }
-                continue;
             }
-        };
-        // A lost output pipe must not skip the round end.
-        let _ = writeln!(out, "{event}").and_then(|_| out.flush());
+        }
+    }
+
+    /// Wait for the model's run, and warn at its soft limits.
+    pub async fn beside<T>(
+        &mut self,
+        turn: impl Future<Output = T>,
+        mut limits: mpsc::Receiver<String>,
+        out: &mut dyn Write,
+        stop: impl FnOnce(),
+    ) -> (T, Option<String>) {
+        self.hard_at = Instant::now() + Duration::from_secs(HARD_SECS);
+        tokio::pin!(turn);
+        loop {
+            let event = tokio::select! {
+                biased;
+                done=&mut turn=>return (done,None),
+                Some(line)=limits.recv()=>self.event(&line),
+                _=tokio::time::sleep_until(self.next.unwrap_or(self.hard_at)),if self.next.is_some()=>self.event("still running after go-on"),
+                Some(answer)=self.replies.recv()=>{
+                    if let Some(reason)=self.apply(&answer){
+                        stop();
+                        return (turn.await,Some(reason))
+                    }
+                    continue;
+                }
+            };
+            // A lost output pipe must not skip the round end.
+            let _ = writeln!(out, "{event}").and_then(|_| out.flush());
+        }
     }
 }
 
@@ -187,10 +224,12 @@ mod tests {
             .unwrap();
         cross.send("over".to_string()).await.unwrap();
         let mut lines = Vec::new();
-        let result = beside(async { 42 }, &j, replies, limits, &mut lines, || {
-            panic!("already finished")
-        })
-        .await;
+        let mut control = Control::new(&j, replies);
+        let result = control
+            .beside(async { 42 }, limits, &mut lines, || {
+                panic!("already finished")
+            })
+            .await;
         assert_eq!(result, (42, None));
         assert!(lines.is_empty());
     }
@@ -217,9 +256,8 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut output = Output(vec![], tx);
         let (stop, done) = tokio::sync::oneshot::channel();
-        let run = beside(done, &j, replies, limits, &mut output, || {
-            stop.send(()).unwrap()
-        });
+        let mut control = Control::new(&j, replies);
+        let run = control.beside(done, limits, &mut output, || stop.send(()).unwrap());
         let answer = async {
             cross
                 .send(format!("password=hidden {}", "x".repeat(4500)))
@@ -246,7 +284,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn go_on_to_or_beyond_the_hard_limit_leaves_the_warning_open() {
         let j = Job::parse(&example("assign")).unwrap();
-        let mut ctrl = Control::new(&j);
+        let mut ctrl = Control::new(&j, mpsc::channel(1).1);
         let event = ctrl.event("still running");
         for secs in [0, HARD_SECS, HARD_SECS + 1, u64::MAX] {
             ctrl.apply(
@@ -260,7 +298,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_answers() {
         let j = Job::parse(&example("assign")).unwrap();
-        let mut control = Control::new(&j);
+        let mut control = Control::new(&j, mpsc::channel(1).1);
         let first = control.event("working");
         let mut answer = json!({"turn":"wrong","warning":first["warning"]["id"],"decision":{"action":"go-on","after_secs":30},"reason":"more"});
         control.apply(&answer);
@@ -283,7 +321,7 @@ mod tests {
         use hgl_ai_kit::testing::player::Contracts;
         let req = example("assign");
         let j = Job::parse(&req).unwrap();
-        let mut ctrl = Control::new(&j);
+        let mut ctrl = Control::new(&j, mpsc::channel(1).1);
         let event = ctrl.event("still running");
         let mut end = json!({"turn":j.turn_id,"warning":event["warning"]["id"],"reason":"stop","decision":{"action":"end"}});
         assert_eq!(ctrl.apply(&end).as_deref(), Some("stop"));
@@ -297,6 +335,9 @@ mod tests {
         let errors = contracts.check("cmd.roles.turn.v2", &record);
         assert!(errors.is_empty(), "{errors:?}");
         end.as_object_mut().unwrap().remove("warning");
-        assert_eq!(Control::new(&j).apply(&end).as_deref(), Some("stop"));
+        assert_eq!(
+            Control::new(&j, mpsc::channel(1).1).apply(&end).as_deref(),
+            Some("stop")
+        );
     }
 }

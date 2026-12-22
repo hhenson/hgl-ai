@@ -2,6 +2,7 @@
 //! stderr. Stdout and stdin belong to the adaptor.
 use crate::{
     Env,
+    child::Stop,
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     job::Job,
     note_send::TurnHandler,
@@ -54,17 +55,24 @@ fn command(env: &Env, name: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-pub async fn request(env: &Env, program: &str, words: &[&str], request: &Value) -> Result<Value> {
+/// One command of another unit. It has no limit, and `stop` ends it.
+pub async fn request(
+    env: &Env,
+    program: &str,
+    words: &[&str],
+    request: &Value,
+    stop: &Stop,
+) -> Result<Value> {
     let req = file(request)?;
-    let out = command(env, program)?
-        .args(words)
+    let mut cmd = command(env, program)?;
+    cmd.args(words)
         .arg("--request")
         .arg(req.path())
-        .arg("--json")
-        .stdin(Stdio::null())
-        .output()
+        .arg("--json");
+    let out = crate::child::output(&mut cmd, stop, None)
         .await
-        .with_context(|| format!("running {program}"))?;
+        .with_context(|| format!("running {program}"))?
+        .map_err(|why| anyhow::anyhow!("{program} {} {why}", words.join(" ")))?;
     let value: Value = serde_json::from_slice(&out.stdout).context("bad command response")?;
     if !out.status.success() {
         if value["code"] == "in-use" {
@@ -419,7 +427,7 @@ pub async fn launch(
     prompt: String,
     idle: crate::run_lock::Idle,
     out: &mut dyn Write,
-    replies: soft_limit::Replies,
+    control: &mut soft_limit::Control<'_>,
     run: &mut Run,
 ) -> Result<()> {
     let j = handler.job;
@@ -429,6 +437,7 @@ pub async fn launch(
         &format!("seat-{}", j.binding.runtime),
         &["where"],
         &json!({"account":j.binding.account,"binding":copy}),
+        &Stop::new(env),
     )
     .await?;
     let mut session = path(&where_)?;
@@ -523,7 +532,7 @@ pub async fn launch(
         }
     };
     let ((status, written, seat, cap), end) = tokio::select! {
-        done=soft_limit::beside(turn,j,replies,limits,out,stop)=>done,
+        done=control.beside(turn,limits,out,stop)=>done,
         err=endpoint.serve(handler)=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
     if let Some(reason) = end {

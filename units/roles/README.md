@@ -24,6 +24,9 @@ in force, and the message of what a wait ended names the value.
 | --- | --- | --- | --- |
 | `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
 | `run_kill_wait` | `5s` | 1 s to 60 s | for that run to be gone after KILL |
+| `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge |
+| `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
+| `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -32,6 +35,11 @@ last pushed head in the handoff. If the commit itself is blocked, the role
 checkpoints the earlier writer's eligible changes before launching a repair.
 If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
+A Git command that reaches the forge ends after `forge_answer` without an
+answer. A turn-level `end` also applies outside the model's run: it stops
+the forge command, `tree make` or `tree free` that waits, with its whole
+process group, and the turn fails as `controller-ended`. A push stopped
+that way stays owed, and the next round end asks the forge first.
 Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.

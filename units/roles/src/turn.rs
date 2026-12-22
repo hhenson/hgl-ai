@@ -8,6 +8,7 @@ use crate::{
     prompt, record,
     redact::single_line,
     run_lock::{Idle, RunLock},
+    soft_limit::Control,
     work::{self, Rules, Stamp, Until},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -165,16 +166,19 @@ impl Checkout {
         Ok(())
     }
 
-    fn round_end(&self, start: &str, until: Until) -> (Value, bool) {
+    async fn round_end(&self, start: &str, until: Until) -> (Value, bool) {
         let mut committed = None;
-        let result = self.trees.tracked_step(
-            &self.dir,
-            &self.file,
-            None,
-            &self.rules,
-            until,
-            &mut committed,
-        );
+        let result = self
+            .trees
+            .tracked_step(
+                &self.dir,
+                &self.file,
+                None,
+                &self.rules,
+                until,
+                &mut committed,
+            )
+            .await;
         let mut refusal = match result {
             Ok(Ok(_)) => None,
             Ok(Err(e)) => Some(e.to_string()),
@@ -244,7 +248,9 @@ pub async fn turn(
     out: &mut dyn Write,
     replies: crate::soft_limit::Replies,
 ) -> Value {
-    match execute(env, j, out, replies).await {
+    let mut control = Control::new(j, replies);
+    control.stop = crate::child::Stop::new(env);
+    match execute(env, j, out, &mut control).await {
         Ok(v) => v,
         Err(e) => {
             json!({"messages":[],"outcome":if e.to_string()=="in-use"{"busy"}else{"prep-failed"},"why":single_line(&e.to_string(),512)})
@@ -256,7 +262,7 @@ async fn execute(
     env: &Env,
     j: &Job,
     out: &mut dyn Write,
-    replies: crate::soft_limit::Replies,
+    control: &mut Control<'_>,
 ) -> Result<Value> {
     let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
     let _claim = claim_lock(env, &key)?;
@@ -265,12 +271,34 @@ async fn execute(
     let runs = RunLock::new(env, &key)?;
     let idle = runs.settle().await?;
     let make = j.make();
-    let made = launch::request(env, "hgl-ai", &["tree", "make"], &make).await?;
+    let stop = control.stop.clone();
+    let made = control
+        .step(launch::request(
+            env,
+            "hgl-ai",
+            &["tree", "make"],
+            &make,
+            &stop,
+        ))
+        .await;
+    let result = match made {
+        // An ended make can have taken the tree: free it below.
+        _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
+        Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
+        Err(e) => return Err(e),
+    };
+    let early = control.ended();
     // Even a rejected task file or a busy local lock owes this user a free.
     // Never trust a returned key to select a different tree for release.
     let free = json!({"key":key,"user":make["user"]});
-    let result = run_held(env, j, &made, (&runs, idle), out, replies).await;
-    let released = launch::request(env, "hgl-ai", &["tree", "free"], &free)
+    let released = control
+        .step(launch::request(
+            env,
+            "hgl-ai",
+            &["tree", "free"],
+            &free,
+            &stop,
+        ))
         .await
         .and_then(|v| {
             ensure!(
@@ -279,15 +307,31 @@ async fn execute(
             );
             Ok(())
         });
-    if let Err(e) = released {
-        let release = format!("tree free failed: {}", single_line(&e.to_string(), 200));
+    let ended = control.ended();
+    if let (Err(prep), Some((why, ending))) = (&result, &ended) {
+        tracing::warn!(%prep, ?released, "ended before the run");
+        let mut result = json!({"messages":[]});
+        fail(j, &mut result, why, Some(ending.clone()));
+        return Ok(result);
+    }
+    // An end that applied while tree freed the place.
+    let late = ended.clone().filter(|_| early.is_none());
+    let failed = match (released, late) {
+        (_, Some((why, _))) => Some(why),
+        (Err(e), None) => Some(format!(
+            "tree free failed: {}",
+            single_line(&e.to_string(), 200)
+        )),
+        (Ok(()), None) => None,
+    };
+    if let Some(release) = failed {
         let mut result = result.map_err(|prep| {
             anyhow::anyhow!(
                 "{release}. Preparation failed: {}",
                 single_line(&prep.to_string(), 200)
             )
         })?;
-        fail(j, &mut result, &release, None);
+        fail(j, &mut result, &release, ended.map(|(_, ending)| ending));
         result["messages"]
             .as_array_mut()
             .unwrap()
@@ -313,11 +357,12 @@ async fn run_held(
     made: &Value,
     (runs, idle): (&RunLock, Idle),
     out: &mut dyn Write,
-    replies: crate::soft_limit::Replies,
+    control: &mut Control<'_>,
 ) -> Result<Value> {
-    let ck = Checkout::lock_primary(made, j)?;
+    let mut ck = Checkout::lock_primary(made, j)?;
+    ck.trees.git.stop = control.stop.clone();
     if let Some(review) = &j.review {
-        return review_turn(env, j, review, &ck, idle, out, replies).await;
+        return review_turn(env, j, review, &ck, idle, out, control).await;
     }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
@@ -354,13 +399,14 @@ async fn run_held(
             .unwrap_or(&ck.file.start);
         check_head(before)?;
         ck.begin(j, turn, before, true)?;
-        let (mut end, mut committed) = ck.round_end(before, Until::Push);
+        let (mut end, mut committed) = control.step(ck.round_end(before, Until::Push)).await;
+        let ended = control.ended();
         let mut stop_after_owed =
-            j.notes.is_none() || (end["pushed"] != true && j.pass().is_some());
+            ended.is_some() || j.notes.is_none() || (end["pushed"] != true && j.pass().is_some());
         if !stop_after_owed && !committed {
             // Checkpoint the previous writer's admissible work before the
             // next writer touches it. Leave refused paths for the repair.
-            let (mut snapshot, saved) = ck.round_end(before, Until::BeforeRepair);
+            let (mut snapshot, saved) = ck.round_end(before, Until::BeforeRepair).await;
             if !saved || snapshot.get("refusal").is_some() {
                 // Without a durable checkpoint, beginning another writer
                 // would replace the only record of who left these edits.
@@ -376,7 +422,9 @@ async fn run_held(
         start = end["head"].as_str().unwrap().into();
         result["owed_end"] = end.clone();
         if stop_after_owed {
-            if let Some(reason) = refusal {
+            if let Some((why, ending)) = ended {
+                fail(j, &mut result, &why, Some(ending));
+            } else if let Some(reason) = refusal {
                 fail(j, &mut result, &reason, None);
             }
             result["handoff"] = ck.handoff(j, &end, json!(asked));
@@ -398,9 +446,14 @@ async fn run_held(
     // This is a read-only turn. A stale pass must never publish edits it
     // discovered, or push a head to make its own precondition true.
     if let Some(pass) = j.pass() {
-        let pushed = ck.trees.check_ready(&ck.file, &start).await;
-        if let Err(why) = pushed {
-            fail(j, &mut result, &why, None);
+        let pushed = control.step(ck.trees.check_ready(&ck.file, &start)).await;
+        let failed = match (control.ended(), pushed) {
+            (Some((why, ending)), _) => Some((why, Some(ending))),
+            (None, Err(why)) => Some((why, None)),
+            (None, Ok(())) => None,
+        };
+        if let Some((why, ending)) = failed {
+            fail(j, &mut result, &why, ending);
             // Preserve outstanding asks. Neither the checkout nor its
             // remote supplied evidence of a new writer or a new debt.
             if let Some(end) = result.get("owed_end") {
@@ -445,7 +498,7 @@ async fn run_held(
             held: held.as_deref(),
         });
         if let Err(e) =
-            launch::launch(env, &handler, &ck.dir, prompt, idle, out, replies, &mut run).await
+            launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         {
             run.failed(e);
         }
@@ -453,7 +506,7 @@ async fn run_held(
     // No early return from launch can bypass the writer's round end. It
     // commits only once every process of the run is gone (PROTO-28 step 3).
     let (end, committed) = match runs.settle().await {
-        Ok(_idle) => ck.round_end(&start, Until::Push),
+        Ok(_idle) => control.step(ck.round_end(&start, Until::Push)).await,
         Err(_) => (
             json!({"head":start,"commits":[],"branch":"task","pushed":false,
                 "refusal":"no commit: a process of this turn is still running"}),
@@ -478,17 +531,33 @@ async fn run_held(
     if run.launched {
         events.messages.push(record::usage(j, &run));
     }
-    if let Some(why) = &run.error {
+    // The Ready build needs a round end that is paid and a run without a fault.
+    let ready = match events.ready_unit {
+        Some(unit)
+            if end["refusal"].is_null()
+                && run.error.is_none()
+                && !run.quota
+                && control.ended().is_none() =>
+        {
+            let checked = control.step(ck.trees.check_ready(&ck.file, head)).await;
+            Some(checked.map(|()| note_send::ready_build(j, head, &unit)))
+        }
+        _ => None,
+    };
+    if let Some((why, ending)) = control.ended() {
+        fail(j, &mut result, &why, Some(ending));
+    } else if let Some(why) = &run.error {
         fail(j, &mut result, why, run.ending.take());
     } else if run.quota {
         result["outcome"] = "quota".into();
         result["why"] = json!("allowance spent");
     } else if let Some(why) = end["refusal"].as_str() {
         fail(j, &mut result, why, None);
-    } else if let Some(unit) = events.ready_unit {
-        match ck.trees.check_ready(&ck.file, head).await {
-            Err(why) => fail(j, &mut result, &why, None),
-            Ok(()) => events.messages.push(note_send::ready_build(j, head, &unit)),
+    } else {
+        match ready {
+            Some(Err(why)) => fail(j, &mut result, &why, None),
+            Some(Ok(build)) => events.messages.push(build),
+            None => {}
         }
     }
     // The body id identifies the requested build even when the bridge
@@ -524,7 +593,7 @@ async fn review_turn(
     ck: &Checkout,
     idle: Idle,
     out: &mut dyn Write,
-    replies: crate::soft_limit::Replies,
+    control: &mut Control<'_>,
 ) -> Result<Value> {
     let prior = work::read_work(&ck.dir)?;
     ensure!(
@@ -534,7 +603,12 @@ async fn review_turn(
             && prior.committing.is_none(),
         "unfinished task writer"
     );
-    let scope = crate::review::Scope::checkout(&ck.trees, &ck.file, &ck.meta, review)?;
+    let scope = control
+        .step(crate::review::Scope::checkout(
+            &ck.trees, &ck.file, &ck.meta, review,
+        ))
+        .await?;
+    ensure!(control.ended().is_none(), "ended before the run");
     let draft = record::Draft::new(j);
     let handler = TurnHandler {
         job: j,
@@ -546,7 +620,7 @@ async fn review_turn(
     scope.append_diff(&ck.trees, review, &mut prompt)?;
     let mut run = Run::default();
     if let Err(e) =
-        launch::launch(env, &handler, &ck.dir, prompt, idle, out, replies, &mut run).await
+        launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
     {
         run.failed(e);
     }

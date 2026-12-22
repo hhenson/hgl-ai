@@ -112,7 +112,7 @@ impl Review {
     // tree make(at) fetches the objects without moving tracking refs.
     // Neither a writer's creation main nor a detached tree's tip is proof
     // of the requested branch at review time. Pin it once for this turn.
-    fn resolve_main(&self, trees: &Trees) -> Result<String> {
+    async fn resolve_main(&self, trees: &Trees) -> Result<String> {
         let src = &trees.checkout;
         let main = if check_head(&self.base).is_ok() {
             self.base.clone()
@@ -127,7 +127,8 @@ impl Review {
             trees.git.run(src, ["check-ref-format", &reference])?;
             let listed = trees
                 .git
-                .run(src, ["ls-remote", "--refs", "origin", &reference])?;
+                .remote(src, ["ls-remote", "--refs", "origin", &reference])
+                .await?;
             listed
                 .lines()
                 .filter_map(|line| line.split_once('\t'))
@@ -161,7 +162,12 @@ fn listed(names: &[String]) -> String {
 }
 
 impl Scope {
-    pub fn checkout(trees: &Trees, file: &TaskFile, meta: &Value, review: &Review) -> Result<Self> {
+    pub async fn checkout(
+        trees: &Trees,
+        file: &TaskFile,
+        meta: &Value,
+        review: &Review,
+    ) -> Result<Self> {
         let src = &trees.checkout;
         let head = &review.head;
         ensure!(
@@ -188,7 +194,7 @@ impl Scope {
                 "missing task branch"
             );
         }
-        let main = review.resolve_main(trees)?;
+        let main = review.resolve_main(trees).await?;
         if let Some(base) = &review.stamp.review_base {
             ensure!(trees.rev(src, base)? == *base, "missing stack predecessor");
         }

@@ -1,7 +1,7 @@
 use super::*;
 
 impl Fixture {
-    fn reviewer() -> Self {
+    pub fn reviewer() -> Self {
         let f = Self::new();
         f.tree.answer("reviewer-at-head.json").unwrap();
         fs::write(f.root.join("task-main"), f.head()).unwrap();
@@ -51,7 +51,7 @@ exec run/program "$@"
             .unwrap();
     }
 
-    fn review(&self, role: &str, verdict: &str) -> Value {
+    pub fn review(&self, role: &str, verdict: &str) -> Value {
         let mut req = assign();
         req.as_object_mut().unwrap().remove("create");
         req["turn_id"] = json!(format!("20261219T100000Z-host-a-{role}-demo-12-1-1"));

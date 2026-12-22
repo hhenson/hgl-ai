@@ -40,7 +40,36 @@ pub const RUN_KILL_WAIT: Wait = Wait {
     least: 1,
     most: 60,
 };
-const ALL: [&Wait; 2] = [&RUN_GRACE, &RUN_KILL_WAIT];
+/// The longest that one git command may wait on the forge. A round end stops at the first
+/// that does.
+pub const FORGE_ANSWER: Wait = Wait {
+    name: "forge_answer",
+    default: 600,
+    least: 10,
+    most: 3600,
+};
+/// Between TERM and KILL for a command that is ended. TERM lets git remove its lock files,
+/// which would block the next try.
+pub const CHILD_GRACE: Wait = Wait {
+    name: "child_grace",
+    default: 5,
+    least: 1,
+    most: 60,
+};
+/// For that command's process group to be gone after KILL.
+pub const CHILD_KILL_WAIT: Wait = Wait {
+    name: "child_kill_wait",
+    default: 5,
+    least: 1,
+    most: 60,
+};
+const ALL: [&Wait; 5] = [
+    &RUN_GRACE,
+    &RUN_KILL_WAIT,
+    &FORGE_ANSWER,
+    &CHILD_GRACE,
+    &CHILD_KILL_WAIT,
+];
 
 type Seconds = BTreeMap<String, u64>;
 
