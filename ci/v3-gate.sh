@@ -22,7 +22,8 @@
 # Targets run side by side, HGL_AI_V3_AT_ONCE of them (default 4; 1 is one by one). They
 # share one Cargo directory, so their builds take turns and their tests overlap, each with
 # HGL_AI_V3_TEST_SHARE percent (default 50) of RUST_TEST_THREADS. Each target's output is
-# printed whole when it ends.
+# printed whole when it ends. The units' release builds are at optimisation level
+# HGL_AI_V3_RELEASE_OPT (0 to 3, default 0): the gate proves that they build, and runs none.
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -481,6 +482,23 @@ case ${RUST_TEST_THREADS:-} in
     ;;
 esac
 
+# Cargo's own setting for the release profile. The test tiers use the test profile.
+release_opt=${HGL_AI_V3_RELEASE_OPT:-0}
+case $release_opt in
+  [0-3]) ;;
+  *)
+    say "HGL_AI_V3_RELEASE_OPT=$release_opt is not a number from 0 to 3: the default, 0, is used"
+    release_opt=0
+    ;;
+esac
+CARGO_PROFILE_RELEASE_OPT_LEVEL=$release_opt
+export CARGO_PROFILE_RELEASE_OPT_LEVEL
+if [ "$release_opt" = 0 ]; then
+  # As Cargo's dev profile has: more parts compile side by side.
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+fi
+
 # A target's own files in the scratch directory. A unit may be named as another target.
 key_of() {
   case $1 in units/*) echo "unit-${1#units/}" ;; *) echo "$1" ;; esac
@@ -549,6 +567,7 @@ report() {
 
 runner=
 [ -z "$recipes" ] || prepare_runner
+[ -z "$recipes" ] || say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"
 [ -z "$targets" ] || say "runs $at_once at once (HGL_AI_V3_AT_ONCE)$threads"
 lanes | report
 [ -f "$scratch/reported" ] || die "the targets' results were not read"

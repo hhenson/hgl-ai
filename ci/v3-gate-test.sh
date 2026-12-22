@@ -359,6 +359,25 @@ name = "clean"
 run = "! env | grep -E '^CARGO(_PKG_.*|_MANIFEST_.*)?='"
 TOML
 gate first
+# The release profile is not optimised, unless the setting says so.
+cat >>"$recipe" <<'TOML'
+[[step]]
+name = "profile"
+run = 'echo "opt $CARGO_PROFILE_RELEASE_OPT_LEVEL units ${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-own}"'
+TOML
+gate first >"$work/out"
+grep -x 'opt 0 units 256' "$work/out"
+for level in 3 fast; do
+  (HGL_AI_V3_RELEASE_OPT=$level && export HGL_AI_V3_RELEASE_OPT && gate first) >"$work/out"
+  grep -E '^opt|release builds at|not a number' "$work/out" >>"$work/levels"
+done
+diff - "$work/levels" <<'EXPECTED'
+v3-gate: release builds at optimisation level 3 (HGL_AI_V3_RELEASE_OPT)
+opt 3 units own
+v3-gate: HGL_AI_V3_RELEASE_OPT=fast is not a number from 0 to 3: the default, 0, is used
+v3-gate: release builds at optimisation level 0 (HGL_AI_V3_RELEASE_OPT)
+opt 0 units 256
+EXPECTED
 
 # Repeated invocations share one Cargo manifest path.
 sort -u "$LOG.runner" >"$work/manifests"

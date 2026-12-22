@@ -396,8 +396,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `HGL_AI_V3_AT_ONCE` (default 4) is how many targets run side by side. The targets of
     a step share its Cargo outputs, so their builds take turns and their tests overlap,
     each with `HGL_AI_V3_TEST_SHARE` percent (default 50) of the step's test threads.
-    Both are 1 to 100, set in each step's `env`: a new recipe revision changes them for
-    the next build. The log names the figures in force. A bad value gives the default.
+    Both are 1 to 100. `HGL_AI_V3_RELEASE_OPT` (0 to 3, default 0) is the optimisation
+    level of the units' release builds, which the gate does not run. All three are set in
+    each step's `env`: a new recipe revision changes them for the next build. The log
+    names the figures in force. A bad value gives the default.
     The two steps have a group each, so they overlap too.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
