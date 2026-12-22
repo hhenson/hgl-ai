@@ -332,3 +332,83 @@ async fn a_bad_setting_keeps_the_last_good_ones_and_deploy_status_says_why() {
     assert!(p.settings_error.is_none());
     running.stop().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_request_does_not_turn_back_what_another_one_rolled() {
+    // The other host has no order yet, or there is no other host.
+    for other in [false, true] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        if other {
+            let mut report = f.report().await;
+            report["units"].as_object_mut().unwrap().remove("deploy");
+            let h = f.hub("deploy");
+            h.doc_create("doc.deploy.host.other", report).await.unwrap();
+        }
+        // "ask" changed the target. "a" sorts before it and gives the order.
+        order_main(&f).await;
+        change(&f, SET, |set| {
+            set["asks"]["a"] = json!({"unit":"builder","version":MAIN,"since":LONG_AGO});
+            set["flight"]["request"] = json!("a");
+            set["asks"]["ask"]["since"] = json!(LONG_AGO);
+        })
+        .await;
+        let (p, _) = Plan::load(f.hub("deploy")).await.unwrap();
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.closed.is_empty(), "{:?}", p.closed);
+        assert_eq!(p.wanted["builder"], MAIN);
+        assert_eq!(p.asks.len(), if other { 2 } else { 0 });
+        if other {
+            assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
+            change(&f, SET, |set| {
+                set["flight"] = Value::Null;
+                for id in ["a", "ask"] {
+                    set["asks"][id]["since"] = json!(LONG_AGO);
+                }
+            })
+            .await;
+            f.pin(&["builder", "deploy"]).await;
+            let p = f.tick().await;
+            assert_eq!(p.closed.len(), 2);
+            assert_eq!(p.wanted["builder"], MAIN);
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_during_the_wait_is_wanted_once_the_request_ends() {
+    const NEXT: &str = "3333333333333333333333333333333333333333";
+    // It comes before the request ends, after that, or not at all. It landed
+    // before the request took effect, or after that and is then wanted at once.
+    for (before_end, before_roll) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let p = wait_for_old(&f).await;
+        let places = json!(p.places);
+        let roll = places["wanted"]["builder"].as_u64().unwrap();
+        let landed = places["landings"]["builder"][MAIN].as_u64().unwrap();
+        let at = if before_roll { landed + 1 } else { roll + 1 };
+        let land = async || {
+            let (mut p, rev) = Plan::load(f.hub("deploy")).await.unwrap();
+            let late = replay::Stream::new().land(at, NEXT, &["builder"]);
+            p.ingest(&late, "hgl-ai");
+            p.save(f.hub("deploy"), rev).await.unwrap();
+        };
+        f.pin(&["builder", "deploy"]).await;
+        if before_end {
+            land().await;
+        }
+        change(&f, SET, |set| set["asks"]["ask"]["since"] = json!(LONG_AGO)).await;
+        let p = f.tick().await;
+        assert_eq!(p.closed.len(), 1);
+        if !before_end {
+            assert_eq!(p.wanted["builder"], MAIN);
+            land().await;
+        }
+        let wanted = f.tick().await.wanted["builder"].clone();
+        assert_eq!(wanted, NEXT, "{before_end} {before_roll}");
+        running.stop().await.unwrap();
+    }
+}

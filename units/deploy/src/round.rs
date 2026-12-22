@@ -28,7 +28,7 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 }
 
 /// From the hand-over to a healthy answer.
-const VERIFY: Duration = Duration::from_secs(300);
+pub(crate) const VERIFY: Duration = Duration::from_secs(300);
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -371,6 +371,11 @@ impl Deployer<'_, '_> {
             return Ok((record, Some(checked.proof)));
         }
         let build = self.proof.build(&p, op, &f.platform, &f.without).await?;
+        if op.unit == "release"
+            && let Some(ask) = f.request.as_ref().and_then(|id| p.asks.get(id))
+        {
+            self.proof.check_together(&ask.builds).await?;
+        }
         Ok((build.record, None))
     }
 
@@ -644,17 +649,19 @@ impl Deployer<'_, '_> {
     async fn ask_started(&self, image: &Image, up: &Value) -> Option<(Value, Value)> {
         let op = self.flight.op();
         let h = self.proof.hub;
+        let limits = self.store.host.limits.values;
         let spent = self.now().saturating_sub(self.record.since_us).max(0) as u64;
         let mut budget = VERIFY.saturating_sub(Duration::from_micros(spent));
         // A roll never passes after its deadline. A version already put back
         // has no other to give way to, so an agent that was away still asks.
         if self.record.state == State::Restoring {
-            budget = budget.max(Duration::from_secs(30));
+            budget = budget.max(Duration::from_secs(limits.health_restored_seconds));
         }
         if budget.is_zero() {
             return None;
         }
-        wait_for_evidence(budget, Duration::from_secs(2), || async {
+        let every = Duration::from_secs(limits.health_every_seconds);
+        let answer = wait_for_evidence(budget, every, || async {
             let (p, _) = Plan::load(h).await.ok()?;
             let up = self.started(&p, image).unwrap_or(up);
             let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
@@ -668,7 +675,17 @@ impl Deployer<'_, '_> {
             };
             own.then(|| (up.clone(), v))
         })
-        .await
+        .await;
+        if answer.is_none() {
+            tracing::warn!(
+                unit = %op.unit,
+                ?budget,
+                health_every_seconds = limits.health_every_seconds,
+                health_restored_seconds = limits.health_restored_seconds,
+                "the process to verify did not answer"
+            );
+        }
+        answer
     }
 
     async fn healthy(&mut self, image: &Image) -> Option<bool> {

@@ -194,6 +194,40 @@ async fn a_restored_process_is_still_asked_after_the_agent_was_away() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_pace_and_the_restored_minimum_are_settings_of_a_running_agent() {
+    let seconds = std::time::Duration::from_secs;
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    limits::write_limits(
+        &f,
+        "health_every_seconds = 50\nhealth_restored_seconds = 100",
+    );
+    let start = tokio::time::Instant::now();
+    let asked = apply(&f, &p, &local, &[says("old", true)]).await;
+    assert!((6..=7).contains(&asked), "{asked}");
+    // The minimum gives a roll no time after its deadline.
+    assert!((seconds(300)..seconds(301)).contains(&start.elapsed()));
+    assert_eq!(state(&f).await, "restoring");
+
+    // This file is refused, so the minimum is still 100 seconds.
+    limits::write_limits(&f, "health_restored_seconds = 1000");
+    up(&f, "restored", OLD).await;
+    in_stage_for(&f, 400).await;
+    let p = f.tick().await;
+    let start = tokio::time::Instant::now();
+    let asked = apply(&f, &p, &local, &[says("new", true)]).await;
+    assert!((2..=3).contains(&asked), "{asked}");
+    assert!((seconds(100)..seconds(101)).contains(&start.elapsed()));
+    assert_eq!(state(&f).await, "broken");
+    let limits = &f.report().await["limits"];
+    assert_eq!(limits["health_every_seconds"], 50);
+    assert_eq!(limits["health_restored_seconds"], 100);
+    let refused = limits["refused"].as_str().unwrap();
+    assert!(refused.contains("1000 <= 300"), "{refused}");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_process_that_restarts_is_known_by_its_latest_start() {
     let (f, running) = memory().await;
     let (p, local) = verifying(&f).await;

@@ -299,6 +299,7 @@ impl Deploy {
                 return Ok(());
             }
             let request = f.request.clone();
+            let op = op.clone();
             let moved = r.build == op.build;
             p.flight = None;
             p.unprovided.clear();
@@ -310,9 +311,7 @@ impl Deploy {
                 p.blocked.clone_from(&r.reason);
                 return Ok(());
             }
-            if let Some(id) = request {
-                p.rolled(&id, &hosts, &stamp(h));
-            }
+            p.rolled(&op, &hosts, &stamp(h));
         }
         p.close_requests(&hosts, h.clock().now());
         let mut selected = proof.refresh_waits(p).await;
@@ -409,8 +408,11 @@ impl Deploy {
                 }
                 if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
                     let before = p.wanted_before(&r.unit);
-                    if let Some(ask) = p.asks.get_mut(id) {
-                        ask.instead_of = before.or(ask.instead_of.take());
+                    if let Some(ask) = p.asks.get_mut(id)
+                        && let Some((version, roll)) = before
+                    {
+                        ask.instead_of = Some(version);
+                        ask.instead_at = roll;
                     }
                     p.want(&r.unit, &r.version);
                 }
@@ -538,6 +540,9 @@ impl Deploy {
                     "unknown prior build for {unit} on {name}"
                 );
                 proof.build(p, &op, &host.platform, &without).await?;
+                if forced && unit == "release" {
+                    proof.check_together(builds).await?;
+                }
                 let fingerprint = if forced {
                     None
                 } else {
@@ -1088,6 +1093,9 @@ impl Unit for Deploy {
                 selected.insert(platform.clone(), id.to_owned());
                 skipped.push(format!("release tests of {id} on {platform}"));
                 skipped.extend(a.without.iter().map(|step| format!("{id} without {step}")));
+            }
+            if unit == "release" {
+                proof.check_together(&selected).await?;
             }
             self.queue(
                 h,

@@ -36,7 +36,9 @@ the release's landing. It can lack one that landed before the set began, or
 all of them for a release from before an upgrade. Deploy then takes the
 version that the builder read from the tree and named in the package. The
 record of that exact artifact must name its own landing, and no landing that
-is known may disagree. Each proof checks this again, also the agent's.
+is known may disagree, also where it is only on another platform. Each proof
+checks this again, also the agent's. The packages of one release that roll
+together, or that an override names, hold one version of each unit.
 Otherwise the release stays in `stalled` with the reason. The input
 still needs a release verdict in the set. Where that event is gone, the
 tester's `fresh` override of the run gives a new one.
@@ -95,8 +97,9 @@ on a platform that it has no build for.
 
 ## Limits
 
-The hub refuses a document above 1 MiB + 64 KiB. These figures keep both
-documents below that. Each is a setting in `[deploy.limits]` of the host file:
+The hub refuses a document above 1 MiB + 64 KiB. All but the last two of these
+figures keep both documents below that. Each is a setting in `[deploy.limits]`
+of the host file:
 
 | Setting | Default | Acts on |
 | --- | --- | --- |
@@ -108,27 +111,36 @@ documents below that. Each is a setting in `[deploy.limits]` of the host file:
 | `requests` | 512 | Unsigned request IDs remembered. An older request is refused. |
 | `signed` | 1024 | Signed orders from elsewhere, for good. |
 | `restarts` | 16 | Finished restarts kept per host. |
+| `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
+| `health_restored_seconds` | 30 | The least time to ask a version already put back. |
 
 The service and each agent read their own host's file again at each use, so a
-change needs no restart. It counts from the next event or tick. All the
-figures are checked together: `0 < rest < retire < warn < pressure <= 0.926`,
-each count is at least 1, and full request histories and queues must fit below
+change needs no restart. It counts from the next event or tick. A health check
+under way ends with the figures that it began with. All the figures are
+checked together: `0 < rest < retire < warn < pressure <= 0.926`,
+`0 < health_every_seconds <= health_restored_seconds <= 300`, each count is at
+least 1, and full request histories and queues must fit below
 `warn`. If the file is refused, the last good figures stay, also over a
 restart. The set and each host report hold the figures in force under
 `limits`, with the reason in `refused`. `deploy status` shows both, and health
 has `set-limits` and `HOST-limits`.
 
 Each tick, and each start of the service, drops from `doc.deploy.set` what no
-version in use needs. In use are the wanted version and the latest landed one,
+version in use needs. In use are the wanted version and the last two landed,
 each host's installed and prior versions, the target of a waiting roll or the
-flight, and every version that a package in use packs. Those keep their
+flight, every version that a package in use packs, and the last two landed
+before a release in use. The second of two can still turn out to be the last,
+when `unskip` gives the first event of the other. All of those keep their
 builds, runs, reuse and retry links, and `attempts` more. The landing of a
 result can have been set aside, so `attempts` builds without one stay, too. A
 roll to any other version, or of a unit with no landing in the set, is refused.
 
 Dropped results leave a fence: a build or run that is unknown and no newer
 than one dropped at its place is ignored, with a warning in the log that
-names both. A restart's late answer still counts while the rules ask for that
+names both. What was dropped also leaves its place in the event stream. A
+build, run or landing that `unskip` puts before that place counts no longer,
+as the dropped one came after it: `stalled` asks for a fresh build or run, or
+for a roll by request. A restart's late answer still counts while the rules ask for that
 restart. A signed order for such a build is refused. If the target host has
 no report, a fence of any platform refuses it. An order can name a build that
 is still to come: that build is taken at the order's own place, even if a
@@ -158,8 +170,9 @@ landed is refused at once, also a rollback to the version that install put
 there first. One that was taken ends without its roll when its build is
 replaced, when it names a wrong prior, when the roll fails or when it has
 waited too long for its proof or its host. The wait starts when deploy takes
-the request, and again after each host that it moved. The unit then goes back
-to the version that was wanted before, unless the request has moved a host.
+the request, and again after each host that moved to its version. The unit then
+goes back to the version that was wanted before, or to one that landed since,
+unless a host has moved for this request or another one for that version.
 `closed` in deploy status lists the last of these with the reason. Ask again
 to try again.
 
@@ -195,16 +208,16 @@ directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
 per line. `systemd-pair` expects a protected `labels` file with the two
 notify service names. The service manager must drain on stop. A macOS
 installation needs a native helper implementing the same verbs and receipts.
-The agent checks a fresh up event for the host and boot, then requests
-health from that host. During a hand-over the old process can answer too, so
-only an answer with the `id` of that up event counts. The agent asks again
-until 300 seconds after the hand-over, then the roll has failed, also when
-the agent was away meanwhile. A version put back whose start is recorded
-still gets 30 seconds then. A version whose kit does not give the `id`
-cannot be verified as a service: it is rolled back. It can still be the
-version put back, as it then runs alone. Command checks receive the agent's
-selected host file and only the lookup variables `HOME`, `XDG_CONFIG_HOME`
-and `PATH`.
+The agent checks a fresh up event for the host and boot, then requests health
+from that host. During a hand-over the old process can answer too, so only an
+answer with the `id` of that up event counts. The agent asks again every
+`health_every_seconds` until 300 seconds after the hand-over, then the roll
+has failed, also when the agent was away meanwhile. A version put back whose
+start is recorded still gets `health_restored_seconds` then. A version whose
+kit does not give the `id` cannot be verified as a service: it is rolled back.
+It can still be the version put back, as it then runs alone. Command checks
+receive the agent's selected host file and only the lookup variables `HOME`,
+`XDG_CONFIG_HOME` and `PATH`.
 
 ## Verification
 

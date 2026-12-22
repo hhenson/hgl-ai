@@ -87,7 +87,7 @@ impl History {
 }
 
 // Write `[deploy.limits]` as an operator does, while the programs run.
-fn write_limits(f: &Fleet, limits: &str) {
+pub(super) fn write_limits(f: &Fleet, limits: &str) {
     let path = f.opts.file.as_ref().unwrap();
     let mut file: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let limits = limits.parse::<toml::Table>().unwrap();
@@ -196,7 +196,8 @@ async fn thousands_of_landings_with_retries_keep_the_set_small() {
         sizes.push(size(&set(&f).await));
     }
     assert!(sizes.iter().all(|n| *n < 16 * 1024), "{sizes:?}");
-    assert!(sizes[5] <= sizes[0] + 256, "still growing: {sizes:?}");
+    // The first prune drops no version that an earlier one knew.
+    assert!(sizes[5] <= sizes[1] + 256, "still growing: {sizes:?}");
     f.pin(&["deploy"]).await;
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
@@ -232,7 +233,10 @@ async fn the_kept_prior_version_and_a_packed_input_outlive_their_successors() {
     history.run(&f, "tester", 400).await;
     let p = f.tick().await;
     assert!(p.flight.is_none(), "{:?}", p.flight);
-    assert!(p.landed["tester"].len() == 2, "{:?}", p.landed["tester"]);
+    // Those in use, and the two that landed last.
+    let landed = &p.landed["tester"];
+    assert!(landed.contains_key(MAIN) && landed.contains_key(NEXT));
+    assert!(landed.len() == 4, "{landed:?}");
 
     // The package still packs tester@MAIN, with that build's own tests.
     f.pin(&["deploy"]).await;
