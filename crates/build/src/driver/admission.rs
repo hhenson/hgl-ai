@@ -1,7 +1,7 @@
 //! One pool for the native builder service on the execution host. During a handover
 //! each builder process's pool also counts the steps the lane's other processes on the
 //! host hold, through their [`Ledger`]s (hgl-ai#1530), instead of waiting for them to end.
-use super::capacity::{Capacity, CpuWindow, Hold};
+use super::capacity::{Capacity, CpuWindow, Growth, Hold};
 use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
@@ -31,6 +31,11 @@ type Probe = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 const REPROBE_MAX_HEARTBEATS: u32 = 32;
 #[cfg(test)]
 type Clock = Box<dyn Fn(&Host) -> Duration + Send + Sync>;
+
+/// The default `step_growth_percent`. Measured on a full Linux builder on
+/// 22 December 2026: within five minutes running steps together grew by 8% of
+/// their summed expected growth at the median and 21% at p90 (hgl-ai#3066).
+const GROWTH_PERCENT: u32 = 25;
 
 /// Memory the host keeps outside the step pool: `step_reserve_gib` where set, so a
 /// build-only Mac can give steps nearly all of it (hgl-ai#2364); else 24 GiB on
@@ -72,7 +77,8 @@ struct State {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolView {
     pub total: u64,
-    /// What the running steps are charged: residency plus expected growth.
+    /// What the running steps are charged: residency plus the held share of
+    /// their expected growth.
     pub charged: u64,
     /// What the steps with both RSS reads hold now.
     pub resident: u64,
@@ -85,8 +91,8 @@ pub(super) struct PoolView {
     unmapped_full_hold: bool,
     /// The pool left after the charges.
     pub pool: u64,
-    /// The live sample less the running steps' expected growth: MemAvailable
-    /// less the host reserve on Linux, the pool limit elsewhere.
+    /// The live sample less the held share of the running steps' expected
+    /// growth: MemAvailable less the host reserve on Linux, the pool limit elsewhere.
     pub available: u64,
     pub cores: usize,
     /// What the sample measured: MemAvailable, and idle cores rather than a
@@ -364,6 +370,8 @@ pub(crate) struct Host {
     margin: u32,
     measures: Measures,
     backfill: Duration,
+    /// Share of the running steps' summed growth held back ([`Growth::held`]).
+    growth_percent: u32,
     #[cfg(test)]
     clock: Option<Clock>,
     rss: fn(&str) -> Option<u64>,
@@ -455,6 +463,7 @@ impl Host {
         host.sdk_jobs = share.min(4);
         host.margin = cfg.step_peak_margin_percent.unwrap_or(10);
         host.backfill = Duration::from_secs(cfg.step_backfill_seconds.unwrap_or(120).into());
+        host.growth_percent = cfg.step_growth_percent.unwrap_or(GROWTH_PERCENT);
         if session.is_none() {
             host.state.get_mut().unwrap().peaks = Peaks::load(logs);
         }
@@ -534,6 +543,7 @@ impl Host {
                 mem_available: true,
             },
             backfill: Duration::from_secs(120),
+            growth_percent: GROWTH_PERCENT,
             #[cfg(test)]
             clock: None,
             rss: hgl_ai_cap::container::step_rss,
@@ -575,7 +585,10 @@ impl Host {
     /// The step mode `builder list` and `doctor` show, on one line.
     pub(crate) fn mode(&self) -> String {
         if self.allows_slices {
-            return "parallel steps (step slices)".into();
+            return format!(
+                "parallel steps (step slices; {}% of remaining growth held back, at least the largest step's)",
+                self.growth_percent
+            );
         }
         let aborts = self.aborts.load(Ordering::SeqCst);
         let aborted = match aborts {
@@ -787,7 +800,8 @@ impl Host {
             }
         })?;
         // Without step details the durable charge gets no RSS credit.
-        free.deduct(&mut pool, Hold::new(peers.unitemized, 0, None, None), 0);
+        let unitemized = Hold::new(peers.unitemized, 0, None, None);
+        free.deduct(&mut pool, unitemized, 0);
         let mut view = PoolView {
             total: self.total,
             charged: peers.unitemized,
@@ -802,6 +816,7 @@ impl Host {
         // Keep the most each live slice has held, through failed reads; a
         // slice that ended drops out.
         let mut reached = BTreeMap::new();
+        let (mut growth, mut regrowth) = (Growth::default(), Growth::default());
         for (r, first) in running.iter().zip(before) {
             let most = r
                 .slice
@@ -821,8 +836,16 @@ impl Host {
                 }
                 None => view.unread += 1,
             }
+            growth.add(hold.growth);
+            regrowth.add(hold.regrowth);
             free.deduct(&mut pool, hold, r.starting_jobs(free.since));
         }
+        let expected = growth.held(self.growth_percent);
+        view.charged = view.charged.saturating_add(expected);
+        pool = pool.saturating_sub(expected);
+        free.bytes = free
+            .bytes
+            .saturating_sub(regrowth.held(self.growth_percent));
         state.reached = reached;
         #[cfg(target_os = "macos")]
         if let Some(records) = &self.records {
@@ -2251,13 +2274,14 @@ mod tests {
 
     /// r5 on #2914: the peak discount must not spend the MemAvailable margin.
     /// A step that fell from 55 of its 60 to 10 can peak again while a competing
-    /// grant runs, so MemAvailable still covers its regrowth to the grant, also
-    /// while a retry relaunches on the same permit.
+    /// grant runs. At 100 percent MemAvailable covers its whole regrowth to the
+    /// grant, also while a retry relaunches on the same permit.
     #[test]
     fn a_second_peak_after_a_competing_grant_stays_above_the_floor() {
         // 90 above the floor while A holds 10: 100 for steps in all.
         let available = Arc::new(Mutex::new(90));
-        let host = measured_pool(100, available.clone());
+        let mut host = measured_pool(100, available.clone());
+        Arc::get_mut(&mut host).unwrap().growth_percent = 100;
         let (a, b, c) = (
             host.build().client(|| {}),
             host.build().client(|| {}),
@@ -2295,6 +2319,73 @@ mod tests {
         let view = c.blocked().unwrap().view.unwrap();
         assert_eq!((view.available, view.charged), (0, 5 + 40));
         drop((first, second));
+    }
+
+    /// hgl-ai#3066: running steps reach their peaks at different times, so the
+    /// pool and MemAvailable hold back the same share of their summed growth,
+    /// and a waiting build starts on the rest.
+    #[test]
+    fn many_running_steps_hold_back_a_share_of_their_summed_growth() {
+        // Five steps of 20 hold 4 each: 80 may still come. A sixth asks for 50.
+        for (percent, held) in [(None, 20), (Some(0), 16), (Some(50), 40), (Some(100), 80)] {
+            let available = Arc::new(Mutex::new(100));
+            let mut host = measured_pool(100, available.clone());
+            if let Some(percent) = percent {
+                Arc::get_mut(&mut host).unwrap().growth_percent = percent;
+            }
+            let running = host.build().client(|| {});
+            let waiting = host.build().client(|| {});
+            let steps: Vec<_> = (0..5).map(|_| running.take(20, false).unwrap()).collect();
+            for (n, step) in steps.iter().enumerate() {
+                let slice = format!("joint-{n}");
+                set_resident(&slice, 4);
+                step.registration()
+                    .record_start(Some(slice), Duration::ZERO);
+            }
+            *available.lock().unwrap() = 80;
+            assert!(waiting.take(100, false).is_none());
+            let view = waiting.blocked().unwrap().view.unwrap();
+            assert_eq!(
+                (view.charged, view.pool, view.available),
+                (20 + held, 80 - held, 80 - held),
+                "{percent:?}"
+            );
+            assert_eq!(waiting.take(50, false).is_some(), held <= 30, "{percent:?}");
+            // A step without a reading counts whole, outside the share.
+            unread("joint-0");
+            assert!(waiting.take(100, false).is_none());
+            let view = waiting.blocked().unwrap().view.unwrap();
+            let rest = (64 * u64::from(percent.unwrap_or(25)))
+                .div_ceil(100)
+                .max(16);
+            assert_eq!(
+                (view.unread, view.charged, view.available),
+                (1, 36 + rest, 60u64.saturating_sub(rest)),
+                "{percent:?}"
+            );
+            drop(steps);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_native_pool_loads_the_growth_percent() {
+        for (set, percent) in [(None, 25), (Some(0), 0), (Some(100), 100)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = hgl_ai_config::Builder {
+                step_memory_gib: Some(1),
+                step_reserve_gib: Some(0),
+                step_growth_percent: set,
+                ..Default::default()
+            };
+            let host = Host::native(false, 1, &cfg, dir.path(), dir.path()).unwrap();
+            assert_eq!(host.growth_percent, percent);
+            if host.allows_slices {
+                assert!(host.mode().contains(&format!(
+                    "{percent}% of remaining growth held back, at least the largest step's"
+                )));
+            }
+        }
     }
 
     /// r5 on #2914: a failed read after a good sample, on either side of the
@@ -3466,9 +3557,55 @@ mod tests {
         for h in [&a, &b] {
             RSS.store(0, Ordering::SeqCst);
             let c = h.build().client(|| {});
+            // The 30 it could still grow from the smaller read, not the 10
+            // left after the larger.
             assert!(c.take(3, false).is_none());
             RSS.store(0, Ordering::SeqCst);
             assert!(c.take(2, false).is_some());
+        }
+    }
+
+    /// r15 on #3069: what rose since the sample is held, not only expected, so
+    /// the share must not discount it.
+    #[test]
+    fn several_steps_growing_during_memavailable_pay_the_rise_whole() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static RSS: AtomicU64 = AtomicU64::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let pool = || {
+            let mut h = Host::with_ledger(
+                100,
+                || {
+                    RSS.store(5, Ordering::SeqCst);
+                    Ok(Capacity {
+                        idle_measured: true,
+                        since: None,
+                        bytes: 40,
+                        cores: 32,
+                    })
+                },
+                true,
+                Some(Ledger::open(dir.path()).unwrap()),
+            );
+            Arc::get_mut(&mut h).unwrap().rss = |_| Some(RSS.load(Ordering::SeqCst));
+            h
+        };
+        let (a, b) = (pool(), pool());
+        let owner = a.build().client(|| {});
+        let steps: Vec<_> = (0..4).map(|_| owner.take(10, false).unwrap()).collect();
+        for (n, step) in steps.iter().enumerate() {
+            step.registration()
+                .record_start(Some(format!("rising-{n}")), Duration::ZERO);
+        }
+        for h in [&a, &b] {
+            let c = h.build().client(|| {});
+            // Four rose by 5 since the sample: 20 whole, and 5 of the 20 left.
+            RSS.store(0, Ordering::SeqCst);
+            assert!(c.take(16, false).is_none());
+            let view = c.blocked().unwrap().view.unwrap();
+            assert_eq!((view.charged, view.available), (25, 15));
+            RSS.store(0, Ordering::SeqCst);
+            assert!(c.take(15, false).is_some());
         }
     }
 

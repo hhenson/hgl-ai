@@ -605,7 +605,8 @@ pub struct Summary {
 pub enum AdmissionBlock {
     /// What the running steps are charged leaves too little of the pool.
     MemoryPool,
-    /// MemAvailable, less the host reserve and the running steps' expected growth.
+    /// MemAvailable, less the host reserve and the share of the running steps'
+    /// expected growth held back (`step_growth_percent`).
     MemAvailable,
     /// An earlier request goes first: it fits, or it has waited past the backfill bound.
     Backfill,
@@ -640,8 +641,8 @@ pub struct AdmissionWait {
     pub ahead_bytes: Option<u64>,
     /// The pool's configured size.
     pub pool_bytes: u64,
-    /// What the running steps are charged: each its residency plus the growth still
-    /// expected of it, or its whole grant without an RSS reading.
+    /// What the running steps are charged: their residency plus the held share of the
+    /// growth still expected, or the whole grant of a step without an RSS reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charged_bytes: Option<u64>,
     /// What the running steps with an RSS reading hold.
@@ -650,7 +651,7 @@ pub struct AdmissionWait {
     /// Running steps without an RSS reading, charged their whole grant.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unread_steps: u32,
-    /// MemAvailable less the host reserve and the expected growth.
+    /// MemAvailable less the host reserve and the share of expected growth held back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

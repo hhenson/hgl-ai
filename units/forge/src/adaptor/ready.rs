@@ -6,7 +6,7 @@ use crate::{
     invalid,
 };
 use hgl_ai_kit::{
-    Doc, Handled, Hub, Message,
+    Doc, Handled, Hub, Message, Revision,
     hub::{Seat, is_host, is_id, new_id},
 };
 use serde::{Deserialize, Serialize};
@@ -117,10 +117,14 @@ struct Intent {
     base: String,
     writer_id: u64,
     marker: String,
-    // A missing flag (including an older claim) is uncertain. Only a
-    // writer that has not attempted the POST may restore this proof.
+    // A missing flag (including an older claim) is uncertain. Only the
+    // claimant can restore it, with proof that no PR was created.
     #[serde(default)]
     unsent: bool,
+    // Reset and refusal commit together. A failed acknowledgement or
+    // FIFO advance can replay a delivery after a different Ready ran.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    refused: BTreeSet<String>,
     // A 201 supplies a constraint, not yet a verified binding.
     #[serde(default)]
     created: Option<u64>,
@@ -139,6 +143,29 @@ struct Intent {
 }
 
 impl Intent {
+    // A later delivery cannot reconstruct the proof of non-creation.
+    // Retry an interrupted reset only at the original claim revision.
+    async fn restore(&mut self, hub: &dyn Hub, key: &str, claim: Revision) -> Result<()> {
+        self.unsent = true;
+        let reset = json!(self);
+        loop {
+            match hub.doc_update(key, reset.clone(), claim).await {
+                Ok(_) => return Ok(()),
+                Err(e) if super::read::transient_lookup(&e) => super::read::backoff(hub).await,
+                Err(hgl_ai_kit::HubError::Conflict { .. }) => {
+                    // A lost acknowledgement can hide a committed reset.
+                    // Verify the entire binding without taking a newer revision.
+                    let current = lookup(hub, key).await?.ok_or_else(retry)?;
+                    if current.revision > claim && current.value == reset {
+                        return Ok(());
+                    }
+                    return Err(retry());
+                }
+                Err(_) => return Err(retry()),
+            }
+        }
+    }
+
     fn body(&self) -> String {
         format!(
             "Refs #{}\n\n<!-- forge-task-{} -->",
@@ -398,6 +425,9 @@ async fn apply(
     let (mut intent, mut revision) = match saved {
         Some(doc) => {
             let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
+            if intent.refused.contains(&work.id) {
+                return Err(Handled::Refused("Ready was previously refused".into()));
+            }
             if intent.repository != full
                 || intent.issue != issue
                 || intent.branch != row.branch
@@ -422,6 +452,7 @@ async fn apply(
                 writer_id: row.writer_id,
                 marker: new_id(),
                 unsent: true,
+                refused: BTreeSet::new(),
                 created: None,
                 pr: None,
                 confirmed_head: None,
@@ -538,20 +569,17 @@ async fn apply(
                 .doc_update(&key, json!(intent), available)
                 .await
                 .map_err(|_| retry())?;
-            // The claim may have waited behind other hub writes. Check
-            // the live evidence again with no hub round trip before POST.
-            let checked = ready
-                .live(None)
-                .await
-                .and_then(|now| if now == base { Ok(()) } else { Err(retry()) });
-            if let Err(reason) = checked {
-                intent.unsent = true;
-                hub.doc_update(&key, json!(intent), claim)
-                    .await
-                    .map_err(|_| retry())?;
-                return Err(reason);
+            match ready.open(&mut intent, &base).await {
+                Ok(()) => (),
+                Err(provider::OpenFailure::Uncertain) => return Err(retry()),
+                Err(provider::OpenFailure::NotCreated(reason)) => {
+                    if matches!(reason, Handled::Refused(_)) {
+                        intent.refused.insert(work.id.clone());
+                    }
+                    intent.restore(hub, &key, claim).await?;
+                    return Err(reason);
+                }
             }
-            ready.open(&mut intent).await?;
             let saved = hub
                 .doc_update(&key, json!(intent), claim)
                 .await

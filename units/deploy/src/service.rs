@@ -239,7 +239,9 @@ impl Deploy {
             }
             p.flight = None;
         }
-        let mut held_packages = proof.refresh_waits(p).await;
+        let mut selected = proof.refresh_waits(p).await;
+        let mut stalled = None;
+        let mut proofs = Map::new();
         // A signed order and an override pin exact builds. Once a retry
         // was accepted for a replaced build, only a new order can name
         // the successor. Keep the original pin out of scheduling.
@@ -264,12 +266,22 @@ impl Deploy {
             .as_ref()
             .and_then(|(_, r)| r.signed.as_ref())
             .map(|s| &s.order.operation);
+        if let Some(target) = override_roll
+            .map(|r| &r.unit)
+            .or_else(|| signed_target.map(|op| &op.unit))
+        {
+            p.stalled.remove(target);
+        } else {
+            p.stalled.clear();
+        }
         let queued = !p.retries.is_empty();
         if let Some(roll) = override_roll {
             proof
                 .retry_pending(p, roll.builds.values().cloned().collect(), false)
                 .await?;
-        } else if queued && let Some(op) = signed_target {
+        } else if let Some(op) = signed_target
+            && (queued || p.candidate(&op.unit, Some(op)).is_err())
+        {
             proof
                 .retry_pending(p, Set::from([op.build.clone()]), true)
                 .await?;
@@ -321,54 +333,50 @@ impl Deploy {
                     p.wanted.insert(r.unit.clone(), r.version.clone());
                 }
             }
-            if signed_target.is_none() && (queued || !held_packages.is_empty()) {
-                if queued {
-                    held_packages.extend(p.wanted_builds());
-                }
-                proof.retry_pending(p, held_packages, true).await?;
-            }
-            let candidate = match p.candidate(signed_target) {
-                // A gap anywhere prevents the normal proof walk, even for a
-                // package with a verdict. Check the selected work once and
-                // account for any new holds before admitting other units.
-                Err(_) if !queued && p.retries.is_empty() => {
-                    let selected = signed_target
-                        .map_or_else(|| p.wanted_builds(), |op| Set::from([op.build.clone()]));
-                    proof.retry_pending(p, selected, true).await?;
-                    p.candidate(signed_target)?
-                }
-                result => result?,
-            };
-            for (name, host) in &hosts {
-                if signed_target.is_some_and(|op| op.host != *name) {
-                    continue;
-                }
-                for (unit, entry) in &candidate.units {
-                    if !host.units.contains_key(unit) {
-                        continue;
+            let units: Vec<_> = if let Some(op) = signed_target {
+                vec![op.unit.clone()]
+            } else {
+                // A missing verdict can hide a replaced input. Discover
+                // retries for incomplete units even with an empty queue.
+                for (unit, version) in &p.wanted {
+                    if queued || p.candidate(unit, None).is_err() {
+                        p.select_builds(unit, version, &mut selected);
                     }
-                    ensure!(
-                        entry.builds.contains_key(&host.platform),
-                        "missing platform build for {unit} on {}",
-                        host.platform
-                    );
+                }
+                if !selected.is_empty() || queued {
+                    // A refused retry must not veto another unit's proof.
+                    stalled = proof.retry_pending(p, selected, true).await.err();
+                }
+                p.wanted.keys().cloned().collect()
+            };
+
+            let mut release = Release::default();
+            for unit in units {
+                match proof.admit(p, &unit, signed_target, &hosts).await {
+                    Ok((entry, fingerprint)) => {
+                        proofs.insert(unit.clone(), fingerprint);
+                        release.units.insert(unit, entry);
+                    }
+                    Err(e) => {
+                        if let Some(r) = e.downcast_ref::<Replaced>() {
+                            r.recover(p);
+                        }
+                        p.stalled.entry(unit).or_insert_with(|| e.to_string());
+                        stalled.get_or_insert(e);
+                    }
                 }
             }
-            p.release = candidate;
-            proof.check(p).await?;
+            p.release = release;
         }
-        let mut stalled = None;
-        let mut targets: Map<_, _> = p
-            .release
-            .units
-            .iter()
-            .map(|(name, entry)| (name.clone(), entry.version.clone()))
-            .collect();
-        if (forced || signed_target.is_some())
-            && let Some((_, r)) = &request
-        {
-            targets = Map::from([(r.unit.clone(), r.version.clone())]);
-        }
+        let targets = match override_roll {
+            Some(r) => Map::from([(r.unit.clone(), r.version.clone())]),
+            None => p
+                .release
+                .units
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.version.clone()))
+                .collect(),
+        };
         // Finish a partially rolled unit before considering its successors.
         let mut jobs = Vec::new();
         for (unit, version) in targets {
@@ -425,10 +433,11 @@ impl Deploy {
                     && let Err(e) = allowed(&op, r, &rules, &stamp(h))
                         .and_then(|_| proof.compatible(&op, &hosts, p))
                 {
+                    p.stalled.insert(unit.clone(), e.to_string());
                     if started {
                         return Err(e);
                     }
-                    stalled = Some(e);
+                    stalled.get_or_insert(e);
                     break;
                 }
                 ensure!(
@@ -440,6 +449,11 @@ impl Deploy {
                     "unknown prior build for {unit} on {name}"
                 );
                 proof.build(p, &op, &host.platform, &a.without).await?;
+                let fingerprint = if forced {
+                    None
+                } else {
+                    Some(proofs.remove(&unit).context("missing admission proof")?)
+                };
                 let signed = if let Some(s) = signed {
                     ensure!(s.order.operation == op, "signed target changed");
                     s.clone()
@@ -458,6 +472,7 @@ impl Deploy {
                     without: a.without.clone(),
                     force: roll.and_then(|r| r.force.clone()),
                     request: req.map(|(id, _)| id.clone()),
+                    proof: fingerprint,
                 });
                 return Ok(());
             }
@@ -473,6 +488,27 @@ impl Deploy {
 }
 
 impl Proof<'_> {
+    async fn admit(
+        &self,
+        p: &Plan,
+        unit: &str,
+        signed: Option<&Operation>,
+        hosts: &Map<String, Host>,
+    ) -> Result<(Entry, String)> {
+        let entry = p.candidate(unit, signed)?;
+        for (name, host) in hosts {
+            if signed.is_none_or(|op| op.host == *name) && host.units.contains_key(unit) {
+                ensure!(
+                    entry.builds.contains_key(&host.platform),
+                    "missing platform build for {unit} on {}",
+                    host.platform
+                );
+            }
+        }
+        let checked = self.check(p, unit, &entry).await?;
+        Ok((entry, checked.proof))
+    }
+
     async fn host(&self, key: &str) -> Result<Host> {
         let doc = self
             .schemas
@@ -483,7 +519,18 @@ impl Proof<'_> {
 
     // Select retries without requiring a complete candidate: a missing
     // build or verdict can itself be the reason we need a retry.
-    async fn retry_pending(&self, p: &mut Plan, selected: Set<String>, tests: bool) -> Result<()> {
+    async fn retry_pending(
+        &self,
+        p: &mut Plan,
+        mut selected: Set<String>,
+        tests: bool,
+    ) -> Result<()> {
+        let packages = if tests {
+            self.packed_inputs(p, &selected).await
+        } else {
+            Map::new()
+        };
+        selected.extend(packages.keys().cloned());
         // Recompute the invalid dependency from live proof. Older queues
         // can name a still-current package or verdict instead.
         let mut needed = Map::new();
@@ -515,11 +562,14 @@ impl Proof<'_> {
                 }
             }
             let Some(root) = root else { continue };
+            // When only the package selected this input, a refused retry
+            // stalls the package. The input unit may be rolling a newer build.
+            let target = packages.get(build).unwrap_or(build);
             // Older plans may only identify the next not-run attempt
             // through a prior dispatch, even for historical packed inputs.
             let mut id = &root;
             while !needed.contains_key(id) {
-                needed.insert(id.clone(), root.clone());
+                needed.insert(id.clone(), (root.clone(), target));
                 let Some(next) = p.retried.get(id) else {
                     break;
                 };
@@ -574,12 +624,16 @@ impl Proof<'_> {
                     p.retries.remove(&id);
                     // A legacy selection can still point at the start of
                     // the chain. It must yield on the same refusal.
-                    let root = &needed[&id];
+                    let root = &needed[&id].0;
                     p.waiting.insert(root.clone(), root.clone());
                     p.waiting.insert(id.clone(), id);
                     continue;
                 }
-                bail!("req.{unit}.again refused");
+                let reason = format!("req.{unit}.again refused");
+                if let Some(a) = p.builds.get(needed[&id].1) {
+                    p.stalled.insert(a.unit.clone(), reason.clone());
+                }
+                bail!(reason);
             }
             let reply = reply.value.unwrap_or_default();
             let new = reply["id"]
@@ -588,7 +642,7 @@ impl Proof<'_> {
                 .context("missing retry id")?;
             p.retried.insert(id.clone(), new.into());
             if unit == "builder" {
-                if side_roots.contains(&needed[&id]) {
+                if side_roots.contains(&needed[&id].0) {
                     p.side_attempts.entry(new.into()).or_default();
                 } else if !p.builds.contains_key(new) {
                     p.build_dispatches.entry(new.into()).or_insert(p.seq);
@@ -646,6 +700,16 @@ impl Proof<'_> {
     fn compatible(&self, op: &Operation, hosts: &Map<String, Host>, plan: &Plan) -> Result<()> {
         let new = self.target_manifest(plan, &op.unit, &op.version, &hosts[&op.host].platform)?;
         let old = self.manifest(&op.unit, &op.prior)?;
+        // No external requirement and no withdrawn contract means there
+        // is no dependency on another unit's manifest.
+        if new
+            .consumes
+            .iter()
+            .chain(&old.provides)
+            .all(|c| new.provides.contains(c))
+        {
+            return Ok(());
+        }
         // A contract can have alternative providers. Require one to be
         // installed and check every installed instance for readiness.
         let mut providers = Map::<_, Set<_>>::new();

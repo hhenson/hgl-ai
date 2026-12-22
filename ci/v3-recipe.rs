@@ -32,7 +32,7 @@ fn run_for(step: &Step, platform: Platform, arch: Arch) -> Option<&str> {
 }
 
 // As in builder's expand_vars, substitute known build and earlier recipe
-// variables. Never interpret a value as shell source.
+// variables. The shell inherits PATH at launch, outside this expansion map.
 fn environment(recipe: &Recipe, step: &Step) -> Result<BTreeMap<String, String>> {
     let mut vars = BTreeMap::new();
     for key in [
@@ -69,7 +69,19 @@ fn environment(recipe: &Recipe, step: &Step) -> Result<BTreeMap<String, String>>
     Ok(vars)
 }
 
-fn execute(recipe: &Recipe, step: &Step, script: &str, passed: &BTreeSet<&str>) -> Result<()> {
+// Match builder's local find_on_path in the runner's original working directory.
+fn has_tool(name: &str) -> bool {
+    env::var_os("PATH")
+        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+}
+
+fn execute(
+    unit: &Path,
+    recipe: &Recipe,
+    step: &Step,
+    script: &str,
+    passed: &BTreeSet<&str>,
+) -> Result<()> {
     ensure!(
         step.cxx_cache.is_none()
             && step.cargo_group.is_none()
@@ -77,39 +89,20 @@ fn execute(recipe: &Recipe, step: &Step, script: &str, passed: &BTreeSet<&str>) 
             && step.macos_debug != Some(true),
         "unsupported cache, cargo group or sandbox option"
     );
-    let cwd = fs::canonicalize(&step.cwd).context("step cwd")?;
-    ensure!(cwd.starts_with(env::current_dir()?), "cwd outside unit");
-    let vars = environment(recipe, step)?;
-    let shell = || {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").current_dir(&cwd).envs(&vars);
-        cmd
-    };
-    let path = vars
-        .get("PATH")
-        .map(std::ffi::OsString::from)
-        .or_else(|| env::var_os("PATH"))
-        .unwrap_or_default();
     for need in step.needs() {
         match need {
             Need::Step(name) => ensure!(passed.contains(name.as_str()), "unavailable step {name}"),
-            Need::Tool(name) => ensure!(
-                // Test executable files from the step cwd, including relative
-                // and empty PATH entries. Shell keywords and builtins don't count.
-                shell()
-                    .args([
-                        r#"for f do [ -f "$f" ] && [ -x "$f" ] && exit 0; done; exit 1"#,
-                        "sh"
-                    ])
-                    .args(env::split_paths(&path).map(|dir| dir.join(&name)))
-                    .status()?
-                    .success(),
-                "missing tool {name}"
-            ),
+            Need::Tool(name) => ensure!(has_tool(&name), "missing tool {name}"),
             other => bail!("unsupported prerequisite {other}"),
         }
     }
-    let status = shell().arg(script).status()?;
+    let cwd = fs::canonicalize(unit.join(&step.cwd)).context("step cwd")?;
+    ensure!(cwd.starts_with(unit), "cwd outside unit");
+    let status = Command::new("/bin/sh")
+        .args(["-c", script])
+        .current_dir(cwd)
+        .envs(environment(recipe, step)?)
+        .status()?;
     ensure!(status.success(), "{status}");
     Ok(())
 }
@@ -121,7 +114,7 @@ fn main() -> Result<()> {
         fs::symlink_metadata(&dir)?.is_dir(),
         "expected unit directory"
     );
-    env::set_current_dir(dir)?;
+    let dir = fs::canonicalize(dir)?;
     let platform = env::consts::OS
         .parse::<Platform>()
         .map_err(|_| anyhow::anyhow!("unsupported platform"))?;
@@ -150,7 +143,7 @@ fn main() -> Result<()> {
         };
         let label = format!("units/{unit}: {}", step.name);
         println!("v3-gate: {label}");
-        execute(&recipe, step, script, &passed).context(label)?;
+        execute(&dir, &recipe, step, script, &passed).context(label)?;
         passed.insert(step.name.as_str());
     }
     ensure!(!passed.is_empty(), "no applicable steps");

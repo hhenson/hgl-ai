@@ -351,7 +351,10 @@ fn node(old: &Value, new: &Value, at: &str, shared: bool, out: &mut Comparison) 
                 && old.get("type").and_then(Value::as_str) == Some("object")
                 && preserves_old_objects(branches, &is_new)
             {
-                added_branches(branches, 0, at, out);
+                // The branches that name a new field are exclusions: the one branch
+                // that matches every object makes a second match a rejection. What
+                // they mention is not a variant that an example can carry; a new
+                // top-level property is already recorded above.
             } else {
                 stricter(out, at, "oneOf", "oneOf is new".into());
             }
@@ -597,9 +600,6 @@ mod tests {
                 "properties.model",
                 "properties.seat_parts",
                 "properties.to_parts",
-                "oneOf[2].properties.kind",
-                "oneOf[4].properties.role",
-                "oneOf[5].properties.seat_parts",
             ]
         );
     }
@@ -684,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_branches_require_an_object_and_record_their_properties() {
+    fn nested_branches_require_an_object_and_record_no_exclusion_properties() {
         let mut old = props(json!({"a": {}}));
         let mut new = props(json!({"a": {}, "b": {}}));
         new["oneOf"] = json!([
@@ -693,15 +693,26 @@ mod tests {
         ]);
         let found = compare(&old, &new);
         assert!(found.refused.is_empty(), "{found:?}");
-        assert_eq!(
-            found.added,
-            ["properties.b", "oneOf[0].oneOf[0].properties.a"]
-        );
+        assert_eq!(found.added, ["properties.b"]);
 
         // Without the object type, a scalar would match both branches.
         old.as_object_mut().unwrap().remove("type");
         new.as_object_mut().unwrap().remove("type");
         assert_eq!(kinds(old, new), [(Kind::Stricter, "oneOf".to_owned())]);
+    }
+
+    #[test]
+    fn exclusion_branches_record_nothing_but_a_new_top_level_property_does() {
+        let old = props(json!({"a": {}, "opt": {}}));
+        let mut new = props(json!({"a": {}, "opt": {}, "b": {}}));
+        new["oneOf"] = json!([
+            {},
+            {"required": ["b", "opt"], "properties": {"opt": {"minimum": 1}}},
+            {"required": ["b", "a"], "properties": {"a": {}}},
+        ]);
+        let found = compare(&old, &new);
+        assert!(found.refused.is_empty(), "{found:?}");
+        assert_eq!(found.added, ["properties.b"]);
     }
 
     #[test]

@@ -10,6 +10,6 @@ provides = [
 consumes = [
   "evt.builder.built.v1", "doc.builder.build.v2", "req.builder.artifact.v1",
   "evt.scheduler.tick.v1", "evt.coordinator.decision.v2",
-  "cmd.cap.run.v1", "cmd.tree.make.v1", "cmd.tree.free.v1", "cmd.tree.remove.v2",
+  "cmd.cap.run.v1", "cmd.tree.free.v1", "cmd.tree.list.v1",
 ]
 commands = ["test"]

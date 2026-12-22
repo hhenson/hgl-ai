@@ -69,14 +69,18 @@ pub fn accepts(id: &str, v: &Value) -> bool {
     FILES.get(id).is_some_and(|s| check(s, s, v, 0))
 }
 pub fn events() -> Vec<&'static str> {
-    FILES
+    let mut events: Vec<_> = FILES
         .as_object()
         .unwrap()
         .keys()
         .filter(|id| id.starts_with("evt."))
         .map(|id| id.rsplit_once(".v").unwrap().0)
         .chain(["evt.*.up", "evt.*.override"])
-        .collect()
+        .collect();
+    // Different body majors share the same EVT subject.
+    events.sort_unstable();
+    events.dedup();
+    events
 }
 pub fn declares(id: &str, field: &str, body: &Value) -> bool {
     FILES

@@ -534,3 +534,18 @@ fn scoped_next_uses_the_path_the_client_will_send() {
         &format!("{BASE}/pulls?page=2")
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn scripted_create_bounds_created_bodies_but_retains_rejection_status() {
+    let request = Request::write(Method::Post, BASE, None, None, 1);
+    for status in [429, 201] {
+        let fake = Scripted::handler(BASE, move |_| Ok(Reply::new(status, "oversized")));
+        let result = fake.send_create(request).await;
+        if status == 429 {
+            assert_eq!(result.unwrap(), Reply::new(429, ""));
+        } else {
+            assert!(matches!(result, Err(Error::ResponseTooLarge)));
+        }
+        assert_eq!(fake.seen().len(), 1);
+    }
+}

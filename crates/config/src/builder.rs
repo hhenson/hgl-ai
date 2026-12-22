@@ -39,6 +39,10 @@ pub struct Builder {
     /// After this wait, newer requests stop passing a blocked step (default 120 s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_backfill_seconds: Option<u32>,
+    /// Share of the running steps' summed growth held back on Linux, 0 to 100
+    /// (default 25), and at least the largest growth of one step. 100 holds all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_growth_percent: Option<u32>,
     /// Accepted for older deployments. Recipes now declare safety per step.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parallel_revisions: BTreeMap<String, u64>,
@@ -114,6 +118,7 @@ impl Default for Builder {
             step_reserve_gib: None,
             step_peak_margin_percent: None,
             step_backfill_seconds: None,
+            step_growth_percent: None,
             parallel_revisions: BTreeMap::new(),
             worktree: false,
             snapshot_dir: None,
@@ -492,12 +497,16 @@ pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
     }
     if (b.step_reserve_gib.is_some()
         || b.step_peak_margin_percent.is_some()
-        || b.step_backfill_seconds.is_some())
+        || b.step_backfill_seconds.is_some()
+        || b.step_growth_percent.is_some())
         && b.step_memory_gib.is_none()
     {
         return Err(
-            "step reserve, peak margin and backfill require builder.step_memory_gib".into(),
+            "step reserve, peak margin, backfill and growth require builder.step_memory_gib".into(),
         );
+    }
+    if b.step_growth_percent.is_some_and(|n| n > 100) {
+        return Err("builder.step_growth_percent must be from 0 to 100".into());
     }
     if !b.parallel_revisions.is_empty() && b.step_memory_gib.is_none() {
         return Err("builder.parallel_revisions requires builder.step_memory_gib".into());
@@ -755,6 +764,20 @@ duration = "30m"
         assert!(validate(&b, "host").is_err());
         b.step_memory_gib = Some(48);
         assert!(validate(&b, "host").is_ok());
+    }
+
+    #[test]
+    fn step_growth_percent_is_a_percentage_of_a_pool() {
+        let parse = |s: &str| toml::from_str::<Builder>(s).unwrap();
+        assert_eq!(parse("step_memory_gib = 48").step_growth_percent, None);
+        assert!(validate(&parse("step_growth_percent = 50"), "host").is_err());
+        for (percent, valid) in [(0, true), (50, true), (100, true), (101, false)] {
+            let b = parse(&format!(
+                "step_memory_gib = 48\nstep_growth_percent = {percent}"
+            ));
+            assert_eq!(b.step_growth_percent, Some(percent));
+            assert_eq!(validate(&b, "host").is_ok(), valid, "{percent}");
+        }
     }
 
     #[test]

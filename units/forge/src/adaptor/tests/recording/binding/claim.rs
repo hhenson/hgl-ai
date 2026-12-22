@@ -7,7 +7,7 @@ async fn live_evidence_must_survive_claim_and_a_known_unsent_claim_can_be_reused
         let state = Arc::new(StdMutex::new(Forge::default()));
         let ingress = start(&bus, &state);
         let msg = ready_note(&ingress);
-        let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+        let key = binding_key();
         let claim = bus.gate(&format!("wrote:{key}"));
         let intervene = async {
             claim.reached().await;
@@ -66,4 +66,177 @@ async fn fixed_commit_range_over_page_limit_is_refused_but_transport_failure_is_
         }
         assert_eq!(state.lock().unwrap().posts, 0);
     }
+}
+
+fn binding_key() -> String {
+    format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)))
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_creation_can_be_retried_after_restart() {
+    for failure in [Err(crate::Error::NotSent), Ok(Reply::new(429, ""))] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            rejected: Some(failure),
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        let key = binding_key();
+        let saved = service.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(saved.value["unsent"], true);
+        assert!(bus.stored().is_empty());
+        drop(service);
+
+        let restarted = start(&bus, &state);
+        assert_eq!(apply(&restarted, &msg).await, Handled::Done);
+        assert_eq!(apply(&restarted, &msg).await, Handled::Done);
+        let bound = restarted.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(bound.value["marker"], saved.value["marker"]);
+        assert_eq!(bound.value["unsent"], false);
+        assert_eq!(bound.value["pr"], 40);
+        assert_eq!(state.lock().unwrap().posts, 2);
+        assert_eq!(bus.stored().len(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn permanent_rejection_releases_the_task_for_a_corrected_ready() {
+    for status in [400, 401, 403, 404, 409, 422, 501] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            rejected: Some(Ok(Reply::new(status, "private message"))),
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let hub = service.hub.as_ref();
+        let result = ready::handle(&service, hub, &ready_note(&service)).await;
+        assert!(matches!(result, Handled::Refused(why) if !why.contains("private")));
+        assert!(hub.doc_keys("doc.forge.retry.").await.unwrap().is_empty());
+        assert!(bus.stored().is_empty());
+        drop(service);
+
+        let restarted = start(&bus, &state);
+        assert_eq!(
+            apply(&restarted, &ready_note(&restarted)).await,
+            Handled::Done
+        );
+        assert_eq!(state.lock().unwrap().posts, 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn uncertain_reply_after_creation_never_reposts_despite_a_stale_list() {
+    for status in [201, 202, 408, 499, 500, 502, 503, 504] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            after_create: Some(Reply::new(status, "{")),
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        drop(service);
+
+        let created = state.lock().unwrap().pulls.pop().unwrap();
+        let restarted = start(&bus, &state);
+        assert!(matches!(apply(&restarted, &msg).await, Handled::Stuck(_)));
+        assert!(bus.stored().is_empty());
+        state.lock().unwrap().pulls.push(created);
+        assert_eq!(apply(&restarted, &msg).await, Handled::Done);
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_reset_preserves_refusal_before_and_after_commit() {
+    for committed in [false, true] {
+        let (bus, clock) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            rejected: Some(Ok(Reply::new(422, ""))),
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let hub = service.hub.as_ref();
+        let msg = ready_note(&service);
+        let key = binding_key();
+        bus.cut(&key, 2); // create and claim succeed, reset gets no acknowledgement
+        let attempt = ready::handle(&service, hub, &msg);
+        tokio::pin!(attempt);
+        assert!(futures::poll!(&mut attempt).is_pending());
+        let mut claim = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(claim.value["unsent"], false);
+        claim.value["unsent"] = json!(true);
+        claim.value["refused"] = json!([msg.env.id]);
+        // Model the server committing the interrupted write before the retry.
+        let written = if committed {
+            Some(
+                hub.doc_update(&key, claim.value.clone(), claim.revision)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(matches!(attempt.await, Handled::Refused(_)));
+        let saved = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(saved.value, claim.value);
+        if let Some(revision) = written {
+            assert_eq!(saved.revision, revision);
+        }
+        assert!(hub.doc_keys("doc.forge.retry.").await.unwrap().is_empty());
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_creation_cannot_reset_a_newer_claim() {
+    for other_assignment in [false, true] {
+        concurrent_claim(other_assignment).await;
+    }
+}
+
+async fn concurrent_claim(other_assignment: bool) {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        rejected: Some(Ok(Reply::new(422, ""))),
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    let key = binding_key();
+    let claimed = bus.gate(&format!("wrote:{key}"));
+    let intervene = async {
+        claimed.reached().await;
+        let mut newer = service.hub.doc_get(&key).await.unwrap().unwrap();
+        if other_assignment {
+            // An unsent binding for a different writer is not our reset.
+            newer.value["unsent"] = json!(true);
+            newer.value["writer_id"] = json!(8);
+        } else {
+            newer.value["tips"] = json!([HEAD]);
+        }
+        service
+            .hub
+            .doc_update(&key, newer.value.clone(), newer.revision)
+            .await
+            .unwrap();
+        claimed.open();
+        newer.value
+    };
+    let (result, newer) = tokio::join!(apply(&service, &msg), intervene);
+    assert!(matches!(result, Handled::Stuck(_)));
+    assert_eq!(
+        service.hub.doc_get(&key).await.unwrap().unwrap().value,
+        newer
+    );
+    let replay = apply(&start(&bus, &state), &msg).await;
+    if other_assignment {
+        assert!(matches!(replay, Handled::Refused(_)));
+    } else {
+        assert!(matches!(replay, Handled::Stuck(_)));
+    }
+    assert_eq!(state.lock().unwrap().posts, 1);
 }

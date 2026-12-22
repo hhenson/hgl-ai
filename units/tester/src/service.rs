@@ -343,8 +343,8 @@ async fn override_before(h: &dyn Hub, request: &str, run: &Value) -> Result<Valu
     }
 }
 
-// Only active callers retain a lock. Run IDs and task trees use separate
-// maps so queuing work never waits for execution in the same tree.
+// Only active callers retain a lock. Run IDs and tasks use separate
+// maps so queuing work never waits for execution on the same task.
 #[derive(Clone, Default)]
 struct KeyLocks(Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>);
 
@@ -675,7 +675,7 @@ impl Worker {
         }
         let r = &d.value;
         let lock = task(r).map(|t| self.tasks.get(t.to_string()));
-        let _tree = match &lock {
+        let _task = match &lock {
             Some(l) => Some(acquire(l, cancel).await?),
             None => None,
         };
@@ -685,6 +685,11 @@ impl Worker {
         let record = r.clone();
         let mut taken = get(h.as_ref(), id).await?;
         taken.value["taking"] = true.into();
+        // Persist ownership before any filesystem work. A missing index
+        // after a crash cannot tell us whether an old worker took a tree.
+        if lock.is_some() {
+            taken.value["tester_owned"] = true.into();
+        }
         h.doc_update(&taken.name, taken.value, taken.revision)
             .await?;
         self.check_open(h.as_ref(), r, cancel).await?;
@@ -827,9 +832,11 @@ impl Worker {
             if r["freed"] != true
                 && let Some(t) = task(r)
             {
-                let lane = self.lane.clone();
-                let run = id.to_owned();
-                tokio::task::spawn_blocking(move || lane.free(&t, &run)).await??;
+                if r["tester_owned"] != true {
+                    let lane = self.lane.clone();
+                    let run = id.to_owned();
+                    tokio::task::spawn_blocking(move || lane.free_legacy(&t, &run)).await??;
+                }
                 publish::mark(h, id, "freed").await?;
             }
         }
@@ -994,7 +1001,7 @@ impl Worker {
                     }
                 }
                 // Fence every launch before publishing closure. Do not wait
-                // for any tree, child or release while holding intake.
+                // for any child or release while holding intake.
                 let hooks: Vec<_> = {
                     let active = self.active.lock().unwrap();
                     ids.iter()
@@ -1010,8 +1017,12 @@ impl Worker {
                     Ok(_) | Err(HubError::Conflict { .. }) => {}
                     Err(e) => return Err(e.into()),
                 }
+                let mut legacy = Vec::new();
                 for id in &ids {
                     let d = self.end(h, id).await?;
+                    if d.value["taking"] == true && d.value["tester_owned"] != true {
+                        legacy.push(id.clone());
+                    }
                     if d.value["taking"] == true
                         && d.value["freed"] != true
                         && d.value["published"] != true
@@ -1022,13 +1033,16 @@ impl Worker {
                 if !ids.is_empty() {
                     ensure!(!self.lane.launcher.fenced(), "cap recovery required");
                     let lane = self.lane.clone();
-                    if tokio::task::spawn_blocking(move || lane.remove(&t)).await?? {
-                        for id in ids {
-                            let mut d = get(h, &id).await?;
-                            d.value["gone"] = true.into();
-                            d.value["kept"] = false.into();
-                            h.doc_update(&d.name, d.value, d.revision).await?;
-                        }
+                    let ids = tokio::task::spawn_blocking(move || {
+                        lane.remove(&t, &ids, &legacy)?;
+                        Ok::<_, anyhow::Error>(ids)
+                    })
+                    .await??;
+                    for id in ids {
+                        let mut d = get(h, &id).await?;
+                        d.value["gone"] = true.into();
+                        d.value["kept"] = false.into();
+                        h.doc_update(&d.name, d.value, d.revision).await?;
                     }
                 }
             }
@@ -1255,7 +1269,10 @@ mod tests {
         let p = Player::new(&examples.roots()).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
-        let cfg=serde_json::from_value(json!({"host":"test-a","root":root.path(),"tree":std::path::Path::new("tests/support/tree").canonicalize().unwrap(),"contracts":"unused"})).unwrap();
+        let cfg = serde_json::from_value(
+            json!({"host":"test-a","root":root.path(),"contracts":"unused"}),
+        )
+        .unwrap();
         let worker = Worker::new(Lane::new(cfg).unwrap());
         let mut signal = Vec::new();
         let mut done = Vec::new();

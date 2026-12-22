@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 fn example(id: &str, name: &str) -> Value {
-    let owner = if id.starts_with("evt.") {
+    let owner = if id.starts_with("evt.") || id.starts_with("req.") {
         id.split('.').nth(1).unwrap()
     } else if id.starts_with("override.state") {
         "state"
@@ -2879,6 +2879,8 @@ async fn replay_between_retry_and_record_uses_the_kits_attempt_outcome() {
     }
 }
 
+#[path = "support/requests.rs"]
+mod requests;
 mod support;
 
 #[tokio::test]
