@@ -3,7 +3,7 @@
   "env": {
     "HGL_HGRAPH_REPO": "hgraph",
     "HGL_HGRAPH_TAG_FILE": "compiler:HGRAPH_TAG",
-    "HGL_HGRAPH_SCRIPTS_TREE": "ff5803561f0a1b7b485855e93be8fc3de83b41a2",
+    "HGL_HGRAPH_SCRIPTS_TREE": "8fed2dbd499679ccb5f0fb8e595f84351fb3a0a1",
     "CARGO_TERM_COLOR": "never",
     "HGL_NATIVE_CACHE": "$HGL_AI_BUILD_DIR/native-cache"
   },
@@ -19,10 +19,10 @@
     {
       "name": "compiler",
       "repo": "hgl-compiler",
-      "rev": "211357bce665d80d7b0b0fb4560a7f826412990f",
+      "rev": "34a5debc69586ae642300130fd155abd20faef88",
       "cargo": true
     },
-    {"name": "core", "repo": "hgl_core", "rev": "9ca7aee956c5f01b2f82aac419956220b2faf2a6"}
+    {"name": "core", "repo": "hgl_core", "rev": "21892146446e8f4afb234cf0a8dbb897c945d3fa"}
   ],
   "step": [
     {
