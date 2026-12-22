@@ -336,3 +336,161 @@ async fn legacy_release_retry_preserves_the_saved_verdict() {
     assert_eq!(recovered["status"], saved["status"]);
     assert_eq!(recovered["steps"], saved["steps"]);
 }
+
+#[tokio::test]
+async fn legacy_cleanup_retries_lock_contention_but_respects_a_new_owner() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let (run, summary) = running(&p, h.as_ref(), true).await;
+    let id = field(&run, "id").unwrap();
+    let w = worker(root.path());
+    let refuse = |error: &str| {
+        std::fs::write(
+            root.path().join("fail-free.reply"),
+            json!({"code":"in-use","error":error}).to_string(),
+        )
+        .unwrap();
+    };
+    refuse("another command holds the place lock");
+    assert!(w.finish(h.as_ref(), id, &Ok(summary)).await.is_err());
+    let saved = get(h.as_ref(), id).await.unwrap().value;
+    assert_ne!(saved["freed"], true);
+    assert_ne!(saved["published"], true);
+
+    // Another user acquired the checkout after the release, before the
+    // tester could record freed. Losing that update must also be replayable.
+    refuse(r#"{"build":"20261219-085000-4c2a19","kind":"build"} has test-a=demo=12"#);
+    p.hub.cut(&key(id), 0);
+    assert!(w.recover(h.as_ref(), id).await.is_err());
+    refuse("build 20261219-085000-4c2a19 has the tree");
+    worker(root.path()).start(h.clone()).await.unwrap();
+    let recovered = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(recovered["freed"], true);
+    assert_eq!(recovered["published"], true);
+    assert_eq!(recovered["status"], "pass");
+    assert!(!root.path().join("free-succeeded").exists());
+}
+
+fn closure(p: &Player) -> Message {
+    let mut close = p
+        .contracts
+        .examples("evt.coordinator.decision.v2")
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.file.ends_with("assign.json"))
+        .unwrap()
+        .value;
+    close["env"]["about"] = json!({"repo":"demo","issue":12});
+    close["body"]["action"] = "closed".into();
+    Message::decode(
+        &serde_json::to_vec(&close).unwrap(),
+        hgl_ai_kit::Place::new("examples", 1),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn task_cleanup_removes_read_only_output_before_replaying_gone() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let (run, summary) = running(&p, h.as_ref(), false).await;
+    let id = field(&run, "id").unwrap();
+    let w = worker(root.path());
+    let dir = w.lane.take(&run).unwrap();
+    let outside = root.path().join("other");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), []).unwrap();
+    // Go beyond the bounded descriptor stack and exercise its second pass.
+    let packed = dir.join("work/packed").join("level/".repeat(36));
+    fs::create_dir_all(&packed).unwrap();
+    fs::write(packed.join("case"), []).unwrap();
+    symlink(&outside, packed.join("link")).unwrap();
+    for path in [&packed, &outside] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
+    let close = closure(&p);
+    p.hub.cut(&key(id), 0);
+    assert!(w.handle(h.as_ref(), &close).await.is_err());
+    assert!(!dir.exists());
+    assert_ne!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
+    worker(root.path())
+        .handle(h.as_ref(), &close)
+        .await
+        .unwrap();
+    assert_eq!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
+    assert!(outside.join("keep").is_file());
+    assert_eq!(
+        fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_cleanup_reclaims_only_task_runs_before_dropping_indexes() {
+    use std::fs;
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let (run, summary) = running(&p, h.as_ref(), true).await;
+    let id = field(&run, "id").unwrap();
+    let mut w = worker(root.path());
+    let tree = root.path().join("tree");
+    fs::copy("tests/support/tree", &tree).unwrap();
+    Arc::get_mut(&mut w.lane).unwrap().cfg.tree = Some(tree);
+    let primary = root.path().canonicalize().unwrap().join("primary");
+    let legacy = primary.join("runs").join(id);
+    let interrupted = "20261219-085000-4c2a18";
+    let unindexed = primary.join("runs").join(interrupted);
+    let other = primary.join("runs/20261219-085000-4c2a19");
+    let gate = root.path().canonicalize().unwrap().join("gate");
+    let gate_run = gate.join("runs").join(id);
+    for path in [&legacy, &unindexed, &other, &primary.join("src"), &gate_run] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("file"), []).unwrap();
+    }
+    let index = root.path().join("index").join(id);
+    fs::create_dir(index.parent().unwrap()).unwrap();
+    fs::write(&index, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
+    // A legacy worker could die after mkdir but before publishing the index.
+    let mut pending = run.clone();
+    pending["id"] = interrupted.into();
+    h.doc_create(&key(interrupted), pending).await.unwrap();
+    let close = closure(&p);
+    // An unavailable listing cannot authorize discarding the index.
+    assert!(w.handle(h.as_ref(), &close).await.is_err());
+    assert!(index.is_file());
+    assert_ne!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
+    fs::write(root.path().join("listing"), json!([
+        {"host":"test-a","key":"test-a=demo=12=gate","kind":"gate","task":task(&run),"path":gate},
+        {"host":"test-a","key":"test-a=demo=12","kind":"task","task":task(&run),"path":primary}
+    ]).to_string()).unwrap();
+    // A runs link must not redirect deletion into the gate.
+    fs::rename(primary.join("runs"), primary.join("held")).unwrap();
+    std::os::unix::fs::symlink(gate.join("runs"), primary.join("runs")).unwrap();
+    assert!(w.handle(h.as_ref(), &close).await.is_err());
+    assert!(index.is_file());
+    assert!(gate_run.join("file").is_file());
+    fs::remove_file(primary.join("runs")).unwrap();
+    fs::rename(primary.join("held"), primary.join("runs")).unwrap();
+    w.handle(h.as_ref(), &close).await.unwrap();
+    assert!(!legacy.exists());
+    assert!(!unindexed.exists());
+    assert!(!index.exists());
+    assert_eq!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
+    assert!(other.join("file").is_file());
+    assert!(primary.join("src/file").is_file());
+    assert!(gate_run.join("file").is_file());
+}

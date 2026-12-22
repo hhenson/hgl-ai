@@ -135,10 +135,16 @@ log store and from review and gate checkouts. Only the local log index
 records paths. An applied close or landing drains the runs and removes
 the task directory and its index entries. The hub keeps the results.
 
-On upgrade, keep the `tree` executable setting until recovery has freed
-any old run claims. New runs record tester ownership before creating
-files. They need no tree command, even after an interrupted index write.
-Legacy checkout files remain with their tree's owner for removal.
+On upgrade, keep the `tree` executable setting until all tasks with old
+runs have closed or landed. Recovery retries a busy place lock and
+leaves a subsequent owner's claim intact. At closure, the tester uses
+`tree list --local` to locate the old task and removes only its own run
+directories. An unavailable listing or failed cleanup keeps the indexes
+for replay. New runs need no tree command, even after a crash.
+
+Cleanup uses the directory-handle traversal from tree at `89e6beef4`.
+It restores owner permissions on read-only directories and unlinks
+symlinks without following them.
 
 Run `cargo test --locked` for unit and contract tests. With
 `--features integration` the suite also runs the installed command and

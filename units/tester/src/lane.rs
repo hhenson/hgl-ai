@@ -23,11 +23,13 @@ use std::{
     sync::Arc,
 };
 
+mod cleanup;
+
 #[derive(Deserialize)]
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
-    /// Only needed to release claims left by a pre-#2869 worker.
+    /// Only needed to release claims and locate output from pre-#2869 runs.
     pub tree: Option<PathBuf>,
     pub contracts: PathBuf,
     #[serde(default)]
@@ -273,50 +275,113 @@ impl Lane {
         )
         .map_err(anyhow::Error::msg)
     }
-    // An older worker may have died after tree make, before even the
-    // directory index existed. Release only that run's claim.
-    pub fn free_legacy(&self, t: &Value, id: &str) -> Result<()> {
-        let tree = self.cfg.tree.as_ref().context("legacy run needs tree")?;
+    fn legacy_key(&self, t: &Value) -> Result<String> {
         let repo = field(t, "repo")?;
         crate::build::check_repo(repo)?;
         let issue = t["issue"].as_u64().context("missing task")?;
-        let key = format!("{}={repo}={issue}", self.cfg.host);
+        Ok(format!("{}={repo}={issue}", self.cfg.host))
+    }
+
+    fn legacy_tree(&self, args: &[&str], request: Option<&Path>) -> Result<(Option<i32>, Value)> {
+        let tree = self.cfg.tree.as_ref().context("legacy run needs tree")?;
+        let invoke = |prefix: &[&str]| {
+            let mut cmd = Command::new(tree);
+            cmd.args(prefix)
+                .args(args)
+                .arg("--json")
+                .stdin(Stdio::null());
+            if let Some(path) = request {
+                cmd.arg("--request").arg(path);
+            }
+            cmd.output()
+        };
+        // Legacy wrappers take the verb directly. The standalone v3
+        // program requires the unit name and returns usage before dispatch.
+        let mut out = invoke(&[])?;
+        if out.status.code() == Some(hgl_ai_kit::command::EXIT_USAGE) && out.stdout.is_empty() {
+            out = invoke(&["tree"])?;
+        }
+        let v = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
+        Ok((out.status.code(), v))
+    }
+
+    // An older worker may have died after tree make, before even the
+    // directory index existed. Release only that run's claim.
+    pub fn free_legacy(&self, t: &Value, id: &str) -> Result<()> {
+        let key = self.legacy_key(t)?;
         let mut request = tempfile::NamedTempFile::new_in(&self.cfg.root)?;
         serde_json::to_writer(
             &mut request,
             &json!({"key":key,"user":{"kind":"run","run":id}}),
         )?;
-        let out = Command::new(tree)
-            .args(["free", "--json", "--request"])
-            .arg(request.path())
-            .stdin(Stdio::null())
-            .output()?;
-        let v: Value = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
+        let (exit, v) = self.legacy_tree(&["free"], Some(request.path()))?;
+        // Both the place lock and a conflicting user report in-use.
+        // Only the latter identifies an owner (tree's JSON user and key,
+        // or the human-readable form in the free contract example).
+        let another_owner = exit == Some(1)
+            && v["code"] == "in-use"
+            && v["error"]
+                .as_str()
+                .and_then(|s| s.rsplit_once(" has "))
+                .is_some_and(|(owner, place)| {
+                    !owner.is_empty() && (place == key || place == "the tree")
+                });
         ensure!(
-            out.status.success()
-                || (out.status.code() == Some(1) && v["code"] == "in-use")
+            (exit == Some(0) && v["key"] == key && v["freed"].is_boolean())
+                || another_owner
                 || matches!(v["code"].as_str(), Some("gone" | "not-owner")),
             "could not release task place"
         );
         Ok(())
     }
 
-    pub fn remove(&self, t: &Value, ids: &[String]) -> Result<()> {
-        // Derive the deletion target from the task, never the log index.
-        // This also covers a crash before index publication. Redelivery
-        // can resume after any removal or before the hub's gone updates.
-        if let Err(e) = fs::remove_dir_all(self.task_root(t)?)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.into());
+    fn remove_legacy(&self, t: &Value, legacy: &[String]) -> Result<()> {
+        let key = self.legacy_key(t)?;
+        let (exit, listing) = self.legacy_tree(&["list", "--local"], None)?;
+        ensure!(exit == Some(0), "could not locate legacy run output");
+        let mut rows = listing
+            .as_array()
+            .context("invalid tree listing")?
+            .iter()
+            .filter(|row| row["key"] == key);
+        if let Some(row) = rows.next() {
+            let primary = Path::new(field(row, "path")?);
+            ensure!(
+                rows.next().is_none()
+                    && row["host"] == self.cfg.host
+                    && row["kind"] == "task"
+                    && row["task"] == *t
+                    && primary.is_absolute(),
+                "invalid legacy task tree"
+            );
+            cleanup::legacy(primary, legacy)?;
         }
+        // A missing place normally means another service already removed
+        // it. Refuse to forget evidence still present at an old location.
+        for id in legacy {
+            if let Some(dir) = self.indexed(id)? {
+                ensure!(!dir.try_exists()?, "legacy run output remains");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, t: &Value, ids: &[String], legacy: &[String]) -> Result<()> {
+        // Derive deletion targets from the task and the run records,
+        // never the index. Both layouts can predate index publication.
+        for id in ids.iter().chain(legacy) {
+            check_build_id(id)?;
+        }
+        if !legacy.is_empty() {
+            self.remove_legacy(t, legacy)?;
+        }
+        cleanup::task(&self.task_root(t)?)?;
         let index = self.cfg.root.join("index");
         if !index.try_exists()? {
             return Ok(());
         }
         ensure!(index.symlink_metadata()?.is_dir(), "invalid run index");
         for id in ids {
-            check_build_id(id)?;
             if let Err(e) = fs::remove_file(index.join(id))
                 && e.kind() != std::io::ErrorKind::NotFound
             {
@@ -525,7 +590,7 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
     for _ in 0..2 {
-        lane.remove(&task, &ids).unwrap();
+        lane.remove(&task, &ids, &[]).unwrap();
         assert!(!dir.exists() && !second.exists());
         assert!(other.exists());
         assert!(index.join(other.file_name().unwrap()).is_file());

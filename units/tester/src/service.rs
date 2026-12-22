@@ -1017,8 +1017,12 @@ impl Worker {
                     Ok(_) | Err(HubError::Conflict { .. }) => {}
                     Err(e) => return Err(e.into()),
                 }
+                let mut legacy = Vec::new();
                 for id in &ids {
                     let d = self.end(h, id).await?;
+                    if d.value["taking"] == true && d.value["tester_owned"] != true {
+                        legacy.push(id.clone());
+                    }
                     if d.value["taking"] == true
                         && d.value["freed"] != true
                         && d.value["published"] != true
@@ -1030,7 +1034,7 @@ impl Worker {
                     ensure!(!self.lane.launcher.fenced(), "cap recovery required");
                     let lane = self.lane.clone();
                     let ids = tokio::task::spawn_blocking(move || {
-                        lane.remove(&t, &ids)?;
+                        lane.remove(&t, &ids, &legacy)?;
                         Ok::<_, anyhow::Error>(ids)
                     })
                     .await??;
