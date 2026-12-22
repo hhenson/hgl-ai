@@ -1,6 +1,7 @@
 //! A bridge serves the control seats assigned to one host and the workers bound
 //! to it. The host loop owns admission, binding and drain decisions. Only the
 //! roles and adaptor commands run concurrently.
+mod accounts;
 mod activity;
 mod bindings;
 mod bound;
@@ -387,6 +388,7 @@ pub struct Bridge {
     turns: Turns,
     drain: service::Drain,
     shown: tuning::Shown,
+    accounts: accounts::Accounts,
 }
 
 impl Bridge {
@@ -455,6 +457,12 @@ impl Bridge {
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
                         self.retune();
+                        self.accounts.set(
+                            &self.bus,
+                            &self.opts,
+                            &self.state.tuning,
+                            &self.state.rules,
+                        );
                         for seat in self.seats.values_mut() {
                             seat.activity.serving(clock.now());
                             seat.refresh(&self.bus).await?;
@@ -474,6 +482,7 @@ impl Bridge {
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
+                        self.accounts.turn_ended(&self.account_of(&name));
                         if self.bound.contains_key(&name) {
                             self.finish_bound(&name, out).await;
                         } else {
@@ -537,6 +546,16 @@ impl Bridge {
 }
 
 impl Bridge {
+    /// The login of the turn that a seat here ran last.
+    fn account_of(&self, name: &str) -> Value {
+        let bound = self
+            .bound
+            .get(name)
+            .and_then(|b| bindings::in_force(&b.seen));
+        let binding = bound.or_else(|| self.seats.get(name).map(|s| &s.cfg.binding));
+        binding.map_or(Value::Null, |b| b["account"].clone())
+    }
+
     /// A bind whose outcome is unknown is decided again from the document. At
     /// its deadline it is answered by what the document shows.
     async fn retry_binds(&mut self) {

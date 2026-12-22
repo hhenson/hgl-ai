@@ -98,7 +98,7 @@ fn credential(opts: &Options) -> Result<(String, PathBuf)> {
 /// The programs that this host's turns and sessions need.
 pub(super) struct Programs {
     roles: PathBuf,
-    /// By runtime, for each that a login here is of.
+    /// By runtime, for each that a login of this user is of.
     adaptors: BTreeMap<String, PathBuf>,
 }
 
@@ -108,7 +108,13 @@ impl Programs {
             let set = opts.adaptors.get(runtime).cloned();
             set.unwrap_or_else(|| format!("seat-{runtime}").into())
         };
-        let runtimes = opts.logins.values().map(|login| &login.runtime);
+        // Another user's adaptor is found in that user's own files.
+        let own = accounts::own_user();
+        let here = opts
+            .logins
+            .values()
+            .filter(|login| Some(&login.user) == own.as_ref());
+        let runtimes = here.map(|login| &login.runtime);
         Self {
             roles: opts.roles.clone(),
             adaptors: runtimes.map(|r| (r.clone(), adaptor(r))).collect(),
@@ -132,7 +138,7 @@ impl Programs {
             .map(|program| program.display().to_string())
             .collect();
         if missing.is_empty() {
-            Check::ok("programs", "roles and the adaptor of each login")
+            Check::ok("programs", "roles and the adaptor of each own login")
         } else {
             Check::warn(
                 "programs",
@@ -189,8 +195,12 @@ mod tests {
             "[bridge.hub]\nurl = 'nats://127.0.0.1:1'\ncredential = '{}/key'\n",
             dir.path().display()
         );
-        let login = "[bridge.logins.main]\nuser = 'hgl'\nruntime = 'none-such'\n\
-                     login_dir = true\n[install]\nbase = 'x'\n[seat-codex]\nhost = 'one'\n";
+        let own = accounts::own_user().unwrap();
+        let login = format!(
+            "[bridge.logins.main]\nuser = '{own}'\nruntime = 'none-such'\nlogin_dir = true\n\
+             [bridge.logins.far]\nuser = '{own}-2'\nruntime = 'no-such'\nlogin_dir = true\n\
+             [install]\nbase = 'x'\n[seat-codex]\nhost = 'one'\n"
+        );
         let all = format!("{hub}{login}");
         let lines = health(dir.path(), &all);
         assert!(lines[1].starts_with("FAIL credential"), "{lines:?}");
@@ -202,7 +212,7 @@ mod tests {
         assert!(lines[0].contains("host one"), "{lines:?}");
         assert!(lines[..3].iter().all(|l| l.starts_with("ok")), "{lines:?}");
         assert!(
-            lines[3].starts_with("warn") && lines[3].contains("seat-none-such"),
+            lines[3].starts_with("warn") && lines[3].contains("missing seat-none-such;"),
             "{lines:?}"
         );
         let adaptor = dir.path().join("adaptor");

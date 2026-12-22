@@ -12,6 +12,7 @@ struct Inbox {
     bus: Bus,
     shown: tuning::Shown,
     programs: program::Programs,
+    accounts: accounts::Shown,
 }
 
 impl Drop for Inbox {
@@ -28,7 +29,9 @@ impl Unit for Inbox {
         } else {
             Check::ok("seats", "watching rules")
         };
-        vec![seats, self.shown.check(), self.programs.check()]
+        let mut checks = vec![seats, self.shown.check(), self.programs.check()];
+        checks.extend(self.accounts.checks());
+        checks
     }
 
     /// A bind is for the bridge of the host that it names.
@@ -159,6 +162,10 @@ pub(super) async fn start(
     let shown = tuning::Shown::default();
     shown.set(opts.tuning, None);
     let programs = program::Programs::of(&opts);
+    // Before the rules are read: they may name only a login that is reported.
+    let mut reports = accounts::Accounts::default();
+    reports.set(&bus, &opts, &opts.tuning, &Value::Null);
+    let accounts = reports.shown();
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
@@ -172,6 +179,7 @@ pub(super) async fn start(
         turns: Turns::new(),
         drain,
         shown: shown.clone(),
+        accounts: reports,
     };
     let replay_bus = bus.clone();
     let (ends, ended) = oneshot::channel();
@@ -194,6 +202,7 @@ pub(super) async fn start(
             bus,
             shown,
             programs,
+            accounts,
         })
         .await?;
     Ok((running, ended))
@@ -645,6 +654,7 @@ mod tests {
             .unwrap();
         let mut bridge = Bridge {
             shown: Default::default(),
+            accounts: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts: opts.clone(),
             boot: utc_stamp(bus.hub.clock().now()),
@@ -831,6 +841,7 @@ mod tests {
         };
         let mut bridge = Bridge {
             shown: Default::default(),
+            accounts: Default::default(),
             drain: Drain::load(&bus, host).await.unwrap(),
             opts,
             boot: utc_stamp(bus.hub.clock().now()),
@@ -1079,6 +1090,7 @@ mod tests {
         };
         let mut bridge = Bridge {
             shown: Default::default(),
+            accounts: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts,
             bus,

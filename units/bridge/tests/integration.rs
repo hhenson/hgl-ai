@@ -45,10 +45,21 @@ else
 fi
 "#;
 
-/// Found by its name on the program's PATH, as install lays it out.
+/// Found by its name on the program's PATH, as install lays it out. It is
+/// signed out once the file `signed-out` is there.
 const ADAPTOR: &str = r#"#!/usr/bin/env bash
-echo "$1" >> "DIR/adaptor"
-echo '{"forgotten":true}'
+case "$1" in
+describe) echo '{"runtime":"codex","version":"1.0","login_dir":{"available":true,"how":"env","name":"CODEX_HOME"},"proven":[]}' ;;
+usage)
+  if [ -f "DIR/signed-out" ]; then
+    echo '{"error":"private words","code":"not-signed-in"}'
+    exit 1
+  fi
+  echo '{"runtime":"codex","account":"7a3c9e1b2d44","host":"HOST","login":"'"$3"'","observed_at":"20261218T160000Z","collected_at":"20261218T160004Z","source_age_s":4,"buckets":[{"scope":"all","window":"5h","used_pct":12.5}]}' ;;
+*)
+  echo "$1" >> "DIR/adaptor"
+  echo '{"forgotten":true}' ;;
+esac
 "#;
 
 /// The pack's program, one level above this test, else the one that Cargo
@@ -123,7 +134,7 @@ impl Rig {
         fs::create_dir(dir.path().join("bin")).unwrap();
         for (name, text) in [("roles", ROLES), ("seat-codex", ADAPTOR)] {
             let file = dir.path().join("bin").join(name);
-            fs::write(&file, text.replace("DIR", &at)).unwrap();
+            fs::write(&file, text.replace("DIR", &at).replace("HOST", HOST)).unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(dir.path().join("key"), live.credential(&bridge).render()).unwrap();
@@ -131,10 +142,11 @@ impl Rig {
         let file = format!(
             "[bridge]\nhost = '{HOST}'\nroles = '{at}/bin/roles'\ndata_dir = '{at}/bridge'\n\
              contracts = '{}'\n[bridge.hub]\nurl = '{}'\ncredential = '{at}/key'\n\
-             [bridge.logins.login]\nuser = 'user'\nruntime = 'codex'\nlogin_dir = true\n\
+             [bridge.logins.login]\nuser = '{}'\nruntime = 'codex'\nlogin_dir = true\n\
              [install]\nbase = '{at}'\n[seat-codex]\nhost = '{HOST}'\n",
             contracts.display(),
-            live.url()
+            live.url(),
+            user()
         );
         fs::write(dir.path().join("host.toml"), file).unwrap();
         let (coordinator, operator) = (connect("coordinator").await, connect("operator").await);
@@ -193,6 +205,13 @@ impl Rig {
     }
 }
 
+/// The user of this test, whose own login the bridge reads without install's
+/// helper.
+fn user() -> String {
+    let out = Command::new("id").arg("-un").output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
 fn worker() -> Seat {
     Seat::Worker {
         role: "impl".into(),
@@ -219,15 +238,27 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     let mut ups = rig.events("ups", "evt.bridge.up").await;
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
     let mut seats = rig.events("seats", "evt.bridge.seat").await;
+    let mut accounts = rig.events("accounts", "evt.bridge.account").await;
     let running = Program::start(&rig);
     let up = next(&mut ups, |_| true).await;
     assert_eq!(up.env.sender, format!("bridge.{HOST}"));
     assert_eq!(up.body["host"], HOST);
 
+    // The login is reported though no rule asked for it.
+    let account = next(&mut accounts, |_| true).await;
+    let expected = json!({"login":"login","user":user(),"host":HOST,"runtime":"codex",
+        "signed_in":true,"account":"7a3c9e1b2d44","observed_at":"20261218T160000Z",
+        "collected_at":"20261218T160004Z","source_age_s":4,
+        "buckets":[{"scope":"all","window":"5h","used_pct":12.5}],
+        "adaptor":{"runtime":"codex","version":"1.0","proven":[],
+            "login_dir":{"available":true,"how":"env","name":"CODEX_HOME"}}});
+    assert_eq!(account.body, expected);
+    assert_eq!(account.env.sender, format!("bridge.{HOST}"));
+
     let health = rig.ask(&rig.operator, "req.bridge.health", json!({})).await;
     assert_eq!(health["value"]["id"], up.body["id"], "{health}");
     let checks = health["value"]["checks"].as_array().unwrap();
-    for name in ["seats", "settings", "programs"] {
+    for name in ["seats", "settings", "programs", "login login"] {
         let check = checks.iter().find(|c| c["name"] == name);
         assert_eq!(check.unwrap()["level"], "ok", "{health}");
     }
@@ -252,7 +283,10 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
 
     // A stop is clean, and the next start goes on from the saved session.
     assert!(running.stop().success());
+    fs::write(rig.dir.path().join("signed-out"), "").unwrap();
     let running = Program::start(&rig);
+    let out = next(&mut accounts, |b| b["signed_in"] == false).await;
+    assert!(out.body.get("account").is_none(), "{}", out.body);
     let again = next(&mut ups, |_| true).await;
     assert_ne!(again.body["id"], up.body["id"]);
     rig.note("second", "note.assign").await;
