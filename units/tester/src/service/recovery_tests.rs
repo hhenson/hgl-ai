@@ -144,11 +144,8 @@ async fn check_ended(p: &Player, h: &dyn Hub, id: &str, root: &Path) {
         r["tester_owned"] != true
     );
     let messages: Vec<_> = p.hub.stored().iter().map(|m| m.decode().unwrap()).collect();
-    assert_eq!(messages.len(), 2, "{messages:?}");
-    assert_eq!(messages[0].env.kind, "evt.tester.run");
-    assert_eq!(messages[0].body["event"], "ended");
-    assert_eq!(messages[0].body["passed"], false);
-    assert_eq!(messages[1].env.kind, "evt.tester.not_run");
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].env.kind, "evt.tester.not_run");
 }
 
 #[tokio::test]
@@ -317,6 +314,25 @@ async fn restart_releases_claim_when_owner_died_publishing_index() {
         if legacy {
             std::fs::write(&index, []).unwrap();
         }
+        worker(root.path()).start(h.clone()).await.unwrap();
+        check_ended(&p, h.as_ref(), id, root.path()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_started_run_that_did_not_run_ends_once_across_recovery() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let (run, _) = running(&p, h.as_ref(), false).await;
+    let id = field(&run, "id").unwrap();
+    let w = worker(root.path());
+    p.hub.cut("evt.tester.not_run", 0);
+    let ended = Err(anyhow::anyhow!("ended"));
+    assert!(w.finish(h.as_ref(), id, &ended).await.is_err());
+    assert!(p.hub.stored().is_empty());
+    for _ in 0..2 {
         worker(root.path()).start(h.clone()).await.unwrap();
         check_ended(&p, h.as_ref(), id, root.path()).await;
     }

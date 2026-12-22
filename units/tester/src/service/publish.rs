@@ -122,7 +122,8 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         body.as_object_mut().unwrap().remove("replaces");
     }
     let about = change(r);
-    if (r["sent_start"] == true || judged(r)) && r["sent_end"] != true {
+    // A run that did not run ends in evt.tester.not_run alone.
+    if judged(r) && r["sent_end"] != true {
         let mut ended = run(r, "ended");
         ended["counts"] = json!({
             "passed":r["tests"]["passed"].as_u64().unwrap_or(0),
