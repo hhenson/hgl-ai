@@ -456,6 +456,45 @@ fn a_member_is_judged_where_its_files_are_on_the_base() {
     );
 }
 
+/// A builder's sandbox does not let a step write into the checkout's object store, and the
+/// replayed merges are objects that the checkout does not have.
+#[cfg(unix)]
+#[test]
+fn a_batch_is_read_where_the_object_store_is_read_only() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    fn set_dirs(dir: &Path, mode: u32) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                set_dirs(&entry.path(), mode);
+            }
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    let repo = repo();
+    repo.pull_request(11, "main", &[("contracts/README.md", "b\n")]);
+    repo.pull_request(12, "pr-11", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    // Main moves, so each member merged onto it is a new tree, and the second's base there
+    // a new commit.
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("README.md", "moved\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "--detach", "main"]);
+    repo.git(&["merge", "-q", "-m", "Build merge of a onto b", "change"]);
+    let objects = repo.root().join(".git/objects");
+    set_dirs(&objects, 0o555);
+    let probe = fs::write(objects.join("probe"), "");
+    let out = repo.check("change", &["--base", "main"]);
+    set_dirs(&objects, 0o755);
+    assert!(probe.is_err(), "the object store is writable; not as root");
+    assert_output(out, 0, &["change: pass"]);
+}
+
 /// A later member's merge attribute does not make a conflict of an earlier merge.
 #[test]
 fn a_merge_is_replayed_with_the_attributes_that_it_was_made_with() {

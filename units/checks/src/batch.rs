@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     diff::{self, Diff},
-    source::{git, git_output, nul_fields},
+    source::{Replay, nul_fields},
 };
 
 /// One member: its pull request, its head and the change that it makes alone.
@@ -68,7 +68,7 @@ struct Commit {
 }
 
 /// The commits from `tip` back along the first parents to those that `base` holds.
-fn commits(root: &Path, tip: &str, base: &str) -> Result<Vec<Commit>> {
+fn commits(repo: &Replay, tip: &str, base: &str) -> Result<Vec<Commit>> {
     let without = format!("^{base}");
     let args = [
         "rev-list",
@@ -79,7 +79,7 @@ fn commits(root: &Path, tip: &str, base: &str) -> Result<Vec<Commit>> {
         &without,
         "--",
     ];
-    git(root, &args)?
+    repo.git(&args)?
         .lines()
         .map(|line| {
             let mut fields = line.splitn(3, '\0');
@@ -93,8 +93,8 @@ fn commits(root: &Path, tip: &str, base: &str) -> Result<Vec<Commit>> {
         .collect()
 }
 
-fn is_ancestor(root: &Path, commit: &str, of: &str) -> Result<bool> {
-    let out = git_output(root, &["merge-base", "--is-ancestor", commit, of])?;
+fn is_ancestor(repo: &Replay, commit: &str, of: &str) -> Result<bool> {
+    let out = repo.output(&["merge-base", "--is-ancestor", commit, of])?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -108,7 +108,7 @@ fn is_ancestor(root: &Path, commit: &str, of: &str) -> Result<bool> {
 /// The tree of git's own merge of two commits, or `None` where they conflict. It goes by the
 /// attributes of the first, as the batch tool makes it: a merge attribute in the checkout
 /// says nothing about an earlier merge.
-fn merge(root: &Path, ours: &str, theirs: &str) -> Result<Option<String>> {
+fn merge(repo: &Replay, ours: &str, theirs: &str) -> Result<Option<String>> {
     let attributes = format!("--attr-source={ours}");
     let args = [
         &attributes,
@@ -118,7 +118,7 @@ fn merge(root: &Path, ours: &str, theirs: &str) -> Result<Option<String>> {
         ours,
         theirs,
     ];
-    let out = git_output(root, &args)?;
+    let out = repo.output(&args)?;
     match out.status.code() {
         Some(0) => Ok(Some(str::from_utf8(&out.stdout)?.trim().to_owned())),
         Some(1) => Ok(None),
@@ -132,17 +132,17 @@ fn merge(root: &Path, ours: &str, theirs: &str) -> Result<Option<String>> {
 
 /// A commit that holds `onto` and each of `heads`: the last of them where it holds the
 /// others already, else git's merges, on no branch. `None` where they conflict.
-fn join(root: &Path, onto: &str, heads: &[&str]) -> Result<Option<String>> {
+fn join(repo: &Replay, onto: &str, heads: &[&str]) -> Result<Option<String>> {
     let mut tip = onto.to_owned();
     for head in heads {
-        if is_ancestor(root, head, &tip)? {
+        if is_ancestor(repo, head, &tip)? {
             continue;
         }
-        if is_ancestor(root, &tip, head)? {
+        if is_ancestor(repo, &tip, head)? {
             tip = (*head).to_owned();
             continue;
         }
-        let Some(tree) = merge(root, &tip, head)? else {
+        let Some(tree) = merge(repo, &tip, head)? else {
             return Ok(None);
         };
         let args = [
@@ -159,7 +159,7 @@ fn join(root: &Path, onto: &str, heads: &[&str]) -> Result<Option<String>> {
             "-m",
             "checks: members before",
         ];
-        tip = git(root, &args)?.trim().to_owned();
+        tip = repo.git(&args)?.trim().to_owned();
     }
     Ok(Some(tip))
 }
@@ -167,7 +167,7 @@ fn join(root: &Path, onto: &str, heads: &[&str]) -> Result<Option<String>> {
 /// A member by its head, after the heads merged `before` it. Only an earlier head that
 /// this one holds whole is a base of it. `None` where it does not merge cleanly.
 fn member(
-    root: &Path,
+    repo: &Replay,
     base: &str,
     before: &[(u64, String)],
     pr: u64,
@@ -175,25 +175,25 @@ fn member(
 ) -> Result<Option<Member>> {
     let mut stack = Vec::new();
     for (_, earlier) in before {
-        if is_ancestor(root, earlier, head)? {
+        if is_ancestor(repo, earlier, head)? {
             stack.push(earlier.as_str());
         }
     }
-    let left = git(root, &["merge-base", base, head])?;
-    let Some(reviewed) = join(root, left.trim(), &stack)? else {
+    let left = repo.git(&["merge-base", base, head])?;
+    let Some(reviewed) = join(repo, left.trim(), &stack)? else {
         return Ok(None);
     };
-    let Some(onto) = join(root, base, &stack)? else {
+    let Some(onto) = join(repo, base, &stack)? else {
         return Ok(None);
     };
-    let Some(tree) = merge(root, &onto, head)? else {
+    let Some(tree) = merge(repo, &onto, head)? else {
         return Ok(None);
     };
     Ok(Some(Member {
         pr,
         head: head.to_owned(),
-        own: diff::commits(root, &reviewed, head)?,
-        landed: diff::commits(root, &onto, &tree)?,
+        own: diff::commits(repo, &reviewed, head)?,
+        landed: diff::commits(repo, &onto, &tree)?,
     }))
 }
 
@@ -203,7 +203,8 @@ fn unclean(name: &str) -> Batch {
 
 /// Whether the change from `base` to the checkout is a batch, and its members in order.
 pub fn read(root: &Path, base: &str) -> Result<Batch> {
-    let mut chain = commits(root, "HEAD", base)?;
+    let repo = &Replay::new(root)?;
+    let mut chain = commits(repo, "HEAD", base)?;
     // Each merge to prove, with the name of what it merges: a gate build's own merge of the
     // change onto the base is one, over the batch's tip.
     let mut merges = Vec::new();
@@ -212,7 +213,7 @@ pub fn read(root: &Path, base: &str) -> Result<Batch> {
         && let [ours, theirs] = tip.parents.as_slice()
         && ours == base
     {
-        let below = commits(root, theirs, base)?;
+        let below = commits(repo, theirs, base)?;
         let tip = std::mem::replace(&mut chain, below).remove(0);
         merges.push(("the batch".to_owned(), tip));
     }
@@ -243,18 +244,18 @@ pub fn read(root: &Path, base: &str) -> Result<Batch> {
         heads.push((pr, head.clone()));
         merges.push((format!("member #{pr}"), commit));
     }
-    let dirty = git(root, &["diff", "--name-only", "-z", "HEAD", "--"])?;
+    let dirty = repo.git(&["diff", "--name-only", "-z", "HEAD", "--"])?;
     if let Some(path) = nul_fields(&dirty).next() {
         return Ok(Batch::Unproven(format!(
             "the checkout changes {path}, which is in no commit"
         )));
     }
     for (name, commit) in &merges {
-        let Some(tree) = merge(root, &commit.parents[0], &commit.parents[1])? else {
+        let Some(tree) = merge(repo, &commit.parents[0], &commit.parents[1])? else {
             return Ok(unclean(name));
         };
         let args = ["diff", "--name-only", "--no-renames", "-z"];
-        let edited = git(root, &[&args[..], &[&tree, &commit.id, "--"]].concat())?;
+        let edited = repo.git(&[&args[..], &[&tree, &commit.id, "--"]].concat())?;
         if let Some(path) = nul_fields(&edited).next() {
             return Ok(Batch::Unproven(format!(
                 "the merge of {name} changes {path} by itself, in no member's diff"
@@ -264,7 +265,7 @@ pub fn read(root: &Path, base: &str) -> Result<Batch> {
     heads.reverse();
     let mut members = Vec::new();
     for (i, (pr, head)) in heads.iter().enumerate() {
-        match member(root, base, &heads[..i], *pr, head)? {
+        match member(repo, base, &heads[..i], *pr, head)? {
             Some(member) => members.push(member),
             None => return Ok(unclean(&format!("member #{pr}"))),
         }

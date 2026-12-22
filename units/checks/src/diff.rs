@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-use crate::source::{Source, git, git_output, nul_fields};
+use crate::source::{Replay, Source, git, git_output, nul_fields};
 
 /// The merge base of `HEAD` and `reference`, or of `origin/main` and then `main`; and the
 /// reference that gave it.
@@ -72,20 +72,17 @@ pub fn renames(root: &Path, commit: &str) -> Result<Diff> {
     parse_name_status(&output)
 }
 
-/// One commit or tree against another, with git's renames.
-pub fn commits(root: &Path, from: &str, to: &str) -> Result<Diff> {
-    let output = git(
-        root,
-        &[
-            "diff",
-            "--find-renames",
-            "--name-status",
-            "-z",
-            from,
-            to,
-            "--",
-        ],
-    )?;
+/// One commit or tree against another, with git's renames. A replay may have written either.
+pub fn commits(repo: &Replay, from: &str, to: &str) -> Result<Diff> {
+    let output = repo.git(&[
+        "diff",
+        "--find-renames",
+        "--name-status",
+        "-z",
+        from,
+        to,
+        "--",
+    ])?;
     parse_name_status(&output)
 }
 
