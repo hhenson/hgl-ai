@@ -40,7 +40,8 @@ One loop for each repository of the landing settings, beside the kit's service:
 `evt.lander.refused` ends an ask, once for each request. The refusal is saved
 before it is stated. After an interruption that same refusal is stated, even
 if its reason has gone, and the ask cannot land. What can still change
-(a missing review, a freeze, an open question) is a status and the ask waits.
+(a missing review, a freeze, a hold label, an open question) is a status and the
+ask waits.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
@@ -77,6 +78,12 @@ document shows its removal by the owner of the pull request's repository.
   the owner's removal, which can be older than the sighting. Where the memory
   is not whole, any label may have been seen: only a removal by the owner with
   at least the id `seen.from` clears one, and none does without that id.
+- A pull request with a label of `hold_labels`, in whatever case, does not land:
+  line 7 `fails` and names the label. The ask waits, asks for no gate, and goes on
+  once the label is off. Both checks of an attempt read the labels from this
+  document, and its revision is the last read before the push. `owner_question_labels`
+  does not change this. Unknown labels leave line 7 `missing`. As in v2, the labels
+  of the task do not count here.
 - Every closing issue counts for `risk-high` and for owner questions, in any
   repository. The task alone gives the `risk:` label and a named tier, and
   the class and risk for the review rules. The pull request is never its own
@@ -122,6 +129,7 @@ refused until #2962.
 | `landing` | | path of the landing file, read again at each use |
 | `full_name` | | `OWNER/{repo}`: the full name on the forge, which the risk evidence must match |
 | `forge`, `mirror` | | URL with `{repo}`; `credential`: a 0600 file with the Authorization value |
+| `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
 | `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
@@ -135,7 +143,7 @@ refused until #2962.
 | `figures.page_bytes` | 131072 | size of an evidence page, up to the hub's limit for a document |
 
 A change acts on the running service. A bad value keeps the last good one. The
-health check `settings` shows the figures in force and the length of each held
+health check `settings` shows the figures and hold labels in force and the length of each held
 lease. `hub` needs a restart.
 
 ## Operator commands

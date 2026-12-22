@@ -13,7 +13,7 @@ use crate::{
     review_judge::{Judgement, judge},
     review_policy::PolicyDoc,
     risk,
-    standing::{Broken, Standing, Status, ends, on},
+    standing::{Broken, Standing, Status, ends, fails, on},
 };
 use anyhow::{Context, Result, ensure};
 use futures::future::LocalBoxFuture;
@@ -70,6 +70,8 @@ pub struct Gate<'a> {
     pub issues: &'a risk::Issues,
     /// How long the forge has to read the risk again.
     pub risk_wait: chrono::Duration,
+    /// The labels that keep a pull request from landing.
+    pub hold_labels: &'a [String],
     pub unit: &'a str,
     pub work: &'a BTreeMap<String, Work>,
     pub revoked: &'a dyn Fn(&str, u64) -> bool,
@@ -112,6 +114,22 @@ fn require_unfrozen(rules: &PolicyDoc, repo: &str, now: hgl_ai_kit::Time) -> Res
         rules.revision()
     );
     Ok(())
+}
+
+/// v2's `holds_status`, by the labels of the document that gives the tier. Its
+/// revision is read again last before the push, so a label put on until then
+/// stops it.
+fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
+    let held = pr.iter().filter(|label| {
+        let label = label.trim();
+        holds.iter().any(|h| h.trim().eq_ignore_ascii_case(label))
+    });
+    let held: Vec<_> = held.map(String::as_str).collect();
+    if held.is_empty() {
+        return Ok(());
+    }
+    let why = format!("held by the pull request's label {}", held.join(", "));
+    Err(fails(7, why))
 }
 
 impl Decision {
@@ -377,6 +395,9 @@ impl Gate<'_> {
         };
         let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
         let risk = st.take(1, risk);
+        if let Some((_, labels)) = &risk {
+            st.take(7, require_unheld(&labels.pr.current, self.hold_labels));
+        }
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
         let facts = self
             .facts(remote, target, names, &originals, after, &file)
@@ -452,6 +473,10 @@ impl Gate<'_> {
             subjects.extend(labels.subjects.iter().cloned());
         }
         let questions = st.take(7, require_clear_questions(hub, &subjects).await);
+        if risk.is_none() {
+            let unread = anyhow::anyhow!("the labels of the pull request are unknown");
+            st.take::<()>(7, Err(unread));
+        }
         let merge = async {
             ensure!(
                 remote.verify_target(target, mark).await? == staged.merge,
