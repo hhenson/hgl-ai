@@ -49,7 +49,7 @@ pub(crate) fn ask(
     limits: Limits,
     args: &[&str],
 ) -> Result<Output> {
-    let seconds = limits.adaptor_seconds.get();
+    let seconds = limits.adaptor_seconds;
     let out = system.run(
         &cmd.clone()
             .args(args.iter().copied())
@@ -273,9 +273,7 @@ mod tests {
         }
         let adaptor = Cmd::new("seat-x");
         let args = ["usage", "--account", "one", "--json"];
-        let set = Limits {
-            adaptor_seconds: 7.try_into().unwrap(),
-        };
+        let set = Limits { adaptor_seconds: 7 };
         for (limits, seconds) in [(Limits::default(), 300), (set, 7)] {
             let answered = Record(RefCell::default(), Output::success("{}"));
             assert_eq!(

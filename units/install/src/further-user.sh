@@ -46,17 +46,24 @@ done
 bridge=$(id -u @BRIDGE@)
 # An interrupted run leaves the new directory empty with mode 700, before
 # or after its chown. Finish only that one.
+group_of() { stat -c %G "$1" 2>/dev/null || stat -f %Sg "$1"; }
 unfinished() {
-    [ -d "$1" ] && [ ! -L "$1" ] && [ -z "$(ls -A "$1")" ] || return 1
-    case "$(owner_mode "$1")" in "0 700" | "$bridge 700") ;; *) return 1 ;; esac
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    # The word shows that the listing ended and keeps any newline before it.
+    found=$(ls -A "$1" && echo end) && [ "$found" = end ] || return 1
+    case "$(owner_mode "$1")" in
+    "0 700") ;;
+    "$bridge 700") [ "$(group_of "$1")" = hgl-v3-places ] ;;
+    *) return 1 ;;
+    esac
 }
 if [ ! -e "$places" ]; then mkdir -m 700 "$places"; fi
 if unfinished "$places"; then
     chown @BRIDGE@:hgl-v3-places "$places"
     chmod @REGISTRY_MODE@ "$places"
 fi
-group=$(stat -c %G "$places" 2>/dev/null || stat -f %Sg "$places")
-if [ ! -d "$places" ] || [ -L "$places" ] || [ "$group" != hgl-v3-places ] ||
+if [ ! -d "$places" ] || [ -L "$places" ] ||
+    [ "$(group_of "$places")" != hgl-v3-places ] ||
     [ "$(owner_mode "$places")" != "$bridge @REGISTRY_MODE@" ]; then
     echo "unsafe task places: $places" >&2
     exit 1

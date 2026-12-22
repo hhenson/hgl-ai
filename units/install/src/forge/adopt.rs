@@ -1,7 +1,7 @@
 //! Read-only checks from v2 forge/adopt.rs, render.rs and config/forge_install.rs.
 //! Check a frozen pair of reviewed files. Never resolve a path from either.
 
-use super::{ini::Ini, service::Sandbox};
+use super::{ini::Ini, service::Sandbox, storage};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -230,19 +230,31 @@ fn blocked(ini: &Ini, s: &ForgeServer, sandbox: &Sandbox) -> Vec<String> {
     for (section, key, used) in secrets(ini) {
         if used
             && let Some(path) = ini.secret_file(section, key)
-            && !path.is_ok_and(|path| sandbox.file_readable(&path))
+            && !path.is_ok_and(|path| sandbox.file_readable(path))
         {
             out.push(format!("[{section}] {key}_URI"));
         }
     }
-    for (section, key, file, value) in paths(ini) {
-        // `sqlite_writable` checks the database file.
-        if !file
-            && !value.is_empty()
-            && Path::new(&s.data_dir).join(value).starts_with(&s.data_dir)
-            && !sandbox.directory_writable(&s.data_dir, value)
-        {
-            out.push(format!("[{section}] {key}"));
+    // Forgejo resolves these against its work path, and storage in its own way.
+    let work = Path::new(&s.data_dir);
+    let fixed = PATH_KEYS
+        .into_iter()
+        .filter(|(section, ..)| matches!(*section, "repository" | "server" | "log" | "indexer"))
+        .filter_map(|(section, key, _)| {
+            let value = ini.get(section, key).filter(|v| !v.is_empty())?;
+            Some((
+                format!("[{section}] {key}"),
+                storage::plain(work.join(value)),
+            ))
+        });
+    let storages = storage::directories(ini, &s.data_dir)
+        .into_iter()
+        .filter_map(|d| Some((d.setting?, d.path)));
+    for (setting, path) in fixed.chain(storages) {
+        let writable =
+            path.is_some_and(|path| !path.starts_with(work) || sandbox.directory_writable(&path));
+        if !writable && !out.contains(&setting) {
+            out.push(setting);
         }
     }
     out
@@ -625,21 +637,26 @@ data_dir = "/var/lib/forgejo"
             let named = [format!("[{section}] {key}_URI")];
             for uri in ["file:/etc/keys/one%20two", "FILE:///etc/keys/one%20two"] {
                 let ini = with(uri);
-                assert!(denied(&ini, "InaccessiblePaths=/etc/keys/one /etc/key").is_empty());
-                for mount in ["/etc", "/etc/keys/", "\"/etc/keys/one two\""] {
+                // Forgejo opens the escaped spelling, not `one two`.
+                let others = "InaccessiblePaths=/etc/keys/one /etc/key \"/etc/keys/one two\"";
+                assert!(denied(&ini, others).is_empty());
+                for mount in ["/etc", "/etc/keys/"] {
                     assert_eq!(denied(&ini, &format!("InaccessiblePaths={mount}")), named);
                 }
             }
             assert_eq!(denied(&with("file:/home/svc/key"), ""), named);
             assert_eq!(denied(&with("file:/tmp/key"), ""), named);
             assert!(denied(&with("file:/home/svc/key"), "ProtectHome=read-only").is_empty());
-            // An escape can hide a path that the reference check refuses.
-            for hidden in ["/etc/%2e%2e/key", "/etc/%2E/key", "/etc/k%00", "/etc/%ff"] {
-                assert_eq!(
-                    denied(&with(&format!("file:{hidden}")), ""),
-                    named,
-                    "{hidden}"
-                );
+            assert!(denied(&with("file:/etc/%2e%2e/k%00"), "").is_empty());
+            // Go would escape these, so Forgejo would open another name.
+            for other in [
+                "/etc/k\u{e9}y",
+                "/etc/<key>",
+                "/etc/k^",
+                "/etc/{key}",
+                "/etc/k|",
+            ] {
+                assert_eq!(denied(&with(&format!("file:{other}")), ""), named);
             }
         }
         // Forgejo does not read the LFS secret while LFS is off.
@@ -650,48 +667,59 @@ data_dir = "/var/lib/forgejo"
     #[test]
     fn explicit_directories_below_the_data_directory_must_be_writable() {
         let root = "/var/lib/forgejo";
-        for (section, key) in [
-            ("repository", "ROOT"),
-            ("server", "APP_DATA_PATH"),
-            ("log", "ROOT_PATH"),
-            ("lfs", "PATH"),
-            ("attachment", "PATH"),
-            ("indexer", "ISSUE_INDEXER_PATH"),
-            ("indexer", "REPO_INDEXER_PATH"),
-            ("picture", "AVATAR_UPLOAD_PATH"),
-            ("picture", "REPOSITORY_AVATAR_UPLOAD_PATH"),
-            ("storage.private-marker", "PATH"),
+        let text = rendered().replace("LFS_START_SERVER = false", "LFS_START_SERVER = true");
+        // Forgejo resolves a storage path against APP_DATA_PATH, others against the work path.
+        for (section, key, base) in [
+            ("repository", "ROOT", root),
+            ("server", "APP_DATA_PATH", root),
+            ("log", "ROOT_PATH", root),
+            ("indexer", "ISSUE_INDEXER_PATH", root),
+            ("indexer", "REPO_INDEXER_PATH", root),
+            ("lfs", "PATH", "/var/lib/forgejo/data"),
+            ("server", "LFS_CONTENT_PATH", "/var/lib/forgejo/data"),
+            ("attachment", "PATH", "/var/lib/forgejo/data"),
+            ("packages", "PATH", "/var/lib/forgejo/data"),
+            ("picture", "AVATAR_UPLOAD_PATH", "/var/lib/forgejo/data"),
+            (
+                "picture",
+                "REPOSITORY_AVATAR_UPLOAD_PATH",
+                "/var/lib/forgejo/data",
+            ),
+            ("storage.packages", "PATH", "/var/lib/forgejo/data"),
         ] {
             let name = section.split('.').next().unwrap();
             let named = [format!("[{name}] {key}")];
-            for value in [
-                format!("{root}/area/one"),
-                "area/one".into(),
-                "./area//one/".into(),
+            for (value, base) in [
+                (format!("{root}/area/one"), root),
+                ("area/one".into(), base),
+                ("./area//one/".into(), base),
             ] {
-                let ini = format!("{}\n[{section}]\n{key} = {value}", rendered());
-                assert!(denied(&ini, &format!("ReadOnlyPaths={root}/area/on")).is_empty());
+                let ini = format!("{text}\n[{section}]\n{key} = {value}");
+                let other = if base == root { "data/area" } else { "area" };
+                for unrelated in [format!("{base}/area/on"), format!("{root}/{other}")] {
+                    assert!(denied(&ini, &format!("ReadOnlyPaths={unrelated}")).is_empty());
+                }
                 for (deny, path) in [
                     ("ReadOnlyPaths", "area"),
                     ("ReadOnlyPaths", "area/one"),
                     ("InaccessiblePaths", "area/one"),
                 ] {
-                    let deny = format!("{deny}={root}/{path}");
+                    let deny = format!("{deny}={base}/{path}");
                     assert_eq!(denied(&ini, &deny), named, "{value} {deny}");
                 }
-                let reopened = format!("ReadOnlyPaths={root}/area\nReadWritePaths={root}/area/one");
+                let reopened = format!("ReadOnlyPaths={base}/area\nReadWritePaths={base}/area/one");
                 assert!(denied(&ini, &reopened).is_empty());
             }
             // The report counts a directory elsewhere for a manual review.
-            let elsewhere = format!("{}\n[{section}]\n{key} = /srv/one", rendered());
+            let elsewhere = format!("{text}\n[{section}]\n{key} = /srv/one");
             assert!(denied(&elsewhere, "").is_empty());
         }
-        let legacy = rendered().replace(
-            "LFS_START_SERVER = false",
-            "LFS_START_SERVER = true\nLFS_CONTENT_PATH = area",
-        );
-        let deny = format!("ReadOnlyPaths={root}/area");
-        assert_eq!(denied(&legacy, &deny), ["[server] LFS_CONTENT_PATH"]);
+        // One setting can place several storages. Traversal needs a manual review.
+        let shared = format!("{text}\n[storage]\nPATH = all");
+        let deny = format!("ReadOnlyPaths={root}/data/all");
+        assert_eq!(denied(&shared, &deny), ["[storage] PATH"]);
+        let up = format!("{text}\n[avatar]\nPATH = ../up");
+        assert_eq!(denied(&up, ""), ["[avatar] PATH"]);
     }
 
     #[test]

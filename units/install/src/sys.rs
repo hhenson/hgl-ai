@@ -293,7 +293,9 @@ mod tests {
     fn exec_input_stops_a_command_at_its_own_time_limit() {
         let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("limit").unwrap();
         let input = dir.path().join("input");
-        rustix::fs::mkfifoat(rustix::fs::CWD, &input, rustix::fs::Mode::RUSR).unwrap();
+        let name = std::ffi::CString::new(input.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads one live NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         // It waits for a writer that never comes, so only the limit ends it.
         let wait = Cmd::new("cat").arg(input.display().to_string());
         let o = RealSystem.run(&wait.time_limit(Some(Duration::ZERO)));

@@ -483,7 +483,16 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
     ok(&stage("[limits]\nadaptor_seconds=600\n"));
     assert_eq!(shown(), "600 s (limits.adaptor_seconds)");
     let before = fs::read_to_string(&f.file).unwrap();
-    for bad in ["0", "-1", "1.5", "'600'", "4294967296", "600\nother=1"] {
+    for bad in [
+        "0",
+        "1",
+        "253",
+        "-1",
+        "1.5",
+        "'600'",
+        "4294967296",
+        "600\nother=1",
+    ] {
         let out = stage(&format!("[limits]\nadaptor_seconds={bad}\n"));
         assert!(!out.status.success(), "{bad}");
     }

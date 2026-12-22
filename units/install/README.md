@@ -49,10 +49,10 @@ the command line.
    including optional `tree.branch_prefix`. Supply reviewed skills
    under `[skills.<name>]` with absolute `path` and `sha256`.
    `[limits] adaptor_seconds`, 300 by default, is how long an adaptor's
-   `describe` or `usage` may run. Keep it above the adaptor's own limits
-   together, so that the adaptor ends its CLI itself. It can be staged
-   alone and acts from the next command. A refused value leaves the last
-   one in force, which doctor shows.
+   `describe` or `usage` may run. Stage refuses less than 254, the
+   adaptor's own default limits together, since the adaptor must end its
+   CLI itself. It can be staged alone and acts from the next command. A
+   refused value leaves the last one in force, which doctor shows.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -291,9 +291,19 @@ After INI interpolation, a percent sign or a leading `//` in the database
 path requires manual review. Use literal spaces in filenames.
 
 The service must be able to read each secret file that it uses, and to
-write each explicit directory in the settings below that is inside
-`data_dir`. The check compares these paths with the unit's mount rules and
-names the setting that fails. Relative directories start at `data_dir`.
+write each directory inside `data_dir` that a setting names and Forgejo
+uses. The check compares these paths with the unit's mount rules and names
+the setting that fails. It resolves them as Forgejo 15 does:
+
+- `[repository] ROOT`, `[server] APP_DATA_PATH`, `[log] ROOT_PATH` and the
+  indexer paths start at the work path.
+- Attachments, LFS, avatars, archives, packages and Actions files start at
+  `APP_DATA_PATH`, or at the path of the `[storage]` or `[storage.*]`
+  section that they use. `LFS_CONTENT_PATH` and the avatar paths of
+  `[picture]` stand in for the `PATH` of their own section. Storage that is
+  off or remote is left out. A storage type that Forgejo refuses fails.
+- A secret file has the escaped spelling of its URI as its name, so `%20`
+  is three characters. A character that Forgejo would escape itself fails.
 
 The install lock, sign-in and closed registration including OpenID are
 required. Supply each required secret once, either as a nonempty value or

@@ -265,23 +265,25 @@ mod fixtures {
         let lines = script[start..end]
             .replace("@BRIDGE@", "worker")
             .replace("@REGISTRY_MODE@", "750");
-        let run = |owner: &str| -> Result<(bool, String)> {
+        let run_with = |owner: &str, group: &str, tools: &str| -> Result<(bool, String)> {
             let text = format!(
                 r#"set -efu
 umask 077
-places=$1 owner=$2 group=root
-if [ "$owner" = 501 ]; then group=hgl-v3-places; fi
+places=$1 owner=$2 group=$3
 id() {{ echo 501; }}
 chown() {{ [ "$1 $2" = "worker:hgl-v3-places $places" ]; owner=501 group=hgl-v3-places; }}
 owner_mode() {{ echo "$owner $(command stat -c %a "$1" 2>/dev/null || command stat -f %Lp "$1")"; }}
 stat() {{ echo "$group"; }}
+{tools}
 {lines}
 echo "$owner $group""#
             );
-            let out = std::process::Command::new("sh")
+            let out = std::process::Command::new("/bin/sh")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 .args(["-c", &text, "sh"])
                 .arg(&places)
-                .arg(owner)
+                .args([owner, group])
                 .output()?;
             let error = String::from_utf8(out.stderr)?;
             if !out.status.success() {
@@ -291,6 +293,15 @@ echo "$owner $group""#
                 );
             }
             Ok((out.status.success(), String::from_utf8(out.stdout)?))
+        };
+        // The state that each step of the script leaves.
+        let run = |owner: &str| {
+            let group = if owner == "501" {
+                "hgl-v3-places"
+            } else {
+                "root"
+            };
+            run_with(owner, group, "")
         };
         let done = (true, "501 hgl-v3-places\n".to_owned());
         let mode = || -> Result<u32> { Ok(places.metadata()?.mode() & 0o777) };
@@ -311,6 +322,14 @@ echo "$owner $group""#
         fs::write(places.join("file"), "")?;
         assert!(!run("0")?.0 && !run("501")?.0);
         fs::remove_file(places.join("file"))?;
+        // A name of newlines alone, a listing that fails, and another group.
+        fs::write(places.join("\n"), "")?;
+        assert!(!run("0")?.0 && !run("501")?.0);
+        fs::remove_file(places.join("\n"))?;
+        assert!(!run_with("0", "root", "ls() { return 1; }")?.0);
+        assert!(!run_with("501", "staff", "")?.0);
+        assert_eq!(mode()?, 0o700);
+        assert_eq!(run("501")?, done);
         fs::remove_dir(&places)?;
         let target = temp.path().join("target");
         fs::DirBuilder::new().mode(0o700).create(&target)?;

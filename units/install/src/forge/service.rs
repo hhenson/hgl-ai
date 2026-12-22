@@ -125,6 +125,11 @@ fn forgejo_variables(value: &str) -> Option<Vec<(String, String)>> {
     Some(found)
 }
 
+/// A group that the check can read, whether or not the service may have it.
+fn group_readable(name: &str) -> bool {
+    name_ok(name) || matches!(name, "root" | "0")
+}
+
 fn boolean(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "1" | "yes" | "y" | "true" | "t" | "on" => Some(true),
@@ -207,11 +212,8 @@ impl Sandbox {
         !self.blocks_file(path, Access::Read)
     }
 
-    /// `path` is relative to the work directory, or absolute.
-    pub(super) fn directory_writable(&self, work: &str, path: &str) -> bool {
-        Path::new(work)
-            .join(path)
-            .to_str()
+    pub(super) fn directory_writable(&self, path: &Path) -> bool {
+        path.to_str()
             .is_some_and(|path| !self.blocks(path, Access::Write))
     }
 
@@ -414,7 +416,10 @@ fn service(unit_text: &str) -> Option<Service> {
         // accept could otherwise hide the [Service] settings that follow it.
         if let Some(header) = l.strip_prefix('[') {
             let name = header.strip_suffix(']')?;
-            if name.is_empty() || name.contains(['[', ']']) {
+            if name.is_empty()
+                || name.contains(['[', ']', '"', '\'', '\\'])
+                || name.contains(|c: char| c.is_ascii_control())
+            {
                 return None;
             }
             section = name.to_string();
@@ -475,11 +480,19 @@ fn service(unit_text: &str) -> Option<Service> {
                 };
             }
             "User" => user = v.to_owned(),
+            // systemd refuses a unit for each name that it cannot read, also one
+            // that a later assignment replaces.
+            "Group" if !v.is_empty() && !group_readable(v) => return None,
             "Group" => group = v.to_owned(),
             // systemd splits this list on white space and does not unquote it.
             "SupplementaryGroups" if v.is_empty() => supplementary.clear(),
             "SupplementaryGroups" => {
-                supplementary.extend(v.split(SPACE).filter(|g| !g.is_empty()));
+                for name in v.split(SPACE).filter(|g| !g.is_empty()) {
+                    if !group_readable(name) {
+                        return None;
+                    }
+                    supplementary.push(name);
+                }
             }
             "Environment" if v.is_empty() => variables.clear(),
             "Environment" => variables.extend(forgejo_variables(v)?),
@@ -750,13 +763,9 @@ mod tests {
             ("ExecStopPost", "+/bin/true"),
             ("Group", "root"),
             ("Group", "0"),
-            ("Group", "00"),
-            ("Group", "%i"),
-            ("Group", "two words"),
             ("SupplementaryGroups", "root"),
             ("SupplementaryGroups", "git\t0"),
             ("SupplementaryGroups", "git root"),
-            ("SupplementaryGroups", "\"git\""),
         ] {
             let set = format!("{key}={value}");
             assert!(!check(&set), "{set}");
@@ -768,6 +777,15 @@ mod tests {
         // These cannot be read, so a reset does not help.
         for value in ["%iCUSTOM=/other", "\"A=b", "WORD", "=x", r"A=\q"] {
             assert!(!check(&format!("Environment={value}\nEnvironment=")));
+        }
+        for name in ["00", "%i", "two words", "\"git\"", "a/b", "a:b", "-1", "."] {
+            for later in ["", "svc"] {
+                assert!(!check(&format!("Group={name}\nGroup={later}")), "{name}");
+            }
+            let name = name.replace(' ', "/");
+            assert!(!check(&format!(
+                "SupplementaryGroups=git {name}\nSupplementaryGroups="
+            )));
         }
         for allowed in [
             "Environment=USER=svc HOME=/data \"NOTE=a b\" 'X=GITEA_CUSTOM=y' DIR=%t",
@@ -819,6 +837,12 @@ mod tests {
                 "[[Service]",
                 "[a][b]",
                 "[]",
+                "[X\"Note\"]",
+                "[X'Note]",
+                "[X\u{1}Note]",
+                "[X\tNote]",
+                "[X\u{7f}Note]",
+                "[X\\x20Note]",
                 "[",
             ] {
                 assert!(!check(&format!("{before}{header}")), "{header}");
