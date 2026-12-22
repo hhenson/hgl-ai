@@ -189,3 +189,54 @@ printf 'caf\351\n'
         assert_eq!(fs::read_to_string(program).unwrap(), name);
     }
 }
+
+/// hgl-ai#3009
+#[tokio::test(start_paused = true)]
+async fn a_retry_counts_only_the_reports_that_it_wrote() {
+    use crate::build::{BuildStatus, StepStatus};
+    let report = |name: &str, failure: &str| {
+        format!(
+            "<testsuite><testcase name=\"kept\"/><testcase name=\"{name}\">{failure}</testcase></testsuite>"
+        )
+    };
+    let old = report("old", "<failure message=\"first\"/>");
+    let new = report("new", "<failure message=\"second\"/>");
+    // What the retry does, and what the build then reports.
+    for (retry, status, passed, failing) in [
+        ("exit 1".to_owned(), BuildStatus::Fail, 0, None),
+        ("exit 0".to_owned(), BuildStatus::Pass, 0, None),
+        (
+            format!("printf '%s' '{new}' > report.xml; exit 1"),
+            BuildStatus::Fail,
+            1,
+            Some("new"),
+        ),
+    ] {
+        let recipe = format!(
+            "[[step]]\nname = \"check\"\nparser = \"junit\"\n\
+             artifacts = [\"$HGL_AI_BUILD_DIR/report.xml\"]\nrun = \"\"\"\n\
+             cd \"$HGL_AI_BUILD_DIR\"\nif [ -f report.xml ]; then {}; fi\n\
+             printf '%s' '{}' > report.xml; exit 1\n\"\"\"\n",
+            retry.replace('"', "\\\""),
+            old.replace('"', "\\\""),
+        );
+        let site = Site::new(&recipe).await;
+        let lane = &site.fixture.lane;
+        let job = lane.prepare(&site.ask(FIRST), Value::Null).unwrap();
+        let s = lane
+            .execute_job(&job, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!(s.status, status, "{retry}: {s:?}");
+        let step = s.steps.iter().find(|s| s.name == "check").unwrap();
+        assert_eq!(step.flaky, step.status == StepStatus::Pass);
+        assert!(step.first_attempt.is_some());
+        let failures: Vec<_> = s.tests.failures.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(failures, Vec::from_iter(failing), "{retry}");
+        assert_eq!(
+            (s.tests.passed, s.tests.failed),
+            (passed, failures.len() as u64)
+        );
+        // The step still has its report, which the pack of a passing build needs.
+        assert_eq!(step.artifacts, ["artifacts/check/report.xml"], "{retry}");
+    }
+}
