@@ -53,14 +53,20 @@ fn admitted(s: &Settings, unit: &str) -> bool {
     lacking(unit, stated).is_empty()
 }
 
-/// Refuse to stage a program whose profile does not state what it needs, and
-/// record what it states. The service cannot start without a staged program.
-pub fn admit(settings: &mut Settings, unit: &str, stated: &[String]) -> Result<()> {
+/// Refuse a program whose profile does not state what it needs.
+pub fn sufficient(unit: &str, stated: &[String]) -> Result<()> {
     if let Some((change, why)) = lacking(unit, stated).first() {
         anyhow::bail!(
             "{unit} needs a build of which this holds: {why}. Then state includes = [\"{change}\"] in its program table"
         );
     }
+    Ok(())
+}
+
+/// Stage no such program, and record what the others state. The service cannot
+/// start without a staged program.
+pub fn admit(settings: &mut Settings, unit: &str, stated: &[String]) -> Result<()> {
+    sufficient(unit, stated)?;
     if !stated.is_empty() {
         settings.includes.insert(unit.into(), stated.to_vec());
     }

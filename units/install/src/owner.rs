@@ -328,6 +328,24 @@ impl Plan {
         Ok(plan)
     }
 
+    /// What each program's build is stated to hold. `stage` would refuse one
+    /// that lacks its statement, but only after the first changes.
+    fn stated(&self) -> Result<BTreeMap<&str, Vec<String>>> {
+        let mut out = BTreeMap::new();
+        for (unit, table) in &self.program {
+            let includes = match table.get("includes") {
+                Some(value) => value
+                    .clone()
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("program.{unit}.includes is no list of names"))?,
+                None => vec![],
+            };
+            crate::components::sufficient(unit, &includes)?;
+            out.insert(unit.as_str(), includes);
+        }
+        Ok(out)
+    }
+
     /// The lander first: then nothing that v3 states can come before it.
     fn order(&self) -> Vec<&str> {
         std::iter::once("lander")
@@ -1057,6 +1075,7 @@ impl Owner<'_> {
         let installed =
             Path::new(LIBEXEC).join(format!("receiver-{}", &plan.receiver.sha256[..12]));
         if !undo {
+            plan.stated()?;
             self.has(&plan.policy, &policy)?;
         }
         self.has(&installed, &receiver)?;
@@ -1139,6 +1158,8 @@ impl Owner<'_> {
             .install(v3(), &["verify"], hub_text.clone(), limit)
             .is_err();
         self.install(v3(), &["first-event"], String::new(), limit)?;
+        let stated = serde_json::to_string(&plan.stated()?)?;
+        self.install(v3(), &["admission"], stated, limit)?;
         let dir = &plan.snapshot.dir;
         ensure!(
             dir.is_absolute() && (self.at(dir).is_dir() || !self.at(dir).exists()),
@@ -1662,7 +1683,8 @@ mod tests {
             let gates = repo["github"]["gate"].as_object().unwrap();
             let repo = gates.keys().next().unwrap();
             let text = format!(
-                "account = \"svc\"\n[landing]\n{}[program.lander]\nmanifest = \"/m\"\n{}\
+                "account = \"svc\"\n[landing]\n{}[program.lander]\nmanifest = \"/m\"\n\
+                 includes = [\"hgl-ai#2410/evt-made\"]\n{}\
                  [program.lander.settings.forge]\nurl = \"http://f/{{repo}}\"\n\
                  credential = \"~/s/lander.auth\"\n\
                  [program.lander.settings.mirror]\ncredential = \"~/mirror\"\n\
@@ -1757,12 +1779,13 @@ mod tests {
         }
     }
 
-    const CHECKS: [&str; 10] = [
+    const CHECKS: [&str; 11] = [
         "getent",
         "profile",
         "prepare",
         "verify",
         "first-event",
+        "admission",
         "systemctl show",
         "access Open",
         "access Mains",
@@ -2038,6 +2061,43 @@ mod tests {
     }
 
     #[test]
+    fn a_lander_without_its_statement_is_refused_before_anything_and_undone_without_it() {
+        let host = Host::new();
+        let includes = |value: Option<toml::Value>| {
+            host.plan(|t| {
+                let lander = t["program"]["lander"].as_table_mut().unwrap();
+                lander.remove("includes");
+                if let Some(value) = &value {
+                    lander.insert("includes".into(), value.clone());
+                }
+            });
+        };
+        for (value, reason) in [
+            (None, "hgl-ai#2410/evt-made"),
+            (Some(vec!["hgl-ai#3270"].into()), "hgl-ai#2410/evt-made"),
+            (Some("hgl-ai#2410/evt-made".into()), "is no list of names"),
+        ] {
+            includes(value);
+            let why = host.run().unwrap_err();
+            assert!(why.contains(reason), "{why}");
+            assert!(host.untouched() && host.steps().is_empty(), "{reason}");
+        }
+        includes(None);
+        let undone = host.go(true).unwrap();
+        assert!(undone.contains(&"receiver off".into()), "{undone:?}");
+        assert!(!undone.contains(&"admission".into()));
+
+        // The hub is asked about the lander that the plan states.
+        host.plan(|_| {});
+        host.run().unwrap();
+        let ran = host.ran.borrow();
+        let (_, input) = ran.iter().find(|(l, _)| l == "admission").unwrap();
+        let stated: BTreeMap<String, Vec<String>> = serde_json::from_str(input).unwrap();
+        assert_eq!(stated["lander"], ["hgl-ai#2410/evt-made"]);
+        assert!(stated["rules"].is_empty());
+    }
+
+    #[test]
     fn a_refused_check_leaves_everything_as_it_was() {
         let host = Host::new();
         for step in [
@@ -2046,6 +2106,7 @@ mod tests {
             "install profile",
             "install prepare",
             "install first-event",
+            "install admission",
             "systemctl",
             "install access",
             "install receiver",

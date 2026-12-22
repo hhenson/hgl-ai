@@ -357,9 +357,11 @@ service = "forgejo.service"         # the default
   of that list expect its lander alone and report the difference, and its
   `forge provision` takes the name away again. v2 needs a setting for it first.
 - **Limits.** Forgejo on SQLite only. The lander is not started if the hub no longer
-  holds its first event (14 days, #2426). That the
-  lander records when `EVT` was made is stated in `includes`, not checked. Step 4
-  refuses a lander without it.
+  holds its first event (14 days, #2426). The
+  lander's build must save when `EVT` was made and compare it at each start and
+  judgement (#2410, comment 122886, item 1). `includes` is the reviewer's
+  statement of that: without it the command refuses before its first change, but
+  it cannot see it in the build. `--undo` does not ask for it.
 
 ## Host changes
 

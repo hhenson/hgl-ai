@@ -453,6 +453,27 @@ impl Host {
         crate::components::unwritten(&js, &units).await
     }
 
+    /// The same question before `install landing` changes anything. The hub may
+    /// still lack a key that its upgrade makes, so only its administrator's
+    /// is used, and no key is audited.
+    pub async fn check_admission(&self, stated: &BTreeMap<String, Vec<String>>) -> Result<()> {
+        let hub = async || crate::plan::admin(&crate::plan::profile(&self.home)?.1).await;
+        self.check_admission_on(stated, hub).await
+    }
+
+    pub(crate) async fn check_admission_on(
+        &self,
+        stated: &BTreeMap<String, Vec<String>>,
+        hub: impl AsyncFnOnce() -> Result<async_nats::jetstream::Context>,
+    ) -> Result<()> {
+        let programs = stated.iter().map(|(u, s)| (u.as_str(), s.as_slice()));
+        let units = crate::components::first_time(&self.checked()?, programs);
+        if units.is_empty() {
+            return Ok(());
+        }
+        crate::components::unwritten(&hub().await?, &units).await
+    }
+
     // Kit readers see only their own table. Rebuild the bridge view on
     // every save, including logins installed before bridge staging.
     fn record(&self, tables: &mut toml::Table, settings: &Settings) -> Result<String> {

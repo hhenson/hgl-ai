@@ -224,6 +224,21 @@ async fn first_starts_are_judged_by_the_hubs_own_records() -> Result<()> {
         let profile: Stage = toml::from_str(&profile)?;
         host.check_first_at(&profile, &bootstrap, &url).await
     };
+    // `landing` asks before the upgrade that makes the newest key. That a key
+    // is missing refuses a stage, and not this.
+    let key = paths.root.join("credentials/receiver.cred");
+    let admission = async |unit: &str, change: &str| {
+        let stated = [(unit.to_owned(), vec![change.to_owned()])].into();
+        let saved = fs::read(&key)?;
+        fs::remove_file(&key)?;
+        let staged = stage(unit, change).await.unwrap_err().to_string();
+        assert!(!staged.contains("never admitted"), "{staged}");
+        let asked = host
+            .check_admission_on(&stated, async || Ok(js.clone()))
+            .await;
+        write(&key, std::str::from_utf8(&saved)?)?;
+        asked
+    };
     let mut s = Settings::default();
     let row = |name: &str, level| (name.to_owned(), level);
     let tester = |level| row("tester first start", level);
@@ -234,6 +249,7 @@ async fn first_starts_are_judged_by_the_hubs_own_records() -> Result<()> {
     assert_eq!(records(&js, &s, Local::Stopped).await?, fresh);
     for (unit, change) in CHANGES {
         stage(unit, change).await?;
+        admission(unit, change).await?;
     }
 
     js.publish("evt.rules.changed", "one".into()).await?.await?;
@@ -260,6 +276,8 @@ async fn first_starts_are_judged_by_the_hubs_own_records() -> Result<()> {
         let kv = js.get_key_value(format!("doc_{unit}")).await?;
         kv.put("old", "state".into()).await?;
         let e = stage(unit, change).await.unwrap_err().to_string();
+        assert!(e.contains("never admitted here"), "{e}");
+        let e = admission(unit, change).await.unwrap_err().to_string();
         assert!(e.contains("never admitted here"), "{e}");
         // Deleted state was state.
         kv.purge("old").await?;

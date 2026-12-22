@@ -310,6 +310,10 @@ async fn install(args: &[&str]) -> Result<()> {
             let js = plan::admin(&plan::profile(&home)?.1).await?;
             return start::first_event_is_there(&js).await;
         }
+        ["install", "admission"] => {
+            let stated = request()?;
+            return whole(client::Host::open()?.check_admission(&stated).await);
+        }
         ["install", "receiver-key"] => {
             let host = client::Host::open()?;
             print!(
