@@ -333,8 +333,10 @@ impl Worker {
         }
         let (lane, user) = (self.lane.clone(), id.to_owned());
         let freed = tokio::task::spawn_blocking(move || lane.free_owned(&user)).await;
-        if let Err(e) = freed.map_err(anyhow::Error::from).and_then(|r| r) {
-            tracing::error!(%id,%e,"tree needs recovery");
+        match freed.map_err(anyhow::Error::from).and_then(|r| r) {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(%id, "tree left to the successor"),
+            Err(e) => tracing::error!(%id,%e,"tree needs recovery"),
         }
     }
     /// Save the record of a build that this worker still owns.
@@ -471,7 +473,7 @@ impl Worker {
         r["taking_tree"] = true.into();
         self.save(h.as_ref(), &mut d).await?;
         let r = &mut d.value;
-        let mut job = self.prepare(h.as_ref(), r).await?;
+        let mut job = self.prepare(h.as_ref(), r, cancel).await?;
         let mut tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
             r["packed"] = job.packed.clone();
@@ -549,7 +551,7 @@ impl Worker {
             };
             let _permit = acquire(&self.slots, cancel).await?;
             if released {
-                job = self.prepare(h.as_ref(), r).await?;
+                job = self.prepare(h.as_ref(), r, cancel).await?;
                 ensure!(
                     job.identity.key() == name,
                     "build inputs changed while waiting"
@@ -609,12 +611,13 @@ impl Worker {
         }
         finish(h, d, None).await
     }
-    async fn prepare(&self, h: &dyn Hub, r: &Value) -> Result<Prepared> {
+    async fn prepare(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<Prepared> {
         self.free_kept(h).await;
         let lane = self.lane.clone();
-        let input = r.clone();
+        let (input, cancel) = (r.clone(), cancel.clone());
         let mut job =
-            tokio::task::spawn_blocking(move || lane.prepare(&input, Value::Null)).await??;
+            tokio::task::spawn_blocking(move || lane.prepare(&input, Value::Null, &cancel))
+                .await??;
         if r["unit"] == "release" {
             self.resolve_packages(h, &mut job, r).await?;
         }

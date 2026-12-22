@@ -222,7 +222,9 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
         );
         let site = Site::new(&recipe).await;
         let lane = &site.fixture.lane;
-        let job = lane.prepare(&site.ask(FIRST), Value::Null).unwrap();
+        let job = lane
+            .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+            .unwrap();
         let s = lane
             .execute_job(&job, &Cancel::default(), &mut |_| {})
             .unwrap();
@@ -239,4 +241,63 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
         // The step still has its report, which the pack of a passing build needs.
         assert_eq!(step.artifacts, ["artifacts/check/report.xml"], "{retry}");
     }
+}
+
+/// hgl-ai#3017
+#[tokio::test]
+async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
+    use crate::lock::FileLock;
+    use std::io::Write;
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let (reached, mut release) = site.fixture.hang_fetch();
+    site.submit(FIRST).await;
+    tokio::task::spawn_blocking(move || fs::read_to_string(reached).unwrap())
+        .await
+        .unwrap();
+    let locks = site.fixture.fetch_locks();
+    for lock in &locks {
+        assert!(FileLock::try_lock(lock).unwrap().is_none(), "{lock:?}");
+    }
+
+    // Another build of the repository waits for the first one's fetch.
+    let waiting = Cancel::default();
+    let second = {
+        let lane = site.worker.lane.clone();
+        let (record, cancel) = (site.ask(SECOND), waiting.clone());
+        tokio::task::spawn_blocking(move || lane.prepare(&record, Value::Null, &cancel))
+    };
+    waiting.cancel();
+    site.worker.active.lock().unwrap()[FIRST].cancel();
+    // Only now can a fetch that nobody ended go on, and pass.
+    release.write_all(b"go\n").unwrap();
+
+    assert_eq!(second.await.unwrap().err().unwrap().to_string(), "ended");
+    let first = site.ended(FIRST).await;
+    assert_eq!(first["status"], "not-run", "{first}");
+    assert_eq!(first["reason"], "ended", "{first}");
+    for lock in &locks {
+        assert!(FileLock::try_lock(lock).unwrap().is_some(), "{lock:?}");
+    }
+    let fetches = fs::read_to_string(site.fixture.common.join("fetches")).unwrap();
+    assert_eq!(fetches.lines().count(), 1);
+}
+
+/// hgl-ai#3017: tree's own Git commands take the second lock.
+#[tokio::test]
+async fn a_cancel_ends_the_wait_for_the_lock_of_the_shared_clone() {
+    let fixture = LinkedFixture::with_recipe("repo='hgl-ai'\nunit='demo'\n").await;
+    let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
+    let held = crate::lock::FileLock::lock(&fixture.fetch_locks()[1]).unwrap();
+    let cancel = Cancel::default();
+    std::thread::scope(|s| {
+        let fetch = s.spawn(|| {
+            let exec = &fixture.lane.exec;
+            exec.fetch_main(src.to_str().unwrap(), "hgl-ai", &cancel)
+        });
+        cancel.cancel();
+        // Only now can a wait that nobody ended go on.
+        drop(held);
+        assert!(fetch.join().unwrap().is_err());
+    });
+    assert!(!fixture.common.join("fetches").exists());
 }

@@ -348,6 +348,36 @@ fn a_recorded_command_over_its_time_limit_is_ended() {
     assert!(!runs(&nonce));
 }
 
+/// hgl-ai#3017
+#[test]
+fn a_cancel_ends_the_remote_fetch_of_main() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let src = remote.place.join("src");
+    git(&src, &["init", "--quiet", "-b", "main"]);
+    git(&src, &["remote", "add", "origin", "."]);
+    let block = remote.root.join("upload-pack");
+    fs::write(&block, format!("#!/bin/sh\n{}\n", remote.blocked())).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(&block, mode).unwrap();
+    let block = block.to_str().unwrap();
+    git(&src, &["config", "remote.origin.uploadpack", block]);
+    // Only a fetch that the cancel does not reach gets this far.
+    ssh.limit_commands(Some(Duration::from_secs(60)));
+    let cancel = Cancel::default();
+    std::thread::scope(|s| {
+        let fetch = s.spawn(|| ssh.fetch_main(src.to_str().unwrap(), "demo", &cancel));
+        let (nonce, _) = remote.started();
+        cancel.cancel();
+        let stopped =
+            matches!(fetch.join().unwrap(), Err(HostError::Failed(why)) if why == "stopped");
+        assert!(stopped && !runs(&nonce));
+    });
+    // Nothing is left for the next cleanup, and the connection still serves.
+    ssh.settle(None).unwrap();
+    assert!(ssh.git(src.to_str().unwrap(), &["status"]).unwrap().ok);
+}
+
 #[test]
 fn a_newer_owner_ends_the_tracking_and_the_command() {
     let remote = Remote::new();
@@ -386,7 +416,7 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     let block = block.to_str().unwrap();
     git(&src, &["config", "remote.origin.uploadpack", block]);
     let nonce = std::thread::scope(|s| {
-        let take = s.spawn(|| lane.take(&record).map(|_| ()));
+        let take = s.spawn(|| lane.take(&record, &Cancel::default()).map(|_| ()));
         let (nonce, pid) = remote.started();
         kill_waiting_helper(pid);
         take.join().unwrap().unwrap_err();
@@ -403,11 +433,15 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
 
     // The build gets its answer at once; the checkout stays its own until the step is
     // gone, also after a restart.
-    lane.take(&record).unwrap();
+    lane.take(&record, &Cancel::default()).unwrap();
     let exec = lane.exec.clone();
     remote.set("kill-fails", "all\n");
     let (nonce, _) = remote.step(&*exec, |_, _, cancel| cancel.cancel());
-    let why = lane.take(&record).map(|_| ()).unwrap_err().to_string();
+    let why = lane
+        .take(&record, &Cancel::default())
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
     assert!(why.starts_with("the checkout is not free"), "{why}");
     let examples = examples::Examples::new();
     let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();

@@ -542,13 +542,14 @@ fn bootstrap_failure(status: Option<i32>) -> String {
 }
 
 /// Run a program with a timeout, collecting stdout and stderr; `None` status when it
-/// was killed for the timeout. A PowerShell stdin envelope also has a startup deadline.
+/// was killed for the timeout or a cancel. A PowerShell stdin envelope also has a startup deadline.
 fn run_with_timeout(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
     output_limit: u64,
     powershell_stdin: bool,
+    cancel: &Cancel,
 ) -> std::io::Result<Captured> {
     let started = Instant::now();
     cmd.stdin(if stdin.is_some() {
@@ -589,7 +590,7 @@ fn run_with_timeout(
         }
         let now = Instant::now();
         startup_timed_out = now >= startup_deadline && waiting_for_bootstrap(ack.as_deref());
-        if startup_timed_out || now >= deadline {
+        if startup_timed_out || now >= deadline || cancel.is_cancelled() {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -904,6 +905,7 @@ impl Conn {
         cmdline: &str,
         stdin: Option<&[u8]>,
         timeout: Duration,
+        cancel: &Cancel,
     ) -> std::io::Result<Captured> {
         let powershell_stdin = self.dialect == Dialect::PowerShell && stdin.is_some();
         let mut c = if powershell_stdin {
@@ -912,7 +914,7 @@ impl Conn {
             self.command(false)
         };
         c.arg(cmdline);
-        run_with_timeout(c, stdin, timeout, u64::MAX, powershell_stdin)
+        run_with_timeout(c, stdin, timeout, u64::MAX, powershell_stdin, cancel)
     }
 
     fn control(&self, op: &str) -> bool {
@@ -922,7 +924,14 @@ impl Conn {
             .args(["-O", op])
             .arg(&self.alias);
         matches!(
-            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX, false),
+            run_with_timeout(
+                c,
+                None,
+                Duration::from_secs(10),
+                u64::MAX,
+                false,
+                &Cancel::default()
+            ),
             Ok(Captured {
                 status: Some(0),
                 ..
@@ -933,7 +942,12 @@ impl Conn {
     /// The remote answers a no-op through the master.
     pub fn answers(&self) -> bool {
         matches!(
-            self.run(self.dialect.noop(), None, Duration::from_secs(20)),
+            self.run(
+                self.dialect.noop(),
+                None,
+                Duration::from_secs(20),
+                &Cancel::default()
+            ),
             Ok(Captured {
                 status: Some(0),
                 ..
@@ -947,7 +961,14 @@ impl Conn {
         let command = self.dialect.command(self.dialect.boot_probe()).ok()?;
         let mut child = self.command(false);
         child.arg(command);
-        match run_with_timeout(child, None, Duration::from_secs(5), 4096, false) {
+        match run_with_timeout(
+            child,
+            None,
+            Duration::from_secs(5),
+            4096,
+            false,
+            &Cancel::default(),
+        ) {
             Ok(Captured {
                 status: Some(0),
                 out,
@@ -1745,11 +1766,17 @@ impl ShellExecutor {
     }
 
     fn exec_line(&self, cmdline: &str, timeout: Duration) -> Result<Out, HostError> {
-        self.exec_raw(cmdline, None, timeout, None)
+        self.exec_raw(cmdline, None, timeout, None, &Cancel::default())
     }
 
     fn exec_guarded(&self, cmd: &RemoteCmd, timeout: Duration) -> Result<Out, HostError> {
-        Self::check_guarded(self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), timeout, None)?)
+        Self::check_guarded(self.exec_raw(
+            &cmd.cmdline,
+            cmd.stdin.as_deref(),
+            timeout,
+            None,
+            &Cancel::default(),
+        )?)
     }
 
     fn check_guarded(out: Out) -> Result<Out, HostError> {
@@ -1802,6 +1829,19 @@ impl ShellExecutor {
         script: &str,
         timeout: Duration,
     ) -> Result<Out, HostError> {
+        self.exec_until(what, roots, script, timeout, &Cancel::default())
+    }
+
+    /// [`Self::exec_recorded`], which a cancel ends. The remote command may still run then:
+    /// [`Executor::settle`] ends it.
+    fn exec_until(
+        &self,
+        what: &str,
+        roots: &[String],
+        script: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> Result<Out, HostError> {
         if self.recorded.is_none() {
             return self.exec(script, timeout);
         }
@@ -1829,6 +1869,7 @@ impl ShellExecutor {
             cmd.stdin.as_deref(),
             timeout,
             Some((owner, &nonce)),
+            cancel,
         )?;
         tracked.answered(out.code);
         Self::check_guarded(out)
@@ -1925,7 +1966,13 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             len = bytes.len(),
         );
         let cmdline = d.command(&script).map_err(HostError::Failed)?;
-        let out = self.exec_raw(&cmdline, Some(&bytes), HELPER_STAGE_TIMEOUT, None)?;
+        let out = self.exec_raw(
+            &cmdline,
+            Some(&bytes),
+            HELPER_STAGE_TIMEOUT,
+            None,
+            &Cancel::default(),
+        )?;
         if !out.ok {
             return Err(HostError::Failed(format!(
                 "copying the helper to the remote: {}",
@@ -1970,7 +2017,13 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             self.grace_secs(),
         )
         .map_err(HostError::Failed)?;
-        let out = self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), SHORT, None)?;
+        let out = self.exec_raw(
+            &cmd.cmdline,
+            cmd.stdin.as_deref(),
+            SHORT,
+            None,
+            &Cancel::default(),
+        )?;
         if remote_owner::parse_fenced(out.code, &out.stderr).is_some() {
             return Ok(());
         }
@@ -2037,6 +2090,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         stdin: Option<&[u8]>,
         timeout: Duration,
         start: Option<(OwnerMarker, &str)>,
+        cancel: &Cancel,
     ) -> Result<Out, HostError> {
         let timeout = match self.command_limit.load(Ordering::SeqCst) {
             0 => timeout,
@@ -2047,7 +2101,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             cmd.arg(cmdline);
             let Captured {
                 status, out, err, ..
-            } = run_with_timeout(cmd, stdin, timeout, 4 << 20, false)
+            } = run_with_timeout(cmd, stdin, timeout, 4 << 20, false, cancel)
                 .map_err(|e| HostError::Failed(format!("starting container command: {e}")))?;
             let code =
                 status.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
@@ -2071,7 +2125,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             err,
             startup_missing,
         } = conn
-            .run(cmdline, stdin, timeout)
+            .run(cmdline, stdin, timeout, cancel)
             .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
         if startup_missing {
             return Err(HostError::Failed(
@@ -2086,6 +2140,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             self.fence_windows_starts(Some(start))?;
         }
         match status {
+            None if cancel.is_cancelled() => Err(HostError::Failed("stopped".into())),
             // A command that never ended: the connection, unless the remote answers.
             None if !conn.answers() => {
                 let why = format!("no answer within {timeout:?}");
@@ -2132,7 +2187,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             .arg(local)
             .arg(format!("{}:{remote}", conn.alias()));
         let Captured { status, err, .. } =
-            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false)
+            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false, &Cancel::default())
                 .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
         if status == Some(0) {
             return Ok(());
@@ -2385,6 +2440,21 @@ impl Executor for Ssh {
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
         let roots = [cwd.to_owned()];
         self.exec_recorded("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
+    }
+
+    fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
+        let roots = [src.to_owned()];
+        let script = self.dialect.git(src, super::FETCH_MAIN);
+        let fetched = self.exec_until("git", &roots, &script, super::FETCH_LIMIT, cancel);
+        if cancel.is_cancelled() {
+            // The caller holds the lock of the fetch until this returns.
+            self.settle(Some(src))?;
+        }
+        if fetched?.ok {
+            Ok(())
+        } else {
+            Err(HostError::Failed("cannot fetch origin/main".into()))
+        }
     }
 
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {

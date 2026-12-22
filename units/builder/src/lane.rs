@@ -405,7 +405,7 @@ impl Lane {
         ensure!(out.ok, "cannot verify checkout ({})", args[0]);
         Ok(out.stdout.trim_end().into())
     }
-    pub(crate) fn fetch_main(&self, src: &str, repo: &str) -> Result<()> {
+    pub(crate) fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<()> {
         ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         // A task, main and recipe activation all update the same ref. Include
         // shell processes and proxied builds without locking unrelated repos.
@@ -414,10 +414,16 @@ impl Lane {
             .root
             .join("tree-fetch")
             .join(format!("{repo}.lock"));
-        let _held = crate::lock::FileLock::lock(&lock)?;
-        self.exec
-            .fetch_main(src, repo)
-            .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
+        let fetched = crate::exec::ResourceWait::of("the fetch of main", cancel)
+            .lock(&lock)
+            .map_err(anyhow::Error::msg)
+            .and_then(|_held| {
+                self.exec
+                    .fetch_main(src, repo, cancel)
+                    .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
+            });
+        ensure!(!cancel.is_cancelled(), "ended");
+        fetched
     }
     /// Give the tree back. `false`: a command of this build may still write in it, so it
     /// stays the build's. The caller tries again later.
@@ -485,7 +491,7 @@ impl Lane {
         Ok(freed)
     }
 
-    pub fn take(&self, record: &Value) -> Result<(Workspace, String)> {
+    pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -565,7 +571,7 @@ impl Lane {
             .settle(Some(&dir))
             .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))?;
         let src = format!("{dir}/src");
-        self.fetch_main(&src, repo)?;
+        self.fetch_main(&src, repo, cancel)?;
         if main {
             self.git(&src, &["merge-base", "--is-ancestor", head, "origin/main"])?;
             ensure!(
@@ -672,14 +678,14 @@ impl Lane {
         );
         Ok(recipe)
     }
-    pub fn prepare(&self, record: &Value, packed: Value) -> Result<Prepared> {
+    pub fn prepare(&self, record: &Value, packed: Value, cancel: &Cancel) -> Result<Prepared> {
         let b = request::asked_body(&record["asked"]);
         let head = field(record, "head")?;
         let unit = field(record, "unit")?;
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let purpose = field(record, "purpose")?;
-        let (ws, tree_key) = self.take(record)?;
+        let (ws, tree_key) = self.take(record, cancel)?;
         let dir = format!("units/{unit}");
         let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
         let mut meta = Meta {
@@ -1009,7 +1015,7 @@ impl Lane {
                 Some(json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"})),
             )?;
             let src = &format!("{}/src", self.checkout_dir(&result)?);
-            self.fetch_main(src, "hgl-ai")?;
+            self.fetch_main(src, "hgl-ai", &Cancel::default())?;
             let head = self.git(src, &["rev-parse", "origin/main"])?;
             crate::check_head(&head)?;
             self.landed_recipe(src, unit, &head, true)?;
