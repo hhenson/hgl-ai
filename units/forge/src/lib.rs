@@ -10,6 +10,7 @@ pub mod http;
 mod merge_event;
 mod private_text;
 pub mod receiver;
+mod schema;
 
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]

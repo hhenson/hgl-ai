@@ -6,5 +6,5 @@ provides = [
   "evt.forge.review.v1", "override.forge.v1",
   "doc.forge.risk.v1", "req.forge.refresh-risk.v1"
 ]
-consumes = ["evt.roles.ready.v1"]
+consumes = ["evt.roles.ready.v1", "evt.coordinator.decision.v2"]
 commands = []

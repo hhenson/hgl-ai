@@ -38,6 +38,10 @@ pub struct Assignment {
 }
 
 impl Assignment {
+    pub(super) fn is_for(&self, repo: &str, issue: u64) -> bool {
+        self.repo == repo && self.issue == issue
+    }
+
     // Track moves even if a lost create response delayed the binding.
     // The branch alone never authorizes a Ready publication.
     pub(super) fn tracks(&self, repo: &ForgejoForge, pull: &serde_json::Value) -> bool {

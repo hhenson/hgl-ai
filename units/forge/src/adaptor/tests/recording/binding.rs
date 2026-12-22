@@ -72,6 +72,11 @@ struct Forge {
     comments: Value,
     /// The status of each context at the head.
     statuses: Vec<&'static str>,
+    /// The labels that the repository defines, and each write of one to PR 40.
+    defined: Vec<&'static str>,
+    labelled: Vec<String>,
+    /// The answers to the next such writes. None: it is done, and the answer is lost.
+    label_answers: Vec<Option<u16>>,
     /// Before the n-th read from now of a path that starts so, this happens.
     change: Option<Change>,
 }
@@ -112,6 +117,9 @@ impl Default for Forge {
             actor: 7,
             comments: json!([]),
             statuses: vec![],
+            defined: vec!["tier-1", "tier-2", "tier-3"],
+            labelled: vec![],
+            label_answers: vec![],
             change: None,
         }
     }
@@ -123,6 +131,26 @@ fn push(id: u64, head: &str) -> Value {
 }
 
 impl Forge {
+    // As Forgejo: a name that the repository does not define is skipped.
+    fn add_label(&mut self, input: &Value) -> crate::Result<Reply> {
+        let name = input["labels"][0].as_str().unwrap().to_owned();
+        assert_eq!(*input, json!({"labels":[name]}));
+        self.labelled.push(name.clone());
+        let answer = (!self.label_answers.is_empty()).then(|| self.label_answers.remove(0));
+        if let Some(Some(status)) = answer {
+            return Ok(Reply::new(status, "{}"));
+        }
+        let pull = self.pulls.iter_mut().find(|p| p["number"] == 40).unwrap();
+        let labels = pull["labels"].as_array_mut().unwrap();
+        if self.defined.contains(&name.as_str()) {
+            labels.push(json!({"id":labels.len() + 1,"name":name}));
+        }
+        match answer {
+            Some(_) => Err(crate::resp("POST", "lost reply")),
+            None => Ok(Reply::new(200, json!(labels).to_string())),
+        }
+    }
+
     fn first_push(&mut self) {
         self.timeline = json!([push(81, HEAD), push(82, NEXT)]);
         self.ref_updates = vec![NEXT];
@@ -172,6 +200,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(200, json!({"id":f.actor}).to_string()));
         }
         let path = path.strip_prefix(&format!("/repos/Owner/{name}/")).unwrap();
+        if req.method == Method::Post && path == "issues/40/labels" {
+            return f.add_label(req.body.unwrap());
+        }
         if req.method == Method::Post {
             assert_eq!(path, "pulls");
             let input = req.body.unwrap();
@@ -647,6 +678,7 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
 mod claim;
 mod reads;
 mod recovery;
+mod tier_label;
 
 pub(super) mod skip;
 mod transitions;

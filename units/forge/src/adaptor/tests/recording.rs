@@ -10,6 +10,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
     Arc::new(Ingress {
         risk: risk::Risk::new(&repos, Figures::default(), None),
         pulls: pulls::Pulls::new(ReadFigures::default(), None),
+        tiers: tiers::Tiers::new(TierFigures::default(), None),
         ready: vec![],
         path: "/hook".into(),
         key: Hmac::new_from_slice(b"fixture").unwrap(),
@@ -124,7 +125,7 @@ async fn contracts_for_signed_facts_and_read() {
         tokio::spawn(risk::work(ingress.clone()));
         Service::new(ROLE, "test", hub.clone())
             .boot(hub.clock().now(), None)
-            .consume(&[ready::SUBJECT])
+            .consume(&[ready::SUBJECT, tiers::SUBJECT])
             .ways(&["read"])
             .start(read::Reader(ingress))
             .await

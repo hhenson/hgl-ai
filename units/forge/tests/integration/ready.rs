@@ -9,7 +9,11 @@ use std::sync::{
 const MAIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
+pub(super) fn routes(
+    router: Router,
+    unavailable: Arc<AtomicBool>,
+    labels: tokio::sync::mpsc::UnboundedSender<Value>,
+) -> Router {
     let pulls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let list = pulls.clone();
     let created = pulls.clone();
@@ -24,6 +28,12 @@ pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
         .route("/api/v1/repos/owner/demo/issues/{number}/labels", get(|axum::extract::Path(number): axum::extract::Path<u64>|async move{
             let names=if number==99 {json!([{"id":1,"name":"ready"},{"id":2,"name":"risk:sensitive"}])} else {json!([])};
             names.to_string()
+        }).post(move |axum::extract::Path(number): axum::extract::Path<u64>, body: String| async move {
+            assert_eq!(number, 41);
+            let input: Value = serde_json::from_str(&body).unwrap();
+            let now = json!([{"id":3,"name":input["labels"][0]}]);
+            labels.send(input).unwrap();
+            now.to_string()
         }))
         .route("/api/v1/repos/owner/demo/issues/99/timeline", get(|| async {
             let row=|id:u64,body:&str,label:&str,user:Value|json!({"id":id,"type":"label","body":body,
@@ -202,6 +212,37 @@ pub(super) async fn risk(lander: &dyn Hub, first: bool) {
         let after = lander.doc_get("doc.forge.risk.demo.41").await.unwrap();
         assert_eq!(after.unwrap().revision, doc.revision);
     }
+}
+
+/// The coordinator's candidate, over the rights and the consumer of the real hub.
+/// The API never shows the label, so one that is written again is seen here.
+pub(super) async fn tier(
+    coordinator: &dyn Hub,
+    forge: &dyn Hub,
+    written: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    tier: u64,
+) {
+    let decision = Draft::new(
+        "evt.coordinator.decision",
+        json!({"trigger":1,"rule":"ready-review","action":"candidate","state":"applied",
+            "to":null,"candidates":[],"reason":"Ready and verified PR","tier":tier}),
+    )
+    .v(2)
+    .id(format!("inputs-1-tier-{tier}"))
+    .about(About {
+        repo: Some("demo".into()),
+        issue: Some(99),
+        pr: Some(41),
+        head: Some(HEAD.into()),
+        ..Default::default()
+    });
+    coordinator.publish(decision).await.unwrap();
+    let name = format!("tier-{tier}");
+    assert_eq!(written.recv().await.unwrap(), json!({"labels":[name]}));
+    let keys = forge.doc_keys("doc.forge.tier.").await.unwrap();
+    assert_eq!(keys.len(), 1);
+    let mut saved = forge.doc_watch(&keys[0]).await.unwrap();
+    while saved.next().await.unwrap().unwrap().value["settled"] != true {}
 }
 
 // Exercise the real consumer settlement check and kit skip protocol.

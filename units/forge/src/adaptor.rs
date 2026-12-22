@@ -37,7 +37,9 @@ mod normalize;
 mod review;
 mod sync;
 mod threads;
+mod tiers;
 use normalize::Delivery;
+pub use tiers::Figures as TierFigures;
 
 pub const ROLE: &str = "forge";
 
@@ -60,6 +62,8 @@ pub struct Settings {
     pub risk: Figures,
     #[serde(default)]
     pub read: ReadFigures,
+    #[serde(default)]
+    pub tier: TierFigures,
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -80,6 +84,7 @@ struct Ingress {
     order: [Mutex<()>; 64],
     risk: risk::Risk,
     pulls: pulls::Pulls,
+    tiers: tiers::Tiers,
     stats: Arc<Stats>,
 }
 
@@ -110,8 +115,8 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// `file` is the host file that `cfg` came from: `[forge.risk]` and `[forge.read]`
-    /// are read again there.
+    /// `file` is the host file that `cfg` came from: `[forge.risk]`, `[forge.read]`
+    /// and `[forge.tier]` are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -126,6 +131,7 @@ impl Receiver {
         ready::validate(cfg)?;
         let figures = cfg.risk.valid()?;
         let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());
+        let tiers = tiers::Tiers::new(cfg.tier.valid()?, file.clone());
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -184,6 +190,7 @@ impl Receiver {
                 review_bot: cfg.review_bot.clone(),
                 risk: risk::Risk::new(&repos, figures, file),
                 pulls,
+                tiers,
                 repos,
                 hub,
                 stats: Arc::default(),
@@ -195,6 +202,7 @@ impl Receiver {
     pub async fn run(self) -> anyhow::Result<()> {
         let ingress = self.ingress.clone();
         risk::load(&ingress).await?;
+        tiers::load(&ingress).await?;
         let service = async move {
             use futures::stream::{FuturesUnordered, StreamExt};
             let mut refresh = ingress
@@ -207,8 +215,9 @@ impl Receiver {
             let mut workers = ready::workers(&ingress);
             workers.spawn(risk::work(ingress.clone()));
             workers.spawn(pulls::work(ingress.clone()));
+            workers.spawn(tiers::work(ingress.clone()));
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
-                .consume(&[ready::SUBJECT])
+                .consume(&[ready::SUBJECT, tiers::SUBJECT])
                 .ways(&["read"])
                 .start(read::Reader(ingress.clone()))
                 .await?;
