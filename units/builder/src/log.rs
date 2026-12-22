@@ -475,6 +475,47 @@ mod tests {
         }
     }
 
+    /// hgl-ai#3460: a full read and a read that starts inside the value.
+    #[test]
+    fn redacted_step_log_hides_every_shared_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = summary();
+        let mut step = StepSummary::new("check", StepStatus::Fail);
+        step.log = Some("check.log".into());
+        s.steps.push(step);
+        let cases = crate::redact::tests::cases();
+        for (kind, case) in ["inline", "whole"].iter().flat_map(|kind| {
+            cases[kind]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(move |c| (kind, c))
+        }) {
+            let log = format!("env: A=1 {}\nB=2, end\n", case["text"].as_str().unwrap());
+            std::fs::write(dir.path().join("check.log"), &log).unwrap();
+            let read = |range: Range<usize>| {
+                let range = format!("{}-{}", range.start, range.end);
+                let part = read_redacted(dir.path(), &s, Some("check"), Some(&range)).unwrap();
+                String::from_utf8(part).unwrap()
+            };
+            let full = read(0..log.len());
+            if *kind == "inline" {
+                let masked = case["masked"].as_str().unwrap();
+                assert_eq!(full, format!("env: A=1 {masked}\nB=2, end\n"));
+            }
+            for secret in case["secret"].as_array().into_iter().flatten() {
+                let secret = secret.as_str().unwrap();
+                assert!(!full.contains(secret), "{full}");
+                let start = log.find(secret).unwrap();
+                assert_eq!(read(start + 1..start + secret.len()), "[redacted]", "{log}");
+                assert!(
+                    read(start + 1..log.len()).starts_with("[redacted]"),
+                    "{log}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn redacted_step_tail_masks_private_key_continued_from_before_the_tail() {
         let dir = tempfile::tempdir().unwrap();
