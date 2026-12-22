@@ -447,13 +447,19 @@ impl GitWorkspace {
     }
 
     /// Commits reachable from `head` and not from `base`, as `(sha, message)`.
+    /// The forge acts on a message that is not UTF-8 too, so it is read as
+    /// far as it can be.
     pub async fn commit_messages(&self, base: &str, head: &str) -> Result<Vec<(String, String)>> {
         check_head(base)?;
         check_head(head)?;
         let range = format!("{base}..{head}");
-        let raw = self
-            .run_checked(&["log", "-z", "--format=%H%n%B", &range], None, None)
+        let log = self
+            .run_raw(&["log", "-z", "--format=%H%n%B", &range], None, None)
             .await?;
+        if !log.status.success() {
+            return Err(invalid("git log failed"));
+        }
+        let raw = String::from_utf8_lossy(&log.stdout);
         let mut out = Vec::new();
         for record in raw.split('\0') {
             if record.is_empty() {

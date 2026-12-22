@@ -2,6 +2,7 @@
 //! on the evidence so far, push once and state the outcome. A restart settles
 //! an outstanding push before anything else (v2: crates/gh/src/land/service.rs).
 use crate::{
+    closing,
     count::Counted,
     evidence::{Target, complete_originals},
     git::full_head,
@@ -823,6 +824,14 @@ impl Lander {
             }
             Err(e) => return Err(e),
         };
+        // The push brings these commits to `main`, and the forge acts on their
+        // closing keywords then.
+        let commits = ws.commit_messages(&main, &ask.head).await?;
+        let closes = closing::check(&s.full(&ask.repo), ask.task(), &commits);
+        if closes.is_err() {
+            j.standing.take(1, closes);
+            return Ok(j);
+        }
         let target = Target {
             repo: &ask.repo,
             issue: ask.task(),

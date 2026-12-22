@@ -827,6 +827,96 @@ async fn a_moved_head_and_a_conflict_are_refused_without_a_gate() -> Result<()> 
     Ok(())
 }
 
+/// The head's change in commits with these messages, on a `main` with one
+/// more commit if it has a message.
+async fn reworded(fleet: &mut Fleet, main: Option<&str>, messages: &[&[u8]]) -> Result<()> {
+    let (ws, s) = (fleet.rig.primary.clone(), fleet.rig.staged.clone());
+    let write = async |tree: &str, parent: &str, message: &[u8]| {
+        let who = "test <test@example.invalid> 0 +0000";
+        let head = format!("tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\n\n");
+        let commit = [head.as_bytes(), message].concat();
+        let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+        let id = ws.run_checked(&args, None, Some(&commit)).await?;
+        Ok::<_, anyhow::Error>(id.trim().to_owned())
+    };
+    let mut base = s.main.clone();
+    if let Some(message) = main {
+        base = write(&ws.tree_of(&base).await?, &base, message.as_bytes()).await?;
+    }
+    let (tree, mut head) = (ws.tree_of(&s.head).await?, base.clone());
+    for message in messages {
+        head = write(&tree, &head, message).await?;
+    }
+    for (name, to) in [(MAIN, &base), (SOURCE, &head), ("refs/pull/34/head", &head)] {
+        ws.run_checked(&["update-ref", name, to], None, None)
+            .await?;
+    }
+    let remote = &fleet.rig.remote;
+    fleet.rig.staged = remote.stage(34, &base, &head, Time::UNIX_EPOCH).await?;
+    Ok(())
+}
+
+/// hgl-ai#3446: the forge closes what a commit names once `main` has it. The
+/// ask ends, whatever else it lacks, and no gate is asked for.
+#[tokio::test]
+async fn a_commit_may_close_the_task_and_no_other_issue() -> Result<()> {
+    let fixes: &[u8] = b"Fix the parser. Fixes #99";
+    for (main, messages, said) in [
+        (
+            None,
+            vec![fixes],
+            Some("would close #99, which is not the task: \"Fixes #99\""),
+        ),
+        (None, vec![fixes, b"Fixes #12"], Some("would close #99")),
+        (
+            None,
+            vec![b"does not close #12"],
+            Some("would close #12 by a negated keyword"),
+        ),
+        (None, vec![b"reopens #12"], Some("would reopen #12")),
+        (
+            None,
+            vec![b"not UTF-8: \xff\n\nFixes #99"],
+            Some("would close #99"),
+        ),
+        (None, vec![b"Fixes #12"], None),
+        // What is on `main` already closes nothing any more.
+        (Some("Fixes #99"), vec![b"Fixes #12"], None),
+    ] {
+        let (mut fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        reworded(&mut fleet, main, &messages).await?;
+        let s = fleet.rig.staged.clone();
+        let first = format!("{}~{}", s.head, messages.len() - 1);
+        let named = fleet.rig.primary.resolve_commit(&first).await?;
+        fleet.publish(&fleet.facts().await?).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        until(&lander, &hub, |hub| ended(hub) || landed(hub)).await;
+        let refused = stated(&hub, REFUSED);
+        let Some(said) = said else {
+            assert!(refused.is_empty() && landed(&hub));
+            running.stop().await?;
+            continue;
+        };
+        let body = &refused[0].body;
+        assert_eq!(
+            (&body["failure"], &body["kind"]),
+            (&json!("blocked"), &json!("BLOCKED"))
+        );
+        assert_eq!(body["retry"], false);
+        let line = body["line"].as_str().unwrap();
+        assert!(
+            line.contains(&format!("commit {} {said}", &named[..12])),
+            "{line}"
+        );
+        assert_eq!(row(&stated(&hub, STATUS).pop().unwrap(), 1).0, "fails");
+        assert!(fleet.gates.lock().unwrap().is_empty());
+        assert_eq!(fleet.on(MAIN).await?, s.main);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 /// The event arrives after the attempt is saved, before the forge accepts.
 async fn during_dispatch(concerns: bool) -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;

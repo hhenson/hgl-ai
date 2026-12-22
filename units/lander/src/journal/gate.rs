@@ -395,7 +395,8 @@ impl Gate<'_> {
         };
         let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
         let risk = st.take(1, risk);
-        if let Some((_, labels)) = &risk {
+        if let Some((at, labels)) = &risk {
+            st.take(1, at.closes_only_the_task());
             st.take(7, require_unheld(&labels.pr.current, self.hold_labels));
         }
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
