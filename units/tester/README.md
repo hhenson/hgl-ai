@@ -40,7 +40,9 @@ scope (build, purpose, kind and the rest) says otherwise. A build's record
 must hold that role's request with the bridge's stamp. A control seat is known by its name (`notify`),
 a worker or topic by its parts (`notify_parts`), never by a rendered name.
 Gate, release, artifact and night runs have no asker. A build event is
-read by the version it carries and must restate its build's request. The
+read by the version it carries and must restate its build's request. One
+that does not, or whose build record is missing or invalid, is refused: it
+starts no run and holds up no later event. The
 start event names the asker. A completed run sends `note.test` once, as
 `test-RUN` with the original ask in `about.ask`, also after reuse,
 `again`, `fresh` or a restart. A run that did not run sends no note.

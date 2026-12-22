@@ -251,9 +251,20 @@ impl Unit for Tester {
         }
         match self.jobs.handle(ctx.hub.as_ref(), m).await {
             Ok(()) => Handled::Done,
+            Err(e) if e.is::<Refusal>() => Handled::Refused(self.jobs.told(m, &e)),
             Err(e) => Handled::Stuck(self.jobs.told(m, &e)),
         }
     }
+}
+
+/// What is wrong with a message itself. No later try would take it, so it
+/// must not hold up those that follow.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Refusal(String);
+
+fn refusal(e: anyhow::Error) -> anyhow::Error {
+    Refusal(e.to_string()).into()
 }
 
 async fn acquire<'a>(
@@ -1069,18 +1080,28 @@ impl Worker {
         }
         Ok(change)
     }
+    /// A run for a role names it from its start to its end. So the builder's
+    /// record must show that role's request first: without one there is no
+    /// run, and nobody is told of any.
+    async fn check_asked(&self, h: &dyn Hub, id: &str, r: &Value) -> Result<()> {
+        let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
+        let read = || async { Ok(h.doc_get(&name).await?) };
+        let doc = retry_unreachable(h, id, read).await?;
+        let doc = doc.context("unknown build").map_err(refusal)?;
+        // An error is this host's own, and is tried again.
+        if let Some(why) = self.lane.judge_build(&name, &doc.value)? {
+            return Err(Refusal(why).into());
+        }
+        crate::asker::check_build(r, &doc.value).map_err(refusal)
+    }
     async fn handle(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match m.env.kind.as_str() {
             "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
                 let id = next_id(m, field(b, "id")?);
-                let r = plan::event(h, &self.lane.cfg.host, &id, m, b)?;
-                // A record that cannot be read ends the run with its reason.
-                let build = field(b, "id")?;
-                if crate::asker::of(&r)?.is_some()
-                    && let Ok(build) = retry_unreachable(h, &id, || self.lane.build(h, build)).await
-                {
-                    crate::asker::check_build(&r, &build)?;
+                let r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
+                if crate::asker::of(&r).map_err(refusal)?.is_some() {
+                    self.check_asked(h, &id, &r).await?;
                 }
                 self.submit(h, r).await?;
             }
