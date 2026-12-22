@@ -162,6 +162,8 @@ pub struct Launch {
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
+    /// The one directory below which the command may have named Unix sockets.
+    pub(super) sockets: Option<PathBuf>,
     profile: &'static str,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
@@ -252,6 +254,7 @@ impl Launcher {
             fenced: self.fenced.clone(),
             recorded,
             roots: writable.collect(),
+            sockets: None,
             diagnostics: None,
             registration: None,
             profile: match what {
@@ -466,6 +469,9 @@ impl Launch {
         }
         for root in &self.roots {
             command.arg("--writable").arg(root);
+        }
+        if let Some(dir) = &self.sockets {
+            command.arg("--sockets").arg(dir);
         }
         if self.packed {
             // Grant the tester executable itself. Recipe variables are data
