@@ -10,6 +10,7 @@ use kit::{
     Answer, Clock, Deliveries, HubError, Place,
     hub::{Acker, EventStep, NoteInbox, Result, Revisions, Seat, SendReceipt, StreamState},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
 #[derive(Clone, Debug)]
@@ -25,6 +26,8 @@ pub(super) struct Link {
     hub: Arc<dyn Hub>,
     shown: tuning::Shown,
     seats: Arc<watch::Sender<SeatLoop>>,
+    /// Set by a stop: no call is made again from then on.
+    stopping: Arc<AtomicBool>,
     /// Why the call that waits now was not answered.
     fault: Arc<Mutex<Option<HubError>>>,
 }
@@ -82,12 +85,18 @@ impl Link {
             hub,
             shown,
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
+            stopping: Default::default(),
             fault: Default::default(),
         }
     }
 
     pub fn serving(&self) -> Serving {
         Serving(self.clone())
+    }
+
+    /// The loop is to end for a stop, which an outage must not hold up.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
     }
 
     /// From here on seats are held, and an outage is waited out.
@@ -141,6 +150,9 @@ impl Link {
                 Err(e @ HubError::Unreachable { .. })
                     if matches!(*self.seats.borrow(), SeatLoop::Serves) =>
                 {
+                    if self.stopping.load(Ordering::Relaxed) {
+                        return Err(e);
+                    }
                     e
                 }
                 answered => {

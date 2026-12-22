@@ -11,3 +11,5 @@ name = "integration"
 run = "tests/integration"
 needs = ["tool:nats-server", "tool:forgejo", "tool:git", "tool:sqlite3", "step:unit"]
 time = "10m"
+# The forge says that it is ready on one, and the receiver holds a push on another.
+sockets = true

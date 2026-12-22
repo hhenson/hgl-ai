@@ -115,7 +115,7 @@ names the seat program of a runtime where it is not `seat-<runtime>`.
 of that program.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
-`late_note_s` (30), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`late_note_s` (30), `held_notes` (64), `return_after_s` (1), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300) and `usage_age_s` (3600). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
@@ -147,6 +147,25 @@ so `Bridge::start(..).await?.join().await?` returns it. `Bridge::serve`, and so
 the program, ends at once in that error, for its manager to start it again: exit
 10 where the hub was away for longer than the lease. An outage
 while the bridge still starts ends it in the same way.
+
+## Notes that wait
+
+A worker's inbox gives later notes while earlier ones are unacknowledged
+(kit `note_inbox`), so a reply or a closure passes the notes that wait
+(#2538). A control seat's inbox still gives one unacknowledged note at a
+time: it reads its topics' subjects too, which `note_inbox` does not take.
+
+- The first `held_notes` waiting notes of a worker's inbox stay whole in
+  memory, replies and closures apart. A later one keeps its envelope, and is
+  read again at its place when a turn takes it (`held.rs`).
+- A stop of `Bridge::serve` returns every held delivery, so that the next
+  start is given each soon. It comes again after `return_after_s`: the hub
+  may hear that the inbox closed after it hears of the return, and a note
+  that came at once could go to the stopping process. A stop does not wait
+  for a hub that does not answer.
+- After a bridge that did not return them, they come again when their
+  acknowledgement wait ends (five minutes). Until all have, only replies and
+  closures pass, so that the other notes keep their order.
 
 ## Workers and topics
 

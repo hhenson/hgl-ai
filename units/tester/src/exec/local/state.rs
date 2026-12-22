@@ -443,6 +443,7 @@ mod tests {
                 mem_bytes: 0,
                 time: std::time::Duration::ZERO,
                 address_limit: false,
+                sockets: false,
                 macos_debug: false,
             };
             self.states.attempt(&self.ws, &step, cancel)

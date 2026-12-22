@@ -127,6 +127,7 @@ name="integration"
 run="tests/check second"
 parser="cargo"
 needs=["step:unit"]
+sockets=true
 [[step]]
 name="night"
 on=["nightly"]
@@ -137,8 +138,8 @@ parser="cargo"
 set -eu
 test ! -e .git
 case "$1" in
-first) touch ran ;;
-second) test -f ran ;;
+first) touch ran; test ! -e "$TMPDIR/sockets" ;;
+second) test -f ran; test -e "$TMPDIR/sockets" ;;
 night) echo "test night ... FAILED"; exit 1;;
 esac
 echo "test $1 ... ok"

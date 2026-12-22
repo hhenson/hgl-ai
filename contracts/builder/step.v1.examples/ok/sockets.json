@@ -1,0 +1,9 @@
+{
+  "name": "integration",
+  "run": "tests/integration",
+  "needs": [
+    "tool:git"
+  ],
+  "time": "10m",
+  "sockets": true
+}

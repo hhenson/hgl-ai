@@ -172,6 +172,10 @@ change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
 of a step whose recipe sets no `min_jobs`, while memory allows. The tester
 logs the value at its start, and a restart applies a change. `HGL_AI_CAP`
 selects the cap program.
+A step has no named Unix socket on Linux. One with `sockets = true` in
+`tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
+passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;
+cap refuses the flag elsewhere, so such a step names its `platforms`.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index

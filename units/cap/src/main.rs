@@ -23,6 +23,9 @@ enum Cli {
         ruleset: i32,
         #[arg(long, allow_negative_numbers = true)]
         refused: i32,
+        /// The line to the supervisor that serves the run's named Unix sockets.
+        #[arg(long)]
+        sockets: Option<i32>,
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
@@ -60,6 +63,10 @@ pub struct Args {
     /// A directory to read and never write. For fetch, a checkout.
     #[arg(long, value_name = "DIR")]
     readable: Vec<PathBuf>,
+    /// Allow named Unix sockets below this directory, which must be in a writable one.
+    /// Without it a sandboxed run on Linux has none. Linux only.
+    #[arg(long, value_name = "DIR")]
+    sockets: Option<PathBuf>,
     /// The command and its arguments.
     #[arg(value_name = "CMD", required = true, allow_hyphen_values = true, value_parser = clap::value_parser!(OsString))]
     command: Vec<OsString>,
@@ -115,6 +122,7 @@ fn run(args: Args) -> std::io::Result<i32> {
         args.profile,
         &args.writable,
         &args.readable,
+        args.sockets.as_deref(),
         &executable,
         &args.command[1..],
     )?;
@@ -144,8 +152,12 @@ fn main() -> ExitCode {
         Cli::Step {
             ruleset,
             refused,
+            sockets,
             command,
-        } => return ExitCode::from(sandbox::confine_and_exec(ruleset, refused, &command) as u8),
+        } => {
+            let status = sandbox::confine_and_exec(ruleset, refused, sockets, &command);
+            return ExitCode::from(status as u8);
+        }
     };
     match done {
         Ok(status) => ExitCode::from(status as u8),

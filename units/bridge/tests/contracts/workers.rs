@@ -4552,3 +4552,90 @@ async fn a_close_run_again_that_a_restart_cuts_ends_and_runs_once_more() {
     running.stop().await.unwrap();
     w.check();
 }
+
+/// Notes that an earlier bridge was given and did not settle come again later
+/// than new ones (#2538). Until they have, only a reply passes.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn notes_given_before_a_restart_keep_their_order_and_a_reply_passes_them() {
+    use futures::StreamExt;
+    use hgl_ai_kit::Hub;
+    use sha2::{Digest, Sha256};
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    running.stop().await.unwrap();
+    w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))
+        .await;
+    let old = w.assign("old").await;
+    // As the stopped bridge's inbox had it: given, and to come again later.
+    let hub = w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}"));
+    let durable = format!("seat-{:x}", Sha256::digest("worker.impl.demo.12"));
+    let mut inbox = hub.note_inbox(&durable, &worker("impl")).await.unwrap();
+    let given = inbox.deliveries.next().await.unwrap().unwrap();
+    let later = std::time::Duration::from_secs(60);
+    given.nak(later).await.unwrap();
+    drop(inbox);
+    w.assign("new").await;
+    let running = w.start().await;
+    w.built(&worker("impl"), "built", ASK).await;
+    let ended = |n: usize| {
+        move |hub: &MemoryHub| {
+            let turns = messages(hub, "evt.bridge.turn");
+            let noted = turns
+                .iter()
+                .filter(|t| t.body["notes"][0]["id"].is_string());
+            noted.filter(|t| t.body["phase"] != "started").count() == n
+        }
+    };
+    w.h.p.hub.until(ended(1)).await;
+    assert_eq!(notes_of(&w.roles.runs()), [json!("built")]);
+    w.h.p
+        .clock
+        .advance(chrono::Duration::from_std(later).unwrap());
+    w.h.p.hub.until(ended(3)).await;
+    assert_eq!(
+        notes_of(&w.roles.runs()),
+        ["built", "old", "new"].map(|id| json!(id))
+    );
+    w.acked_by(&old, 1).await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A served stop returns what the bridge holds, so that the next start is
+/// given each note at once, not when its acknowledgement wait ends.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_stop_returns_every_held_note() {
+    let w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    running.stop().await.unwrap();
+    w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))
+        .await;
+    let held = [w.assign("one").await, w.assign("two").await];
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let hub = std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}")));
+    let stop_on = async { stopped.await.unwrap() };
+    let at = w.h.p.clock.now();
+    let served = tokio::spawn(Bridge::serve(hub, w.h.opts.clone(), at, stop_on));
+    w.h.p
+        .hub
+        .until(|hub| {
+            let taken = messages(hub, "evt.bridge.note");
+            ["one", "two"]
+                .iter()
+                .all(|id| taken.iter().any(|m| m.body["note"] == *id))
+        })
+        .await;
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    let returned = Ev::Nak(std::time::Duration::from_secs(1));
+    for place in &held {
+        let events = w.h.p.hub.events(place);
+        assert!(events.contains(&returned), "{place}: {events:?}");
+        assert!(!events.contains(&Ev::Ack), "{place}: {events:?}");
+    }
+    assert!(w.roles.runs().is_empty());
+}

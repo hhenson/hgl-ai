@@ -33,6 +33,12 @@ pub struct Tuning {
     /// No model starts under a login that was last read longer ago than this,
     /// or than a guard of the rules takes.
     pub usage_age_s: u32,
+    /// How many waiting notes of one worker's inbox stay whole in memory,
+    /// replies apart. A later one is read again when a turn takes it.
+    pub held_notes: u32,
+    /// A note returned at a stop comes again after this, by when the stopping
+    /// process no longer pulls it.
+    pub return_after_s: u32,
 }
 
 impl Default for Tuning {
@@ -47,12 +53,14 @@ impl Default for Tuning {
             usage_min_s: 60,
             usage_limit_s: 300,
             usage_age_s: 3600,
+            held_notes: 64,
+            return_after_s: 1,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 9] {
+    fn rows(&self) -> [(&'static str, u32); 11] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -63,6 +71,8 @@ impl Tuning {
             ("usage_min_s", self.usage_min_s),
             ("usage_limit_s", self.usage_limit_s),
             ("usage_age_s", self.usage_age_s),
+            ("held_notes", self.held_notes),
+            ("return_after_s", self.return_after_s),
         ]
     }
 
@@ -84,6 +94,10 @@ impl Tuning {
 
     pub(super) fn debt_retry(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.debt_retry_s.into())
+    }
+
+    pub(super) fn return_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.return_after_s.into())
     }
 
     pub(super) fn hub_retry(&self) -> chrono::Duration {
