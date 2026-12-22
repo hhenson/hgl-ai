@@ -33,6 +33,9 @@ records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
 `remote.checks` and `remote.cap` to paths on the executor. The lane checks
 all three commands there before taking ownership. Tree owns the checkout
 and its removal. The proxy stages requested inputs in remote scratch.
+A checkout stays with its build until every remote command that may write
+there is proven gone. The build answers at once, and the builder tries to
+free the checkout again every 30 seconds and at its next start.
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional

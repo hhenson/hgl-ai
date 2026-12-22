@@ -15,7 +15,69 @@ pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
     }
 }
 
+/// The ended builds whose checkout an unproven command may still write. Each one's record
+/// keeps `taking_tree`, so a restart finds it again.
+#[derive(Default)]
+pub(super) struct Kept {
+    builds: Mutex<BTreeSet<String>>,
+    added: tokio::sync::Notify,
+}
+
+impl Kept {
+    pub(super) fn add(&self, id: &str) {
+        self.builds.lock().unwrap().insert(id.into());
+        self.added.notify_one();
+    }
+}
+
 impl Worker {
+    pub(super) async fn free_owned(&self, id: &str) -> Result<bool> {
+        let lane = self.lane.clone();
+        let user = id.to_owned();
+        tokio::task::spawn_blocking(move || lane.free_owned(&user)).await?
+    }
+
+    /// Try again to free the kept checkouts. One that is not free stays for the next try.
+    pub(super) async fn free_kept(&self, h: &dyn Hub) {
+        let builds = std::mem::take(&mut *self.kept.builds.lock().unwrap());
+        for id in builds {
+            match self.free_kept_build(h, &id).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%id, %error, "cannot free a kept checkout"),
+            }
+            self.kept.add(&id);
+        }
+    }
+
+    async fn free_kept_build(&self, h: &dyn Hub, id: &str) -> Result<bool> {
+        if !self.free_owned(id).await? {
+            return Ok(false);
+        }
+        loop {
+            let mut d = get(h, id).await?;
+            if d.value
+                .as_object_mut()
+                .is_none_or(|r| r.remove("taking_tree").is_none())
+            {
+                return Ok(true);
+            }
+            match h.doc_update(&d.name, d.value, d.revision).await {
+                Ok(_) => return Ok(true),
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    async fn kept_due(&self, h: &dyn Hub) {
+        self.kept.added.notified().await;
+        let clock = h.clock();
+        clock
+            .until(clock.now() + chrono::Duration::seconds(30))
+            .await;
+    }
+
     pub(super) async fn retry_due(&self, h: &dyn Hub) {
         self.retry_landing.notified().await;
         let clock = h.clock();
@@ -91,9 +153,16 @@ impl Worker {
                     worker.resume_landings(h.as_ref()).await?;
                 }
             };
+            let kept = async {
+                loop {
+                    worker.kept_due(h.as_ref()).await;
+                    worker.free_kept(h.as_ref()).await;
+                }
+            };
             tokio::select! {
                 result = fence => result,
                 result = joins => result,
+                () = kept => unreachable!("the kept checkouts are retried for ever"),
             }
         }))
     }

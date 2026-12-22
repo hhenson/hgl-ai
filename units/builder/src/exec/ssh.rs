@@ -1433,12 +1433,68 @@ pub async fn supervise(
     let _ = tokio::task::spawn_blocking(move || c.close()).await;
 }
 
-/// A remote step left behind after a dropped connection or unreachable kill.
+/// A remote command whose end is not proven: it may still run and write.
+#[derive(Clone, PartialEq)]
 enum Orphan {
     /// Unrecorded `Ssh` (existing behavior): a remote shell PID.
     Pid(u32),
-    /// Recorded `Ssh` (BUILD-19): a recorded command's nonce, killed via guarded command.
-    Recorded(String),
+    /// Recorded `Ssh` (BUILD-19): killed via guarded command.
+    Recorded {
+        owner: OwnerMarker,
+        nonce: String,
+        /// What it may write; `None` for a tree command, which picks its checkout itself.
+        roots: Option<Vec<String>>,
+    },
+}
+
+impl Orphan {
+    /// Whether it may write in `dir`, or in any checkout for `None`.
+    fn touches(&self, dir: Option<&str>) -> bool {
+        let (
+            Self::Recorded {
+                roots: Some(roots), ..
+            },
+            Some(dir),
+        ) = (self, dir)
+        else {
+            return true;
+        };
+        roots
+            .iter()
+            .any(|root| Path::new(root).starts_with(dir) || Path::new(dir).starts_with(root))
+    }
+}
+
+/// A recorded command that was started. Unless [`Tracked::ended`] is called it becomes
+/// an [`Orphan`]: only proof drops it.
+struct Tracked<'a> {
+    orphans: &'a Mutex<Vec<Orphan>>,
+    orphan: Option<Orphan>,
+}
+
+impl Tracked<'_> {
+    fn ended(&mut self) {
+        self.orphan = None;
+    }
+
+    /// The wrapper answered with the command's own status, after emptying its session.
+    /// From 128 on, the wrapper itself may have been killed, or the session lost.
+    fn answered(&mut self, code: Option<i32>) {
+        if code.is_some_and(|c| c < 128) {
+            self.ended();
+        }
+    }
+}
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        if let Some(orphan) = self.orphan.take() {
+            self.orphans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(orphan);
+        }
+    }
 }
 
 /// The binary a POSIX remote runs as its helper ([`remote_helper`], hgl-ai#1445): this
@@ -1508,8 +1564,10 @@ pub struct ShellExecutor {
     work_dir: String,
     sdk: BTreeMap<String, String>,
     kick: Arc<tokio::sync::Notify>,
-    /// Remote step shells whose session dropped: killed at the next cleanup.
+    /// Commands not proven gone: killed by [`Executor::settle`], and kept until then.
     orphans: Mutex<Vec<Orphan>>,
+    /// A shorter limit for each remote command, in milliseconds (tests); 0 for none.
+    command_limit: std::sync::atomic::AtomicU64,
     /// Bytes of artifacts one step may bring back.
     artifact_limit: u64,
     /// `Some` for a builder service lane (BUILD-19); `None` for `build shell` (BUILD-14)
@@ -1553,6 +1611,7 @@ impl ShellExecutor {
             target: Target::Ssh(conn),
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
+            command_limit: Default::default(),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
             cap: "cap".into(),
@@ -1603,12 +1662,19 @@ impl ShellExecutor {
         self
     }
 
+    /// End each remote command after `limit` where that is sooner (tests); `None` lifts it.
+    #[doc(hidden)]
+    pub fn limit_commands(&self, limit: Option<Duration>) {
+        let ms = limit.map_or(0, |d| d.as_millis() as u64);
+        self.command_limit.store(ms, Ordering::SeqCst);
+    }
+
     pub(crate) fn with_checks(mut self, checks: &str) -> Self {
         self.checks = Some(checks.into());
         self
     }
 
-    pub(crate) fn with_cap(mut self, cap: &str) -> Self {
+    pub fn with_cap(mut self, cap: &str) -> Self {
         self.cap = cap.into();
         self
     }
@@ -1630,6 +1696,7 @@ impl ShellExecutor {
             target: Target::Container { digest },
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
+            command_limit: Default::default(),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
             cap: "cap".into(),
@@ -1742,12 +1809,29 @@ impl ShellExecutor {
             script,
         )
         .map_err(HostError::Failed)?;
-        Self::check_guarded(self.exec_raw(
+        let roots = (what != "tree").then(|| roots.to_vec());
+        let mut tracked = self.track(owner, &nonce, roots);
+        let out = self.exec_raw(
             &cmd.cmdline,
             cmd.stdin.as_deref(),
             timeout,
             Some((owner, &nonce)),
-        )?)
+        )?;
+        tracked.answered(out.code);
+        Self::check_guarded(out)
+    }
+
+    /// Track a recorded command from its start. A PowerShell start has its own list,
+    /// [`RemoteOwnership::cancelled_starts`].
+    fn track(&self, owner: OwnerMarker, nonce: &str, roots: Option<Vec<String>>) -> Tracked<'_> {
+        Tracked {
+            orphans: &self.orphans,
+            orphan: (self.dialect == Dialect::Posix).then(|| Orphan::Recorded {
+                owner,
+                nonce: nonce.into(),
+                roots,
+            }),
+        }
     }
 
     /// The staged remote helper of a recorded POSIX lane, staged or checked once per
@@ -1859,11 +1943,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         }
     }
 
-    /// Guarded kill of our own recorded command identified by `nonce`: returns `Ok(true)`
-    /// once its record was seen and drained, `Ok(false)` when its record does not exist
-    /// yet (still starting), or `Err` on unreachable / fenced.
-    fn kill_recorded_nonce(&self, nonce: &str) -> Result<bool, HostError> {
-        let (_, owner) = self.require_owner()?;
+    /// Guarded kill of our own recorded command identified by `nonce`. `Ok` is proof that
+    /// it does not run: its container is empty, it has no record and can no longer start,
+    /// or a newer owner fenced it, whose takeover empties the container.
+    fn kill_recorded_nonce(&self, owner: OwnerMarker, nonce: &str) -> Result<(), HostError> {
         let helper = self.helper()?;
         let cmd = remote_owner::guarded_kill_own_record(
             self.dialect,
@@ -1874,14 +1957,18 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             remote_owner::GRACE_SECS,
         )
         .map_err(HostError::Failed)?;
-        let out = self.exec_guarded(&cmd, SHORT)?;
-        if !out.ok {
-            return Err(HostError::Failed(format!(
-                "killing recorded remote command {nonce}: {}",
-                failure(&out)
-            )));
+        let out = self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), SHORT, None)?;
+        if remote_owner::parse_fenced(out.code, &out.stderr).is_some() {
+            return Ok(());
         }
-        Ok(remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1))
+        let says = |key| remote_owner::parse_kv_usize(&out.stdout, key);
+        if out.ok && (says("missing") == Some(1) || says("empty") == Some(1)) {
+            return Ok(());
+        }
+        Err(HostError::Failed(match says("left").filter(|_| out.ok) {
+            Some(left) => format!("remote command {nonce} still has {left} processes"),
+            None => format!("killing recorded remote command {nonce}: {}", failure(&out)),
+        }))
     }
 
     fn fence_windows_starts(&self, start: Option<(OwnerMarker, &str)>) -> Result<(), HostError> {
@@ -1933,6 +2020,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         timeout: Duration,
         start: Option<(OwnerMarker, &str)>,
     ) -> Result<Out, HostError> {
+        let timeout = match self.command_limit.load(Ordering::SeqCst) {
+            0 => timeout,
+            ms => timeout.min(Duration::from_millis(ms)),
+        };
         let Target::Ssh(conn) = &self.target else {
             let mut cmd = self.command(false);
             cmd.arg(cmdline);
@@ -2064,28 +2155,18 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         })
     }
 
-    fn kill_orphans(&self) -> Result<(), HostError> {
-        let orphans = std::mem::take(&mut *self.orphans.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut iter = orphans.into_iter();
-        while let Some(orphan) = iter.next() {
-            let res = match &orphan {
-                Orphan::Pid(pid) => self
-                    .exec_line(&self.dialect.kill_tree(*pid), SHORT)
-                    .map(|_| ()),
-                Orphan::Recorded(nonce) => self.kill_recorded_nonce(nonce).map(|_| ()),
-            };
-            if let Err(e) = res {
-                // Re-queue only when the remote is unreachable; a fenced/failed error
-                // means ownership moved and retrying would keep hitting the marker check.
-                if matches!(e, HostError::Unreachable(_)) {
-                    let mut guard = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.push(orphan);
-                    guard.extend(iter);
-                }
-                return Err(e);
-            }
+    fn orphans(&self) -> std::sync::MutexGuard<'_, Vec<Orphan>> {
+        self.orphans.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn kill_orphan(&self, orphan: &Orphan) -> Result<(), HostError> {
+        self.reachable()?;
+        match orphan {
+            Orphan::Pid(pid) => self
+                .exec_line(&self.dialect.kill_tree(*pid), SHORT)
+                .map(|_| ()),
+            Orphan::Recorded { owner, nonce, .. } => self.kill_recorded_nonce(*owner, nonce),
         }
-        Ok(())
     }
 
     /// Stream remote file `from` into local `to`, at most `budget` bytes: a file that
@@ -2371,6 +2452,7 @@ impl Executor for Ssh {
             r.error = Some(e);
             return r;
         }
+        let mut step_roots = Vec::new();
         let (recorded, cmdline, stdin_bytes) = if self.recorded.is_some() {
             let owner = match self.require_owner() {
                 Ok((_, owner)) => owner,
@@ -2415,7 +2497,10 @@ impl Executor for Ssh {
                 &roots,
                 &payload,
             ) {
-                Ok(cmd) => (Some((owner, nonce)), cmd.cmdline, cmd.stdin),
+                Ok(cmd) => {
+                    step_roots = roots;
+                    (Some((owner, nonce)), cmd.cmdline, cmd.stdin)
+                }
                 Err(e) => {
                     r.error = Some(e);
                     return r;
@@ -2440,7 +2525,6 @@ impl Executor for Ssh {
                 return r;
             }
         };
-        let recorded_nonce = recorded.as_ref().map(|(_, nonce)| nonce);
         let ack = (self.dialect == Dialect::PowerShell && stdin_bytes.is_some())
             .then(|| Arc::new(OnceLock::new()));
         let mut c = if ack.is_some() {
@@ -2473,6 +2557,9 @@ impl Executor for Ssh {
                 return r;
             }
         };
+        let mut tracked = recorded
+            .as_ref()
+            .map(|(owner, nonce)| self.track(*owner, nonce, Some(step_roots)));
         let transport_started = Instant::now();
         if let (Some(data), Some(mut w)) = (stdin_bytes, child.stdin.take()) {
             std::thread::spawn(move || {
@@ -2484,7 +2571,7 @@ impl Executor for Ssh {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         if let Some(out) = child.stdout.take() {
             let (file, pid, done) = (file.clone(), pid.clone(), done_tx.clone());
-            let strip_pid = recorded_nonce.is_none();
+            let strip_pid = recorded.is_none();
             std::thread::spawn(move || {
                 if strip_pid {
                     let mut rd = BufReader::new(out);
@@ -2564,33 +2651,21 @@ impl Executor for Ssh {
                 }
             }
             if killing.is_some() && !remote_killed {
-                if let Some(nonce) = recorded_nonce {
-                    match self.kill_recorded_nonce(nonce) {
-                        Ok(true) => remote_killed = true,
-                        // Still starting: wait for the record to appear.
-                        Ok(false) => {}
-                        Err(HostError::Unreachable(_)) => {
-                            self.orphans
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(Orphan::Recorded(nonce.clone()));
-                            remote_killed = true;
-                        }
-                        Err(HostError::Failed(why)) => {
-                            // Ownership lost (fenced) or failed: do not retry unguarded.
+                if let (Some((owner, nonce)), Some(tracked)) = (&recorded, &mut tracked) {
+                    match self.kill_recorded_nonce(*owner, nonce) {
+                        Ok(()) => tracked.ended(),
+                        // It stays tracked: the checkout is not freed before it is gone.
+                        Err(HostError::Failed(why) | HostError::Unreachable(why)) => {
                             tracing::warn!(nonce = %nonce, "guarded remote kill failed: {why}");
-                            remote_killed = true;
                         }
                     }
+                    remote_killed = true;
                 } else {
                     let p = pid.load(Ordering::SeqCst);
                     if p > 0 {
                         if self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
                             // Not reachable now: the next cleanup kills it.
-                            self.orphans
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(Orphan::Pid(p));
+                            self.orphans().push(Orphan::Pid(p));
                         }
                         remote_killed = true;
                     }
@@ -2604,26 +2679,14 @@ impl Executor for Ssh {
             std::thread::sleep(Duration::from_millis(50));
         };
         if ack.is_none() && killing.is_some() && !remote_killed {
-            if let Some(nonce) = recorded_nonce {
-                if matches!(
-                    self.kill_recorded_nonce(nonce),
-                    Err(HostError::Unreachable(_))
-                ) {
-                    self.orphans
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(Orphan::Recorded(nonce.clone()));
-                }
-            } else {
-                // The pid came with the last output, after the session ended.
-                let p = pid.load(Ordering::SeqCst);
-                if p > 0 && self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
-                    self.orphans
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(Orphan::Pid(p));
-                }
+            // The pid came with the last output, after the session ended.
+            let p = pid.load(Ordering::SeqCst);
+            if p > 0 && self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
+                self.orphans().push(Orphan::Pid(p));
             }
+        }
+        if let Some(tracked) = &mut tracked {
+            tracked.answered(status);
         }
         // Ask at once whether the session dropped, before the remote can come back.
         let dropped =
@@ -2679,19 +2742,9 @@ impl Executor for Ssh {
             r.exit = Some(if r.limit.is_some() { 124 } else { 143 });
         } else if dropped {
             r.unreachable = true;
-            if let Some(nonce) = recorded_nonce.filter(|_| ack.is_none()) {
-                self.orphans
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(Orphan::Recorded(nonce.clone()));
-            } else {
-                let p = pid.load(Ordering::SeqCst);
-                if p > 0 {
-                    self.orphans
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(Orphan::Pid(p));
-                }
+            let p = pid.load(Ordering::SeqCst);
+            if p > 0 {
+                self.orphans().push(Orphan::Pid(p));
             }
         } else if let Some(why) = remote_owner::parse_fenced(status, &tail) {
             r.error = Some(format!("remote ownership lost: {why}"));
@@ -2824,8 +2877,7 @@ impl Executor for Ssh {
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
-        self.fence_windows_starts(None)?;
-        self.kill_orphans()?;
+        self.settle(ws.job.as_deref())?;
         if let Some(dir) = &ws.job {
             if ws.tmp.starts_with(&format!("{dir}/tmp/")) {
                 self.remove(&ws.tmp)?;
@@ -2837,6 +2889,24 @@ impl Executor for Ssh {
             }
         }
         Ok(())
+    }
+
+    fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
+        self.fence_windows_starts(None)?;
+        let mut unproven = None;
+        // They stay listed while they are killed: a second caller must not read an
+        // empty list. A command still running here is not among them.
+        let orphans = self.orphans().clone();
+        for orphan in orphans {
+            match self.kill_orphan(&orphan) {
+                Ok(()) => self.orphans().retain(|o| *o != orphan),
+                Err(e) if orphan.touches(dir) => {
+                    unproven.get_or_insert(e);
+                }
+                Err(e) => tracing::warn!("a remote command is not proven gone: {e:?}"),
+            }
+        }
+        unproven.map_or(Ok(()), Err)
     }
 
     fn set_owner(&self, locks: i128, generation: u64) -> Result<(), HostError> {
@@ -3082,8 +3152,7 @@ impl Executor for Ssh {
 
     fn clean_all(&self, _: &BTreeSet<String>) -> Result<(), HostError> {
         self.reachable()?;
-        self.fence_windows_starts(None)?;
-        self.kill_orphans()?;
+        self.settle(None)?;
         if self.recorded.is_some() {
             self.verify_owner()?;
         }

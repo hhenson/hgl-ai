@@ -13,11 +13,12 @@
 //! - `token PID`: print the start token of PID, the `leader` of a session record:
 //!   `p:<starttime>` (Linux) or `u:<unique id>` (macOS). Exit 1 when it cannot be read.
 //! - `drain SID GRACE`: from inside the live session SID, TERM every other member, KILL
-//!   what is left after GRACE seconds.
+//!   what is left after GRACE seconds. Exit 1 if some still run.
 //! - `kill SID LEADER NONCE GRACE`: the takeover's kill of a recorded session; prints
-//!   `killed=<n>`. A process is signalled only on proof: the recorded leader lives with
-//!   its token, or the process carries `HGL_AI_RECORD=<NONCE>` (Linux). A live leader is
-//!   stopped first and killed last.
+//!   `killed=<n> left=<n>`, `left` the command's processes that still run. A process is
+//!   signalled only on proof: the recorded leader lives with its token, or the process
+//!   carries `HGL_AI_RECORD=<NONCE>` (Linux), in any session. A live leader is stopped
+//!   first and killed last.
 //! - `kill-record PATH GRACE`: `kill` for the session of the record at PATH.
 //! - `probe`: print [`probe_line`], which the proxy checks after staging.
 
@@ -25,13 +26,13 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::time::{Duration, Instant};
 
-use crate::container::{NONCE_ENV, valid_nonce};
+use crate::container::{NONCE_ENV, kill_carriers, nonce_carriers, valid_nonce};
 use crate::procs::{self, Process};
 
 /// The first argument that selects the remote helper in the hgl-ai binary.
 pub const ARG: &str = "__remote-helper";
 /// The helper's protocol: raised when an operation changes its arguments or output.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// How often a drain looks at the session again.
 const POLL: Duration = Duration::from_millis(50);
 /// How long KILL is given to take effect.
@@ -60,15 +61,12 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> i32 {
             None => 1,
         },
         Some("drain") => match (text(0).parse(), seconds(text(1))) {
-            (Ok(sid), Some(grace)) => {
-                drain(sid, grace);
-                0
-            }
+            (Ok(sid), Some(grace)) => i32::from(!drain(sid, grace)),
             _ => usage(),
         },
         Some("kill") => match (text(0).parse(), seconds(text(3))) {
             (Ok(sid), Some(grace)) => {
-                println!("killed={}", kill(sid, text(1), text(2), grace));
+                println!("{}", kill(sid, text(1), text(2), grace));
                 0
             }
             _ => usage(),
@@ -76,7 +74,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> i32 {
         Some("kill-record") => match seconds(text(1)) {
             Some(grace) => match read_record(text(0)) {
                 Some((sid, leader, nonce)) => {
-                    println!("killed={}", kill(sid, &leader, &nonce, grace));
+                    println!("{}", kill(sid, &leader, &nonce, grace));
                     0
                 }
                 None => {
@@ -191,18 +189,32 @@ fn wait_while(limit: Duration, mut busy: impl FnMut() -> bool) {
 }
 
 /// `drain SID GRACE`: run by the session's own leader, which lives, so every member is
-/// its command's.
-fn drain(sid: u32, grace: Duration) {
+/// its command's. Whether none is left.
+fn drain(sid: u32, grace: Duration) -> bool {
     if sid <= 1 {
-        return;
+        return true;
     }
     empty(sid, &|_| true, grace, &mut Default::default());
+    members(sid, &|_| true).is_empty()
 }
 
-/// `kill SID LEADER NONCE GRACE`: how many processes were signalled.
-fn kill(sid: u32, leader: &str, nonce: &str, grace: Duration) -> usize {
+/// What a kill did: the processes it signalled, and the command's that still run.
+#[derive(Debug, PartialEq, Eq)]
+struct Killed {
+    killed: usize,
+    left: usize,
+}
+
+impl std::fmt::Display for Killed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "killed={} left={}", self.killed, self.left)
+    }
+}
+
+/// `kill SID LEADER NONCE GRACE`.
+fn kill(sid: u32, leader: &str, nonce: &str, grace: Duration) -> Killed {
     if sid <= 1 || !valid_nonce(nonce) {
-        return 0;
+        return Killed { killed: 0, left: 0 };
     }
     let lives = || !leader.is_empty() && token(sid).is_some_and(|t| t == leader);
     let mut signalled = std::collections::BTreeSet::new();
@@ -218,9 +230,25 @@ fn kill(sid: u32, leader: &str, nonce: &str, grace: Duration) -> usize {
         && p.signal(libc::SIGKILL).is_ok()
     {
         signalled.insert(sid);
-        wait_while(KILL_WAIT, lives);
+        wait_while(KILL_WAIT, || lives() && running(sid));
     }
-    signalled.len()
+    // cap starts its command in a session of its own. The nonce still names it.
+    let killed = signalled.len() + kill_carriers(nonce);
+    let mut left: std::collections::BTreeSet<u32> =
+        members(sid, &keep).iter().map(Process::pid).collect();
+    left.extend(nonce_carriers(nonce).iter().map(Process::pid));
+    if lives() && running(sid) {
+        left.insert(sid);
+    }
+    Killed {
+        killed,
+        left: left.len(),
+    }
+}
+
+/// Whether `pid` is a process that has not exited: a zombie writes nothing.
+fn running(pid: u32) -> bool {
+    procs::list().iter().any(|p| p.pid == pid && !p.zombie)
 }
 
 /// The session id, leader token and nonce of the record at `path`.
@@ -274,9 +302,10 @@ mod tests {
 
     #[test]
     fn an_invalid_session_or_nonce_signals_nothing() {
-        assert_eq!(kill(0, "", NONCE, Duration::ZERO), 0);
-        assert_eq!(kill(1, "", NONCE, Duration::ZERO), 0);
-        assert_eq!(kill(4242, "", "not a nonce", Duration::ZERO), 0);
+        let nothing = Killed { killed: 0, left: 0 };
+        assert_eq!(kill(0, "", NONCE, Duration::ZERO), nothing);
+        assert_eq!(kill(1, "", NONCE, Duration::ZERO), nothing);
+        assert_eq!(kill(4242, "", "not a nonce", Duration::ZERO), nothing);
     }
 
     #[test]
@@ -295,7 +324,7 @@ mod tests {
     fn the_probe_names_protocol_os_and_arch() {
         assert_eq!(
             probe_line("linux", "x86_64"),
-            "hgl-ai-remote-helper protocol=1 os=linux arch=x86_64"
+            "hgl-ai-remote-helper protocol=2 os=linux arch=x86_64"
         );
     }
 }

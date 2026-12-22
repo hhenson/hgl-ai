@@ -1,0 +1,425 @@
+//! Remote commands that outlive their SSH session, with the real executor, the real
+//! remote scripts and helper, and a stand-in for ssh (hgl-ai#3014).
+#![cfg(all(feature = "integration", target_os = "linux"))]
+use hgl_ai_builder::{
+    build::Platform,
+    container::nonce_carriers,
+    exec::{
+        Cancel, Executor, HostError, StepRun, StepSpec, Workspace,
+        ssh::{Conn, Dialect, Ssh, set_helper_source},
+    },
+    lane::Lane,
+    service::Worker,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+#[path = "support/examples.rs"]
+#[allow(dead_code)]
+mod examples;
+
+const ID: &str = "20261222-120000-4c2a25";
+const KEY: &str = "host-a=demo=31";
+
+struct Remote {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    place: PathBuf,
+}
+
+impl Remote {
+    fn new() -> Self {
+        let exe = Path::new("bin/hgl-ai-builder");
+        set_helper_source(if exe.is_file() {
+            exe.canonicalize().unwrap()
+        } else {
+            env!("CARGO_BIN_EXE_hgl-ai-builder").into()
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let place = root.join("place");
+        for dir in ["src", "build", "tmp"] {
+            fs::create_dir_all(place.join(dir)).unwrap();
+        }
+        for name in ["tree", "checks", "cap"] {
+            std::os::unix::fs::symlink(support(name), root.join(name)).unwrap();
+        }
+        for name in ["never", "started"] {
+            let made = Command::new("mkfifo").arg(root.join(name)).status();
+            assert!(made.unwrap().success());
+        }
+        Self {
+            _tmp: tmp,
+            root,
+            place,
+        }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.root.join(name).to_str().unwrap().into()
+    }
+
+    fn ssh(&self, owner: i128) -> Arc<Ssh> {
+        let proxy = self.root.join("proxy");
+        let alias = self.root.to_str().unwrap();
+        let conn = Conn::direct(
+            "host-a",
+            alias,
+            support("session-ssh"),
+            &proxy,
+            Dialect::Posix,
+        )
+        .unwrap();
+        assert!(conn.check());
+        let ssh = Ssh::new(
+            Platform::Linux,
+            Dialect::Posix,
+            alias,
+            Default::default(),
+            conn,
+        )
+        .with_cap(&self.path("cap"))
+        .recorded();
+        ssh.set_owner(owner, 1).unwrap();
+        ssh.take_over(&Cancel::default()).unwrap();
+        Arc::new(ssh)
+    }
+
+    async fn lane(&self) -> Lane {
+        let cfg = json!({"host":"host-a","root":self.root.join("proxy"),"contracts":"unused",
+            "tree":"unused","checks":"unused","toolchain":"example","remote":{
+                "alias":self.root,"root":self.root,"platform":"linux","arch":"x86_64",
+                "dialect":"sh","ssh":support("session-ssh"),"tree":self.path("tree"),
+                "checks":self.path("checks"),"cap":self.path("cap")}});
+        let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+            .await
+            .unwrap();
+        lane.exec.set_owner(1, 1).unwrap();
+        lane.exec.take_over(&Cancel::default()).unwrap();
+        let write = |name: &str, value: Value| {
+            fs::write(self.root.join(name), value.to_string()).unwrap();
+        };
+        write("response.json", json!({"key":KEY,"dir":self.place}));
+        write("free.json", json!({"key":KEY,"freed":true}));
+        write(
+            "list.json",
+            json!([{"key":KEY,"host":"host-a","user":{"kind":"build","build":ID}}]),
+        );
+        lane
+    }
+
+    fn workspace(&self) -> Workspace {
+        let dir = |name: &str| self.place.join(name).to_str().unwrap().to_owned();
+        Workspace {
+            src: dir("src"),
+            build: dir("build"),
+            tmp: dir("tmp"),
+            job: Some(self.place.to_str().unwrap().into()),
+            clone: None,
+            base_sha: None,
+            slot: true,
+        }
+    }
+
+    /// A command that names itself, then waits for ever.
+    fn blocked(&self) -> String {
+        format!(
+            "echo $HGL_AI_RECORD $$ > {}; read -r _ < {}",
+            self.path("started"),
+            self.path("never")
+        )
+    }
+
+    /// The nonce and pid of the next command that starts.
+    fn started(&self) -> (String, u32) {
+        let line = fs::read_to_string(self.root.join("started")).unwrap();
+        let words: Vec<_> = line.split_whitespace().collect();
+        let [nonce, pid] = words[..] else {
+            panic!("no command started: {line}");
+        };
+        (nonce.into(), pid.parse().unwrap())
+    }
+
+    /// Run a step that waits for ever. `then` gets its nonce and pid, and the cancel.
+    fn step(
+        &self,
+        exec: &dyn Executor,
+        then: impl FnOnce(&str, u32, &Cancel),
+    ) -> (String, StepRun) {
+        let step = StepSpec {
+            name: "wait".into(),
+            script: self.blocked(),
+            cwd: ".".into(),
+            env: vec![],
+            scratch: None,
+            time: Duration::from_secs(600),
+            mem_bytes: 1 << 30,
+            address_limit: false,
+            macos_debug: false,
+            cargo: None,
+            track_profile: false,
+            cxx_seed: None,
+            limit_slice: false,
+            slice: None,
+        };
+        let cancel = Cancel::default();
+        std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                let log = self.root.join("step.log");
+                let run = exec.run_step(&self.workspace(), &step, &log, &cancel);
+                self.not_started(&format!("{run:?} {}", fs::read_to_string(log).unwrap()));
+                run
+            });
+            let (nonce, pid) = self.started();
+            then(&nonce, pid, &cancel);
+            (nonce, run.join().unwrap())
+        })
+    }
+
+    /// Give the reader of `started` this text if no command did.
+    fn not_started(&self, why: &str) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut open = fs::File::options();
+        open.write(true).custom_flags(libc::O_NONBLOCK);
+        if let Ok(mut file) = open.open(self.root.join("started")) {
+            file.write_all(why.as_bytes()).unwrap();
+        }
+    }
+
+    fn set(&self, name: &str, text: &str) {
+        fs::write(self.root.join(name), text).unwrap();
+    }
+    fn unset(&self, name: &str) {
+        fs::remove_file(self.root.join(name)).unwrap();
+    }
+    fn freed(&self) -> bool {
+        self.root.join("freed").exists()
+    }
+}
+
+/// End what a failed assertion left running.
+impl Drop for Remote {
+    fn drop(&mut self) {
+        for owner in fs::read_dir(self.root.join("records"))
+            .into_iter()
+            .flatten()
+        {
+            for record in fs::read_dir(owner.unwrap().path()).unwrap() {
+                let path = record.unwrap().path();
+                if let Some(nonce) = path.file_stem().and_then(|n| n.to_str()) {
+                    hgl_ai_builder::container::kill_carriers(nonce);
+                }
+            }
+        }
+    }
+}
+
+fn support(name: &str) -> PathBuf {
+    Path::new("tests/support")
+        .join(name)
+        .canonicalize()
+        .unwrap()
+}
+
+fn runs(nonce: &str) -> bool {
+    !nonce_carriers(nonce).is_empty()
+}
+
+fn stat(pid: u32, field: usize) -> u32 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let rest = stat.rsplit_once(')').unwrap().1;
+    rest.split_whitespace().nth(field).unwrap().parse().unwrap()
+}
+
+/// Kill the helper that waits for the session of `pid`, but nothing in the session.
+fn kill_waiting_helper(pid: u32) {
+    let leader = stat(pid, 3);
+    let helper = stat(leader, 1);
+    let line = fs::read_to_string(format!("/proc/{helper}/cmdline")).unwrap();
+    assert!(line.contains("__remote-helper\0session"), "{line}");
+    let killed = Command::new("kill")
+        .args(["-KILL", &helper.to_string()])
+        .status();
+    assert!(killed.unwrap().success());
+}
+
+fn git(src: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=e@example.invalid",
+        ])
+        .args(args)
+        .current_dir(src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+#[test]
+fn a_step_whose_kill_fails_stays_tracked() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let settled = || ssh.settle(remote.place.to_str());
+
+    // Control: the kill works.
+    let (nonce, run) = remote.step(&*ssh, |_, _, cancel| cancel.cancel());
+    assert!(run.stopped && !runs(&nonce), "{run:?}");
+    settled().unwrap();
+
+    remote.set("kill-fails", "all\n");
+    let (nonce, run) = remote.step(&*ssh, |_, _, cancel| cancel.cancel());
+    assert!(run.stopped && runs(&nonce), "{run:?}");
+    assert!(matches!(settled(), Err(HostError::Failed(_))));
+    assert!(ssh.cleanup(&remote.workspace()).is_err() && runs(&nonce));
+    // Another checkout does not wait for it.
+    ssh.settle(Some("/another/place")).unwrap();
+    remote.unset("kill-fails");
+    settled().unwrap();
+    assert!(!runs(&nonce));
+}
+
+#[test]
+fn a_step_whose_kill_does_not_answer_stays_tracked() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    remote.set("kill-hangs", "");
+    let (nonce, _) = remote.step(&*ssh, |_, _, cancel| {
+        ssh.limit_commands(Some(Duration::from_millis(100)));
+        cancel.cancel();
+    });
+    assert!(runs(&nonce) && ssh.settle(None).is_err());
+    ssh.limit_commands(None);
+    remote.unset("kill-hangs");
+    ssh.settle(None).unwrap();
+    assert!(!runs(&nonce));
+}
+
+#[test]
+fn a_step_whose_session_is_lost_on_a_healthy_connection_stays_tracked() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let (nonce, run) = remote.step(&*ssh, |_, pid, _| kill_waiting_helper(pid));
+    assert!(run.unreachable && runs(&nonce), "{run:?}");
+    ssh.settle(None).unwrap();
+    assert!(!runs(&nonce));
+}
+
+#[test]
+fn a_failed_kill_does_not_stop_the_next_one() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let (first, _) = remote.step(&*ssh, |_, pid, _| kill_waiting_helper(pid));
+    let (second, _) = remote.step(&*ssh, |_, pid, _| kill_waiting_helper(pid));
+    assert!(runs(&first) && runs(&second));
+    remote.set("kill-fails", &format!("{first}\n"));
+    assert!(ssh.settle(None).is_err() && runs(&first) && !runs(&second));
+    remote.unset("kill-fails");
+    ssh.settle(None).unwrap();
+    assert!(!runs(&first));
+}
+
+#[test]
+fn a_recorded_command_over_its_time_limit_is_ended() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let alias = format!("alias.wait=!{}", remote.blocked());
+    ssh.limit_commands(Some(Duration::from_millis(500)));
+    let nonce = std::thread::scope(|s| {
+        let git = s.spawn(|| ssh.git(remote.place.to_str().unwrap(), &["-c", &alias, "wait"]));
+        let (nonce, _) = remote.started();
+        assert!(matches!(git.join().unwrap(), Err(HostError::Failed(_))));
+        nonce
+    });
+    ssh.limit_commands(None);
+    assert!(runs(&nonce));
+    ssh.clean_all(&Default::default()).unwrap();
+    assert!(!runs(&nonce));
+}
+
+#[test]
+fn a_newer_owner_ends_the_tracking_and_the_command() {
+    let remote = Remote::new();
+    let old = remote.ssh(1);
+    remote.set("kill-fails", "all\n");
+    let (nonce, _) = remote.step(&*old, |_, _, cancel| cancel.cancel());
+    assert!(old.settle(None).is_err());
+    remote.unset("kill-fails");
+    let _new = remote.ssh(2);
+    assert!(!runs(&nonce));
+    old.settle(None).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_is_freed_only_after_its_commands_end() {
+    let remote = Remote::new();
+    let src = remote.place.join("src");
+    git(&src, &["init", "--quiet", "-b", "main"]);
+    git(&src, &["commit", "--quiet", "--allow-empty", "-m", "base"]);
+    git(&src, &["remote", "add", "origin", "."]);
+    let head = git(&src, &["rev-parse", "HEAD"]);
+    let lane = remote.lane().await;
+    let mut record = json!({"v":1,"id":ID,"host":"host-a","repo":"demo","unit":"demo","issue":31,
+        "head":head,"purpose":"iterate","platform":"linux","arch":"x86_64","executor":"ssh",
+        "started_at":"20261222T120000Z","steps":[],"log_dir":"","status":"running",
+        "taking_tree":true,"asked":{"request":{"body":{"head":head},
+        "env":{"about":{"repo":"demo","issue":31}}}}});
+
+    // The fetch of main outlives a failed `take`, before a workspace exists.
+    let block = remote.root.join("upload-pack");
+    fs::write(&block, format!("#!/bin/sh\n{}\n", remote.blocked())).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(&block, mode).unwrap();
+    let block = block.to_str().unwrap();
+    git(&src, &["config", "remote.origin.uploadpack", block]);
+    let nonce = std::thread::scope(|s| {
+        let take = s.spawn(|| lane.take(&record).map(|_| ()));
+        let (nonce, pid) = remote.started();
+        kill_waiting_helper(pid);
+        take.join().unwrap().unwrap_err();
+        nonce
+    });
+    remote.set("kill-fails", "all\n");
+    assert!(!lane.free_owned(ID).unwrap());
+    assert!(runs(&nonce) && !remote.freed());
+    remote.unset("kill-fails");
+    assert!(lane.free_owned(ID).unwrap());
+    assert!(!runs(&nonce) && remote.freed());
+    remote.unset("freed");
+    git(&src, &["config", "--unset", "remote.origin.uploadpack"]);
+
+    // The build gets its answer at once; the checkout stays its own until the step is
+    // gone, also after a restart.
+    lane.take(&record).unwrap();
+    let exec = lane.exec.clone();
+    remote.set("kill-fails", "all\n");
+    let (nonce, _) = remote.step(&*exec, |_, _, cancel| cancel.cancel());
+    let examples = examples::Examples::new();
+    let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
+    let hub = player.connect("builder");
+    let name = format!("doc.builder.build.{ID}");
+    record["asked"]["request"]["body"]["repo"] = "demo".into();
+    hub.doc_create(&name, record).await.unwrap();
+    let worker = Worker::new(lane);
+    worker.reconcile_runs(hub.clone()).await.unwrap();
+    let row = hub.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(
+        (&row["status"], &row["taking_tree"]),
+        (&"not-run".into(), &true.into())
+    );
+    assert!(runs(&nonce) && !remote.freed());
+    remote.unset("kill-fails");
+    worker.reconcile_runs(hub.clone()).await.unwrap();
+    let row = hub.doc_get(&name).await.unwrap().unwrap().value;
+    assert!(row["taking_tree"].is_null() && !runs(&nonce) && remote.freed());
+    worker.shutdown_remote().await;
+}

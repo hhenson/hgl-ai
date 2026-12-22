@@ -1,0 +1,45 @@
+#!/bin/sh
+# Stand in for ssh to a direct or a master connection. Each command gets a session of
+# its own, which outlives a killed client, as sshd's does.
+control=
+master=
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    -O) control=$2; shift 2 ;;
+    -o) case $2 in ControlMaster=yes) master=1 ;; esac; shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+state=$1
+shift
+case $control in
+  check) test -e "$state/up"; exit ;;
+  exit) rm -f "$state/up"; exit 0 ;;
+esac
+if [ -n "$master" ]; then
+  : > "$state/up"
+  read -r _ < "$state/never"
+fi
+[ ! -e "$state/down" ] || exit 255
+case $* in
+  *'hgl-ai-boot '*) exit 0 ;;
+  *' kill-record '*)
+    # The nonces whose kill fails, or hangs, one a line; `all` for each.
+    if [ -e "$state/kill-fails" ]; then
+      while read -r nonce; do
+        case "all $*" in *"$nonce"*) exit 2 ;; esac
+      done < "$state/kill-fails"
+    fi
+    if [ -e "$state/kill-hangs" ]; then read -r _ < "$state/never"; fi ;;
+esac
+# A login shell runs its last command in its own process.
+case $* in *"__remote-helper session"*) set -- "exec $*" ;; esac
+exec 3<&0
+setsid sh -c "$*" <&3 3<&- &
+wait "$!"
+code=$?
+# A command killed by a signal has no exit code, and ssh reports a lost session.
+if [ "$code" -gt 128 ] && [ "$code" -le 192 ]; then code=255; fi
+exit "$code"

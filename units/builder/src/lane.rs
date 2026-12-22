@@ -354,8 +354,9 @@ impl Lane {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("bad shell user"))?;
             let path = self.shell_marker(&user)?;
-            if let Some(_held) = crate::lock::FileLock::try_lock_existing(&path)? {
-                self.free_owned(&user)?;
+            if let Some(_held) = crate::lock::FileLock::try_lock_existing(&path)?
+                && self.free_owned(&user)?
+            {
                 fs::remove_file(path)?;
             }
         }
@@ -413,9 +414,25 @@ impl Lane {
             .fetch_main(src, repo)
             .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
     }
-    pub fn free(&self, key: &str, id: &str) -> Result<()> {
+    /// Give the tree back. `false`: a command of this build may still write in it, so it
+    /// stays the build's. The caller tries again later.
+    pub fn free(&self, key: &str, id: &str) -> Result<bool> {
+        // Without a workspace the build failed while it took the tree. Its directory
+        // is not known here, so a command in any checkout counts.
         let workspace = self.workspaces.lock().unwrap().remove(id);
-        let cleanup = workspace.map(|ws| self.exec.cleanup(&ws)).transpose();
+        let dir = workspace.as_ref().and_then(|ws| ws.job.clone());
+        let cleanup = workspace
+            .as_ref()
+            .map(|ws| self.exec.cleanup(ws))
+            .transpose();
+        // The cleanup's own commands count too.
+        if let Err(error) = self.exec.settle(dir.as_deref()) {
+            tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
+            if let Some(ws) = workspace {
+                self.workspaces.lock().unwrap().insert(id.into(), ws);
+            }
+            return Ok(false);
+        }
         let (exit, result) = self.tree_command(
             "free",
             &[],
@@ -424,7 +441,7 @@ impl Lane {
         // On replay another user may have taken the tree already.
         // Our build owes no further release in that case.
         if exit == Some(1) && result["code"] == "in-use" {
-            return Ok(());
+            return Ok(true);
         }
         if exit != Some(0) {
             bail!("{}", field(&result, "error")?);
@@ -434,22 +451,23 @@ impl Lane {
             "invalid tree free result"
         );
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
-        Ok(())
+        Ok(true)
     }
 
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
-    pub fn free_owned(&self, id: &str) -> Result<()> {
+    pub fn free_owned(&self, id: &str) -> Result<bool> {
+        let mut freed = true;
         let rows = self.tree("list", &[], None)?;
         for row in rows.as_array().context("invalid tree list")? {
             if row["host"] == self.cfg.host
                 && row["user"]["kind"] == "build"
                 && row["user"]["build"] == id
             {
-                self.free(field(row, "key")?, id)?;
+                freed &= self.free(field(row, "key")?, id)?;
             }
         }
-        Ok(())
+        Ok(freed)
     }
 
     pub fn take(&self, record: &Value) -> Result<(Workspace, String)> {

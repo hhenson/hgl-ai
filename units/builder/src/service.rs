@@ -211,6 +211,7 @@ pub struct Worker {
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
+    kept: Arc<owner::Kept>,
     shutdown: Cancel,
     finished: Arc<tokio::sync::Notify>,
 }
@@ -229,6 +230,7 @@ impl Worker {
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
             cleanup: Default::default(),
+            kept: Default::default(),
             shutdown: Cancel::default(),
         }
     }
@@ -461,11 +463,15 @@ impl Worker {
         // wait for a fresh build queued behind it on a single-slot lane.
         drop(permit);
         let mut released = false;
+        let mut freed = true;
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
         } else {
             admit_while(h.as_ref(), r, &name, cancel, async {
-                self.free(&tree_key, id).await?;
+                ensure!(
+                    self.free(&tree_key, id).await?,
+                    "an earlier command may still run in the checkout"
+                );
                 drop(main_guard.take());
                 released = true;
                 Ok(())
@@ -503,15 +509,21 @@ impl Worker {
                 tree_key = job.tree_key.clone();
             }
             let result = self.execute(h.clone(), r, job, cancel.clone()).await?;
-            self.free(&tree_key, id).await?;
+            freed = self.free(&tree_key, id).await?;
             released = true;
             result
         };
         if !released {
-            self.free(&tree_key, id).await?;
+            freed = self.free(&tree_key, id).await?;
         }
-        r.as_object_mut().unwrap().remove("taking_tree");
-        self.complete(h.as_ref(), d, summary, cancel).await
+        if freed {
+            r.as_object_mut().unwrap().remove("taking_tree");
+        }
+        self.complete(h.as_ref(), d, summary, cancel).await?;
+        if !freed {
+            self.kept.add(id);
+        }
+        Ok(())
     }
     async fn complete(
         &self,
@@ -549,6 +561,7 @@ impl Worker {
         finish(h, d, None).await
     }
     async fn prepare(&self, h: &dyn Hub, r: &Value) -> Result<Prepared> {
+        self.free_kept(h).await;
         let lane = self.lane.clone();
         let input = r.clone();
         let mut job =
@@ -558,7 +571,7 @@ impl Worker {
         }
         Ok(job)
     }
-    async fn free(&self, key: &str, id: &str) -> Result<()> {
+    async fn free(&self, key: &str, id: &str) -> Result<bool> {
         let lane = self.lane.clone();
         let tree = key.to_owned();
         let user = id.to_owned();
@@ -594,9 +607,14 @@ impl Worker {
             if d.value["status"] == "queued" {
                 self.dispatch(h.clone(), id.into());
             } else {
+                // The build ended, but its checkout was not free yet.
+                if !pending(&d.value) && d.value["taking_tree"] == true {
+                    self.kept.add(id);
+                }
                 self.recover(h.as_ref(), id, None).await?;
             }
         }
+        self.free_kept(h.as_ref()).await;
         if h.host().is_some() {
             self.resume_artifacts(h.clone(), true).await?;
             // Recovery may have finished a build without waking its peers.
@@ -608,25 +626,26 @@ impl Worker {
         let mut d = get(h, id).await?;
         ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if pending(&d.value) {
-            if d.value
-                .as_object_mut()
-                .unwrap()
-                .remove("taking_tree")
-                .is_some()
-            {
-                let lane = self.lane.clone();
-                let user = id.to_owned();
-                tokio::task::spawn_blocking(move || lane.free_owned(&user)).await??;
+            let mut freed = true;
+            if !d.value["taking_tree"].is_null() {
+                freed = self.free_owned(id).await?;
+                if freed {
+                    d.value.as_object_mut().unwrap().remove("taking_tree");
+                }
             }
             // Checkout can be the first time we see the requested steps.
             if let Some(error) = error {
                 if error.is::<crate::lane::InvalidSteps>() {
                     d.value["not_run_cause"] = "invalid-request".into();
                 }
-                finish(h, d, Some(&error.to_string())).await
+                finish(h, d, Some(&error.to_string())).await?;
             } else {
-                finish(h, d, Some("builder restarted")).await
+                finish(h, d, Some("builder restarted")).await?;
             }
+            if !freed {
+                self.kept.add(id);
+            }
+            Ok(())
         } else {
             publish(h, &d.value).await
         }
@@ -832,6 +851,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
     let mut body = r.clone();
     let about = change(r);
     for k in [
+        "taking_tree",
         "ready_key",
         "work_key",
         "checked_base",
