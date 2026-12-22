@@ -1,7 +1,10 @@
 //! The receiver hook in a real Forgejo with a protected main (#2962). The test
 //! plays the lander with plain Git pushes. Named pipes in the hook script are
 //! the barriers: one before the receiver's check, one while it holds its locks.
-use hgl_ai_forge::receiver::{Answer, Attempt, Evidence, Land, MARK, hub::Bound};
+use hgl_ai_forge::receiver::{
+    Answer, Attempt, By, Evidence, Land, MARK, Refusal,
+    hub::{Bound, Passed},
+};
 use hgl_ai_kit::{
     Draft, Hub, UtcClock,
     testing::layout::{LaidOut, Layout},
@@ -52,6 +55,12 @@ fn ok_both(cmd: &mut Command) -> String {
     let out = cmd.output().unwrap();
     assert!(out.status.success(), "{cmd:?}: {}", text(&out));
     text(&out)
+}
+
+/// A line of a branch's history before its time and after it.
+fn parts(line: &str) -> [&str; 2] {
+    let (who, rest) = line.split_once("> ").unwrap();
+    [&line[..=who.len()], rest.split_once(' ').unwrap().1]
 }
 
 fn write(path: &Path, text: &str, mode: u32) {
@@ -542,6 +551,16 @@ impl<'a> Repo<'a> {
     }
 
     fn probe(&self, issues: Option<&str>) -> Answer {
+        let said = self.question(issues);
+        let line = said
+            .lines()
+            .find_map(|l| l.split_once("hgl-receiver "))
+            .unwrap_or_else(|| panic!("no answer: {said}"));
+        serde_json::from_str(line.1.trim()).unwrap()
+    }
+
+    /// What the receiver says to a question, whether or not it is an answer.
+    fn question(&self, issues: Option<&str>) -> String {
         let object = self.commit("lander", &[]);
         let name = format!("refs/lander/probe/{}", hgl_ai_kit::hub::new_id());
         let mut cmd = self.push_many("lander", "owner", &[&format!("{object}:{name}")]);
@@ -550,12 +569,20 @@ impl<'a> Repo<'a> {
         }
         let out = cmd.output().unwrap();
         assert!(!out.status.success(), "a question is never stored");
-        let said = text(&out);
-        let line = said
-            .lines()
-            .find_map(|l| l.split_once("hgl-receiver "))
-            .unwrap_or_else(|| panic!("no answer: {said}"));
-        serde_json::from_str(line.1.trim()).unwrap()
+        text(&out)
+    }
+
+    /// The source branch's history.
+    fn history(&self) -> PathBuf {
+        self.bare(&self.source).join("logs").join(TASK)
+    }
+
+    /// Give the source branch's only move another time.
+    fn moved_at(&self, second: u64) {
+        let log = std::fs::read_to_string(self.history()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        let [who, zone] = parts(&log);
+        std::fs::write(self.history(), format!("{who} {second} {zone}")).unwrap();
     }
 
     async fn land(&self) -> Land {
@@ -571,7 +598,8 @@ impl<'a> Repo<'a> {
             base: self.base.clone(),
             head: self.head.clone(),
             visit: source.visit,
-            rules: Some(Evidence {
+            by: By::Rules,
+            evidence: Some(Evidence {
                 issues: issues.split(',').filter_map(|i| i.parse().ok()).collect(),
                 facts: source.facts,
                 hub: bound(&self.forge.hub).await,
@@ -582,6 +610,7 @@ impl<'a> Repo<'a> {
 
     fn mark_after(&self, previous: &str, land: Option<Land>) -> String {
         let attempt = Attempt {
+            v: 1,
             receiver: self.receiver.clone(),
             nonce: hgl_ai_kit::hub::new_id(),
             land,
@@ -803,13 +832,34 @@ async fn a_source_change_that_wins_refuses_both_refs() {
                 "since the attempt's visit"
             }
             "again" => {
-                // Deleted and made again in the second in which it was made.
-                let log = r.bare("owner").join("logs").join(TASK);
-                let same = std::fs::read(&log).unwrap();
+                // Deleted and made again by the same pusher. Only the time of
+                // the entry tells the two apart.
+                let same = std::fs::read_to_string(r.history()).unwrap();
                 r.move_source("", &r.head);
-                assert!(!log.exists());
-                r.move_source(&r.head, NONE);
-                std::fs::write(&log, same).unwrap();
+                assert!(!r.history().exists());
+                let who = same.split_once(' ').unwrap().1.split_once(' ').unwrap().1;
+                let (name, rest) = who.split_once(" <").unwrap();
+                let (email, _) = rest.split_once('>').unwrap();
+                let made = r.local(
+                    "owner",
+                    &[
+                        "-c",
+                        "core.logAllRefUpdates=true",
+                        "-c",
+                        &format!("user.name={name}"),
+                        "-c",
+                        &format!("user.email={email}"),
+                        "update-ref",
+                        "-m",
+                        same.trim_end().split_once('\t').unwrap().1,
+                        TASK,
+                        &r.head,
+                        NONE,
+                    ],
+                );
+                assert!(made.status.success(), "{}", text(&made));
+                let again = std::fs::read_to_string(r.history()).unwrap();
+                assert_eq!(parts(&again)[0], parts(&same)[0]);
                 "since the attempt's visit"
             }
             "rename" => {
@@ -851,6 +901,54 @@ async fn a_source_change_that_wins_refuses_both_refs() {
         r.assert_unmoved(change);
         assert!(r.refusals().contains(why), "{change}: {}", r.refusals());
     }
+}
+
+/// `git gc` writes the source branch's history into another file, with the same
+/// text. That is no move. In the protected repository the hook refuses its first
+/// step, `pack-refs`, and `gc` then leaves out the step that writes the history.
+#[tokio::test]
+async fn a_gc_between_the_question_and_the_landing_changes_no_visit() {
+    use std::os::unix::fs::MetadataExt;
+    let forge = Forge::start().await;
+    for (name, fork, gc) in [
+        ("own", false, &["reflog", "expire", "--all"][..]),
+        ("forked", true, &["gc", "--quiet"]),
+    ] {
+        let r = Repo::new(&forge, name, fork).await;
+        let land = r.land().await;
+        let file = || std::fs::metadata(r.history()).unwrap().ino();
+        // Open, so that no other file can take its number.
+        let _old = std::fs::File::open(r.history()).unwrap();
+        let before = file();
+        let gc = r.local(&r.source, gc);
+        assert!(gc.status.success(), "{}", text(&gc));
+        assert_ne!(file(), before, "{name}: the history is not written again");
+        assert_eq!(r.probe(Some("")).source.unwrap().visit, land.visit);
+        let mark = r.mark_after(&r.mark, Some(land));
+        ok(&mut r.landing(&mark));
+        r.assert_landed(&mark);
+    }
+}
+
+/// A branch made again within the second of its newest move would have the same
+/// history, so no visit is told before that second is over.
+#[tokio::test]
+async fn a_question_is_answered_once_the_newest_moves_second_is_over() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "second", false).await;
+    let now = || {
+        let now = std::time::SystemTime::now();
+        now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    };
+    let moved = now();
+    r.moved_at(moved);
+    r.probe(Some(""));
+    assert!(now() > moved);
+    // The clock went back: that second can come again.
+    r.moved_at(now() + 3600);
+    let said = r.question(Some(""));
+    assert!(said.contains("later than the forge's clock"), "{said}");
+    assert!(!said.contains("hgl-receiver "), "{said}");
 }
 
 /// While the receiver holds its locks no writer can change the source or the
@@ -973,7 +1071,7 @@ async fn a_wrong_or_missing_guard_moves_nothing() {
         ),
         (
             Land {
-                rules: good.rules.clone().map(|e| Evidence {
+                evidence: good.evidence.clone().map(|e| Evidence {
                     facts: "0".repeat(64),
                     ..e
                 }),
@@ -985,6 +1083,7 @@ async fn a_wrong_or_missing_guard_moves_nothing() {
         refuse(r.landing(&r.mark_after(&r.mark, Some(land))), why);
     }
     let elsewhere = Attempt {
+        v: 1,
         receiver: "0".repeat(32),
         nonce: hgl_ai_kit::hub::new_id(),
         land: Some(good.clone()),
@@ -1071,7 +1170,8 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
         let mark = r.mark_after(
             &r.mark,
             Some(Land {
-                rules: None,
+                by: By::Override,
+                evidence: None,
                 ..land
             }),
         );
@@ -1454,7 +1554,7 @@ async fn a_report_arrives_with_the_documented_hooks() {
         r.install_as_documented();
         // An override needs no hub, so it also lands without one.
         let mut land = r.land().await;
-        land.rules = None;
+        (land.by, land.evidence) = (By::Override, None);
         if !hub {
             let file = r.state().join("receiver.toml");
             let text = std::fs::read_to_string(&file).unwrap();
