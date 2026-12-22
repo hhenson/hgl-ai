@@ -398,12 +398,14 @@ uses. The check compares these paths with the unit's mount rules and names
 the setting that fails. It resolves them as Forgejo 15 does:
 
 - `[repository] ROOT`, `[server] APP_DATA_PATH`, `[log] ROOT_PATH` and the
-  indexer paths start at the work path.
+  indexer paths start at the work path. An indexer path counts only for a
+  `bleve` indexer that is on.
 - Attachments, LFS, avatars, archives, packages and Actions files start at
   `APP_DATA_PATH`, or at the path of the `[storage]` or `[storage.*]`
   section that they use. `LFS_CONTENT_PATH` and the avatar paths of
   `[picture]` stand in for the `PATH` of their own section. Storage that is
-  off or remote is left out. A storage type that Forgejo refuses fails.
+  off or remote is left out. A storage type that Forgejo refuses fails,
+  also for storage that is off.
 - A secret file has the escaped spelling of its URI as its name, so `%20`
   is three characters. A character that Forgejo would escape itself fails.
 

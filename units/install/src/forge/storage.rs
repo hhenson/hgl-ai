@@ -173,7 +173,8 @@ struct Feature {
     used: bool,
 }
 
-/// The local directory of each storage in use, for a `work` path that is absolute.
+/// The local directory of each storage in use, and each storage whose type Forgejo refuses, for
+/// a `work` path that is absolute.
 pub(super) fn directories(ini: &Ini, work: &str) -> Vec<Directory> {
     let on = |section| ini.boolean(section, "ENABLED") != Some(false);
     let feature = |name, section, used| Feature {
@@ -220,10 +221,13 @@ pub(super) fn directories(ini: &Ini, work: &str) -> Vec<Directory> {
     );
     let mut out = Vec::new();
     for feature in features {
-        // Forgejo resolves a storage that is off too.
-        let found = directory(&mut loading, ini, &data, &feature);
-        if let Some(directory) = found.filter(|_| feature.used) {
-            out.push(directory);
+        // Forgejo resolves a storage that is off too, and stops at a type that it refuses.
+        match directory(&mut loading, ini, &data, &feature) {
+            Ok(found) => out.extend(found.filter(|_| feature.used)),
+            Err(Refused) => out.push(Directory {
+                setting: Some(format!("{} {TYPE}", feature.name)),
+                path: None,
+            }),
         }
     }
     out
@@ -235,7 +239,7 @@ fn directory(
     ini: &Ini,
     data: &Path,
     feature: &Feature,
-) -> Option<Directory> {
+) -> Result<Option<Directory>, Refused> {
     let name = feature.name;
     if let (Some(section), Some((from, key))) = (feature.section, feature.older)
         && let Some(older) = loading.own(from, key)
@@ -251,22 +255,11 @@ fn directory(
         .kind
         .and_then(|key| loading.own("picture", key))
         .unwrap_or_default();
-    let target = loading.target(name, &kind, own);
-    let Ok(Target { section, from }) = target else {
-        return Some(Directory {
-            setting: Some(format!("{name} {TYPE}")),
-            path: None,
-        });
-    };
+    let Target { section, from } = loading.target(name, &kind, own)?;
     match loading.key(&section, TYPE).as_str() {
         "local" => {}
-        "minio" => return None,
-        _ => {
-            return Some(Directory {
-                setting: Some(format!("{name} {TYPE}")),
-                path: None,
-            });
-        }
+        "minio" => return Ok(None),
+        _ => return Err(Refused),
     }
     let label = |section: &str| match feature.older {
         _ if section.starts_with("storage") => "[storage] PATH".to_owned(),
@@ -298,10 +291,10 @@ fn directory(
             .map_or_else(|| data.to_owned(), PathBuf::from)
             .join(own);
     }
-    Some(Directory {
+    Ok(Some(Directory {
         setting,
         path: plain(path),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -376,6 +369,19 @@ mod tests {
         ]),
     ];
 
+    /// Settings with a feature off, and the setting that Forgejo refuses.
+    #[rustfmt::skip]
+    pub(super) const OFF: &[(&str, Option<&str>)] = &[
+        ("[server]\nLFS_START_SERVER = false\n[lfs]\nSTORAGE_TYPE = absent", Some("lfs STORAGE_TYPE")),
+        ("[actions]\nENABLED = false\n[actions.artifacts]\nSTORAGE_TYPE = absent", Some("actions_artifacts STORAGE_TYPE")),
+        ("[actions]\nENABLED = false\n[storage.actions_log]\nSTORAGE_TYPE = absent", Some("actions_log STORAGE_TYPE")),
+        ("[attachment]\nENABLED = false\nSTORAGE_TYPE = absent", Some("attachments STORAGE_TYPE")),
+        ("[packages]\nENABLED = false\nSTORAGE_TYPE = absent", Some("packages STORAGE_TYPE")),
+        ("[server]\nLFS_START_SERVER = false\n[lfs]\nPATH = x", None),
+        ("[server]\nLFS_START_SERVER = false\n[storage.lfs]\nPATH = s\n[lfs]\nPATH = own", None),
+        ("[actions]\nENABLED = false\n[actions.artifacts]\nSTORAGE_TYPE = minio", None),
+    ];
+
     const NAMES: [&str; 8] = [
         "attachments",
         "lfs",
@@ -416,9 +422,12 @@ mod tests {
         assert!(named("").is_empty());
         let off = "[lfs]\nPATH = x\n[attachment]\nENABLED = false\nPATH = x\n[packages]\nENABLED = false\nPATH = x\n[actions]\nENABLED = false\n[actions.artifacts]\nPATH = x";
         assert!(named(off).is_empty());
+        for (text, refused) in OFF {
+            assert_eq!(named(text), Vec::from_iter(*refused), "{text}");
+        }
         let remote = "[storage]\nSTORAGE_TYPE = minio\nPATH = x\n[attachment]\nPATH = x";
         assert!(named(remote).is_empty());
-        assert_eq!(named("[storage]\nSTORAGE_TYPE = private-marker\n").len(), 7);
+        assert_eq!(named("[storage]\nSTORAGE_TYPE = private-marker\n").len(), 8);
         for (text, name) in [
             ("[storage.packages]\nPATH = x", "[storage] PATH"),
             ("[packages]\nPATH = x", "[packages] PATH"),
@@ -522,6 +531,11 @@ mod fixtures {
             paths.sort();
             native.sort();
             assert_eq!(paths, native, "{text}\n{log}");
+        }
+        for (text, refused) in tests::OFF {
+            let (ok, log) = run(&format!("[security]\nSECRET_KEY = a\n{text}"))?;
+            let failed = !ok || log.contains("[E]");
+            assert_eq!(failed, refused.is_some(), "{text}\n{log}");
         }
         // The escape is part of the file name.
         fs::write(work.join("one two"), "secret")?;

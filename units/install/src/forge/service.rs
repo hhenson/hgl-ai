@@ -125,9 +125,17 @@ fn forgejo_variables(value: &str) -> Option<Vec<(String, String)>> {
     Some(found)
 }
 
-/// A group that the check can read, whether or not the service may have it.
+/// A group that the check can read, whether or not the service may have it. systemd takes only
+/// digits as an id: a `u32` without leading zeros that is not one of the two reserved values.
 fn group_readable(name: &str) -> bool {
-    name_ok(name) || matches!(name, "root" | "0")
+    if name.bytes().all(|b| b.is_ascii_digit()) {
+        return name == "0"
+            || !name.starts_with('0')
+                && name
+                    .parse()
+                    .is_ok_and(|id: u32| id != u32::MAX && id != u32::from(u16::MAX));
+    }
+    name == "root" || name_ok(name)
 }
 
 fn boolean(value: &str) -> Option<bool> {
@@ -778,7 +786,20 @@ mod tests {
         for value in ["%iCUSTOM=/other", "\"A=b", "WORD", "=x", r"A=\q"] {
             assert!(!check(&format!("Environment={value}\nEnvironment=")));
         }
-        for name in ["00", "%i", "two words", "\"git\"", "a/b", "a:b", "-1", "."] {
+        for name in [
+            "00",
+            "01",
+            "65535",
+            "4294967295",
+            "4294967296",
+            "%i",
+            "two words",
+            "\"git\"",
+            "a/b",
+            "a:b",
+            "-1",
+            ".",
+        ] {
             for later in ["", "svc"] {
                 assert!(!check(&format!("Group={name}\nGroup={later}")), "{name}");
             }

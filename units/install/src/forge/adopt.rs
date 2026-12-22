@@ -237,9 +237,20 @@ fn blocked(ini: &Ini, s: &ForgeServer, sandbox: &Sandbox) -> Vec<String> {
     }
     // Forgejo resolves these against its work path, and storage in its own way.
     let work = Path::new(&s.data_dir);
+    // Only a `bleve` indexer, the default, opens its path.
+    let bleve = |key| matches!(ini.get("indexer", key), None | Some("" | "bleve"));
+    let used = |key| match key {
+        "ISSUE_INDEXER_PATH" => bleve("ISSUE_INDEXER_TYPE"),
+        "REPO_INDEXER_PATH" => {
+            ini.boolean("indexer", "REPO_INDEXER_ENABLED") == Some(true)
+                && bleve("REPO_INDEXER_TYPE")
+        }
+        _ => true,
+    };
     let fixed = PATH_KEYS
         .into_iter()
         .filter(|(section, ..)| matches!(*section, "repository" | "server" | "log" | "indexer"))
+        .filter(|(_, key, _)| used(*key))
         .filter_map(|(section, key, _)| {
             let value = ini.get(section, key).filter(|v| !v.is_empty())?;
             Some((
@@ -668,6 +679,7 @@ data_dir = "/var/lib/forgejo"
     fn explicit_directories_below_the_data_directory_must_be_writable() {
         let root = "/var/lib/forgejo";
         let text = rendered().replace("LFS_START_SERVER = false", "LFS_START_SERVER = true");
+        let text = format!("{text}\n[indexer]\nREPO_INDEXER_ENABLED = true");
         // Forgejo resolves a storage path against APP_DATA_PATH, others against the work path.
         for (section, key, base) in [
             ("repository", "ROOT", root),
@@ -713,6 +725,27 @@ data_dir = "/var/lib/forgejo"
             // The report counts a directory elsewhere for a manual review.
             let elsewhere = format!("{text}\n[{section}]\n{key} = /srv/one");
             assert!(denied(&elsewhere, "").is_empty());
+        }
+        // An indexer that is off or keeps its index elsewhere leaves its path alone.
+        for (key, others, named) in [
+            ("REPO_INDEXER_PATH", "", false),
+            ("REPO_INDEXER_PATH", "REPO_INDEXER_TYPE = bleve", false),
+            (
+                "REPO_INDEXER_PATH",
+                "REPO_INDEXER_ENABLED = true\nREPO_INDEXER_TYPE = elasticsearch",
+                false,
+            ),
+            (
+                "REPO_INDEXER_PATH",
+                "REPO_INDEXER_ENABLED = true\nREPO_INDEXER_TYPE = bleve",
+                true,
+            ),
+            ("ISSUE_INDEXER_PATH", "ISSUE_INDEXER_TYPE = db", false),
+            ("ISSUE_INDEXER_PATH", "ISSUE_INDEXER_TYPE = bleve", true),
+        ] {
+            let ini = format!("{}\n[indexer]\n{others}\n{key} = area", rendered());
+            let found = denied(&ini, &format!("ReadOnlyPaths={root}/area"));
+            assert_eq!(!found.is_empty(), named, "{key} {others}");
         }
         // One setting can place several storages. Traversal needs a manual review.
         let shared = format!("{text}\n[storage]\nPATH = all");
