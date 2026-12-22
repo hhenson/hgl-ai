@@ -3,6 +3,8 @@
 use hgl_ai_kit::testing::player::{Contracts, UnitToml};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -1409,6 +1411,256 @@ fn every_profile_refuses_each_way_to_a_named_socket() {
         let out = cap(&args).env("CAP_SOCKET_HELPER", "1").output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("1 passed"), "{profile}: {out:?}");
+    }
+}
+
+/// Runs only as the command of the test below, with a socket `s` in each of the
+/// directories `in` and `out`, the first of which is the one it asked for.
+#[test]
+#[cfg(target_os = "linux")]
+fn asked_sockets_helper() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
+    let Some(root) = std::env::var_os("CAP_ASKED_SOCKETS").map(PathBuf::from) else {
+        return;
+    };
+    let (work, out) = (root.join("in"), root.join("out"));
+    let code = |e: std::io::Error| e.raw_os_error().unwrap();
+    if std::env::var_os("CAP_OUTER_SANDBOX").is_some() {
+        // The outer run did not ask, and what it lacks a run inside it cannot get.
+        let made = UnixListener::bind(work.join("own")).map(drop);
+        assert_eq!(made.map_err(code), Err(libc::EACCES));
+        return;
+    }
+    let dir = std::fs::File::open(&work).unwrap();
+    let by_descriptor = format!("/proc/self/fd/{}/fd", dir.as_raw_fd());
+    std::env::set_current_dir(&work).unwrap();
+    // Each way to write a path below the directory, for both ends.
+    for path in [
+        &work.join("full"),
+        Path::new("own"),
+        Path::new(&by_descriptor),
+    ] {
+        let listener = UnixListener::bind(path).unwrap();
+        let mut near = UnixStream::connect(path).unwrap();
+        near.write_all(b"x").unwrap();
+        drop(near);
+        let mut text = String::new();
+        let (mut far, _) = listener.accept().unwrap();
+        far.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "x");
+    }
+    let mut buf = [0; 8];
+    let ready = UnixDatagram::bind("ready").unwrap();
+    let sender = UnixDatagram::unbound().unwrap();
+    sender.send_to(b"to", work.join("ready")).unwrap();
+    assert_eq!(ready.recv(&mut buf).unwrap(), 2);
+    sender.connect("ready").unwrap();
+    sender.send(b"now").unwrap();
+    assert_eq!(ready.recv(&mut buf).unwrap(), 3);
+    // The network's calls take the same way.
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.send_to(b"udp", udp.local_addr().unwrap()).unwrap();
+    assert_eq!(udp.recv(&mut buf).unwrap(), 3);
+
+    std::os::unix::fs::symlink(out.join("s"), "link").unwrap();
+    std::os::unix::fs::symlink(&out, "links").unwrap();
+    assert!(std::fs::hard_link(out.join("s"), "hard").is_err());
+    assert!(std::fs::rename(out.join("s"), "moved").is_err());
+    for path in [
+        out.join("s"),
+        "../out/s".into(),
+        work.join("../out/s"),
+        "links/s".into(),
+        "link".into(),
+    ] {
+        let want = match path.to_str() {
+            // The link is itself no socket.
+            Some("link") => libc::ECONNREFUSED,
+            _ => libc::EACCES,
+        };
+        let made = UnixStream::connect(&path).map(drop).map_err(code);
+        assert_eq!(made, Err(want), "{path:?}");
+        let sent = UnixDatagram::unbound().unwrap().send_to(b"x", &path);
+        assert_eq!(sent.map_err(code), Err(want), "{path:?}");
+    }
+    let made = UnixListener::bind(out.join("new")).map(drop).map_err(code);
+    assert_eq!(made, Err(libc::EACCES));
+    let name = SocketAddr::from_abstract_name(b"hgl-ai-cap-test").unwrap();
+    let made = UnixListener::bind_addr(&name).map(drop).map_err(code);
+    assert_eq!(made, Err(libc::EACCES));
+    let made = UnixStream::connect_addr(&name).map(drop).map_err(code);
+    assert_eq!(made, Err(libc::EACCES));
+    let made = UnixStream::connect("absent").map(drop).map_err(code);
+    assert_eq!(made, Err(libc::ENOENT));
+
+    let none = std::ptr::null::<libc::c_void>();
+    // SAFETY: the filter refuses each before the kernel looks at the null pointer.
+    let [message, messages, listener] = unsafe {
+        let fd = sender.as_raw_fd();
+        [
+            errno(libc::syscall(libc::SYS_sendmsg, fd, none, 0)),
+            errno(libc::syscall(libc::SYS_sendmmsg, fd, none, 1, 0)),
+            errno(libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                none,
+            )),
+        ]
+    };
+    assert_eq!([message, messages, listener], [libc::EACCES; 3]);
+    #[cfg(target_arch = "x86_64")]
+    for (nr, args) in [
+        (359, [libc::AF_UNIX, libc::SOCK_STREAM, 0]),
+        (361, [0; 3]),
+        (362, [0; 3]),
+        (369, [0; 3]),
+        (370, [0; 3]),
+        (345, [0; 3]),
+        (102, [1, 0, 0]),
+    ] {
+        assert_eq!(call32(nr, args), -libc::EACCES, "{nr}");
+    }
+    change_the_address_during_the_call(&work.join("s"), &root.join("no/s"));
+}
+
+/// Another thread swaps the two paths, of one length, while this one connects. The
+/// supervisor acts on the copy that it checked, so none reaches the second.
+#[cfg(target_os = "linux")]
+fn change_the_address_during_the_call(good: &Path, bad: &Path) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{ffi::OsStrExt, net::UnixDatagram};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+    let [good, bad] = [good, bad].map(|p| p.as_os_str().as_bytes());
+    assert_eq!(good.len(), bad.len());
+    let mut address = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+    address.extend(good);
+    address.push(0);
+    let address: Vec<_> = address.into_iter().map(AtomicU8::new).collect();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Relaxed) {
+                for path in [bad, good] {
+                    for (to, from) in address[2..].iter().zip(path) {
+                        to.store(*from, Relaxed);
+                    }
+                }
+            }
+        });
+        for _ in 0..2000 {
+            let socket = UnixDatagram::unbound().unwrap();
+            // SAFETY: the address stays live. The kernel only reads it.
+            let made = unsafe {
+                libc::connect(
+                    socket.as_raw_fd(),
+                    address.as_ptr().cast(),
+                    address.len() as libc::socklen_t,
+                )
+            };
+            if made == 0 {
+                socket.send(b"in").unwrap();
+            }
+        }
+        done.store(true, Relaxed);
+    });
+}
+
+/// A run that asks has named sockets below that one directory, and nowhere else.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
+    use std::os::unix::net::UnixDatagram;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["in", "no", "out"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    let confined = UnixDatagram::unbound().is_err();
+    let outside: Vec<_> = ["no/s", "out/s"]
+        .iter()
+        .filter(|_| !confined)
+        .map(|name| UnixDatagram::bind(root.join(name)).unwrap())
+        .collect();
+    // Drained while the run sends, or its sends would wait for room.
+    let inside = (!confined).then(|| UnixDatagram::bind(root.join("in/s")).unwrap());
+    let exe = std::env::current_exe().unwrap();
+    let work = root.join("in");
+    let args = [
+        "1G",
+        "--profile",
+        "test",
+        "--writable",
+        work.to_str().unwrap(),
+        "--sockets",
+        work.to_str().unwrap(),
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "asked_sockets_helper",
+    ];
+    let mut cmd = cap(&args);
+    cmd.env("CAP_ASKED_SOCKETS", &root);
+    if confined {
+        cmd.env("CAP_OUTER_SANDBOX", "1");
+    }
+    let out = std::thread::scope(|scope| {
+        if let Some(inside) = &inside {
+            scope.spawn(|| {
+                let mut buf = [0; 8];
+                while inside.recv(&mut buf).unwrap() != 0 {}
+            });
+        }
+        let out = cmd.output().unwrap();
+        if inside.is_some() {
+            let end = UnixDatagram::unbound().unwrap();
+            end.send_to(b"", root.join("in/s")).unwrap();
+        }
+        out
+    });
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{out:?}");
+    check(&args, &out);
+    for socket in outside {
+        socket.set_nonblocking(true).unwrap();
+        let got = socket.recv(&mut [0; 8]);
+        assert_eq!(
+            got.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a socket outside the directory was reached"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_sockets_directory_must_be_in_a_writable_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (work, other) = (tmp.path().join("work"), tmp.path().join("other"));
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let (work, other) = (work.to_str().unwrap(), other.to_str().unwrap());
+    for grants in [
+        &["--writable", work, "--sockets", other][..],
+        &["--readable", other, "--sockets", other],
+        &["--sockets", other],
+    ] {
+        let mut args = vec!["512M"];
+        args.extend(grants);
+        args.extend(["--", "echo", "ran"]);
+        let out = cap(&args).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{record}");
+        assert!(out.stdout.is_empty(), "{record}");
+        assert_eq!(
+            record["error"],
+            "hgl-ai cap: the sockets directory is not inside a writable one"
+        );
     }
 }
 

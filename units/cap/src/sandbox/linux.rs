@@ -2,16 +2,18 @@
 //! Require Landlock ABI 3 (including truncate), or fail before starting the command.
 //! The command enters its scope first. A hidden step of cap ([`confine_and_exec`]) then
 //! applies the policy to itself and becomes the command, so the command needs no bus.
-use super::{LaunchOptions, Role, Root, filter};
+use super::{LaunchOptions, Role, Root, broker, filter};
 use linux_raw_sys::landlock::*;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 const READ: u32 =
     LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_DIR;
@@ -23,6 +25,8 @@ pub(super) struct Rules {
     scratch: tempfile::TempDir,
     // The granted file the flag named. The child's environment names the same one.
     host_file: Option<std::path::PathBuf>,
+    // Where the run may have named Unix sockets.
+    sockets: Option<Arc<Root>>,
 }
 
 // Pin the regular file itself. A replacement link must not redirect the grant.
@@ -68,6 +72,7 @@ impl Rules {
             fd,
             scratch,
             host_file,
+            sockets: opts.sockets.clone(),
         };
         rules.grant_fd(&private.dir, ALL)?;
         for dir in [
@@ -177,6 +182,13 @@ impl Rules {
         }
         // SAFETY: pipe2 returned two new descriptors.
         let [read, write] = ends.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let sockets = match &self.sockets {
+            Some(root) => {
+                let (ours, its) = UnixStream::pair()?;
+                Some((above_shell(&its.into())?, ours, root.clone()))
+            }
+            None => None,
+        };
         Ok(Step {
             program: std::env::current_exe()?,
             ruleset: above_shell(&self.fd)?,
@@ -184,6 +196,7 @@ impl Rules {
             refusal: Refusal(read.into()),
             scratch: self.scratch.path().into(),
             host_file: self.host_file.clone(),
+            sockets,
         })
     }
 }
@@ -206,6 +219,8 @@ pub(crate) struct Step {
     refusal: Refusal,
     scratch: std::path::PathBuf,
     host_file: Option<std::path::PathBuf>,
+    // The step's end of the line, the supervisor's, and the directory it serves.
+    sockets: Option<(OwnedFd, UnixStream, Arc<Root>)>,
 }
 
 impl Step {
@@ -217,9 +232,11 @@ impl Step {
             self.ruleset.as_raw_fd().to_string().into(),
             "--refused".into(),
             self.refused.as_raw_fd().to_string().into(),
-            "--".into(),
-            program,
         ];
+        if let Some((its, ..)) = &self.sockets {
+            line.extend(["--sockets".into(), its.as_raw_fd().to_string().into()]);
+        }
+        line.extend(["--".into(), program]);
         line.extend(args);
         (self.program.clone().into(), line)
     }
@@ -234,11 +251,16 @@ impl Step {
         if let Some(host) = &self.host_file {
             cmd.env(hgl_ai_kit::settings::HOST_FILE_ENV, host);
         }
-        let fds = [self.ruleset.as_raw_fd(), self.refused.as_raw_fd()];
-        // SAFETY: only fcntl in the child. This Step keeps both descriptors open.
+        let its = self.sockets.as_ref().map(|(its, ..)| its.as_raw_fd());
+        let fds = [
+            Some(self.ruleset.as_raw_fd()),
+            Some(self.refused.as_raw_fd()),
+            its,
+        ];
+        // SAFETY: only fcntl in the child. This Step keeps the descriptors open.
         unsafe {
             cmd.pre_exec(move || {
-                for fd in fds {
+                for fd in fds.into_iter().flatten() {
                     if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -248,8 +270,14 @@ impl Step {
         }
     }
 
-    /// Once the command is spawned: close this process's copies, keep the read end.
-    pub(crate) fn refusal(self) -> Refusal {
+    /// Once the command is spawned: close this process's copies, serve the run's sockets
+    /// and keep the read end.
+    pub(crate) fn started(self) -> Refusal {
+        if let Some((its, ours, root)) = self.sockets {
+            drop(its);
+            // Without the thread the line closes, and the step refuses to start.
+            let _ = broker::serve(root, ours);
+        }
         self.refusal
     }
 }
@@ -277,8 +305,13 @@ pub const STEP: &str = "cap-step";
 /// Confine this process with the inherited ruleset and the socket filter, then become the
 /// command. It can only take rights away: without a ruleset there is no command. Returns
 /// the exit status when the command did not start; the supervisor reports why.
-pub fn confine_and_exec(ruleset: RawFd, refused: RawFd, command: &[OsString]) -> i32 {
-    let (code, message) = match start(ruleset, command) {
+pub fn confine_and_exec(
+    ruleset: RawFd,
+    refused: RawFd,
+    sockets: Option<RawFd>,
+    command: &[OsString],
+) -> i32 {
+    let (code, message) = match start(ruleset, sockets, command) {
         Ok(never) => match never {},
         Err(refusal) => refusal,
     };
@@ -293,7 +326,11 @@ pub fn confine_and_exec(ruleset: RawFd, refused: RawFd, command: &[OsString]) ->
     code
 }
 
-fn start(ruleset: RawFd, command: &[OsString]) -> Result<std::convert::Infallible, (i32, String)> {
+fn start(
+    ruleset: RawFd,
+    sockets: Option<RawFd>,
+    command: &[OsString],
+) -> Result<std::convert::Infallible, (i32, String)> {
     let sandbox = |e: io::Error| (1, format!("cannot apply the sandbox: {e}"));
     let (program, args) = command
         .split_first()
@@ -312,8 +349,8 @@ fn start(ruleset: RawFd, command: &[OsString]) -> Result<std::convert::Infallibl
     {
         return Err(sandbox(io::Error::last_os_error()));
     }
-    let filter = filter::sockets().map_err(sandbox)?;
-    restrict(ruleset, &filter).map_err(sandbox)?;
+    let filter = filter::sockets(sockets.is_some()).map_err(sandbox)?;
+    restrict(ruleset, sockets, &filter).map_err(sandbox)?;
     let mut error = Command::new(program).args(args).exec();
     if error.raw_os_error() == Some(libc::ENOEXEC) {
         // A script with no `#!` line: run it as a shell does.
@@ -327,7 +364,11 @@ fn start(ruleset: RawFd, command: &[OsString]) -> Result<std::convert::Infallibl
 }
 
 /// Confine the calling thread and what it starts. No fallback to an unconfined run.
-fn restrict(ruleset: RawFd, filter: &[libc::sock_filter]) -> io::Result<()> {
+fn restrict(
+    ruleset: RawFd,
+    sockets: Option<RawFd>,
+    filter: &[libc::sock_filter],
+) -> io::Result<()> {
     // SAFETY: only raw system calls on a live descriptor and a live filter.
     unsafe {
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
@@ -335,6 +376,9 @@ fn restrict(ruleset: RawFd, filter: &[libc::sock_filter]) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
+    }
+    if let Some(line) = sockets {
+        broker::ask(line)?;
     }
     filter::install(filter)
 }
@@ -370,11 +414,11 @@ fn a_parent_changed_after_the_check_does_not_redirect_a_grant() {
         if (echo no > checked/write/new) 2>/dev/null; then exit 12; fi"#,
     );
     cmd.arg("sh").arg(&root);
-    let filter = filter::sockets().unwrap();
+    let filter = filter::sockets(false).unwrap();
     let fd = rules.fd.as_raw_fd();
     // SAFETY: only raw system calls in the child. `rules` outlives it.
     unsafe {
-        cmd.pre_exec(move || restrict(fd, &filter));
+        cmd.pre_exec(move || restrict(fd, None, &filter));
     }
     let out = cmd.output().unwrap();
     assert!(out.status.success(), "{out:?}");

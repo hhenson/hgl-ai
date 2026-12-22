@@ -11,6 +11,8 @@ use std::process::Command;
 
 mod agy;
 #[cfg(target_os = "linux")]
+mod broker;
+#[cfg(target_os = "linux")]
 mod filter;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -77,6 +79,9 @@ struct LaunchOptions {
     writable: Vec<Root>,
     // The directories the caller named to read. For fetch, the checkouts.
     readable: Vec<Root>,
+    // Named Unix sockets may be below this directory, and nowhere else.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    sockets: Option<std::sync::Arc<Root>>,
     read: Vec<PathBuf>,
     credential: Option<PathBuf>,
     agy: Option<agy::Login>,
@@ -176,6 +181,24 @@ impl LaunchOptions {
             .iter()
             .map(|dir| Root::open(dir))
             .collect::<io::Result<_>>()?;
+        Ok(self)
+    }
+
+    // The run makes its sockets there, so it must be able to write there.
+    fn sockets(mut self, dir: Option<&Path>) -> io::Result<Self> {
+        let Some(dir) = dir else {
+            return Ok(self);
+        };
+        if cfg!(not(target_os = "linux")) {
+            return Err(io::Error::other("--sockets is for Linux only"));
+        }
+        let root = Root::open(dir)?;
+        if !self.writable.iter().any(|write| root.within(write)) {
+            return Err(io::Error::other(
+                "the sockets directory is not inside a writable one",
+            ));
+        }
+        self.sockets = Some(root.into());
         Ok(self)
     }
 
@@ -281,6 +304,7 @@ impl LaunchOptions {
             role,
             writable,
             readable: Vec::new(),
+            sockets: None,
             read,
             credential,
             agy,
@@ -306,15 +330,17 @@ impl Launch {
         profile: Option<Profile>,
         writable: &[PathBuf],
         readable: &[PathBuf],
+        sockets: Option<&Path>,
         program: &Path,
         args: &[OsString],
     ) -> io::Result<Option<Self>> {
         // The reviewer example names its grants without an explicit profile.
-        if profile.is_none() && writable.is_empty() && readable.is_empty() {
+        if profile.is_none() && writable.is_empty() && readable.is_empty() && sockets.is_none() {
             return Ok(None);
         }
         let opts = LaunchOptions::new(profile.unwrap_or(Profile::Seat), writable, program, args)?
-            .readable(readable)?;
+            .readable(readable)?
+            .sockets(sockets)?;
         // A parent Seatbelt profile can grant the whole checkout. It cannot
         // stand in for the requested narrower grants, and profiles cannot nest.
         #[cfg(target_os = "macos")]
