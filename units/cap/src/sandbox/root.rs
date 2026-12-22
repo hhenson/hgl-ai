@@ -29,22 +29,34 @@ impl Root {
                 rustix::fs::getpath(&dir)?.into_bytes(),
             ))
         };
-        let mut ids = vec![id(&dir, Path::new("."))?];
-        let mut up = PathBuf::from("..");
-        loop {
-            let above = id(&dir, &up)?;
-            // Only the root is its own parent.
-            if ids.last() == Some(&above) {
-                return Ok(Self { path, dir, ids });
-            }
-            ids.push(above);
-            up.push("..");
-        }
+        let ids = chain(&dir)?;
+        Ok(Self { path, dir, ids })
+    }
+
+    /// Whether `dir` is this directory or stands somewhere below it now.
+    #[cfg(target_os = "linux")]
+    pub fn holds(&self, dir: &File) -> io::Result<bool> {
+        Ok(chain(dir)?.contains(&self.ids[0]))
     }
 
     /// Whether this is `other` or stands somewhere below it.
     pub fn within(&self, other: &Self) -> bool {
         self.ids.contains(&other.ids[0])
+    }
+}
+
+// The directory first, then each one above it.
+fn chain(dir: &File) -> io::Result<Vec<(u64, u64)>> {
+    let mut ids = vec![id(dir, Path::new("."))?];
+    let mut up = PathBuf::from("..");
+    loop {
+        let above = id(dir, &up)?;
+        // Only the root is its own parent.
+        if ids.last() == Some(&above) {
+            return Ok(ids);
+        }
+        ids.push(above);
+        up.push("..");
     }
 }
 

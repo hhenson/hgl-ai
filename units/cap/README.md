@@ -9,7 +9,7 @@ The builder keeps the remote helper, fetch and cache layout. There is no hub cli
 ```
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
-    [--readable DIR]... -- CMD...
+    [--readable DIR]... [--sockets DIR] -- CMD...
 ```
 
 `cmd.cap.run.v1` uses stderr. Each soft threshold emits one JSON warning.
@@ -60,6 +60,26 @@ systemd, so it uses `rlimit`: its size is then also an address-space limit on
 each process, which can refuse a program that a scope would run. Pass
 `--no-address-limit` for a program that reserves far more than it uses. The
 outer scope still holds the whole tree.
+
+`--sockets DIR` gives a sandboxed run on Linux named Unix sockets below that one
+directory, which must be a writable one or inside one (hgl-ai#3463). Without the flag
+nothing above changes. A filter cannot read an address, so it hands `bind`, `connect`
+and each `sendto` with an address to cap, outside the sandbox. Cap copies the address
+once, pins the directory and the socket, checks that they are below `DIR` and makes the
+call itself on the run's socket. The run cannot change what was checked. A path that
+leads out, a link to a socket and an abstract name are refused. Calls on network sockets
+are made the same way, unchecked. In such a run:
+
+- `sendmsg` and `sendmmsg` are refused on every socket, since their address is out of
+  the filter's reach. The C library's resolver uses `sendmmsg`: names outside
+  `/etc/hosts` may not resolve.
+- 32-bit programs still have no named socket.
+- `getsockname` of a bound socket gives the last part of its path, and the peer of a
+  connection sees cap's process number.
+- A cap inside it can start no run that asks.
+
+The directory should be new and the run's own: a socket that another process put there
+can be reached. A move within the run's writable directories can bring one there too.
 
 On Linux a seat's explicit `--host-file` is the one host file granted, and the
 child gets `HGL_AI_HOST_FILE` naming it, so a command the seat runs reads the same
