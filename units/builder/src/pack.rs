@@ -95,8 +95,9 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         // the hashed test programs. Never search an old target directory.
         if step.parser == crate::ParserKind::Cargo {
             let f = fs::File::open(job.opts.log_dir.join(format!("{}.log", row.name)))?;
-            for line in BufReader::new(f).lines() {
-                let Ok(v) = serde_json::from_str::<Value>(&line?) else {
+            // A tool that the step runs may print any bytes between them.
+            for line in BufReader::new(f).split(b'\n') {
+                let Ok(v) = serde_json::from_slice::<Value>(&line?) else {
                     continue;
                 };
                 if v["reason"] != "compiler-artifact" {
