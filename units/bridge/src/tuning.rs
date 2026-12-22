@@ -18,6 +18,12 @@ pub struct Tuning {
     /// A late note for a clearing that is not marked yet is looked at again
     /// after this.
     pub late_note_s: u32,
+    /// How many waiting notes of one worker's inbox stay whole in memory,
+    /// replies apart. A later one is read again when a turn takes it.
+    pub held_notes: u32,
+    /// A note returned at a stop comes again after this, by when the stopping
+    /// process no longer pulls it.
+    pub return_after_s: u32,
 }
 
 impl Default for Tuning {
@@ -27,17 +33,21 @@ impl Default for Tuning {
             debt_retry_s: 3600,
             quiet_beats: 10,
             late_note_s: 30,
+            held_notes: 64,
+            return_after_s: 1,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 4] {
+    fn rows(&self) -> [(&'static str, u32); 6] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
             ("quiet_beats", self.quiet_beats),
             ("late_note_s", self.late_note_s),
+            ("held_notes", self.held_notes),
+            ("return_after_s", self.return_after_s),
         ]
     }
 
@@ -56,6 +66,10 @@ impl Tuning {
 
     pub(super) fn debt_retry(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.debt_retry_s.into())
+    }
+
+    pub(super) fn return_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.return_after_s.into())
     }
 
     pub(super) fn late_note(&self) -> std::time::Duration {

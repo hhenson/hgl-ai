@@ -9,6 +9,7 @@ mod completion;
 mod dispatch;
 mod dispatch_hold;
 mod events;
+mod held;
 mod lock;
 mod note_send;
 mod prepared;
@@ -416,6 +417,7 @@ impl Bridge {
         mut self,
         mut rules: kit::Revisions,
         mut requests: mpsc::Receiver<RunRequest>,
+        mut stops: mpsc::Receiver<()>,
     ) -> Result<()> {
         let clock = self.bus.hub.clock();
         let mut forwarded = self
@@ -423,27 +425,39 @@ impl Bridge {
             .hub
             .doc_watch(&routing::mailbox(&self.opts.host))
             .await?;
-        // A host can restart before the rules document exists. Recover
-        // saved decisions without inferring that a pending hold was cleared.
-        let ruled = self.bus.hub.doc_get(RULES).await?.is_some();
-        if !ruled {
-            self.state.invalid = true;
-            self.recover_retired().await?;
-            self.reconcile().await?;
-        } else {
-            // A worker's recovery reads the rules: the family of its model.
-            self.reload(rules.next().await.context("rules watch ended")??)
-                .await?;
-            self.recover_retired().await?;
-        }
-        self.find_bound().await?;
-        if ruled {
-            // As after the loop's first step: the rules are read.
-            self.reconcile().await?;
-        }
-        // Notes for workers cleared here after their own inbox closed.
-        let filters = kit::hub::SeatKind::Worker.note_filters();
-        let mut late = self.bus.hub.consume("late-notes", &filters).await?;
+        // A stop during the start ends it, as a crash does.
+        let start = async {
+            // A host can restart before the rules document exists. Recover
+            // saved decisions without inferring that a pending hold was cleared.
+            let ruled = self.bus.hub.doc_get(RULES).await?.is_some();
+            if !ruled {
+                self.state.invalid = true;
+                self.recover_retired().await?;
+                self.reconcile().await?;
+            } else {
+                // A worker's recovery reads the rules: the family of its model.
+                self.reload(rules.next().await.context("rules watch ended")??)
+                    .await?;
+                self.recover_retired().await?;
+            }
+            self.find_bound().await?;
+            if ruled {
+                // As after the loop's first step: the rules are read.
+                self.reconcile().await?;
+            }
+            // Notes for workers cleared here after their own inbox closed.
+            let filters = kit::hub::SeatKind::Worker.note_filters();
+            self.bus
+                .hub
+                .consume("late-notes", &filters)
+                .await
+                .map_err(anyhow::Error::from)
+        };
+        let mut late = tokio::select! {
+            biased;
+            Some(()) = stops.recv() => return Ok(()),
+            late = start => late?,
+        };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
         loop {
             // A hanging refresh must release the seat before another host
@@ -452,6 +466,11 @@ impl Bridge {
             let step = async {
                 tokio::select! {
                     biased;
+                    // A stop: what this bridge holds goes back to the hub.
+                    Some(()) = stops.recv() => {
+                        self.give_back().await;
+                        return Ok(false);
+                    }
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
                         self.retune();
@@ -525,6 +544,7 @@ impl Bridge {
                     }
                 }
                 self.reconcile().await?;
+                self.trim();
                 Ok::<_, anyhow::Error>(true)
             };
             tokio::select! {
@@ -537,6 +557,38 @@ impl Bridge {
 }
 
 impl Bridge {
+    /// Bound what the queued notes hold in memory.
+    fn trim(&mut self) {
+        let window = self.state.tuning.held_notes;
+        for bound in self.bound.values_mut() {
+            bound.trim(window);
+        }
+    }
+
+    /// Return every note that is held, so that the next start is given each
+    /// soon, not when its acknowledgement wait ends. The inboxes close first,
+    /// but the hub may hear of that after the return: a note returned to come
+    /// at once could go to this process's own pull and be lost until that wait
+    /// ends.
+    async fn give_back(&mut self) {
+        let mut held = Vec::new();
+        for seat in self.seats.values_mut() {
+            seat.inbox = futures::stream::pending().boxed();
+            held.extend(seat.pending.drain(..));
+            held.extend(seat.running.as_mut().and_then(|r| r.delivery.take()));
+        }
+        for bound in self.bound.values_mut() {
+            held.extend(bound.give_up());
+        }
+        let after = self.state.tuning.return_after();
+        for d in held {
+            if let Err(error) = d.nak(after).await {
+                tracing::warn!("a held note comes again later: {error}");
+                return;
+            }
+        }
+    }
+
     /// A bind whose outcome is unknown is decided again from the document. At
     /// its deadline it is answered by what the document shows.
     async fn retry_binds(&mut self) {

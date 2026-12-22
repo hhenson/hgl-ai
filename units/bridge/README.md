@@ -44,9 +44,9 @@ It names `host`, the `roles` program, `data_dir` for the local seat lock
 and activity, and the `contracts` directory for schema checks. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
 `[bridge.tuning]` sets the slice 2 figures, none of them 0:
-`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10) and
-`late_note_s` (30). The file is read again at each beat of 30 s, so a change
-needs no restart. A file that does not parse, or a value that is not valid,
+`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
+`late_note_s` (30), `held_notes` (64) and `return_after_s` (1). The file is
+read again at each beat of 30 s, so a change needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
 and why the file's are not taken.
 Legacy tier rows use `models.<family>.<tier>` pins.
@@ -59,6 +59,24 @@ Only the envelope is inspected. The bridge publishes `taken` as it
 queues a local note. Its id hashes the control seat and note id so a
 restart during a hold preserves the event without exceeding the hub
 id limit.
+
+## Notes that wait
+
+A worker's inbox gives later notes while earlier ones are unacknowledged
+(kit `note_inbox`), so a reply or a closure passes the notes that wait
+(#2538). A control seat's inbox still gives one unacknowledged note at a
+time: it reads its topics' subjects too, which `note_inbox` does not take.
+
+- The first `held_notes` waiting notes of a worker's inbox stay whole in
+  memory, replies and closures apart. A later one keeps its envelope, and is
+  read again at its place when a turn takes it (`held.rs`).
+- A stop of `Bridge::serve` returns every held delivery, so that the next
+  start is given each soon. It comes again after `return_after_s`: the hub
+  may hear that the inbox closed after it hears of the return, and a note
+  that came at once could go to the stopping process.
+- After a bridge that did not return them, they come again when their
+  acknowledgement wait ends (five minutes). Until all have, only replies and
+  closures pass, so that the other notes keep their order.
 
 ## Workers and topics
 

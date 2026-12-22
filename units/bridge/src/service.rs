@@ -102,19 +102,25 @@ pub(super) async fn serve(
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     tokio::pin!(stop);
-    let (mut running, ended) = tokio::select! {
+    let (mut running, mut ended, stops) = tokio::select! {
         started = start(hub, opts, boot) => started?,
         () = &mut stop => return Ok(()),
     };
     tokio::select! {
         biased;
-        () = &mut stop => Ok(running.stop().await?),
+        () = &mut stop => {
+            // The loop returns the notes it holds before the service goes.
+            // Its lease's expiry bounds a step that hangs.
+            let _ = stops.send(()).await;
+            let _ = (&mut ended).await;
+            Ok(running.stop().await?)
+        }
         // The service's end closes its status channel, which ends this wait.
         _ = running.wait(|_| false) => {
             running.join().await.context("the request service stopped")?;
             anyhow::bail!("the request service stopped")
         }
-        ended = ended => {
+        ended = &mut ended => {
             // No request is taken for a loop that is gone.
             running.stop_unless(std::future::ready(())).await;
             ended.unwrap_or(Ok(())).context("the seat loop stopped")?;
@@ -128,7 +134,11 @@ pub(super) async fn start(
     hub: Arc<dyn Hub>,
     opts: Options,
     boot: Time,
-) -> kit::hub::Result<(kit::Running, oneshot::Receiver<Result<()>>)> {
+) -> kit::hub::Result<(
+    kit::Running,
+    oneshot::Receiver<Result<()>>,
+    mpsc::Sender<()>,
+)> {
     let host = opts.host.clone();
     if hub.identity() != format!("bridge.{host}") || !kit::hub::is_seat(&host) || host.contains('_')
     {
@@ -175,9 +185,10 @@ pub(super) async fn start(
     };
     let replay_bus = bus.clone();
     let (ends, ended) = oneshot::channel();
+    let (stops, stopped) = mpsc::channel(1);
     let task = tokio::spawn(async move {
         let result = tokio::select! {
-            result = bridge.serve_inbox(rules, rx) => result,
+            result = bridge.serve_inbox(rules, rx, stopped) => result,
             result = requests::serve_replays(replay_bus) => result,
         };
         if let Err(e) = &result {
@@ -196,7 +207,7 @@ pub(super) async fn start(
             programs,
         })
         .await?;
-    Ok((running, ended))
+    Ok((running, ended, stops))
 }
 
 // Private outbox, keyed by host. A hold id is never reused. A stopped
