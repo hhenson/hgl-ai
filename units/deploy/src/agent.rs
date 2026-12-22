@@ -87,7 +87,7 @@ impl Journal {
             .max(self.floor)
     }
 
-    /// Finished orders. Those without a sequence are the oldest.
+    /// Finished orders. Those without a sequence sort first, whatever their age.
     pub fn finished(&self) -> impl Iterator<Item = (Option<u64>, &str, &Outcome)> {
         self.results
             .iter()

@@ -1,28 +1,9 @@
 //! Both deploy documents have a size limit. Keep what a decision can still
 //! read, and a fence that refuses late copies of what was dropped.
 use super::*;
+use limits::Limits;
 use proof::{Artifact, Proof, Roll};
 use restart::Restart;
-
-/// Health warns above this size. The hub refuses a document above twice this.
-pub const WARN_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 2;
-/// Prune before the next tick above this size.
-const PRESSURE_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 4 * 3;
-/// Retire finished orders from a host report above this size, down to
-/// `REST_BYTES`. Health warns only if that did not make enough room.
-const RETIRE_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 8 * 3;
-const REST_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 4;
-/// Attempts kept beyond those in use: builds at each version and platform,
-/// passing ones apart, and displaced runs of each build.
-const ATTEMPTS: usize = 8;
-/// Rolls that can wait. An override has as many places again.
-const ASKS: usize = 64;
-/// Unsigned requests remembered by ID. A request older than those is refused.
-const REQUESTS: usize = 512;
-/// Signed orders from elsewhere. Their IDs have no order, so none is dropped.
-const SIGNED: usize = 1024;
-/// Finished restarts kept for each host.
-const RESTARTS: usize = 16;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,8 +76,11 @@ pub(crate) fn next_order(p: &Plan, hosts: &Map<String, Host>) -> Result<u64> {
     })
 }
 
-fn place(a: &Artifact) -> String {
-    format!("{}@{}/{}", a.unit, a.version, a.platform)
+fn place(unit: &str, version: &str, platform: &str) -> String {
+    format!("{unit}@{version}/{platform}")
+}
+fn place_of(a: &Artifact) -> String {
+    place(&a.unit, &a.version, &a.platform)
 }
 
 impl Plan {
@@ -137,17 +121,34 @@ impl Plan {
         runs.push(run.into());
     }
 
+    /// The newest build dropped at a place, if an unknown one is no newer.
+    pub(crate) fn build_fence(
+        &self,
+        id: &str,
+        unit: &str,
+        version: &str,
+        platform: &str,
+    ) -> Option<&str> {
+        if self.builds.contains_key(id) || self.build_dispatches.contains_key(id) {
+            return None;
+        }
+        let fences = &self.fences.as_ref()?.builds;
+        let fence = fences.get(&place(unit, version, platform))?;
+        (id <= fence.as_str()).then_some(fence)
+    }
+
     /// An unknown build that is no newer than one dropped at its place. Its
     /// event is ignored, so say why: the unit only shows that it waits.
     pub(crate) fn late_build(&self, id: &str, b: &Value) -> bool {
-        if self.builds.contains_key(id) || self.build_dispatches.contains_key(id) {
+        // The order that pins it was taken before the fence passed it.
+        if self.pinned_build(id) {
             return false;
         }
-        let place = place(&Artifact::from_summary(b, 0));
-        let fence = self.fences.as_ref().and_then(|f| f.builds.get(&place));
-        let Some(fence) = fence.filter(|fence| id <= fence.as_str()) else {
+        let a = Artifact::from_summary(b, 0);
+        let Some(fence) = self.build_fence(id, &a.unit, &a.version, &a.platform) else {
             return false;
         };
+        let place = place(&a.unit, &a.version, &a.platform);
         tracing::warn!(build = %id, %fence, %place, "ignored a build no newer than a dropped one");
         true
     }
@@ -171,11 +172,12 @@ impl Plan {
 
     /// Queue a request once. False means that it was taken before.
     pub(crate) fn take_request(&mut self, id: &str, time: String, roll: Roll) -> Result<bool> {
+        let limits = self.limits.values;
         let fences = self.fences.get_or_insert_default();
         if self.seen.contains(id) || fences.requests.contains_key(id) {
             return Ok(false);
         }
-        if self.asks.len() >= ASKS {
+        if self.asks.len() >= limits.asks {
             // A retried build never satisfies the order that pinned it.
             let retried = &self.retried;
             self.asks.retain(|_, r| {
@@ -185,21 +187,30 @@ impl Plan {
                         .is_none_or(|s| !retried.contains_key(&s.order.operation.build))
             });
         }
-        let room = if roll.force.is_some() { 2 * ASKS } else { ASKS };
-        ensure!(self.asks.len() < room, "too many rolls are waiting");
+        let (room, key) = if roll.force.is_some() {
+            (limits.asks + limits.overrides, "asks + overrides")
+        } else {
+            (limits.asks, "asks")
+        };
+        ensure!(
+            self.asks.len() < room,
+            "too many rolls are waiting, limit {key} is {room}"
+        );
         if roll.signed.is_some() {
             ensure!(
-                self.seen.len() < SIGNED + fences.legacy,
-                "signed order history is full, use deploy override roll"
+                self.seen.len() < limits.signed + fences.legacy,
+                "signed order history is full, limit signed is {}, use deploy override roll",
+                limits.signed
             );
             self.seen.insert(id.into());
         } else {
             ensure!(
                 time > fences.requests_before,
-                "request is older than the request history"
+                "request is older than the request history, limit requests is {}",
+                limits.requests
             );
             fences.requests.insert(id.into(), time);
-            while fences.requests.len() > REQUESTS {
+            while fences.requests.len() > limits.requests {
                 let (oldest, time) = fences
                     .requests
                     .iter()
@@ -251,7 +262,7 @@ impl Plan {
 
     fn drop_drains(&mut self, hosts: &Map<String, Host>) {
         for (name, answers) in &mut self.drains {
-            let extra = answers.len().saturating_sub(RESTARTS);
+            let extra = answers.len().saturating_sub(self.limits.values.restarts);
             let old: Vec<_> = answers.keys().take(extra).copied().collect();
             for id in old {
                 if hosts.get(name).is_none_or(|h| {
@@ -321,20 +332,21 @@ impl Proof<'_> {
         }
         let mut places = Map::<_, Vec<_>>::new();
         for (id, a) in p.builds.iter().filter(|(_, a)| in_use(a)) {
-            places.entry(place(a)).or_default().push((id, a));
+            places.entry(place_of(a)).or_default().push((id, a));
             // Without a sequence nothing shows that it was superseded.
             if a.seq == 0 && p.retries.contains_key(id) {
                 walk.build(p, id);
             }
         }
+        let most = p.limits.attempts;
         for attempts in places.values_mut() {
             attempts.sort_by_key(|(_, a)| std::cmp::Reverse(a.seq));
             let (_, a) = attempts[0];
             if let Some((id, _)) = p.latest_attempt(&a.unit, &a.version, &a.platform, None) {
                 walk.build(p, id);
             }
-            let passed = attempts.iter().filter(|(_, a)| a.passed).take(ATTEMPTS);
-            for (id, _) in attempts.iter().take(ATTEMPTS).chain(passed) {
+            let passed = attempts.iter().filter(|(_, a)| a.passed).take(most);
+            for (id, _) in attempts.iter().take(most).chain(passed) {
                 walk.build(p, id);
             }
         }
@@ -346,7 +358,7 @@ impl Proof<'_> {
             .displaced
             .retain(|build, _| walk.keep.contains(build));
         for (build, runs) in &mut fences.displaced {
-            for run in runs.drain(..runs.len().saturating_sub(ATTEMPTS)) {
+            for run in runs.drain(..runs.len().saturating_sub(most)) {
                 raise(&mut fences.runs, build, &run);
             }
             for run in runs {
@@ -361,10 +373,10 @@ impl Proof<'_> {
         let Walk { keep, links, .. } = walk;
         for (id, a) in p.builds.iter().filter(|(_, a)| in_use(a)) {
             if !keep.contains(id) {
-                raise(&mut fences.builds, &place(a), id);
+                raise(&mut fences.builds, &place_of(a), id);
                 // Its retry can be dispatched and still unanswered.
                 if let Some(next) = p.retried.get(id).filter(|next| !keep.contains(*next)) {
-                    raise(&mut fences.builds, &place(a), next);
+                    raise(&mut fences.builds, &place_of(a), next);
                 }
             }
         }
@@ -464,7 +476,7 @@ impl Proof<'_> {
     }
 
     pub(crate) async fn relieve(&self, p: &mut Plan) -> Result<()> {
-        if size(&*p)? > PRESSURE_BYTES
+        if size(&*p)? > Limits::bytes(p.limits.pressure)
             && let Err(e) = self.reduce(p).await
         {
             // The save decides. Until the hub refuses it there is room.
@@ -498,10 +510,10 @@ impl Host {
     /// does not know the journal's fences, so after a rollback of deploy it
     /// refuses only the orders whose outcome is still here.
     pub(crate) fn make_room(&mut self) -> Result<()> {
-        let bytes = size(&*self)?;
-        if bytes <= RETIRE_BYTES {
+        if size(&*self)? <= Limits::bytes(self.limits.retire) {
             return Ok(());
         }
+        let rest = Limits::bytes(self.limits.rest);
         let mut finished = Vec::new();
         for (unit, r) in &mut self.units {
             // Recovery of an order under way still reads its outcome.
@@ -517,7 +529,7 @@ impl Host {
         finished.sort();
         let mut finished = finished.into_iter().peekable();
         while finished.peek().is_some() {
-            let mut excess = size(&*self)?.saturating_sub(REST_BYTES);
+            let mut excess = size(&*self)?.saturating_sub(rest);
             if excess == 0 {
                 break;
             }
@@ -534,7 +546,7 @@ impl Host {
 
     /// Drop finished restarts that neither the rules nor the set still name.
     pub(crate) fn drop_restarts(&mut self, holds: &Set<u64>, answers: Option<&Map<u64, Value>>) {
-        let extra = self.restarts.len().saturating_sub(RESTARTS);
+        let extra = self.restarts.len().saturating_sub(self.limits.restarts);
         let old: Vec<_> = self
             .restarts
             .iter()
@@ -573,6 +585,10 @@ mod tests {
 
     const RUN: &str = "20261218-1722";
 
+    fn limits() -> Limits {
+        Limits::default()
+    }
+
     fn plan() -> Plan {
         Plan {
             fences: Some(Fences::default()),
@@ -605,7 +621,7 @@ mod tests {
     fn a_request_older_than_the_history_is_refused() {
         let mut p = plan();
         let time = |n: usize| format!("20261218T{n:06}Z");
-        for n in 1..=REQUESTS + 5 {
+        for n in 1..=limits().requests + 5 {
             assert!(
                 p.take_request(&format!("r{n}"), time(n), roll()).unwrap(),
                 "{n}"
@@ -613,7 +629,7 @@ mod tests {
             assert!(!p.take_request(&format!("r{n}"), time(n), roll()).unwrap());
             p.asks.clear();
         }
-        assert_eq!(p.fences.as_ref().unwrap().requests.len(), REQUESTS);
+        assert_eq!(p.fences.as_ref().unwrap().requests.len(), limits().requests);
         for n in 1..=5 {
             assert!(p.take_request(&format!("r{n}"), time(n), roll()).is_err());
         }
@@ -645,14 +661,16 @@ mod tests {
         };
         let time = || "20261218T000001Z".to_owned();
         let mut p = Plan {
-            seen: (0..SIGNED + 5).map(|n| format!("old{n}")).collect(),
+            seen: (0..limits().signed + 5)
+                .map(|n| format!("old{n}"))
+                .collect(),
             ..Default::default()
         };
         p.seen.insert(digest("an order of its own"));
         p.fence_legacy();
-        assert_eq!(p.seen.len(), SIGNED + 5);
+        assert_eq!(p.seen.len(), limits().signed + 5);
         let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
-        for n in 0..SIGNED {
+        for n in 0..limits().signed {
             assert!(p.take_request(&format!("s{n}"), time(), signed()).unwrap());
             p.asks.clear();
         }
@@ -665,7 +683,7 @@ mod tests {
     fn an_override_still_has_room_when_ordinary_rolls_fill_the_queue() {
         let mut p = plan();
         let time = || "20261218T000001Z".to_owned();
-        for n in 0..ASKS {
+        for n in 0..limits().asks {
             p.take_request(&format!("r{n}"), time(), roll()).unwrap();
         }
         assert!(p.take_request("more", time(), roll()).is_err());
@@ -719,13 +737,13 @@ mod tests {
         assert_eq!(host.restarts.len(), 40);
         let hosts = Map::from([("demo".to_owned(), host)]);
         p.drop_drains(&hosts);
-        assert_eq!(p.drains["demo"].len(), RESTARTS + 1);
+        assert_eq!(p.drains["demo"].len(), limits().restarts + 1);
         assert!(p.drains["demo"].contains_key(&3));
         let mut host = hosts.into_values().next().unwrap();
         host.drop_restarts(&Set::from([5]), p.drains.get("demo"));
         let left: Vec<_> = host.restarts.keys().copied().collect();
         assert_eq!(left[..3], [3, 5, 24]);
-        assert_eq!(left.len(), RESTARTS + 2);
+        assert_eq!(left.len(), limits().restarts + 2);
     }
 
     #[test]
@@ -808,8 +826,10 @@ mod tests {
             add(&mut host, "builder", digest(n));
         }
         add(&mut host, "rules", own(1));
+        let retire = Limits::bytes(limits().retire);
+        let rest = Limits::bytes(limits().rest);
         let mut n = 1;
-        while size(&host).unwrap() <= RETIRE_BYTES - 1024 {
+        while size(&host).unwrap() <= retire - 1024 {
             n += 1;
             add(&mut host, ["builder", "tester"][n as usize % 2], own(n));
         }
@@ -822,7 +842,7 @@ mod tests {
         }
         host.make_room().unwrap();
         let bytes = size(&host).unwrap();
-        assert!(bytes <= REST_BYTES && bytes > REST_BYTES - 1024, "{bytes}");
+        assert!(bytes <= rest && bytes > rest - 1024, "{bytes}");
         // Recovery reads the outcome of an order under way.
         assert!(host.units["rules"].journal.results.contains_key(&own(1)));
         let journal = |n: u64| &host.units[["builder", "tester"][n as usize % 2]].journal;
@@ -901,9 +921,9 @@ mod tests {
         }
         p.build_dispatches.insert(id(1000), 1001);
         proof.prune(&mut p, &Map::new()).await.unwrap();
-        assert_eq!(p.builds.len(), ATTEMPTS + 1);
+        assert_eq!(p.builds.len(), limits().attempts + 1);
         assert_eq!(p.retried[&id(0)], id(1000));
-        assert_eq!(p.retried.len(), ATTEMPTS + 1);
+        assert_eq!(p.retried.len(), limits().attempts + 1);
         assert_eq!(p.build_dispatches[&id(1000)], 1001);
         assert_eq!(p.last_retry(&id(0)).unwrap(), id(1000));
         let event = |n| {

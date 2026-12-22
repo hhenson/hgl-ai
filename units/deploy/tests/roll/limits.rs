@@ -86,6 +86,52 @@ impl History {
     }
 }
 
+// Write `[deploy.limits]` as an operator does, while the programs run.
+fn write_limits(f: &Fleet, limits: &str) {
+    let path = f.opts.file.as_ref().unwrap();
+    let mut file: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let limits = limits.parse::<toml::Table>().unwrap();
+    file["deploy"]
+        .as_table_mut()
+        .unwrap()
+        .insert("limits".into(), limits.into());
+    std::fs::write(path, toml::to_string(&file).unwrap()).unwrap();
+}
+
+// Passing builds of the landed version, each newer than the one before.
+async fn more_builds(f: &Fleet, count: usize) {
+    let mut build = f.work("builder", "build", BUILD).await;
+    build.as_object_mut().unwrap().remove("asked");
+    for n in 0..count {
+        build["id"] = json!(format!("20261218-1800{n:02}-abcdef"));
+        f.publish("builder", "built", build.clone()).await;
+    }
+}
+
+async fn checks(f: &Fleet) -> Vec<hgl_ai_kit::Check> {
+    let key = Credential::generate("signer").unwrap();
+    let mut keys = f.opts.keys.clone();
+    keys.install.push(key.public_key());
+    let opts = Options {
+        contracts: f.opts.contracts.clone(),
+        repo: f.opts.repo.clone(),
+        host: f.opts.host.clone(),
+        keys,
+        manifests: PathBuf::new(),
+        hub: String::new(),
+        credential: PathBuf::new(),
+        agent: None,
+        signer: None,
+        file: None,
+    };
+    let ctx = Ctx {
+        unit: "deploy".into(),
+        hub: f.clients["deploy"].clone(),
+    };
+    let deploy = Deploy::new(opts, key.keypair()).unwrap();
+    deploy.checks(&ctx).await
+}
+
 async fn set(f: &Fleet) -> Value {
     f.hub("deploy").doc_get(SET).await.unwrap().unwrap().value
 }
@@ -553,12 +599,202 @@ async fn start(f: &Fleet, key: &Credential) -> hgl_ai_kit::Running {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        file: f.opts.file.clone(),
     };
     Deploy::new(opts, key.keypair())
         .unwrap()
         .start(f.clients["deploy"].clone(), parse_stamp(BOOT).unwrap())
         .await
         .unwrap()
+}
+
+// The prune at a start follows `runs`. Before this, an older set named a
+// pending attempt only in `retries`, or in `retried` once it was dispatched.
+#[tokio::test(start_paused = true)]
+async fn a_start_keeps_a_pending_attempt_that_only_an_older_set_names() {
+    let (missing, next) = ("20261218-181000-010101", "20261218-181500-101010");
+    for dispatched in [false, true] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        restore_pre_upgrade(&f, false).await;
+        let reserved = f.tick().await;
+        assert_eq!(reserved.flight.as_ref().unwrap().op().build, BUILD);
+        running.stop().await.unwrap();
+        let pending = if dispatched {
+            legacy_dispatch(&f, next).await;
+            next
+        } else {
+            install_legacy_retry(&f, missing).await;
+            missing
+        };
+        let running = start(&f, &key).await;
+        let p = set(&f).await;
+        assert_eq!(p["runs"][BUILD], pending, "{dispatched}");
+        assert_eq!(p["retries"].get(pending).is_some(), !dispatched);
+
+        // The agent of the reserved order asks for fresh proof as well.
+        let local = Fake::new(false);
+        f.apply(&reserved, &local).await.unwrap();
+        assert!(local.calls.lock().unwrap().is_empty());
+        assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+        // This tick only closes the cancelled order.
+        assert!(f.tick().await.flight.is_none());
+        if !dispatched {
+            let (p, retry) = tokio::join!(
+                f.tick(),
+                f.answer("tester", "req.tester.again", json!({"id":next}))
+            );
+            assert_eq!(retry.body["id"], missing);
+            assert!(p.flight.is_none());
+        }
+        let p = f.tick().await;
+        assert!(p.flight.is_none(), "{:?}", p.flight);
+        assert_eq!(p.runs[BUILD], next);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signed_order_for_a_dropped_build_does_not_hold_up_the_others() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    more_builds(&f, 8).await;
+    let p = f.tick().await;
+    assert!(p.builds.len() == 9 && !p.builds.contains_key(BUILD));
+    let (_, reply) = signed_roll(&f, &key, "builder", BUILD).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Refused);
+    let why = reply.reason.unwrap();
+    assert!(
+        why.contains(BUILD) && why.contains("no longer kept"),
+        "{why}"
+    );
+    f.pin(&["builder"]).await;
+    let p = f.tick().await;
+    assert!(p.asks.is_empty());
+    assert_eq!(p.flight.as_ref().unwrap().op().build, DEPLOY_BUILD);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_that_a_signed_order_awaits_is_taken_after_newer_ones_were_dropped() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed_builder().await;
+    let (mut late, pass) = fresh_pair(&f).await;
+    let id = "20261218-175900-abcdef";
+    late["id"] = json!(id);
+    let mut run = pass;
+    run["build"] = json!(id);
+    run["asked"]["event"]["build"] = json!(id);
+    request_signed_roll(&f, &key, "builder", id).await;
+    more_builds(&f, 12).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.builds.len() < 12);
+    f.result(late).await;
+    f.result(run).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().build, id);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_service_takes_new_limits_and_keeps_the_last_good_ones() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    f.pin(&["builder"]).await;
+    more_builds(&f, 12).await;
+    assert_eq!(f.tick().await.builds.len(), 8);
+    let shown = async |level| {
+        let checks = checks(&f).await;
+        let check = checks.iter().find(|c| c.name == "set-limits").unwrap();
+        assert_eq!(check.level, level, "{}", check.detail);
+        check.detail.clone()
+    };
+    assert!(shown(hgl_ai_kit::Level::Ok).await.contains("attempts 8"));
+
+    write_limits(&f, "attempts = 3\nasks = 1\noverrides = 1");
+    assert_eq!(f.tick().await.builds.len(), 3);
+    assert!(shown(hgl_ai_kit::Level::Ok).await.contains("attempts 3"));
+    let hub = f.hub("deploy");
+    let ask = async || {
+        let draft = Draft::new("req.deploy.roll", json!({"unit":"builder","version":MAIN}));
+        let until = hub.clock().now() + chrono::Duration::seconds(30);
+        let hgl_ai_kit::Answer::Reply(reply) = hub.request(draft, until).await.unwrap() else {
+            panic!()
+        };
+        Reply::of(&reply.body).unwrap().1
+    };
+    assert_eq!(ask().await.state, hgl_ai_kit::State::Accepted);
+    let why = ask().await.reason.unwrap();
+    assert!(why.contains("limit asks is 1"), "{why}");
+
+    // Each figure is fine, but not beside the others.
+    write_limits(&f, "attempts = 2\nretire = 0.6");
+    let p = f.tick().await;
+    assert_eq!((p.builds.len(), p.limits.attempts), (3, 3));
+    let why = shown(hgl_ai_kit::Level::Warn).await;
+    assert!(why.contains("retire 0.6 < warn 0.5"), "{why}");
+    assert!(why.contains("attempts 3"), "{why}");
+
+    write_limits(&f, "attempts = 2\nretire = 0.6\nwarn = 0.7");
+    let p = f.tick().await;
+    assert_eq!((p.builds.len(), p.limits.attempts), (2, 2));
+    assert!(shown(hgl_ai_kit::Level::Ok).await.contains("warn 0.7"));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_limit_retires_finished_orders_of_a_small_report() {
+    let (f, running) = memory().await;
+    write_limits(&f, "retire = 0.0002\nrest = 0.0001");
+    let first = two_rolls(&f, |_| {}).await;
+    let report = f.report().await;
+    let journal = &report["units"]["builder"]["journal"];
+    let old = first.flight.as_ref().unwrap();
+    assert!(journal["results"].get(old.id()).is_none(), "{journal}");
+    refuse_copy(&f, &first).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_agent_takes_new_limits_and_keeps_the_last_good_ones() {
+    let (hub, _) = MemoryHub::scripted();
+    let deploy = Arc::new(hub.connect("deploy"));
+    let rules = hub.connect("rules");
+    let mut f = Fleet::new(vec![deploy.clone()], String::new());
+    f.opts.agent = Some(hgl_ai_deploy::local::Config {
+        platform: "linux-x86_64".into(),
+        units: Default::default(),
+        reboot: PathBuf::from("disabled"),
+        lock: f.dir.path().join("agent.lock"),
+    });
+    let mut reports = deploy.doc_watch(HOST).await.unwrap();
+    let mut report = async |found: &dyn Fn(&Value) -> bool| {
+        loop {
+            let limits = &reports.next().await.unwrap().unwrap().value["limits"];
+            if found(limits) {
+                return limits.clone();
+            }
+        }
+    };
+    let story = async {
+        report(&|limits| limits["restarts"] == 16).await;
+        write_limits(&f, "restarts = 5");
+        let rev = rules.doc_create(RULES, json!({})).await.unwrap();
+        report(&|limits| limits["restarts"] == 5).await;
+        write_limits(&f, "restarts = 0");
+        rules.doc_update(RULES, json!({}), rev).await.unwrap();
+        let limits = report(&|limits| !limits["refused"].is_null()).await;
+        assert_eq!(limits["restarts"], 5);
+        let checks = checks(&f).await;
+        assert!(checks.iter().any(|c| c.name == "set-limits"));
+    };
+    tokio::select! {
+        end = hgl_ai_deploy::serve(deploy.clone(), &f.opts, BOOT) => panic!("{end:?}"),
+        () = story => {}
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -582,33 +818,15 @@ async fn a_start_reduces_a_full_set_unless_a_host_is_unreadable() {
     let bad = hub.doc_create(HOST, json!({"units":1})).await.unwrap();
     start(&f, &key).await.stop().await.unwrap();
     assert!(size(&set(&f).await) > LIMIT - 8192);
-    let deploy = Deploy::new(
-        Options {
-            contracts: f.opts.contracts.clone(),
-            repo: f.opts.repo.clone(),
-            host: f.opts.host.clone(),
-            keys: f.opts.keys.clone(),
-            manifests: PathBuf::new(),
-            hub: String::new(),
-            credential: PathBuf::new(),
-            agent: None,
-            signer: None,
-        },
-        key.keypair(),
-    )
-    .unwrap();
-    let ctx = Ctx {
-        unit: "deploy".into(),
-        hub: f.clients["deploy"].clone(),
-    };
     let names = |checks: Vec<hgl_ai_kit::Check>| -> Vec<String> {
-        checks.into_iter().map(|c| c.name).collect()
+        let bad = |c: &hgl_ai_kit::Check| c.level != hgl_ai_kit::Level::Ok;
+        checks.into_iter().filter(bad).map(|c| c.name).collect()
     };
-    assert!(names(deploy.checks(&ctx).await).contains(&"set-size".into()));
+    assert!(names(checks(&f).await).contains(&"set-size".into()));
     hub.doc_delete(HOST, bad).await.unwrap();
     let running = start(&f, &key).await;
     assert!(size(&set(&f).await) < 16 * 1024);
-    assert!(names(deploy.checks(&ctx).await).is_empty());
+    assert!(names(checks(&f).await).is_empty());
     running.stop().await.unwrap();
 }
 
@@ -623,6 +841,18 @@ async fn a_full_set_is_reduced_and_rolls_on_jetstream() {
         assert!(f.tick().await.flight.is_none());
         override_builder(f, MAIN).await.unwrap();
         assert!(size(&set(f).await) < 32 * 1024);
+        // The real process reads its host file again.
+        write_limits(f, "attempts = 5");
+        assert_eq!(f.tick().await.limits.attempts, 5);
+        write_limits(f, "attempts = 0");
+        let limits = f.tick().await.limits;
+        assert_eq!(limits.attempts, 5);
+        assert!(
+            limits
+                .refused
+                .unwrap()
+                .contains("attempts must be at least 1")
+        );
     })
     .await;
 }

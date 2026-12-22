@@ -1,5 +1,6 @@
 use super::*;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
+use limits::Limits;
 use nkeys::KeyPair;
 use proof::{Flight, Proof, Replaced, Roll};
 
@@ -16,6 +17,9 @@ pub struct Options {
     pub credential: PathBuf,
     pub signer: Option<PathBuf>,
     pub agent: Option<local::Config>,
+    /// The host file, for the settings that a running process reads again.
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
 }
 
 impl Options {
@@ -27,6 +31,7 @@ impl Options {
                 local.host_file = path.to_owned();
             }
         }
+        options.file = Some(path.to_owned());
         Ok(options)
     }
 
@@ -113,9 +118,19 @@ impl Deploy {
         }
     }
 
-    async fn reduce(&self, h: &dyn Hub) -> Result<()> {
+    // The plan, with the limits that now apply to it.
+    async fn load(&self, h: &dyn Hub) -> Result<(Plan, Revision)> {
         let (mut p, rev) = Plan::load(h).await?;
+        p.limits.refresh(self.options.file.as_deref());
+        Ok((p, rev))
+    }
+
+    async fn reduce(&self, h: &dyn Hub) -> Result<()> {
+        let (mut p, rev) = self.load(h).await?;
         let before = json!(p);
+        // An older service named a pending attempt only in its retries. The
+        // prune follows `runs`, and would drop that name.
+        p.restore_attempts(h, &self.options.repo).await?;
         self.proof(h).reduce(&mut p).await?;
         if json!(p) != before {
             p.save(h, rev).await?;
@@ -151,7 +166,7 @@ impl Deploy {
             prior: b["prior"].as_str().map(String::from),
             ..Default::default()
         };
-        let (plan, rev) = Plan::load(h).await?;
+        let (plan, rev) = self.load(h).await?;
         if b.get("host").is_some() {
             ensure!(m.env.sender == "deploy", "agent orders require deploy");
             let signed = SignedOrder {
@@ -197,11 +212,26 @@ impl Deploy {
             roll.unit,
             roll.version
         );
+        // Its build would never come, and the other rolls would wait for it.
+        if let Some(s) = &roll.signed {
+            let op = &s.order.operation;
+            let key = host_key(&op.host);
+            // Without a report nothing tells the build's place yet.
+            if h.doc_get(&key).await?.is_some()
+                && let platform = self.proof(h).host(&key).await?.platform
+                && let Some(fence) = plan.build_fence(&op.build, &op.unit, &op.version, &platform)
+            {
+                bail!(
+                    "build {} is no longer kept, {fence} was dropped after it",
+                    op.build
+                );
+            }
+        }
         self.queue(h, m, (plan, rev), roll).await
     }
 
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
-        let (mut p, rev) = Plan::load(h).await?;
+        let (mut p, rev) = self.load(h).await?;
         if m.place.seq <= p.seq {
             return Ok(());
         }
@@ -839,18 +869,30 @@ impl Unit for Deploy {
             )];
         };
         let mut checks = vec![];
-        let mut sizes = vec![("set".to_owned(), prune::size(&plan).ok())];
+        let mut documents = vec![("set".to_owned(), prune::size(&plan), plan.limits.clone())];
         for host in plan.health.active.keys() {
-            let doc = ctx.hub.doc_get(&host_key(host)).await.ok().flatten();
-            sizes.push((host.clone(), doc.and_then(|d| prune::size(d.value).ok())));
+            if let Some(d) = ctx.hub.doc_get(&host_key(host)).await.ok().flatten() {
+                let limits = serde_json::from_value(d.value["limits"].clone()).unwrap_or_default();
+                documents.push((host.clone(), prune::size(d.value), limits));
+            }
         }
-        for (name, bytes) in sizes {
-            if let Some(bytes) = bytes.filter(|n| *n > prune::WARN_BYTES) {
+        for (name, bytes, limits) in documents {
+            checks.push(match &limits.refused {
+                None => Check::ok(format!("{name}-limits"), limits.to_string()),
+                Some(why) => Check::warn(
+                    format!("{name}-limits"),
+                    format!("{why}. Still in force: {}", limits.values),
+                    "correct [deploy.limits] in the host file, no restart is needed",
+                ),
+            });
+            let warn = Limits::bytes(limits.warn);
+            if let Some(bytes) = bytes.ok().filter(|n| *n > warn) {
                 checks.push(Check::warn(
                     format!("{name}-size"),
                     format!(
-                        "{bytes} bytes, the hub refuses more than twice {}",
-                        prune::WARN_BYTES
+                        "{bytes} bytes, above limit warn {} ({warn} bytes), the hub refuses more than {}",
+                        limits.warn,
+                        hgl_ai_kit::hub::nats::MAX_DOC_BYTES
                     ),
                     "repair unreadable host reports or delete those of retired hosts, then see Limits in units/deploy/README.md",
                 ));
@@ -918,7 +960,7 @@ impl Unit for Deploy {
                 .transpose()?
                 .unwrap_or_default();
             let h = ctx.hub.as_ref();
-            let (p, rev) = Plan::load(h).await?;
+            let (p, rev) = self.load(h).await?;
             let platforms = p
                 .landed
                 .get(unit)

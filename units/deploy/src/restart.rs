@@ -99,6 +99,7 @@ pub async fn step(
     p: &Plan,
     options: &Options,
 ) -> Result<Option<PathBuf>> {
+    host.limits.refresh(options.file.as_deref());
     let rules = h.doc_get(RULES).await?.context("missing rules")?;
     let mut ids = Set::new();
     for hold in rules.value["dispatch_hold"]["holds"]
@@ -249,6 +250,7 @@ mod tests {
             credential: PathBuf::new(),
             signer: None,
             agent: None,
+            file: None,
         };
         let mut stream = rules.requests("rules").await.unwrap();
         let plan = Plan::default();

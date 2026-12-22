@@ -58,6 +58,7 @@ impl<'h> Store<'h> {
             options.host == f.op().host && self.name == host_key(&options.host),
             "wrong order subject"
         );
+        self.host.limits.refresh(options.file.as_deref());
         let unit = &f.op().unit;
         let record = self.host.units.remove(unit).context("missing unit")?;
         let hub = self.hub;
@@ -166,6 +167,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
         }
     }
     let (plan, _) = Plan::load(h.as_ref()).await?;
+    host.limits.refresh(options.file.as_deref());
     host.prune(&plan)?;
     let mut store = Store {
         hub: h.as_ref(),
