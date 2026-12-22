@@ -63,6 +63,7 @@ fn claim(subject: &str) -> Option<(u64, Option<&str>)> {
 
 struct Commit {
     id: String,
+    tree: String,
     parents: Vec<String>,
     subject: String,
 }
@@ -74,7 +75,7 @@ fn commits(repo: &Replay, tip: &str, base: &str) -> Result<Vec<Commit>> {
         "rev-list",
         "--first-parent",
         "--no-commit-header",
-        "--format=%H%x00%P%x00%s",
+        "--format=%H%x00%T%x00%P%x00%s",
         tip,
         &without,
         "--",
@@ -82,10 +83,11 @@ fn commits(repo: &Replay, tip: &str, base: &str) -> Result<Vec<Commit>> {
     repo.git(&args)?
         .lines()
         .map(|line| {
-            let mut fields = line.splitn(3, '\0');
+            let mut fields = line.splitn(4, '\0');
             let mut next = || fields.next().context("unreadable commit in git rev-list");
             Ok(Commit {
                 id: next()?.to_owned(),
+                tree: next()?.to_owned(),
                 parents: next()?.split_whitespace().map(str::to_owned).collect(),
                 subject: next()?.to_owned(),
             })
@@ -254,11 +256,11 @@ pub fn read(root: &Path, base: &str) -> Result<Batch> {
         let Some(tree) = merge(repo, &commit.parents[0], &commit.parents[1])? else {
             return Ok(unclean(name));
         };
-        let args = ["diff", "--name-only", "--no-renames", "-z"];
-        let edited = repo.git(&[&args[..], &[&tree, &commit.id, "--"]].concat())?;
-        if let Some(path) = nul_fields(&edited).next() {
+        if tree != commit.tree {
             return Ok(Batch::Unproven(format!(
-                "the merge of {name} changes {path} by itself, in no member's diff"
+                "the merge of {name} has tree {}, and git's own merge of its parents {}",
+                &commit.tree[..12],
+                &tree[..12]
             )));
         }
     }

@@ -172,7 +172,7 @@ fn a_batch_is_read_through_the_merge_that_a_gate_build_makes() {
     assert_output(
         repo.check("change", &["--base", "main"]),
         3,
-        &["one-area", "is no batch", "units/cap/src/lib.rs by itself"],
+        &["one-area", "is no batch", "the merge of the batch has tree"],
     );
 }
 
@@ -261,10 +261,7 @@ fn a_change_is_no_batch_without_members_that_add_up_to_it() {
     repo.write("kit/src/more.rs", "b\n");
     repo.stage();
     repo.git(&["commit", "-q", "--amend", "--no-edit"]);
-    refused(
-        &repo,
-        "the merge of member #13 changes kit/src/more.rs by itself",
-    );
+    refused(&repo, "the merge of member #13 has tree");
     // An edit that is in no commit.
     let repo = batch();
     repo.write("kit/src/lib.rs", "c\n");
@@ -525,7 +522,7 @@ fn a_merge_is_replayed_with_the_attributes_that_it_was_made_with() {
     assert_output(
         batch(Some(&lines("b", "c"))),
         3,
-        &["the merge of member #12 changes kit/src/lib.rs by itself"],
+        &["the merge of member #12 has tree"],
     );
 }
 
