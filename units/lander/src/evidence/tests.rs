@@ -820,7 +820,7 @@ fn the_policy_says_whether_a_writer_family_review_counts_and_answers_a_finding()
         let doc = policy(1, &text(counts));
         let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
         let open = facts.unanswered_finding(Ok(&doc), Some(&judged));
-        assert_eq!(open, (!holds).then_some(41), "{judged}");
+        assert_eq!(open.map(|o| o.at), (!holds).then_some(41), "{judged}");
         match facts.require_review(Ok(&doc), judged) {
             Ok(j) => {
                 assert!(holds, "{j}");
@@ -883,11 +883,11 @@ fn only_a_receipt_that_the_rule_lets_count_answers_a_finding() {
         let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
         assert!(judged.holds(), "{judged}");
         let at = facts.unanswered_finding(Ok(&doc), Some(&judged));
-        assert_eq!(at, (!answers).then_some(41), "{text}");
+        assert_eq!(at.map(|o| o.at), (!answers).then_some(41), "{text}");
         // A review that was not judged gives a writer's family no credit.
         let independent = facts.receipts[2].family != "gpt";
         let at = facts.unanswered_finding(Ok(&doc), None);
-        assert_eq!(at, (!independent).then_some(41), "{text}");
+        assert_eq!(at.map(|o| o.at), (!independent).then_some(41), "{text}");
         // A seat that wrote the change answers nothing, whatever its family.
         let seat = facts.receipts[2].seat.clone();
         let Fact::Known(seats) = &mut facts.change.contributors else {
@@ -895,7 +895,58 @@ fn only_a_receipt_that_the_rule_lets_count_answers_a_finding() {
         };
         seats.push(seat);
         let at = facts.unanswered_finding(Ok(&doc), Some(&judged));
-        assert_eq!(at, Some(41), "{text}");
+        assert_eq!(at.map(|o| o.at), Some(41), "{text}");
+    }
+}
+
+/// #3526: the rule's whole selector says which later clean receipt answers a finding,
+/// though an earlier one fills the only stage.
+#[test]
+fn a_receipt_that_the_stage_refuses_answers_no_finding() {
+    let text = |more: &str| {
+        format!(
+            "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\nid = \"s\"\n\
+             proof = [\"bridge\"]\nmain = \"current\"\nwriter_family_counts = true\n{more}"
+        )
+    };
+    let model = text("reviewer = { model = [\"gpt-*-sol\"] }");
+    let effort = text("reviewer = { effort = [\"high\"] }");
+    let mut finding = sol_or_astra(41, false, "test-first");
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    let low = |mut m: Message| {
+        m.body["receipt_effort"] = json!("low");
+        m
+    };
+    let stale = |mut m: Message| {
+        m.body["main"] = json!(BASE);
+        m.body["receipt_checkout"]["main"] = json!(BASE);
+        m
+    };
+    let open = |old_main| Some(Open { at: 41, old_main });
+    let (own, other) = ("gpt", "test-first");
+    for (text, later, want) in [
+        (&model, sol_or_astra(53, true, "test-final"), open(false)),
+        (&model, sol_or_astra(53, false, other), None),
+        (&effort, low(sol_or_astra(53, false, own)), open(false)),
+        (&effort, low(sol_or_astra(53, false, other)), open(false)),
+        (&effort, sol_or_astra(53, false, own), None),
+        (&effort, sol_or_astra(53, false, other), None),
+        // Only the `main` it saw is wrong, or that and more.
+        (&effort, stale(sol_or_astra(53, false, other)), open(true)),
+        (
+            &effort,
+            stale(low(sol_or_astra(53, false, other))),
+            open(false),
+        ),
+    ] {
+        let first = sol_or_astra(31, false, other);
+        let facts = check(&[writer(), first, finding.clone(), later], false);
+        let doc = policy(1, text);
+        let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+        assert!(judged.holds(), "{judged}");
+        let at = facts.unanswered_finding(Ok(&doc), Some(&judged));
+        assert_eq!(at, want, "{text} {:?}", facts.receipts[2]);
     }
 }
 

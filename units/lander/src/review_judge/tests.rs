@@ -906,7 +906,8 @@ fn a_writer_counts_only_in_a_role_that_the_rule_judged_opens_to_it() {
         (&model, "", first, true),
         (&astra, yes, first, false),
         (&family, yes, first, false),
-        (&effort, "", first, true),
+        // The effort of this receipt is not known.
+        (&effort, "", first, false),
         // No stage has these roles, and a stage's own id is not the first one's role.
         (yes, yes, "worker.review-a.demo.12", false),
         (yes, yes, "worker.review-alt.demo.12", false),
@@ -916,16 +917,59 @@ fn a_writer_counts_only_in_a_role_that_the_rule_judged_opens_to_it() {
         // The rule that does not match opens every stage.
         let text = format!(
             "[[rule]]\nid = \"other\"\nwhen = {{ repo = [\"other\"] }}\n[[rule.path]]\nid = \"p\"\n\
-             [[rule.path.stage]]\nid = \"a\"\nproof = [\"bridge\"]\nmain = \"any\"\n{yes}\
-             [[rule.path.stage]]\nid = \"b\"\nproof = [\"bridge\"]\nmain = \"any\"\n{yes}\
+             [[rule.path.stage]]\nid = \"a\"\nproof = [\"sender\"]\nmain = \"any\"\n{yes}\
+             [[rule.path.stage]]\nid = \"b\"\nproof = [\"sender\"]\nmain = \"any\"\n{yes}\
              [[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n\
-             [[rule.path.stage]]\nid = \"a\"\nproof = [\"bridge\"]\nmain = \"any\"\n{a}\
-             [[rule.path.stage]]\nid = \"b\"\nproof = [\"bridge\"]\nmain = \"any\"\n{b}"
+             [[rule.path.stage]]\nid = \"a\"\nproof = [\"sender\"]\nmain = \"any\"\n{a}\
+             [[rule.path.stage]]\nid = \"b\"\nproof = [\"sender\"]\nmain = \"any\"\n{b}"
         );
         let doc = PolicyDoc::fixture(&text, 1);
         let r = sol(3, seat);
         let j = judge(Ok(&doc), &gpt_change(), &[]);
-        assert_eq!(j.counts_writer(Ok(&doc), &r), counts, "{seat}: {a} / {b}");
-        assert!(!j.counts_writer(Err("unread"), &r));
+        let change = gpt_change();
+        assert_eq!(j.takes(Ok(&doc), &change, &r), counts, "{seat}: {a} / {b}");
+        assert!(!j.takes(Err("unread"), &change, &r));
+    }
+}
+
+/// #3526: every condition of a stage but those on another stage, whoever wrote.
+#[test]
+fn a_stage_of_the_rule_judged_takes_a_receipt_by_its_whole_selector() {
+    let seat = "worker.review.demo.12";
+    let high = || astra(3, seat, "high");
+    let low = || astra(3, seat, "low");
+    let delta = || Receipt {
+        carry: Carry::Delta,
+        ..high()
+    };
+    let stale = || Receipt {
+        main: MainFact::NotCarried("main changed a.rs".into()),
+        ..high()
+    };
+    for (stage, r, takes) in [
+        ("", low(), true),
+        ("reviewer = { effort = [\"high\"] }", high(), true),
+        ("reviewer = { effort = [\"high\"] }", low(), false),
+        ("reviewer = { model = [\"*-astra\"] }", high(), true),
+        ("reviewer = { model = [\"*-sol\"] }", high(), false),
+        ("reviewer = { family = [\"gemini\"] }", high(), false),
+        ("reviewer = { seat = [\"worker.review-*\"] }", high(), false),
+        ("reviewer = { runtime = [\"codex\"] }", high(), true),
+        ("reviewer = { runtime = [\"agy\"] }", high(), false),
+        ("", delta(), false),
+        ("carry = [\"delta\"]", delta(), true),
+        ("", stale(), false),
+        // The proof of this one is the sender's.
+        ("", sol(3, seat), false),
+    ] {
+        let text = format!(
+            "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\nid = \"a\"\n\
+             proof = [\"bridge\"]\nmain = \"current\"\nwriter_family_counts = true\n{stage}"
+        );
+        let doc = PolicyDoc::fixture(&text, 1);
+        for change in [gpt_change(), claude_change()] {
+            let j = judge(Ok(&doc), &change, &[]);
+            assert_eq!(j.takes(Ok(&doc), &change, &r), takes, "{stage} {r:?}");
+        }
     }
 }

@@ -230,10 +230,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   own: a stage of the review policy refuses a writer-family review unless it
   sets `writer_family_counts` (#3470). Where no stage does, such a review
   causes no Git read. Only a review that can count answers a finding: never
-  one of a seat that wrote the change, and one of a writer's family only if a
-  stage of the matched rule for its role, family and model counts it and
-  `family_not_in` does not exclude it (#3508), as in
-  `units/coordinator/src/proof.rs`. A review missing at a stage that refuses
+  one of a seat that wrote the change, and any other only if a stage of the
+  matched rule takes it by every condition that names no other stage (#3526).
+  One of a writer's family must also have the stage's role (#3508), as in
+  `units/coordinator/src/proof.rs`. Where only its `main` is too old, the ask
+  waits for a new review and is not refused. A review missing at a stage that refuses
   such a receipt carries the writer list for `evt.lander.status.v1` in
   `review.wrote`.
   A checkout answer keeps its first EVT place across new event IDs.
@@ -250,7 +251,7 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   unrevoked bridge still set the cutoff when a review cannot earn credit.
   An open finding stops the landing under every policy, also where a stage
   without `after_findings` takes an earlier clean receipt (#3388). Only a later
-  clean receipt with proof answers it.
+  clean receipt that the matched rule takes answers it.
   The hub authenticates the bridge. Match the envelope role and seat parts,
   never an inferred worker name or a key from a message. No v2 key can
   establish `Proof::Key`. The bridge owns the checkout stamp.
