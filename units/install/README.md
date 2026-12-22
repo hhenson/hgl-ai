@@ -48,6 +48,11 @@ the command line.
    this table before or with roles. Roles and workers share these settings,
    including optional `tree.branch_prefix`. Supply reviewed skills
    under `[skills.<name>]` with absolute `path` and `sha256`.
+   `[limits] adaptor_seconds`, 300 by default, is how long an adaptor's
+   `describe` or `usage` may run. Keep it above the adaptor's own limits
+   together, so that the adaptor ends its CLI itself. It can be staged
+   alone and acts from the next command. A refused value leaves the last
+   one in force, which doctor shows.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap

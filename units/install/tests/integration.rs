@@ -462,6 +462,45 @@ fn archived_manifests_are_reviewed_versioned_and_never_replaced() {
 }
 
 #[test]
+fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
+    let f = Fixture::new();
+    f.adaptor("codex");
+    let shown = || {
+        let out = run(&f.home, &["doctor", "--json"], "");
+        let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        let row = checks.iter().find(|c| c["name"] == "adaptor limit");
+        row.unwrap()["detail"].as_str().unwrap().to_owned()
+    };
+    let stage = |limits: &str| {
+        let text = format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{limits}",
+            f.user,
+            identity("uname", "-n")
+        );
+        run(&f.home, &["install", "stage"], &text)
+    };
+    assert_eq!(shown(), "300 s (limits.adaptor_seconds)");
+    ok(&stage("[limits]\nadaptor_seconds=600\n"));
+    assert_eq!(shown(), "600 s (limits.adaptor_seconds)");
+    let before = fs::read_to_string(&f.file).unwrap();
+    for bad in ["0", "-1", "1.5", "'600'", "4294967296", "600\nother=1"] {
+        let out = stage(&format!("[limits]\nadaptor_seconds={bad}\n"));
+        assert!(!out.status.success(), "{bad}");
+    }
+    assert!(!stage("[limits]\n").status.success());
+    assert!(!stage("").status.success());
+    // Another stage leaves it.
+    f.adaptor("codex");
+    assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
+    ok(&stage("[limits]\nadaptor_seconds=300\n"));
+    assert!(
+        !fs::read_to_string(&f.file)
+            .unwrap()
+            .contains("adaptor_seconds")
+    );
+}
+
+#[test]
 fn unreviewed_archive_files_are_refused_and_interrupted_ones_adopted() {
     let f = Fixture::new();
     let a = Archive(&f);

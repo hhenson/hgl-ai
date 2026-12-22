@@ -1,5 +1,5 @@
 use crate::{
-    client::{Host, Login, Settings},
+    client::{Host, Limits, Login, Settings},
     files,
     sys::{Cmd, Output, RealSystem, System},
 };
@@ -42,19 +42,23 @@ pub(crate) fn adaptor(host: &Host, settings: &Settings, user: &str, runtime: &st
         .bounded_output(1 << 20))
 }
 
-/// Longer than the adaptor's own limits together: 2 minutes for each vendor CLI probe, of which
-/// `seat-claude usage` makes two. The adaptor must end its CLI itself. A CLI outlives an adaptor
-/// that is killed first, and keeps the account's login.
-const ADAPTOR_LIMIT: Duration = Duration::from_secs(5 * 60);
-
 /// Ask the adaptor `cmd` a question that may run the vendor's CLI.
-pub(crate) fn ask(system: &impl System, cmd: &Cmd, args: &[&str]) -> Result<Output> {
+pub(crate) fn ask(
+    system: &impl System,
+    cmd: &Cmd,
+    limits: Limits,
+    args: &[&str],
+) -> Result<Output> {
+    let seconds = limits.adaptor_seconds.get();
     let out = system.run(
         &cmd.clone()
             .args(args.iter().copied())
-            .time_limit(Some(ADAPTOR_LIMIT)),
+            .time_limit(Some(Duration::from_secs(seconds.into()))),
     )?;
-    ensure!(!out.timed_out, "adaptor ran out of time");
+    ensure!(
+        !out.timed_out,
+        "adaptor ran out of time after {seconds} s (limits.adaptor_seconds)"
+    );
     Ok(out)
 }
 
@@ -149,7 +153,7 @@ pub fn install(
     if user != settings.user {
         crate::places::check(host, &cmd)?;
     }
-    let describe = ask(&RealSystem, &cmd, &["describe", "--json"])?;
+    let describe = ask(&RealSystem, &cmd, settings.limits, &["describe", "--json"])?;
     ensure!(
         describe.ok() && !describe.stdout_invalid,
         "adaptor unavailable"
@@ -173,6 +177,7 @@ pub fn install(
                 let usage = ask(
                     &RealSystem,
                     &cmd,
+                    settings.limits,
                     &["usage", "--account", account, "--json"],
                 )?;
                 let row = serde_json::from_str::<Value>(&usage.stdout).unwrap_or_default();
@@ -268,13 +273,24 @@ mod tests {
         }
         let adaptor = Cmd::new("seat-x");
         let args = ["usage", "--account", "one", "--json"];
-        let answered = Record(RefCell::default(), Output::success("{}"));
-        assert_eq!(ask(&answered, &adaptor, &args).unwrap().stdout, "{}");
-        let limit = Duration::from_secs(300);
-        let expected = adaptor.clone().args(args).time_limit(Some(limit));
-        assert_eq!(answered.0.into_inner(), [expected]);
-        let expired = Record(RefCell::default(), Output::expired());
-        let error = ask(&expired, &adaptor, &args).unwrap_err();
-        assert_eq!(error.to_string(), "adaptor ran out of time");
+        let set = Limits {
+            adaptor_seconds: 7.try_into().unwrap(),
+        };
+        for (limits, seconds) in [(Limits::default(), 300), (set, 7)] {
+            let answered = Record(RefCell::default(), Output::success("{}"));
+            assert_eq!(
+                ask(&answered, &adaptor, limits, &args).unwrap().stdout,
+                "{}"
+            );
+            let limit = Duration::from_secs(seconds);
+            let expected = adaptor.clone().args(args).time_limit(Some(limit));
+            assert_eq!(answered.0.into_inner(), [expected]);
+            let expired = Record(RefCell::default(), Output::expired());
+            let error = ask(&expired, &adaptor, limits, &args).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("adaptor ran out of time after {seconds} s (limits.adaptor_seconds)")
+            );
+        }
     }
 }

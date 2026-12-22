@@ -20,6 +20,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{Read, Write},
+    num::NonZeroU32,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -40,6 +41,29 @@ pub struct Stage {
     tree: Option<Tree>,
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
+    limits: Option<Limits>,
+}
+/// Figures of the host that the owner can stage. Each command reads those in force.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// How long an adaptor's `describe` or `usage` may run. It must be longer than the adaptor's
+    /// own limits together: by default 2 minutes for each vendor CLI probe, of which `seat-claude
+    /// usage` makes two. The adaptor must end its CLI itself. A CLI outlives an adaptor that is
+    /// killed first, and keeps the account's login.
+    pub adaptor_seconds: NonZeroU32,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            adaptor_seconds: const { NonZeroU32::new(300).unwrap() },
+        }
+    }
+}
+impl Limits {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +98,8 @@ pub struct Settings {
     pub landing: Option<Policy>,
     #[serde(default)]
     pub logins: BTreeMap<String, Login>,
+    #[serde(default, skip_serializing_if = "Limits::is_default")]
+    pub limits: Limits,
     files: BTreeMap<String, launch::Pin>,
 }
 
@@ -541,8 +567,8 @@ impl Host {
             "invalid hub endpoint"
         );
         ensure!(
-            !s.program.is_empty() || !s.manifests.is_empty(),
-            "no reviewed programs or manifests"
+            !s.program.is_empty() || !s.manifests.is_empty() || s.limits.is_some(),
+            "no reviewed programs, manifests or limits"
         );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
@@ -574,6 +600,9 @@ impl Host {
             );
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
+        }
+        if let Some(limits) = s.limits {
+            settings.limits = limits;
         }
         self.managed.destination(&self.base.join("bin"))?;
         let layout = crate::hub::contracts()?;

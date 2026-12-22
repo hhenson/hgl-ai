@@ -445,6 +445,10 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         });
     }
     checks.extend(crate::isolation::worker_checks(host, &s));
+    checks.push(Check::ok(
+        "adaptor limit",
+        format!("{} s (limits.adaptor_seconds)", s.limits.adaptor_seconds),
+    ));
     if s.program.contains_key("bridge") {
         checks.extend(crate::isolation::checks(host, &s));
     }

@@ -210,6 +210,7 @@ fn usage_check(host: &Host, s: &Settings, account: &str) -> Result<()> {
     let usage = crate::login::ask(
         &RealSystem,
         &cmd,
+        s.limits,
         &["usage", "--account", account, "--json"],
     )?;
     ensure!(
