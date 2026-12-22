@@ -40,6 +40,9 @@ refused.
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
+| `cap_grace` | `25s` | 21 s to 5 min | for a former builder's cap to end its command after a TERM, at a start |
+| `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
+| `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
 
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
@@ -94,9 +97,9 @@ from the executor. Drain is a queue fallback. Retired and handing-over
 builders take no new work.
 
 A running builder whose executor is available writes
-`doc.builder.alive.<host>` every 30 seconds. After two minutes without
-it, by the hub's time of the write, its peers take it as away and give it
-no work. An artifact claim that it has not submitted moves to a live
+`doc.builder.alive.<host>` every `waits.alive_every`, with how long it
+holds (`waits.alive_for`). After that, by the hub's time of the write, its
+peers take it as away and give it no work. An artifact claim that it has not submitted moves to a live
 builder that can serve it. A submitted one stays. With no live builder
 for it, a request or a landed artifact ends as not run with the builder
 and the reason. So does a release whose inputs only that builder has.

@@ -306,6 +306,7 @@ impl Lane {
         } else {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
+                .with_waits(cfg.waits.clone())
                 .rust_default(cfg.rust_default.clone())
                 .programs(std::iter::once(cfg.checks.clone()).chain(cfg.sccache.clone()))
                 .require_seatbelt(cfg!(target_os = "macos"));

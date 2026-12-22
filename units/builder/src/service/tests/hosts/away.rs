@@ -1,6 +1,12 @@
 //! hgl-ai#3003: a builder that gives no sign of life gets no work and keeps no claim.
 use super::*;
+use crate::waits::Waits;
 use hgl_ai_kit::Clock as _;
+
+/// How long a sign of life holds, unless it is set.
+fn holds() -> chrono::Duration {
+    chrono::Duration::from_std(Waits::default().alive_for).unwrap()
+}
 
 /// The builder of host-b, on Linux too. Its peer host-a is only in the host file.
 async fn live(site: &Site) -> Worker {
@@ -96,7 +102,7 @@ async fn an_owner_that_goes_down_loses_only_an_unsubmitted_claim() {
             owner.handle(a.h.clone(), &event).await.unwrap();
         }
         // It still holds while the sign of life does.
-        clock.advance(alive::EXPIRES - chrono::Duration::seconds(1));
+        clock.advance(holds() - chrono::Duration::seconds(1));
         peer.resume_artifacts(b.h.clone(), false).await.unwrap();
         assert_eq!(doc(h, &claim).await["host"], LINUX);
         clock.advance(chrono::Duration::seconds(1));
@@ -106,7 +112,7 @@ async fn an_owner_that_goes_down_loses_only_an_unsubmitted_claim() {
         assert_eq!(get(h, &id).await.unwrap().value["host"], host);
 
         // The owner is back: work that moved is not its own any more.
-        alive::beat(a.h.as_ref(), LINUX).await.unwrap();
+        sign(a.h.as_ref(), LINUX).await;
         owner.handle(a.h.clone(), &event).await.unwrap();
         owner.resume_artifacts(a.h.clone(), true).await.unwrap();
         assert_eq!(owner.active.lock().unwrap().contains_key(&id), submitted);
@@ -150,7 +156,7 @@ async fn a_request_with_no_live_builder_is_not_run_with_the_reason() {
     let linux = Site::new(&memory, LINUX).await;
     linux.control("draining").await;
     let last = utc_stamp(clock.now());
-    clock.advance(alive::EXPIRES);
+    clock.advance(holds());
     let mut pinned = ready(SECOND).id("pinned");
     pinned.body["host"] = LINUX.into();
     let row = ask(pinned).await;
@@ -168,7 +174,7 @@ async fn a_request_with_no_live_builder_is_not_run_with_the_reason() {
         why.to_string().starts_with("builder host-a is away"),
         "{why}"
     );
-    alive::beat(linux.h.as_ref(), LINUX).await.unwrap();
+    sign(linux.h.as_ref(), LINUX).await;
     let host = mac.worker.route(h, &again).await.unwrap();
     assert_eq!(host.as_deref(), Some(LINUX));
     linux.worker.request(linux.h.clone(), &again).await.unwrap();
@@ -333,7 +339,7 @@ async fn a_release_whose_inputs_are_on_a_dead_builder_is_not_run_until_asked_aga
     input["package_present"] = true.into();
     a.h.doc_create(&key(FIRST), input).await.unwrap();
     fs::create_dir_all(owner.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
-    clock.advance(alive::EXPIRES);
+    clock.advance(holds());
     let mut event = landed(&head);
     event.body["units"] = json!([{"unit":"release","platforms":["linux-x86_64"]}]);
     let id = next_id(&event, "release-linux-x86_64");
@@ -343,7 +349,7 @@ async fn a_release_whose_inputs_are_on_a_dead_builder_is_not_run_until_asked_aga
     let why = format!("builder host-a is away: last seen {last}");
     ended_away(&memory, h, &id, &why).await;
     assert_eq!(doc(h, &claim).await["host"], MAC);
-    alive::beat(a.h.as_ref(), LINUX).await.unwrap();
+    sign(a.h.as_ref(), LINUX).await;
     owner.handle(a.h.clone(), &event).await.unwrap();
     assert!(owner.active.lock().unwrap().is_empty());
     let ask = again(&id);
@@ -364,7 +370,7 @@ async fn a_read_or_retry_of_work_on_a_dead_builder_is_refused_with_the_reason() 
     let mut ended = record(FIRST, "not-run");
     ended["host"] = LINUX.into();
     linux.h.doc_create(&key(FIRST), ended).await.unwrap();
-    clock.advance(alive::EXPIRES);
+    clock.advance(holds());
     let mut service = mac.serve().await;
     let op = memory.connect("operator");
     for kind in ["log", "artifact", "again"] {
@@ -389,7 +395,7 @@ async fn a_read_or_retry_of_work_on_a_dead_builder_is_refused_with_the_reason() 
 async fn a_started_builder_gives_its_sign_of_life_again() {
     let (memory, clock) = fleet();
     let site = Site::new(&memory, LINUX).await;
-    clock.advance(alive::EXPIRES);
+    clock.advance(holds());
     let h = site.h.as_ref();
     assert!(!alive::seen(h, LINUX).await.unwrap().1);
     let running = site.worker.start(site.h.clone()).await.unwrap();
@@ -398,8 +404,56 @@ async fn a_started_builder_gives_its_sign_of_life_again() {
     let first = beats.next().await.unwrap().unwrap();
     // The service's own task runs to its first wait.
     tokio::task::yield_now().await;
-    clock.advance(alive::BEAT);
+    let every = chrono::Duration::from_std(Waits::default().alive_every).unwrap();
+    clock.advance(every);
     let second = beats.next().await.unwrap().unwrap();
-    assert_eq!(second.created - first.created, alive::BEAT);
+    assert_eq!(second.created - first.created, every);
     running.abort();
+}
+
+/// Each builder says how long its own sign holds, whatever its peers have set.
+#[tokio::test(start_paused = true)]
+async fn a_sign_of_life_holds_as_long_as_it_says() {
+    let (memory, clock) = fleet();
+    let h = memory.connect("builder.host-a");
+    let peer = memory.connect("builder.host-b");
+    for secs in [600, 10] {
+        let holds = std::time::Duration::from_secs(secs);
+        alive::beat(&h, LINUX, holds).await.unwrap();
+        clock.advance(chrono::Duration::seconds(secs as i64 - 1));
+        assert!(alive::seen(&peer, LINUX).await.unwrap().1);
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(!alive::seen(&peer, LINUX).await.unwrap().1);
+    }
+}
+
+/// A longer time between signs outlasts the last sign, so the change gives a new one.
+#[tokio::test(start_paused = true)]
+async fn a_changed_wait_gives_a_sign_of_life_at_once() {
+    let (memory, clock) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let file = site.root.path().join("host.toml");
+    fs::write(&file, "").unwrap();
+    let waits = crate::waits::Live::of(file.clone());
+    let mut cfg = site.worker.lane.cfg.clone();
+    cfg.waits = waits.clone();
+    let worker = Worker::new(Lane::for_shell(cfg).await.unwrap());
+    let mut signs = site.h.doc_watch("doc.builder.alive.host-a").await.unwrap();
+    assert_eq!(
+        signs.next().await.unwrap().unwrap().value["holds_secs"],
+        120
+    );
+    let beats = worker.beats(site.h.as_ref());
+    tokio::pin!(beats);
+    assert!(beats.as_mut().now_or_never().is_none());
+    fs::write(
+        &file,
+        "[builder.waits]\nalive_every = '10m'\nalive_for = '30m'\n",
+    )
+    .unwrap();
+    waits.reread();
+    assert!(beats.as_mut().now_or_never().is_none());
+    let sign = signs.next().await.unwrap().unwrap();
+    assert_eq!(sign.value["holds_secs"], 1800);
+    assert_eq!(sign.created, clock.now());
 }

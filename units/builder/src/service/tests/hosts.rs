@@ -61,7 +61,7 @@ impl Site {
         lane.arch = here["arch"].as_str().unwrap().into();
         fs::create_dir(lane.cfg.root.join("placement")).unwrap();
         fs::write(lane.cfg.root.join("placement/demo"), RECIPE).unwrap();
-        alive::beat(h.as_ref(), host).await.unwrap();
+        sign(h.as_ref(), host).await;
         Self {
             h,
             worker: Worker::new(lane),
@@ -98,7 +98,12 @@ impl Site {
 /// A builder that runs, where a test needs no more of it.
 async fn up(memory: &MemoryHub, host: &str) {
     let h = memory.connect(&format!("builder.{host}"));
-    alive::beat(&h, host).await.unwrap();
+    sign(&h, host).await;
+}
+
+async fn sign(h: &dyn Hub, host: &str) {
+    let holds = crate::waits::Waits::default().alive_for;
+    alive::beat(h, host, holds).await.unwrap();
 }
 
 fn ready(id: &str) -> Draft {

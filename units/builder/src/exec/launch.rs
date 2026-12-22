@@ -53,11 +53,6 @@ impl Method {
 /// How long a recorded command's leftovers have between TERM and KILL.
 const GRACE: Duration = Duration::from_secs(5);
 
-/// How long a former holder's cap has after its TERM to end its command: its own grace,
-/// once for the command and once for what the command left.
-const CAP_GRACE: Duration = Duration::from_secs(25);
-const _: () = assert!(CAP_GRACE.as_secs() > 2 * CapSpec::DEFAULT_KILL_AFTER.as_secs());
-
 /// The most bytes of a piped child's output kept in its log.
 const PIPED_LOG_BYTES: u64 = 64 << 20;
 
@@ -68,6 +63,7 @@ const CAPTURE_MEM: u64 = 8 << 30;
 #[derive(Clone, Default)]
 pub struct Launcher {
     recorder: Option<Arc<Recorder>>,
+    waits: crate::waits::Live,
 }
 
 struct Recorder {
@@ -122,7 +118,13 @@ impl Launcher {
                 sees_nonce: cfg!(not(target_os = "macos")),
                 kept: Default::default(),
             })),
+            waits: Default::default(),
         }
+    }
+
+    pub(crate) fn with_waits(mut self, waits: crate::waits::Live) -> Launcher {
+        self.waits = waits;
+        self
     }
 
     /// A launcher that cannot find a command by its nonce, as on macOS.
@@ -186,6 +188,7 @@ impl Launcher {
         let Some(r) = &self.recorder else {
             return Ok(Survey::default());
         };
+        let waits = self.waits.get();
         let mut s = Survey::default();
         let mut found = std::mem::take(&mut *r.kept());
         found.extend(r.records.dead()?);
@@ -223,7 +226,7 @@ impl Launcher {
                         };
                         // cap runs its command in another session, so only cap or the
                         // nonce can end it. A cap that exits by itself ended it.
-                        ended |= stopping && container::leader_exits(&session, CAP_GRACE);
+                        ended |= stopping && container::leader_exits(&session, waits.cap_grace);
                         s.killed += usize::from(stopping);
                         s.killed += container::empty_session(&session, GRACE);
                     }

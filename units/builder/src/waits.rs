@@ -8,6 +8,8 @@ use tokio::sync::watch;
 
 /// The most of a refusal that is shown.
 const REFUSAL_BYTES: usize = 300;
+/// The longest that a sign of life may hold.
+pub(crate) const MOST_ALIVE_FOR: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -21,6 +23,16 @@ pub struct Waits {
     /// Between TERM and KILL for what a remote command left.
     #[serde(with = "text")]
     pub remote_grace: Duration,
+    /// How long a former builder's cap has after its TERM to end its command.
+    #[serde(with = "text")]
+    pub cap_grace: Duration,
+    /// Between two signs of life.
+    #[serde(with = "text")]
+    pub alive_every: Duration,
+    /// How long a sign of life holds. It goes with the sign, so the peers use this
+    /// builder's value and not their own.
+    #[serde(with = "text")]
+    pub alive_for: Duration,
 }
 
 impl Default for Waits {
@@ -29,6 +41,10 @@ impl Default for Waits {
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
             remote_grace: Duration::from_secs(10),
+            cap_grace: Duration::from_secs(25),
+            alive_every: Duration::from_secs(30),
+            // Four signs: a slow hub or a short restart does not move work.
+            alive_for: Duration::from_secs(120),
         }
     }
 }
@@ -46,7 +62,14 @@ impl Waits {
         within("kept_retry", self.kept_retry, 1, 3600)?;
         // cap gives its own command 5 s after a TERM, and the remote kill as a whole has
         // 30 s to answer.
-        within("remote_grace", self.remote_grace, 6, 20)
+        within("remote_grace", self.remote_grace, 6, 20)?;
+        // cap uses its own grace once for the command and once for what that left.
+        let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
+        within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        within("alive_every", self.alive_every, 1, 1800)?;
+        // One sign may be late or lost.
+        let two = 2 * self.alive_every.as_secs();
+        within("alive_for", self.alive_for, two, MOST_ALIVE_FOR.as_secs())
     }
 }
 
@@ -153,6 +176,11 @@ impl Live {
         });
     }
 
+    /// Its `changed` returns at the next change of the waits.
+    pub fn changes(&self) -> watch::Receiver<Shown> {
+        self.shown.subscribe()
+    }
+
     /// Wait for the time that `pick` takes from the waits in force. A change counts from
     /// the start of the wait.
     pub async fn pause(&self, clock: &dyn Clock, pick: impl Fn(&Waits) -> Duration) {
@@ -203,6 +231,14 @@ mod tests {
             (
                 "[builder.waits]\nremote_grace = '5s'\n",
                 "waits.remote_grace is not from 6s",
+            ),
+            (
+                "[builder.waits]\ncap_grace = '20s'\n",
+                "waits.cap_grace is not from 21s to 300s",
+            ),
+            (
+                "[builder.waits]\nalive_every = '70s'\n",
+                "waits.alive_for is not from 140s to 3600s",
             ),
             (
                 "[builder.waits]\nkept_retry = 'soon'\n",

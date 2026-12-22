@@ -3,25 +3,26 @@
 use super::*;
 use crate::placement::BuilderRecord;
 use hgl_ai_kit::clock::Time;
-
-pub(super) const BEAT: chrono::Duration = chrono::Duration::seconds(30);
-/// Four beats: a slow hub or a short restart does not move work.
-pub(super) const EXPIRES: chrono::Duration = chrono::Duration::seconds(120);
+use std::time::Duration;
 
 fn name(host: &str) -> String {
     format!("doc.builder.alive.{host}")
 }
 
-pub(super) async fn beat(h: &dyn Hub, host: &str) -> Result<()> {
-    owner::replace(h, &name(host), json!({"host":host})).await?;
+pub(super) async fn beat(h: &dyn Hub, host: &str, holds: Duration) -> Result<()> {
+    let sign = json!({"host":host,"holds_secs":holds.as_secs()});
+    owner::replace(h, &name(host), sign).await?;
     Ok(())
 }
 
-/// When `host` was last seen, and whether that still holds.
+/// When `host` was last seen, and whether that still holds: for as long as its sign says.
 pub(super) async fn seen(h: &dyn Hub, host: &str) -> Result<(Option<Time>, bool)> {
-    let last = h.doc_get(&name(host)).await?.map(|d| d.created);
-    let now = h.clock().now();
-    Ok((last, last.is_some_and(|t| now - t < EXPIRES)))
+    let Some(sign) = h.doc_get(&name(host)).await? else {
+        return Ok((None, false));
+    };
+    let holds = Duration::from_secs(sign.value["holds_secs"].as_u64().unwrap_or(0));
+    let end = sign.created + holds.min(crate::waits::MOST_ALIVE_FOR);
+    Ok((Some(sign.created), h.clock().now() < end))
 }
 
 fn away(host: &str, last: &str) -> String {
@@ -41,15 +42,23 @@ impl Worker {
     /// A builder whose executor is not available gives no sign of life: it can run nothing.
     pub(super) async fn beat(&self, h: &dyn Hub) -> Result<()> {
         if h.host().is_some() && self.lane.available() {
-            beat(h, &self.lane.cfg.host).await?;
+            let cfg = &self.lane.cfg;
+            beat(h, &cfg.host, cfg.waits.get().alive_for).await?;
         }
         Ok(())
     }
 
     pub(super) async fn beats(&self, h: &dyn Hub) {
         let clock = h.clock();
+        let waits = &self.lane.cfg.waits;
+        let mut changes = waits.changes();
         loop {
-            clock.until(clock.now() + BEAT).await;
+            let due = clock.now() + waits.get().alive_every;
+            // A change gives a sign at once: the last one may not hold until a later beat.
+            tokio::select! {
+                () = clock.until(due) => {}
+                _ = changes.changed() => {}
+            }
             if let Err(error) = self.beat(h).await {
                 tracing::warn!(%error, "cannot give a sign of life");
             }

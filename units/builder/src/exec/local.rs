@@ -40,6 +40,7 @@ pub struct Local {
     source_holds: std::sync::Mutex<Vec<(String, super::source::Hold)>>,
     /// Starts every child that can change the executor (BUILD-19).
     launcher: Launcher,
+    waits: crate::waits::Live,
     /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
     /// `None`: `jobs/` and `clones/`, as a foreground build and `build shell` use them.
     generation: Option<AtomicU64>,
@@ -86,7 +87,14 @@ impl Local {
             rust: true,
             toolchain_host: None,
             probe_observer: None,
+            waits: Default::default(),
         }
+    }
+
+    /// The waits that a recorded lane follows.
+    pub(crate) fn with_waits(mut self, waits: crate::waits::Live) -> Self {
+        self.waits = waits;
+        self
     }
 
     #[cfg(test)]
@@ -126,7 +134,8 @@ impl Local {
     /// [`Local::recorded`] with the containers of `method`.
     pub fn recorded_with(mut self, method: Method) -> std::io::Result<Self> {
         let n = read_generation(&self.root)?;
-        self.launcher = Launcher::recorded(self.root.join("records"), method);
+        let waits = self.waits.clone();
+        self.launcher = Launcher::recorded(self.root.join("records"), method).with_waits(waits);
         self.generation = Some(AtomicU64::new(n));
         self.hold_generation(n)?;
         Ok(self)
