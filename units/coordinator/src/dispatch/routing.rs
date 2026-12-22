@@ -1,0 +1,770 @@
+//! One outstanding review and one independent architect request per PR.
+//! Commit each intent under the pool revision before any external write.
+use super::*;
+use crate::{
+    Bar, Candidate,
+    proof::Checked,
+    redact::single_line,
+    review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
+    review_judge::{Outcome, alternatives_for, judge},
+    review_policy::PolicyDoc,
+    tuning::Tuning,
+};
+use hgl_ai_kit::{About, Draft, Seat};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+enum Delivery {
+    Sent,
+    Pending,
+    Refused,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Routing {
+    review: Option<Order>,
+    signoff: Option<Order>,
+    waiting: Option<Waiting>,
+    #[serde(default)]
+    blocked: Option<(Revision, Intent)>,
+}
+
+impl Routing {
+    pub(super) fn complete_turn(&mut self, m: &Message) {
+        if self.waiting.as_ref().is_some_and(|w| w.completed(m)) {
+            self.waiting = None;
+            self.blocked = None;
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Intent {
+    head: String,
+    pr: u64,
+    action: String,
+    recipient: Option<Seat>,
+    reason: String,
+    // Digest of an escalation's reason before its bound, which can change.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    whole: String,
+    #[serde(default)]
+    missing: Option<Missing>,
+    reviewer: Option<(Worker, Binding)>,
+    stamp: Option<Value>,
+    answered: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Missing {
+    rule: String,
+    path: String,
+    stage: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Order {
+    id: String,
+    trigger: u64,
+    #[serde(default)]
+    visit: u64,
+    intent: Intent,
+    revision: Revision,
+    supersedes: Option<String>,
+    bind: bool,
+    sent: bool,
+}
+
+fn control(rules: &Rules, role: &str) -> Option<Seat> {
+    let mut seats = rules
+        .seat
+        .iter()
+        .filter(|s| s.role.as_deref() == Some(role));
+    let name = seats.next()?.name.clone();
+    seats.next().is_none().then_some(Seat::Control { name })
+}
+
+/// Why a review is escalated: as the bounds in force cut it, and whole.
+struct Why {
+    text: String,
+    whole: String,
+}
+
+impl From<String> for Why {
+    fn from(text: String) -> Self {
+        Self {
+            whole: text.clone(),
+            text,
+        }
+    }
+}
+
+impl From<&str> for Why {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl Intent {
+    fn new(c: &Candidate, action: &str, recipient: Option<Seat>, reason: String) -> Self {
+        Self {
+            head: c.head.clone(),
+            pr: c.pr,
+            action: action.into(),
+            recipient,
+            reason,
+            whole: String::new(),
+            missing: None,
+            reviewer: None,
+            stamp: None,
+            answered: None,
+        }
+    }
+    fn escalate(c: &Candidate, rules: &Rules, why: Why, max_bytes: usize) -> Self {
+        Self {
+            whole: format!("{:x}", Sha256::digest(&why.whole)),
+            ..Self::new(
+                c,
+                "escalate",
+                control(rules, "controller"),
+                single_line(&why.text, max_bytes),
+            )
+        }
+    }
+}
+
+impl Order {
+    fn matches(&self, want: &Intent, revision: Revision) -> bool {
+        let old = &self.intent;
+        if old.action != "escalate" {
+            return old == want;
+        }
+        // The diagnostic may evolve as evidence arrives. Replay the
+        // original decision and note until this missing step changes.
+        self.revision == revision
+            && old.action == want.action
+            && old.pr == want.pr
+            && old.head == want.head
+            && old.recipient == want.recipient
+            && old.missing == want.missing
+            && (old.missing.is_some() || old.whole == want.whole)
+    }
+
+    fn step(&self) -> Option<Bind<'_>> {
+        let (worker, binding) = self.intent.reviewer.as_ref()?;
+        self.bind.then(|| Bind {
+            id: self.id.clone(),
+            trigger: self.trigger,
+            worker,
+            binding,
+        })
+    }
+    fn about(&self, t: &Task) -> About {
+        About {
+            repo: Some(t.repo.clone()),
+            issue: Some(t.issue),
+            pr: Some(self.intent.pr),
+            head: Some(self.intent.head.clone()),
+            ..Default::default()
+        }
+    }
+    fn decision(&self, t: &Task) -> Draft {
+        let i = &self.intent;
+        let to = match &i.recipient {
+            Some(Seat::Control { name }) => Some(name),
+            _ => None,
+        };
+        let mut body = json!({"trigger":self.trigger,"action":i.action,"rule":"ready-review",
+            "to":to,"reason":format!("rules r{}: {}",self.revision.0,i.reason),"candidates":[],
+            "state":if i.recipient.is_some(){"applied"}else{"not-acted"}});
+        if let Some((w, b)) = &i.reviewer {
+            body["binding"] = json!(b);
+            body["binding"]["worker"] = w.parts();
+        }
+        if let Some(old) = &self.supersedes {
+            body["supersedes"] = json!(old)
+        }
+        Draft::new("evt.coordinator.decision", body)
+            .v(2)
+            .id(&self.id)
+            .about(self.about(t))
+    }
+    fn note(&self, t: &Task, notes: &dyn Notes) -> Option<Draft> {
+        let i = &self.intent;
+        let title = match i.action.as_str() {
+            "review" => "Review",
+            "signoff" => "Sign off",
+            "escalate" => "Review routing needs attention for",
+            _ => return None,
+        };
+        let mut body =
+            json!({"text":format!("[coord] {title} {}#{} at {}. {}",t.repo,i.pr,i.head,i.reason)});
+        if let Some(stamp) = &i.stamp {
+            body["review"] = stamp.clone()
+        }
+        let note = match i.action.as_str() {
+            "review" => Draft::new("note.review", body).v(2),
+            "signoff" => Draft::new("note.signoff", body),
+            _ => notes.escalation(body)?,
+        };
+        Some(note.id(format!("note-{}", self.id)).about(About {
+            step: Some(self.id.clone()),
+            ..self.about(t)
+        }))
+    }
+}
+
+fn plan_item(
+    row: &Row,
+    c: &Candidate,
+    doc: &PolicyDoc,
+    checked: &Checked<'_>,
+    pool: &Pool<'_>,
+    main: Option<&str>,
+    tuning: Tuning,
+) -> Result<Option<Intent>, Why> {
+    if checked.conflict {
+        return Err("conflicting evidence for review request".into());
+    }
+    if !c.assessment.review_receipt || checked.findings {
+        return Ok(None);
+    }
+    let judged = |t: &Tuning| judge(Ok(doc), &checked.change, &checked.receipts, t);
+    let judgement = judged(&tuning);
+    let Outcome::Stage {
+        rule, path, stage, ..
+    } = &judgement.outcome
+    else {
+        let whole = match &judgement.outcome {
+            Outcome::Holds { .. } => return Ok(None),
+            // It quotes nothing that a bound cuts, so do not search again.
+            Outcome::SearchLimit { .. } => judgement.to_string(),
+            _ => judged(&tuning.uncut()).to_string(),
+        };
+        return Err(Why {
+            text: judgement.to_string(),
+            whole,
+        });
+    };
+    alternatives_for(
+        doc,
+        &checked.change,
+        &checked.receipts,
+        &judgement,
+        |path, index, refuses| {
+            let stage = &path.stage[index].id;
+            // MainNeed::Any is independent of a baseline. A checkout alone
+            // cannot establish current main for the other two relations.
+            if main.is_none()
+                && !checked.receipts.is_empty()
+                && path.stage[index].main != crate::review_policy::MainNeed::Any
+            {
+                return Err("current main unknown".into());
+            }
+            let role = if index == 0 {
+                "review".to_owned()
+            } else {
+                format!("review-{stage}")
+            };
+            let w = row.task.worker(&role);
+            let seat = w.seat();
+            let key = seat.key()?;
+            let b = pool.pick_reviewer(&w, c.class.complexity, |b| {
+                let model = b.model.as_deref().ok_or("no reviewer model")?;
+                let family = pool.rules.family(model)?;
+                b.account.as_ref().ok_or("no reviewer account")?;
+                let prospective = Receipt {
+                    seq: u64::MAX,
+                    seat: key.clone(),
+                    family: family.into(),
+                    model: model.into(),
+                    effort: row.proofs.effort(&w, b, family, pool.snapshot),
+                    runtime: KnownFact::Unknown("not recorded by receipt".into()),
+                    proof: ProofFact::Proven {
+                        kind: Proof::Bridge,
+                        note: None,
+                    },
+                    main: MainFact::Current,
+                    carry: Carry::Exact,
+                    verdict: "clean".into(),
+                };
+                refuses(&prospective).map_or(Ok(()), Err)
+            })?;
+            let mut ask = Intent::new(
+                c,
+                "review",
+                Some(seat.clone()),
+                format!("rule {rule} path {} stage {stage}", path.id),
+            );
+            ask.answered = checked.latest(&seat, &c.head, &b);
+            ask.reviewer = Some((w, b));
+            ask.stamp = Some(checked.stamp(&seat, c, &row.task));
+            Ok(Some(ask))
+        },
+    )
+    .or_else(|why| {
+        let mut pass = Intent::escalate(c, pool.rules, why.into(), tuning.escalation_bytes);
+        pass.missing = Some(Missing {
+            rule: rule.clone(),
+            path: path.clone(),
+            stage: stage.clone(),
+        });
+        Ok(Some(pass))
+    })
+}
+
+fn main_key(repo: &str) -> Result<String> {
+    Ok(format!(
+        "doc.coordinator.main.{}",
+        hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)?
+    ))
+}
+
+async fn published(hub: &dyn Hub, draft: &Draft, to: Option<&Seat>) -> Result<Option<u64>> {
+    let Some(m) = hub
+        .fetch(draft.id.as_deref().context("missing routing id")?)
+        .await?
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        m.env.sender == hub.identity()
+            && m.env.kind == draft.kind
+            && m.env.v == draft.v
+            && m.env.about == draft.about
+            && to.is_none_or(|seat| m.env.recipient().as_ref() == Some(seat))
+            && m.body == draft.body,
+        "review routing id already used"
+    );
+    Ok(Some(m.place.seq))
+}
+
+impl Dispatch {
+    pub(super) async fn save_main(&self, hub: &dyn Hub, m: &Message) -> Result<Option<String>> {
+        let repo = m
+            .env
+            .about
+            .as_ref()
+            .and_then(|a| a.repo.as_ref())
+            .context("missing lander repository")?;
+        let k = main_key(repo)?;
+        let main = if m.env.kind == "evt.lander.status" {
+            &m.body["main"]
+        } else {
+            &m.body["merge"]["resulting_main"]
+        };
+        let value = json!({"at":m.place.seq,"main":main});
+        if let Some(old) = hub.doc_get(&k).await? {
+            if old.value["at"].as_u64().context("bad main place")? < m.place.seq {
+                hub.doc_update(&k, value, old.revision).await?;
+            }
+        } else {
+            hub.doc_create(&k, value).await?;
+        }
+        Ok(Some(repo.clone()))
+    }
+
+    /// A proof after its sender's revocation cutoff counts once EVT shows
+    /// no earlier copy of its original at or below the cutoff. All of those
+    /// places precede the proof, so they can be read now, whether or not
+    /// this unit was given them. A place that EVT no longer holds leaves
+    /// the proof without credit, and one decision says so.
+    async fn prove(&self, hub: &dyn Hub, task: &Task, j: &mut Journal) -> Result<bool> {
+        let tuning = self.tuning.get();
+        let mut changed = false;
+        loop {
+            let unproved = j.row.proofs.unproved(&self.landing);
+            let Some(next) = unproved.iter().find(|u| u.gap.is_none()) else {
+                for u in unproved {
+                    if let Some(gap) = u.gap
+                        && j.row.proofs.report(&u.id)
+                    {
+                        crate::wake::unproved(hub, task, u.seq, u.cutoff, gap).await?;
+                        changed = true;
+                    }
+                }
+                return Ok(changed);
+            };
+            let mut found = Vec::new();
+            let gap =
+                crate::evt::read_history(hub, next.read, next.cutoff, tuning.history_reads, |m| {
+                    if let Ok(Fact::Receipt(t, seen)) = fact(&m)
+                        && t == *task
+                    {
+                        found.push((m.env.id, *seen));
+                    }
+                })
+                .await?;
+            j.row.proofs.folded(
+                next.from,
+                next.cutoff,
+                gap,
+                found,
+                tuning.round_evidence_bytes,
+            );
+            changed = true;
+        }
+    }
+
+    pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
+        let tuning = self.tuning.get();
+        let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
+        let mut rev = rev.context("missing task pool")?;
+        // The NOTE write can have succeeded just before a lost reply or
+        // failed pool save. Recover its request even when today's policy
+        // would choose a different reviewer, or the PR has moved on.
+        if let Some(order) = &mut j.row.routing.review
+            && !order.sent
+            && let Some((w, b)) = &order.intent.reviewer
+            && let Some(to) = &order.intent.recipient
+            && published(hub, &order.decision(task), None).await?.is_some()
+            && let Some(note) = order.note(task, self.notes.as_ref())
+            && let Some(seq) = published(hub, &note, Some(to)).await?
+        {
+            j.row
+                .proofs
+                .sent(seq, order.trigger, &order.intent.head, order.visit, w, b);
+            order.sent = true;
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        // The recovered request bounds the history its answer needs. Read it
+        // before parking, since EVT can expire those places before the wake.
+        if self.prove(hub, task, &mut j).await? {
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        // Persist what the row waits for before this delivery is done.
+        let wait = (j.row.review.step.is_some() && !j.row.work.ended)
+            .then(|| j.row.review.writers.waiting_for())
+            .flatten();
+        crate::wake::set(hub, task, wait).await?;
+        // A parked row makes no new order until the wake.
+        if wait.is_some() || j.row.review.step.is_none() {
+            return Ok(());
+        }
+        let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
+        let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
+        let candidate = j
+            .row
+            .review
+            .current(task, &rules, &self.landing)
+            .and_then(|s| s.choice.ok())
+            .filter(|_| !j.row.work.ended);
+        let mut signoff = None;
+        let mut review = None;
+        let mut snapshot = Snapshot::default();
+        if let Some(c) = candidate
+            .filter(|c| c.assessment.review_receipt || c.assessment.bar == Some(Bar::Architect))
+        {
+            let main = hub.doc_get(&main_key(&task.repo)?).await?;
+            let main = main.as_ref().and_then(|d| d.value["main"].as_str());
+            snapshot = j.snapshot(hub).await?;
+            let contributors = j.row.review.writers.contributors();
+            let signer = control(&rules, "architect");
+            let independent = signer
+                .as_ref()
+                .and_then(|s| s.key().ok())
+                .is_some_and(|key| contributors.as_ref().is_ok_and(|a| !a.contains(&key)));
+            j.row.proofs.restore(&mut snapshot);
+            // A retry competes for its own reservation, never against it.
+            if let Some(order) = &j.row.routing.review
+                && let Some((w, b)) = &order.intent.reviewer
+                && snapshot.pending.get(w) == Some(b)
+            {
+                snapshot.pending.remove(w);
+            }
+            let mut work = j.row.work.clone();
+            work.writers.extend(c.writers.iter().cloned());
+            snapshot.tasks.insert(task.clone(), work);
+            Self::restore(hub, task, &mut snapshot).await?;
+            let usage = Self::usage(hub).await?;
+            let pool = Pool {
+                rules: &rules,
+                snapshot: &snapshot,
+                usage: &usage,
+                now: hub.clock().now(),
+            };
+            let checked = j
+                .row
+                .proofs
+                .check(task, &c, &j.row.review, &pool, &self.landing, main);
+            if c.assessment.bar == Some(Bar::Architect) && !checked.as_ref().is_ok_and(|v| v.signed)
+            {
+                signoff = Some(if independent {
+                    Intent::new(&c, "signoff", signer, "architect bar applies".into())
+                } else {
+                    Intent::escalate(
+                        &c,
+                        &rules,
+                        "no independent architect configured".into(),
+                        tuning.escalation_bytes,
+                    )
+                });
+            }
+            if c.assessment.review_receipt {
+                let doc = PolicyDoc::read(hub).await.map_err(anyhow::Error::msg)?;
+                ensure!(
+                    doc.revision() == rules_doc.revision.0,
+                    "rules changed during review"
+                );
+                review = match checked
+                    .map_err(Why::from)
+                    .and_then(|facts| plan_item(&j.row, &c, &doc, &facts, &pool, main, tuning))
+                {
+                    Ok(want) => want,
+                    Err(e) => Some(Intent::escalate(&c, &rules, e, tuning.escalation_bytes)),
+                };
+            }
+        }
+        for (architect, want) in [(true, signoff), (false, review)] {
+            let old = if architect {
+                &j.row.routing.signoff
+            } else {
+                &j.row.routing.review
+            }
+            .clone();
+            let same = match (&old, &want) {
+                (Some(o), Some(i)) => {
+                    o.visit == j.row.review.ready_after() && o.matches(i, rules_doc.revision)
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if same && old.as_ref().is_none_or(|o| o.sent) {
+                if !architect && want.is_none() && j.row.routing.waiting.take().is_some() {
+                    j.row.routing.blocked = None;
+                    j.save(hub, Some(rev)).await?;
+                }
+                continue;
+            }
+            if !architect
+                && old.is_none()
+                && j.row.routing.waiting.is_some()
+                && j.row
+                    .routing
+                    .blocked
+                    .as_ref()
+                    .is_some_and(|(r, i)| *r == rules_doc.revision && Some(i) == want.as_ref())
+            {
+                continue;
+            }
+            if !architect && !same {
+                j.row.routing.waiting = None;
+                j.row.routing.blocked = None;
+            }
+            let order = if same {
+                let mut order = old.unwrap();
+                // An unpublished pick can be authorized again under the new
+                // revision. Preserve its id for any in-flight bridge bind.
+                if order.revision != rules_doc.revision && hub.fetch(&order.id).await?.is_none() {
+                    order.revision = rules_doc.revision;
+                    if architect {
+                        j.row.routing.signoff = Some(order.clone());
+                    } else {
+                        j.row.routing.review = Some(order.clone());
+                    }
+                }
+                order
+            } else {
+                if let Some(previous) = &old
+                    && !previous.sent
+                {
+                    self.retire(hub, &mut j, previous).await?;
+                    // A late write or void can consume the proposed number.
+                    // Rebuild this pick from the updated history on redelivery.
+                    if let Some(step) = previous.step()
+                        && want
+                            .as_ref()
+                            .and_then(|i| i.reviewer.as_ref())
+                            .is_some_and(|(w, b)| {
+                                w == step.worker && b.number == step.binding.number
+                            })
+                        && snapshot
+                            .workers
+                            .get(step.worker)
+                            .is_none_or(|h| h.last_number < step.binding.number)
+                    {
+                        j.row.routing.review = None;
+                        j.save(hub, Some(rev)).await?;
+                        bail!("review binding settled during routing");
+                    }
+                }
+                let supersedes = match &old {
+                    Some(o) if o.sent || hub.fetch(&o.id).await?.is_some() => Some(o.id.clone()),
+                    _ => None,
+                };
+                let next = want.map(|intent| {
+                    let bind = intent.reviewer.as_ref().is_some_and(|(w, b)| {
+                        snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
+                    });
+                    Order {
+                        // A rules or main event routes every task at its trigger.
+                        id: format!("review-{trigger}-{}-{}", rev.0, crate::review::scope(task)),
+                        trigger,
+                        visit: j.row.review.ready_after(),
+                        intent,
+                        revision: rules_doc.revision,
+                        supersedes,
+                        bind,
+                        sent: false,
+                    }
+                });
+                if architect {
+                    j.row.routing.signoff = next.clone()
+                } else {
+                    j.row.routing.review = next.clone()
+                }
+                let Some(order) = next else {
+                    rev = j.save(hub, Some(rev)).await?;
+                    continue;
+                };
+                if order.bind
+                    && let Some((w, b)) = &order.intent.reviewer
+                {
+                    j.reservations.push((w.clone(), b.clone()));
+                }
+                order
+            };
+            rev = j.save(hub, Some(rev)).await?;
+            let done = self
+                .deliver(hub, &mut j, &order, &mut rev, rules_doc.revision, same)
+                .await?;
+            let slot = if architect {
+                &mut j.row.routing.signoff
+            } else {
+                &mut j.row.routing.review
+            };
+            match done {
+                Delivery::Sent => slot.as_mut().unwrap().sent = true,
+                Delivery::Pending => continue,
+                Delivery::Refused => {
+                    *slot = None;
+                    if j.row.routing.waiting.is_some() {
+                        j.row.routing.blocked = Some((order.revision, order.intent));
+                    }
+                }
+            }
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        Ok(())
+    }
+
+    async fn retire(&self, hub: &dyn Hub, j: &mut Journal, order: &Order) -> Result<Evidence> {
+        let Some(step) = order.step() else {
+            return Ok(Evidence::Written);
+        };
+        let b = step.binding;
+        if hub.fetch(&order.id).await?.is_some() {
+            return Ok(Evidence::Written);
+        }
+        let mut evidence = reconcile(hub, &step, "", &mut None).await?;
+        if evidence == Evidence::Unknown {
+            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+            hub.request(step.void(), until).await?;
+            evidence = reconcile(hub, &step, "", &mut None).await?;
+        }
+        ensure!(
+            evidence != Evidence::Unknown,
+            "waiting for obsolete bind or void"
+        );
+        if evidence == Evidence::Voided {
+            j.reservations
+                .retain(|(w, held)| w != step.worker || held != b);
+        }
+        Ok(evidence)
+    }
+
+    async fn deliver(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        order: &Order,
+        rev: &mut Revision,
+        rules: Revision,
+        retry: bool,
+    ) -> Result<Delivery> {
+        let decision = order.decision(&j.row.task);
+        let check = async |rev: Revision| {
+            ensure!(
+                hub.doc_get(RULES)
+                    .await?
+                    .is_some_and(|d| d.revision == rules)
+                    && hub.doc_get(KEY).await?.is_some_and(|d| d.revision == rev),
+                "routing inputs changed"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        check(*rev).await?;
+        if published(hub, &decision, None).await?.is_none() {
+            if let Some(step) = order.step() {
+                let b = step.binding;
+                match reconcile(hub, &step, "", &mut None).await? {
+                    Evidence::Written => (),
+                    Evidence::Voided => return Ok(Delivery::Refused),
+                    Evidence::Unknown => {
+                        let until =
+                            hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+                        let request = step.bind();
+                        let id = request.id.clone().unwrap();
+                        let answer = hub.request(request, until).await?;
+                        let reply = match answer {
+                            Answer::Reply(answer) => {
+                                let (reply_id, reply) =
+                                    Reply::of(&answer.body).context("bad bind reply")?;
+                                ensure!(id == reply_id, "wrong bind reply");
+                                Some(reply)
+                            }
+                            _ => None,
+                        };
+                        if !reply.as_ref().is_some_and(|r| r.state == State::Done) {
+                            let refusal = reply.filter(|r| r.state == State::Refused);
+                            let why = refusal
+                                .as_ref()
+                                .and_then(|r| r.reason.as_deref())
+                                .unwrap_or_default();
+                            let mut evidence =
+                                reconcile(hub, &step, why, &mut j.row.routing.waiting).await?;
+                            if evidence == Evidence::Unknown {
+                                ensure!(refusal.is_some(), "binding unanswered");
+                                if retry {
+                                    // Save the wait before the void. The first bind can
+                                    // still win, in which case delivery must continue.
+                                    if j.row.routing.waiting.is_some() {
+                                        *rev = j.save(hub, Some(*rev)).await?;
+                                    }
+                                    evidence = self.retire(hub, j, order).await?;
+                                }
+                            }
+                            if evidence != Evidence::Written {
+                                j.reservations
+                                    .retain(|(w, held)| w != step.worker || held != b);
+                                return Ok(Delivery::Refused);
+                            }
+                        }
+                    }
+                }
+            }
+            if order.bind {
+                j.row.routing.waiting = None;
+            }
+            check(*rev).await?;
+            hub.publish(decision).await?;
+        }
+        if let Some(to) = &order.intent.recipient {
+            check(*rev).await?;
+            let Some(note) = order.note(&j.row.task, self.notes.as_ref()) else {
+                return Ok(Delivery::Pending);
+            };
+            let seq = if let Some(seq) = published(hub, &note, Some(to)).await? {
+                seq
+            } else {
+                self.notes.send(hub, to, note).await?
+            };
+            if let Some((w, b)) = &order.intent.reviewer {
+                j.row
+                    .proofs
+                    .sent(seq, order.trigger, &order.intent.head, order.visit, w, b)
+            }
+        }
+        Ok(Delivery::Sent)
+    }
+}

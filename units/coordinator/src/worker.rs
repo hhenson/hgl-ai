@@ -15,7 +15,7 @@ pub struct Worker {
 
 impl Worker {
     pub fn parts(&self) -> Value {
-        json!({"kind":"worker","role":self.role,"repo":self.task.repo,"issue":self.task.issue})
+        json!(self.seat())
     }
     pub(crate) fn helper(&self) -> bool {
         matches!(self.role.as_str(), "debug" | "test")
@@ -61,7 +61,20 @@ pub struct Rules {
 #[derive(Default, Debug, Deserialize)]
 pub struct Fleet {
     #[serde(default)]
+    prefer: Vec<Preference>,
+    #[serde(default)]
     pub open_prs: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub bridge_hosts: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Preference {
+    work: Option<String>,
+    class: Option<Complexity>,
+    hours: Option<String>,
+    #[serde(default)]
+    models: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,8 +105,12 @@ pub struct Offer {
     pub accounts: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Debug, Deserialize)]
 pub struct Control {
+    pub tier: Option<String>,
+    pub profile: Option<String>,
+    pub family: Option<String>,
+    pub runtime: Option<String>,
     pub role: Option<String>,
     pub name: String,
     pub account: Option<String>,
@@ -404,12 +421,104 @@ impl Pool<'_> {
         Ok(eligible.into_iter().map(|c| c.binding).collect())
     }
 
+    /// A stage constrains the existing pool, never expands it. A worker
+    /// keeps its current binding when it still fits the selected stage.
+    pub(crate) fn pick_reviewer(
+        &self,
+        w: &Worker,
+        class: Complexity,
+        mut eligible: impl FnMut(&Binding) -> Result<(), String>,
+    ) -> Result<Binding, String> {
+        let current = self
+            .snapshot
+            .workers
+            .get(w)
+            .and_then(|h| h.current.as_ref());
+        let request = if current.is_some() {
+            Request::Rebind
+        } else {
+            Request::Bind
+        };
+        self.recommend_filtered(w, class, request, None, |options| {
+            let mut skipped = BTreeSet::new();
+            let mut fits = Vec::new();
+            for mut b in options {
+                if let Some(old) = current
+                    && old.model == b.model
+                    && old.account == b.account
+                    && old.host == b.host
+                {
+                    b = old.clone();
+                }
+                match eligible(&b) {
+                    Ok(()) => fits.push(b),
+                    Err(why) => {
+                        skipped.insert(why);
+                    }
+                }
+            }
+            let time = self.now.format("%H:%M").to_string();
+            let preferred: Vec<_> = self
+                .rules
+                .fleet
+                .prefer
+                .iter()
+                .filter(|p| {
+                    p.class.is_none_or(|c| c == class)
+                        && p.work
+                            .as_deref()
+                            .and_then(|s| s.strip_prefix("review:"))
+                            .is_some_and(|s| {
+                                matches!(s.trim(), "" | "*") || s.trim() == w.task.repo
+                            })
+                        && p.hours.as_deref().is_none_or(|h| {
+                            h.split_once('-').is_some_and(|(a, b)| {
+                                let t = time.as_str();
+                                if a <= b {
+                                    a <= t && t < b
+                                } else {
+                                    a <= t || t < b
+                                }
+                            })
+                        })
+                })
+                .flat_map(|p| &p.models)
+                .collect();
+            fits.sort_by_key(|b| {
+                (
+                    Some(b) != current,
+                    preferred
+                        .iter()
+                        .position(|m| Some(*m) == b.model.as_ref())
+                        .unwrap_or(usize::MAX),
+                )
+            });
+            if fits.is_empty() {
+                Err(skipped.into_iter().collect::<Vec<_>>().join(", "))
+            } else {
+                Ok(fits)
+            }
+        })
+        .map(|r| r.binding)
+    }
+
     pub fn recommend(
         &self,
         w: &Worker,
         class: Complexity,
         request: Request,
         host: Option<&str>,
+    ) -> Result<Recommendation, String> {
+        self.recommend_filtered(w, class, request, host, Ok)
+    }
+
+    fn recommend_filtered(
+        &self,
+        w: &Worker,
+        class: Complexity,
+        request: Request,
+        host: Option<&str>,
+        filter: impl FnOnce(Vec<Binding>) -> Result<Vec<Binding>, String>,
     ) -> Result<Recommendation, String> {
         let s = self.snapshot;
         if s.ended(&w.task) {
@@ -443,6 +552,7 @@ impl Pool<'_> {
         };
         let eligible = self
             .pick(w, class, request, &counts, &writers, host)
+            .and_then(filter)
             .map_err(|why| {
                 if floor < active.len() {
                     format!("no landing order: {why}")
@@ -686,24 +796,19 @@ impl Pool<'_> {
 }
 
 impl Worker {
-    pub fn address(&self) -> String {
-        format!("worker.{}.{}", self.role, self.task.key())
+    pub fn seat(&self) -> hgl_ai_kit::Seat {
+        hgl_ai_kit::Seat::Worker {
+            role: self.role.clone(),
+            repo: self.task.repo.clone(),
+            issue: self.task.issue,
+        }
     }
 }
 
 impl Task {
-    // key-token.v1 until the kit exposes its encoder (#2493).
     pub(crate) fn key(&self) -> String {
-        use std::fmt::Write;
-        let mut key = String::new();
-        for byte in self.repo.bytes() {
-            if byte.is_ascii_alphanumeric() || byte == b'-' {
-                key.push(char::from(byte));
-            } else {
-                write!(key, "_{byte:02x}").unwrap();
-            }
-        }
-        format!("{key}.{}", self.issue)
+        let repo = hgl_ai_kit::hub::key_token(&self.repo).expect("valid repository");
+        format!("{repo}.{}", self.issue)
     }
 }
 

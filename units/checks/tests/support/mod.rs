@@ -85,6 +85,36 @@ impl Fixture {
         );
     }
 
+    pub fn rev(&self, name: &str) -> String {
+        let out = Command::new("git")
+            .args(["rev-parse", "--verify", name])
+            .current_dir(self.root())
+            .output()
+            .unwrap();
+        let (stdout, _) = assert_output(out, 0, &[]);
+        stdout.trim().to_owned()
+    }
+
+    /// The branch `pr-N` from `from`: a pull request that writes `files`. The branch that
+    /// was checked out is again. Its head.
+    pub fn pull_request(&self, pr: u64, from: &str, files: &[(&str, &str)]) -> String {
+        let branch = format!("pr-{pr}");
+        self.git(&["checkout", "-q", "-b", &branch, from]);
+        for (path, text) in files {
+            self.write(path, text);
+        }
+        self.commit();
+        self.git(&["checkout", "-q", "-"]);
+        self.rev(&branch)
+    }
+
+    /// Merge `pr-N` as a batch does: a merge commit that names the member and its head.
+    pub fn merge_member(&self, pr: u64) {
+        let branch = format!("pr-{pr}");
+        let subject = format!("Batch: merge #{pr} at {}", self.rev(&branch));
+        self.git(&["merge", "-q", "--no-ff", "-m", &subject, &branch]);
+    }
+
     pub fn init(&self) {
         self.git(&["init", "-q", "-b", "main"]);
     }

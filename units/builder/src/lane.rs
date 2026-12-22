@@ -280,7 +280,8 @@ impl Lane {
                 cfg.sdk.clone(),
                 conn.clone(),
             )
-            .with_cap(remote.cap.as_deref().context("missing remote cap")?);
+            .with_cap(remote.cap.as_deref().context("missing remote cap")?)
+            .with_checks(remote.checks.as_deref().context("missing remote checks")?);
             let lane = if shell {
                 router.connect(&conn).await.map_err(anyhow::Error::msg)?;
                 Arc::new(lane)
@@ -302,6 +303,7 @@ impl Lane {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
                 .rust_default(cfg.rust_default.clone())
+                .programs(std::iter::once(cfg.checks.clone()).chain(cfg.sccache.clone()))
                 .require_seatbelt(cfg!(target_os = "macos"));
             let local = if shell { local } else { local.recorded()? };
             if cfg.resources.concurrency > 0 {

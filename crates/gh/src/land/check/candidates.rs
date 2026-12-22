@@ -1,10 +1,9 @@
 //! The coordinator uses the same facts and judgement as land check. Cache only
 //! immutable commits and retained notes. Re-evaluate seat roles and holds each look.
-use std::sync::Arc;
-
 use hgl_ai_proto::Kind;
 
 use super::*;
+use crate::builds::{PairReads, ahead::Walked};
 
 /// A clean, ready PR the coordinator has not yet projected.
 pub(crate) const WAITING_TO_JOIN: &str = "waiting to join";
@@ -19,12 +18,20 @@ pub struct Candidates {
     git: BTreeMap<String, Checkout>,
 }
 
+/// Kept while its repository has a queue. A commit is fetched once; what depends on main
+/// goes when main moves.
 struct Checkout {
     main: String,
+    /// Main and every open head at the last read.
     commits: Vec<String>,
+    /// Every commit fetched, also of heads since replaced.
+    held: BTreeSet<String>,
+    fetches: usize,
+    walked: Walked,
     dir: Arc<tempfile::TempDir>,
     histories: BTreeMap<String, BTreeSet<String>>,
-    landing_trees: BTreeMap<String, Option<String>>,
+    kept: Arc<HeadGit>,
+    pairs: Arc<PairReads>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -85,6 +92,7 @@ impl Candidates {
             main: Ok(main.into()),
             git: Ok(dir),
             trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+            kept: Arc::default(),
             stack_ranges: stack::CommitRanges::default(),
             phases: Phases::default(),
             registry: Default::default(),
@@ -114,23 +122,25 @@ impl Candidates {
         Ok(reasons)
     }
 
+    /// The checkout, with the queue places already walked in it on this main.
+    pub(crate) fn walked(&mut self, repo: &str) -> Option<(Arc<tempfile::TempDir>, &mut Walked)> {
+        let git = self.git.get_mut(repo)?;
+        Some((git.dir.clone(), &mut git.walked))
+    }
+
     pub(crate) fn stream(&self) -> &str {
         &self.stream
     }
 
     /// An ejected PR must pass on its own. The candidate checkout already
     /// contains these pins and is invalidated whenever main or a head moves.
-    pub(crate) async fn landing_tree(&mut self, repo: &str, head: &str) -> Result<Option<String>> {
-        let git = self.git.get_mut(repo).expect("cached checkout");
-        if let Some(tree) = git.landing_trees.get(head) {
-            return Ok(tree.clone());
-        }
-        let tree = match history::merge_tree(git.dir.path(), &git.main, head).await? {
+    pub(crate) async fn landing_tree(&self, repo: &str, head: &str) -> Result<Option<String>> {
+        let git = self.git.get(repo).expect("cached checkout");
+        let merge = git.kept.merge(git.dir.path(), &git.main, head).await?;
+        Ok(match merge {
             history::Prediction::Clean(tree) => Some(tree),
             _ => None,
-        };
-        git.landing_trees.insert(head.to_owned(), tree.clone());
-        Ok(tree)
+        })
     }
 
     /// Whether `head` landing on the checkout's main is a release cut under the recipe
@@ -143,8 +153,16 @@ impl Candidates {
         recipe: u64,
     ) -> Result<crate::gate::release::Cut> {
         let git = self.git.get(repo).expect("cached checkout");
-        let trees = LandingTrees::local(git.dir.path().to_string_lossy().into_owned());
+        let trees = git.trees(LandingTrees::local(String::new()));
         crate::gate::release::cut_of(bus, &trees, repo, head, &git.main, Some(recipe)).await
+    }
+
+    /// Landing trees that read what the checkout holds there, and once.
+    pub(crate) fn trees(&self, repo: &str, remote: LandingTrees) -> LandingTrees {
+        match self.git.get(repo) {
+            Some(git) => git.trees(remote),
+            None => remote,
+        }
     }
 
     async fn refresh(&mut self, bus: &Bus, s: &Settings) -> Result<()> {
@@ -208,25 +226,24 @@ impl Candidates {
         commits.sort_unstable();
         commits.dedup();
         let url = s.clone_url_for(repo);
-        let git = match self.git.get(repo) {
-            Some(cached) if cached.main == main && cached.commits == commits => cached.dir.clone(),
-            _ => {
-                let auth = crate::forge::fetch_auth(forge.git_read_token(), s, repo)?;
-                let ids: Vec<_> = commits.iter().map(String::as_str).collect();
-                let dir = Arc::new(history::fetch_commits_as(&url, &ids, auth.git_read()).await?);
-                self.git.insert(
-                    repo.to_owned(),
-                    Checkout {
-                        main: main.to_owned(),
-                        commits,
-                        dir: dir.clone(),
-                        histories: BTreeMap::new(),
-                        landing_trees: BTreeMap::new(),
-                    },
-                );
-                dir
-            }
-        };
+        let current = self
+            .git
+            .get(repo)
+            .is_some_and(|git| git.main == main && git.commits == commits);
+        if !current {
+            let auth = crate::forge::fetch_auth(forge.git_read_token(), s, repo)?;
+            // Out of the map while it changes: a failed fetch starts again.
+            let git = match self.git.remove(repo) {
+                Some(mut git) if git.fetches < Checkout::FETCHES => {
+                    git.update(&url, main, commits, auth.git_read()).await?;
+                    git
+                }
+                _ => Checkout::fetch(&url, main, commits, auth.git_read()).await?,
+            };
+            self.git.insert(repo.to_owned(), git);
+        }
+        let git = &self.git[repo];
+        let dir = git.dir.clone();
         let rules = s.gate_rules(repo);
         let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
         let gather = Gather {
@@ -236,8 +253,9 @@ impl Candidates {
             bus,
             repo,
             main: Ok(main.into()),
-            git: Ok(git.path()),
-            trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+            git: Ok(dir.path()),
+            trees: git.trees(LandingTrees::for_repo(s, repo, forge.git_read_token())),
+            kept: git.kept.clone(),
             stack_ranges: stack::CommitRanges::default(),
             phases: Phases::default(),
             registry: Default::default(),
@@ -311,6 +329,66 @@ impl Candidates {
 }
 
 impl Checkout {
+    /// Each fetch adds a pack and replaced heads stay. Then clone again.
+    const FETCHES: usize = 256;
+
+    async fn fetch(
+        url: &str,
+        main: &str,
+        commits: Vec<String>,
+        auth: history::GitRead<'_>,
+    ) -> Result<Self> {
+        let ids: Vec<_> = commits.iter().map(String::as_str).collect();
+        let dir = Arc::new(history::fetch_commits_as(url, &ids, auth).await?);
+        Ok(Self {
+            main: main.to_owned(),
+            held: commits.iter().cloned().collect(),
+            commits,
+            fetches: 1,
+            walked: Walked::default(),
+            dir,
+            histories: BTreeMap::new(),
+            kept: Arc::default(),
+            pairs: Arc::default(),
+        })
+    }
+
+    fn trees(&self, remote: LandingTrees) -> LandingTrees {
+        remote.within(self.dir.clone(), self.held.clone(), self.pairs.clone())
+    }
+
+    /// Fetch only the commits not held, and drop only what the change makes stale.
+    async fn update(
+        &mut self,
+        url: &str,
+        main: &str,
+        commits: Vec<String>,
+        auth: history::GitRead<'_>,
+    ) -> Result<()> {
+        let missing: Vec<_> = commits
+            .iter()
+            .filter(|sha| !self.held.contains(*sha))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            let have: Vec<_> = self.commits.iter().map(String::as_str).collect();
+            history::fetch_into(self.dir.path(), url, &missing, &have, auth).await?;
+            self.fetches += 1;
+            self.held.extend(missing.into_iter().map(str::to_owned));
+        }
+        if self.main == main {
+            self.histories.retain(|head, _| commits.contains(head));
+        } else {
+            self.histories.clear();
+            self.kept = Arc::default();
+            self.pairs = Arc::default();
+            self.walked = Walked::default();
+            self.main = main.to_owned();
+        }
+        self.commits = commits;
+        Ok(())
+    }
+
     /// Rank every open branch, including those awaiting review. Otherwise a
     /// later receipt for a winning sibling could displace an existing prefix.
     async fn mark_stack(

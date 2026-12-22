@@ -1,0 +1,335 @@
+//! One running coordinator while its figures change in the host file.
+use super::*;
+use hgl_ai_coordinator::{Live, Tuning};
+use hgl_ai_kit::way::Level;
+
+struct HostFile(std::path::PathBuf);
+
+impl HostFile {
+    fn new(name: &str) -> Self {
+        let name = format!("coordinator-{}-{name}.toml", std::process::id());
+        let file = Self(std::env::temp_dir().join(name));
+        file.set("");
+        file
+    }
+    fn set(&self, tuning: &str) {
+        self.write(&format!(
+            "[coordinator]\nlanding = \"landing.toml\"\nbind_seconds = 30\n\
+             hub = {{ url = \"nats://hub:4222\", credential = \"hub.nk\" }}\n\
+             [coordinator.tuning]\n{tuning}\n"
+        ));
+    }
+    fn write(&self, text: &str) {
+        std::fs::write(&self.0, text).unwrap();
+    }
+    fn start(&self, d: Dispatch) -> Dispatch {
+        Dispatch {
+            tuning: Live::at(self.0.clone()),
+            ..d
+        }
+    }
+}
+
+impl Drop for HostFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn done(d: &Dispatch, ctx: &Ctx, m: &Message) {
+    assert_eq!(d.handle(ctx, m).await, Handled::Done);
+}
+
+#[tokio::test]
+async fn health_shows_the_values_in_force_and_what_was_refused() {
+    let file = HostFile::new("health");
+    let (_p, _, ctx, _) = setup_route(19, true, false).await;
+    let d = file.start(service());
+    let shown = async || {
+        let mut checks = d.checks(&ctx).await;
+        checks.retain(|c| c.name == "tuning");
+        checks.pop().unwrap()
+    };
+    let defaults = "history_reads 64 (default 64), review_search_limit 100000 (default 100000), \
+                    round_evidence_bytes 1200 (default 1200), escalation_bytes 1024 (default 1024), \
+                    review_value_bytes 128 (default 128), review_reason_bytes 256 (default 256), \
+                    policy_id_bytes 80 (default 80), policy_error_bytes 512 (default 512)";
+    let now = shown().await;
+    assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
+
+    file.set("history_reads = 8");
+    let now = shown().await;
+    let eight = defaults.replacen("64", "8", 1);
+    assert_eq!((now.level, &now.detail), (Level::Ok, &eight));
+
+    // The rest of a file with one bad value still applies.
+    file.set("history_reads = 0\nescalation_bytes = 512");
+    let now = shown().await;
+    let mixed = eight.replacen("1024", "512", 1);
+    assert_eq!(now.level, Level::Warn);
+    assert_eq!(
+        now.detail,
+        format!("history_reads is 0, not an integer from 1 to 1024; in force: {mixed}")
+    );
+    // A file half written, unreadable or gone changes nothing.
+    for text in ["", "[coordinator.tuning]\nhistory_reads = 9\n", "[coord"] {
+        file.write(text);
+        let now = shown().await;
+        assert_eq!(now.level, Level::Warn, "{text}");
+        assert!(now.detail.ends_with(&mixed), "{}", now.detail);
+        assert!(!now.detail.contains("[coord"), "{}", now.detail);
+    }
+    std::fs::remove_file(&file.0).unwrap();
+    assert!(shown().await.detail.ends_with(&mixed));
+
+    file.set("");
+    assert_eq!(shown().await.detail, defaults);
+    assert_eq!(d.tuning.get(), Tuning::default());
+}
+
+#[tokio::test]
+async fn a_raised_search_limit_lets_the_next_event_ask_for_the_missing_stage() {
+    let file = HostFile::new("search");
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = file.start(service());
+    done(&d, &ctx, &m).await;
+    file.set("review_search_limit = 1");
+    let reply = receipt(&asks(&p)[0], 41, NEON, "clean");
+    done(&d, &ctx, &reply).await;
+    assert_eq!(asks(&p).len(), 1);
+    let stopped = decisions(&p, "escalate");
+    assert_eq!(stopped.len(), 1);
+    let reason = stopped[0].body["reason"].as_str().unwrap();
+    assert!(reason.contains("search limit of 1 assignments"), "{reason}");
+
+    // A bad value keeps the limit of one.
+    file.set("review_search_limit = \"many\"");
+    done(&d, &ctx, &changed(42)).await;
+    assert_eq!((asks(&p).len(), decisions(&p, "escalate").len()), (1, 1));
+
+    file.set("review_search_limit = 1000");
+    done(&d, &ctx, &changed(43)).await;
+    assert_eq!(asks(&p).len(), 2, "{:?}", decisions(&p, "escalate"));
+    assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_exact_copy_stays_one_answer_after_the_evidence_bound_changes() {
+    for changed_body in [false, true] {
+        let file = HostFile::new(&format!("evidence-{changed_body}"));
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let d = file.start(service());
+        done(&d, &ctx, &m).await;
+        let mut first = receipt(&asks(&p)[0], 41, NEON, "clean");
+        first.body["evidence"] = json!("x".repeat(2000));
+        done(&d, &ctx, &first).await;
+        assert_eq!(asks(&p).len(), 2);
+        for (seq, bytes) in [(42, 64), (43, 900)] {
+            file.set(&format!("round_evidence_bytes = {bytes}"));
+            first.place.seq = seq;
+            if changed_body {
+                first.body["evidence"] = json!(format!("{} B", "x".repeat(2000)));
+            }
+            done(&d, &ctx, &first).await;
+        }
+        done(&d, &ctx, &changed(44)).await;
+        assert_eq!(asks(&p).len(), 2);
+        assert_eq!(decisions(&p, "escalate").len(), usize::from(changed_body));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_new_escalation_bound_does_not_repeat_the_decision_it_cut() {
+    let file = HostFile::new("escalation");
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let unmatched = async |repo: String| {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for rule in r["review"]["rule"].as_array_mut().unwrap() {
+                rule["when"] = json!({"repo":[repo]});
+            }
+        })
+        .await;
+    };
+    let reasons = || -> Vec<usize> {
+        let bodies = decisions(&p, "escalate");
+        let text = |m: &Message| m.body["reason"].as_str().unwrap().to_owned();
+        bodies
+            .iter()
+            .map(|m| text(m).split_once(": ").unwrap().1.len())
+            .collect()
+    };
+    unmatched("a".repeat(100)).await;
+    file.set("escalation_bytes = 64");
+    let d = file.start(played(false));
+    done(&d, &ctx, &m).await;
+    assert_eq!(reasons(), [64]);
+
+    file.set("escalation_bytes = 100");
+    done(&d, &ctx, &changed(42)).await;
+    assert_eq!(reasons(), [64]);
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+
+    // Another reason is another decision, cut at the new bound.
+    unmatched("b".repeat(100)).await;
+    done(&d, &ctx, &changed(43)).await;
+    assert_eq!(reasons(), [64, 100]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn history_is_read_with_the_number_of_places_in_force() {
+    for (tuning, most) in [("history_reads = 3", 3), ("history_reads = 7", 7)] {
+        let file = HostFile::new(&format!("reads-{most}"));
+        let (p, unit, ctx, mut m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        upgrade(&p, 20);
+        inject(&p, &mut m);
+        done(&service(), &ctx, &m).await;
+        for n in 0..12 {
+            let mut between = changed(0);
+            between.env.id = format!("between-{n}");
+            inject(&p, &mut between);
+        }
+        let cutoff = p.hub.stored().last().unwrap().place.seq;
+        let mut answer = receipt(&asks(&p)[0], 41, NEON, "clean");
+        inject(&p, &mut answer);
+        let d = file.start(originals::revoke("bridge.host-b", cutoff));
+        file.set(tuning);
+        let hub = Altered::new(&ctx);
+        let reads = hub.reads.clone();
+        let mut ctx = ctx.clone();
+        ctx.hub = Arc::new(hub);
+        done(&d, &ctx, &answer).await;
+        assert_eq!(*reads.lock().unwrap(), (0, most));
+        assert_eq!(asks(&p).len(), 2);
+        assert!(originals::unproved(&p).is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_later_round_shows_the_evidence_kept_when_the_finding_arrived() {
+    let file = HostFile::new("round");
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = file.start(service());
+    done(&d, &ctx, &m).await;
+    file.set("round_evidence_bytes = 64");
+    let mut finding = receipt(&asks(&p)[0], 10, NEON, "findings");
+    finding.body["evidence"] = json!("x".repeat(2000));
+    done(&d, &ctx, &finding).await;
+    // The next head's events arrive under another bound.
+    file.set("round_evidence_bytes = 900");
+    let mut w = writer(14);
+    w.body["id"] = json!("20261220T090000Z-next");
+    w.body["start_head"] = json!(HEAD);
+    w.body["end_head"] = json!(NEXT);
+    w.body["family"] = json!("gpt");
+    let mut push = pr(12, "synchronized-with-files", NEXT, Some(12));
+    push.body["files"] = json!(["design/card"]);
+    push.body["whole"] = json!(true);
+    for m in [
+        push,
+        pr(13, "read", NEXT, Some(12)),
+        pr(16, "unlabelled", NEXT, None),
+        w,
+        ready(15, NEXT, Some(40)),
+        changed(17),
+    ] {
+        done(&d, &ctx, &m).await;
+    }
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 2);
+    let text = &notes[1].body["review"]["findings"][0]["text"];
+    assert_eq!(*text, json!(format!("{}…", "x".repeat(61))));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_judge_text_bound_shows_more_without_repeating_the_decision() {
+    let file = HostFile::new("judge-text");
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let unmatched = async |repo: String| {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for rule in r["review"]["rule"].as_array_mut().unwrap() {
+                rule["when"] = json!({"repo":[repo]});
+            }
+        })
+        .await;
+    };
+    let shown = |glob: &str| -> Vec<bool> {
+        let bodies = decisions(&p, "escalate");
+        let whole = |m: &Message| m.body["reason"].as_str().unwrap().contains(glob);
+        bodies.iter().map(whole).collect()
+    };
+    let (first, second) = ("a".repeat(120), "b".repeat(120));
+    unmatched(first.clone()).await;
+    file.set("review_value_bytes = 100");
+    let d = file.start(played(false));
+    done(&d, &ctx, &m).await;
+    assert_eq!(shown(&first), [false]);
+
+    file.set("review_value_bytes = 500\nreview_reason_bytes = 500");
+    done(&d, &ctx, &changed(42)).await;
+    assert_eq!(shown(&first), [false]);
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+
+    // Another reason is another decision, within the new bound.
+    unmatched(second.clone()).await;
+    done(&d, &ctx, &changed(43)).await;
+    assert_eq!(shown(&second), [false, true]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn new_policy_text_bounds_show_more_without_repeating_the_decision() {
+    // A group name that is too long, and a member the decoder refuses.
+    for (key, member) in [("policy_id_bytes", false), ("policy_error_bytes", true)] {
+        let file = HostFile::new(key);
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let broken = async |name: String| {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["review"] = policy(19);
+                if member {
+                    r["review"]["reviewers"]["first"][name] = json!(["x"]);
+                } else {
+                    r["review"]["reviewers"][name] = json!({"model":["x"]});
+                }
+            })
+            .await;
+        };
+        let shown = |name: &str| -> Vec<bool> {
+            let bodies = decisions(&p, "escalate");
+            let whole = |m: &Message| m.body["reason"].as_str().unwrap().contains(name);
+            bodies.iter().map(whole).collect()
+        };
+        let (first, second) = ("a".repeat(600), "b".repeat(600));
+        broken(first.clone()).await;
+        file.set("review_reason_bytes = 2000\nescalation_bytes = 3000");
+        let d = file.start(played(false));
+        done(&d, &ctx, &m).await;
+        assert_eq!(shown(&first), [false], "{key}");
+        let reason = &decisions(&p, "escalate")[0].body["reason"];
+        assert!(reason.as_str().unwrap().contains("aaa"), "{reason}");
+
+        let raised = format!("review_reason_bytes = 2000\nescalation_bytes = 3000\n{key} = 1000");
+        file.set(&raised);
+        done(&d, &ctx, &changed(42)).await;
+        assert_eq!(shown(&first), [false], "{key}");
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+
+        // A bad value keeps the raised bound for the next reason.
+        file.set(&raised.replace("1000", "15"));
+        broken(second.clone()).await;
+        done(&d, &ctx, &changed(43)).await;
+        assert_eq!(shown(&second), [false, true], "{key}");
+        assert!(answering.findings().is_empty());
+    }
+}

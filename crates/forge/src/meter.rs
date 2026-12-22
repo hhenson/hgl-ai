@@ -7,7 +7,11 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 /// Most distinct keys held; later ones count under [`OVERFLOW`].
 const MAX_KEYS: usize = 512;
@@ -81,6 +85,87 @@ pub fn set_caller(label: &str) {
 /// Count the calls `work` makes under `stage` (a fixed name such as `routing`).
 pub async fn stage<F: Future>(stage: &'static str, work: F) -> F::Output {
     STAGE.scope(stage, work).await
+}
+
+/// Calls and time by sub-phase and repository.
+type Spent = BTreeMap<(&'static str, String), (u32, Duration)>;
+
+/// Time by sub-phase and repository in one pass of a round phase (hgl-ai#3047). Each gets
+/// one line when the pass ends, also when it fails or is cancelled.
+pub struct Spans {
+    phase: &'static str,
+    /// Shorter spans are not logged: a loop that looks every few seconds stays quiet.
+    least: Duration,
+    spent: Mutex<Spent>,
+}
+
+struct Span<'a> {
+    spans: &'a Spans,
+    key: (&'static str, String),
+    started: Instant,
+}
+
+impl Drop for Span<'_> {
+    fn drop(&mut self) {
+        let mut spent = self.spans.spent.lock().unwrap_or_else(|e| e.into_inner());
+        let (calls, total) = spent.entry(self.key.clone()).or_default();
+        *calls += 1;
+        *total += self.started.elapsed();
+    }
+}
+
+impl Spans {
+    pub fn new(phase: &'static str, least: Duration) -> Spans {
+        Spans {
+            phase,
+            least,
+            spent: Mutex::default(),
+        }
+    }
+
+    /// Charge `work` to `part` of `repo` (`-`: work for every repository). Boxed by the
+    /// caller: a debug build would copy an inline future into its poll frame more than once.
+    pub async fn time<F: Future>(
+        &self,
+        part: &'static str,
+        repo: &str,
+        work: Pin<Box<F>>,
+    ) -> F::Output {
+        let _span = Span {
+            spans: self,
+            key: (part, repo.to_owned()),
+            started: Instant::now(),
+        };
+        work.await
+    }
+
+    /// Sub-phase, repository, calls and time of each span to log, longest first.
+    pub fn lines(&self) -> Vec<(&'static str, String, u32, Duration)> {
+        let spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lines: Vec<_> = spent
+            .iter()
+            .filter(|(_, (_, total))| *total >= self.least)
+            .map(|((part, repo), (calls, total))| (*part, repo.clone(), *calls, *total))
+            .collect();
+        lines.sort_by_key(|line| std::cmp::Reverse(line.3));
+        lines
+    }
+}
+
+impl Drop for Spans {
+    fn drop(&mut self) {
+        for (part, repo, calls, total) in self.lines() {
+            tracing::info!(
+                target: "hgl_ai_gh::meter",
+                phase = self.phase,
+                part,
+                repo,
+                calls,
+                elapsed_ms = total.as_millis() as u64,
+                "coordinator sub-phase"
+            );
+        }
+    }
 }
 
 /// Count one run of `gh` with these arguments.
@@ -485,5 +570,34 @@ mod tests {
             .collect();
         assert_eq!(second.len(), 1);
         assert_eq!((second[0].outcome, second[0].count), ("not_modified", 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spans_sum_by_part_and_repository_and_keep_a_cancelled_one() {
+        use tokio::time::advance;
+        let spans = Spans::new("routing", Duration::from_secs(1));
+        for (part, repo, secs) in [
+            ("plan", "alpha", 2),
+            ("plan", "beta", 1),
+            ("plan", "alpha", 3),
+            ("quick", "alpha", 0),
+        ] {
+            spans
+                .time(part, repo, Box::pin(advance(Duration::from_secs(secs))))
+                .await;
+        }
+        tokio::select! {
+            biased;
+            () = spans.time("trees", "-", Box::pin(std::future::pending())) => unreachable!(),
+            () = advance(Duration::from_secs(9)) => {}
+        }
+        assert_eq!(
+            spans.lines(),
+            [
+                ("trees", "-".to_owned(), 1, Duration::from_secs(9)),
+                ("plan", "alpha".to_owned(), 2, Duration::from_secs(5)),
+                ("plan", "beta".to_owned(), 1, Duration::from_secs(1)),
+            ]
+        );
     }
 }
