@@ -118,12 +118,14 @@ async fn what_moved_during_the_read_is_discarded() {
         rig.read().await;
         rig.world(|w| w.at("issues/41/labels", 1, change));
         let first = rig.doc().await.unwrap().value;
+        let count = || rig.world(|w| w.calls.iter().filter(|c| c.ends_with("pulls/40")).count());
+        let before = count();
         let reply = rig
             .ask(&rig.request("ask-1", HEAD, json!({"by":"opened"})))
             .await;
         let doc = rig.current().await;
-        let pulls = rig.world(|w| w.calls.iter().filter(|c| c.ends_with("pulls/40")).count());
-        assert!(pulls >= 6, "{what}: {pulls}");
+        // Two attempts, and each reads it at its start and its end.
+        assert_eq!(count() - before, 4, "{what}");
         assert_ne!(refresh_ids(&doc).0, refresh_ids(&first).0);
         if what == "away and back" {
             // The push has no event yet, so its number is not claimed either

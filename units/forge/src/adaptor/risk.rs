@@ -487,13 +487,6 @@ impl Risk {
         Taken { causes, asks, task }
     }
 
-    /// Whether an attempt with this task may commit.
-    fn stands(&self, target: &Target, task: Option<u64>) -> bool {
-        let state = self.state.lock().unwrap();
-        state.bound.get(target).copied() == task
-            && state.entries.get(target).is_none_or(|e| e.held == 0)
-    }
-
     fn settle(&self, target: &Target, taken: Taken, mut outcome: Outcome, now: Time) {
         let Taken {
             mut causes,
@@ -812,10 +805,7 @@ async fn result(
     if value.to_string().len() > LIMIT {
         return Outcome::TooLarge(evidence);
     }
-    // An event that is about to be published, or a new task.
-    if !ingress.risk.stands(target, task) {
-        return Outcome::Again;
-    }
+    // Where an event or a new task came meanwhile, the document has moved.
     match commit(hub, &begun.name, value, begun.revision).await {
         Ok(Some(revision)) => Outcome::Read {
             evidence,

@@ -584,3 +584,35 @@ async fn after_a_row_was_left_out_only_a_later_removal_clears() {
         assert_eq!(doc["seen"]["from"].as_u64(), from);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn what_the_new_place_accounts_for_does_not_come_back_from_the_old_one() {
+    let rig = Rig::new().await;
+    rig.idle().await;
+    // Seen where the reference led before, and no history was read there since.
+    let mut doc = rig.doc().await.unwrap();
+    doc.value["seen"] = json!({"whole":true,"labels":[{"full_repo":"owner/tools","number":5,
+        "label":"risk-high","names":[{"full_repo":HERE,"number":41}]}]});
+    let hub = rig.bus.connect(ROLE);
+    hub.doc_update(DOC, doc.value, doc.revision).await.unwrap();
+    let more = ("owner/more".to_owned(), 6);
+    rig.world(|w| {
+        w.items.insert(more.clone(), Item::default());
+        w.item(41).moved = Some(more.clone());
+    });
+    let state =
+        |doc: &Value| subject(&doc["read"], "owner/more", 6)["transitions"]["state"].clone();
+    assert_eq!(state(&asked(&rig, "a").await), "unknown");
+    rig.world(|w| {
+        let there = w.items.get_mut(&more).unwrap();
+        there.timeline.extend([
+            event(350, true, "risk-high", "2026-12-18T16:00:00Z", dev()),
+            event(351, false, "risk-high", DATE, owner()),
+        ]);
+    });
+    for id in ["b", "c"] {
+        let doc = asked(&rig, id).await;
+        assert_eq!(state(&doc), "known", "{id}");
+        assert_eq!(seen(&doc), [(5, "risk-high".to_owned(), None)]);
+    }
+}
