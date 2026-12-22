@@ -48,6 +48,17 @@ Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.
 
+The model has no Git: the checkout's Git directory is in the shared clone,
+which cap does not grant. For a conflict that a `note.sendback` names in
+`conflict.base`, the role checks that the commit is on origin's `main` and
+merges exactly it before launch, without a commit. The prompt lists each
+conflicted file and its kind. The round end stages what the model left and
+makes the merge commit. It refuses while a conflict marker is left. A
+conflict without markers takes the file as it stands, or its deletion.
+Hygiene and size rules skip what comes unchanged from `main`. A merge that
+no model was shown, or that a failed run left untouched, is undone. The role
+does not merge where a submodule conflicts, and the prompt says so.
+
 Inside the turn, `note send --kind ready --body-file FILE [--unit UNIT]`
 requests a release build at the pushed head. The unit defaults to the
 repository name. A local acknowledgement has sequence zero. The role

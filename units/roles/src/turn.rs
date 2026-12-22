@@ -162,6 +162,9 @@ impl Checkout {
         if !recover || rec.active.is_none() {
             rec.active = Some((turn.to_owned(), start.to_owned()));
         }
+        if !recover && let Some(merging) = &mut rec.merging {
+            merging.shown = true;
+        }
         work::write_work(&self.dir, &rec)?;
         Ok(())
     }
@@ -374,6 +377,13 @@ async fn run_held(
         prior.active.is_none() || j.owed.is_some(),
         "unfinished writer needs the bridge's owed.turn end id"
     );
+    // Nobody has seen a merge that a dead role left before its launch.
+    ck.trees.drop_merge(&ck.dir, false)?;
+    // Refuse a wrong base before anything is committed or merged.
+    if let Some(base) = j.conflict() {
+        control.step(ck.trees.on_main(base)).await?;
+        ensure!(control.ended().is_none(), "ended before the run");
+    }
     let owed = j.owed.as_ref().map(|o| &o.turn);
     // The work step reports a misplaced HEAD as a refusal. Let it do
     // so before deciding whether this turn can repair the earlier work.
@@ -482,6 +492,17 @@ async fn run_held(
         result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
         return Ok(result);
     }
+    let failed = match j.conflict() {
+        Some(base) => ck
+            .trees
+            .merge_main(&ck.dir, base)?
+            .map(|why| prompt::Merge::Failed(base.to_owned(), why)),
+        None => None,
+    };
+    let merge = match ck.trees.merging(&ck.dir)? {
+        Some((base, conflicts)) => Some(prompt::Merge::Waits(base, conflicts)),
+        None => failed,
+    };
     ck.begin(j, &j.turn_id, &start, false)?;
     let handler = TurnHandler {
         job: j,
@@ -496,6 +517,7 @@ async fn run_held(
             job: j,
             file: &ck.meta,
             held: held.as_deref(),
+            merge: merge.as_ref(),
         });
         if let Err(e) =
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
@@ -506,7 +528,13 @@ async fn run_held(
     // No early return from launch can bypass the writer's round end. It
     // commits only once every process of the run is gone (PROTO-28 step 3).
     let (end, committed) = match runs.settle().await {
-        Ok(_idle) => control.step(ck.round_end(&start, Until::Push)).await,
+        Ok(_idle) => {
+            // Without a model that looked at it, a conflict without markers is not settled.
+            if run.error.is_some() || run.quota {
+                ck.trees.drop_merge(&ck.dir, true)?;
+            }
+            control.step(ck.round_end(&start, Until::Push)).await
+        }
         Err(_) => (
             json!({"head":start,"commits":[],"branch":"task","pushed":false,
                 "refusal":"no commit: a process of this turn is still running"}),

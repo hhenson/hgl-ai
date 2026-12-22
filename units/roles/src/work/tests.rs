@@ -2280,3 +2280,54 @@ async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
     assert!(done.unwrap().unwrap().pushed);
     assert_eq!((e.pushes(), e.record().pending), (1, None));
 }
+
+/// hgl-ai#2991: a role that died between its merge and the launch. No model saw the merge,
+/// so nothing of it is committed as somebody's work, wherever the merge stopped.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_that_no_model_was_shown_is_undone() {
+    let e = env();
+    e.write("both.txt", "ours\n");
+    e.turn_end().unwrap();
+    let before = e.head();
+    let base = commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    e.git
+        .run(&e.seed, ["push", "-q", "origin", "main"])
+        .unwrap();
+    e.trees.on_main(&base).now().unwrap();
+    for stopped_inside in [false, true] {
+        assert_eq!(e.trees.merge_main(&e.dir, &base).unwrap(), None);
+        let (at, conflicts) = e.trees.merging(&e.dir).unwrap().unwrap();
+        assert_eq!((at, conflicts.len()), (base.clone(), 1));
+        assert_eq!(conflicts[0].kind, "both sides added it");
+        assert!(conflicts[0].marked && !conflicts[0].pin);
+        if stopped_inside {
+            // Files written, and no merge state yet.
+            std::fs::remove_file(e.git_dir().join("MERGE_HEAD")).unwrap();
+            e.write("new-on-main.txt", "theirs\n");
+        }
+        e.trees.drop_merge(&e.dir, false).unwrap();
+        assert_eq!((e.head(), e.status()), (before.clone(), String::new()));
+        assert_eq!(e.record().merging, None);
+    }
+
+    // Once shown, only an untouched one goes, and only after a failed run.
+    e.trees.merge_main(&e.dir, &base).unwrap();
+    let mut rec = e.record();
+    rec.merging.as_mut().unwrap().shown = true;
+    write_work(&e.dir, &rec).unwrap();
+    e.trees.drop_merge(&e.dir, false).unwrap();
+    e.write("both.txt", "settled\n");
+    e.trees.drop_merge(&e.dir, true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(e.src().join("both.txt")).unwrap(),
+        "settled\n"
+    );
+    let done = e.turn_end().unwrap();
+    let parents = e
+        .git
+        .run(&e.src(), ["show", "-s", "--format=%P", &done.head])
+        .unwrap();
+    assert_eq!(parents.trim(), format!("{before} {base}"));
+    assert_eq!((e.status(), e.record().merging), (String::new(), None));
+}

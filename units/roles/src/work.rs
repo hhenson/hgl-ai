@@ -75,6 +75,9 @@ pub struct WorkRecord {
     /// so the next step finishes it, or finds it never applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committing: Option<Journal>,
+    /// The merge of `main` that the role began for a conflict sent back, until its commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merging: Option<Merging>,
     /// Why the last step left the tree as it was or kept its commit local; the next prompt
     /// opens with it. Bounded and escaped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,6 +85,18 @@ pub struct WorkRecord {
     /// When `held` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_at: Option<String>,
+}
+
+/// A merge that the role began and the model settles by editing files alone (hgl-ai#2991).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Merging {
+    pub base: String,
+    /// The work tree as the merge left it; none while the merge runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    /// Set before a launch. Until then nobody else wrote: the merge can be undone.
+    #[serde(default)]
+    pub shown: bool,
 }
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
@@ -97,6 +112,20 @@ pub struct Journal {
     /// commit's to replace; one changed since is left as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
+    /// The commit settles the index's unmerged entries, from the files of the role's merge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settles: bool,
+}
+
+/// One unmerged path of a merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    pub path: String,
+    pub kind: &'static str,
+    /// The file has conflict markers.
+    pub marked: bool,
+    /// A submodule's commit, which no edit can settle.
+    pub pin: bool,
 }
 
 /// Who a commit is for: the turn's seat and model.
@@ -623,7 +652,12 @@ impl Trees {
         for p in crate::nul_paths(&out).filter(|p| !p.is_empty()) {
             unmerged.push(&String::from_utf8_lossy(p));
         }
-        if !unmerged.is_empty() && !repair {
+        // The model has no Git to stage with. In the role's own merge its files settle the
+        // conflict, and only a marker left in one refuses the commit.
+        let settles = !unmerged.is_empty()
+            && !repair
+            && rec.merging.as_ref().map(|m| std::slice::from_ref(&m.base)) == merge.as_deref();
+        if !unmerged.is_empty() && !repair && !settles {
             return Ok(Err(Refused::Conflict(unmerged)));
         }
         // The task branch's own tip, pinned as it is read (one ref update): a rewind and a
@@ -659,10 +693,17 @@ impl Trees {
                 .collect()
         });
         let prepared = self.prepare_commit(
-            &src, &git_dir, &staged, &before, merging, &msg, rules, excluded,
+            &src,
+            &git_dir,
+            &staged,
+            &before,
+            merge.as_deref().unwrap_or_default(),
+            &msg,
+            rules,
+            excluded,
         );
         let journal = match prepared {
-            Ok(Ok(Some(j))) => Some(j),
+            Ok(Ok(Some(j))) => Some(Journal { settles, ..j }),
             Ok(Ok(None)) => None,
             Ok(Err(r)) => {
                 let _ = std::fs::remove_file(&staged);
@@ -771,6 +812,9 @@ impl Trees {
             rec.pending = None;
         }
         rec.committing = None;
+        if merge_heads(&git_dir)?.is_none() {
+            rec.merging = None;
+        }
         write_work(dir, rec)?;
         let _ = self.git.output(&src, args(&["update-ref", "-d", &pin]));
         if until != Until::Push {
@@ -797,7 +841,7 @@ impl Trees {
                 && !self.holds(src, head, at)?
             {
                 return Ok(Some(format!(
-                    "history rewritten: HEAD {head} lacks {at}, the commit {what}; bring it back (git merge {at})"
+                    "history rewritten: HEAD {head} lacks {at}, the commit {what}. Only Git can bring it back, which a turn does not have: report it with a `blocked` note"
                 )));
             }
         }
@@ -821,7 +865,7 @@ impl Trees {
         replay: bool,
         until: Until,
     ) -> Result<std::result::Result<(), String>> {
-        if until != Until::BeforeRepair && self.has_unmerged(src)? {
+        if until != Until::BeforeRepair && !j.settles && self.has_unmerged(src)? {
             return Ok(Err("the index has unmerged entries".into()));
         }
         let expected = (!j.merged.is_empty()).then(|| j.merged.clone());
@@ -903,13 +947,14 @@ impl Trees {
         until: Until,
     ) -> Result<()> {
         let _ = until;
-        if self.has_unmerged(src)? {
+        let as_made = file_hash(&git_dir.join("index"))? == j.index;
+        if !(j.settles && as_made) && self.has_unmerged(src)? {
             return Ok(());
         }
         let merge = merge_heads(git_dir)?;
         let own_merge = !j.merged.is_empty() && merge.as_ref() == Some(&j.merged);
         let merge_as_made = own_merge || (j.merged.is_empty() && merge.is_none());
-        if merge_as_made && file_hash(&git_dir.join("index"))? == j.index {
+        if merge_as_made && as_made {
             let read = private_index(git_dir, "read");
             let new = match staged {
                 Some(s) => s.to_path_buf(),
@@ -1064,7 +1109,7 @@ impl Trees {
         git_dir: &Path,
         staged: &Path,
         before: &str,
-        merging: bool,
+        merge: &[String],
         msg: &str,
         rules: &Rules,
         excluded: Option<std::collections::BTreeSet<Vec<u8>>>,
@@ -1077,7 +1122,10 @@ impl Trees {
         if let Some(mut paths) = excluded {
             // Keep rejected and unresolved paths out of the old snapshot.
             // Use exact path bytes, never the bounded diagnostic labels.
-            let _ = self.check_staged(src, before, merging, rules, &env, &mut paths)?;
+            let _ = self.check_staged(src, before, merge, rules, &env, &mut paths)?;
+            if let [theirs] = merge {
+                paths.extend(self.only_merged(src, before, theirs, &env)?);
+            }
             let paths: Vec<_> = paths.into_iter().collect();
             for chunk in paths.chunks(100) {
                 let mut reset: Vec<std::ffi::OsString> =
@@ -1097,21 +1145,17 @@ impl Trees {
                 &env,
             )?
             .ok;
-        if !changed && (!merging || repair) {
+        if !changed && (merge.is_empty() || repair) {
             return Ok(Ok(None));
         }
         if let Err(r) =
-            self.check_staged(src, before, merging, rules, &env, &mut Default::default())?
+            self.check_staged(src, before, merge, rules, &env, &mut Default::default())?
         {
             return Ok(Err(r));
         }
         let tree = self.git.run_env(src, args(&["write-tree"]), &env)?;
         let mut a = args(&["commit-tree", tree.trim(), "-p", before]);
-        let merged = if merging && !repair {
-            merge_heads(git_dir)?.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let merged = if repair { vec![] } else { merge.to_vec() };
         for p in &merged {
             a.extend(["-p".to_string(), p.clone()]);
         }
@@ -1129,7 +1173,103 @@ impl Trees {
             parent: before.to_string(),
             merged,
             index: index_hash,
+            settles: false,
         })))
+    }
+
+    /// The staged paths that hold just what the merge of `theirs` made of them: nobody's
+    /// own change.
+    fn only_merged(
+        &self,
+        src: &Path,
+        before: &str,
+        theirs: &str,
+        env: &[(&str, &OsStr)],
+    ) -> Result<Vec<Vec<u8>>> {
+        let out = self.git.output(
+            src,
+            args(&[
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                before,
+                theirs,
+            ]),
+        )?;
+        // 1 is a conflict, with its tree on the first line.
+        let Some(tree) = out
+            .stdout
+            .lines()
+            .next()
+            .filter(|t| matches!(out.code, Some(0 | 1)) && crate::check_head(t).is_ok())
+        else {
+            return Ok(vec![]);
+        };
+        let changed = self.staged_paths(src, before, &[], env)?;
+        let own = self.staged_paths(src, tree, &[], env)?;
+        Ok(changed.into_iter().filter(|p| !own.contains(p)).collect())
+    }
+
+    /// The paths of the staged change against `base`.
+    fn staged_paths(
+        &self,
+        src: &Path,
+        base: &str,
+        filter: &[&str],
+        env: &[(&str, &OsStr)],
+    ) -> Result<std::collections::BTreeSet<Vec<u8>>> {
+        let mut a = args(&["diff", "--cached", "--name-only", "--no-renames", "-z"]);
+        a.extend(filter.iter().map(|f| f.to_string()));
+        a.extend([base.to_string(), "--".to_string()]);
+        let out = self.git.run_bytes_env(src, &a, env)?;
+        Ok(crate::nul_paths(&out).map(<[u8]>::to_vec).collect())
+    }
+
+    /// The staged patch against `base`, and the path of each of its file sections. A
+    /// typechange (`T`, a file to a symlink, say) is two sections of one path.
+    fn staged_patch(
+        &self,
+        src: &Path,
+        base: &str,
+        env: &[(&str, &OsStr)],
+    ) -> Result<(String, Vec<Vec<u8>>)> {
+        let mut a = args(&["diff", "--cached", "--name-status", "--no-renames", "-z"]);
+        a.extend([base.to_string(), "--".to_string()]);
+        let out = self.git.run_bytes_env(src, &a, env)?;
+        let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
+        let mut names = Vec::new();
+        for pair in fields.chunks(2) {
+            if let [status, path] = pair
+                && !status.is_empty()
+            {
+                let n = if status.first() == Some(&b'T') { 2 } else { 1 };
+                names.extend(std::iter::repeat_n(path.to_vec(), n));
+            }
+        }
+        let diff = self.git.run_env(
+            src,
+            args(&[
+                "diff",
+                "--cached",
+                "-U0",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--submodule=short",
+                "--no-prefix",
+                base,
+                "--",
+            ]),
+            env,
+        )?;
+        let (_, sections) = added_lines(&diff);
+        if sections != names.len() {
+            return Err(TreeError::Invalid(format!(
+                "the staged patch has {sections} file sections, its file list {}",
+                names.len()
+            )));
+        }
+        Ok((diff, names))
     }
 
     /// Whether `head` holds `commit` (is it or descends from it).
@@ -1221,27 +1361,29 @@ impl Trees {
     }
 
     /// The staged change against `base`: hygiene files and lines, sizes, conflict markers.
+    /// What a merge takes unchanged from its other side is not this branch's to answer for.
     fn check_staged(
         &self,
         src: &Path,
         base: &str,
-        merging: bool,
+        merge: &[String],
         rules: &Rules,
         env: &[(&str, &OsStr)],
         excluded: &mut std::collections::BTreeSet<Vec<u8>>,
     ) -> Result<std::result::Result<(), Refused>> {
-        let listed = |filter: &[&str]| -> Result<Vec<Vec<u8>>> {
-            let mut a = args(&["diff", "--cached", "--name-only", "--no-renames", "-z"]);
-            a.extend(filter.iter().map(|f| f.to_string()));
-            a.extend([base.to_string(), "--".to_string()]);
-            let out = self.git.run_bytes_env(src, &a, env)?;
-            Ok(crate::nul_paths(&out)
-                .filter(|p| !p.is_empty())
-                .map(<[u8]>::to_vec)
-                .collect())
+        let merging = !merge.is_empty();
+        let theirs = match merge {
+            [one] => Some(one.as_str()),
+            _ => None,
         };
+        let files = ["--diff-filter=AMT"];
+        let mut changed = self.staged_paths(src, base, &files, env)?;
+        if let Some(theirs) = theirs {
+            let own = self.staged_paths(src, theirs, &files, env)?;
+            changed.retain(|p| own.contains(p));
+        }
         let (mut hygiene, mut size) = (Named::default(), Named::default());
-        for p in listed(&["--diff-filter=AMT"])? {
+        for p in changed {
             let name = String::from_utf8_lossy(&p);
             if rules.files.iter().any(|r| r.is_match(&name)) {
                 excluded.insert(p.clone());
@@ -1256,46 +1398,21 @@ impl Trees {
                 size.push(&format!("{name} ({} bytes)", m.len()));
             }
         }
-        // Every file section of the patch, in its order: section `i` is `names[i]`. A
-        // typechange (`T`, a file to a symlink, say) is two sections of one path.
-        let names: Vec<Vec<u8>> = {
-            let mut a = args(&["diff", "--cached", "--name-status", "--no-renames", "-z"]);
-            a.extend([base.to_string(), "--".to_string()]);
-            let out = self.git.run_bytes_env(src, &a, env)?;
-            let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
-            let mut names = Vec::new();
-            for pair in fields.chunks(2) {
-                if let [status, path] = pair
-                    && !status.is_empty()
-                {
-                    let n = if status.first() == Some(&b'T') { 2 } else { 1 };
-                    names.extend(std::iter::repeat_n(path.to_vec(), n));
-                }
-            }
-            names
-        };
-        let diff = self.git.run_env(
-            src,
-            args(&[
-                "diff",
-                "--cached",
-                "-U0",
-                "--no-renames",
-                "--no-color",
-                "--no-ext-diff",
-                "--submodule=short",
-                "--no-prefix",
-                base,
-                "--",
-            ]),
-            env,
-        )?;
-        let (added, sections) = added_lines(&diff);
-        if sections != names.len() {
-            return Err(TreeError::Invalid(format!(
-                "the staged patch has {sections} file sections, its file list {}",
-                names.len()
-            )));
+        // Every file section of the patch, in its order: section `i` is `names[i]`.
+        let (diff, names) = self.staged_patch(src, base, env)?;
+        let (mut added, _) = added_lines(&diff);
+        if let Some(theirs) = theirs {
+            let (diff, own_names) = self.staged_patch(src, theirs, env)?;
+            let own: std::collections::HashSet<(&[u8], &str)> = added_lines(&diff)
+                .0
+                .into_iter()
+                .filter_map(|(i, _, text)| Some((own_names.get(i)?.as_slice(), text)))
+                .collect();
+            added.retain(|(i, _, text)| {
+                names
+                    .get(*i)
+                    .is_none_or(|name| own.contains(&(name.as_slice(), *text)))
+            });
         }
         // In a merge, conflict markers of each path's own size (`conflict-marker-size`).
         let sizes = if merging {
@@ -1335,6 +1452,211 @@ impl Trees {
         } else {
             Ok(())
         })
+    }
+
+    /// Whether `base` is on origin's `main`: only such a commit is merged for a conflict.
+    pub(crate) async fn on_main(&self, base: &str) -> Result<()> {
+        let src = &self.checkout;
+        let main = "refs/heads/main";
+        let listed = self
+            .git
+            .remote(src, args(&["ls-remote", "origin", main]))
+            .await?;
+        let tip = listed
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find_map(|(sha, name)| (name == main).then(|| sha.trim().to_string()))
+            .ok_or_else(|| TreeError::Invalid("origin has no main".into()))?;
+        crate::check_head(&tip)?;
+        // The objects alone. The clone's own refs are tree's.
+        self.git
+            .remote(
+                src,
+                args(&[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--refmap=",
+                    "origin",
+                    main,
+                ]),
+            )
+            .await?;
+        if self.rev(src, base).is_ok_and(|b| b == base) && self.holds(src, &tip, base)? {
+            return Ok(());
+        }
+        Err(TreeError::Invalid(format!(
+            "the base {base} of the conflict is not on main at origin"
+        )))
+    }
+
+    /// Merge `base` into the checkout without a commit, for a conflict sent back. `Ok(None)`
+    /// where it is merged now or was before; else why the role could not. Recorded first: a
+    /// merge that no model was shown is undone, never committed.
+    pub(crate) fn merge_main(&self, dir: &Path, base: &str) -> Result<Option<String>> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        let src = &self.checkout;
+        let Some(git_dir) = self.git.checkout_git_dir(src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        if self.holds(src, &self.rev(src, "HEAD")?, base)? {
+            return Ok(None);
+        }
+        if let Some(op) = operation(&git_dir) {
+            let own = rec.merging.is_some() && op == "merge";
+            return Ok((!own).then(|| format!("a {op} is in progress")));
+        }
+        // Undoing the merge must not take anybody's work.
+        let dirty = self.git.run_bytes_env(
+            src,
+            args(&["status", "--porcelain", "-z", "--untracked-files=all"]),
+            &[],
+        )?;
+        if !dirty.is_empty() {
+            return Ok(Some("the checkout holds changes without a commit".into()));
+        }
+        rec.merging = Some(Merging {
+            base: base.to_string(),
+            tree: None,
+            shown: false,
+        });
+        write_work(dir, &rec)?;
+        let out = self.git.output(
+            src,
+            args(&[
+                "-c",
+                "merge.conflictStyle=diff3",
+                "-c",
+                "rerere.enabled=false",
+                "merge",
+                "--quiet",
+                "--no-commit",
+                "--no-ff",
+                "--no-autostash",
+                base,
+            ]),
+        )?;
+        let why = if merge_heads(&git_dir)?.as_deref() != Some(&[base.to_string()]) {
+            let why = out.stderr.lines().find(|l| !l.trim().is_empty());
+            single_line(why.unwrap_or("git merge failed").trim(), 300)
+        } else if let Some(pin) = self.conflicts(src)?.into_iter().find(|c| c.pin) {
+            format!("both sides moved the submodule {}", pin.path)
+        } else {
+            let tree = self.work_tree(src, &git_dir)?;
+            rec.merging.as_mut().expect("set above").tree = Some(tree);
+            write_work(dir, &rec)?;
+            return Ok(None);
+        };
+        self.undo_merge(dir, &mut rec)?;
+        Ok(Some(why))
+    }
+
+    /// Undo the role's merge where nobody has worked on it: before a launch showed it, or
+    /// (`unused`, after a run that failed) with the work tree as the merge left it.
+    pub(crate) fn drop_merge(&self, dir: &Path, unused: bool) -> Result<()> {
+        let mut rec = read_work(dir)?;
+        let Some(m) = &rec.merging else {
+            return Ok(());
+        };
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let untouched = || -> Result<bool> {
+            let Some(git_dir) = self.git.checkout_git_dir(&self.checkout)? else {
+                return Ok(false);
+            };
+            Ok(
+                merge_heads(&git_dir)?.as_deref() == Some(std::slice::from_ref(&m.base))
+                    && m.tree.as_deref() == Some(&self.work_tree(&self.checkout, &git_dir)?),
+            )
+        };
+        if !m.shown || (unused && untouched()?) {
+            self.undo_merge(dir, &mut rec)?;
+        }
+        Ok(())
+    }
+
+    fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord) -> Result<()> {
+        // The checkout was clean before the merge, so all of this is the merge's.
+        let src = &self.checkout;
+        self.git.run(src, args(&["reset", "--quiet", "--hard"]))?;
+        self.git.run(src, args(&["clean", "--quiet", "-ffd"]))?;
+        rec.merging = None;
+        write_work(dir, rec)
+    }
+
+    /// The tree of every file in the checkout, by a private index.
+    fn work_tree(&self, src: &Path, git_dir: &Path) -> Result<String> {
+        let index = private_index(git_dir, "tree");
+        staging_copy(git_dir, &index)?;
+        let env = [("GIT_INDEX_FILE", index.as_os_str())];
+        let tree = self
+            .git
+            .run_env(src, args(&["add", "--all"]), &env)
+            .and_then(|_| self.git.run_env(src, args(&["write-tree"]), &env));
+        let _ = std::fs::remove_file(&index);
+        Ok(tree?.trim().to_string())
+    }
+
+    /// The role's merge that waits for its commit: its base and what is left to settle.
+    pub(crate) fn merging(&self, dir: &Path) -> Result<Option<(String, Vec<Conflict>)>> {
+        let src = &self.checkout;
+        let (Some(m), Some(git_dir)) = (read_work(dir)?.merging, self.git.checkout_git_dir(src)?)
+        else {
+            return Ok(None);
+        };
+        if merge_heads(&git_dir)?.as_deref() != Some(std::slice::from_ref(&m.base)) {
+            return Ok(None);
+        }
+        Ok(Some((m.base, self.conflicts(src)?)))
+    }
+
+    /// The index's unmerged paths, each with the kind of its conflict.
+    fn conflicts(&self, src: &Path) -> Result<Vec<Conflict>> {
+        let out = self
+            .git
+            .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
+        // `<mode> <object> <stage>\t<path>`: 1 the common base, 2 this branch, 3 main.
+        let mut paths = std::collections::BTreeMap::<&[u8], (Vec<u8>, bool)>::new();
+        for entry in crate::nul_paths(&out) {
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let (meta, path) = (&entry[..tab], &entry[tab + 1..]);
+            let of = paths.entry(path).or_default();
+            of.0.extend(meta.last());
+            of.1 |= meta.starts_with(b"160000 ");
+        }
+        let names: Vec<&[u8]> = paths.keys().copied().collect();
+        let sizes = self.marker_sizes(src, &names, &[])?;
+        Ok(paths
+            .into_iter()
+            .map(|(path, (stages, pin))| {
+                let size = sizes.get(path).copied().unwrap_or(7);
+                let file = src.join(os_path(path));
+                let marked = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
+                    && std::fs::read(&file).is_ok_and(|text| {
+                        String::from_utf8_lossy(&text)
+                            .lines()
+                            .any(|l| is_marker(l, size))
+                    });
+                let kind = match stages.as_slice() {
+                    b"123" => "both sides changed it",
+                    b"23" => "both sides added it",
+                    b"12" => "changed on this branch, deleted or renamed on main",
+                    b"13" => "deleted or renamed on this branch, changed on main",
+                    b"2" => "this branch has it, by a rename or a new directory",
+                    b"3" => "main has it, by a rename or a new directory",
+                    _ => "both sides deleted or renamed it",
+                };
+                Conflict {
+                    path: single_line(&String::from_utf8_lossy(path), MAX_LABEL),
+                    kind,
+                    marked,
+                    pin,
+                }
+            })
+            .collect())
     }
 
     /// Origin's branch head, fetched into its tracking ref; `None` when origin has no such
@@ -1867,6 +2189,7 @@ fn recovery_keeps_the_journal_until_ancestry_and_the_pin_succeed() {
         parent: "parent".into(),
         merged: vec![],
         index: None,
+        settles: false,
     };
     let original = WorkRecord {
         pending: Some("owed".into()),
@@ -1924,6 +2247,7 @@ fn locked_head_keeps_the_journal_and_only_the_matching_merge_is_finished() {
         parent: f.file.start.clone(),
         merged: vec![merged.clone()],
         index: None,
+        settles: false,
     };
     let mut rec = WorkRecord {
         committing: Some(j.clone()),
