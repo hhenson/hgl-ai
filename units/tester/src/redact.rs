@@ -113,6 +113,22 @@ pub fn escape(s: &str) -> String {
         .into_owned()
 }
 
+static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(^|[\s"'`(=\[:])/[^/\s"'`<>(),:;][^\s"'`<>(),:;]*"#).expect("path pattern")
+});
+
+/// One line for readers on other hosts: also without this host's paths.
+/// `known` holds paths that can have spaces. The text itself stays local.
+pub fn shared(s: &str, known: &[&std::path::Path], max_bytes: usize) -> String {
+    let mut s = s.to_owned();
+    for path in known.iter().filter_map(|p| p.to_str()) {
+        if path.len() > 1 {
+            s = s.replace(path, "[path]");
+        }
+    }
+    single_line(&LOCAL_PATH.replace_all(&s, "${1}[path]"), max_bytes)
+}
+
 /// Mask sensitive text, escape control characters and bound the rendered bytes.
 pub fn single_line(s: &str, max_bytes: usize) -> String {
     let mut escaped = escape(&redact(s));
@@ -225,5 +241,30 @@ mod tests {
             assert!(!is_plain(c), "{c:?}");
             assert!(is_plain(&escape(c)));
         }
+    }
+
+    #[test]
+    fn shared_errors_lose_their_paths_and_keep_the_rest() {
+        let root = std::path::Path::new("/srv/tester root");
+        for (text, told) in [
+            (
+                "/srv/tester root/logs/a: No such file",
+                "[path]/logs/a: No such file",
+            ),
+            (
+                "cannot open \"/var/lib/x.json\"",
+                "cannot open \\\"[path]\\\"",
+            ),
+            ("cap:/opt/cap (os error 2)", "cap:[path] (os error 2)"),
+            ("/home/someone/x: denied", "[path]: denied"),
+            (
+                "body/steps/0: 1/2 of units/demo, https://forge/x",
+                "body/steps/0: 1/2 of units/demo, https://forge/x",
+            ),
+            ("ended", "ended"),
+        ] {
+            assert_eq!(shared(text, &[root], 240), told);
+        }
+        assert!(shared(&"a ".repeat(400), &[], 240).len() <= 240);
     }
 }

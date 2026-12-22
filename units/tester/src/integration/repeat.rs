@@ -7,6 +7,7 @@ use crate::cut;
 mod askers;
 mod builds;
 mod converge;
+mod errors;
 mod lineage;
 mod overrides;
 mod progress;

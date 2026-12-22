@@ -225,29 +225,29 @@ impl Unit for Tester {
     }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
         if let Err(e) = self.check(m) {
-            return Reply::refused(e.to_string());
+            return Reply::refused(self.jobs.told(m, &e));
         }
         self.jobs
             .request(ctx.hub.as_ref(), m)
             .await
-            .unwrap_or_else(|e| Reply::refused(e.to_string()))
+            .unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
-            return WayOutcome::Refused(e.to_string());
+            return WayOutcome::Refused(self.jobs.told(m, &e));
         }
         match self.jobs.way(ctx.hub.clone(), m, ov).await {
             Ok(c) => WayOutcome::Done(c),
-            Err(e) => WayOutcome::Refused(e.to_string()),
+            Err(e) => WayOutcome::Refused(self.jobs.told(m, &e)),
         }
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         if let Err(e) = self.check(m) {
-            return Handled::Refused(e.to_string());
+            return Handled::Refused(self.jobs.told(m, &e));
         }
         match self.jobs.handle(ctx.hub.as_ref(), m).await {
             Ok(()) => Handled::Done,
-            Err(e) => Handled::Stuck(e.to_string()),
+            Err(e) => Handled::Stuck(self.jobs.told(m, &e)),
         }
     }
 }
@@ -560,6 +560,15 @@ impl Worker {
         }
         self.drained().await;
     }
+    /// The error in full goes to this host's log. Others get it without paths.
+    fn told(&self, m: &Message, e: &anyhow::Error) -> String {
+        tracing::warn!(id = %m.env.id, kind = %m.env.kind, error = %format!("{e:#}"), "refused");
+        self.shared(&e.to_string(), 1024)
+    }
+    fn shared(&self, text: &str, max: usize) -> String {
+        let cfg = &self.lane.cfg;
+        crate::redact::shared(text, &[&cfg.contracts, &cfg.root], max)
+    }
     fn check_submission(r: &Value) -> Result<&str> {
         let id = field(r, "id")?;
         crate::build::check_build_id(id)?;
@@ -846,17 +855,19 @@ impl Worker {
                     r["kept"] = true.into()
                 }
                 if !judged(&r) {
-                    r["reason"] = crate::redact::single_line(
-                        &bounded
-                            .not_run_reason()
-                            .unwrap_or_else(|| "tests could not run".into()),
-                        240,
-                    )
-                    .into()
+                    r["reason"] = self
+                        .shared(
+                            &bounded
+                                .not_run_reason()
+                                .unwrap_or_else(|| "tests could not run".into()),
+                            240,
+                        )
+                        .into()
                 }
             }
             Err(e) => {
-                let reason = crate::redact::single_line(&e.to_string(), 240);
+                tracing::warn!(%id, error = %format!("{e:#}"), "run ends without a result");
+                let reason = self.shared(&e.to_string(), 240);
                 r["status"] = "not-run".into();
                 if matches!(reason.as_str(), "ended" | "tester restarted") {
                     r["not_run_cause"] = "ended".into()
