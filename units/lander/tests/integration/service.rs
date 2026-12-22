@@ -1306,6 +1306,55 @@ async fn a_writers_own_clean_receipt_answers_no_finding() -> Result<()> {
     Ok(())
 }
 
+/// The earlier clean receipt still fills the only stage (#3388).
+#[tokio::test]
+async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> Result<()> {
+    for answered in [false, true] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let rules = fleet.hub("rules");
+        let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+        rules
+            .doc_update("doc.rules.rules", earlier_credit_rules()?, old)
+            .await?;
+        let facts = fleet.facts().await?;
+        fleet.publish(&facts).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        until(&lander, &hub, |hub| {
+            let last = stated(hub, STATUS).pop();
+            last.is_some_and(|m| row(&m, 2).0 == "holds" && row(&m, 4).0 == "holds")
+                && !fleet.gates.lock().unwrap().is_empty()
+        })
+        .await;
+
+        // The lander does not work while the finding and the pass arrive.
+        let clean = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
+        let clean = clean.unwrap();
+        let mut later = vec![second_review(clean, "finding", 21, "findings")?];
+        if answered {
+            later.push(second_review(clean, "fresh-clean", 22, "clean")?);
+        }
+        fleet.publish(&later).await?;
+        let gate = fleet.gates.lock().unwrap()[0].clone();
+        let id = gate.body["id"].as_str().unwrap();
+        let (builder, tester) = (fleet.hub("builder"), fleet.hub("tester"));
+        let tree = &fleet.rig.staged.tree;
+        answer_gate(&*builder, &*tester, Work::Pass, &gate, id, tree).await?;
+        let over = |hub: &MemoryHub| ended(hub) || !stated(hub, LANDED).is_empty();
+        until(&lander, &hub, over).await;
+        assert_eq!(stated(&hub, LANDED).len(), usize::from(answered));
+        let refused = stated(&hub, REFUSED);
+        if answered {
+            assert!(refused.is_empty());
+        } else {
+            assert_eq!(refused[0].body["failure"], "findings");
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        }
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_new_lease_length_acts_on_the_running_lander_and_is_shown() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;

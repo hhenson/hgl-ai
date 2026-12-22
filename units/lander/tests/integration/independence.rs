@@ -410,3 +410,33 @@ async fn finding_sets_the_cutoff_without_requiring_a_delta_proof() -> Result<()>
     assert_eq!(review["stages"][0]["seq"], 11);
     Ok(())
 }
+
+#[tokio::test]
+async fn an_open_finding_stops_a_stage_that_takes_earlier_credit() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", earlier_credit_rules()?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let mut finding = second_review(&peers.events[5], "finding", 21, "findings")?;
+    finding.place.seq = 10;
+    peers.events.push(finding);
+    let error = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
+    // The review itself holds: the finding alone refuses.
+    assert_eq!(error.to_string(), "review findings at EVT 10");
+    assert!(journal.record().is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+
+    let mut fresh = second_review(&peers.events[5], "fresh-clean", 22, "clean")?;
+    fresh.place.seq = 11;
+    peers.events.push(fresh);
+    dispatch(&mut journal, &r, &peers, 11).await?;
+    let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+    assert_eq!(review["stages"][0]["seq"], 11);
+    Ok(())
+}

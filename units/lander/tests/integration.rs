@@ -829,6 +829,29 @@ fn frozen_rules() -> Result<Value> {
     Ok(doc)
 }
 
+/// One stage that a clean receipt from before a finding still fills.
+fn earlier_credit_rules() -> Result<Value> {
+    let mut doc: Value = serde_json::from_str(DEC14)?;
+    let stage = json!({"id":"only","proof":["bridge"],"main":"current"});
+    doc["review"] = json!({"rule":[{"id":"any","path":[{"id":"one","stage":[stage]}]}]});
+    Ok(doc)
+}
+
+/// Another seat's answer to its own checkout request.
+fn second_review(clean: &Message, id: &str, request: u64, verdict: &str) -> Result<Message> {
+    let mut m = clean.clone();
+    m.env.id = id.into();
+    m.env.account = Some("review-b".into());
+    m.body["reviewer"]["role"] = json!("review-alt");
+    m.env.seat_parts = Some(serde_json::from_value(m.body["reviewer"].clone())?);
+    m.body["receipt_checkout"]["request"] = json!(request);
+    m.body["verdict"] = json!(verdict);
+    if verdict == "findings" {
+        m.body["findings"] = json!([{"rule":"PC-10"}]);
+    }
+    Ok(m)
+}
+
 #[tokio::test]
 async fn a_repository_freeze_blocks_before_save_until_its_exact_end() -> Result<()> {
     let (hub, clock) = MemoryHub::scripted();

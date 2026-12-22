@@ -414,9 +414,9 @@ impl Gate<'_> {
             if names.is_some() {
                 review = st.take(2, judged(&policy, facts));
             }
-            if review.is_none()
-                && let Some(at) = facts.unanswered_finding()
-            {
+            // Whatever the policy asks after findings, an open one stops the
+            // landing, also where an earlier clean fills every stage (#3388).
+            if let Some(at) = facts.unanswered_finding() {
                 let why = format!("review findings at EVT {at}");
                 let e = match names {
                     Some(_) => ends(Status::Fails, "findings", "BLOCKED", why),

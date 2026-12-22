@@ -213,6 +213,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   needs a gate pass against current main.
   Conflicting answers block dispatch. Findings on the target from an
   unrevoked bridge still set the cutoff when a review cannot earn credit.
+  An open finding stops the landing under every policy, also where a stage
+  without `after_findings` takes an earlier clean receipt (#3388). Only a later
+  clean receipt with proof answers it.
   The hub authenticates the bridge. Match the envelope role and seat parts,
   never an inferred worker name or a key from a message. No v2 key can
   establish `Proof::Key`. The bridge owns the checkout stamp.
