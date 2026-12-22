@@ -1231,8 +1231,11 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
         // as these two are.
         let kept = [dest.join("Inside.xml")];
         fs::write(&kept[0], b"newer").unwrap();
-        fs::remove_file(&saved[0]).unwrap();
-        fs::hard_link(&kept[0], &saved[0]).unwrap();
+        // A volume that ignores case has done so already.
+        if fs::read(&saved[0]).unwrap() != b"newer" {
+            fs::remove_file(&saved[0]).unwrap();
+            fs::hard_link(&kept[0], &saved[0]).unwrap();
+        }
         for (kept, new) in [(&kept[..], false), (&[dest.join("other.xml")], true)] {
             let target = crate::exec::ArtifactTarget {
                 dir: &dest,
