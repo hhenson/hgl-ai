@@ -587,7 +587,7 @@ impl Plan {
 
     /// End the requests that can never roll, and those that waited too long.
     /// Only between flights: a request with an order under way has begun.
-    pub(crate) fn close_requests(&mut self, now: hgl_ai_kit::Time) {
+    pub(crate) fn close_requests(&mut self, hosts: &Map<String, Host>, now: hgl_ai_kit::Time) {
         let at = utc_stamp(now);
         self.close_retried(&at);
         let limit = self.requests.wait();
@@ -599,6 +599,16 @@ impl Plan {
                 .is_some_and(|versions| versions.contains_key(&r.version));
             if !landed {
                 ended.push((id.clone(), format!("{} has not landed", r.version)));
+            } else if r.force.is_some()
+                && let Some(host) = hosts.values().find(|host| {
+                    host.units.contains_key(&r.unit) && !r.builds.contains_key(&host.platform)
+                })
+            {
+                // The host came after the operator chose the builds.
+                ended.push((
+                    id.clone(),
+                    format!("it names no build for the host on {}", host.platform),
+                ));
             } else if let Some(since) = hgl_ai_kit::clock::parse_stamp(&r.since) {
                 if limit.is_some_and(|limit| now - since > limit) {
                     let stalled = self.stalled.get(&r.unit).or(self.blocked.as_ref());

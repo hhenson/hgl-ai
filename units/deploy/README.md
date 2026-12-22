@@ -49,6 +49,11 @@ the tester's `fresh` override of the run gives a new one.
 The agent rechecks the reserved unit's entire gate before and after staging.
 The reservation records a digest of the builds, runs and reuse chains in that
 proof. Unrelated landings do not invalidate it.
+A pass counts only with the full recipe behind it, in each record of a reuse
+chain. At least one step ran, and each ran whole. Only a build can skip a step,
+by its trigger, the landed recipe or the signed `without`. An artifact runs the
+steps for `main`, so it cannot use work that skipped one. Release tests with a
+skipped step prove nothing, nor does a build whose files the builder removed.
 An incoming signed order needs that proof for the specified
 build on the target host's platform, which must be in the landing.
 The gate may cover more platforms than the unit can run on. Installation
@@ -75,12 +80,23 @@ the producer's prior result, including other uses of that work. Deploy
 cannot invoke this override under its service identity. An accepted retry
 never changes a signed order's build. A replacement needs its own proof.
 
+A roll waits until another unit installed in the fleet provides each contract
+that the new version consumes. Alternative providers are fine, but every
+installed one that offers the contract on some host must offer it on each.
+This holds also where another version of the provider is wanted. A contract
+that no wanted, installed or kept version of another unit provides does not
+hold a roll, as a reader can land before its provider. Deploy status names it
+in `unprovided`, with the unit and version that consume it, while that unit
+rolls.
+
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
-marked artifact, give `--build BUILD` for each platform. An override can
+marked artifact, give `--build BUILD` for each platform on which a host runs
+the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
-and the version's installation manifest.
+and the version's installation manifest. An override ends when a host joins
+on a platform that it has no build for.
 
 ## Limits
 

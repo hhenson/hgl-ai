@@ -18,12 +18,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/evidence.rs"]
+mod evidence;
 #[path = "roll/hand_over.rs"]
 mod hand_over;
 #[path = "roll/inputs.rs"]
 mod inputs;
 #[path = "roll/limits.rs"]
 mod limits;
+#[path = "roll/platforms.rs"]
+mod platforms;
+#[path = "roll/providers.rs"]
+mod providers;
 #[path = "roll/replay.rs"]
 mod replay;
 #[path = "roll/requests.rs"]
@@ -2239,7 +2245,9 @@ async fn removing_the_declared_count_cannot_repair_an_incomplete_event() {
 #[tokio::test(start_paused = true)]
 async fn a_pass_requires_complete_final_steps_in_both_records() {
     for builder in [true, false] {
-        for status in ["running", "fail", "not-run", "stopped", "short", "skipped"] {
+        for status in [
+            "running", "fail", "not-run", "stopped", "short", "skipped", "left-out",
+        ] {
             let (f, running) = memory().await;
             f.seed_builder().await;
             let (mut build, mut run) = fresh_pair(&f).await;
@@ -2249,19 +2257,24 @@ async fn a_pass_requires_complete_final_steps_in_both_records() {
             doc["total_steps"] = json!(n);
             if status == "short" {
                 doc["steps"] = json!([]);
+            } else if status == "left-out" {
+                doc["steps"][n - 1]["status"] = json!("skipped");
+                doc["steps"][n - 1]["trigger_skip"] = json!("release-only");
             } else {
                 doc["steps"][n - 1]["status"] = json!(status);
             }
             f.result(build).await;
             f.result(run).await;
             let p = f.tick().await;
+            // Only a build has a row for a step that its trigger leaves out.
+            let whole = builder && status == "left-out";
             assert_eq!(
                 p.flight.is_some(),
-                status == "skipped",
+                whole,
                 "builder={builder} {status} {:?}",
                 p.blocked
             );
-            if status != "skipped" {
+            if !whole {
                 assert!(p.blocked.unwrap().contains("incomplete work"));
             }
             running.stop().await.unwrap();
@@ -2326,6 +2339,12 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
         gate["head"] = json!(OLD);
         gate["base_sha"] = json!("3333333333333333333333333333333333333333");
         gate.as_object_mut().unwrap().remove("version");
+        if !shared {
+            // A gate is whole without the steps for `main`.
+            let last = gate["steps"].as_array_mut().unwrap().last_mut().unwrap();
+            last["status"] = json!("skipped");
+            last["trigger_skip"] = json!("main-only");
+        }
         let mut source = f.work("tester", "run", RUN).await;
         let mut run = source.clone();
         gate["tree"] = source["tree"].clone();

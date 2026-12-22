@@ -82,6 +82,10 @@ pub struct Plan {
     // Last admission failure for each unit, including while another rolls.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub stalled: Map<String, String>,
+    // What each unit that rolls consumes and no version in use provides. It
+    // holds no roll: its provider can still be to come.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub unprovided: Map<String, Unprovided>,
     // The newest event taken. An older one can still come: `unskip` gives it
     // at its first place. `places` decides what such an event may change.
     pub seq: u64,
@@ -1196,18 +1200,10 @@ impl Proof<'_> {
                 .into());
             }
             ensure!(d["status"] == "pass", "{kind} {current} did not pass");
+            // An artifact needs all of its own steps in the work it reuses.
+            let artifact = first.as_ref().unwrap_or(&d)["purpose"] == "artifact";
             ensure!(
-                d["dirty"] != true
-                    && d["worktree"] != true
-                    && d["steps"].as_array().is_some_and(|rows| {
-                        d["total_steps"]
-                            .as_u64()
-                            .is_none_or(|n| n == rows.len() as u64)
-                            && rows.iter().all(|row| {
-                                row["changed_paths"].is_null()
-                                    && matches!(string(&row["status"]), "pass" | "skipped")
-                            })
-                    }),
+                d["dirty"] != true && d["worktree"] != true && complete(kind, artifact, &d),
                 "incomplete work at {current}"
             );
             if kind == "tester" {
@@ -1233,6 +1229,12 @@ impl Proof<'_> {
             };
             chain.push((current.clone(), key));
             let from = d["reused"]["from"].as_str().map(str::to_owned);
+            // The builder also marks a restatement whose task ended. Only
+            // the maker's record says that the files themselves are gone.
+            ensure!(
+                from.is_some() || d["removed"] != true,
+                "removed {kind} {current}"
+            );
             if let Some(initial) = &first {
                 ensure!(
                     [
@@ -1796,6 +1798,53 @@ impl Proof<'_> {
         }
         Ok(digest((&build.chain, run.chain, sides)))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unprovided {
+    pub version: String,
+    pub contracts: Set<String>,
+}
+
+// The builder's words for a step its landed recipe leaves out on a target.
+// The step has no other mark (units/builder/src/driver/schedule.rs).
+const LEFT_OUT: &str = "left out by the landed recipe";
+
+/// Every step of the full recipe ran whole, by the builder's own rule
+/// (`Summary::ran_full`). Only its trigger, the landed recipe or the
+/// override that the record names can leave a build's step out. The tester
+/// has no row for a step that it does not run.
+fn complete(kind: &str, artifact: bool, d: &Value) -> bool {
+    let ran = |row: &Value| {
+        row["status"] == "pass"
+            && row["trigger_skip"].is_null()
+            && (row["selection"].is_null()
+                || matches!(string(&row["selection"]), "full" | "nightly"))
+    };
+    // An artifact runs as the full build of `main`, which has every step for
+    // `main`. A gate or Ready build does not.
+    let excluded = |row: &Value| match string(&row["trigger_skip"]) {
+        "main-only" | "main-release-only" => !artifact,
+        "release-only" | "trigger-mismatch" => true,
+        _ => false,
+    };
+    let left_out = |row: &Value| {
+        kind == "builder"
+            && row["status"] == "skipped"
+            && row["selection"].is_null()
+            && (excluded(row)
+                || row["trigger_skip"].is_null() && row["reason"] == LEFT_OUT
+                || (row["name"].is_string() && row["name"] == d["without"]))
+    };
+    d["steps"].as_array().is_some_and(|rows| {
+        d["total_steps"]
+            .as_u64()
+            .is_none_or(|n| n == rows.len() as u64)
+            && rows.iter().any(ran)
+            && rows
+                .iter()
+                .all(|row| row["changed_paths"].is_null() && (ran(row) || left_out(row)))
+    })
 }
 
 fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
