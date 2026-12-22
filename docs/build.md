@@ -762,7 +762,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `step_reserve_gib` (default an eighth of it), so a build-only Mac can set a
     small reserve. Before launch the builder reserves the larger of
     the job count times `memory_per_job_mib` and the highest of the last
-    `step_peak_runs` (default 10) passing peaks for this repository and step on the lane plus
+    `step_peak_runs` (default 10) passing peaks for this repository and step on the lane,
+    the runs that completed last, plus
     `step_peak_margin_percent` (default 10%). The history term stops at the
     enforced step cap. On Linux the lane's builder processes on a host share
     these peaks in `.peaks`, beside the pool's ledger, so a running builder uses
@@ -862,7 +863,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     first checks that two live profiles expose distinct process trees and
     readable RSS. If that probe fails the lane is serial and says why; each
     heartbeat with no profile cleanup pending probes again, after one
-    heartbeat and then a doubling backoff up to 32 (hgl-ai#2364). When it
+    heartbeat and then a doubling backoff up to `step_reprobe_heartbeats`
+    (default 32, hgl-ai#2364). When it
     passes, builds that start afterwards run profiled, parallel steps; a build
     that ran a serial step stays serial to its end. `builder list` shows each
     local lane's step mode and reason from its record, without root. `doctor`
@@ -915,18 +917,20 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     the leader waited for.
     Local CLI, container and SSH builds also run sequentially.
     At dispatch Linux shares idle cores measured from host CPU counters
-    over at least two seconds among ready groups. On both platforms the
-    scheduler also samples on its one-second ledger wake while steps run.
+    over at least `step_cpu_sample_ms` (default 2 s) among ready groups. On
+    both platforms the scheduler also samples on its ledger wake, each
+    `step_poll_ms` (default 1 s), while steps run.
     The latest idle count caps the longer average so that a slow startup
-    cannot hide a busy host. Dispatches within 250 ms share that reading.
-    Each grant stays fully charged until the latest sample starts at or
-    after launch. If its start is over 1.25 seconds old, all grants count.
-    Each group gets at least two jobs when memory allows. A job estimate
+    cannot hide a busy host. Dispatches within `step_cpu_burst_ms` (default
+    250 ms) share that reading. Each grant stays fully charged until the latest
+    sample starts at or after launch. If its start is older than those last two
+    times together (1.25 s by default), all grants count. Each group gets at
+    least `step_min_jobs` (default 2) jobs when memory allows. A job estimate
     limits `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
     `RUST_TEST_THREADS` to what fits in free memory and the step limit.
     Set `job_budget_mib` below the limit to leave room for linkers and tests.
     A grant is fixed at launch and does not grow when other steps end. A step's
-    `min_jobs` replaces the floor of two, so a long step launched on a busy host
+    `min_jobs` replaces that floor, so a long step launched on a busy host
     does not finish alone with two jobs (hgl-ai#3076). The operating system
     shares the cores while steps compete. Free memory and the job budget still
     bound the grant, which can then be lower. It needs `memory_per_job_mib` and
@@ -1490,9 +1494,9 @@ number or `"off"`, which is 0 (hgl-ai#3066). All need `step_memory_gib`.
 | --- | --- | --- | --- | --- |
 | `step_memory_gib` | unset: no pool | from 1 | Pool size, at most physical memory less the reserve | refused |
 | `step_reserve_gib` | Linux 24, macOS an eighth of memory | from 0 | Memory kept for the host | no reserve |
-| `step_peak_margin_percent` | 10 | 0-1000 | Headroom over a step's highest recent peak | none |
-| `step_peak_runs` | 10 | 0-50 | Newest passing runs whose peaks count | peaks unused: a step asks its cap |
-| `step_backfill_seconds` | 120 | 0-86400 | Wait before a request blocks later steps | it never blocks one that fits |
+| `step_peak_margin_percent` | 10 | from 0 | Headroom over a step's highest recent peak | none |
+| `step_peak_runs` | 10 | 0-50 | Newest passing runs whose peaks count | peaks unused: a step asks for its jobs' memory, or its cap without a job estimate |
+| `step_backfill_seconds` | 120 | from 0 | Wait before a request blocks later steps | it never blocks one that fits |
 | `step_small_mib` | 1024 | 0-1048576 | Largest request that may still pass it | none may |
 | `step_small_total_mib` | 4096 | 0-1048576 | What the steps that passed hold together | none may |
 | `step_growth_percent` | 25 | 0-100 | Share of the summed expected growth held back | only the next row counts |
@@ -1507,8 +1511,10 @@ number or `"off"`, which is 0 (hgl-ai#3066). All need `step_memory_gib`.
 
 - The running builder checks the configuration file it was started with at each admission
   check and each heartbeat (30 s). A changed figure applies to waiting steps at once, with
-  no restart or handover. Running steps keep what they were granted. During a handover each
-  builder reads its own file.
+  no restart or handover. A build with steps running looks each `step_poll_ms`.
+  Running steps keep what they were granted. A lowered `step_max_parallel` or
+  `step_reprobe_heartbeats` applies to what is already queued or counting down. During a
+  handover each builder reads its own file.
 - A pool made smaller than a waiting step's request ends that step `not-run`, as at start.
 - Only these settings are read again. The rest of the file, and adding or removing the
   pool, needs a handover.

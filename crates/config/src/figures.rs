@@ -34,9 +34,10 @@ macro_rules! figures {
 
 // The pool size and the host reserve are not here: their defaults depend on the host.
 figures! {
-    step_peak_margin_percent = 10, 0..=1000;
+    // These two were settings before they had a range: a file that was valid stays so.
+    step_peak_margin_percent = 10, 0..=4294967295u32;
     step_peak_runs = 10, 0..=50;
-    step_backfill_seconds = 120, 0..=86400;
+    step_backfill_seconds = 120, 0..=4294967295u32;
     step_small_mib = 1024, 0..=1048576;
     step_small_total_mib = 4096, 0..=1048576;
     // Within five minutes the steps of a full Linux builder together grew by 8% of

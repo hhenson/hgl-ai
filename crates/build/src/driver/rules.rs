@@ -91,7 +91,9 @@ pub(super) struct Live {
     pub rules: Rules,
     pub ram: u64,
     pub file: Option<PathBuf>,
-    /// The version last read: a rename gives a new inode, an edit a new time or size.
+    /// The version last read and usable: a rename gives a new inode, an edit a new time
+    /// or size. A refused file is read again at each check, since what refused it can
+    /// change without a new version (a `chmod`, a read error that passes).
     seen: Option<(u64, i64, i64, u64)>,
     since: String,
     /// Why the file as it is now is not in force, and when that was found.
@@ -120,13 +122,16 @@ impl Live {
         if version.is_some() && version == self.seen {
             return None;
         }
-        self.seen = version;
         let read = hgl_ai_config::Config::load(file)
             .map_err(|e| e.to_string())
             .and_then(|cfg| Rules::new(self.ram, &cfg.builder));
         let new = match read {
-            Ok(rules) => rules,
+            Ok(rules) => {
+                self.seen = version;
+                rules
+            }
             Err(why) => {
+                self.seen = None;
                 // Only the first line: the rest of a parse error quotes the file.
                 let why = single_line(why.lines().next().unwrap_or(""), 200);
                 if self.refused.as_ref().is_none_or(|(_, old)| *old != why) {
