@@ -4,7 +4,7 @@
 use crate::{
     Task,
     events::{commit, timestamp},
-    refusal::{Refusal, Refusals},
+    refusal::Refusals,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{Hub, Message, hub::is_repo};
@@ -138,29 +138,25 @@ impl Observation {
         })
     }
 
-    /// The task proved to own this PR, if any.
-    pub async fn owner(hub: &dyn Hub, repo: &str, number: u64) -> Result<Option<Task>> {
-        let saved = crate::evidence::recover::<Stage>(hub, &stage_key(repo, number)?).await?;
-        Ok(saved.and_then(|(stage, _)| stage.issue).map(|issue| Task {
-            repo: repo.into(),
-            issue,
-        }))
-    }
-
-    /// The task proved to own the refused PR. Until one is proved, keep the
-    /// refusal with the PR's other facts.
-    pub async fn refused(hub: &dyn Hub, id: &str, r: &Refusal) -> Result<Option<Task>> {
-        let key = stage_key(&r.repo, r.pr)?;
+    /// The task proved to own the PR that the lander answered for. Until one
+    /// is proved, keep the answer with the PR's other facts.
+    pub async fn answered(
+        hub: &dyn Hub,
+        (repo, pr): (&str, u64),
+        keep: impl FnOnce(&mut Refusals) -> bool,
+    ) -> Result<Option<Task>> {
+        let key = stage_key(repo, pr)?;
         let (mut staged, revision) = match crate::evidence::recover::<Stage>(hub, &key).await? {
             Some((stage, rev)) => (stage, Some(rev)),
             None => (Stage::default(), None),
         };
         if let Some(issue) = staged.issue {
-            let repo = r.repo.clone();
+            let repo = repo.into();
             return Ok(Some(Task { repo, issue }));
         }
-        staged.refusals.record(id, r.clone(), None);
-        crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
+        if keep(&mut staged.refusals) {
+            crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
+        }
         Ok(None)
     }
 
@@ -249,9 +245,9 @@ struct Stamp {
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
     pub ready_after: u64,
-    /// The push that returned to this head, or 0 on the head's first visit.
-    /// Unlike a place, no earlier event that comes late can move it.
-    pub visit: u64,
+    /// The EVT place of the push that returned to this head, or 0 on the
+    /// head's first visit. History that comes late can set it, too.
+    pub returned: u64,
     pub awaiting_push: bool,
     // Visit history survives invalidation of the usable evidence below.
     had_binding_or_read: bool,
@@ -428,7 +424,7 @@ impl Pull {
                 if returning {
                     retired.remove(head);
                     c.ready_after = at;
-                    c.visit = push.unwrap_or_default();
+                    c.returned = at;
                     if let Some(read) = pending_read
                         && !matches!((read.issue, stamp.issue), (Some(a), Some(b)) if a != b)
                     {

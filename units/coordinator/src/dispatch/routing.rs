@@ -376,6 +376,12 @@ fn main_key(repo: &str) -> Result<String> {
     ))
 }
 
+/// The newest `main` that a lander event named, and its place.
+fn known_main(doc: &Value) -> Option<(u64, &str)> {
+    let known = doc.get("known").unwrap_or(doc);
+    Some((known["at"].as_u64()?, known["main"].as_str()?))
+}
+
 pub(super) async fn published(
     hub: &dyn Hub,
     draft: &Draft,
@@ -413,13 +419,28 @@ impl Dispatch {
         } else {
             &m.body["main"]
         };
-        let value = json!({"at":m.place.seq,"main":main});
-        if let Some(old) = hub.doc_get(&k).await? {
-            if old.value["at"].as_u64().context("bad main place")? < m.place.seq {
-                hub.doc_update(&k, value, old.revision).await?;
+        let new = json!({"at":m.place.seq,"main":main});
+        let Some(old) = hub.doc_get(&k).await? else {
+            let mut value = new.clone();
+            if main.is_string() {
+                value["known"] = new;
             }
-        } else {
             hub.doc_create(&k, value).await?;
+            return Ok(Some(repo.clone()));
+        };
+        let mut value = old.value.clone();
+        if value["at"].as_u64().context("bad main place")? < m.place.seq {
+            value = new.clone();
+        }
+        // An event that could not read `main` hides no move seen before it.
+        let known = known_main(&old.value);
+        if main.is_string() && known.is_none_or(|(at, _)| at < m.place.seq) {
+            value["known"] = new;
+        } else if let Some((at, main)) = known {
+            value["known"] = json!({"at":at,"main":main});
+        }
+        if value != old.value {
+            hub.doc_update(&k, value, old.revision).await?;
         }
         Ok(Some(repo.clone()))
     }
@@ -519,20 +540,18 @@ impl Dispatch {
             .current(task, &rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|_| !j.row.work.ended);
+        let ready_at = candidate.as_ref().map(|c| c.ready_at);
+        let visit = j.row.review.visit();
         let mut signoff = None;
         let mut review = None;
         let mut sendback = self.standing(hub, &j.row).await?;
         let mut snapshot = Snapshot::default();
         let mut evidence = None;
-        let visit = j.row.review.visit_id();
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
-        let known = main
-            .as_ref()
-            .and_then(|d| Some((d.value["at"].as_u64()?, d.value["main"].as_str()?)));
-        let main = known.map(|(_, main)| main);
+        let known = main.as_ref().and_then(|d| known_main(&d.value));
+        let main = main.as_ref().and_then(|d| d.value["main"].as_str());
         if let Some(c) = &mut candidate {
-            let wrote = j.row.routing.wrote(c, visit);
-            c.writers.extend(wrote);
+            c.writers.extend(j.row.routing.wrote(visit.as_ref()));
         }
         if let Some(c) = candidate.as_ref() {
             snapshot = j.snapshot(hub).await?;
@@ -622,7 +641,7 @@ impl Dispatch {
                 None
             };
             // Ask the lander before another review of what may still carry.
-            let reviewed = [None, Some(j.row.routing.denied(c, visit))]
+            let reviewed = [None, Some(j.row.routing.denied(visit.as_ref()))]
                 .into_iter()
                 .filter(|_| sendback.is_none())
                 .filter_map(|carry| check(carry).ok())
@@ -660,7 +679,7 @@ impl Dispatch {
             main,
         });
         if let Some(ask) = &ask
-            && let Some(why) = j.row.routing.attention(ask, visit)
+            && let Some(why) = j.row.routing.attention(ask, visit.as_ref())
         {
             review = Some(Intent::escalate(
                 ask.change,
@@ -678,7 +697,8 @@ impl Dispatch {
             let old = j.row.routing.slot(slot).clone();
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    o.visit == j.row.review.visit_id() && o.matches(i, rules_doc.revision)
+                    visit.as_ref().is_some_and(|v| v.holds(o.visit))
+                        && o.matches(i, rules_doc.revision)
                 }
                 (None, None) => true,
                 _ => false,
@@ -767,7 +787,9 @@ impl Dispatch {
                             crate::review::scope(task)
                         ),
                         trigger,
-                        visit: j.row.review.visit_id(),
+                        visit: ready_at
+                            .or(old.as_ref().map(|o| o.visit))
+                            .unwrap_or_default(),
                         intent,
                         revision: rules_doc.revision,
                         supersedes,

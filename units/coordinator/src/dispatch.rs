@@ -802,16 +802,30 @@ impl Dispatch {
             fact => fact,
         };
         let landed = m.env.kind == "evt.lander.landed";
-        // The lander answers an ask for a PR whose task was proved first.
+        // The lander answers for a PR. Its task was proved first, or the
+        // answer is kept until it is.
         let answered = match &fact {
-            Fact::Lander(a) => Some((
-                crate::pull::Observation::owner(hub, &a.repo, a.pr).await?,
-                a.issue,
-            )),
-            Fact::Refusal(r) => Some((
-                crate::pull::Observation::refused(hub, &m.env.id, r).await?,
-                r.issue,
-            )),
+            Fact::Lander(a) => {
+                let keep = |r: &mut crate::refusal::Refusals| {
+                    let status = matches!(a.what, crate::lander::What::Status(_));
+                    let request = a.request.as_ref().filter(|_| status);
+                    request.is_some_and(|id| r.asked(id, a.seq))
+                };
+                Some((
+                    crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
+                    a.issue,
+                ))
+            }
+            Fact::Refusal(r) => {
+                let keep = |kept: &mut crate::refusal::Refusals| {
+                    kept.record(&m.env.id, r.clone(), None);
+                    true
+                };
+                Some((
+                    crate::pull::Observation::answered(hub, (&r.repo, r.pr), keep).await?,
+                    r.issue,
+                ))
+            }
             _ => None,
         };
         let task = match answered {
@@ -982,7 +996,10 @@ impl Dispatch {
                 }
             }
             Fact::Lander(a) => {
-                if let Some(request) = &a.request {
+                // A drop names the queue's entry, not when it was asked for.
+                if let Some(request) = &a.request
+                    && matches!(a.what, crate::lander::What::Status(_))
+                {
                     row.refusals.asked(request, a.seq);
                 }
                 row.routing.answered(a);

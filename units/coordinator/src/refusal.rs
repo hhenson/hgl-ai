@@ -104,10 +104,14 @@ pub(crate) struct Refusals {
 }
 
 impl Refusals {
-    /// Keep the first place at which this request is known.
-    pub fn asked(&mut self, request: &str, at: u64) {
-        let first = self.asked.entry(request.into()).or_insert(at);
-        *first = (*first).min(at);
+    /// Keep the first place at which this request is known. True if it is new.
+    pub fn asked(&mut self, request: &str, at: u64) -> bool {
+        let known = self.asked.get(request).copied();
+        if known.is_some_and(|first| first <= at) {
+            return false;
+        }
+        self.asked.insert(request.into(), at);
+        true
     }
 
     pub fn record(&mut self, id: &str, refusal: Refusal, now: Option<&Visit>) {
@@ -133,10 +137,7 @@ impl Refusals {
 
     /// The faults at this visit that no newer `main` overtook, oldest first.
     pub fn faults(&self, now: &Visit, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
-        // A head's first visit has no earlier one that could have asked.
-        let asked = |r: &Refusal| {
-            now.id == 0 || self.asked.get(&r.request).is_none_or(|&at| at > now.after)
-        };
+        let asked = |r: &Refusal| self.asked.get(&r.request).is_none_or(|&at| now.holds(at));
         let mut found: Vec<_> = self
             .faults
             .values()

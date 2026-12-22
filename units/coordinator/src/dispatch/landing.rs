@@ -8,6 +8,7 @@ use crate::{
     lander::{Answer as Said, Review, What},
     proof::Checked,
     refusal::Refusal,
+    review::Visit,
     review_judge::judge,
     review_policy::PolicyDoc,
     tuning::Tuning,
@@ -19,6 +20,7 @@ use serde_json::json;
 pub(super) struct Land {
     id: String,
     trigger: u64,
+    // The Ready that the step rests on.
     visit: u64,
     pr: u64,
     head: String,
@@ -72,8 +74,8 @@ impl Land {
         matches!(self.state, Standing::Asking | Standing::Queued)
     }
 
-    fn covers(&self, pr: u64, head: &str, visit: u64) -> bool {
-        self.pr == pr && self.head == head && self.visit == visit
+    fn covers(&self, now: &Visit) -> bool {
+        self.pr == now.pr && self.head == now.head && now.holds(self.visit)
     }
 
     /// Whether this request made the step's ask or the entry it stands in.
@@ -172,8 +174,8 @@ impl Land {
         }
     }
 
-    fn stands(&self, ask: &Ask<'_>, visit: u64) -> bool {
-        self.covers(ask.change.pr, &ask.change.head, visit) && !self.renewed(ask.evidence, ask.main)
+    fn stands(&self, ask: &Ask<'_>, now: &Visit) -> bool {
+        self.covers(now) && !self.renewed(ask.evidence, ask.main)
     }
 
     /// An ask that no evidence, watcher or author will move on.
@@ -281,26 +283,28 @@ impl routing::Routing {
     }
 
     /// The families that wrote this head by the lander's account.
-    pub(super) fn wrote(&self, c: &Candidate, visit: u64) -> BTreeSet<String> {
-        let land = self.land.as_ref();
-        land.filter(|l| l.covers(c.pr, &c.head, visit))
+    pub(super) fn wrote(&self, now: Option<&Visit>) -> BTreeSet<String> {
+        self.step(now)
             .map_or_else(BTreeSet::new, |l| l.wrote.clone())
     }
 
     /// Receipts through this place cannot stand on a possible carry.
-    pub(super) fn denied(&self, c: &Candidate, visit: u64) -> u64 {
-        self.land
-            .as_ref()
-            .filter(|l| l.covers(c.pr, &c.head, visit))
-            .map_or(0, |l| l.denied_at)
+    pub(super) fn denied(&self, now: Option<&Visit>) -> u64 {
+        self.step(now).map_or(0, |l| l.denied_at)
     }
 
     /// Why the change waits for the controller, when no step can renew it.
-    pub(super) fn attention(&self, ask: &Ask<'_>, visit: u64) -> Option<String> {
+    pub(super) fn attention(&self, ask: &Ask<'_>, now: Option<&Visit>) -> Option<String> {
+        self.step(now)
+            .filter(|l| !l.renewed(ask.evidence, ask.main))?
+            .attention()
+    }
+
+    /// The land step of this visit.
+    fn step(&self, now: Option<&Visit>) -> Option<&Land> {
         self.land
             .as_ref()
-            .filter(|l| l.stands(ask, visit))?
-            .attention()
+            .filter(|l| now.is_some_and(|v| l.covers(v)))
     }
 }
 
@@ -329,18 +333,14 @@ impl Dispatch {
         ask: &Ask<'_>,
     ) -> Result<bool> {
         let (task, c) = (j.row.task.clone(), ask.change);
-        let visit = j.row.review.visit_id();
+        let now = j.row.review.visit().context("missing visit")?;
         // The lander's record comes before our memory of what we asked.
         let entry = listed(hub, &task, c).await?;
         let mut land = match &j.row.routing.land {
-            Some(l) if l.stands(ask, visit) => l.clone(),
+            Some(l) if l.stands(ask, &now) => l.clone(),
             // Its ask has left the queue. An operator's drop leaves the queue
             // before its event is out, so wait for the event that says why.
-            Some(l)
-                if l.covers(c.pr, &c.head, visit)
-                    && matches!(l.state, Standing::Queued)
-                    && entry.is_none() =>
-            {
+            Some(l) if l.covers(&now) && matches!(l.state, Standing::Queued) && entry.is_none() => {
                 return Ok(false);
             }
             old => {
@@ -349,11 +349,11 @@ impl Dispatch {
                     Some(l) => l.supersedes.clone(),
                     None => None,
                 };
-                let same = old.as_ref().filter(|l| l.covers(c.pr, &c.head, visit));
+                let same = old.as_ref().filter(|l| l.covers(&now));
                 let next = Land {
                     id: format!("land-{trigger}-{}-{}", rev.0, crate::review::scope(&task)),
                     trigger,
-                    visit,
+                    visit: c.ready_at,
                     pr: c.pr,
                     head: c.head.clone(),
                     revision: ask.rules,
@@ -363,8 +363,8 @@ impl Dispatch {
                     until: 0,
                     entry: None,
                     prior: same.map(|l| l.entry.clone().unwrap_or_else(|| l.request.clone())),
-                    denied_at: j.row.routing.denied(c, visit),
-                    wrote: j.row.routing.wrote(c, visit),
+                    denied_at: same.map_or(0, |l| l.denied_at),
+                    wrote: same.map_or_else(BTreeSet::new, |l| l.wrote.clone()),
                     status: (0, None),
                     renews: same.is_some_and(|l| l.again),
                     again: false,
@@ -493,7 +493,7 @@ async fn unchanged(hub: &dyn Hub, rules: Revision, rev: Revision) -> Result<()> 
 
 async fn put(hub: &dyn Hub, j: &mut Journal, land: &Land, rev: Revision) -> Result<Revision> {
     // Our own request belongs to this visit, however old its trigger is.
-    let at = land.trigger.max(j.row.review.ready_after() + 1);
+    let at = land.trigger.max(land.visit);
     j.row.refusals.asked(&land.request, at);
     j.row.routing.land = Some(land.clone());
     j.save(hub, Some(rev)).await
