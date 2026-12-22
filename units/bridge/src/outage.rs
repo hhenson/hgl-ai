@@ -118,7 +118,8 @@ impl Link {
         }
     }
 
-    async fn ended(&self) -> HubError {
+    /// Waits for the end of the seat loop, and gives its reason.
+    pub async fn ended(&self) -> HubError {
         let mut seats = self.seats.subscribe();
         // The sender lives as long as `self`, so the wait ends only at the end.
         let over = seats.wait_for(|s| matches!(s, SeatLoop::Over(_))).await;

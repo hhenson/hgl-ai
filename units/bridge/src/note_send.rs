@@ -1731,6 +1731,8 @@ mod relay_tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let successor = Bus {

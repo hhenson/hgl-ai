@@ -1,6 +1,7 @@
 //! A bridge serves the control seats assigned to one host and the workers bound
 //! to it. The host loop owns admission, binding and drain decisions. Only the
 //! roles and adaptor commands run concurrently.
+mod accounts;
 mod activity;
 mod bindings;
 mod bound;
@@ -13,6 +14,7 @@ mod lock;
 mod note_send;
 mod outage;
 mod prepared;
+mod program;
 mod recovery;
 mod replies;
 mod requests;
@@ -33,6 +35,7 @@ use hgl_ai_kit::{
     hub::new_id, testing::player::Contracts,
 };
 use lock::FileLock;
+pub use program::Program;
 use replies::Senders;
 use role_service::{Job, TurnOut};
 use serde::Deserialize;
@@ -40,6 +43,7 @@ use serde_json::{Value, json};
 use service::RunRequest;
 use std::{
     collections::{BTreeMap, VecDeque},
+    future::Future,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -63,9 +67,27 @@ pub struct Options {
     pub adaptors: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub tuning: Tuning,
+    /// How the program reaches the hub. `Bridge::start` is given its hub.
+    #[serde(default)]
+    pub hub: Option<kit::settings::HubSettings>,
+    /// The logins that install registered on this host, by account.
+    #[serde(default)]
+    pub logins: BTreeMap<String, Login>,
     /// The host file that these are of. `tuning` follows it.
     #[serde(skip)]
     pub file: Option<PathBuf>,
+}
+
+/// `[bridge.logins.<account>]`, as install writes it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    pub runtime: String,
+    /// The operating-system user whose login it is.
+    pub user: String,
+    /// Whether the adaptor could keep the login in a directory of its own as
+    /// install registered it. `describe` says what holds now.
+    pub login_dir: bool,
 }
 
 impl Options {
@@ -369,6 +391,7 @@ pub struct Bridge {
     turns: Turns,
     drain: service::Drain,
     shown: tuning::Shown,
+    accounts: accounts::Accounts,
 }
 
 impl Bridge {
@@ -379,7 +402,19 @@ impl Bridge {
         opts: Options,
         boot: Time,
     ) -> kit::hub::Result<kit::Running> {
-        service::start(hub, opts, boot).await
+        Ok(service::start(hub, opts, boot).await?.0)
+    }
+
+    /// Serve until `stop`, or until the seat loop or the request service ends,
+    /// which is an error: nothing here starts them again. A stop cuts running
+    /// turns short, as a crash does, and the next start recovers them.
+    pub async fn serve(
+        hub: Arc<dyn Hub>,
+        opts: Options,
+        boot: Time,
+        stop: impl Future<Output = ()>,
+    ) -> Result<()> {
+        service::serve(hub, opts, boot, stop).await
     }
 
     async fn serve_inbox(
@@ -430,6 +465,12 @@ impl Bridge {
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
                         self.retune();
+                        self.accounts.set(
+                            &self.bus,
+                            &self.opts,
+                            &self.state.tuning,
+                            &self.state.rules,
+                        );
                         for seat in self.seats.values_mut() {
                             seat.activity.serving(clock.now());
                             seat.refresh(&bus).await?;
@@ -449,6 +490,7 @@ impl Bridge {
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
+                        self.accounts.turn_ended(&self.account_of(&name));
                         if self.bound.contains_key(&name) {
                             self.finish_bound(&name, out).await;
                         } else {
@@ -512,6 +554,16 @@ impl Bridge {
 }
 
 impl Bridge {
+    /// The login of the turn that a seat here ran last.
+    fn account_of(&self, name: &str) -> Value {
+        let bound = self
+            .bound
+            .get(name)
+            .and_then(|b| bindings::in_force(&b.seen));
+        let binding = bound.or_else(|| self.seats.get(name).map(|s| &s.cfg.binding));
+        binding.map_or(Value::Null, |b| b["account"].clone())
+    }
+
     /// A bind whose outcome is unknown is decided again from the document. At
     /// its deadline it is answered by what the document shows.
     async fn retry_binds(&mut self) {

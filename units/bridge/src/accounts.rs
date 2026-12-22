@@ -1,0 +1,506 @@
+//! What each login that install registered here has left (evt.bridge.account).
+//!
+//! v2's collectors (`UsageCollector`), with the seat adaptors' `describe` and
+//! `usage` in place of its in-process reads. Each login has a task of its own:
+//! a slow or failed one holds up no other login, no seat and no drain.
+use super::*;
+use kit::{Check, HubError, clock::Clock};
+use std::process::Stdio;
+use tokio::{io::AsyncReadExt, process::Command, sync::watch, task::AbortHandle};
+
+/// Install's fixed helper, which runs another user's own adaptor (#2412).
+const HELPER: [&str; 4] = ["/usr/bin/sudo", "-n", "-H", "-u"];
+const SEAT: &str = "/usr/local/libexec/hgl-v3-seat";
+const MAX_OUTPUT: u64 = 1 << 20;
+
+/// The fields of a usage record that the event carries as they are. The bridge
+/// itself says whose they are.
+const FIGURES: [&str; 12] = [
+    "account",
+    "profile",
+    "label",
+    "plan",
+    "observed_at",
+    "collected_at",
+    "source_age_s",
+    "buckets",
+    "exhaustion",
+    "limit_reached",
+    "unparsed",
+    "replaced_by",
+];
+const DECLARED: [&str; 5] = ["runtime", "version", "login_dir", "proven", "fork"];
+
+/// Why a reading gave nothing: this file's words and an adaptor's short code,
+/// never its output.
+type Fault = String;
+
+struct Said {
+    exit: i32,
+    result: Value,
+}
+
+#[async_trait::async_trait]
+trait Adaptor: Send + Sync {
+    async fn ask(&self, words: &[&str]) -> Result<Said, Fault>;
+}
+
+/// The words before an adaptor's own.
+#[derive(Debug, PartialEq)]
+struct Program(PathBuf, Vec<String>);
+
+impl Program {
+    fn of(opts: &Options, login: &Login, own: Option<&str>) -> Self {
+        let runtime = &login.runtime;
+        if own == Some(login.user.as_str()) {
+            let set = opts.adaptors.get(runtime).cloned();
+            return Self(
+                set.unwrap_or_else(|| format!("seat-{runtime}").into()),
+                Vec::new(),
+            );
+        }
+        let words = HELPER[1..]
+            .iter()
+            .copied()
+            .chain([&login.user, "--", SEAT, runtime]);
+        Self(HELPER[0].into(), words.map(str::to_owned).collect())
+    }
+}
+
+#[async_trait::async_trait]
+impl Adaptor for Program {
+    async fn ask(&self, words: &[&str]) -> Result<Said, Fault> {
+        let run = async {
+            let mut child = Command::new(&self.0)
+                .args(&self.1)
+                .args(words)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut out = Vec::new();
+            let pipe = child.stdout.take().unwrap();
+            pipe.take(MAX_OUTPUT + 1).read_to_end(&mut out).await?;
+            if out.len() as u64 > MAX_OUTPUT {
+                return Ok(None);
+            }
+            std::io::Result::Ok(Some((child.wait().await?, out)))
+        };
+        let (status, out) = run
+            .await
+            .map_err(|e| format!("cannot run ({})", e.kind()))?
+            .ok_or("said too much")?;
+        let exit = status.code().ok_or("was killed")?;
+        // A usage error has no result.
+        let result = if out.iter().all(u8::is_ascii_whitespace) {
+            Value::Null
+        } else {
+            serde_json::from_slice(&out).map_err(|_| "gave no JSON")?
+        };
+        Ok(Said { exit, result })
+    }
+}
+
+/// The user that this process runs as.
+pub(super) fn own_user() -> Option<String> {
+    let mut buffer = vec![0; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: a passwd is plain data, for which zero is a value; every pointer
+    // is to live memory of the length given, and the name is read before the
+    // buffer goes.
+    unsafe {
+        let mut row: libc::passwd = std::mem::zeroed();
+        let uid = libc::geteuid();
+        let failed = libc::getpwuid_r(uid, &mut row, buffer.as_mut_ptr(), buffer.len(), &mut found);
+        if failed != 0 || found.is_null() {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr(row.pw_name);
+        name.to_str().ok().map(str::to_owned)
+    }
+}
+
+/// How often a login is read, and with whom it shares its user and runtime.
+#[derive(Clone, Debug, PartialEq)]
+struct Pace {
+    every: chrono::Duration,
+    least: chrono::Duration,
+    limit: chrono::Duration,
+    beside: Vec<String>,
+}
+
+impl Pace {
+    fn of(name: &str, logins: &BTreeMap<String, Login>, tuning: &Tuning, rules: &Value) -> Self {
+        let login = &logins[name];
+        let guards = rules["usage_dispatch"]["guards"].as_object();
+        // Half of the least age that a guard takes: one failed reading leaves
+        // time for the next.
+        let aged = guards
+            .into_iter()
+            .flatten()
+            .filter(|(_, g)| g["profile"] == name && g["runtime"] == login.runtime.as_str())
+            .filter_map(|(_, g)| g["max_age_s"].as_i64())
+            .map(|age| age / 2)
+            .min();
+        let least = i64::from(tuning.usage_min_s);
+        let every = i64::from(tuning.usage_every_s).min(aged.unwrap_or(i64::MAX));
+        let beside = logins
+            .iter()
+            .filter(|(other, l)| {
+                *other != name && l.user == login.user && l.runtime == login.runtime
+            })
+            .map(|(other, _)| other.clone())
+            .collect();
+        Self {
+            every: chrono::Duration::seconds(every.max(least)),
+            least: chrono::Duration::seconds(least),
+            limit: chrono::Duration::seconds(tuning.usage_limit_s.into()),
+            beside,
+        }
+    }
+}
+
+/// What health says of each login.
+#[derive(Clone, Default)]
+pub(super) struct Shown(Arc<Mutex<BTreeMap<String, Seen>>>);
+
+#[derive(Default)]
+struct Seen {
+    /// The last report that the hub took.
+    last: Option<(bool, String)>,
+    fault: Option<Fault>,
+    /// The other names of the one native login.
+    shared: Vec<String>,
+}
+
+impl Shown {
+    fn change(&self, name: &str, change: impl FnOnce(&mut Seen)) {
+        // A login that was dropped meanwhile is not shown again.
+        if let Some(seen) = self.0.lock().unwrap().get_mut(name) {
+            change(seen);
+        }
+    }
+
+    pub fn checks(&self) -> Vec<Check> {
+        let seen = self.0.lock().unwrap();
+        seen.iter().map(|(name, seen)| seen.check(name)).collect()
+    }
+}
+
+impl Seen {
+    fn check(&self, login: &str) -> Check {
+        let name = format!("login {login}");
+        if !self.shared.is_empty() {
+            return Check::fail(
+                name,
+                format!(
+                    "the same native login as {}: its adaptor keeps no login directory, so none is reported",
+                    self.shared.join(", ")
+                ),
+                "keep one of them on this user and runtime",
+            );
+        }
+        let last = self.last.as_ref().map(|(_, text)| text.as_str());
+        match (&self.fault, &self.last) {
+            (Some(fault), _) => Check::warn(
+                name,
+                format!("{fault}; last reported: {}", last.unwrap_or("nothing")),
+                format!("run the seat adaptor's `usage --account {login}` as the login's user"),
+            ),
+            (None, Some((false, text))) => Check::warn(
+                name,
+                text.clone(),
+                format!("sign it in: install login {login}"),
+            ),
+            (None, Some((true, text))) => Check::ok(name, text.clone()),
+            (None, None) => Check::ok(name, "not read yet"),
+        }
+    }
+}
+
+struct Following {
+    login: Login,
+    pace: watch::Sender<Pace>,
+    /// Counts the turns that ended under it.
+    turns: watch::Sender<u64>,
+    task: AbortHandle,
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Dropping it stops the readings.
+#[derive(Default)]
+pub(super) struct Accounts {
+    logins: BTreeMap<String, Following>,
+    shown: Shown,
+}
+
+impl Accounts {
+    /// Follow the logins of the host file as it is now. Read at each beat, so
+    /// a login that install adds needs no restart, and no row of the rules.
+    pub fn set(&mut self, bus: &Bus, opts: &Options, tuning: &Tuning, rules: &Value) {
+        let own = own_user();
+        self.follow(bus, &opts.logins, tuning, rules, |login| {
+            Arc::new(Program::of(opts, login, own.as_deref()))
+        });
+    }
+
+    fn follow(
+        &mut self,
+        bus: &Bus,
+        logins: &BTreeMap<String, Login>,
+        tuning: &Tuning,
+        rules: &Value,
+        adaptor: impl Fn(&Login) -> Arc<dyn Adaptor>,
+    ) {
+        self.logins
+            .retain(|name, was| logins.get(name) == Some(&was.login));
+        let mut seen = self.shown.0.lock().unwrap();
+        seen.retain(|name, _| self.logins.contains_key(name));
+        for (name, login) in logins {
+            let pace = Pace::of(name, logins, tuning, rules);
+            if let Some(following) = self.logins.get(name) {
+                following.pace.send_if_modified(|was| {
+                    let changed = *was != pace;
+                    *was = pace;
+                    changed
+                });
+                continue;
+            }
+            seen.insert(name.clone(), Seen::default());
+            let (pace, paced) = watch::channel(pace);
+            let (turns, turned) = watch::channel(0);
+            let reader = Reader {
+                bus: bus.clone(),
+                name: name.clone(),
+                login: login.clone(),
+                adaptor: adaptor(login),
+                shown: self.shown.clone(),
+            };
+            let task = tokio::spawn(reader.run(paced, turned)).abort_handle();
+            let following = Following {
+                login: login.clone(),
+                pace,
+                turns,
+                task,
+            };
+            self.logins.insert(name.clone(), following);
+        }
+    }
+
+    /// Read a login again soon after a turn under it, once for a burst.
+    pub fn turn_ended(&self, account: &Value) {
+        if let Some(following) = account.as_str().and_then(|a| self.logins.get(a)) {
+            following.turns.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    pub fn shown(&self) -> Shown {
+        self.shown.clone()
+    }
+}
+
+enum Read {
+    /// The event's body and what health says of it.
+    Report(Value, String),
+    /// Its adaptor cannot tell it from the other logins of its user.
+    Shared,
+}
+
+struct Reader {
+    bus: Bus,
+    name: String,
+    login: Login,
+    adaptor: Arc<dyn Adaptor>,
+    shown: Shown,
+}
+
+impl Reader {
+    async fn run(self, mut pace: watch::Receiver<Pace>, mut turns: watch::Receiver<u64>) {
+        let clock = self.bus.hub.clock();
+        loop {
+            // A turn that ends from here on asks for a later reading.
+            turns.borrow_and_update();
+            let now = pace.borrow_and_update().clone();
+            match self.read(&now, clock.as_ref()).await {
+                Ok(Read::Report(body, text)) => {
+                    self.shown.change(&self.name, |s| s.shared.clear());
+                    self.publish(body, text, &now, clock.as_ref()).await;
+                }
+                Ok(Read::Shared) => self
+                    .shown
+                    .change(&self.name, |s| s.shared = now.beside.clone()),
+                Err(fault) => self.fault(fault),
+            }
+            let ended = clock.now();
+            loop {
+                let next = pace.borrow_and_update().clone();
+                let soon = next.beside != now.beside;
+                tokio::select! {
+                    biased;
+                    turned = turns.changed(), if !soon => {
+                        if turned.is_err() {
+                            return;
+                        }
+                        clock.until(ended + next.least).await;
+                        break;
+                    }
+                    () = clock.until(ended + if soon { next.least } else { next.every }) => break,
+                    changed = pace.changed() => if changed.is_err() {
+                        return;
+                    },
+                }
+            }
+        }
+    }
+
+    fn fault(&self, fault: Fault) {
+        tracing::warn!("login {}: {fault}", self.name);
+        self.shown.change(&self.name, |s| {
+            s.shared.clear();
+            s.fault = Some(fault);
+        });
+    }
+
+    async fn read(&self, pace: &Pace, clock: &dyn Clock) -> Result<Read, Fault> {
+        let login = &self.login;
+        let named = |s: &str| {
+            s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && s.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                })
+        };
+        // They are words of a command that sudo may run.
+        if ![&self.name, &login.user, &login.runtime]
+            .iter()
+            .all(|s| named(s))
+        {
+            return Err("its name, user or runtime is not valid".into());
+        }
+        let said = self.ask(&["describe", "--json"], pace, clock).await?;
+        if said.exit != 0 {
+            return Err(refusal("describe", &said));
+        }
+        let declared = picked(&said.result, &DECLARED);
+        if declared["runtime"] != login.runtime.as_str() {
+            return Err("describe is of another runtime".into());
+        }
+        if declared["login_dir"]["available"] != true && !pace.beside.is_empty() {
+            return Ok(Read::Shared);
+        }
+        let words = ["usage", "--account", &self.name, "--json"];
+        let said = self.ask(&words, pace, clock).await?;
+        let host = self.bus.host().map_err(|e| e.to_string())?;
+        let mut body = match (said.exit, said.result["code"].as_str()) {
+            (0, _) => {
+                let told = &said.result;
+                if told["host"] != host
+                    || told["runtime"] != login.runtime.as_str()
+                    || told.get("login").is_some_and(|l| *l != self.name.as_str())
+                {
+                    return Err("usage is of another host, runtime or login".into());
+                }
+                picked(told, &FIGURES)
+            }
+            (1, Some("no-login" | "not-signed-in")) => json!({}),
+            _ => return Err(refusal("usage", &said)),
+        };
+        let text = if said.exit == 0 {
+            // Both are as the contract has them: a fingerprint and a stamp.
+            let of = |key: &str| body[key].as_str().unwrap_or_default().to_owned();
+            format!(
+                "signed in as {}, figures of {}",
+                of("account"),
+                of("observed_at")
+            )
+        } else {
+            format!("not signed in, read {}", utc_stamp(clock.now()))
+        };
+        body["login"] = json!(self.name);
+        body["user"] = json!(login.user);
+        body["host"] = json!(host);
+        body["runtime"] = json!(login.runtime);
+        body["signed_in"] = json!(said.exit == 0);
+        body["adaptor"] = declared;
+        Ok(Read::Report(body, text))
+    }
+
+    async fn ask(&self, words: &[&str], pace: &Pace, clock: &dyn Clock) -> Result<Said, Fault> {
+        let command = words[0];
+        let said = tokio::select! {
+            biased;
+            said = self.adaptor.ask(words) => said.map_err(|why| format!("{command} {why}"))?,
+            () = clock.until(clock.now() + pace.limit) => {
+                return Err(format!(
+                    "{command} took more than {} s (usage_limit_s)",
+                    pace.limit.num_seconds()
+                ));
+            }
+        };
+        let mut record = json!({"args":words[1..],"exit":said.exit});
+        if !said.result.is_null() {
+            record["result"] = said.result.clone();
+        }
+        self.bus
+            .check(&format!("cmd.seat.{command}.v1"), &record)
+            .map_err(|_| format!("{command} gave an invalid answer"))?;
+        Ok(said)
+    }
+
+    /// One event for one reading. One that the hub did not confirm goes again
+    /// under its id, with the times that it had.
+    async fn publish(&self, body: Value, text: String, pace: &Pace, clock: &dyn Clock) {
+        let id = new_id();
+        let signed_in = body["signed_in"] == true;
+        loop {
+            let sent = self
+                .bus
+                .publish_once("evt.bridge.account", 1, &id, &body)
+                .await;
+            match sent {
+                Ok(()) => {
+                    self.shown.change(&self.name, |s| {
+                        s.last = Some((signed_in, text));
+                        s.fault = None;
+                    });
+                    return;
+                }
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<HubError>(),
+                        Some(HubError::Unreachable { .. })
+                    ) =>
+                {
+                    self.fault("the hub has not confirmed the report".into());
+                    clock.until(clock.now() + pace.least).await;
+                }
+                Err(_) => return self.fault("the hub or the contract refused the report".into()),
+            }
+        }
+    }
+}
+
+fn picked(value: &Value, keys: &[&str]) -> Value {
+    keys.iter()
+        .filter_map(|key| Some(((*key).to_owned(), value.get(key)?.clone())))
+        .collect()
+}
+
+/// A failure by its code, where that is a short word.
+fn refusal(command: &str, said: &Said) -> Fault {
+    let word = |c: &&str| {
+        !c.is_empty() && c.len() <= 24 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    };
+    match said.result["code"].as_str().filter(word) {
+        Some(code) => format!("{command} failed: {code}"),
+        None => format!("{command} failed with exit {}", said.exit),
+    }
+}
+
+#[cfg(test)]
+mod tests;

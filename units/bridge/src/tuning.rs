@@ -23,6 +23,13 @@ pub struct Tuning {
     /// A control seat's call that the hub did not answer is made again after
     /// this. At most a beat, for the lease ends two beats after a missed one.
     pub hub_retry_s: u32,
+    /// Each login is read again after this, or sooner where a guard of the
+    /// rules takes only younger figures.
+    pub usage_every_s: u32,
+    /// But never sooner after a reading than this, also after a turn.
+    pub usage_min_s: u32,
+    /// How long one command of a seat adaptor may take for a reading.
+    pub usage_limit_s: u32,
 }
 
 impl Default for Tuning {
@@ -33,18 +40,24 @@ impl Default for Tuning {
             quiet_beats: 10,
             late_note_s: 30,
             hub_retry_s: 2,
+            usage_every_s: 900,
+            usage_min_s: 60,
+            usage_limit_s: 300,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 5] {
+    fn rows(&self) -> [(&'static str, u32); 8] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
             ("quiet_beats", self.quiet_beats),
             ("late_note_s", self.late_note_s),
             ("hub_retry_s", self.hub_retry_s),
+            ("usage_every_s", self.usage_every_s),
+            ("usage_min_s", self.usage_min_s),
+            ("usage_limit_s", self.usage_limit_s),
         ]
     }
 
@@ -112,7 +125,7 @@ impl Shown {
 }
 
 impl Bridge {
-    /// Take the figures of the host file as it is now.
+    /// Take the figures and the logins of the host file as it is now.
     pub(super) fn retune(&mut self) {
         let Some(file) = &self.opts.file else {
             return;
@@ -123,6 +136,7 @@ impl Bridge {
                     tracing::info!("the settings in force are now: {}", opts.tuning);
                 }
                 self.state.tuning = opts.tuning;
+                self.opts.logins = opts.logins;
                 None
             }
             Err(error) => {

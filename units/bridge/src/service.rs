@@ -11,6 +11,8 @@ struct Inbox {
     task: tokio::task::JoinHandle<()>,
     bus: Bus,
     shown: tuning::Shown,
+    programs: program::Programs,
+    accounts: accounts::Shown,
 }
 
 impl Drop for Inbox {
@@ -27,7 +29,9 @@ impl Unit for Inbox {
         } else {
             Check::ok("seats", "watching rules")
         };
-        vec![seats, self.shown.check()]
+        let mut checks = vec![seats, self.shown.check(), self.programs.check()];
+        checks.extend(self.accounts.checks());
+        checks
     }
 
     /// A bind is for the bridge of the host that it names.
@@ -94,11 +98,40 @@ pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
     })
 }
 
+pub(super) async fn serve(
+    hub: Arc<dyn Hub>,
+    opts: Options,
+    boot: Time,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
+    tokio::pin!(stop);
+    let (mut running, link) = tokio::select! {
+        started = start(hub, opts, boot) => started?,
+        () = &mut stop => return Ok(()),
+    };
+    tokio::select! {
+        biased;
+        () = &mut stop => Ok(running.stop().await?),
+        // Before the service's own end, which the loop's end brings about.
+        why = link.ended() => {
+            // A request that still runs is cut short: its loop is gone.
+            running.stop_unless(std::future::ready(())).await;
+            Err(anyhow::Error::new(why).context("the seat loop stopped"))
+        }
+        // The service's end closes its status channel, which ends this wait.
+        _ = running.wait(|_| false) => {
+            running.join().await.context("the request service stopped")?;
+            anyhow::bail!("the request service stopped")
+        }
+    }
+}
+
+/// The service, and the link that tells when and why its seat loop ended.
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
     opts: Options,
     boot: Time,
-) -> kit::hub::Result<kit::Running> {
+) -> kit::hub::Result<(kit::Running, outage::Link)> {
     let host = opts.host.clone();
     if hub.identity() != format!("bridge.{host}") || !kit::hub::is_seat(&host) || host.contains('_')
     {
@@ -130,6 +163,11 @@ pub(super) async fn start(
         tuning: opts.tuning,
         ..Default::default()
     };
+    let programs = program::Programs::of(&opts);
+    // Before the rules are read: they may name only a login that is reported.
+    let mut reports = accounts::Accounts::default();
+    reports.set(&bus, &opts, &opts.tuning, &Value::Null);
+    let accounts = reports.shown();
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
@@ -143,6 +181,7 @@ pub(super) async fn start(
         turns: Turns::new(),
         drain,
         shown: shown.clone(),
+        accounts: reports,
     };
     let replay_bus = bus.clone();
     let serving = link.serving();
@@ -157,7 +196,7 @@ pub(super) async fn start(
         }
     });
     // The service ends with the seat loop, in its error: joining it joins both.
-    Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link))
+    let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.clone()))
         .boot(boot, Some(&host))
         .started(bus.hub.clock().now())
         .start(Inbox {
@@ -165,8 +204,11 @@ pub(super) async fn start(
             task,
             bus,
             shown,
+            programs,
+            accounts,
         })
-        .await
+        .await?;
+    Ok((running, link))
 }
 
 // Private outbox, keyed by host. A hold id is never reused. A stopped
@@ -582,6 +624,8 @@ mod tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
@@ -617,6 +661,7 @@ mod tests {
             .unwrap();
         let mut bridge = Bridge {
             shown: Default::default(),
+            accounts: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts: opts.clone(),
             boot: utc_stamp(bus.hub.clock().now()),
@@ -790,6 +835,8 @@ mod tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
@@ -803,6 +850,7 @@ mod tests {
         };
         let mut bridge = Bridge {
             shown: Default::default(),
+            accounts: Default::default(),
             drain: Drain::load(&bus, host).await.unwrap(),
             opts,
             boot: utc_stamp(bus.hub.clock().now()),
@@ -1034,6 +1082,8 @@ mod tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
@@ -1051,6 +1101,7 @@ mod tests {
         };
         let mut bridge = Bridge {
             shown: Default::default(),
+            accounts: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts,
             bus,

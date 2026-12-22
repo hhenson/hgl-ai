@@ -833,6 +833,8 @@ mod tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let p = kit::testing::player::Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
