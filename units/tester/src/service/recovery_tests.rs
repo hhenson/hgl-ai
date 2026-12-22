@@ -1,6 +1,7 @@
 //! Crash boundaries after workspace reservation and before the outcome commits.
 use super::*;
 use crate::examples::Examples;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use hgl_ai_kit::testing::player::Player;
 use std::path::Path;
@@ -735,54 +736,128 @@ async fn a_claim_under_a_former_task_is_released_and_a_new_one_is_not_asked_for(
     }
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A run's directory as it is after its tests: a step with a log and a report.
+fn write_output(dir: &Path, mut summary: Summary, id: &str) -> Summary {
+    summary.id = id.into();
+    let row = &mut summary.steps[0];
+    let report = format!("artifacts/{}/0/report.xml", row.name);
+    row.log = Some("log".into());
+    row.log_bytes = 4;
+    row.exit = Some(0);
+    row.artifacts = vec![report.clone()];
+    std::fs::write(dir.join(format!("{}.log", row.name)), "text").unwrap();
+    std::fs::create_dir_all(dir.join(&report).parent().unwrap()).unwrap();
+    std::fs::write(dir.join(&report), "<testsuite/>").unwrap();
+    crate::store::write_final(dir, &summary).unwrap();
+    summary
+}
+
+fn log_request(p: &Player, id: &str, step: &str) -> Message {
+    let mut log = example(p, "req.tester.log.v1", "step.json");
+    log["body"] = json!({"id":id,"step":step});
+    message(&log)
+}
+
 #[tokio::test]
 async fn closing_an_issue_keeps_the_output_an_older_tester_put_with_it() {
     let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
-    let h = p.connect("tester");
-    let root = tempfile::tempdir().unwrap();
-    let w = worker(root.path());
-    let (own, summary) = running(&p, h.as_ref(), false).await;
-    let id = field(&own, "id").unwrap();
-    let mut artifact = own.clone();
-    let kept = "20261218-111111-000001";
-    artifact["id"] = kept.into();
-    let own_dir = w.lane.take(&own).unwrap();
-    // Both were taken for the issue then, so they share its directory.
-    let kept_dir = w.lane.take(&artifact).unwrap();
-    assert_eq!(own_dir.parent(), kept_dir.parent());
-    planned_for(&mut artifact, "artifact");
-    h.doc_create(&key(kept), artifact).await.unwrap();
-    for (id, dir) in [(id, &own_dir), (kept, &kept_dir)] {
-        let mut summary = summary.clone();
-        summary.id = id.into();
-        crate::store::write_final(dir, &summary).unwrap();
-        w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
+    // What the artifact's run left, whether another host closed the task
+    // first, and the mode of the task's directory.
+    for (output, closed_before, mode) in [
+        ("whole", false, 0o555),
+        ("whole", true, 0o444),
+        ("never-started", false, 0o755),
+        ("never-started", true, 0o755),
+        ("no-status", false, 0o755),
+    ] {
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let root = tempfile::tempdir().unwrap();
+        let w = worker(root.path());
+        let (own, summary) = running(&p, h.as_ref(), false).await;
+        let id = field(&own, "id").unwrap();
+        let mut artifact = own.clone();
+        let kept = "20261218-111111-000001";
+        artifact["id"] = kept.into();
+        let own_dir = w.lane.take(&own).unwrap();
+        // Both were taken for the issue then, so they share its directory.
+        let kept_dir = w.lane.take(&artifact).unwrap();
+        assert_eq!(own_dir.parent(), kept_dir.parent());
+        planned_for(&mut artifact, "artifact");
+        artifact["freed"] = true.into();
+        if output == "never-started" {
+            artifact.as_object_mut().unwrap().remove("recipe_rev");
+        }
+        h.doc_create(&key(kept), artifact).await.unwrap();
+        let done = write_output(&own_dir, summary.clone(), id);
+        w.finish(h.as_ref(), id, &Ok(done)).await.unwrap();
+        let result = if output == "never-started" {
+            Err(anyhow::anyhow!("artifact unavailable"))
+        } else {
+            Ok(write_output(&kept_dir, summary, kept))
+        };
+        let step = match &result {
+            Ok(s) => s.steps[0].name.clone(),
+            Err(_) => "suite".into(),
+        };
+        w.finish(h.as_ref(), kept, &result).await.unwrap();
+        if output == "no-status" {
+            // The store failed after the tests, which the run outlived.
+            std::fs::remove_file(kept_dir.join(crate::store::STATUS_FILE)).unwrap();
+        }
+        let stray = own_dir.with_file_name("stray");
+        std::fs::create_dir(&stray).unwrap();
+        // Cleanup gives the owner of a closed directory its rights back.
+        set_mode(own_dir.parent().unwrap(), mode);
+        if closed_before {
+            let t = json!({"repo":"demo","issue":12});
+            h.doc_create(&closed(&t), t.clone()).await.unwrap();
+        }
+        // The closure is given again after a restart.
+        p.hub.cut(&key(id), 0);
+        assert!(w.handle(h.as_ref(), &closure(&p)).await.is_err());
+        let w = worker(root.path());
+        for _ in 0..2 {
+            w.handle(h.as_ref(), &closure(&p)).await.unwrap();
+            assert!(!own_dir.exists() && !stray.exists(), "{output}");
+            assert_eq!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
+            assert!(kept_dir.is_dir(), "{output}, {closed_before}");
+            let saved = get(h.as_ref(), kept).await.unwrap().value;
+            assert_ne!(saved["gone"], true, "{output}, {closed_before}");
+            // Its log never went with the issue.
+            let reply = w.request(h.as_ref(), &log_request(&p, kept, &step)).await;
+            match output {
+                "whole" => {
+                    let data = STANDARD.encode("text");
+                    assert_eq!(reply.unwrap().value, Some(json!({"data":data})));
+                }
+                _ => assert!(reply.is_err(), "{output}: {reply:?}"),
+            }
+        }
     }
-    let stray = own_dir.with_file_name("stray");
-    std::fs::create_dir(&stray).unwrap();
-    // Cleanup makes a read-only directory writable to its owner first.
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o555);
-    std::fs::set_permissions(own_dir.parent().unwrap(), mode).unwrap();
-    // The closure is given again after a restart.
-    p.hub.cut(&key(id), 0);
-    assert!(w.handle(h.as_ref(), &closure(&p)).await.is_err());
-    let w = worker(root.path());
-    w.handle(h.as_ref(), &closure(&p)).await.unwrap();
-    assert!(!own_dir.exists() && !stray.exists());
-    assert_eq!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
-    assert!(w.lane.has_output(kept).unwrap());
-    assert!(kept_dir.join(crate::store::SUMMARY_FILE).is_file());
-    assert_ne!(get(h.as_ref(), kept).await.unwrap().value["gone"], true);
 }
 
-/// An older tester removed the output of a gate that named only its pull
-/// request, and stopped before the record said so.
+/// An older tester removed output of a gate that named only its pull request,
+/// and stopped before the record said so.
 #[tokio::test]
 async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
     let examples = Examples::new();
-    // How far it got, and whether the run is one of that tester's.
-    for (left, older) in [("nothing", true), ("no-status", true), ("nothing", false)] {
+    // What it had removed, whether the run is one of that tester's, and the
+    // mode of the directory above.
+    for (removed, older, mode) in [
+        ("all", true, 0o755),
+        ("status", true, 0o755),
+        ("log", true, 0o755),
+        ("log", true, 0o444),
+        ("report", true, 0o755),
+        ("all", false, 0o755),
+    ] {
+        let case = format!("{removed}, {older}, {mode:o}");
         let p = Player::new(&examples.roots()).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
@@ -795,7 +870,9 @@ async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
         planned_for(&mut gate, "gate");
         gate["about"] = json!({"repo":"demo","pr":12});
         let dir = w.lane.take(if older { &run } else { &gate }).unwrap();
-        crate::store::write_final(&dir, &summary).unwrap();
+        let summary = write_output(&dir, summary, id);
+        let step = summary.steps[0].name.clone();
+        let report = summary.steps[0].artifacts[0].clone();
         amend(h.as_ref(), id, |r| {
             planned_for(r, "gate");
             r["about"] = gate["about"].clone();
@@ -809,34 +886,39 @@ async fn a_closure_that_an_older_tester_left_half_done_is_finished() {
         w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
         let saved = get(h.as_ref(), id).await.unwrap().value;
         assert_eq!(saved["freed"] == true, older, "{saved}");
-        let mut log = example(&p, "req.tester.log.v1", "step.json");
-        log["body"]["id"] = id.into();
-        let log = message(&log);
-        if left == "nothing" {
-            std::fs::remove_dir_all(&dir).unwrap();
-            std::fs::remove_file(root.path().join("index").join(id)).unwrap();
-        } else {
-            std::fs::remove_file(dir.join(crate::store::STATUS_FILE)).unwrap();
+        let wanted = if removed == "report" { &report } else { &step };
+        let log = log_request(&p, id, wanted);
+        assert!(w.request(h.as_ref(), &log).await.is_ok(), "{case}");
+        match removed {
+            "all" => {
+                std::fs::remove_dir_all(&dir).unwrap();
+                std::fs::remove_file(root.path().join("index").join(id)).unwrap();
+            }
+            "status" => std::fs::remove_file(dir.join(crate::store::STATUS_FILE)).unwrap(),
+            "log" => std::fs::remove_file(dir.join(format!("{step}.log"))).unwrap(),
+            _ => std::fs::remove_file(dir.join(&report)).unwrap(),
         }
         // Without the closure the log is missing, and no more than that.
-        assert!(w.request(h.as_ref(), &log).await.is_err());
+        assert!(w.request(h.as_ref(), &log).await.is_err(), "{case}");
         let t = json!({"repo":"demo","issue":12});
         h.doc_create(&closed(&t), t.clone()).await.unwrap();
+        set_mode(dir.parent().unwrap(), mode);
         let gone = json!({"gone":"with-task","task":t});
         for replayed in [false, true] {
             if replayed {
                 w.handle(h.as_ref(), &closure(&p)).await.unwrap();
             }
             let reply = w.request(h.as_ref(), &log).await;
-            if older {
-                assert_eq!(reply.unwrap().value.as_ref(), Some(&gone));
+            // What a closed directory holds is not known before the replay.
+            if older && (replayed || mode == 0o755) {
+                assert_eq!(reply.unwrap().value.as_ref(), Some(&gone), "{case}");
             } else {
-                assert!(reply.is_err(), "{reply:?}");
+                assert!(reply.is_err(), "{case}: {reply:?}");
             }
         }
         let saved = get(h.as_ref(), id).await.unwrap().value;
         assert_eq!(saved["gone"] == true, older, "{saved}");
-        assert!(!dir.exists());
+        assert!(!dir.exists(), "{case}");
     }
 }
 
