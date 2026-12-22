@@ -108,6 +108,7 @@ async fn every_contract_of_the_service() {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        file: None,
     };
     let deploy = Deploy::new(options, signer).unwrap();
     let mut seq = 0;

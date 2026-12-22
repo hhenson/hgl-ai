@@ -95,13 +95,6 @@ async fn a_request_waits_a_day_for_its_proof_and_then_gives_the_unit_back() {
     assert!(p.closed.is_empty());
     assert_eq!(p.asks["ask"].instead_of.as_deref(), Some(MAIN));
     change(&f, SET, |set| set["asks"]["ask"]["since"] = json!(LONG_AGO)).await;
-    // No host runs builder@OLD.
-    change(&f, HOST, |host| {
-        let mut record = host["units"]["builder"].clone();
-        record["installed"] = json!("8".repeat(40));
-        host["units"]["builder"] = record;
-    })
-    .await;
     f.pin(&["builder", "deploy"]).await;
     let p = f.tick().await;
     assert!(p.asks.is_empty());
@@ -115,15 +108,132 @@ async fn a_request_waits_a_day_for_its_proof_and_then_gives_the_unit_back() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_ended_request_does_not_turn_back_a_host_that_it_reached() {
+async fn requests_that_end_together_leave_what_was_wanted_before_them() {
     let (f, running) = memory().await;
     f.seed().await;
     wait_for_old(&f).await;
-    change(&f, SET, |set| set["asks"]["ask"]["since"] = json!(LONG_AGO)).await;
+    for next in ["0", "later"] {
+        change(&f, SET, |set| {
+            set["asks"][next] = json!({"unit":"builder","version":OLD,"since":LONG_AGO});
+            set["asks"]["ask"]["since"] = json!(LONG_AGO);
+        })
+        .await;
+        f.pin(&["builder", "deploy"]).await;
+        let p = f.tick().await;
+        assert!(p.asks.is_empty() && p.closed.len() == 2);
+        assert_eq!(p.wanted["builder"], MAIN);
+        change(&f, SET, |set| {
+            set["closed"] = json!([]);
+            set["wanted"]["builder"] = json!(OLD);
+            set["asks"]["ask"] =
+                json!({"unit":"builder","version":OLD,"instead_of":MAIN,"since":LONG_AGO});
+        })
+        .await;
+    }
+    running.stop().await.unwrap();
+}
+
+// The unit wants OLD, and a request for MAIN has an order.
+async fn order_main(f: &Fleet) -> Plan {
+    f.pin(&["builder", "deploy"]).await;
+    f.tick().await;
+    change(f, SET, |set| set["wanted"]["builder"] = json!(OLD)).await;
+    f.pin(&["deploy"]).await;
+    let reply = ask(f, json!({"unit":"builder","version":MAIN})).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+    let p = f.tick().await;
+    assert_eq!(p.asks["ask"].instead_of.as_deref(), Some(OLD));
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    p
+}
+
+fn refusing(f: &Fleet) -> Fake {
+    let mut local = Fake::new(false);
+    local.remove_manifest = Some(f.opts.manifests.join(MAIN).join("builder/unit.toml"));
+    local
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_cancelled_at_the_host_is_not_ordered_again() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = order_main(&f).await;
+    let manifest = f.opts.manifests.join(MAIN).join("builder/unit.toml");
+    let text = std::fs::read(&manifest).unwrap();
+    f.apply(&p, &refusing(&f)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
     let p = f.tick().await;
     assert!(p.asks.is_empty() && p.flight.is_none());
+    assert_eq!((p.closed[0].id.as_str(), p.closed.len()), ("ask", 1));
     assert_eq!(p.wanted["builder"], OLD);
+    std::fs::write(&manifest, text).unwrap();
+    assert!(f.tick().await.flight.is_none());
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_request_does_not_turn_back_the_host_that_it_moved() {
+    let (mut f, running) = memory().await;
+    f.seed().await;
+    let other = f.report().await;
+    let h = f.hub("deploy");
+    h.doc_create("doc.deploy.host.other", other).await.unwrap();
+    let p = order_main(&f).await;
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
+    assert!(p.asks["ask"].adopted);
+    f.opts.host = "other".into();
+    f.apply(&p, &refusing(&f)).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.closed.len() == 1);
+    assert_eq!(p.wanted["builder"], MAIN);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_signed_order_leaves_its_reason() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    f.tick().await;
+    let signed = request_signed_roll(&f, &key, "builder", BUILD).await;
+    f.pin(&["deploy"]).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().id(), signed.order.id);
+    f.apply(&p, &refusing(&f)).await.unwrap();
+    f.pin(&["builder", "deploy"]).await;
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.flight.is_none());
+    assert_eq!(p.closed[0].id, signed.order.id);
+    assert_eq!(Some(&p.closed[0].reason), p.blocked.as_ref());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_roll_that_ended_well_after_its_wait_is_no_failure() {
+    for forced in [false, true] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let p = if forced {
+            f.pin(&["builder", "deploy"]).await;
+            f.tick().await;
+            override_builder(&f, MAIN).await.unwrap();
+            f.tick().await
+        } else {
+            order_main(&f).await
+        };
+        let id = p.flight.as_ref().unwrap().request.clone().unwrap();
+        // The host took longer than the whole wait.
+        change(&f, SET, |set| set["asks"][&id]["since"] = json!(LONG_AGO)).await;
+        let (p, _) = Plan::load(f.hub("deploy")).await.unwrap();
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.asks.is_empty() && p.closed.is_empty(), "{:?}", p.closed);
+        assert_eq!(p.wanted["builder"], MAIN);
+        running.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -162,6 +272,7 @@ async fn an_order_for_a_replaced_build_ends_with_its_reason() {
 }
 
 fn settings(f: &Fleet, text: &str) {
+    let text = format!("[deploy]\nhost = 'demo'\n{text}");
     std::fs::write(f.dir.path().join("host.toml"), text).unwrap();
 }
 
@@ -198,7 +309,6 @@ async fn a_bad_setting_keeps_the_last_good_ones_and_deploy_status_says_why() {
     for (bad, why) in [
         ("[deploy.requests]\nwait = \"0h\"\nclosed = 9\n", "wait"),
         ("[deploy.requests]\nwait = \"soon\"\n", "wait"),
-        ("[deploy.requests]\nclosed = 1025\n", "at most 1024"),
         ("[deploy.requests]\nclosed = -1\n", "invalid value"),
         ("[deploy.requests]\nwiat = \"1h\"\n", "unknown field"),
         ("[deploy", ""),

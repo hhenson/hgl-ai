@@ -1,5 +1,6 @@
 use super::*;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
+use limits::Limits;
 use nkeys::KeyPair;
 use proof::{Flight, Proof, Replaced, Roll, Unprovided};
 
@@ -16,6 +17,9 @@ pub struct Options {
     pub credential: PathBuf,
     pub signer: Option<PathBuf>,
     pub agent: Option<local::Config>,
+    /// The host file, for the settings that a running process reads again.
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
 }
 
 impl Options {
@@ -27,6 +31,7 @@ impl Options {
                 local.host_file = path.to_owned();
             }
         }
+        options.file = Some(path.to_owned());
         Ok(options)
     }
 
@@ -55,7 +60,6 @@ pub struct Deploy {
     pub schemas: Arc<Schemas>,
     pub options: Options,
     signer: KeyPair,
-    host_file: Option<PathBuf>,
 }
 
 impl Deploy {
@@ -69,15 +73,7 @@ impl Deploy {
             schemas: Arc::new(Schemas::open(options.contracts.clone())?),
             options,
             signer,
-            host_file: None,
         })
-    }
-
-    /// Take the figures of `[deploy.requests]` from this file on each tick.
-    /// Without one the set's own stay in force.
-    pub fn host_file(mut self, path: PathBuf) -> Self {
-        self.host_file = Some(path);
-        self
     }
 
     pub async fn start(
@@ -122,11 +118,33 @@ impl Deploy {
         }
     }
 
+    // The plan, with the limits that now apply to it. Changed ones are saved
+    // before the caller edits the plan: it can still refuse the request, and
+    // the next file can be a bad one.
+    async fn load(&self, h: &dyn Hub) -> Result<(Plan, Revision)> {
+        let (mut p, mut rev) = Plan::load(h).await?;
+        if p.limits.refresh(self.options.file.as_deref()) {
+            rev = p.save(h, rev).await?;
+        }
+        Ok((p, rev))
+    }
+
     async fn reduce(&self, h: &dyn Hub) -> Result<()> {
+        // A full set has no room for new limits until it is pruned.
         let (mut p, rev) = Plan::load(h).await?;
+        let limits = p.limits.refresh(self.options.file.as_deref());
         let before = json!(p);
-        self.proof(h).reduce(&mut p).await?;
-        if json!(p) != before {
+        let pruned = async {
+            // An older service named a pending attempt only in its retries.
+            // The prune follows `runs`, and would drop that name.
+            p.restore_attempts(h, &self.options.repo).await?;
+            self.proof(h).reduce(&mut p).await
+        };
+        if let Err(e) = pruned.await {
+            self.load(h).await?;
+            return Err(e);
+        }
+        if limits || json!(p) != before {
             p.save(h, rev).await?;
         }
         Ok(())
@@ -141,7 +159,7 @@ impl Deploy {
         (mut p, rev): (Plan, Revision),
         roll: Roll,
     ) -> Result<()> {
-        if p.take_request(&m.env.id, utc_stamp(m.env.time), roll)? {
+        if p.take_request(&m.env.id, utc_stamp(m.env.time), stamp(h), roll)? {
             p.save(h, rev).await?;
         }
         Ok(())
@@ -160,7 +178,7 @@ impl Deploy {
             prior: b["prior"].as_str().map(String::from),
             ..Default::default()
         };
-        let (plan, rev) = Plan::load(h).await?;
+        let (plan, rev) = self.load(h).await?;
         if b.get("host").is_some() {
             ensure!(m.env.sender == "deploy", "agent orders require deploy");
             let signed = SignedOrder {
@@ -206,14 +224,26 @@ impl Deploy {
             roll.unit,
             roll.version
         );
+        // Its build would never come, and the other rolls would wait for it.
+        if let Some(s) = &roll.signed {
+            let op = &s.order.operation;
+            let key = host_key(&op.host);
+            let host = match h.doc_get(&key).await? {
+                Some(_) => Some(self.proof(h).host(&key).await?),
+                None => None,
+            };
+            roll.awaits = plan.awaits(op, host.as_ref())?;
+        }
         self.queue(h, m, (plan, rev), roll).await
     }
 
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
+        // The save below stores the limits, once there is room for them.
         let (mut p, rev) = Plan::load(h).await?;
+        let limits = p.limits.refresh(self.options.file.as_deref());
         // The kit gives an event again after a lost acknowledgement, and at
         // its old place after `unskip`. Only `ingest` can tell them apart.
-        let before = (m.place.seq <= p.seq).then(|| json!(p));
+        let before = (!limits && m.place.seq <= p.seq).then(|| json!(p));
         let round = p.next_tick(m);
         p.restore_attempts(h, &self.options.repo).await?;
         p.ingest(m, &self.options.repo);
@@ -232,7 +262,7 @@ impl Deploy {
     }
 
     async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
-        if let Some(path) = &self.host_file {
+        if let Some(path) = &self.options.file {
             p.take_settings(path);
         }
         let proof = self.proof(h);
@@ -268,22 +298,20 @@ impl Deploy {
             if r.completed.as_deref() != Some(f.id()) {
                 return Ok(());
             }
-            if let Some(id) = &f.request
-                && p.asks.get(id).is_some_and(|r| r.signed.is_some())
-            {
-                p.asks.remove(id);
-            }
-            if r.build != op.build {
-                let reason = r.reason.clone();
-                if let Some(id) = f.request.clone() {
-                    let why = reason.as_deref().unwrap_or("the roll failed");
+            let request = f.request.clone();
+            let moved = r.build == op.build;
+            p.flight = None;
+            if !moved {
+                if let Some(id) = request {
+                    let why = r.reason.as_deref().unwrap_or("the roll failed");
                     p.close(&id, why, &stamp(h));
                 }
-                p.blocked = reason;
-                p.flight = None;
+                p.blocked.clone_from(&r.reason);
                 return Ok(());
             }
-            p.flight = None;
+            if let Some(id) = request {
+                p.rolled(&id, &hosts, &stamp(h));
+            }
         }
         p.close_requests(&hosts, h.clock().now());
         p.unprovided.clear();
@@ -334,16 +362,6 @@ impl Deploy {
                 .retry_pending(p, Set::from([op.build.clone()]), true)
                 .await?;
         }
-        // `prune` leaves an unknown input out. Say why where it matters.
-        let target = request.as_ref().filter(|(_, r)| r.unit == "release");
-        if let Some(version) = target
-            .map(|(_, r)| &r.version)
-            .or_else(|| p.wanted.get("release"))
-            .cloned()
-            && let Err(e) = proof.recover_inputs(p, &version).await
-        {
-            p.stalled.insert("release".into(), e.to_string());
-        }
         p.blocked = None;
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
         if let Some(roll) = override_roll {
@@ -390,7 +408,7 @@ impl Deploy {
                     bail!(reason);
                 }
                 if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
-                    let before = p.wanted.get(&r.unit).cloned();
+                    let before = p.wanted_before(&r.unit);
                     if let Some(ask) = p.asks.get_mut(id) {
                         ask.instead_of = before.or(ask.instead_of.take());
                     }
@@ -441,15 +459,7 @@ impl Deploy {
                 .map(|(name, entry)| (name.clone(), entry.version.clone()))
                 .collect(),
         };
-        // Stay above every host's journal, also in a restored set.
-        let orders = hosts
-            .values()
-            .flat_map(|h| h.units.values())
-            .map(|r| r.journal.newest())
-            .max()
-            .unwrap_or_default()
-            .max(p.orders)
-            + 1;
+        let orders = prune::next_order(p, &hosts)?;
         // Finish a partially rolled unit before considering its successors.
         let mut jobs = Vec::new();
         for (unit, version) in targets {
@@ -916,18 +926,30 @@ impl Unit for Deploy {
             )];
         };
         let mut checks = vec![];
-        let mut sizes = vec![("set".to_owned(), prune::size(&plan).ok())];
+        let mut documents = vec![("set".to_owned(), prune::size(&plan), plan.limits.clone())];
         for host in plan.health.active.keys() {
-            let doc = ctx.hub.doc_get(&host_key(host)).await.ok().flatten();
-            sizes.push((host.clone(), doc.and_then(|d| prune::size(d.value).ok())));
+            if let Some(d) = ctx.hub.doc_get(&host_key(host)).await.ok().flatten() {
+                let limits = serde_json::from_value(d.value["limits"].clone()).unwrap_or_default();
+                documents.push((host.clone(), prune::size(d.value), limits));
+            }
         }
-        for (name, bytes) in sizes {
-            if let Some(bytes) = bytes.filter(|n| *n > prune::WARN_BYTES) {
+        for (name, bytes, limits) in documents {
+            checks.push(match &limits.refused {
+                None => Check::ok(format!("{name}-limits"), limits.to_string()),
+                Some(why) => Check::warn(
+                    format!("{name}-limits"),
+                    format!("{why}. Still in force: {}", limits.values),
+                    "correct [deploy.limits] in the host file, no restart is needed",
+                ),
+            });
+            let warn = Limits::bytes(limits.warn);
+            if let Some(bytes) = bytes.ok().filter(|n| *n > warn) {
                 checks.push(Check::warn(
                     format!("{name}-size"),
                     format!(
-                        "{bytes} bytes, the hub refuses more than twice {}",
-                        prune::WARN_BYTES
+                        "{bytes} bytes, above limit warn {} ({warn} bytes), the hub refuses more than {}",
+                        limits.warn,
+                        hgl_ai_kit::hub::nats::MAX_DOC_BYTES
                     ),
                     "repair unreadable host reports or delete those of retired hosts, then see Limits in units/deploy/README.md",
                 ));
@@ -995,11 +1017,8 @@ impl Unit for Deploy {
                 .transpose()?
                 .unwrap_or_default();
             let h = ctx.hub.as_ref();
-            let (mut p, rev) = Plan::load(h).await?;
+            let (mut p, rev) = self.load(h).await?;
             let proof = self.proof(h);
-            if unit == "release" {
-                proof.recover_inputs(&mut p, version).await?;
-            }
             let landed = p
                 .landed
                 .get(unit)
@@ -1041,6 +1060,15 @@ impl Unit for Deploy {
                 "contract order".to_string(),
                 "pin and previous failure checks".into(),
             ];
+            if unit == "release" {
+                // The packages can be newer than the last tick.
+                let mut packages = Set::new();
+                for platform in &targets {
+                    let (id, _) = p.artifact(unit, version, platform, builds.get(platform))?;
+                    packages.insert(id.to_owned());
+                }
+                proof.find_origins(&mut p, &packages).await;
+            }
             for platform in &targets {
                 let (id, a) = p.artifact(unit, version, platform, builds.get(platform))?;
                 proof

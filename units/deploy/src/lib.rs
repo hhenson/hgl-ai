@@ -1,11 +1,12 @@
 //! Deploy service and host agent. The set revision selects at most one order
 //! for the fleet. The host revision fences every local state transition.
 pub mod agent;
-mod limits;
+pub mod limits;
 pub mod local;
 mod proof;
 pub mod proto;
 mod prune;
+mod requests;
 mod restart;
 pub mod round;
 mod service;
@@ -14,9 +15,9 @@ pub mod upgrade;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, Message, Reply, Revision, clock::utc_stamp};
-pub use limits::Requests;
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
+pub use requests::Requests;
 pub use round::serve;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -143,6 +144,9 @@ pub struct Host {
     pub services: Set<String>,
     #[serde(default)]
     pub restarts: Map<u64, restart::Restart>,
+    // As the agent read them. The set has those of the service.
+    #[serde(default)]
+    pub limits: limits::InForce,
 }
 
 #[derive(Default, Serialize, Deserialize)]
