@@ -314,8 +314,10 @@ impl<'a> Repo<'a> {
         self.forge.path(&format!("repos/{owner}/{}.git", self.name))
     }
 
+    /// Longer than the address of a socket may be, wherever the tests run.
     fn state(&self) -> PathBuf {
-        self.forge.path(&format!("state-{}", self.name))
+        self.forge
+            .path(&format!("state-{}-{}", self.name, "x".repeat(108)))
     }
 
     fn git(&self, who: &str) -> Command {
@@ -381,10 +383,15 @@ impl<'a> Repo<'a> {
         );
         ok(Command::new("sh").args(["-c", &format!("{run} --push 1 init {id}")]));
         let hooks = self.bare("owner").join("hooks");
+        // A refusal passes no barrier. Say so to a test that waits at one.
+        let fail = format!(
+            "fail() {{ for b in before held late; do [ ! -p {s}/$b ] || echo refused > {s}/$b.at; done; exit 1; }}",
+            s = state.display()
+        );
         write(
             &hooks.join("pre-receive.d/receiver"),
             &format!(
-                "#!/bin/sh\nin=$(cat)\nprintf '%s\\n' \"$in\" | {run} --push $PPID pre-receive || exit 1\n\
+                "#!/bin/sh\n{fail}\nin=$(cat)\nprintf '%s\\n' \"$in\" | {run} --push $PPID pre-receive || fail\n\
                  case \"$in\" in *{MAIN}*) [ -p {s}/late ] && {{ echo > {s}/late.at; read x < {s}/late; }};; esac\nexit 0\n",
                 s = state.display()
             ),
@@ -393,10 +400,10 @@ impl<'a> Repo<'a> {
         write(
             &hooks.join("reference-transaction"),
             &format!(
-                "#!/bin/sh\nin=$(cat)\n\
+                "#!/bin/sh\n{fail}\nin=$(cat)\n\
                  stop() {{ [ -p {s}/$1 ] || return 0; echo $PPID > {s}/$1.at; read x < {s}/$1; }}\n\
                  case \"$1 $in\" in prepared*{MAIN}*) stop before;; esac\n\
-                 printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals || exit 1\n\
+                 printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals || fail\n\
                  case \"$1 $in\" in prepared*{MAIN}*) stop held;; esac\n\
                  [ $1 != committed ] || printf '%s\\n' \"$in\" >> {s}/committed\n\
                  exit 0\n",
@@ -509,6 +516,7 @@ impl<'a> Repo<'a> {
             .unwrap()
             .read_to_string(&mut text)
             .unwrap();
+        assert_ne!(text.trim(), "refused", "{}", self.refusals());
         text.trim().parse().unwrap_or_default()
     }
 
