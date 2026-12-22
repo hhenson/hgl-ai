@@ -817,7 +817,9 @@ impl Dispatch {
                 let keep = |r: &mut crate::refusal::Refusals| {
                     let status = matches!(a.what, crate::lander::What::Status(_));
                     let request = a.request.as_ref().filter(|_| status);
-                    request.is_some_and(|id| r.asked(id, a.seq)) || r.dropped(a, None)
+                    request.is_some_and(|id| r.asked(id, a.seq))
+                        || r.dropped(a, None)
+                        || r.report(a, None)
                 };
                 Some((
                     crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
@@ -867,12 +869,12 @@ impl Dispatch {
             // Release the landed task's reservations first so waiting
             // candidates see the newly available account on this event.
             if let Some(task) = &task {
-                let result = self.fold(hub, m, fact, task.clone(), None).await?;
+                let result = Box::pin(self.fold(hub, m, fact, task.clone(), None)).await?;
                 if !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
                 if landed {
-                    self.route(hub, task, m.place.seq).await?;
+                    Box::pin(self.route(hub, task, m.place.seq)).await?;
                 }
             }
             let closing = task.filter(|_| landed);
@@ -880,7 +882,7 @@ impl Dispatch {
                 if (closing.is_some() || repo.as_ref().is_none_or(|r| r == &input.task.repo))
                     && closing.as_ref() != Some(&input.task)
                 {
-                    self.route(hub, &input.task, m.place.seq).await?;
+                    Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
                 }
             }
             return Ok(Handled::Done);
@@ -898,17 +900,17 @@ impl Dispatch {
         };
         let bound = matches!(fact, Fact::Bound(..));
         let can_end = matches!(fact, Fact::Closed(..) | Fact::Pull(_));
-        let result = self.fold(hub, m, fact, task.clone(), initial).await?;
+        let result = Box::pin(self.fold(hub, m, fact, task.clone(), initial)).await?;
         if bound || !matches!(result, Handled::Done) {
             return Ok(result);
         }
-        self.route(hub, &task, m.place.seq).await?;
+        Box::pin(self.route(hub, &task, m.place.seq)).await?;
         // An end without a landing frees the same accounts as one with it.
         if can_end {
             let (j, _) = Journal::load(hub, &task, None, self.tuning.get().history_reads).await?;
             if j.row.closing.ended_at(m.place.seq) {
                 for input in self.review_inputs(hub).await? {
-                    self.route(hub, &input.task, m.place.seq).await?;
+                    Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
                 }
             }
         }
@@ -1104,6 +1106,7 @@ impl Dispatch {
                 }
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
+                row.refusals.report(&a, now.as_ref());
                 row.routing.answered(a, now.as_ref());
                 false
             }
@@ -1339,7 +1342,9 @@ impl Unit for Dispatch {
             Ok(f) => f,
             Err(e) => return Handled::Refused(e.to_string()),
         };
-        match self.handle_fact(ctx.hub.as_ref(), m, fact).await {
+        // Boxed, as each large step below it: a debug build must fit in the
+        // stack of a test's thread.
+        match Box::pin(self.handle_fact(ctx.hub.as_ref(), m, fact)).await {
             Ok(outcome) => outcome,
             Err(e) => Handled::Stuck(e.to_string()),
         }
