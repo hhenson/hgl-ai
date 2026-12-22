@@ -32,8 +32,9 @@ paths. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 or `2m`. A running builder reads the table again, so a change needs no
 restart. A bad table is refused as a whole and the last good one stays in
 force, also over a restart. `builder waits [--host HOST]` prints what is
-in force on a builder (`doc.builder.waits.<host>`) and why its table was
-refused.
+in force on a builder (`doc.builder.waits.<host>`), the `owner` epoch of
+the start that wrote it, and why its table was refused. A refusal names
+the key and never its value.
 
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -62,11 +63,27 @@ and its removal. The proxy stages requested inputs in remote scratch.
 A checkout stays with its build until every remote command that may write
 there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every `waits.kept_retry` and at its next start.
-A restart applies the same rule to the records of the former builder. On
-macOS a step cannot be found once its cap has died. Its checkout is then
-refused, and the error names the record. A restart of the host clears it.
-Otherwise make sure that the step is gone, remove the record's `.json` file
-and restart the builder.
+Not looked for after a normal end: a process that left its command's
+session (#3209).
+A restart applies the same rule to the records of the former builder. It
+stops each cap that still runs and, on Linux, all that it finds of the
+command. A checkout is free again once cap has reported its result
+(`records/<nonce>.out`). On macOS cap does this only after it has seen that
+nothing is left. On Linux the kernel must also show that the slice of that
+builder start (`app-hgl_ai_builder_<records>_<start>.slice`, or inside the slice that the
+builder itself is in, `HGL_AI_SLICE`) is empty: cap
+puts its scope there, and so does each cap that the command starts. A cap
+that was killed, or on Linux one that ran without a systemd scope, gives no
+proof. Not seen: a process that the user's service manager started for the
+command outside that slice. Without proof tree is not asked to make, copy
+or remove a checkout where the command may write, nor to make a new one if
+the command may write outside the listed checkouts. The error names the
+record. A restart of the host clears it, and no process gets a signal for
+it. A record that does not say in which start of the host it ran (from an
+older builder, or unreadable) counts from the builder start that first
+finds it (`records/<nonce>.boot`): restart the builder, then the host.
+Otherwise make sure that the command is gone, remove the record's `.json`
+file and restart the builder.
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
 For local step admission set `resources.concurrency`, the builds at a time.
@@ -171,23 +188,30 @@ default empty). Match the peer's actual settings. The local row comes
 from the executor. Drain is a queue fallback. Retired and handing-over
 builders take no new work.
 
-A running builder whose executor is available writes
-`doc.builder.alive.<host>` every `waits.alive_every`, with how long it
-holds (`waits.alive_for`). After that, by the hub's time of the write, its
-peers take it as away and give it no work. An artifact claim that it has not submitted moves to a live
-builder that can serve it. A submitted one stays. With no live builder
-for it, a request or a landed artifact ends as not run with the builder
-and the reason. So does a release whose inputs only that builder has.
-`again` places it anew, and a builder that comes back does not run it by
-itself. This has no `no-builder` cause, which says that the platform has
-no builder at all. The landed task's place stays until the retry has a
-result or the builder that was away is retired. A read or retry of work on
-a builder that is away is refused with the reason. The kit keeps the
-first destination of a request, so one passed on just before its builder
-goes down gets no answer: ask again under a new envelope id. Update all
-builders together, as one from before this rule gives no sign of life.
+While it takes requests, a builder writes `doc.builder.alive.<host>` every
+`waits.alive_every`, and at once when its waits or its remote executor
+change. Before it stops taking requests it withdraws the sign, so its peers take it
+as away at once. The sign says how long it holds (`waits.alive_for`) and whether the
+builder can run a build now (`runs`). Its age is by the hub's times alone: a
+reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
+the sign is too old, or while it does not run builds, the peers take the
+builder as away and give it no work. An artifact claim that it has not
+submitted moves to a live builder that can serve it. A submitted one stays.
+With no live builder for it, a request or a landed artifact ends as not run
+with the builders and the reason. Any builder finishes such a result if the
+one that wrote it stops. A release whose inputs only a builder that is away
+has ends the same way. `again` places it anew, and a builder that comes
+back does not run it by itself. This has no `no-builder` cause, which says
+that no builder could run it, whether up or away. The landed task's place
+stays until the retry has a result or no builder that could run it is left:
+each is retired or no longer in the host file. A read or retry of work on a
+builder whose sign is too old is refused with the reason. One without its
+executor still gives its logs and artifacts. The kit keeps the first
+destination of a request, so one passed on just before its builder goes down
+gets no answer: ask again under a new envelope id. Update all builders
+together, as one from before this rule gives no sign of life.
 
-Keep each service root outside checkouts. On every per-host instance
+Keep each service root outside checkouts, and checkouts outside it. On every per-host instance
 install each unit's landed recipe as `<root>/placement/<unit>`.
 Run `recipe activate UNIT --host HOST` on behalf of each instance to
 refresh that copy and keep a snapshot under `<root>/placement/<sha>/`.

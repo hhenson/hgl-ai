@@ -624,6 +624,14 @@ pub trait Executor: Send + Sync {
     fn settle(&self, _dir: Option<&str>) -> Result<(), HostError> {
         Ok(())
     }
+    /// The same for every command that may write outside each of the directories `others`.
+    fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// Whether some command is not proven gone, before another try to end it.
+    fn unsettled(&self) -> bool {
+        false
+    }
     /// Bind the lane's hub lease `(locks, generation)` to this executor before its takeover
     /// (BUILD-19: `owner/<locks>.<generation>` on a remote). No-op for executors that do
     /// not use remote owner markers.

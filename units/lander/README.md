@@ -1,0 +1,169 @@
+# Lander
+
+Port in progress for #2410. The executable supports read-only `pending [REPO]`
+and the operator client for `override`. There is no runnable landing service yet.
+
+`override` alone lists the ways. Use `override merge REPO#PR HEAD` or
+`override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
+from `pending`. The kit also supports `skip ID` and `unskip ID`. Each request
+takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
+whole body with `override --request FILE`. If the outcome is unknown, repeat
+the same request with `--id ID` using the override ID in the diagnostic.
+The service checks authority and applies the request. The JetStream test
+plays that peer for a drop.
+
+Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
+
+- `crates/gh/src/land/queue.rs` supplies the fold, order and age of pending asks.
+  The private dispatch document holds REQ order, the task binding, any
+  active drop and the saved attempt under one kit lease (#2480). Only
+  fenced writes advance that state. Each accepted ID retains its fixed
+  envelope and body across settlement. A retry after acknowledgment can
+  have a new REQ place and still cannot renew or recreate the ask.
+  Each save publishes the sorted queue without private state. A new
+  holder replaces the public revision before serving, fencing delayed
+  writes. Restart and request replay repair interrupted publication.
+- `crates/hgl-ai/src/cmd/land.rs` supplies the pending command. It reads
+  the public documents, uses one clock reading for age and sorts by intake
+  time, repository and PR. The JetStream test plays a coordinator request,
+  redelivers it across lease takeover, and runs the command as the operator
+  before and after withdrawal. The test injects intake time pending #2915.
+- `crates/proto/src/review_{facts,policy,judge}.rs` supply the judgement and dated
+  fixtures. Check the rules document against its retained hub revision.
+  Check repository freezes from that same revision on each gate pass.
+  An optional end releases the freeze when the hub clock reaches it.
+  A later freeze leaves recovery of an already pushed merge intact.
+  The TOML policy reader runs in tests only.
+- `build.rs` and `schema.rs` copy the rules unit's contract reader. The binary
+  includes schemas from this tree and resolves their references without a checkout.
+- `redact.rs` uses the subset of the proto diagnostics already copied by the rules unit.
+- `crates/forge/src/forge/{git,forgejo/land}.rs` supply the isolated Git workspace,
+  merge and mirror staging. The mark takes the epoch pattern from
+  `crates/release/src/release_back/git.rs`. Recovery fences before reading primary.
+- `crates/gh/src/gate/policy/neon.rs` supplies per-original receipt facts.
+  Read task labels as in `units/coordinator/src/class.rs`. Git must prove
+  writer roots and review delta bases are on the staged main's history.
+  Each completed write-capable turn contributes its seat and any model
+  family even when the head stays put (#2658). Match starts with unique
+  ends and verify named predecessors separately from the Git chain.
+  Carried authors count even after their base reaches main. Exclude writers' own
+  signoffs and writer-family reviews before reading delta bases. This
+  applies to every policy stage. A missing review due to a writer-family
+  receipt carries the writer list for `evt.lander.status.v1` in `review.wrote`.
+  A checkout answer keeps its first EVT place across new event IDs.
+  For sign-offs and unverified findings with no trusted checkout, an exact
+  copy of the fixed envelope (apart from its ID) and body keeps the first
+  place too. Revocation excludes that original before Git checks. A missing
+  stage or sign-off reports the excluded sender and place.
+  For a review of this head against an earlier main, prove disjointness
+  separately for every distinct reviewed main. As in v2, the repository's
+  `global_paths` extend `.github/`, `Cargo.toml` and `Cargo.lock`.
+  The landing file has no separate fleet override. The staged tree still
+  needs a gate pass against current main.
+  Conflicting answers block dispatch. Findings on the target from an
+  unrevoked bridge still set the cutoff when a review cannot earn credit.
+  The hub authenticates the bridge. Match the envelope role and seat parts,
+  never an inferred worker name or a key from a message. No v2 key can
+  establish `Proof::Key`. The bridge owns the checkout stamp.
+- `crates/gh/src/tier.rs` supplies label precedence and prefix matching. Pair
+  the task-bound comparison with a non-draft read for the same visit to the
+  head. A return requires a newer push (#2791). Only original reviews,
+  signoffs, builds and verdicts after that push count. A new gate can
+  restate verified work with its own build and run IDs. Check the union of paths
+  from merge base to head and from current main to the verified staged tree.
+  Both names of a rename count for scope, tier and signoff. Scope matching
+  follows `units/forge/src/adaptor/ready.rs`. Reopen the landing file on every
+  check. The owner supplies
+  `tier3_paths` explicitly, including an empty list. No small-fix discount.
+  The Git mark fences delayed pushes across repository lease changes.
+- `crates/gh/src/land/service/record.rs` and `crates/gh/src/landing.rs` supply
+  record validation, revision checks and the outstanding push obligation.
+  Dispatch checks the same evidence before and after the fenced save.
+  After object transfer, recheck owner thread revisions and keys, retained
+  rules, every work revision and the landing file. Then refresh the lease,
+  read the EVT tail, and read every one of those revisions once more.
+  The last EVT read is the fixture's evidence snapshot: a replacement
+  or freeze written before it, or while it runs, rejects acceptance even
+  without its event. The freeze time, the landing file and then the lease
+  deadline are checked, with no further await, before submission.
+  Recovery and retry first require the saved primary identity.
+  Recovery publishes the original review and task (#2607) with v2's
+  merge event ID before settling the queue. A conflicting event blocks
+  settlement.
+- `crates/gh/src/builds.rs` supplies the gate target and dispatch pass.
+  Pair each statement with its original using the work and artifact checks
+  from `units/deploy/src/proof.rs`. Read both build event versions.
+- For v2's `blocking_threads` check in `crates/gh/src/gate.rs`, Forge
+  publishes the count on reviews and thread snapshots. Dispatch requires
+  the latest original at this PR and head to report zero. A PR read's
+  unresolved total cannot establish that the blocking count is zero.
+- The architect bar requires an eligible signoff at this head in addition
+  to the clean review. As in `crates/gh/src/gate/owner_questions.rs`,
+  check current labels and read `doc.owner.thread.*` on each dispatch
+  check. The label default is `needs-owner`. An empty replacement leaves
+  the thread check in force.
+
+## JetStream integration
+
+The integration tier runs isolated NATS servers and bare Git repositories.
+Played peers publish the request, gate events, work documents and rules.
+After a push, the test moves the source branch, replaces the lease holder
+and Git workspace twice, changes the policy and checks for one landed
+event with the saved judgement.
+A second case publishes a late risk change after the fenced save and checks
+that neither Git ref moves. The fixture checkpoints ten events with their
+original places under a private lander lease before deleting them from EVT.
+After takeover, a gap or stale prefix blocks retry. Reloading the checkpoint
+keeps the higher tier in force even though the surviving snapshot omits it.
+Another case opens an owner question after the fenced save and checks
+both refs before the next holder reconciles the missed push.
+
+## Limits before live use
+
+- Both rules-based and override landings stay closed in production pending
+  protected Forgejo proof under #2962. Dispatch refuses an unsupported
+  endpoint before saving an attempt. A normal Git push can omit an unchanged
+  PR ref. The forge must verify the author's current head in the same
+  transaction that moves main and the mark, or serialize all three.
+  The bare Git fixture supplies one PR's source binding and the visit
+  that earned its evidence. The receiver checks source, pull ref and
+  visit together with both updates using `git update-ref --stdin`. A stale
+  pull ref cannot conceal a source move or deletion. Returning to the
+  original SHA still changes the visit. The fixture supplies these changes
+  explicitly. Live tracking, cross-repository enforcement and any shared
+  binding or visit contract with #2392 remain open. Hub reads and the Git
+  transaction remain separate, so a write after the evidence snapshot can
+  still precede the commit. Live use requires the receiver to serialize
+  invalidations of work, original producers, rules and freezes, owner
+  thread membership and revisions, protected settings and EVT coverage
+  with the conditional main and mark commit (#2962). It must also supply a
+  primary identity that survives reconnect and restart and that a copy
+  cannot inherit. The fixture assigns one to each disposable repository.
+- Accepted IDs accumulate in the repository document. Bound its size
+  before live use without invalidating old request IDs.
+- A forge v1 review with `owner = true` identifies the reviewer. It cannot
+  show whether the approval was dismissed, superseded or deleted. Until
+  #2960 and the forge publisher (#2392) supply the current decision on this
+  PR and head, refuse `bar = "owner"` and the exception for a new omission
+  even when the builder reports `no-builder`.
+- Dispatch tests use one unit, explicit verdicts and a required review.
+  All platform omissions are refused pending checks of protected settings,
+  recipes on main and the staged merge, the release list and builder capability.
+  Simulated peers supply recipe revisions, work selection and revocations
+  pending the protected file change (#2645). Service intake, land check,
+  status publication, the remaining prerequisites, server overrides and
+  end-to-end landing and recovery on Forgejo and JetStream are outstanding.
+- Paths outside configured prefixes currently contribute tier 2 (#2924).
+  Recorded origins, new sensitive files and `tier3_new_exceptions` still need
+  the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.
+- The reader retains `risk-high` independently on the bound task and PR.
+  Owner questions cover these same two subjects. A qualified question
+  with the same repository name and number blocks even if the namespace
+  differs. Full identities, closing issues and owner removal need forge
+  evidence (#2392, #2930).
+- Tests supply task scope and the current EVT position. The lander has
+  stream info rights. Until the kit exposes bounded reads (#2649), the
+  test administrator supplies the tail. Dispatch requires every place
+  from 1 through that position after the Git recheck. EVT retains 14 days.
+  Live use needs authoritative scope, bounded durable evidence and proof
+  of catch-up under the lease. The ten-event checkpoint is test-only.

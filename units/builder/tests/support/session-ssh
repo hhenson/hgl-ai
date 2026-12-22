@@ -26,6 +26,7 @@ fi
 case $* in
   *'hgl-ai-boot '*) exit 0 ;;
   *' kill-record '*)
+    echo kill >> "$state/kills"
     # The nonces whose kill fails, or hangs, one a line; `all` for each.
     if [ -e "$state/kill-fails" ]; then
       while read -r nonce; do
@@ -33,6 +34,14 @@ case $* in
       done < "$state/kill-fails"
     fi
     if [ -e "$state/kill-hangs" ]; then read -r _ < "$state/never"; fi ;;
+esac
+case $* in
+  *ccache*)
+    echo cleanup >> "$state/cleanups"
+    if [ -e "$state/cleanup-hangs" ]; then
+      echo cleanup $$ > "$state/started"
+      read -r _ < "$state/cleanup-hangs"
+    fi ;;
 esac
 # A login shell runs its last command in its own process.
 case $* in *"__remote-helper session"*) set -- "exec $*" ;; esac

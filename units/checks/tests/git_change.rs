@@ -117,6 +117,415 @@ fn the_change_that_adds_the_checks_unit_is_exempt() {
     assert_output(change(&repo, &["--base", "main"]), 0, &["change: pass"]);
 }
 
+/// Three pull requests of one area each, merged on `change` as one batch.
+fn batch() -> Fixture {
+    let repo = repo();
+    repo.pull_request(11, "main", &[("contracts/README.md", "b\n")]);
+    repo.pull_request(12, "main", &[("kit/src/lib.rs", "b\n")]);
+    repo.pull_request(13, "main", &[("units/tree/src/lib.rs", "b\n")]);
+    for pr in [11, 12, 13] {
+        repo.merge_member(pr);
+    }
+    repo
+}
+
+#[test]
+fn a_batch_may_cross_areas_where_each_member_keeps_one() {
+    let repo = batch();
+    let (stdout, _) = assert_output(
+        repo.check("change", &["--base", "main", "--json"]),
+        0,
+        &["\"findings\":[]"],
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        value["areas"],
+        serde_json::json!(["contracts", "kit", "units/tree"])
+    );
+    // The batch tool's subject states no head.
+    repo.git(&["commit", "-q", "--amend", "-m", "Batch 7: merge #13"]);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        0,
+        &["change: pass"],
+    );
+}
+
+/// A gate build checks out the base, which may have moved, and merges the batch onto it.
+#[test]
+fn a_batch_is_read_through_the_merge_that_a_gate_build_makes() {
+    let repo = batch();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("README.md", "moved\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "--detach", "main"]);
+    repo.git(&["merge", "-q", "-m", "Build merge of a onto b", "change"]);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        0,
+        &["change: pass"],
+    );
+    // An edit in that merge is in no member.
+    repo.write("units/cap/src/lib.rs", "b\n");
+    repo.stage();
+    repo.git(&["commit", "-q", "--amend", "--no-edit"]);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["one-area", "is no batch", "the merge of the batch has tree"],
+    );
+}
+
+/// A member that is stacked on another is judged by what it adds to it.
+#[test]
+fn a_member_stacked_on_another_is_judged_by_its_own_change() {
+    let repo = repo();
+    repo.pull_request(11, "main", &[("contracts/README.md", "b\n")]);
+    repo.pull_request(12, "pr-11", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        0,
+        &["change: pass"],
+    );
+    // Without the first, the second brings both areas.
+    let repo = self::repo();
+    repo.pull_request(11, "main", &[("contracts/README.md", "b\n")]);
+    repo.pull_request(12, "pr-11", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.merge_member(12);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["member #12"],
+    );
+}
+
+#[test]
+fn a_member_that_alone_crosses_areas_is_refused_by_its_number() {
+    let repo = repo();
+    repo.pull_request(11, "main", &[("contracts/README.md", "b\n")]);
+    let head = repo.pull_request(
+        12,
+        "main",
+        &[("kit/src/lib.rs", "b\n"), ("units/cap/src/lib.rs", "b\n")],
+    );
+    repo.merge_member(11);
+    repo.merge_member(12);
+    let named = format!("batch member #12 at {head} alone touches kit units/cap");
+    let (stdout, stderr) = assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["units/cap/src/lib.rs", "one-area", &named],
+    );
+    assert!(!format!("{stdout}{stderr}").contains("#11"), "{stdout}");
+}
+
+#[test]
+fn a_change_is_no_batch_without_members_that_add_up_to_it() {
+    let refused = |repo: &Fixture, why: &str| {
+        assert_output(
+            repo.check("change", &["--base", "main"]),
+            3,
+            &["one-area", why],
+        );
+    };
+    // The subject alone, on an ordinary commit.
+    let repo = repo();
+    repo.write("kit/src/lib.rs", "b\n");
+    repo.write("units/tree/src/lib.rs", "b\n");
+    repo.stage();
+    repo.git(&["commit", "-qm", "Batch: merge #11"]);
+    refused(&repo, "names #11 and merges no head");
+    // Merges that do not name a member.
+    let repo = self::repo();
+    repo.pull_request(11, "main", &[("kit/src/lib.rs", "b\n")]);
+    repo.pull_request(12, "main", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.git(&["merge", "-q", "--no-ff", "-m", "Merge one", "pr-11"]);
+    repo.git(&["merge", "-q", "--no-ff", "-m", "Merge two", "pr-12"]);
+    refused(&repo, "this one touches kit units/tree");
+    // A commit of the change's own below a member.
+    let repo = self::repo();
+    repo.pull_request(11, "main", &[("kit/src/lib.rs", "b\n")]);
+    repo.write("units/tree/src/lib.rs", "b\n");
+    repo.commit();
+    repo.merge_member(11);
+    refused(&repo, "is not the merge of a member");
+    // A head that is not the one it merges.
+    let repo = batch();
+    let subject = format!("Batch: merge #13 at {}", repo.rev("pr-12"));
+    repo.git(&["commit", "-q", "--amend", "-m", &subject]);
+    refused(&repo, "names another head of #13");
+    // An edit in a member's merge, in an area that some member touches.
+    let repo = batch();
+    repo.write("kit/src/more.rs", "b\n");
+    repo.stage();
+    repo.git(&["commit", "-q", "--amend", "--no-edit"]);
+    refused(&repo, "the merge of member #13 has tree");
+    // An edit that is in no commit.
+    let repo = batch();
+    repo.write("kit/src/lib.rs", "c\n");
+    refused(&repo, "the checkout changes kit/src/lib.rs");
+}
+
+/// No batch lands with a resolved conflict, also where the whole keeps one area.
+#[test]
+fn a_member_that_does_not_merge_cleanly_is_refused() {
+    let refused = |repo: &Fixture| {
+        assert_output(
+            repo.check("change", &["--base", "main"]),
+            3,
+            &["one-area", "member #12 does not merge cleanly; rebase it"],
+        );
+    };
+    // One text, and a file where the other has a directory.
+    for (one, two) in [("kit/src/lib.rs", "kit/src/lib.rs"), ("kit/x", "kit/x/y")] {
+        let repo = repo();
+        repo.pull_request(11, "main", &[(one, "b\n")]);
+        repo.pull_request(12, "main", &[(two, "c\n")]);
+        repo.merge_member(11);
+        repo.git(&["merge", "-q", "-s", "ours", "--no-commit", "pr-12"]);
+        repo.git(&["commit", "-qm", "Batch: merge #12"]);
+        refused(&repo);
+    }
+    // Clean in the batch, where an earlier member takes back what main changed, and not
+    // alone on the base.
+    let repo = repo();
+    repo.pull_request(12, "main", &[("kit/src/lib.rs", "b\n")]);
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("kit/src/lib.rs", "main\n");
+    repo.commit();
+    repo.pull_request(11, "main", &[("kit/src/lib.rs", "a\n")]);
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    refused(&repo);
+}
+
+/// Each member keeps the rule even where the change as a whole does: another member may
+/// revert what it brought, or the whole may be exempt.
+#[test]
+fn a_member_that_crosses_areas_is_refused_where_the_whole_passes() {
+    let repo = repo();
+    let both = [("kit/src/lib.rs", "b\n"), ("units/tree/src/lib.rs", "b\n")];
+    repo.pull_request(11, "main", &both);
+    repo.pull_request(12, "pr-11", &[("kit/src/lib.rs", "a\n")]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["member #11", "alone touches kit units/tree"],
+    );
+    let repo = self::repo();
+    repo.pull_request(11, "main", &[("units/checks/Cargo.toml", "b\n")]);
+    repo.pull_request(12, "main", &both);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["member #12", "alone touches kit units/tree"],
+    );
+}
+
+/// A claim to be a batch that its commits do not prove is refused where the whole keeps one
+/// area too: that may be a member's change that another reverts.
+#[test]
+fn an_unproved_batch_is_refused_where_the_whole_passes() {
+    let batch = || {
+        let repo = repo();
+        let both = [("kit/src/lib.rs", "b\n"), ("units/tree/src/lib.rs", "b\n")];
+        repo.pull_request(11, "main", &both);
+        repo.pull_request(12, "pr-11", &[("kit/src/lib.rs", "a\n")]);
+        repo.merge_member(11);
+        repo.merge_member(12);
+        repo
+    };
+    let refused = |repo: &Fixture, why: &str| {
+        assert_output(
+            repo.check("change", &["--base", "main"]),
+            3,
+            &["one-area", "touches units/tree and is no batch", why],
+        );
+    };
+    // A head that the subject gives in part.
+    let repo = batch();
+    let subject = format!("Batch: merge #12 at {}", &repo.rev("pr-12")[..12]);
+    repo.git(&["commit", "-q", "--amend", "-m", &subject]);
+    refused(&repo, "names another head of #12");
+    // A commit of the change's own, over the members.
+    let repo = batch();
+    repo.write("units/tree/src/lib.rs", "c\n");
+    repo.commit();
+    refused(&repo, "is not the merge of a member");
+    // Members that change nothing together.
+    let repo = self::repo();
+    repo.pull_request(11, "main", &[("kit/src/lib.rs", "b\n")]);
+    repo.pull_request(12, "pr-11", &[("kit/src/lib.rs", "a\n")]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    repo.git(&["commit", "-q", "--amend", "-m", "Batch: merge #12 at 0"]);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["one-area", "is no batch"],
+    );
+}
+
+/// Two members that share a commit which has not landed each bring it: the one merged first
+/// does not take it out of the other's diff.
+#[test]
+fn a_commit_that_two_members_share_is_in_each_ones_change() {
+    let repo = repo();
+    repo.pull_request(1, "main", &[("kit/src/lib.rs", "b\n")]);
+    repo.pull_request(11, "pr-1", &[("kit/src/more.rs", "b\n")]);
+    repo.pull_request(12, "pr-1", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    let (stdout, stderr) = assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["member #12", "alone touches kit units/tree"],
+    );
+    assert!(!format!("{stdout}{stderr}").contains("#11"), "{stdout}");
+}
+
+/// A stacked member that merged a newer main does not bring main's changes.
+#[test]
+fn a_stacked_member_that_merged_main_is_judged_by_its_own_change() {
+    let repo = repo();
+    repo.pull_request(11, "main", &[("contracts/README.md", "b\n")]);
+    repo.pull_request(12, "pr-11", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("kit/src/lib.rs", "main\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "pr-12"]);
+    repo.git(&["merge", "-q", "-m", "Merge main", "main"]);
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        0,
+        &["change: pass"],
+    );
+}
+
+/// Main moved one of a member's two files to another unit: git merges both edits, and the
+/// member then changes two units.
+#[test]
+fn a_member_is_judged_where_its_files_are_on_the_base() {
+    let text = |name: &str, end: &str| {
+        let lines: String = (0..20).map(|n| format!("{name} {n}\n")).collect();
+        format!("{lines}{end}")
+    };
+    let repo = repo();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("units/tree/src/one.rs", &text("one", ""));
+    repo.write("units/tree/src/two.rs", &text("two", ""));
+    repo.commit();
+    let (one, two) = (text("one", "b\n"), text("two", "b\n"));
+    repo.pull_request(
+        11,
+        "main",
+        &[
+            ("units/tree/src/one.rs", &one),
+            ("units/tree/src/two.rs", &two),
+        ],
+    );
+    repo.git(&["checkout", "-q", "-B", "change", "main"]);
+    repo.merge_member(11);
+    let pass = || repo.check("change", &["--base", "main"]);
+    assert_output(pass(), 0, &["change: pass"]);
+    repo.git(&["checkout", "-q", "main"]);
+    repo.git(&["mv", "units/tree/src/two.rs", "units/cap/src/two.rs"]);
+    repo.commit();
+    repo.git(&["checkout", "-q", "--detach", "main"]);
+    repo.git(&["merge", "-q", "-m", "Build merge of a onto b", "change"]);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &[
+            "member #11",
+            "merged onto the base touches units/cap units/tree",
+        ],
+    );
+}
+
+/// A builder's sandbox does not let a step write into the checkout's object store, and the
+/// replayed merges are objects that the checkout does not have.
+#[cfg(unix)]
+#[test]
+fn a_batch_is_read_where_the_object_store_is_read_only() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    fn set_dirs(dir: &Path, mode: u32) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                set_dirs(&entry.path(), mode);
+            }
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    let repo = repo();
+    repo.pull_request(11, "main", &[("contracts/README.md", "b\n")]);
+    repo.pull_request(12, "pr-11", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    // Main moves, so each member merged onto it is a new tree, and the second's base there
+    // a new commit.
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("README.md", "moved\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "--detach", "main"]);
+    repo.git(&["merge", "-q", "-m", "Build merge of a onto b", "change"]);
+    let objects = repo.root().join(".git/objects");
+    set_dirs(&objects, 0o555);
+    let probe = fs::write(objects.join("probe"), "");
+    let out = repo.check("change", &["--base", "main"]);
+    set_dirs(&objects, 0o755);
+    assert!(probe.is_err(), "the object store is writable; not as root");
+    assert_output(out, 0, &["change: pass"]);
+}
+
+/// A later member's merge attribute does not make a conflict of an earlier merge.
+#[test]
+fn a_merge_is_replayed_with_the_attributes_that_it_was_made_with() {
+    let lines = |first: &str, last: &str| {
+        let middle: String = (0..20).map(|n| format!("{n}\n")).collect();
+        format!("{first}\n{middle}{last}\n")
+    };
+    let repo = repo();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("kit/src/lib.rs", &lines("a", "a"));
+    repo.commit();
+    repo.pull_request(11, "main", &[("kit/src/lib.rs", &lines("b", "a"))]);
+    repo.pull_request(12, "main", &[("kit/src/lib.rs", &lines("a", "b"))]);
+    repo.pull_request(13, "main", &[(".gitattributes", "kit/src/lib.rs -merge\n")]);
+    let batch = |edit: Option<&str>| {
+        repo.git(&["checkout", "-q", "-B", "change", "main"]);
+        repo.merge_member(11);
+        repo.merge_member(12);
+        if let Some(text) = edit {
+            repo.write("kit/src/lib.rs", text);
+            repo.stage();
+            repo.git(&["commit", "-q", "--amend", "--no-edit"]);
+        }
+        repo.merge_member(13);
+        repo.check("change", &["--base", "main"])
+    };
+    assert_output(batch(None), 0, &["change: pass"]);
+    assert_output(
+        batch(Some(&lines("b", "c"))),
+        3,
+        &["the merge of member #12 has tree"],
+    );
+}
+
 /// With no `--base` the base is the merge base with `origin/main`, then `main`; a
 /// reference with no merge base is an error, not a pass.
 #[test]
