@@ -121,13 +121,11 @@ impl Capacity {
         })
     }
 
-    /// Each step charges its greater of expected peak and resident bytes.
-    /// MemAvailable already excludes the latter, so deduct only future growth.
-    pub fn deduct(&mut self, pool: &mut u64, expected: u64, before: u64, after: u64, jobs: usize) {
-        *pool = pool.saturating_sub(expected.max(before).max(after));
-        self.bytes = self
-            .bytes
-            .saturating_sub(expected.saturating_sub(before.min(after)));
+    /// The pool pays each step's charge. MemAvailable already excludes its
+    /// residency, so it pays only the growth still possible.
+    pub fn deduct(&mut self, pool: &mut u64, hold: Hold, jobs: usize) {
+        *pool = pool.saturating_sub(hold.charged);
+        self.bytes = self.bytes.saturating_sub(hold.growth);
         self.cores = self.cores.saturating_sub(jobs);
     }
 
@@ -142,6 +140,46 @@ impl Capacity {
         cores
             .min((self.bytes.min(budget) / step.job_bytes()) as usize)
             .max(1)
+    }
+}
+
+/// What a running step holds (hgl-ai#2904, carried from v2 by hgl-ai#3008).
+///
+/// The pool charges its resident bytes plus the growth still expected: how far
+/// its reservation exceeds the most it has held so far, not its whole
+/// reservation for the whole run. MemAvailable, the safety limit, pays its
+/// regrowth up to the whole grant, since a step past one peak can reach another
+/// while a competing grant runs. Without both reads around the MemAvailable
+/// sample (not launched yet, a relaunch, or a failed read) a step gets no RSS
+/// credit: both pay the larger of its grant and the most it has held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Hold {
+    /// Charged against the pool.
+    pub charged: u64,
+    /// Charged against MemAvailable, which counted only the smaller read.
+    pub growth: u64,
+    /// The larger read that succeeded, 0 without one: kept as its peak even
+    /// when the other read failed.
+    pub seen: u64,
+}
+
+impl Hold {
+    pub fn new(reserved: u64, reached: u64, before: Option<u64>, after: Option<u64>) -> Self {
+        let seen = before.max(after).unwrap_or(0);
+        let Some((before, after)) = before.zip(after) else {
+            let whole = reserved.max(reached).max(seen);
+            return Self {
+                charged: whole,
+                growth: whole,
+                seen,
+            };
+        };
+        let expected = reserved.saturating_sub(reached.max(seen));
+        Self {
+            charged: seen.saturating_add(expected),
+            growth: reserved.max(seen) - before.min(after),
+            seen,
+        }
     }
 }
 
@@ -223,9 +261,10 @@ mod tests {
     fn live_capacity_counts_rss_once_and_leaves_headroom() {
         let mut free = Capacity::linux(112, 24 << 30, "MemAvailable:   117440512 kB").unwrap();
         let mut pool = 160 << 30;
-        free.deduct(&mut pool, 27 << 30, 21 << 30, 21 << 30, 20);
+        let read = |gib: u64| Some(gib << 30);
+        free.deduct(&mut pool, Hold::new(27 << 30, 0, read(21), read(21)), 20);
         assert_eq!((pool, free.bytes, free.cores), (133 << 30, 82 << 30, 92));
-        free.deduct(&mut pool, 2 << 30, 4 << 30, 4 << 30, 8);
+        free.deduct(&mut pool, Hold::new(2 << 30, 0, read(4), read(4)), 8);
         assert_eq!((pool, free.bytes), (129 << 30, 82 << 30));
         assert_eq!(
             Capacity::linux(8, 4096, "MemAvailable: 1 kB")
@@ -234,6 +273,38 @@ mod tests {
             0
         );
         assert!(Capacity::linux(8, 0, "MemFree: 99 kB").is_err());
+    }
+
+    #[test]
+    fn a_step_past_its_peak_holds_its_residency_and_the_growth_still_expected() {
+        let hold = |reserved, reached, before, after| {
+            let h = Hold::new(reserved, reached, before, after);
+            (h.charged, h.growth)
+        };
+        // Not launched: the whole reservation, against both.
+        assert_eq!(hold(12, 0, None, None), (12, 12));
+        // Rising: still the reservation; MemAvailable already holds the residency.
+        assert_eq!(hold(12, 3, Some(4), Some(5)), (12, 8));
+        // It reached 11 of its 12 and fell back to 3: the pool charges 3 held
+        // plus 1 to come; MemAvailable still covers regrowth to the grant.
+        assert_eq!(hold(12, 11, Some(3), Some(3)), (4, 9));
+        // Above its reservation: what it holds, and no growth.
+        assert_eq!(hold(12, 13, Some(14), Some(14)), (14, 0));
+        // A read that moved across the sample: MemAvailable pays the difference.
+        assert_eq!(hold(12, 12, Some(2), Some(5)), (5, 10));
+        // A failed read: no RSS credit and no peak discount, and at least the
+        // most it was seen to hold, the good half included.
+        assert_eq!(hold(12, 11, Some(3), None), (12, 12));
+        assert_eq!(hold(12, 11, None, Some(3)), (12, 12));
+        assert_eq!(hold(12, 14, None, None), (14, 14));
+        assert_eq!(hold(12, 11, Some(16), None), (16, 16));
+        assert_eq!(hold(12, 11, None, Some(16)), (16, 16));
+        assert_eq!(Hold::new(12, 11, None, Some(16)).seen, 16);
+        // The largest reservation does not overflow.
+        assert_eq!(
+            hold(u64::MAX, 0, Some(1), Some(1)),
+            (u64::MAX, u64::MAX - 1)
+        );
     }
 
     #[test]
