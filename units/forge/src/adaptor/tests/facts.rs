@@ -43,7 +43,7 @@ async fn normalized(
 ) -> std::result::Result<Vec<Event>, StatusCode> {
     Delivery::route(header, payload)
         .unwrap()
-        .normalize(forge, "main", "advisory", payload)
+        .normalize(forge, "main", "advisory", payload, None)
         .await
         .map(|result| result.events)
 }

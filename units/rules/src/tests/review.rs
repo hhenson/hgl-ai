@@ -1,0 +1,526 @@
+use super::*;
+use hgl_ai_kit::{Doc, Revision};
+use runbook::revision_key;
+
+fn dec14() -> Value {
+    toml::from_str(include_str!("../../tests/fixtures/2026-12-14.toml")).unwrap()
+}
+fn dec19() -> Value {
+    toml::from_str(include_str!("../../tests/fixtures/2026-12-19.toml")).unwrap()
+}
+
+#[tokio::test]
+async fn only_owners_change_review_even_through_a_revert() {
+    let (_, ctx) = fixture();
+    let before = ok(&ctx, &controller(set("count", "tasks_in_hand", json!(2)))).await;
+    let legacy = ctx.hub.doc_get(RULES).await.unwrap().unwrap();
+    assert!(!proved(ctx.hub.as_ref(), &legacy).await);
+    let add = set("add", "review", dec14());
+    refuse_intact(&ctx, &controller(add.clone())).await;
+    let first = ok(&ctx, &from("slack", add)).await;
+    for m in [
+        set("same", "review", dec14()),
+        set("next", "review", dec19()),
+        set("remove", "review", Value::Null),
+        set("group", "review.reviewers.neon", json!({})),
+        revert("back", &before["revision"]),
+    ] {
+        refuse_intact(&ctx, &controller(m)).await;
+    }
+    // A permissible edit and revert leave the policy in place.
+    ok(&ctx, &controller(set("more", "tasks_in_hand", json!(3)))).await;
+    ok(&ctx, &controller(revert("less", &first["revision"]))).await;
+    assert_eq!(
+        current(&ctx).await,
+        json!({"tasks_in_hand":2,"review":dec14()})
+    );
+
+    // Reverting a count would also remove a named, empty selector.
+    ok(&ctx, &controller(set("four", "tasks_in_hand", json!(4)))).await;
+    ok(
+        &ctx,
+        &from("console", set("any", "review.reviewers.any", json!({}))),
+    )
+    .await;
+    refuse_intact(&ctx, &controller(revert("both", &first["revision"]))).await;
+    assert_eq!(current(&ctx).await["tasks_in_hand"], 4);
+    ok(&ctx, &set("clear", "review", Value::Null)).await;
+    refuse_intact(&ctx, &controller(revert("restore", &first["revision"]))).await;
+    assert!(current(&ctx).await.get("review").is_none());
+    ok(&ctx, &revert("restore", &first["revision"])).await;
+    ok(&ctx, &revert("clear-again", &before["revision"])).await;
+    assert!(current(&ctx).await.get("review").is_none());
+}
+
+// v2 validation_refuses_each_malformed_document, against JSON on both paths.
+// Seed a damaged archive with valid metadata so the revert has to check
+// the document itself.
+#[tokio::test]
+async fn malformed_review_is_refused_on_set_and_revert() {
+    let (bus, ctx) = fixture();
+    ok(&ctx, &set("valid", "review", dec19())).await;
+    let h = ctx.hub.as_ref();
+    let mut event = store::log(h).await.unwrap().remove(0);
+    let mut bad = Vec::new();
+    let valid = dec14();
+    let rule = &valid["rule"][0];
+    let path = &rule["path"][1];
+    let stage = &path["stage"][0];
+    for (at, field, value) in [
+        ("", "bogus", json!(1)),
+        ("", "reviewers", json!([])),
+        ("/reviewers", "bad id", json!({})),
+        ("/reviewers/neon", "tier", json!(1)),
+        ("/reviewers/neon", "model", json!([])),
+        ("/reviewers/neon", "model", json!(["é".repeat(65)])),
+        ("/reviewers/neon", "model", json!(vec!["a"; 33])),
+        ("/reviewers", "neon", json!([])),
+        ("", "rule", json!([])),
+        ("", "rule", json!([rule, rule])),
+        ("", "rule", json!([["r"]])),
+        ("/rule/0", "id", json!("bad id")),
+        ("/rule/0", "note", json!(true)),
+        ("/rule/0", "when", json!([])),
+        ("/rule/0", "when", json!({"team":["x"]})),
+        ("/rule/0", "when", json!({"class":[]})),
+        ("/rule/0", "path", json!([])),
+        ("/rule/0", "path", json!([path, path])),
+        ("/rule/0", "path", json!([["p"]])),
+        ("/rule/0/path/1", "weight", json!(1)),
+        ("/rule/0/path/1", "stage", json!([])),
+        ("/rule/0/path/1", "stage", json!([stage, stage])),
+        ("/rule/0/path/1", "stage", json!([["a", ["key"], "any"]])),
+    ] {
+        let mut rows = valid.clone();
+        rows.pointer_mut(at).unwrap()[field] = value;
+        bad.push(rows);
+    }
+    for (field, value) in [
+        ("colour", json!("red")),
+        ("proof", json!([])),
+        ("proof", json!(["trust"])),
+        ("main", json!("anywhere")),
+        ("carry", json!(["guess"])),
+        ("reviewer", json!("nobody")),
+        ("reviewer", json!([])),
+        ("reviewer", Value::Null),
+        ("reviewer", json!({"model":["x"], "tier":["x"]})),
+        ("reviewer", json!({"model":[]})),
+        ("family_not_in", json!(["owners"])),
+        ("seat_not_in", json!(["signers"])),
+        ("seat_not_in", json!(["stage:missing"])),
+        ("after", json!(["first"])),
+        ("after", json!(["final"])),
+        ("family_not_in", json!(["stage:final"])),
+    ] {
+        let mut rows = valid.clone();
+        rows["rule"][0]["path"][1]["stage"][0][field] = value;
+        bad.push(rows);
+    }
+    for field in ["main", "proof"] {
+        let mut rows = valid.clone();
+        rows["rule"][0]["path"][1]["stage"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        bad.push(rows);
+    }
+    for field in ["after", "seat_not_in", "family_not_in"] {
+        let mut rows = valid.clone();
+        let paths = &mut rows["rule"][0]["path"];
+        paths[0]["stage"][0]["id"] = json!("elsewhere");
+        paths[1]["stage"][1][field] = if field == "after" {
+            json!(["elsewhere"])
+        } else {
+            json!(["stage:elsewhere"])
+        };
+        bad.push(rows);
+    }
+    for (i, rows) in bad.into_iter().enumerate() {
+        refuse(&ctx, &set(&format!("set-{i}"), "review", rows.clone())).await;
+        let n = 1000 + i as u64;
+        event["revision"] = json!(n);
+        event["line"] = json!(format!(
+            "20261218T000000Z rules set review (revision {n}): adjust"
+        ));
+        h.doc_create(
+            &revision_key(n),
+            json!({"event":event,"document":{"review":rows},"review_checked":true,
+                "verb":"set","request":"valid"}),
+        )
+        .await
+        .unwrap();
+        assert!(store::at(h, n).await.is_ok());
+        refuse(&ctx, &revert(&format!("undo-{i}"), &json!(n))).await;
+    }
+    // Editing just one group must still check every reference.
+    refuse(&ctx, &set("drop", "review.reviewers.carbon", Value::Null)).await;
+    assert_eq!(current(&ctx).await["review"], dec19());
+    assert_eq!(bus.stored().len(), 1);
+    assert_eq!(bus.writes().iter().filter(|w| w.name == RULES).count(), 1);
+}
+
+// Model #2410 and #2658 comparing a snapshot to the public, checked read.
+async fn proved(h: &dyn Hub, current: &Doc) -> bool {
+    let result = command::run(h, &["rules".into(), "show".into()], None).await;
+    current.revision.0 > 0
+        && current.value.get("review").is_some()
+        && result.is_ok_and(|out| {
+            out.value["revision"] == current.revision.0 && out.value["document"] == current.value
+        })
+}
+
+#[tokio::test]
+async fn review_publication_waits_for_the_archive_and_replays_once() {
+    let (bus, ctx) = fixture();
+    let reader = bus.connect("lander");
+    let mut edit = set("policy", "review", dec14());
+    edit.body["thread"] = json!("q-1234abcd");
+    bus.cut(&revision_key(2), 0);
+    assert_eq!(Rules.request(&ctx, &edit).await.state, State::Refused);
+    let doc = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(doc.revision, Revision(2));
+    assert_eq!(doc.value["review"], dec14());
+    assert!(store::at(ctx.hub.as_ref(), 2).await.is_err());
+    assert!(bus.stored().is_empty());
+    assert!(!proved(&reader, &doc).await);
+
+    let restarted = context(&bus);
+    store::apply(restarted.hub.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap();
+    let replay = Rules.request(&restarted, &edit).await;
+    assert!(replay.repeated);
+    assert_eq!(replay.value.unwrap()["revision"], 2);
+    assert_eq!(reader.doc_get(RULES).await.unwrap().unwrap(), doc);
+    let event = reader.fetch("rules-rev-2").await.unwrap().unwrap();
+    assert!(proved(&reader, &doc).await);
+    let archived = restarted
+        .hub
+        .doc_get(&revision_key(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        archived.value,
+        json!({"document":doc.value,"event":event.body,"review_checked":true,
+            "verb":"set","request":"policy"})
+    );
+    assert_eq!(event.body["thread"], edit.body["thread"]);
+    assert_eq!(bus.stored().len(), 1);
+    assert_eq!(bus.writes().iter().filter(|w| w.name == RULES).count(), 1);
+
+    let mut different = doc.clone();
+    different.value["review"] = dec19();
+    assert!(!proved(&reader, &different).await);
+    different.value = json!({});
+    assert!(!proved(&reader, &different).await);
+    let next = ok(&restarted, &set("update", "review", dec19())).await;
+    let now = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(next["revision"], now.revision.0);
+    assert!(!proved(&reader, &doc).await);
+    assert!(proved(&reader, &now).await);
+    assert_eq!(
+        store::at(restarted.hub.as_ref(), 2).await.unwrap(),
+        doc.value
+    );
+    restarted.hub.doc_delete(RULES, now.revision).await.unwrap();
+    assert!(!proved(&reader, &now).await);
+}
+
+#[tokio::test]
+async fn review_history_must_agree_with_its_key_and_bucket_value() {
+    for defect in ["missing", "revision", "document"] {
+        let (_, ctx) = fixture();
+        let h = ctx.hub.as_ref();
+        let first = ok(&ctx, &set("first", "review", dec14())).await;
+        ok(&ctx, &set("second", "review", dec19())).await;
+        let n = first["revision"].as_u64().unwrap();
+        let key = revision_key(n);
+        let mut archive = h.doc_get(&key).await.unwrap().unwrap();
+        if defect == "missing" {
+            h.doc_delete(&key, archive.revision).await.unwrap();
+        } else {
+            if defect == "revision" {
+                archive.value["event"]["revision"] = json!(n + 1);
+            } else {
+                archive.value["document"]["review"] = dec19();
+            }
+            h.doc_update(&key, archive.value, archive.revision)
+                .await
+                .unwrap();
+        }
+        assert!(store::at(h, n).await.is_err());
+        refuse(&ctx, &revert("bad", &first["revision"])).await;
+        assert_eq!(current(&ctx).await["review"], dec19());
+    }
+}
+
+#[tokio::test]
+async fn public_read_requires_attribution_and_a_consistent_decision_line() {
+    let (bus, ctx) = fixture();
+    ok(&ctx, &set("first", "review", dec14())).await;
+    ok(&ctx, &set("second", "review", dec19())).await;
+    let reader = bus.connect("lander");
+    let doc = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert!(proved(&reader, &doc).await);
+    let h = ctx.hub.as_ref();
+    let key = revision_key(doc.revision.0);
+    let archive = h.doc_get(&key).await.unwrap().unwrap();
+    // Same stamp, verb, key and reason. Only the revision differs.
+    let previous = store::log(h).await.unwrap().remove(0);
+    let mut revision = archive.revision;
+    for field in ["by", "line", "verb", "blank", "reason", "keys"] {
+        let mut damaged = archive.value.clone();
+        let event = &mut damaged["event"];
+        match field {
+            "by" => {
+                event.as_object_mut().unwrap().remove("by");
+            }
+            "line" => event["line"] = previous["line"].clone(),
+            "verb" => {
+                event["line"] = json!(
+                    event["line"]
+                        .as_str()
+                        .unwrap()
+                        .replace("rules set ", "rules unset ")
+                )
+            }
+            "blank" => event["by"] = json!(" "),
+            "reason" => event["reason"] = json!("different"),
+            _ => event["keys"] = json!(["tasks_in_hand"]),
+        }
+        assert!(schema::accepts("evt.rules.changed.v1", event));
+        revision = h.doc_update(&key, damaged, revision).await.unwrap();
+        assert!(!proved(&reader, &doc).await, "{field}");
+        assert!(store::at(h, doc.revision.0).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn checked_history_distinguishes_unset_requested_revert_and_recovery() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let reader = bus.connect("lander");
+    let first = ok(&ctx, &set("policy", "review", dec14())).await;
+    ok(&ctx, &controller(set("count", "tasks_in_hand", json!(4)))).await;
+    ok(
+        &ctx,
+        &controller(set("unset", "tasks_in_hand", Value::Null)),
+    )
+    .await;
+    let unset = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert!(proved(&reader, &unset).await);
+    assert!(unset.value.get("tasks_in_hand").is_none());
+    assert_eq!(
+        store::log(h).await.unwrap().last().unwrap()["request"],
+        "unset"
+    );
+
+    recover_latest(&ctx).await;
+    let recovered = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert!(proved(&reader, &recovered).await);
+    let automatic = store::log(h).await.unwrap().pop().unwrap();
+    assert!(automatic.get("request").is_none());
+    assert_eq!(automatic["reverted_to"], unset.revision.0);
+
+    // Matching the automatic author's text cannot turn a requested revert
+    // into recovery if the event loses its request id.
+    let mut undo = revert("undo", &first["revision"]);
+    undo.body["by"] = automatic["by"].clone();
+    undo.body["reason"] = automatic["reason"].clone();
+    ok(&ctx, &undo).await;
+    let reverted = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert!(proved(&reader, &reverted).await);
+    let key = revision_key(reverted.revision.0);
+    let mut archive = h.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(
+        archive.value["event"]
+            .as_object_mut()
+            .unwrap()
+            .remove("request"),
+        Some(json!("undo"))
+    );
+    h.doc_update(&key, archive.value, archive.revision)
+        .await
+        .unwrap();
+    assert!(!proved(&reader, &reverted).await);
+}
+
+#[tokio::test]
+async fn settled_legacy_review_requires_a_fresh_whole_policy_owner_write() {
+    for replacement in [dec19(), dec14(), Value::Null] {
+        let (bus, ctx) = fixture();
+        let h = ctx.hub.as_ref();
+        let reader = bus.connect("coordinator");
+        let initial =
+            json!({"tasks_in_hand":3,"review":dec14(),"dispatch_hold":fleet()["dispatch_hold"]});
+        let n = h.doc_create(RULES, initial.clone()).await.unwrap();
+        let archive = json!({"document":initial,"event":{
+            "revision":n,"request":"old","by":"op","reason":"adjust","keys":["review"],
+            "stamp":"20261218T000000Z","line":format!("20261218T000000Z rules set review (revision {n}): adjust")
+        }});
+        let key = revision_key(n.0);
+        h.doc_create(&key, archive.clone()).await.unwrap();
+        h.doc_create("doc.rules.journal", json!({"current":n}))
+            .await
+            .unwrap();
+        store::apply(h, store::Input::Initialize).await.unwrap();
+        let before = reader.doc_get(RULES).await.unwrap().unwrap();
+        assert_eq!(before.revision, n);
+        assert!(!proved(&reader, &before).await);
+        // The hold is still active at the first tick. An actual expiry
+        // must wait for repair instead of certifying the legacy rows.
+        let due = hgl_ai_kit::clock::parse_stamp("20261218T180000Z").unwrap();
+        store::expire(h, due - chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert!(store::expire(h, due).await.is_err());
+        assert_eq!(reader.doc_get(RULES).await.unwrap().unwrap(), before);
+        assert!(!proved(&reader, &before).await);
+        refuse(&ctx, &controller(set("remove", "review", Value::Null))).await;
+        refuse(&ctx, &controller(set("count", "tasks_in_hand", json!(5)))).await;
+        refuse(&ctx, &set("unrelated", "tasks_in_hand", json!(5))).await;
+        refuse(&ctx, &set("partial", "review.reviewers.any", json!({}))).await;
+        refuse(&ctx, &set("bad", "review", json!({"rule":[]}))).await;
+        let mut stale = set("stale", "review", replacement.clone());
+        stale.body["if_revision"] = json!(0);
+        assert_eq!(ok(&ctx, &stale).await["state"], "stale");
+        assert_eq!(reader.doc_get(RULES).await.unwrap().unwrap(), before);
+        let repair = from("console", set("repair", "review", replacement.clone()));
+        let reply = ok(&ctx, &repair).await;
+        assert_eq!(reply["state"], "changed");
+        let now = reader.doc_get(RULES).await.unwrap().unwrap();
+        assert!(now.revision > n);
+        assert_eq!(now.value["tasks_in_hand"], 3);
+        assert_eq!(
+            now.value.get("review"),
+            (!replacement.is_null()).then_some(&replacement)
+        );
+        assert_eq!(proved(&reader, &now).await, !replacement.is_null());
+        assert!(store::at(h, n.0).await.is_err());
+        assert_eq!(h.doc_get(&key).await.unwrap().unwrap().value, archive);
+        assert!(Rules.request(&ctx, &repair).await.repeated);
+        assert_eq!(bus.stored().len(), 1);
+        store::expire(h, due).await.unwrap();
+        assert_eq!(
+            current(&ctx).await["dispatch_hold"]["holds"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn current_review_needs_an_independent_checked_archive_even_with_a_live_event() {
+    for defect in ["missing", "revision", "document", "legacy"] {
+        let (bus, ctx) = fixture();
+        ok(&ctx, &set("policy", "review", dec14())).await;
+        let reader = bus.connect("coordinator");
+        let doc = reader.doc_get(RULES).await.unwrap().unwrap();
+        assert!(proved(&reader, &doc).await);
+        let key = revision_key(doc.revision.0);
+        let h = ctx.hub.as_ref();
+        let mut archive = h.doc_get(&key).await.unwrap().unwrap();
+        match defect {
+            "missing" => h.doc_delete(&key, archive.revision).await.unwrap(),
+            _ => {
+                match defect {
+                    "revision" => archive.value["event"]["revision"] = json!(99),
+                    "document" => archive.value["document"]["review"] = dec19(),
+                    _ => {
+                        archive
+                            .value
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("review_checked");
+                    }
+                }
+                h.doc_update(&key, archive.value, archive.revision)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(reader.fetch("rules-rev-2").await.unwrap().is_some());
+        assert_eq!(
+            reader.doc_get_at(RULES, doc.revision).await.unwrap(),
+            Some(doc.clone())
+        );
+        assert!(!proved(&reader, &doc).await, "{defect}");
+        assert!(store::apply(h, store::Input::Initialize).await.is_err());
+    }
+}
+
+// Recreate an outstanding plan from the previous writer. Its human-readable
+// by and fingerprint cannot establish an authenticated owner channel.
+#[tokio::test]
+async fn upgrade_fences_unchecked_review_plans_on_both_sides_of_the_write() {
+    for written in [false, true] {
+        for change in [
+            "add",
+            "invalid",
+            "damaged",
+            "replace",
+            "remove",
+            "unrelated",
+        ] {
+            let (bus, ctx) = fixture();
+            let h = ctx.hub.as_ref();
+            if matches!(change, "replace" | "remove") {
+                ok(&ctx, &set("initial", "review", dec14())).await;
+            } else {
+                ok(&ctx, &set("initial", "tasks_in_hand", json!(1))).await;
+            }
+            let base = h.doc_get(RULES).await.unwrap().unwrap();
+            let request = match change {
+                "invalid" | "damaged" => set("pending", "review", json!({"rule":[]})),
+                "remove" => set("pending", "review", Value::Null),
+                "unrelated" => set("pending", "tasks_in_hand", json!(2)),
+                _ => set("pending", "review", dec19()),
+            };
+            let (document, mut event) =
+                edit::plan(&base.value, &controller(request), None).unwrap();
+            event["by"] = json!("owner");
+            event["stamp"] = json!("20261218T000000Z");
+            let mut plan = json!({
+                "base":base.revision,"document":document,"event":event,"fingerprint":"old"
+            });
+            // Even a plan from a checked writer must still validate at restart.
+            if change == "damaged" {
+                plan["review_checked"] = json!(true);
+            }
+            let journal = h.doc_get("doc.rules.journal").await.unwrap().unwrap();
+            h.doc_update("doc.rules.journal", json!({"plan":plan}), journal.revision)
+                .await
+                .unwrap();
+            if written {
+                h.doc_update(RULES, document, base.revision).await.unwrap();
+            }
+            let before = h.doc_get(RULES).await.unwrap().unwrap();
+            let writes = bus.writes().len();
+            let restarted = bus.connect("rules");
+            let result = store::apply(&restarted, store::Input::Initialize).await;
+            if change == "unrelated" {
+                result.unwrap();
+                assert_eq!(current(&ctx).await["tasks_in_hand"], 2);
+                assert_eq!(bus.stored().len(), 2);
+                continue;
+            }
+            assert!(result.is_err(), "{change}, written={written}");
+            assert_eq!(bus.writes().len(), writes);
+            assert_eq!(bus.stored().len(), 1);
+            assert_eq!(h.doc_get(RULES).await.unwrap().unwrap(), before);
+            assert!(
+                h.doc_get(&store::receipt("pending"))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            if written {
+                assert!(!proved(&bus.connect("lander"), &before).await);
+            }
+        }
+    }
+}

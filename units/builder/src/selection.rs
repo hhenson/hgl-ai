@@ -510,11 +510,13 @@ paths = ["crates/**"]
             omitted: false,
             selection: None,
             trigger_skip: Some(reason),
+            unbased: false,
         };
         let sel = |selection| StepPlan {
             omitted: false,
             selection: Some(selection),
             trigger_skip: None,
+            unbased: false,
         };
 
         // PR gate build (paths match crates/**): musl, main-only, release-only are skipped by trigger.
@@ -608,7 +610,8 @@ needs = ["step:musl"]
             StepPlan {
                 omitted: false,
                 selection: Some(Selection::Unrelated),
-                trigger_skip: None
+                trigger_skip: None,
+                unbased: false,
             }
         );
         assert_eq!(
@@ -616,7 +619,8 @@ needs = ["step:musl"]
             StepPlan {
                 omitted: false,
                 selection: None,
-                trigger_skip: Some(TriggerSkip::MainReleaseOnly)
+                trigger_skip: Some(TriggerSkip::MainReleaseOnly),
+                unbased: false,
             }
         );
         assert_eq!(planned[2].1, StepPlan::default());

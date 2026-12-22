@@ -6,6 +6,10 @@ use hgl_ai_kit::testing::player::Player;
 use std::path::Path;
 
 impl Worker {
+    pub(crate) fn assert_intake_free(&self) {
+        assert!(self.intake.try_lock().is_ok(), "held create blocked intake");
+    }
+
     pub(crate) fn run_cancel(&self, id: &str) -> Cancel {
         self.active.lock().unwrap()[id].0.clone()
     }
@@ -18,6 +22,86 @@ fn worker(root: &Path) -> Worker {
     }))
     .unwrap();
     Worker::new(Lane::new(cfg).unwrap())
+}
+
+#[tokio::test]
+async fn denied_watch_before_commit_keeps_reading_the_run() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = crate::cut::Cut::new(p.connect("tester"));
+    let name = key("20261218-181501-123456");
+    h.deny_watches(&name);
+    let read = visible_run(h.as_ref(), &name);
+    tokio::pin!(read);
+    tokio::select! {
+        biased;
+        result = &mut read => panic!("settled before the create: {result:?}"),
+        _ = h.watch_denied.notified() => {}
+    }
+    let rev = h
+        .doc_create(&name, json!({"status":"queued"}))
+        .await
+        .unwrap();
+    p.clock.advance(chrono::Duration::seconds(1));
+    assert_eq!(read.await.unwrap().revision, rev);
+}
+
+#[tokio::test]
+async fn released_queue_permit_resumes_create_before_the_next_read() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = crate::cut::Cut::new(p.connect("tester"));
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let id = "20261218-181501-123456";
+    let writer = w.queues.get(id.into()).acquire_owned().await.unwrap();
+    h.deny_watches(&key(id));
+    let run = json!({"id":id,"host":"test-a","status":"queued"});
+    let queued = w.queue(h.as_ref(), run.clone(), true);
+    tokio::pin!(queued);
+    tokio::select! {
+        biased;
+        result = &mut queued => panic!("settled while the writer held the permit: {result:?}"),
+        _ = h.watch_denied.notified() => {}
+    }
+    drop(writer);
+    // The hub clock stays fixed. The permit must wake the normal create.
+    assert!(!queued.await.unwrap().repeated);
+    assert_eq!(get(h.as_ref(), id).await.unwrap().value, run);
+}
+
+#[tokio::test]
+async fn invalid_binding_stops_recovery_after_a_transient_read() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = crate::cut::Cut::new(p.connect("tester"));
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let name = "doc.tester.request.inconsistent";
+    let id = "20261218-181501-123456";
+    h.doc_create(
+        name,
+        json!({"id":"other","submission":{"host":"test-a","id":id}}),
+    )
+    .await
+    .unwrap();
+    let known = BTreeSet::new();
+    h.fail_next_read(name);
+    let error = w
+        .restore_binding(h.as_ref(), name, &known, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<HubError>(),
+        Some(HubError::Unreachable { .. })
+    ));
+    assert_eq!(
+        w.restore_binding(h.as_ref(), name, &known, None)
+            .await
+            .unwrap(),
+        Some(())
+    );
+    assert!(h.doc_get(&key(id)).await.unwrap().is_none());
 }
 
 async fn running(p: &Player, h: &dyn Hub) -> (Value, Summary) {

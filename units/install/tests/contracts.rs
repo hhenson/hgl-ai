@@ -16,6 +16,7 @@ fn installed_contracts() {
         let embedded = matches!(
             id.as_str(),
             "file.unit.v1"
+                | "file.release.release.v1"
                 | "cmd.cli.help.v1"
                 | "cmd.seat.describe.v1"
                 | "cmd.seat.usage.v1"

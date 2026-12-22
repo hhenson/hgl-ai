@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 pub fn accepts(id: &str, value: &Value) -> bool {
     let schema = match id {
         "file.unit.v1" => include_str!("../../../contracts/common/file.unit.v1.schema.json"),
+        "file.release.release.v1" => {
+            include_str!("../../../contracts/release/file.release.release.v1.schema.json")
+        }
         "cmd.cli.help.v1" => include_str!("../../../contracts/cli/cmd.cli.help.v1.schema.json"),
         "health.v1" => include_str!("../../../contracts/common/health.v1.schema.json"),
         "cmd.seat.describe.v1" => {

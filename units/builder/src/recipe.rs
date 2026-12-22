@@ -500,6 +500,20 @@ fn generated_path_ok(path: &str) -> bool {
 }
 
 impl Step {
+    /// The step compares against the job's base, so its result is tied to
+    /// that base for admission and Ready reuse, whatever the tree.
+    pub fn requires_base(&self) -> bool {
+        self.env.contains_key("HGL_AI_REQUIRES_BASE")
+    }
+
+    /// A strict comparison is skipped on an unbased iteration. A `fallback`
+    /// one still runs its own documented comparison there.
+    pub fn skip_without_base(&self) -> bool {
+        self.env
+            .get("HGL_AI_REQUIRES_BASE")
+            .is_some_and(|value| value != "fallback")
+    }
+
     pub fn job_bytes(&self) -> u64 {
         u64::from(self.memory_per_job_mib.unwrap_or(1024)) << 20
     }
