@@ -353,8 +353,8 @@ for key in $(jq -r 'keys_unsorted[]' first-rules.json); do
 done
 ```
 
-The coordinator binds no worker on an AGY login before its build has the fix of
-#3458.
+An AGY login gets no worker without a guard: only the guard says that the scope
+`gemini` holds the model. The coordinator's build needs #3466 for this.
 
 ## Health
 
