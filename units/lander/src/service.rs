@@ -4,7 +4,7 @@
 use crate::{
     evidence::{Target, complete_originals},
     git::full_head,
-    history::{History, View, concerns, is_fact},
+    history::{History, Remade, View, concerns, is_fact, same_evt},
     journal::{Gate, GateUnit, Journal, Work, platforms},
     landing::{MAIN, Remotes, Staged, pull_ref},
     plan::{self, State},
@@ -147,8 +147,14 @@ async fn settle(journal: &mut Journal, remotes: &Remotes) -> Result<()> {
 impl Lander {
     pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
         ensure!(hub.identity() == "lander", "requires lander identity");
+        let history = History::load(hub.clone()).await?;
+        // It runs all the same: the health check says so too, and a push made
+        // before can still be settled.
+        if let Err(why) = same_evt(hub.as_ref(), history.made()).await {
+            tracing::error!(why = %redact(&why.to_string()), "evidence not confirmed");
+        }
         Ok(Arc::new(Self {
-            history: Mutex::new(History::load(hub.clone()).await?),
+            history: Mutex::new(history),
             // Envelopes carry whole seconds.
             started: Time::from_timestamp(hub.clock().now().timestamp(), 0).context("no time")?,
             hub,
@@ -544,6 +550,7 @@ impl Lander {
             let history = self.history.lock().await;
             (history.view(target), history.task_of(&ask.repo, ask.pr))
         };
+        self.same_evt().await?;
         let judged = self.judge(lane, s, ask, &view, task).await?;
         let main = judged.main.as_deref();
         let body = judged
@@ -594,11 +601,20 @@ impl Lander {
         self.land(lane, r, s, ask, &view, judged, &body).await
     }
 
+    /// The copy of the events is of the EVT that the hub has now.
+    async fn same_evt(&self) -> Result<()> {
+        let made = self.history.lock().await.made();
+        same_evt(self.hub.as_ref(), made).await
+    }
+
+    /// The place of the status bounds what a judgement rests on. In an EVT
+    /// made again it would be a low one, with nothing left to read before it.
     async fn tell(&self, ask: &LandAsk, body: &Value) -> Result<u64> {
         let event = Draft::new("evt.lander.status", body.clone())
             .id(format!("status-{}", hub::new_id()))
             .about(ask.about());
         let place = self.hub.publish(event).await?.place.seq;
+        self.same_evt().await?;
         self.tail.fetch_max(place, Ordering::Relaxed);
         Ok(place)
     }
@@ -954,12 +970,25 @@ impl Unit for Front {
             None => Check::ok("settings", line),
             Some(why) => Check::warn("settings", format!("last good in force: {line}"), why),
         }];
-        let history = {
+        let (made, history) = {
             let history = lander.history.lock().await;
-            (history.through(), history.missing().first().copied())
+            let missing = history.missing().first().copied();
+            (history.made(), (history.through(), missing))
         };
         let tail = lander.tail.load(Ordering::Relaxed);
-        checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
+        checks.push(match same_evt(lander.hub.as_ref(), made).await {
+            Ok(()) => caught_up(lander.hub.as_ref(), history, tail).await,
+            Err(e) if e.is::<Remade>() => Check::fail(
+                "evidence",
+                redact(&e.to_string()),
+                "ask the architect (hgl-ai#3257). Do not reset or edit the evidence by hand",
+            ),
+            Err(e) => Check::warn(
+                "evidence",
+                redact(&format!("not known whether EVT is still the same: {e}")),
+                "see that the hub answers",
+            ),
+        });
         let trouble = lander.trouble.lock().expect("trouble");
         checks.push(match trouble.iter().next() {
             None => Check::ok("landing", "no landing deferred by an error"),
