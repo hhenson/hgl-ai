@@ -1621,6 +1621,12 @@ mod tests {
             }
             let record = left(dir.path(), &nonce, cap.id(), Some(leader));
             assert!(!container::nonce_carriers(&nonce).is_empty());
+            // hgl-ai#3008: the real read finds the step.
+            let resident = crate::driver::admission::live_rss(&nonce);
+            assert_eq!(
+                resident.is_some_and(|bytes| bytes > 0),
+                cfg!(target_os = "linux")
+            );
             let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
             let survey = launcher.take_over().unwrap();
             let left = container::nonce_carriers(&nonce).len();

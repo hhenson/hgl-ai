@@ -33,6 +33,16 @@ pub fn list() -> Vec<Proc> {
     imp::pids().into_iter().filter_map(imp::get).collect()
 }
 
+/// As [`list`], but an error where a process could be missing. Linux only.
+pub fn table() -> io::Result<Vec<Proc>> {
+    imp::table()
+}
+
+/// Whether a read failed because its process has exited.
+pub fn is_gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
 /// One process, if it exists and is visible here (a zombie included). Every field comes
 /// from one read of one process.
 pub fn get(pid: u32) -> Option<Proc> {
@@ -143,10 +153,30 @@ mod imp {
     }
 
     pub fn get(pid: u32) -> Option<Proc> {
+        read(pid).ok()
+    }
+
+    fn read(pid: u32) -> io::Result<Proc> {
         // SAFETY: sysconf has no preconditions.
         let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-        let stat = crate::read_limited(format!("/proc/{pid}/stat"), crate::SMALL_READ).ok()?;
-        parse_stat(pid, &stat, page)
+        let stat = crate::read_limited(format!("/proc/{pid}/stat"), crate::SMALL_READ)?;
+        parse_stat(pid, &stat, page).ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    pub fn table() -> io::Result<Vec<Proc>> {
+        let mut table = Vec::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let name = entry?.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse().ok()) else {
+                continue;
+            };
+            match read(pid) {
+                Ok(p) => table.push(p),
+                Err(e) if super::is_gone(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(table)
     }
 
     /// One `/proc/<pid>/stat` line; `page` is the page size that converts its RSS pages.
@@ -259,6 +289,10 @@ mod imp {
     const MAX_PIDS: usize = 1 << 20;
     /// Bound on a process's argument area (`kern.argmax` is 1 MiB).
     const MAX_ARGS: usize = 4 << 20;
+
+    pub fn table() -> io::Result<Vec<Proc>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     pub fn pids() -> Vec<u32> {
         // SAFETY: a null buffer asks for the count only.
@@ -511,6 +545,9 @@ mod imp {
 
     fn none() -> io::Error {
         io::Error::from(io::ErrorKind::Unsupported)
+    }
+    pub fn table() -> io::Result<Vec<Proc>> {
+        Err(none())
     }
     pub fn pids() -> Vec<u32> {
         Vec::new()
