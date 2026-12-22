@@ -308,3 +308,118 @@ async fn each_ready_after_the_note_records_one_wait_in_any_order() {
     assert_eq!(told(&p), (1, 1));
     assert!(answering.findings().is_empty());
 }
+
+#[tokio::test]
+async fn late_history_that_shows_a_return_keeps_what_was_done_since() {
+    for late in ["read", "synchronized-with-files"] {
+        for gate in [true, false] {
+            let (p, unit, ctx, _) = setup_route(19, true, false).await;
+            let answering = p.answer_requests(&unit).await;
+            // The push to NEXT at 10 is not known yet.
+            push(&ctx, 13, HEAD).await;
+            play(&ctx, &ready(16, HEAD, Some(40))).await;
+            assert_eq!(asks(&p).len(), 1);
+            let failed = if gate {
+                refused(17, "BLOCKED", "checks_failed")
+            } else {
+                receipt(&asks(&p)[0], 17, NEON, "findings")
+            };
+            play(&ctx, &failed).await;
+            assert_eq!(told(&p), (1, 1));
+            let mut m = pr(10, late, NEXT, Some(12));
+            if late != "read" {
+                m.body["whole"] = json!(true);
+                m.body["push"] = json!(10);
+            }
+            play(&ctx, &m).await;
+            play(&ctx, &failed).await;
+            play(&ctx, &changed(18)).await;
+            assert_eq!(told(&p), (1, 1), "{late} gate {gate}");
+            assert_eq!(asks(&p).len(), 1, "{late} gate {gate}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_saved_before_this_slice_still_gets_its_findings_back() {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    push(&ctx, 10, NEXT).await;
+    play(&ctx, &next_turn(13)).await;
+    play(&ctx, &ready(14, NEXT, Some(40))).await;
+    let note = asks(&p)[0].clone();
+    // #2946 kept the place after which the visit starts: the read at 6.
+    revise(&p, "coordinator", "doc.coordinator.pool", |r| {
+        let row = &mut r["row"];
+        row["routing"]["review"]["visit"] = json!(6);
+        row["proofs"]["requests"][note.place.seq.to_string()]["visit"] = json!(6);
+    })
+    .await;
+    play(&ctx, &receipt(&note, 15, NEON, "findings")).await;
+    assert_eq!(told(&p), (1, 1));
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_status_dates_the_request_that_a_later_failure_answers() {
+    for (known, sent) in [("owned", 0), ("before the task", 0), ("first visit", 1)] {
+        let mut w = writer(3);
+        w.body["family"] = json!("gpt");
+        let (p, unit, ctx) = setup_unopened(19, true, Some(MAIN), Some(w)).await;
+        let answering = p.answer_requests(&unit).await;
+        let named = |seq| asked(status(seq, MAIN), "req-known");
+        if known != "owned" {
+            play(&ctx, &named(4)).await;
+        }
+        play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
+        play(&ctx, &pr(6, "read", HEAD, Some(12))).await;
+        if known == "owned" {
+            play(&ctx, &named(8)).await;
+        }
+        if known != "first visit" {
+            push(&ctx, 10, NEXT).await;
+            push(&ctx, 13, HEAD).await;
+        }
+        play(&ctx, &ready(16, HEAD, Some(40))).await;
+        let failed = refused(17, "BLOCKED", "checks_failed");
+        play(&ctx, &asked(failed, "req-known")).await;
+        assert_eq!(told(&p), (sent, sent), "{known}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn any_later_lander_event_that_names_main_overtakes_a_failure() {
+    let wait = |seq| {
+        let mut m = asked(refused(seq, "WAIT", "checks_failed"), "req-wait");
+        m.body["retry"] = json!(true);
+        m.body["main"] = json!(LATER);
+        m
+    };
+    let unread = |seq| {
+        let mut m = status(seq, LATER);
+        m.body["main"] = Value::Null;
+        m
+    };
+    for (case, events) in [
+        ("a wait", vec![wait(21)]),
+        ("then unread", vec![status(21, LATER), unread(22)]),
+        ("unread first", vec![unread(22), status(21, LATER)]),
+    ] {
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        for m in &events {
+            play(&ctx, m).await;
+        }
+        play(&ctx, &refused(20, "BLOCKED", "checks_failed")).await;
+        assert_eq!(told(&p), (0, 0), "{case}");
+        let mut fresh = refused(23, "BLOCKED", "checks_failed");
+        fresh.body["main"] = json!(LATER);
+        play(&ctx, &fresh).await;
+        assert_eq!(told(&p), (1, 1), "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}

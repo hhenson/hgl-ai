@@ -216,8 +216,9 @@ current visit, for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
 with any other failure is refused as contradictory. Only the typed fields of
 `evt.lander.refused` count, and only with `retry` false at the current head.
-The request it answers must first be seen in this visit, and no later lander
-event may have named another main. Any other refusal, a lander status,
+The request it answers must first be seen in this visit, in a status or a
+refusal, and no later lander event may have named another main. An event that
+could not read `main` hides no earlier one. Any other refusal, a lander status,
 evidence for another visit and contradictory answers send nothing back.
 Contradictory answers still go to the controller. A refusal that comes
 before its PR's task is known is kept with the PR until then.
@@ -237,7 +238,8 @@ decision or bind is out, and until then it is decided again from what is
 known. While it stands, no review goes out for that head. Each Ready that
 arrives there after the note records one wait. A new head, or a push that
 returns to this one, starts a new visit and its review carries the earlier
-findings. An earlier event that comes late starts none. A note that is out gets its
+findings. An order belongs to the visit in which its Ready stands, by EVT
+place, so an earlier event that comes late sends nothing again. A note that is out gets its
 decision even if the head has moved. A bind that has not won is made void.
 
 The note quotes the receipt from its EVT place, or the line saved in the

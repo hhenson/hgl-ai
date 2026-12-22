@@ -309,7 +309,7 @@ impl Row {
     fn visits(&self, order: &Order) -> bool {
         !self.work.ended
             && self.review.visit().is_some_and(|now| {
-                order.visit == now.id && order.intent.pr == now.pr && order.intent.head == now.head
+                now.holds(order.visit) && order.intent.pr == now.pr && order.intent.head == now.head
             })
     }
 }

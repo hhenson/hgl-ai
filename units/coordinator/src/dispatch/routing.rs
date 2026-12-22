@@ -369,6 +369,12 @@ fn main_key(repo: &str) -> Result<String> {
     ))
 }
 
+/// The newest `main` that a lander event named, and its place.
+fn known_main(doc: &Value) -> Option<(u64, &str)> {
+    let known = doc.get("known").unwrap_or(doc);
+    Some((known["at"].as_u64()?, known["main"].as_str()?))
+}
+
 async fn published(hub: &dyn Hub, draft: &Draft, to: Option<&Seat>) -> Result<Option<u64>> {
     let Some(m) = hub
         .fetch(draft.id.as_deref().context("missing routing id")?)
@@ -397,18 +403,33 @@ impl Dispatch {
             .and_then(|a| a.repo.as_ref())
             .context("missing lander repository")?;
         let k = main_key(repo)?;
-        let main = if m.env.kind == "evt.lander.status" {
-            &m.body["main"]
-        } else {
+        let main = if m.env.kind == "evt.lander.landed" {
             &m.body["merge"]["resulting_main"]
-        };
-        let value = json!({"at":m.place.seq,"main":main});
-        if let Some(old) = hub.doc_get(&k).await? {
-            if old.value["at"].as_u64().context("bad main place")? < m.place.seq {
-                hub.doc_update(&k, value, old.revision).await?;
-            }
         } else {
+            &m.body["main"]
+        };
+        let new = json!({"at":m.place.seq,"main":main});
+        let Some(old) = hub.doc_get(&k).await? else {
+            let mut value = new.clone();
+            if main.is_string() {
+                value["known"] = new;
+            }
             hub.doc_create(&k, value).await?;
+            return Ok(Some(repo.clone()));
+        };
+        let mut value = old.value.clone();
+        if value["at"].as_u64().context("bad main place")? < m.place.seq {
+            value = new.clone();
+        }
+        // An event that could not read `main` hides no move seen before it.
+        let known = known_main(&old.value);
+        if main.is_string() && known.is_none_or(|(at, _)| at < m.place.seq) {
+            value["known"] = new;
+        } else if let Some((at, main)) = known {
+            value["known"] = json!({"at":at,"main":main});
+        }
+        if value != old.value {
+            hub.doc_update(&k, value, old.revision).await?;
         }
         Ok(Some(repo.clone()))
     }
@@ -507,6 +528,8 @@ impl Dispatch {
             .current(task, &rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|_| !j.row.work.ended);
+        let ready_at = candidate.as_ref().map(|c| c.ready_at);
+        let visit = j.row.review.visit();
         let mut signoff = None;
         let mut review = None;
         let mut sendback = self.standing(hub, &j.row).await?;
@@ -517,10 +540,8 @@ impl Dispatch {
                 || j.row.faulted(c)
         }) {
             let main = hub.doc_get(&main_key(&task.repo)?).await?;
-            let known = main
-                .as_ref()
-                .and_then(|d| Some((d.value["at"].as_u64()?, d.value["main"].as_str()?)));
-            let main = known.map(|(_, main)| main);
+            let known = main.as_ref().and_then(|d| known_main(&d.value));
+            let main = main.as_ref().and_then(|d| d.value["main"].as_str());
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
             let signer = control(&rules, "architect");
@@ -621,7 +642,8 @@ impl Dispatch {
             let old = j.row.routing.slot(slot).clone();
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    o.visit == j.row.review.visit_id() && o.matches(i, rules_doc.revision)
+                    visit.as_ref().is_some_and(|v| v.holds(o.visit))
+                        && o.matches(i, rules_doc.revision)
                 }
                 (None, None) => true,
                 _ => false,
@@ -710,7 +732,9 @@ impl Dispatch {
                             crate::review::scope(task)
                         ),
                         trigger,
-                        visit: j.row.review.visit_id(),
+                        visit: ready_at
+                            .or(old.as_ref().map(|o| o.visit))
+                            .unwrap_or_default(),
                         intent,
                         revision: rules_doc.revision,
                         supersedes,

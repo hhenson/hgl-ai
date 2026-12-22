@@ -25,10 +25,19 @@ pub(crate) struct History {
 pub(crate) struct Visit {
     pub pr: u64,
     pub head: String,
-    /// The same however late an earlier event comes.
-    pub id: u64,
+    /// The EVT place of the push that returned to the head, or 0.
+    pub from: u64,
     /// The EVT place after which evidence can belong to it.
     pub after: u64,
+}
+
+impl Visit {
+    /// Whether something that rests on this EVT place belongs here. Compare
+    /// places, never two visits: an earlier event that comes late can show
+    /// that this visit is a return, or move the place it starts after.
+    pub fn holds(&self, at: u64) -> bool {
+        at >= self.from
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,11 +106,6 @@ impl History {
         self.pull.as_ref().map_or(0, |p| p.current().ready_after)
     }
 
-    /// Which visit of its head the PR is on.
-    pub fn visit_id(&self) -> u64 {
-        self.pull.as_ref().map_or(0, |p| p.current().visit)
-    }
-
     /// The open PR's current visit. Evidence and decisions for another one
     /// never apply to it.
     pub fn visit(&self) -> Option<Visit> {
@@ -110,7 +114,7 @@ impl History {
         Some(Visit {
             pr: pull.number,
             head: current.head?.clone(),
-            id: current.visit,
+            from: current.returned,
             after: current.ready_after,
         })
     }

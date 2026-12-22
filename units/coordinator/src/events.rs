@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 pub(crate) enum Fact {
     Rules,
-    Main,
+    // Where one ask stands, and `main` with it.
+    Main(crate::refusal::Ask),
     Receipt(Task, Box<crate::proof::Seen>),
     Seat(Worker),
     Ready(Task),
@@ -43,7 +44,7 @@ impl Fact {
             | Self::Wake(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
-            Self::Rules | Self::Main | Self::Other | Self::Pull(_) | Self::Refusal(_) => None,
+            Self::Rules | Self::Main(_) | Self::Other | Self::Pull(_) | Self::Refusal(_) => None,
         }
     }
 }
@@ -230,7 +231,12 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 b["main"].is_null() || b["main"].as_str().is_some_and(commit),
                 "invalid main"
             );
-            Ok(Fact::Main)
+            Ok(Fact::Main(crate::refusal::Ask {
+                repo: a.repo.clone().context("missing repository")?,
+                pr: a.pr.context("missing PR")?,
+                request: b["request"].as_str().unwrap_or_default().into(),
+                seq: m.place.seq,
+            }))
         }
         ("evt.lander.refused", 1) => Ok(Fact::Refusal(crate::refusal::Refusal::read(m)?)),
         ("evt.roles.receipt" | "evt.roles.signoff", 2) => {

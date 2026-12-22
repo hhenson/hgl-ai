@@ -76,6 +76,8 @@ struct SeatEffort {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Request {
     head: String,
+    /// The Ready that it rests on. #2946 kept the place its visit started
+    /// after, which `Visit::holds` reads the same way.
     visit: u64,
     worker: Worker,
     binding: Binding,
@@ -573,7 +575,7 @@ impl Proofs {
         let rules = pool.rules;
         let contributors = history.writers.contributors()?;
         let after = history.ready_after();
-        let visit = history.visit_id();
+        let visit = history.visit();
         let mut past = Vec::new();
         let mut receipts = Vec::new();
         let mut objections = Vec::new();
@@ -659,7 +661,7 @@ impl Proofs {
                 continue;
             }
             past.push(s);
-            if !here || request.visit != visit {
+            if !here || !visit.as_ref().is_some_and(|v| v.holds(request.visit)) {
                 continue;
             }
             if s.verdict == "findings" {
