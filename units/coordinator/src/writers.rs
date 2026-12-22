@@ -1,6 +1,6 @@
 //! Workflow 3. Keep only the bridge's link evidence, never notes or actions.
 use crate::{Rules, Task, worker::valid_family};
-use hgl_ai_kit::{Hub, Message, hub};
+use hgl_ai_kit::{Hub, Message, Seat, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,9 @@ struct Link {
     binding: Option<u64>,
     family: Option<String>,
     model: Option<String>,
+    account: Option<String>,
+    runtime: Option<String>,
+    started_at: Option<String>,
     role: Option<String>,
     start_head: Option<String>,
     end_head: Option<String>,
@@ -34,11 +37,59 @@ struct Link {
     task: Option<Task>,
 }
 
+impl Link {
+    // Older links omitted these three fields together. Restore them only
+    // from the original turn and check every field the old row did keep.
+    fn restore(&mut self, m: &Message) -> anyhow::Result<bool> {
+        let original: Self = serde_json::from_value(m.body.clone())?;
+        if self.started_at.is_none() {
+            self.account.clone_from(&original.account);
+            self.runtime.clone_from(&original.runtime);
+            self.started_at.clone_from(&original.started_at);
+        }
+        Ok(!invalid_stamp(m) && *self == original)
+    }
+
+    fn contributor(&self) -> Result<String, &'static str> {
+        let seat: Seat =
+            serde_json::from_value(self.seat.clone()).map_err(|_| "invalid contributor seat")?;
+        let role = self.role.as_deref().ok_or("missing writer role")?;
+        match &seat {
+            Seat::Worker { role: worker, .. }
+                if matches!(
+                    (worker.as_str(), role),
+                    ("impl", "implementor") | ("pin", "pin-updater")
+                ) =>
+            {
+                seat.key()
+            }
+            Seat::Topic { name, .. }
+                if matches!(
+                    role,
+                    "controller" | "architect" | "designer" | "triage" | "screen"
+                ) =>
+            {
+                Seat::Control { name: name.clone() }.key()
+            }
+            _ => return Err("conflicting writer seat and role"),
+        }
+        .map_err(|_| "invalid contributor seat")
+    }
+}
+
 // Check every supplied head even when another phase supplies the link.
 // A pin adds a contributor but no family. Validate before projecting the
-// link, since neither the account nor the envelope is kept in the row.
+// link, since the envelope and field presence are lost in the row.
 fn invalid_stamp(m: &Message) -> bool {
     let b = &m.body;
+    if let Some(parts) = &m.env.seat_parts
+        && serde_json::from_value::<Seat>(b["seat"].clone())
+            .ok()
+            .as_ref()
+            != Some(&parts.seat)
+    {
+        return true;
+    }
     if ["start_head", "end_head", "carried"].iter().any(|field| {
         b.get(field)
             .is_some_and(|v| !v.as_str().is_some_and(crate::events::commit))
@@ -59,20 +110,35 @@ impl Writers {
     // Slice 2 stored starts by turn ID without their EVT places. Resolve
     // all worker starts before choosing the earliest. A missing original
     // must not turn a later start into proof of a carried root.
-    pub async fn recover_first(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
-        if self.first_worker.is_some() || self.conflict {
+    pub async fn recover(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
+        if self.conflict {
             return Ok(());
+        }
+        for (id, end) in &mut self.ends {
+            if end.started_at.is_none()
+                && let Some(m) = hub.fetch(id).await?
+                && m.place.stream == hub::EVENTS
+                && m.place.seq > 0
+                && matches!(m.body["phase"].as_str(), Some("ended" | "failed"))
+                && m.body["can_write"] == true
+                && matches!(crate::events::fact(&m), Ok(crate::events::Fact::Turn(t)) if t == *task)
+            {
+                self.conflict |= !end.restore(&m)?;
+            }
         }
         let mut missing: BTreeSet<_> = self
             .starts
             .iter()
-            .filter(|(_, start)| start.seat["kind"] == "worker")
+            .filter(|(_, start)| {
+                start.started_at.is_none()
+                    || (self.first_worker.is_none() && start.seat["kind"] == "worker")
+            })
             .map(|(id, _)| id.clone())
             .collect();
         if missing.is_empty() {
             return Ok(());
         }
-        let mut first = None;
+        let mut first = self.first_worker.clone();
         let mut consider = |m: &Message, missing: &mut BTreeSet<String>| -> anyhow::Result<()> {
             let Some(id) = m.body["id"].as_str() else {
                 return Ok(());
@@ -86,13 +152,11 @@ impl Writers {
             {
                 return Ok(());
             }
-            if invalid_stamp(m)
-                || serde_json::from_value::<Link>(m.body.clone())? != self.starts[id]
-            {
-                self.conflict = true;
-            }
+            self.conflict |= !self.starts.get_mut(id).unwrap().restore(m)?;
             missing.remove(id);
-            if first.as_ref().is_none_or(|(at, _)| m.place.seq < *at) {
+            if m.body["seat"]["kind"] == "worker"
+                && first.as_ref().is_none_or(|(at, _)| m.place.seq < *at)
+            {
                 first = Some((m.place.seq, id.to_owned()));
             }
             Ok(())
@@ -122,22 +186,8 @@ impl Writers {
         Ok(())
     }
 
-    pub fn contributors(&self) -> Result<BTreeSet<String>, String> {
-        use hgl_ai_kit::Seat;
-        self.ends
-            .values()
-            .map(|end| {
-                let seat: Seat = serde_json::from_value(end.seat.clone())
-                    .map_err(|_| "invalid contributor seat")?;
-                match seat {
-                    Seat::Topic { name, .. } => Seat::Control { name }.key(),
-                    Seat::Worker { ref role, .. } if matches!(role.as_str(), "impl" | "pin") => {
-                        seat.key()
-                    }
-                    _ => Err("unknown contributor".into()),
-                }
-            })
-            .collect()
+    pub fn contributors(&self) -> Result<BTreeSet<String>, &'static str> {
+        self.ends.values().map(Link::contributor).collect()
     }
 
     pub fn author(&self, name: &str, role: &str, rules: &Rules) -> bool {
@@ -211,12 +261,17 @@ impl Writers {
         let mut tips = BTreeMap::new();
         let mut completed = BTreeSet::new();
         for (id, turn) in &self.ends {
+            turn.contributor()?;
             let began = self.starts.get(&turn.id);
             if !completed.insert(&turn.id)
                 || began.is_some_and(|s| {
                     s.task != turn.task
                         || s.host != turn.host
                         || s.model != turn.model
+                        || s.account != turn.account
+                        || s.runtime != turn.runtime
+                        || s.started_at.is_none()
+                        || s.started_at != turn.started_at
                         || s.role != turn.role
                         || (s.from_turn.is_some()
                             && turn.from_turn.is_some()

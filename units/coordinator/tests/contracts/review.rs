@@ -247,6 +247,7 @@ async fn a_push_supersedes_the_step_and_old_evidence_cannot_reopen_it() {
     second.body["family"] = json!("two");
     second.body["model"] = json!("model-b");
     second.body["seat"] = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+    second.body["role"] = json!("designer");
     play(&ctx, &second).await;
     let c = one(&ctx).await.choice.unwrap();
     assert_eq!(c.assessment.tier, 3);

@@ -622,7 +622,7 @@ async fn a_revision_retires_a_pending_final_and_uses_the_new_policy() {
 }
 
 #[tokio::test]
-async fn foreign_sender_and_conflicting_or_stale_proof_cannot_advance() {
+async fn foreign_sender_and_unmatched_answers_cannot_advance() {
     let (p, unit, ctx, m) = setup_route(19, true, false).await;
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
@@ -642,6 +642,16 @@ async fn foreign_sender_and_conflicting_or_stale_proof_cannot_advance() {
     wrong.body["family"] = json!("gpt");
     play(&ctx, &wrong).await;
     assert_eq!(asks(&p).len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn stale_proof_needs_a_fresh_request_and_a_conflicting_answer_escalates() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let note = asks(&p)[0].clone();
     play(&ctx, &status(11, NEXT)).await;
     let stale = receipt(&note, 12, NEON, "clean");
     play(&ctx, &stale).await;

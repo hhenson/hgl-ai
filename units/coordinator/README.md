@@ -111,10 +111,12 @@ writer independence before preferences. Include carried families from the
 first worker start on binding 1 at the root, even if main has reached it.
 For older rows, recover start order from retained bridge events using
 the task timeline when the event and turn IDs differ. A pin contributes
-its seat alone. Contradictory pin stamps and invalid heads block the chain.
+its seat alone. Check each writer's seat and role. Paired starts and ends
+must agree on account, runtime and start time as well as model and family.
+Contradictory pin stamps and invalid heads block the chain.
 
 A bridge finding on this PR and head sets the cutoff at its original
-event, even with a writer conflict or a mismatched reviewer stamp. A bad
+event, even with a writer conflict, zero main or mismatched reviewer stamp. A bad
 stamp proves no binding, effort or round. The first worker is `review`,
 later workers are `review-<stage>`. Preserve an eligible binding across
 rounds. The pool records the order before binding, then the decision
@@ -127,8 +129,9 @@ and its readers land. A played recipient checks the note and lost reply.
 An assignment would change task admission.
 
 Receipts must match the sent request and its historical binding. Compare
-the fixed envelope without the event ID and the complete body before
-accepting a repeated answer. Bound the evidence shown in round notes. Only
+the fixed envelope without the event ID and the complete body for
+checkout conflicts before applying local binding checks. Bound the
+evidence shown in round notes. Only
 the original receipt supplies its effort. Effort-constrained selection
 requires a bound seat event corroborated by bridge history. A fresh binding
 cannot satisfy an effort constraint until #2948. Runtime selectors wait

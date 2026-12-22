@@ -184,7 +184,7 @@ impl Journal {
                 None,
             ),
         };
-        journal.row.review.writers.recover_first(hub, task).await?;
+        journal.row.review.writers.recover(hub, task).await?;
         Ok((journal, revision))
     }
 
@@ -338,7 +338,7 @@ impl Dispatch {
             }
         }
         for row in &mut rows {
-            row.review.writers.recover_first(hub, &row.task).await?;
+            row.review.writers.recover(hub, &row.task).await?;
         }
         ensure!(
             hub.doc_get(KEY)

@@ -271,3 +271,102 @@ async fn a_checkout_has_one_full_answer_even_if_the_round_display_is_identical()
         assert!(answering.findings().is_empty());
     }
 }
+
+#[tokio::test]
+async fn zero_main_cannot_erase_a_targeted_finding_or_claim_a_checkout() {
+    for defect in ["both", "main", "checkout", "clean", "foreign", "pr"] {
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        play(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        let final_note = asks(&p)[1].clone();
+        let mut bad = receipt(&final_note, 53, CARBON, "findings");
+        if defect != "checkout" {
+            bad.body["main"] = json!("0".repeat(40));
+        }
+        if defect != "main" {
+            bad.body["receipt_checkout"]["main"] = json!("0".repeat(40));
+        }
+        match defect {
+            "clean" => bad.body["verdict"] = json!("clean"),
+            "foreign" => bad.env.sender = "forge".into(),
+            "pr" => {
+                bad.env.about.as_mut().unwrap().pr = Some(42);
+                bad.body["pr"] = json!(42);
+            }
+            _ => (),
+        }
+        for seq in [53, 54] {
+            bad.place.seq = seq;
+            bad.env.id = format!("carbon-{seq}");
+            let outcome = service().handle(&ctx, &bad).await;
+            if matches!(defect, "clean" | "foreign") {
+                assert!(matches!(outcome, Handled::Refused(_)));
+            } else {
+                assert_eq!(outcome, Handled::Done, "{defect}");
+            }
+        }
+        play(&ctx, &receipt(&final_note, 55, CARBON, "clean")).await;
+        play(&ctx, &changed(56)).await;
+        if matches!(defect, "both" | "main" | "checkout") {
+            assert_eq!(asks(&p).len(), 3, "{defect}");
+            assert_eq!(decisions(&p, "review")[2].body["binding"]["model"], NEON);
+        } else {
+            assert_eq!(asks(&p).len(), 2, "{defect}");
+        }
+        assert!(decisions(&p, "escalate").is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_zero_main_signoff_cannot_supply_the_architect() {
+    let (p, unit, ctx, m) = setup_route(19, true, true).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut bad = arch(8, HEAD);
+    bad.body["main"] = json!("0".repeat(40));
+    assert!(matches!(
+        service().handle(&ctx, &bad).await,
+        Handled::Refused(_)
+    ));
+    play(&ctx, &m).await;
+    assert_eq!(all(&p, "note.signoff").len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn conflicting_verified_answers_are_checked_before_the_local_binding() {
+    for change in ["account", "host", "family", "unrecorded"] {
+        for reverse in [false, true] {
+            let (p, unit, ctx, m) = setup_route(19, true, false).await;
+            let answering = p.answer_requests(&unit).await;
+            play(&ctx, &m).await;
+            let mut first = receipt(&asks(&p)[0], 41, NEON, "clean");
+            if change == "unrecorded" {
+                first.body["receipt_checkout"]["request"] = json!(999);
+            }
+            let mut other = first.clone();
+            other.place.seq = 42;
+            other.env.id = "other-answer".into();
+            match change {
+                "account" => other.env.account = Some("codex-a".into()),
+                "host" => other.env.sender = "bridge.host-a".into(),
+                "family" => other.body["family"] = json!("gpt"),
+                _ => other.body["limitations"] = json!("different"),
+            }
+            if reverse {
+                std::mem::swap(&mut first, &mut other);
+            }
+            play(&ctx, &first).await;
+            assert!(decisions(&p, "escalate").is_empty());
+            play(&ctx, &other).await;
+            play(&ctx, &changed(43)).await;
+            assert_eq!(decisions(&p, "escalate").len(), 1, "{change} {reverse}");
+            assert_eq!(
+                asks(&p).len(),
+                1 + usize::from(!reverse && change != "unrecorded")
+            );
+            assert!(answering.findings().is_empty());
+        }
+    }
+}

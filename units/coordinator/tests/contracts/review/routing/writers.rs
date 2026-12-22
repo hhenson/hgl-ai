@@ -182,6 +182,13 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
                 .as_object_mut()
                 .unwrap();
             assert!(writers.remove("first_worker").is_some());
+            for table in ["starts", "ends"] {
+                for link in writers[table].as_object_mut().unwrap().values_mut() {
+                    for field in ["account", "runtime", "started_at"] {
+                        assert!(link.as_object_mut().unwrap().remove(field).is_some());
+                    }
+                }
+            }
         })
         .await;
         play(&ctx, &ready(21, HEAD, Some(40))).await;
@@ -207,5 +214,60 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
         assert_eq!(c.writers, ["gpt".into(), "previous".into()].into());
         assert_eq!(asks(&p).len(), 1);
         assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn paired_implementor_stamps_must_agree_in_either_order_after_reload() {
+    for defect in ["none", "account", "runtime", "started_at", "role", "seat"] {
+        for reverse in [false, true] {
+            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+            let answering = p.answer_requests(&unit).await;
+            let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
+            start.body["model"] = json!("model-a");
+            start.body["family"] = json!("gpt");
+            start.body["carried"] = start.body["start_head"].clone();
+            start.body["wrote"] = json!(["previous"]);
+            let mut end = writer(8);
+            end.body["family"] = json!("gpt");
+            match defect {
+                "account" => end.body["account"] = json!("claude-b"),
+                "runtime" => end.body["runtime"] = json!("codex"),
+                "started_at" => end.body["started_at"] = json!("20261219T083001Z"),
+                "role" => {
+                    start.body["role"] = json!("pin-updater");
+                    end.body["role"] = json!("pin-updater");
+                }
+                "seat" => {
+                    end.env.seat = None;
+                    end.env.role = Some("implementor".into());
+                    end.env.seat_parts = Some(
+                        Seat::Worker {
+                            role: "impl".into(),
+                            repo: "demo".into(),
+                            issue: 13,
+                        }
+                        .into(),
+                    );
+                }
+                _ => (),
+            }
+            if reverse {
+                std::mem::swap(&mut start, &mut end);
+            }
+            play(&ctx, &start).await;
+            play(&ctx, &end).await;
+            play(&ctx, &ready(9, HEAD, Some(40))).await;
+            labels(&p, &ctx, 10, "demo", 13, "ordinary").await;
+            play(&ctx, &changed(11)).await;
+            let choice = one(&ctx).await.choice;
+            assert_eq!(
+                choice.is_ok(),
+                defect == "none",
+                "{defect} {reverse}: {choice:?}"
+            );
+            assert_eq!(asks(&p).len(), usize::from(defect == "none"));
+            assert!(answering.findings().is_empty());
+        }
     }
 }

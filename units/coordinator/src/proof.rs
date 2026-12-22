@@ -99,7 +99,7 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
             .is_some_and(|model| b["model"] != *model)
         || b.get("receipt_identity")
             .is_some_and(|i| *i != json!([role, b["family"], b["model"]]))
-        || !b["main"].as_str().is_some_and(hub::is_head)
+        || !b["main"].as_str().is_some_and(commit)
         || !b["evidence"].as_str().is_some_and(|s| !s.trim().is_empty())
         || !matches!(b["verdict"].as_str(), Some("clean" | "findings"))
         || (signoff && (b["kind"] != "signoff" || b["verdict"] != "clean"))
@@ -195,8 +195,7 @@ impl Seen {
                     .is_some_and(hub::is_host)
                 && b["repo"] == task.repo
                 && b["pr"] == pr
-                && b["head"] == head
-                && b["main"].as_str().is_some_and(commit),
+                && b["head"] == head,
             "invalid review target"
         );
         let reviewer = match identity(m, task, signoff) {
@@ -403,7 +402,6 @@ impl Proofs {
         let mut signers = BTreeSet::new();
         let mut answered = BTreeMap::new();
         let mut revoked = BTreeSet::new();
-        let mut findings_seen = BTreeSet::new();
         let mut unverified_findings = BTreeSet::new();
         let mut last_finding = None;
         let mut conflict = false;
@@ -430,10 +428,17 @@ impl Proofs {
                 continue;
             }
             let here = s.head == c.head && s.seq > after;
+            // A verified checkout has one answer for this target, even if
+            // our request or binding history cannot give that answer credit.
+            if let Some(q) = s.request
+                && let Some(previous) = answered.insert((&s.head, q), &s.original)
+            {
+                conflict |= here && (previous.is_empty() || previous != &s.original);
+                continue;
+            }
             // The target and bridge authenticate the finding independently
             // of any stage credit. A copied answer retains its first place.
-            if s.verdict == "findings" && answer.is_none_or(|key| findings_seen.insert(key)) && here
-            {
+            if s.verdict == "findings" && here {
                 last_finding = Some(s.seq);
             }
             let Some(reviewer) = &s.reviewer else {
@@ -466,12 +471,6 @@ impl Proofs {
                 || rules.family(&s.model).ok() != Some(s.family.as_str())
                 || s.base.is_some()
             {
-                continue;
-            }
-            if let Some(previous) = answered.insert(s.request, &s.original) {
-                if previous.is_empty() || previous != &s.original {
-                    conflict |= here && request.visit >= after;
-                }
                 continue;
             }
             past.push(s);
