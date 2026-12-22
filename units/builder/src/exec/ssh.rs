@@ -2926,7 +2926,7 @@ impl Executor for Ssh {
                 let count = out.len() + target.kept.len();
                 if count >= ARTIFACT_FILES
                     || total >= self.artifact_limit
-                    || target.kept.contains(&dest.join(name))
+                    || target.keeps(&dest.join(name))
                 {
                     continue;
                 }

@@ -21,7 +21,8 @@ pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
     }
 }
 
-/// Written when a builder of `host` that has lost the lane still accepted a build.
+/// Written when a builder of `host` that has lost the lane still accepted a build, or
+/// could not give a checkout back.
 pub(super) fn late_doc(host: &str) -> String {
     format!("doc.builder.late.{host}")
 }
@@ -79,7 +80,29 @@ impl Kept {
     }
 }
 
+/// What a former builder may have left since this one looked.
+struct Look {
+    queue: bool,
+    checkouts: bool,
+}
+
+impl Look {
+    const ALL: Look = Look {
+        queue: true,
+        checkouts: true,
+    };
+}
+
 impl Worker {
+    /// Whether to look again: the look failed, and its retry is then due.
+    fn looked(&self, what: &str, result: Result<()>) -> bool {
+        if let Err(error) = &result {
+            tracing::warn!(%error, "listing the {what} needs retry");
+            self.retry_landing.notify_one();
+        }
+        result.is_err()
+    }
+
     fn generation(&self) -> u64 {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -111,10 +134,19 @@ impl Worker {
                 .is_ok_and(|d| self.check_owner(&d.value).is_err())
     }
 
+    /// Have the successor look again at the queue and at the checkouts.
+    pub(super) async fn wake_successor(&self, h: &dyn Hub) -> Result<()> {
+        replace(h, &late_doc(&self.lane.cfg.host), json!({})).await?;
+        Ok(())
+    }
+
     /// Take a pending record: its new revision ends every earlier owner's write to it.
     pub(super) async fn claim_record(&self, h: &dyn Hub, mut d: Doc) -> Result<Doc> {
         while pending(&d.value) && self.generation() != 0 {
             self.check_owner(&d.value)?;
+            if d.value["owner"] == self.generation() {
+                break;
+            }
             d.value["owner"] = self.generation().into();
             match h.doc_update(&d.name, d.value.clone(), d.revision).await {
                 Ok(revision) => {
@@ -132,20 +164,15 @@ impl Worker {
 
     /// Start the queued builds that an earlier owner still accepted after this one had
     /// looked at the queue.
-    async fn adopt(&self, h: &Bus) -> Result<()> {
+    pub(super) async fn adopt(&self, h: &Bus) -> Result<()> {
         if self.shutdown.is_cancelled() {
             return Ok(());
         }
         for r in records(h.as_ref()).await? {
             let id = field(&r, "id")?;
-            if r["host"] != self.lane.cfg.host
-                || r["status"] != "queued"
-                || self.active.lock().unwrap().contains_key(id)
-            {
-                continue;
-            }
-            let d = get(h.as_ref(), id).await?;
-            if self.claim_record(h.as_ref(), d).await?.value["status"] == "queued" {
+            // The same request may come here meanwhile. The job that starts first takes
+            // the record.
+            if r["host"] == self.lane.cfg.host && r["status"] == "queued" {
                 self.dispatch(h.clone(), id.into());
             }
         }
@@ -191,8 +218,32 @@ impl Worker {
         }
     }
 
+    /// Free the checkouts whose user is an ended build. A former builder took such a one
+    /// after this one had read the record, and could not give it back.
+    pub(super) async fn free_left(&self, h: &dyn Hub) -> Result<()> {
+        let lane = self.lane.clone();
+        for id in tokio::task::spawn_blocking(move || lane.build_users()).await?? {
+            // A shell is such a user too. It has no record.
+            let Some(d) = h.doc_get(&key(&id)).await? else {
+                continue;
+            };
+            if d.value["host"] == self.lane.cfg.host
+                && !pending(&d.value)
+                && !self.active.lock().unwrap().contains_key(&id)
+            {
+                self.kept.add(&id);
+            }
+        }
+        self.free_kept(h).await;
+        Ok(())
+    }
+
     async fn kept_due(&self, h: &dyn Hub) {
         self.kept.added.notified().await;
+        self.kept_pause(h).await;
+    }
+
+    pub(super) async fn kept_pause(&self, h: &dyn Hub) {
         let clock = h.clock();
         self.lane
             .cfg
@@ -278,6 +329,10 @@ impl Worker {
         let mut late = h.doc_watch(&late_doc(&self.lane.cfg.host)).await?;
         self.beat(h.as_ref()).await?;
         self.reconcile_runs(h.clone()).await?;
+        let mut look = Look {
+            queue: false,
+            checkouts: self.looked("checkouts", self.free_left(h.as_ref()).await),
+        };
         let worker = self.clone();
         Ok(tokio::spawn(async move {
             let fence = async {
@@ -295,10 +350,9 @@ impl Worker {
                 bail!("lost ownership")
             };
             let joins = async {
-                let mut adopt = false;
                 loop {
                     tokio::select! {
-                        change = late.next() => { change.context("lost queue watch")??; adopt = true; }
+                        change = late.next() => { change.context("lost queue watch")??; look = Look::ALL; }
                         change = artifacts.next() => { change.context("lost artifact watch")??; }
                         _ = worker.retry_due(h.as_ref()) => {}
                     }
@@ -307,13 +361,12 @@ impl Worker {
                     if h.host().is_some() {
                         worker.resume_artifacts(h.clone(), false).await?;
                     }
-                    if adopt {
-                        if let Err(error) = worker.adopt(&h).await {
-                            tracing::warn!(%error, "listing the queue needs retry");
-                            worker.retry_landing.notify_one();
-                        } else {
-                            adopt = false;
-                        }
+                    if look.queue {
+                        look.queue = worker.looked("queue", worker.adopt(&h).await);
+                    }
+                    if look.checkouts {
+                        look.checkouts =
+                            worker.looked("checkouts", worker.free_left(h.as_ref()).await);
                     }
                     if let Err(error) = worker.resume_landings(h.as_ref()).await {
                         tracing::warn!(%error, "listing the landings needs retry");
