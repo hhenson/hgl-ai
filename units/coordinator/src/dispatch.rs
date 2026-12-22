@@ -868,6 +868,10 @@ impl Dispatch {
                 changed = row.review.writers.mark_conflict();
                 false
             }
+            Fact::ReceiptConflict(_) => {
+                row.proofs.mark_conflict();
+                false
+            }
             Fact::Turn(task) => {
                 row.routing.complete_turn(m);
                 changed = row.review.writers.record(m)?;
@@ -1001,21 +1005,25 @@ impl Unit for Dispatch {
             Ok(value) => value,
             Err(e) => return Handled::Stuck(e.to_string()),
         };
+        let writes =
+            |e: &Message| e.body["can_write"] == true || e.body["phase"] == "round-end-done";
         let m = match &original {
             Some(first)
                 if first.place.seq <= m.place.seq
                     && crate::writers::authenticated(first)
                     && crate::writers::authenticated(m)
-                    && (first.body["can_write"] == true
-                        || first.body["phase"] == "round-end-done") =>
+                    && (writes(first) || writes(m)) =>
             {
                 // The retained ID can resolve before either delivery was
                 // folded. A conflicting copy must invalidate the writer
-                // even if the original has already been acknowledged.
-                if (first.body != m.body
-                    || crate::writers::fixed(first) != crate::writers::fixed(m))
-                    && let Ok(Fact::Turn(task)) = fact(first)
+                // even if the original has already been acknowledged, and
+                // whichever copy claims the writer evidence.
+                if first.body != m.body || crate::writers::fixed(first) != crate::writers::fixed(m)
                 {
+                    let task = match (fact(first), fact(m)) {
+                        (Ok(Fact::Turn(task)), _) | (_, Ok(Fact::Turn(task))) => task,
+                        _ => return Handled::Refused("inconsistent event identity".into()),
+                    };
                     return match self
                         .handle_fact(ctx.hub.as_ref(), m, Fact::WriterConflict(task))
                         .await
@@ -1025,6 +1033,24 @@ impl Unit for Dispatch {
                     };
                 }
                 first
+            }
+            // Two authenticated answers for one target under one EVT ID
+            // contradict each other, in either delivery order. Exact copies
+            // fall through to the original below.
+            Some(first)
+                if first.place.seq <= m.place.seq
+                    && (first.env != m.env || first.body != m.body)
+                    && let (Ok(Fact::Receipt(task, _)), Ok(Fact::Receipt(again, _))) =
+                        (fact(first), fact(m))
+                    && task == again =>
+            {
+                return match self
+                    .handle_fact(ctx.hub.as_ref(), m, Fact::ReceiptConflict(task))
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(e) => Handled::Stuck(e.to_string()),
+                };
             }
             Some(first)
                 if first.env != m.env

@@ -174,15 +174,16 @@ fn invalid_stamp(m: &Message) -> bool {
 }
 
 impl Writers {
-    // Slice 2 stored starts by turn ID without their EVT places. Resolve
-    // all worker starts before choosing the earliest. A missing original
-    // must not turn a later start into proof of a carried root.
+    // Slice 2 stored links without their original events or EVT places.
+    // Each such legacy key stays pending until retained evidence resolves
+    // it. Compare every retained candidate for the key, not just the first,
+    // since the old row may already have acknowledged a contradictory one.
     pub async fn recover(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
         if self.conflict {
             return Ok(());
         }
         for (id, end) in &mut self.ends {
-            if (end.started_at.is_none() || !self.originals.events.contains_key(id))
+            if !self.originals.events.contains_key(id)
                 && let Some(m) = hub.fetch(id).await?
                 && m.place.stream == hub::EVENTS
                 && m.place.seq > 0
@@ -193,49 +194,49 @@ impl Writers {
                 self.conflict |= !end.restore(&m)? || !self.originals.record(&m)?;
             }
         }
-        let mut missing: BTreeSet<_> = self
+        let starts: BTreeSet<_> = self
             .starts
             .iter()
-            .filter(|(_, start)| {
-                start.started_at.is_none()
-                    || !self.originals.starts.contains_key(&start.id)
+            .filter(|(id, start)| {
+                !self.originals.starts.contains_key(*id)
                     || (self.first_worker.is_none() && start.seat["kind"] == "worker")
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let mut owed: BTreeSet<_> = self
+        let owed: BTreeSet<_> = self
             .done
             .keys()
             .filter(|id| !self.originals.completions.contains_key(*id))
             .cloned()
             .collect();
-        if missing.is_empty() && owed.is_empty() {
+        if starts.is_empty() && owed.is_empty() {
             return Ok(());
         }
         let mut first = self.first_worker.clone();
-        let mut consider = |m: &Message,
-                            missing: &mut BTreeSet<String>,
-                            owed: &mut BTreeSet<String>|
-         -> anyhow::Result<()> {
+        let mut found = BTreeSet::new();
+        let mut considered = BTreeSet::new();
+        let mut consider = |m: &Message| -> anyhow::Result<()> {
             if !authenticated(m)
+                || !considered.insert(m.place.seq)
                 || !matches!(crate::events::fact(m), Ok(crate::events::Fact::Turn(t)) if t == *task)
             {
                 return Ok(());
             }
             if m.body["phase"] == "round-end-done" {
                 let id = m.body["from_turn"].as_str().unwrap();
-                if owed.remove(id) {
+                if owed.contains(id) {
                     self.conflict |=
                         !self.done.get_mut(id).unwrap().restore(m)? || !self.originals.record(m)?;
                 }
                 return Ok(());
             }
             let id = m.body["id"].as_str().unwrap();
-            if m.body["phase"] != "started" || m.body["can_write"] != true || !missing.remove(id) {
+            if m.body["phase"] != "started" || m.body["can_write"] != true || !starts.contains(id) {
                 return Ok(());
             }
             self.conflict |=
                 !self.starts.get_mut(id).unwrap().restore(m)? || !self.originals.record(m)?;
+            found.insert(id.to_owned());
             if m.body["seat"]["kind"] == "worker"
                 && first.as_ref().is_none_or(|(at, _)| m.place.seq < *at)
             {
@@ -243,26 +244,21 @@ impl Writers {
             }
             Ok(())
         };
-        // Bridge starts normally use the turn ID as the event ID. For a
-        // separate event ID the task timeline indexes the retained event.
-        for id in missing.clone() {
-            if let Some(m) = hub.fetch(&id).await? {
-                consider(&m, &mut missing, &mut owed)?;
+        // Bridge starts normally use the turn ID as the event ID. The task
+        // timeline indexes every retained event, including a separate ID.
+        for id in &starts {
+            if let Some(m) = hub.fetch(id).await? {
+                consider(&m)?;
             }
         }
-        if !missing.is_empty() || !owed.is_empty() {
-            for (id, place) in crate::timeline::turns(hub, task).await? {
-                if let Some(m) = hub.fetch(&id).await?
-                    && m.place.seq == place
-                {
-                    consider(&m, &mut missing, &mut owed)?;
-                }
-                if missing.is_empty() && owed.is_empty() {
-                    break;
-                }
+        for (id, place) in crate::timeline::turns(hub, task).await? {
+            if let Some(m) = hub.fetch(&id).await?
+                && m.place.seq == place
+            {
+                consider(&m)?;
             }
         }
-        if missing.is_empty() {
+        if starts.iter().all(|id| found.contains(id)) {
             self.first_worker = first;
         }
         Ok(())
@@ -284,19 +280,35 @@ impl Writers {
             })
     }
 
+    fn pending(&self, m: &Message) -> bool {
+        let b = &m.body;
+        let key = |field: &str| b[field].as_str().unwrap_or_default();
+        match b["phase"].as_str() {
+            Some("round-end-done") => {
+                let id = key("from_turn");
+                self.done.contains_key(id) && !self.originals.completions.contains_key(id)
+            }
+            _ if b["can_write"] != true => false,
+            Some("started") => {
+                let id = key("id");
+                self.starts.contains_key(id) && !self.originals.starts.contains_key(id)
+            }
+            _ => {
+                self.ends.contains_key(&m.env.id) && !self.originals.events.contains_key(&m.env.id)
+            }
+        }
+    }
+
     pub fn mark_conflict(&mut self) -> bool {
         !std::mem::replace(&mut self.conflict, true)
     }
 
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
         let b = &m.body;
-        // A legacy completion lacks its event ID. A new delivery cannot
-        // establish which event completed the turn in the saved row.
-        if b["phase"] == "round-end-done"
-            && let Some(id) = b["from_turn"].as_str()
-            && self.done.contains_key(id)
-            && !self.originals.completions.contains_key(id)
-        {
+        // A legacy key lacks its original event. A new delivery cannot show
+        // which retained event the saved row acknowledged, so leave the key
+        // pending for recovery to compare every retained candidate.
+        if self.pending(m) {
             return Ok(false);
         }
         if (b["can_write"] == true || b["phase"] == "round-end-done")
@@ -351,8 +363,20 @@ impl Writers {
         if self.done.keys().any(|id| !self.ends.contains_key(id)) {
             return Err("missing owing turn");
         }
-        if self.done.keys().any(|id| !self.originals.completions.contains_key(id)) {
-            return Err("missing retained round end completion");
+        if self
+            .starts
+            .keys()
+            .any(|id| !self.originals.starts.contains_key(id))
+            || self
+                .ends
+                .keys()
+                .any(|id| !self.originals.events.contains_key(id))
+            || self
+                .done
+                .keys()
+                .any(|id| !self.originals.completions.contains_key(id))
+        {
+            return Err("unverified retained writer evidence");
         }
         let mut writers = BTreeSet::new();
         let mut links = BTreeMap::new();

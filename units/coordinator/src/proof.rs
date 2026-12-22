@@ -259,6 +259,10 @@ impl Proofs {
         }
     }
 
+    pub fn mark_conflict(&mut self) {
+        self.conflict = true;
+    }
+
     pub fn sent(&mut self, seq: u64, head: &str, visit: u64, worker: &Worker, binding: &Binding) {
         let r = Request {
             visit,

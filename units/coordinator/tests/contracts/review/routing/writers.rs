@@ -500,3 +500,181 @@ async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
         }
     }
 }
+
+// Strip a fold to the slice 2 row shape: no first worker, no original event
+// identity and no account, runtime or start time in the links.
+async fn slice_two(p: &Player, ctx: &Ctx, archive: bool) {
+    let key = if archive {
+        labels(p, ctx, 20, "demo", 13, "ordinary").await;
+        "doc.coordinator.task.demo.12"
+    } else {
+        "doc.coordinator.pool"
+    };
+    revise(p, "coordinator", key, |doc| {
+        let writers = doc["row"]["review"]["writers"].as_object_mut().unwrap();
+        writers.remove("first_worker");
+        writers.remove("originals");
+        for table in ["starts", "ends", "done"] {
+            for link in writers[table].as_object_mut().unwrap().values_mut() {
+                for field in ["account", "runtime", "started_at"] {
+                    link.as_object_mut().unwrap().remove(field);
+                }
+            }
+        }
+    })
+    .await;
+}
+
+async fn turn_timeline(p: &Player, turns: &[&Message]) {
+    let rows: Vec<_> = turns
+        .iter()
+        .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}))
+        .collect();
+    let last = turns.last().unwrap();
+    let doc = json!({"repo":"demo","issue":12,"rows":rows,
+        "folded":{"id":last.env.id,"place":last.place.seq}});
+    p.connect("state")
+        .doc_create("doc.state.timeline.demo.12", doc)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
+    for (case, valid) in [
+        ("done-extra", false),
+        ("start-note", false),
+        ("start-same-body", true),
+        ("done-exact", true),
+    ] {
+        for archive in [false, true] {
+            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+            let answering = p.answer_requests(&unit).await;
+            let mut turns = replayed_writer(case);
+            for m in &mut turns {
+                inject(&p, m);
+            }
+            // Slice 2 acknowledged the last copy without changing its row.
+            for m in &turns[..turns.len() - 1] {
+                play(&ctx, m).await;
+            }
+            slice_two(&p, &ctx, archive).await;
+            turn_timeline(&p, &turns.iter().collect::<Vec<_>>()).await;
+            play(&ctx, &ready(30, HEAD, Some(40))).await;
+            let choice = one(&ctx).await.choice;
+            assert_eq!(choice.is_ok(), valid, "{case} {archive}: {choice:?}");
+            assert_eq!(asks(&p).len(), usize::from(valid), "{case} {archive}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn slice_two_rows_judge_early_deliveries_only_with_the_timeline() {
+    for (case, valid) in [("start-replay", true), ("done-extra", false)] {
+        for archive in [false, true] {
+            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+            let answering = p.answer_requests(&unit).await;
+            let mut turns = replayed_writer(if case == "done-extra" {
+                case
+            } else {
+                "done-exact"
+            });
+            let mut copy = turns.pop().unwrap();
+            for m in &mut turns {
+                inject(&p, m);
+                play(&ctx, m).await;
+            }
+            slice_two(&p, &ctx, archive).await;
+            let mut retained: Vec<_> = turns.iter().collect();
+            // The start's event ID differs from its turn ID, so only the
+            // task timeline can resolve it.
+            assert_ne!(turns[0].env.id, turns[0].body["id"]);
+            let early = if case == "start-replay" {
+                turns[0].clone()
+            } else {
+                inject(&p, &mut copy);
+                retained.push(&copy);
+                copy.clone()
+            };
+            play(&ctx, &early).await;
+            play(&ctx, &ready(30, HEAD, Some(40))).await;
+            assert!(asks(&p).is_empty(), "{case} {archive}");
+            turn_timeline(&p, &retained).await;
+            play(&ctx, &changed(31)).await;
+            let choice = one(&ctx).await.choice;
+            assert_eq!(choice.is_ok(), valid, "{case} {archive}: {choice:?}");
+            assert_eq!(asks(&p).len(), usize::from(valid), "{case} {archive}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_slice_two_end_without_its_start_needs_its_retained_original() {
+    for (case, available) in [
+        ("direct", true),
+        ("direct", false),
+        ("envelope", true),
+        ("envelope", false),
+    ] {
+        for archive in [false, true] {
+            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+            let answering = p.answer_requests(&unit).await;
+            let mut turns = pin_handoff("direct", false);
+            turns.remove(0);
+            for m in &turns {
+                play(&ctx, m).await;
+            }
+            slice_two(&p, &ctx, archive).await;
+            let mut retained = pin_handoff(case, false);
+            retained.remove(0);
+            for (i, m) in retained.iter_mut().enumerate() {
+                if available || i > 0 {
+                    inject(&p, m);
+                }
+            }
+            play(&ctx, &ready(30, HEAD, Some(40))).await;
+            let valid = case == "direct" && available;
+            let choice = one(&ctx).await.choice;
+            assert_eq!(
+                choice.is_ok(),
+                valid,
+                "{case} {available} {archive}: {choice:?}"
+            );
+            assert_eq!(asks(&p).len(), usize::from(valid), "{case} {available}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_indexed_reading_turn_cannot_become_a_writer_under_its_id() {
+    for (case, valid) in [("writer", false), ("exact", true)] {
+        let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut turns = replayed_writer("end-exact");
+        turns.pop();
+        for m in &turns {
+            play(&ctx, m).await;
+        }
+        let mut reader = writer(20);
+        reader.env.id = "reader-end".into();
+        reader.body["id"] = json!("20261219T090000Z-reader");
+        reader.body["can_write"] = json!(false);
+        inject(&p, &mut reader);
+        let mut copy = reader.clone();
+        copy.place.seq = 21;
+        if case == "writer" {
+            copy.body["can_write"] = json!(true);
+        }
+        // Deliver the copy before the retained original.
+        play(&ctx, &copy).await;
+        play(&ctx, &reader).await;
+        play(&ctx, &ready(30, HEAD, Some(40))).await;
+        let choice = one(&ctx).await.choice;
+        assert_eq!(choice.is_ok(), valid, "{case}: {choice:?}");
+        assert_eq!(asks(&p).len(), usize::from(valid), "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}

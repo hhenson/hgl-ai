@@ -411,3 +411,40 @@ async fn checkout_conflicts_follow_the_target_sha_but_credit_requires_a_fresh_vi
         assert!(answering.findings().is_empty());
     }
 }
+
+#[tokio::test]
+async fn an_indexed_answer_id_keeps_one_answer_in_either_delivery_order() {
+    for (case, conflict) in [("changed", true), ("early", true), ("exact", false)] {
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let mut first = receipt(&asks(&p)[0], 41, NEON, "clean");
+        inject(&p, &mut first);
+        let mut copy = first.clone();
+        copy.place.seq = first.place.seq + 1;
+        if case != "exact" {
+            copy.body["limitations"] = json!("new limitations");
+        }
+        // The changed copy can arrive before the indexed original.
+        if case == "early" {
+            play(&ctx, &copy).await;
+            play(&ctx, &first).await;
+        } else {
+            play(&ctx, &first).await;
+            play(&ctx, &copy).await;
+        }
+        play(&ctx, &changed(copy.place.seq + 1)).await;
+        assert_eq!(
+            decisions(&p, "escalate").len(),
+            usize::from(conflict),
+            "{case}"
+        );
+        // Only an answer folded before its contradiction requests the next stage.
+        assert_eq!(
+            asks(&p).len(),
+            if case == "early" { 1 } else { 2 },
+            "{case}"
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
