@@ -285,6 +285,14 @@ impl Lane {
         }
     }
 
+    /// Read the step pool's figures again whenever `file`, the configuration this
+    /// builder was started with, changes (hgl-ai#3066).
+    pub fn follow_figures(&self, file: &Path) {
+        if let Some(pool) = &self.step_pool {
+            pool.follow(file);
+        }
+    }
+
     /// Reports run one at a time, each reading the mode under the lock, so the
     /// last report is never older than the last change.
     #[cfg(target_os = "macos")]
@@ -764,7 +772,10 @@ impl Lane {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             takeover_pending: promoting,
-            step_mode: self.conn.is_none().then(|| self.step_mode()),
+            step_mode: self.conn.is_none().then(|| match &self.step_pool {
+                Some(pool) => format!("{}; figures: {}", pool.mode(), pool.figures()),
+                None => self.step_mode(),
+            }),
         }
     }
 }
@@ -4397,7 +4408,7 @@ where
         .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib)
         .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
-        if let Some(gib) = cfg.builder.step_memory_gib {
+        if cfg.builder.step_memory_gib.is_some() {
             #[cfg(target_os = "macos")]
             let profiles = require_seatbelt && cfg.builder.image_digest.is_none();
             #[cfg(not(target_os = "macos"))]
@@ -4406,7 +4417,6 @@ where
                 profiles,
                 #[cfg(target_os = "macos")]
                 crate::exec::record::Records::new(root.join("records")),
-                gib,
                 &cfg.builder,
                 lane.runs.dir(),
                 &lane.logs,
@@ -4428,7 +4438,7 @@ where
                 }
                 pool
             };
-            tracing::info!(builder = %lane.label, "steps: {}", pool.mode());
+            tracing::info!(builder = %lane.label, "steps: {}; figures: {}", pool.mode(), pool.figures());
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));

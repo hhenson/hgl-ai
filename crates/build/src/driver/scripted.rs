@@ -1653,6 +1653,162 @@ fn a_waiting_step_shows_what_holds_it_until_it_starts() {
     assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
 }
 
+/// hgl-ai#3066 (owner, 22 December 2026): "critical so we can fix manually when
+/// something is not working as expected". A file that cannot be used changes nothing;
+/// the next good one starts the waiting step in the same process.
+#[test]
+fn a_step_held_by_a_figure_starts_once_the_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    let write = |backfill, growth| {
+        let mut cfg = hgl_ai_config::Config::new("lab1");
+        cfg.builder.step_memory_gib = Some(12);
+        cfg.builder.step_reserve_gib = Some(0);
+        cfg.builder.step_backfill_seconds = Some(backfill);
+        let text = toml::to_string(&cfg).unwrap();
+        let text = text.replace(
+            "[builder]",
+            &format!("[builder]\nstep_growth_percent = {growth}"),
+        );
+        std::fs::write(&file, text).unwrap();
+    };
+    write(120, 25);
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let time = host.script_clock();
+    host.follow(&file);
+    let peer = host.build().client(|| {});
+    let running = peer.take(6 << 30, false).unwrap();
+    assert!(peer.take(8 << 30, true).is_none());
+    time(120);
+    // It fits beside the running step, but the older request holds it back.
+    let build = pooled_build(&host, &[("held", 4, None)]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let mut seen = Vec::new();
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        let Some(wait) = &s.admission else { return };
+        assert_eq!(wait.reason, hgl_ai_proto::build::AdmissionBlock::Backfill);
+        seen.push(wait.figures.clone().unwrap());
+        match seen.len() {
+            1 => write(0, 101),
+            _ => write(0, 25),
+        }
+    });
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].contains("step_backfill_seconds=120 "), "{seen:?}");
+    assert!(seen[1].contains("step_backfill_seconds=120 "), "{seen:?}");
+    let why = "builder.step_growth_percent must be from 0 to 100";
+    assert!(
+        seen[1].contains("configuration file refused ") && seen[1].contains(why),
+        "{seen:?}"
+    );
+    let now = host.figures();
+    assert!(
+        now.contains("step_backfill_seconds=0 ") && now.contains("(changed "),
+        "{now}"
+    );
+    assert!(!now.contains("refused"), "{now}");
+    drop(running);
+}
+
+/// `[builder] step_max_parallel` over a 12 GiB pool.
+fn write_width(file: &Path, width: u32) {
+    let mut cfg = hgl_ai_config::Config::new("lab1");
+    cfg.builder.step_memory_gib = Some(12);
+    cfg.builder.step_reserve_gib = Some(0);
+    cfg.builder.step_max_parallel = Some(width);
+    cfg.save(file).unwrap();
+}
+
+/// r5 on #3152: a step queued while the width was larger headed the queue for good
+/// once an earlier step became the only one that could run next.
+#[test]
+fn a_width_lowered_to_one_does_not_leave_a_later_step_at_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    write_width(&file, 8);
+    let host = super::admission::Host::new(12 << 30, 32, true);
+    host.follow(&file);
+    let mut build = pooled_build(
+        &host,
+        &[
+            ("first", 4, Some("a")),
+            ("second", 4, Some("b")),
+            ("large", 12, Some("c")),
+        ],
+    );
+    build.recipe.steps[1].needs = vec!["step:first".into()];
+    let release = Gate::new();
+    let order = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        order.lock().unwrap().push(step.name.clone());
+        if step.name == "first" {
+            release.wait();
+        }
+        pass()
+    });
+    let mut lowered = false;
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        if !lowered && s.admission.as_ref().is_some_and(|w| w.step == "large") {
+            write_width(&file, 1);
+            lowered = true;
+            release.open();
+        }
+    });
+    assert!(lowered);
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    assert_eq!(*order.lock().unwrap(), ["first", "second", "large"]);
+}
+
+/// r5 on #3152: the steps already running can fill a lowered width. The step still
+/// queued cannot start then, so it holds back no other build.
+#[test]
+fn a_build_full_at_a_lowered_width_withdraws_its_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    write_width(&file, 8);
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let time = host.script_clock();
+    host.follow(&file);
+    let peer = host.build().client(|| {});
+    let build = pooled_build(
+        &host,
+        &[
+            ("a", 1, Some("a")),
+            ("b", 1, Some("b")),
+            ("large", 12, Some("c")),
+        ],
+    );
+    let release = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        if step.name != "large" {
+            release.wait();
+        }
+        pass()
+    });
+    let mut held = None;
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        let waits = s.admission.as_ref().is_some_and(|w| w.step == "large");
+        match held {
+            None if waits => {
+                time(120);
+                held = Some(peer.take(1 << 30, false).is_none());
+                write_width(&file, 2);
+                host.retry_waiter();
+            }
+            Some(true) if !waits => {
+                assert!(peer.take(1 << 30, false).is_some());
+                held = Some(false);
+                release.open();
+                release.open();
+            }
+            _ => {}
+        }
+    });
+    assert_eq!(held, Some(false));
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+}
+
 #[test]
 fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;

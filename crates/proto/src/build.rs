@@ -656,6 +656,9 @@ pub struct AdmissionWait {
     pub available_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_cores: Option<u32>,
+    /// The admission figures in force and when they last changed (hgl-ai#3066).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figures: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
