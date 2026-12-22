@@ -198,6 +198,10 @@ requires a bound seat event corroborated by bridge history. A fresh binding
 cannot satisfy an effort constraint until #2948. Runtime selectors wait
 for runtime evidence that receipt readers can authenticate.
 
+A landing closes its task only when its body holds against
+`evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
+alone and names each original receipt's EVT place.
+
 Lander status and landing events supply the observed main. The first
 request can precede this evidence. Current and disjoint proofs wait for
 a baseline. Only the lander proves Git carry. A configured architect

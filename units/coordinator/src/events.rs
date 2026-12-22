@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     About, Draft, Message,
     clock::parse_stamp,
-    hub::{is_head, is_host, is_id, is_repo, is_seat, is_sender, new_id},
+    hub::{is_head, is_host, is_id, is_repo, is_seat, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -138,55 +138,19 @@ fn turn(b: &Value) -> Result<()> {
     Ok(())
 }
 
-// As in v2 check_merge_sha, the all-zero head is not a landing. This
-// evidence can free a place even while state's picture is behind.
+// A landing can free a place even while state's picture is behind, so a
+// body that breaks its contract never closes a task. Review evidence belongs
+// to a landing by the rules alone. As in v2 check_merge_sha, the all-zero
+// head is not a landing, which the body's schema cannot say.
 fn landed(b: &Value, about: &About) -> Result<()> {
-    let merge = &b["merge"];
     ensure!(
-        about.head.as_deref().is_some_and(commit)
-            && merge["merge_commit"].as_str().is_some_and(commit)
-            && merge["resulting_main"].as_str().is_some_and(commit),
-        "invalid merge"
+        about.head.as_deref().is_some_and(commit),
+        "invalid landed head"
     );
-    if b["mark"] != "owner" || merge.get("previous_main").is_some() {
-        ensure!(
-            merge["previous_main"].as_str().is_some_and(commit),
-            "invalid previous main"
-        );
-    }
-    for unit in b["units"].as_array().context("missing units")? {
-        ensure!(unit["unit"].is_string(), "invalid unit");
-        for platform in unit["platforms"].as_array().context("missing platforms")? {
-            ensure!(
-                matches!(
-                    platform.as_str().and_then(|s| s.split_once('-')),
-                    Some(("linux" | "windows" | "macos", "arm64" | "x86_64"))
-                ),
-                "invalid platform"
-            );
-        }
-    }
-    match (b.get("mark").and_then(Value::as_str), b.get("override")) {
-        (None | Some("rules" | "owner"), None) => (),
-        (Some("override"), Some(record)) => {
-            ensure!(
-                record["request"].as_str().is_some_and(is_id)
-                    && record["by"].as_str().is_some_and(is_sender)
-                    && record["reason"].as_str().is_some_and(|s| !s.is_empty()),
-                "invalid override"
-            );
-            for line in record["unmet"]
-                .as_array()
-                .context("missing prerequisites")?
-            {
-                ensure!(
-                    matches!(line["status"].as_str(), Some("missing" | "fails")),
-                    "invalid prerequisite"
-                );
-            }
-        }
-        _ => bail!("invalid landing mark"),
-    }
+    ensure!(
+        crate::schema::accepts("evt.lander.landed.v1", b),
+        "invalid landing"
+    );
     Ok(())
 }
 
