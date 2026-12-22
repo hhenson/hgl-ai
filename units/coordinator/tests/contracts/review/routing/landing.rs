@@ -840,22 +840,60 @@ async fn a_broken_chain_is_told_while_a_signoff_is_due() {
     keeps_contracts(&mut p, &unit);
 }
 
+/// A receipt whose checkout had this `main`.
+fn seen_at(mut m: Message, main: &str) -> Message {
+    m.body["main"] = json!(main);
+    m.body["receipt_checkout"]["main"] = json!(main);
+    m
+}
+
 #[tokio::test]
-async fn an_unknown_main_never_stands_for_the_current_one() {
-    for carry in [false, true] {
-        let (p, unit, ctx, m) = setup_with_main(14, true, false, None).await;
-        if carry {
-            revise(&p, "rules", "doc.rules.rules", carries).await;
-        }
+async fn the_first_ask_needs_no_word_of_main_from_the_lander() {
+    // `main` can move between the two reviews of the second policy.
+    for (day, last) in [(14, None), (19, Some(MAIN)), (19, Some(NEXT))] {
+        let (mut p, unit, ctx, m) = setup_with_main(day, true, false, None).await;
         let _a = p.answer_requests(&unit).await;
         give(&ctx, &m).await;
         give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
-        // The lander may establish a carry. Only it can name `main`.
-        assert_eq!(asked(&p).len(), usize::from(carry));
-        if !carry {
-            give(&ctx, &status(42, MAIN)).await;
-            assert_eq!(asked(&p).len(), 1);
+        if let Some(main) = last {
+            assert!(asked(&p).is_empty());
+            let clean = receipt(&asks(&p)[1], 42, CARBON, "clean");
+            give(&ctx, &seen_at(clean, main)).await;
         }
+        assert_eq!(asked(&p).len(), 1, "{day} {last:?}");
+        assert_eq!(asks(&p).len(), 1 + usize::from(last.is_some()));
+        assert!(decisions(&p, "escalate").is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn the_landers_word_of_main_replaces_that_of_a_checkout() {
+    for unread in [false, true] {
+        let (p, unit, ctx, m) = setup_with_main(14, true, false, None).await;
+        let _a = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        queue(&p, asked(&p).first()).await;
+        if unread {
+            // The checkout counts no more, and nothing else tells `main`.
+            let mut no = re(&p, stands(42, MAIN, "missing"));
+            no.body["main"] = Value::Null;
+            give(&ctx, &no).await;
+            assert_eq!(asks(&p).len(), 1);
+            let said = decisions(&p, "escalate");
+            assert_eq!(said.len(), 1);
+            let why = said[0].body["reason"].as_str().unwrap();
+            assert!(why.contains("current main unknown"), "{why}");
+        }
+        // `main` has moved past the review, so another one is due.
+        give(&ctx, &re(&p, stands(43, NEXT, "missing"))).await;
+        assert_eq!(asks(&p).len(), 2);
+        let again = receipt(&asks(&p)[1], 44, NEON, "clean");
+        give(&ctx, &seen_at(again, NEXT)).await;
+        give(&ctx, &re(&p, stands(45, NEXT, "holds"))).await;
+        assert_eq!((asks(&p).len(), asked(&p).len()), (2, 1));
+        assert_eq!(decisions(&p, "escalate").len(), usize::from(unread));
     }
 }
 

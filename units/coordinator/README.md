@@ -207,9 +207,13 @@ A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
 alone and names each original receipt's EVT place.
 
-Lander status and landing events supply the observed main. The first
-request can precede this evidence. Current and disjoint proofs wait for
-a baseline. Only the lander proves Git carry. A configured architect
+Lander status and landing events supply the observed main. The lander names
+`main` only for an ask, so the first ask cannot wait for one (#3386). While
+no event names `main`, go by the checkout of the newest review that counts.
+That orders the reviews and the ask, and proves nothing: the lander judges
+each ask against the real `main`, and its word replaces the checkout's. A
+review that it did not count gives no such baseline. Only the lander proves
+Git carry. A configured architect
 outside the contributors can sign the current visit independently.
 
 ## Send-backs
