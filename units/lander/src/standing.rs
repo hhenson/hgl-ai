@@ -50,6 +50,10 @@ impl Unmet {
     pub(crate) fn is_end(&self) -> bool {
         self.end.is_some()
     }
+
+    pub(crate) fn is_on(&self, item: usize) -> bool {
+        self.item == Some(item)
+    }
 }
 
 impl std::fmt::Display for Unmet {

@@ -5,29 +5,19 @@ use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    git::{CommitIdentity, GitEndpoint, GitWorkspace, full_head},
+    attempt::{Answer, Attempt, question},
+    git::{CommitIdentity, GitEndpoint, GitWorkspace, Pushed, full_head},
     standing::{Status, blocked, ends},
 };
 
 pub const MARK: &str = "refs/lander/mark";
 pub const MAIN: &str = "refs/heads/main";
+const PROBE: &str = "refs/lander/probe/";
 
 pub struct Remotes {
     pub ws: GitWorkspace,
     pub forge: GitEndpoint,
     pub mirror: GitEndpoint,
-    #[cfg(feature = "integration")]
-    receiver: Option<Simulation>,
-}
-
-/// One PR in a disposable repository. The fixture supplies the source
-/// binding and the visit that earned the evidence. Neither is inferred
-/// from the current pull ref or added to the shared contracts (#2962).
-#[cfg(feature = "integration")]
-struct Simulation {
-    primary: std::sync::Arc<GitWorkspace>,
-    prs: Vec<u64>,
-    visit: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,63 +52,48 @@ impl Remotes {
             ws: GitWorkspace::for_landing().await?,
             forge,
             mirror,
-            #[cfg(feature = "integration")]
-            receiver: None,
         })
     }
 
-    #[cfg(feature = "integration")]
-    pub const TEST_SOURCE: &str = "refs/heads/author";
-    #[cfg(feature = "integration")]
-    pub const TEST_VISIT: &str = "refs/test/visit";
-
-    /// Played forge. Keep the original visit across restart, even if
-    /// the source has since returned to its previous SHA.
-    #[cfg(feature = "integration")]
-    pub async fn simulated(
-        primary: std::sync::Arc<GitWorkspace>,
-        mirror: GitEndpoint,
-        pr: u64,
-        visit: String,
-    ) -> Result<Self> {
-        ensure!(pr > 0 && full_head(&visit), "invalid simulated binding");
-        let forge = GitEndpoint::unauthenticated(primary.path().to_str().context("primary path")?);
-        let mut remotes = Self::new(forge, mirror).await?;
-        remotes.receiver = Some(Simulation {
-            primary,
-            prs: vec![pr],
-            visit,
-        });
-        Ok(remotes)
+    /// Ask the forge's receiver for its identity and, for a pull request, for
+    /// its source branch and the forge's facts about it and `issues`. The
+    /// question is a push that the receiver always refuses.
+    pub async fn ask(&self, about: Option<(u64, &[u64])>) -> Result<Answer> {
+        let name = format!("{PROBE}{}", hub::new_id());
+        let object = self.empty_commit("lander question", &[]).await?;
+        let options = about.map_or_else(Vec::new, |(pr, issues)| question(pr, issues));
+        let moves = [(object.as_str(), name.as_str(), "")];
+        let pushed = self.ws.push_together(&self.forge, &moves, &options).await?;
+        if pushed.taken {
+            self.ws.delete_ref(&self.forge, &name, &object).await?;
+            anyhow::bail!("the forge has no receiver that checks a landing");
+        }
+        Answer::read(&pushed.output, about.map(|(pr, _)| pr))
     }
 
-    /// The played forge can take this pull request too. The one visit it
-    /// guards belongs to the first.
-    #[cfg(feature = "integration")]
-    pub fn also_simulates(&mut self, pr: u64) {
-        self.receiver.as_mut().expect("simulation").prs.push(pr);
+    /// The identity of the forge's receiver. A copy of the repository or a
+    /// restored backup has another.
+    pub async fn identity(&self) -> Result<String> {
+        Ok(self.ask(None).await?.receiver)
     }
 
-    /// The empty tree is independent of any repository contents. Each mark
-    /// descends from the previous one, so the chain identifies the primary
-    /// without naming a host or path. Use a distinct nonce even on retries
-    /// with the same parent.
-    async fn next_mark(&self, previous: &str) -> Result<String> {
+    /// The empty tree is independent of any repository contents.
+    async fn empty_commit(&self, message: &str, parents: &[&str]) -> Result<String> {
         let tree = self.ws.run_checked(&["mktree"], None, Some(b"")).await?;
+        let (tree, who) = (tree.trim(), lander_identity());
+        self.ws
+            .commit_tree(tree, parents, message, &who, Time::UNIX_EPOCH)
+            .await
+    }
+
+    /// The mark commit of an attempt, after the mark `previous`.
+    pub async fn mark(&self, previous: &str, attempt: &Attempt) -> Result<String> {
         let parents: &[&str] = if previous.is_empty() {
             &[]
         } else {
             &[previous]
         };
-        self.ws
-            .commit_tree(
-                tree.trim(),
-                parents,
-                &format!("lander {} after {previous}", hub::new_id()),
-                &lander_identity(),
-                Time::UNIX_EPOCH,
-            )
-            .await
+        self.empty_commit(&attempt.message()?, parents).await
     }
 
     async fn current_mark(&self) -> Result<Option<String>> {
@@ -127,19 +102,31 @@ impl Remotes {
             .await
     }
 
-    /// The first Git action on startup or takeover. Losing the CAS means
-    /// the caller must stop and reacquire before attempting any recovery.
+    /// The first Git action on startup or takeover: no older push can land
+    /// after it. Losing the CAS means the caller must stop and reacquire
+    /// before attempting any recovery.
     pub async fn advance_mark(&self) -> Result<String> {
+        let receiver = self.identity().await?;
         let previous = self.current_mark().await?.unwrap_or_default();
-        self.advance_from(&previous).await
+        self.advance_from(&receiver, &previous).await
     }
 
-    async fn advance_from(&self, previous: &str) -> Result<String> {
-        let next = self.next_mark(previous).await?;
+    async fn advance_from(&self, receiver: &str, previous: &str) -> Result<String> {
+        let fence = Attempt::new(receiver, &hub::new_id(), None);
+        let next = self.mark(previous, &fence).await?;
         self.ws
             .push_ref(&self.forge, &next, MARK, Some(previous))
             .await?;
         Ok(next)
+    }
+
+    /// Every recovery read and write uses `forge`, so ask that endpoint.
+    pub(crate) async fn require(&self, primary: &str) -> Result<()> {
+        ensure!(
+            self.identity().await? == primary,
+            "attempt is not bound to this primary"
+        );
+        Ok(())
     }
 
     /// The primary that took `mark` still holds it or a later mark. Check
@@ -226,122 +213,36 @@ impl Remotes {
         })
     }
 
-    #[cfg(feature = "integration")]
-    pub async fn push_ref_fenced(&self, staged: &Staged, expected_mark: &str) -> Result<String> {
-        self.accept(staged, expected_mark, async || Ok(())).await
+    /// What can be checked before the evidence is read for the last time.
+    pub async fn ready(&self, staged: &Staged, mark: &str) -> Result<()> {
+        ensure!(
+            full_head(mark)
+                && full_head(&staged.merge)
+                && full_head(&staged.main)
+                && full_head(&staged.head)
+                && staged.pr > 0,
+            "invalid attempt"
+        );
+        self.verify_merge(staged).await?;
+        ensure!(
+            self.current_mark().await?.as_deref() == Some(mark),
+            "mark moved"
+        );
+        let pull = pull_ref(staged.pr);
+        let head = self.ws.remote_ref(&self.forge, &pull).await?;
+        ensure!(head.as_ref() == Some(&staged.head), "head moved");
+        Ok(())
     }
 
-    // #2962. Never create a recovery obligation for an endpoint that
-    // cannot compare the PR head as part of accepting main and the mark.
-    pub(crate) fn receiver(&self, pr: u64) -> Result<(&GitWorkspace, &str)> {
-        ensure!(pr > 0, "invalid PR");
-        #[cfg(feature = "integration")]
-        if let Some(sim) = &self.receiver {
-            ensure!(
-                self.forge.url == sim.primary.path().to_str().context("primary path")?
-                    && sim.prs.contains(&pr),
-                "wrong receiver"
-            );
-            return Ok((&sim.primary, &sim.visit));
-        }
-        anyhow::bail!("forge lacks atomic PR head verification")
-    }
-
-    /// Whether the forge can accept a landing at all (#2962).
-    pub fn accepts(&self) -> bool {
-        self.primary_id().is_ok()
-    }
-
-    /// The authoritative primary's own identity, which a copy of its refs
-    /// does not share. Only the receiver can supply it (#2962).
-    /// Every recovery read and write uses `forge`, so bind the identity to
-    /// that endpoint rather than only to the simulator.
-    pub(crate) fn primary_id(&self) -> Result<&str> {
-        #[cfg(feature = "integration")]
-        if let Some(sim) = &self.receiver {
-            ensure!(
-                self.forge.url == sim.primary.path().to_str().context("primary path")?,
-                "endpoint is not bound to this primary"
-            );
-            return Ok(sim.primary.repository_id());
-        }
-        anyhow::bail!("forge lacks atomic PR head verification")
-    }
-
-    /// A normal push omits an unchanged PR ref. Until the forge can check
-    /// the authoritative head in the acceptance transaction, refuse live
-    /// moves. A lost response still requires recovery, never a resend.
-    pub(crate) async fn accept(
-        &self,
-        staged: &Staged,
-        expected_mark: &str,
-        fence: impl AsyncFnOnce() -> Result<()>,
-    ) -> Result<String> {
-        #[cfg(not(feature = "integration"))]
-        {
-            let _ = (staged, expected_mark, fence);
-            anyhow::bail!("forge lacks atomic PR head verification");
-        }
-        #[cfg(feature = "integration")]
-        {
-            let (primary, visit) = self.receiver(staged.pr)?;
-            ensure!(
-                full_head(expected_mark)
-                    && full_head(&staged.merge)
-                    && full_head(&staged.main)
-                    && full_head(&staged.head)
-                    && staged.pr > 0,
-                "invalid attempt"
-            );
-            self.verify_merge(staged).await?;
-            ensure!(
-                self.current_mark().await?.as_deref() == Some(expected_mark),
-                "mark moved"
-            );
-            let next = self.next_mark(expected_mark).await?;
-            let pull = pull_ref(staged.pr);
-            ensure!(
-                self.ws.remote_ref(&self.forge, &pull).await?.as_ref() == Some(&staged.head),
-                "head moved"
-            );
-            // Transfer objects without changing any refs. The receiver
-            // verifies the source, visit and pull ref without writing them.
-            let source = self.ws.path().to_str().context("workspace path")?;
-            primary
-                .run_checked(
-                    &[
-                        "fetch",
-                        "--quiet",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        "--",
-                        source,
-                        &staged.merge,
-                        &next,
-                    ],
-                    None,
-                    None,
-                )
-                .await?;
-            let transaction = format!(
-                "verify {pull} {head}\nverify {branch} {head}\nverify {guard} {visit}\n\
-                 update {MAIN} {merge} {base}\nupdate {MARK} {next} {expected_mark}\n",
-                head = staged.head,
-                branch = Self::TEST_SOURCE,
-                guard = Self::TEST_VISIT,
-                merge = staged.merge,
-                base = staged.main
-            );
-            fence().await?;
-            primary
-                .run_checked(
-                    &["update-ref", "--no-deref", "--stdin"],
-                    None,
-                    Some(transaction.as_bytes()),
-                )
-                .await?;
-            Ok(next)
-        }
+    /// The one push of an attempt: `main` to the staged merge and the mark
+    /// from `mark` to `next`, together. The receiver checks what `next`
+    /// states. An error never says that `main` did not move.
+    pub async fn land(&self, staged: &Staged, mark: &str, next: &str) -> Result<Pushed> {
+        let moves = [
+            (staged.merge.as_str(), MAIN, staged.main.as_str()),
+            (next, MARK, mark),
+        ];
+        self.ws.push_together(&self.forge, &moves, &[]).await
     }
 
     /// A positive answer may be an ancestor: the owner may already have
@@ -354,12 +255,9 @@ impl Remotes {
         mark: &str,
         primary: &str,
     ) -> Result<(String, bool)> {
-        ensure!(
-            self.primary_id()? == primary,
-            "attempt is not bound to this primary"
-        );
+        self.require(primary).await?;
         let current = self.bound(mark).await?;
-        let new_mark = self.advance_from(&current).await?;
+        let new_mark = self.advance_from(primary, &current).await?;
         let landed = self.on_primary(staged).await?;
         if landed {
             self.advance_mirror(&staged.merge).await?;

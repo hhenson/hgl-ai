@@ -1,5 +1,7 @@
 //! Landing decisions and recovery.
+pub mod attempt;
 pub mod builds;
+pub mod count;
 pub mod evidence;
 pub mod git;
 pub mod history;
@@ -12,8 +14,10 @@ mod redact;
 pub mod review_facts;
 pub mod review_judge;
 pub mod review_policy;
+pub mod risk;
 mod schema;
 pub mod service;
 pub mod settings;
 pub mod standing;
 pub mod tier;
+pub mod visits;

@@ -54,7 +54,7 @@ async fn sibling(r: &Rig, rename: bool) -> Result<Staged> {
         .await?;
     ws.run_checked(&["update-ref", "refs/pull/34/head", &head], None, None)
         .await?;
-    ws.run_checked(&["update-ref", Remotes::TEST_SOURCE, &head], None, None)
+    ws.run_checked(&["update-ref", SOURCE, &head], None, None)
         .await?;
     let stage = r.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
     let diff = async |from: &str, to: &str| {
@@ -106,7 +106,15 @@ tiers.3.review_receipt = true
 "#,
     )?;
     r.remote
-        .landing_tier(target, &r.mark, &log, file.path(), scope, async || Ok(4))
+        .landing_tier(
+            target,
+            &r.mark,
+            &log,
+            file.path(),
+            scope,
+            (FULL, &risk(target, &log)),
+            async || Ok(4),
+        )
         .await
 }
 
@@ -244,7 +252,7 @@ async fn carried_authors_still_exclude_a_review_when_main_has_the_base() -> Resu
         let mut gate = peers.gate();
         gate.scope = &["units/"];
         let error = journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -304,7 +312,7 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
         let mut gate = peers.gate();
         gate.scope = &["units/"];
         let err = journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -328,7 +336,7 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
         let mut gate = peers.gate();
         gate.scope = &["units/"];
         journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),
@@ -375,7 +383,7 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
         let mut gate = peers.gate();
         gate.scope = &["units/"];
         journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 r.staged.clone(),
                 r.mark.clone(),

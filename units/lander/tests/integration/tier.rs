@@ -35,6 +35,13 @@ pub(super) fn events(t: Target<'_>) -> Vec<Message> {
     vec![issue, pr, opened, read]
 }
 
+const FULL: &str = "acme/hgl-ai";
+
+/// The risk evidence that the forge would have by these events.
+fn risk(t: Target<'_>, events: &[Message]) -> Value {
+    adaptor::document(t.repo, t.pr, t.head, events)
+}
+
 async fn directory(ws: &GitWorkspace, parent: &str, name: &str, subtree: &str) -> Result<String> {
     let tree = ws
         .run_checked(
@@ -88,6 +95,7 @@ async fn recompute_both_sides_of_a_rename_and_reread_settings() -> Result<()> {
                 events,
                 settings,
                 &["sensitive/", "docs/"],
+                (FULL, &risk(t, events)),
                 async || Ok(4),
             )
             .await
@@ -205,6 +213,7 @@ tiers.3.review_receipt = true
                     events,
                     settings,
                     &["crates/", "docs/"],
+                    (FULL, &risk(t, events)),
                     async || Ok(4),
                 )
                 .await
@@ -232,7 +241,15 @@ tiers.3.review_receipt = true
         // of the Git rename lies outside this narrower assignment.
         assert!(
             r.remote
-                .landing_tier(t, &r.mark, &events, settings, &["docs/"], async || Ok(4))
+                .landing_tier(
+                    t,
+                    &r.mark,
+                    &events,
+                    settings,
+                    &["docs/"],
+                    (FULL, &risk(t, &events)),
+                    async || Ok(4),
+                )
                 .await
                 .unwrap_err()
                 .to_string()
@@ -258,6 +275,47 @@ tiers.3.review_receipt = true
                 bar: None
             }
         );
+    }
+    Ok(())
+}
+
+/// The history here is whole, so it has the events of every closing issue.
+#[tokio::test]
+async fn closing_issues_count_by_the_whole_history() -> Result<()> {
+    let r = Rig::new().await?;
+    let t = Target {
+        repo: "hgl-ai",
+        pr: 34,
+        issue: 2385,
+        head: &r.staged.head,
+        main: &r.staged.main,
+    };
+    let file = tempfile::NamedTempFile::new()?;
+    let settings = "[landing]\noverriders=[]\n[github.gate.hgl-ai]\ntier3_paths=[]\n";
+    fs::write(file.path(), settings)?;
+    let check = async |events: &[Message]| {
+        let mut doc = risk(t, events);
+        adaptor::closes(&mut doc, adaptor::subject(FULL, 41, &[]));
+        let moved = adaptor::subject("acme/tools", 5, &[]);
+        adaptor::closes_moved(&mut doc, (FULL, 17), moved);
+        let scope = ["base", "change"];
+        let tail = async || Ok(events.len() as u64);
+        r.remote
+            .landing_tier(t, &r.mark, events, file.path(), &scope, (FULL, &doc), tail)
+            .await
+    };
+    let log = events(t);
+    assert_eq!(check(&log).await?.tier, 2);
+    for number in [41, 17] {
+        let mut raised = log[0].clone();
+        raised.env.id = format!("high-{number}");
+        raised.place.seq = 5;
+        raised.body["number"] = json!(number);
+        raised.body["names"] = json!(["risk-high"]);
+        raised.body["labels"] = json!([99]);
+        let raised = [&log[..], &[raised]].concat();
+        let why = check(&raised).await.unwrap_err().to_string();
+        assert!(why.contains("minimum 3"), "{number} {why}");
     }
     Ok(())
 }
@@ -292,6 +350,7 @@ tiers.3.review_receipt = true
                 slice,
                 file.path(),
                 &["base", "change"],
+                (FULL, &risk(t, slice)),
                 async || Ok(through),
             )
             .await

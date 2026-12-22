@@ -4,7 +4,7 @@ use crate::{
     evidence::{Passed, Target, carry},
     git::{full_head, parse_ls_remote_head},
     landing::{MAIN, MARK, Remotes, landing_ref, pull_ref},
-    schema, standing,
+    risk, schema, standing,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Message, hub};
@@ -16,7 +16,7 @@ use std::{
 };
 
 mod facts;
-pub(crate) use facts::from_originals;
+pub(crate) use facts::{LabelHistory, Labels, Seen, from_originals};
 #[cfg(test)]
 mod tests;
 
@@ -64,7 +64,7 @@ pub(crate) fn global_paths(settings: &Value, repo: &str) -> Result<Vec<String>> 
 
 const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
 
-fn has_label(labels: &[String], name: &str) -> bool {
+pub(crate) fn has_label(labels: &[String], name: &str) -> bool {
     labels.iter().any(|label| label.eq_ignore_ascii_case(name))
 }
 
@@ -86,7 +86,7 @@ impl Gate {
         Ok(serde_json::from_value(gate.clone())?)
     }
 
-    fn assess(&self, files: &BTreeSet<String>, labels: &facts::Labels) -> Result<Assessment> {
+    fn assess(&self, files: &BTreeSet<String>, labels: &Labels) -> Result<Assessment> {
         // Only the owner can resolve the effective prefixes, including [].
         let tier3_paths = self
             .tier3_paths
@@ -96,13 +96,21 @@ impl Gate {
         let pr = &labels.pr.current;
         // RepoGate defaults to needs-owner. An explicit [] disables only
         // the label check, never the separate owner thread read.
-        let question = |name: &str| has_label(issue, name) || has_label(pr, name);
+        let all = || {
+            [&labels.issue, &labels.pr]
+                .into_iter()
+                .chain(&labels.closing)
+        };
+        let question = |name: &str| all().any(|s| has_label(&s.current, name));
         let open = match &self.owner_question_labels {
             None => question("needs-owner"),
             Some(names) => names.iter().any(|name| question(name)),
         };
         if open {
-            return Err(standing::on(7, "owner-question label on PR or task"));
+            return Err(standing::on(
+                7,
+                "owner-question label on PR, task or closing issue",
+            ));
         }
         let touches = |prefixes: &[String]| {
             files
@@ -121,12 +129,8 @@ impl Gate {
             "invalid or conflicting task risk"
         );
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
-        let floor =
-            if risk == "sensitive" || labels.pr.high || labels.issue.high || touches(tier3_paths) {
-                3
-            } else {
-                2
-            };
+        let high = risk == "sensitive" || all().any(|s| s.high) || touches(tier3_paths);
+        let floor = if high { 3 } else { 2 };
         let minimum = floor.max(highest_tier(issue).unwrap_or(0));
         let tier =
             highest_tier(pr).with_context(|| format!("missing PR tier (minimum {minimum})"))?;
@@ -231,7 +235,10 @@ impl Remotes {
     /// Supply the bound task's scope and unfiltered EVT history. Read the
     /// current EVT position independently from the source after checking Git.
     /// Reopen the root-owned file each time, including the final dispatch check.
-    /// The Git mark detects takeover and does not grant the lease.
+    /// The Git mark detects takeover and does not grant the lease. `risk` is
+    /// the document of a refresh asked for under that lease, `full` the full
+    /// name of the repository.
+    #[allow(clippy::too_many_arguments)]
     pub async fn landing_tier(
         &self,
         t: Target<'_>,
@@ -239,9 +246,17 @@ impl Remotes {
         events: &[Message],
         settings: &Path,
         scope: &[&str],
+        (full, risk): (&str, &Value),
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<Assessment> {
-        let labels = facts::labels(t, events)?;
+        let seen = facts::seen(t, events)?;
+        // These are all the events there are, so also those of every issue.
+        let read = risk::Read {
+            events,
+            issues: &risk::named(risk),
+            seen: &seen,
+        };
+        let labels = risk::judge(risk, t, full, &read)?;
         let (assessment, _) = self
             .landing_tier_snapshot(t, Some(mark), &labels, settings, scope)
             .await?;
@@ -255,7 +270,7 @@ impl Remotes {
         &self,
         t: Target<'_>,
         mark: Option<&str>,
-        labels: &facts::Labels,
+        labels: &Labels,
         settings: &Path,
         scope: &[&str],
     ) -> Result<(Assessment, String)> {
@@ -283,14 +298,20 @@ impl Remotes {
     }
 }
 
-// Include redeliveries in coverage even though only originals count.
-pub(crate) fn require_current(events: &[Message], passed: &Passed, position: u64) -> Result<()> {
-    let through = events
+/// The last place read. Include redeliveries even though only originals count.
+pub(crate) fn covered(events: &[Message], passed: &Passed) -> Option<u64> {
+    events
         .iter()
         .filter(|m| m.place.stream == hub::EVENTS)
         .map(|m| m.place.seq)
         .chain(passed.iter().map(|r| *r.end()))
-        .max();
-    ensure!(through == Some(position), "landing evidence is not current");
+        .max()
+}
+
+pub(crate) fn require_current(events: &[Message], passed: &Passed, position: u64) -> Result<()> {
+    ensure!(
+        covered(events, passed) == Some(position),
+        "landing evidence is not current"
+    );
     Ok(())
 }

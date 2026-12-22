@@ -32,12 +32,12 @@ async fn a_later_attempt_cannot_dispatch_to_another_primary() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let (a, b) = twins().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
-    hub.cut(KEY, 2);
+    hub.cut(KEY, 3);
     let gate = peers.gate();
     let position = async || Ok(peers.events.len() as u64);
     assert!(
         journal
-            .dispatch(&a.remote, a.staged.clone(), a.mark.clone(), &gate, position)
+            .attempt(&a.remote, a.staged.clone(), a.mark.clone(), &gate, position)
             .await
             .is_err()
     );
@@ -47,7 +47,7 @@ async fn a_later_attempt_cannot_dispatch_to_another_primary() -> Result<()> {
     let record = journal.record().unwrap().clone();
     let mark_b = b.remote.advance_mark().await?;
     let err = journal
-        .dispatch(&b.remote, b.staged.clone(), mark_b.clone(), &gate, position)
+        .attempt(&b.remote, b.staged.clone(), mark_b.clone(), &gate, position)
         .await
         .unwrap_err();
     assert!(
@@ -65,7 +65,7 @@ async fn a_later_attempt_cannot_dispatch_to_another_primary() -> Result<()> {
         .await?;
     assert_eq!(staged, a.staged);
     journal
-        .dispatch(&correct, staged, mark_a, &gate, position)
+        .attempt(&correct, staged, mark_a, &gate, position)
         .await?;
     assert_eq!(a.primary.resolve_commit(MAIN).await?, a.staged.merge);
     Ok(())
@@ -77,7 +77,7 @@ async fn wrong_primary_cannot_erase_a_lost_success_or_publish_the_owed_event() -
     let (a, b) = twins().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
     journal
-        .dispatch(
+        .attempt(
             &a.remote,
             a.staged.clone(),
             a.mark.clone(),
@@ -102,7 +102,7 @@ async fn wrong_primary_cannot_erase_a_lost_success_or_publish_the_owed_event() -
     // A source move after acceptance cannot alter which primary landed.
     let later = commit(&a.primary, &[&a.staged.head], "later").await?;
     a.primary
-        .run_checked(&["update-ref", Remotes::TEST_SOURCE, &later], None, None)
+        .run_checked(&["update-ref", SOURCE, &later], None, None)
         .await?;
     let correct = a.restart().await?;
     assert!(next.recover(&correct).await?.is_some());
@@ -111,7 +111,7 @@ async fn wrong_primary_cannot_erase_a_lost_success_or_publish_the_owed_event() -
         Some(a.staged.merge.clone())
     );
     // Even an identical merge on B cannot let B finish A's record.
-    b.remote.push_ref_fenced(&b.staged, &b.mark).await?;
+    b.push(&b.remote, &b.staged, &b.mark).await?;
     let mark_b = b.primary.resolve_commit(MARK).await?;
     refuse_recovery(&mut next, &hub, &b.restart().await?).await?;
     assert!(next.finish(&b.restart().await?).await.is_err());
@@ -144,10 +144,10 @@ async fn a_merge_on_another_primary_cannot_turn_a_miss_into_a_landing() -> Resul
     let (hub, clock) = MemoryHub::scripted();
     let (a, b) = twins().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
-    hub.cut(KEY, 2);
+    hub.cut(KEY, 3);
     assert!(
         journal
-            .dispatch(
+            .attempt(
                 &a.remote,
                 a.staged.clone(),
                 a.mark.clone(),
@@ -158,7 +158,7 @@ async fn a_merge_on_another_primary_cannot_turn_a_miss_into_a_landing() -> Resul
             .is_err()
     );
     let id = journal.record().unwrap().landed_id();
-    let mark_b = b.remote.push_ref_fenced(&b.staged, &b.mark).await?;
+    let mark_b = b.push(&b.remote, &b.staged, &b.mark).await?;
     drop(journal);
     clock.advance(TTL);
     let h = Arc::new(hub.connect("lander"));
@@ -179,9 +179,9 @@ async fn a_merge_on_another_primary_cannot_turn_a_miss_into_a_landing() -> Resul
 }
 
 // A copy of the refs and objects of A. It holds the same marks,
-// main and PR refs, but it is not the authoritative primary.
-async fn stale_copy(r: &Rig) -> Result<Remotes> {
-    let copy = Arc::new(GitWorkspace::new().await?);
+// main and PR refs, but its receiver has another identity.
+async fn stale_copy(r: &Rig) -> Result<(GitWorkspace, Remotes)> {
+    let copy = GitWorkspace::new().await?;
     let source = r.primary.path().to_str().unwrap();
     copy.run_checked(
         &[
@@ -196,22 +196,19 @@ async fn stale_copy(r: &Rig) -> Result<Remotes> {
         None,
     )
     .await?;
-    for name in [
-        MAIN,
-        MARK,
-        "refs/pull/34/head",
-        Remotes::TEST_SOURCE,
-        Remotes::TEST_VISIT,
-    ] {
+    for name in [MAIN, MARK, "refs/pull/34/head", SOURCE, VISIT] {
         assert_eq!(
             copy.resolve_commit(name).await?,
             r.primary.resolve_commit(name).await?
         );
     }
-    Remotes::simulated(copy, r.remote.mirror.clone(), 34, r.visit.clone()).await
+    receive(&copy).await?;
+    let forge = GitEndpoint::unauthenticated(copy.path().to_str().unwrap());
+    let remote = Remotes::new(forge, r.remote.mirror.clone()).await?;
+    Ok((copy, remote))
 }
 
-// A's own simulator, whose public forge endpoint now names the copy.
+// A's own workspace, whose forge endpoint now names the copy.
 async fn redirect(a: &Rig, stale: &Remotes) -> Result<Remotes> {
     let mut remote = a.restart().await?;
     remote.forge = stale.forge.clone();
@@ -230,9 +227,9 @@ async fn a_stale_copy_sharing_the_mark_cannot_settle_a_lost_success() -> Result<
     let (hub, _) = MemoryHub::scripted();
     let a = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
-    let stale = stale_copy(&a).await?;
+    let (_copy, stale) = stale_copy(&a).await?;
     journal
-        .dispatch(
+        .attempt(
             &a.remote,
             a.staged.clone(),
             a.mark.clone(),
@@ -264,18 +261,18 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let a = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
-    hub.cut(KEY, 2);
+    hub.cut(KEY, 3);
     let gate = peers.gate();
     let position = async || Ok(peers.events.len() as u64);
     assert!(
         journal
-            .dispatch(&a.remote, a.staged.clone(), a.mark.clone(), &gate, position)
+            .attempt(&a.remote, a.staged.clone(), a.mark.clone(), &gate, position)
             .await
             .is_err()
     );
     missed(&mut journal, &a).await?;
     // The copy shares the chain, including the mark recovery advanced.
-    let stale = stale_copy(&a).await?;
+    let (_copy, stale) = stale_copy(&a).await?;
     let redirected = redirect(&a, &stale).await?;
     let shown = copy_refs(&stale).await?;
     let mark = shown[1].clone().unwrap();
@@ -289,7 +286,7 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
             .await?;
         for _ in 0..2 {
             let err = journal
-                .dispatch(remote, staged.clone(), mark.clone(), &gate, position)
+                .attempt(remote, staged.clone(), mark.clone(), &gate, position)
                 .await
                 .unwrap_err();
             assert!(
@@ -307,7 +304,7 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
         .stage(34, &a.staged.main, &a.staged.head, Time::UNIX_EPOCH)
         .await?;
     journal
-        .dispatch(&correct, staged, mark, &gate, position)
+        .attempt(&correct, staged, mark, &gate, position)
         .await?;
     assert_eq!(a.primary.resolve_commit(MAIN).await?, a.staged.merge);
     assert_eq!(copy_refs(&stale).await?, shown);
@@ -315,13 +312,13 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_primary_simulator_redirected_to_a_copy_cannot_settle_a_lost_success() -> Result<()> {
+async fn a_workspace_redirected_to_a_copy_cannot_settle_a_lost_success() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let a = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
-    let stale = stale_copy(&a).await?;
+    let (_copy, stale) = stale_copy(&a).await?;
     journal
-        .dispatch(
+        .attempt(
             &a.remote,
             a.staged.clone(),
             a.mark.clone(),
@@ -354,13 +351,13 @@ async fn a_primary_simulator_redirected_to_a_copy_cannot_settle_a_lost_success()
 #[tokio::test]
 async fn resume_refuses_a_copy_or_redirected_endpoint_before_any_ref_action() -> Result<()> {
     let a = Rig::new().await?;
-    let stale = stale_copy(&a).await?;
-    let next = a.remote.push_ref_fenced(&a.staged, &a.mark).await?;
+    let (_copy, stale) = stale_copy(&a).await?;
+    let next = a.push(&a.remote, &a.staged, &a.mark).await?;
     let redirected = redirect(&a, &stale).await?;
     let shown = copy_refs(&stale).await?;
     let on_a = copy_refs(&a.remote).await?;
     assert_eq!(on_a, [Some(a.staged.merge.clone()), Some(next)]);
-    let primary = a.primary.repository_id();
+    let primary = a.receiver.as_str();
     for remote in [&redirected, &stale] {
         for _ in 0..2 {
             let err = remote

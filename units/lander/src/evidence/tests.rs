@@ -63,9 +63,18 @@ fn review(seq: u64, final_stage: bool, main: &str) -> Message {
     m
 }
 
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|&n| n.into()).collect()
+}
+
 fn check(events: &[Message], disjoint: bool) -> Checked<'static> {
+    check_as(&[], events, disjoint)
+}
+
+fn check_as(labels: &[&str], events: &[Message], disjoint: bool) -> Checked<'static> {
     Checked::check(
         target(),
+        &names(labels),
         events,
         |s| s == BASE,
         |_| {
@@ -107,23 +116,13 @@ fn hgl_ai_2513_and_hgraph_2215_before_and_across_a_main_move() {
 }
 
 #[test]
-fn bound_issue_and_each_original_survive_replay() {
-    let mut issue = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
-    issue.env.about.as_mut().unwrap().repo = Some("demo".into());
-    issue.body["number"] = json!(12);
-    let mut unrelated = issue.clone();
-    unrelated.place.seq += 1;
-    unrelated.env.id = "other-issue".into();
-    unrelated.body["number"] = json!(40);
-    unrelated.body["names"] = json!(["complexity:simple"]);
+fn each_original_survives_replay() {
     let mut a = review(41, false, MAIN);
     a.body["receipt_effort"] = json!("high");
     let b = review(53, true, MAIN);
-    let checked = check(&[writer(), issue, unrelated, b, a.clone(), a], true);
+    let checked = check(&[writer(), b, a.clone(), a], true);
     assert_eq!(checked.receipts.len(), 2);
     assert_eq!(checked.receipts[0].effort, Fact::Known("high".into()));
-    assert_eq!(checked.change.class, Fact::Known("complex".into()));
-    assert_eq!(checked.change.risk, Fact::Known("ordinary".into()));
 }
 
 #[test]
@@ -131,6 +130,7 @@ fn stamp_and_revocation_are_not_replaced_by_body_claims() {
     let r = review(41, false, MAIN);
     let revoked = Checked::check(
         target(),
+        &[],
         &[writer(), r.clone()],
         |s| s == BASE,
         |_| unreachable!(),
@@ -398,6 +398,7 @@ fn replay_retains_original_before_findings_and_revocation() {
     assert!(!judge(Ok(&policy(1, DEC19)), &checked.change, &checked.receipts).holds());
     let revoked = Checked::check(
         target(),
+        &[],
         &events,
         |s| s == BASE,
         |_| unreachable!(),
@@ -410,6 +411,7 @@ fn replay_retains_original_before_findings_and_revocation() {
     assert!(
         Checked::check(
             target(),
+            &[],
             &events,
             |s| s == BASE,
             |_| unreachable!(),
@@ -457,24 +459,19 @@ fn only_eligible_originals_supply_review_and_signoff_bases() {
     }
 }
 
+/// The forge's document alone names the class and the risk (#3274).
 #[test]
-fn only_a_new_label_snapshot_replaces_bound_labels() {
-    let mut labelled = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
-    let mut edit = evt!("forge/evt.forge.issue.v1.examples/ok/edited", 21);
-    let mut cleared = evt!("forge/evt.forge.issue.v1.examples/ok/unlabelled", 22);
-    for m in [&mut labelled, &mut edit, &mut cleared] {
-        m.env.id = format!("issue-{}", m.place.seq);
-        m.env.about.as_mut().unwrap().repo = Some("demo".into());
-        m.body["number"] = json!(12);
-    }
-    let mut events = vec![writer(), labelled, edit];
-    let c = check(&events, true).change;
-    assert_eq!(c.class, Fact::Known("complex".into()));
-    assert_eq!(c.risk, Fact::Known("ordinary".into()));
-    events.push(cleared);
+fn a_label_event_gives_no_class_and_no_risk() {
+    let mut event = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
+    event.env.about.as_mut().unwrap().repo = Some("demo".into());
+    event.body["number"] = json!(12);
+    let events = [writer(), event];
     let c = check(&events, true).change;
     assert!(matches!(c.class, Fact::Unknown(_)));
     assert!(matches!(c.risk, Fact::Unknown(_)));
+    let c = check_as(&["complexity:simple", "tooling", "risk:low"], &events, true).change;
+    assert_eq!(c.class, Fact::Known("simple".into()));
+    assert_eq!(c.risk, Fact::Known("low".into()));
 }
 
 #[test]
@@ -506,6 +503,7 @@ fn a_topic_writes_as_its_control_seat_only_on_its_binding_and_task() {
     replay.place.seq = 6;
     let checked = Checked::check(
         target(),
+        &[],
         &[replay, unchanged, signoff, writer()],
         |s| {
             assert_ne!(s, MAIN, "self-signoff requested ancestry");
@@ -559,6 +557,7 @@ fn carried_head_needs_known_writers_even_after_another_family_writes() {
     let facts = |start, base_on_main| {
         Checked::check(
             target(),
+            &[],
             &[start, end.clone(), review(4, false, MAIN)],
             |h| base_on_main && h == BASE,
             |_| unreachable!(),
@@ -665,9 +664,7 @@ fn sol_or_astra(seq: u64, final_stage: bool, family: &str) -> Message {
 #[test]
 fn writer_family_cannot_fill_either_december_stage_on_replay() {
     let doc = policy(1, DEC14);
-    let mut issue = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
-    issue.env.about.as_mut().unwrap().repo = Some("demo".into());
-    issue.body["number"] = json!(12);
+    let labels = ["complexity:complex", "risk:ordinary"];
     // The positive cases use independent fixture families for these model selectors.
     for (first, last, missing) in [
         ("gpt", "gpt", Some("first")),
@@ -679,7 +676,7 @@ fn writer_family_cannot_fill_either_december_stage_on_replay() {
         let astra = sol_or_astra(53, true, last);
         let mut replay = sol.clone();
         replay.place.seq = 60;
-        let facts = check(&[replay, astra, issue.clone(), sol, writer()], false);
+        let facts = check_as(&labels, &[replay, astra, sol, writer()], false);
         assert_eq!(facts.change.class, Fact::Known("complex".into()));
         assert_eq!(facts.change.risk, Fact::Known("ordinary".into()));
         assert_eq!(facts.receipts.len(), 2);
@@ -723,6 +720,7 @@ fn writer_conflict_projects_the_full_family_list_only_for_a_missing_review() {
     let assess = |events: &[Message]| {
         let facts = Checked::check(
             target(),
+            &[],
             events,
             |_| false,
             |_| unreachable!(),
@@ -773,10 +771,7 @@ fn only_the_authenticated_original_proves_its_effort() {
 
 #[test]
 fn a_writer_family_delta_cannot_request_ancestry_or_count_as_a_standard_review() {
-    let mut issue = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
-    issue.env.about.as_mut().unwrap().repo = Some("demo".into());
-    issue.body["number"] = json!(12);
-    issue.body["names"] = json!(["complexity:standard", "risk:ordinary"]);
+    let labels = names(&["complexity:standard", "risk:ordinary"]);
     let mut sol = sol_or_astra(41, false, "gpt");
     for delta in [false, true] {
         if delta {
@@ -784,7 +779,8 @@ fn a_writer_family_delta_cannot_request_ancestry_or_count_as_a_standard_review()
         }
         let facts = Checked::check(
             target(),
-            &[writer(), issue.clone(), sol.clone()],
+            &labels,
+            &[writer(), sol.clone()],
             |s| {
                 assert_ne!(s, MAIN, "writer family requested ancestry");
                 s == BASE
@@ -819,60 +815,55 @@ async fn retained_complex_policy_never_accepts_sol_alone_on_ambiguous_or_mixed_c
         .unwrap();
     let policy = PolicyDoc::read(&hub.connect("lander")).await.unwrap();
     let sol = sol_or_astra(41, false, "test-first");
-    let mut issue = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
-    issue.env.about.as_mut().unwrap().repo = Some("demo".into());
-    issue.body["number"] = json!(12);
     for (labels, class, risk) in [
         (
-            json!(["complexity:Complex", "risk:ordinary"]),
+            &["complexity:Complex", "risk:ordinary"][..],
             Some("complex"),
             Some("ordinary"),
         ),
         (
-            json!([
+            &[
                 "COMPLEXITY:complex",
                 "Complexity:COMPLEX",
                 "Risk:OrDiNaRy",
-                "risk:ordinary"
-            ]),
+                "risk:ordinary",
+            ][..],
             Some("complex"),
             Some("ordinary"),
         ),
         (
-            json!([
+            &[
                 "complexity:simple",
                 "Complexity:complex",
                 "risk:low",
-                "RISK:SENSITIVE"
-            ]),
+                "RISK:SENSITIVE",
+            ][..],
             None,
             None,
         ),
-        (json!(["Complexity:any", "RISK:any"]), None, None),
-        (json!(["complexity:other", "risk:unknown"]), None, None),
+        (&["Complexity:any", "RISK:any"][..], None, None),
+        (&["complexity:other", "risk:unknown"][..], None, None),
         (
-            json!(["complexity:simple", "COMPLEXITY:bad", "risk:SENSITIVE"]),
+            &["complexity:simple", "COMPLEXITY:bad", "risk:SENSITIVE"][..],
             None,
             Some("sensitive"),
         ),
         (
-            json!(["COMPLEXITY:Standard", "Risk:LOW"]),
+            &["COMPLEXITY:Standard", "Risk:LOW"][..],
             Some("standard"),
             Some("low"),
         ),
     ] {
-        issue.body["labels"] = json!((1..=labels.as_array().unwrap().len()).collect::<Vec<_>>());
-        issue.body["names"] = labels.clone();
-        let facts = check(&[writer(), issue.clone(), sol.clone()], false);
+        let facts = check_as(labels, &[writer(), sol.clone()], false);
         assert_eq!(
             facts.change.class.known().ok().map(String::as_str),
             class,
-            "{labels}"
+            "{labels:?}"
         );
         assert_eq!(
             facts.change.risk.known().ok().map(String::as_str),
             risk,
-            "{labels}"
+            "{labels:?}"
         );
         let result = judge(Ok(&policy), &facts.change, &facts.receipts);
         assert_eq!(result.revision, Some(rev.0));
@@ -881,7 +872,7 @@ async fn retained_complex_policy_never_accepts_sol_alone_on_ambiguous_or_mixed_c
         } else {
             assert!(
                 matches!(&result.outcome,Outcome::Stage{rule,stage,..} if rule=="gpt-only-complex" && stage=="final"),
-                "{labels} {result}"
+                "{labels:?} {result}"
             );
         }
     }
