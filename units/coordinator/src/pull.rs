@@ -4,6 +4,7 @@
 use crate::{
     Task,
     events::{commit, timestamp},
+    refusal::Refusals,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{Hub, Message, hub::is_repo};
@@ -139,17 +140,33 @@ impl Observation {
         })
     }
 
-    /// The task proved to own this PR, if any.
-    pub async fn owner(hub: &dyn Hub, repo: &str, number: u64) -> Result<Option<Task>> {
-        let saved = crate::evidence::recover::<Stage>(hub, &stage_key(repo, number)?).await?;
-        Ok(saved.and_then(|(stage, _)| stage.issue).map(|issue| Task {
-            repo: repo.into(),
-            issue,
-        }))
+    /// The task proved to own the PR that the lander answered for. Until one
+    /// is proved, keep the answer with the PR's other facts.
+    pub async fn answered(
+        hub: &dyn Hub,
+        (repo, pr): (&str, u64),
+        keep: impl FnOnce(&mut Refusals) -> bool,
+    ) -> Result<Option<Task>> {
+        let key = stage_key(repo, pr)?;
+        let (mut staged, revision) = match crate::evidence::recover::<Stage>(hub, &key).await? {
+            Some((stage, rev)) => (stage, Some(rev)),
+            None => (Stage::default(), None),
+        };
+        if let Some(issue) = staged.issue {
+            let repo = repo.into();
+            return Ok(Some(Task { repo, issue }));
+        }
+        if keep(&mut staged.refusals) {
+            crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
+        }
+        Ok(None)
     }
 
     // Refusal is permanent. A CAS miss instead leaves the event for redelivery.
-    pub async fn stage(&self, hub: &dyn Hub) -> Result<Result<Option<(Task, Pull)>, &'static str>> {
+    pub async fn stage(
+        &self,
+        hub: &dyn Hub,
+    ) -> Result<Result<Option<(Task, Staged)>, &'static str>> {
         let key = stage_key(&self.repo, self.number)?;
         let (mut staged, revision) = match crate::evidence::recover::<Stage>(hub, &key).await? {
             Some((stage, rev)) => (stage, Some(rev)),
@@ -174,7 +191,10 @@ impl Observation {
                     repo: self.repo.clone(),
                     issue,
                 },
-                staged.pull,
+                Staged {
+                    pull: staged.pull,
+                    refusals: staged.refusals,
+                },
             )
         })))
     }
@@ -191,6 +211,14 @@ fn stage_key(repo: &str, number: u64) -> Result<String> {
 struct Stage {
     issue: Option<u64>,
     pull: Pull,
+    #[serde(default)]
+    refusals: Refusals,
+}
+
+/// What a task takes over with its PR.
+pub(crate) struct Staged {
+    pub pull: Pull,
+    pub refusals: Refusals,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -222,6 +250,9 @@ struct Stamp {
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
     pub ready_after: u64,
+    /// The EVT place of the push that returned to this head, or 0 on the
+    /// head's first visit. History that comes late can set it, too.
+    pub returned: u64,
     pub awaiting_push: bool,
     // Visit history survives invalidation of the usable evidence below.
     had_binding_or_read: bool,
@@ -406,6 +437,7 @@ impl Pull {
                 if returning {
                     retired.remove(head);
                     c.ready_after = at;
+                    c.returned = at;
                     if let Some(read) = pending_read
                         && !matches!((read.issue, stamp.issue), (Some(a), Some(b)) if a != b)
                     {

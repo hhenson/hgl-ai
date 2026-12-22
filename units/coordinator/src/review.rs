@@ -24,6 +24,25 @@ pub(crate) struct History {
     pub step: Option<ReviewDecision>,
 }
 
+/// One stay of a PR at a head.
+pub(crate) struct Visit {
+    pub pr: u64,
+    pub head: String,
+    /// The EVT place of the push that returned to the head, or 0.
+    pub from: u64,
+    /// The EVT place after which evidence can belong to it.
+    pub after: u64,
+}
+
+impl Visit {
+    /// Whether something that rests on this EVT place belongs here. Compare
+    /// places, never two visits: an earlier event that comes late can show
+    /// that this visit is a return, or move the place it starts after.
+    pub fn holds(&self, at: u64) -> bool {
+        at >= self.from
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Ready {
     at: u64,
@@ -90,12 +109,21 @@ impl History {
         self.pull.as_ref().map_or(0, |p| p.current().ready_after)
     }
 
-    /// The open PR, its head and the EVT place its visit starts after.
-    /// Evidence and decisions for another visit never apply to this one.
-    pub fn visit(&self) -> Option<(u64, String, u64)> {
+    /// The open PR's current visit. Evidence and decisions for another one
+    /// never apply to it.
+    pub fn visit(&self) -> Option<Visit> {
         let pull = self.pull.as_ref().filter(|p| !p.closed)?;
         let current = pull.current();
-        Some((pull.number, current.head?.clone(), current.ready_after))
+        Some(Visit {
+            pr: pull.number,
+            head: current.head?.clone(),
+            from: current.returned,
+            after: current.ready_after,
+        })
+    }
+
+    pub fn has_pull(&self) -> bool {
+        self.pull.is_some()
     }
 
     pub fn active(&self) -> bool {

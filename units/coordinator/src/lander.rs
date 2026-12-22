@@ -7,11 +7,12 @@ use hgl_ai_kit::{
     About, Message,
     hub::{is_head, is_id, is_repo},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One statement about the ask for a pull request at a head. The lander can
 /// omit the task, so a reader finds it by repository and pull request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Answer {
     pub repo: String,
     pub pr: u64,
@@ -19,17 +20,47 @@ pub(crate) struct Answer {
     /// Absent only where the lander has not read the head.
     pub head: Option<String>,
     pub seq: u64,
+    /// The request whose ask this is about. The watcher names none.
+    pub request: Option<String>,
     pub what: What,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum What {
     /// Where the ask stands. It never ends the ask.
-    Status { review_missing: bool },
+    Status(Review),
     /// The operator took the ask out of the queue.
     Dropped,
     /// The watcher reports a gate that waits as not run (workflow 4).
     NotRun,
+}
+
+/// What the lander says of the review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Review {
+    Holds,
+    Missing,
+    /// A receipt is of one of these families, which wrote the change.
+    Wrote(Vec<String>),
+    /// Who wrote the change is not known: a turn is missing at this head.
+    Breaks(String),
+}
+
+impl Review {
+    fn read(b: &Value) -> Self {
+        let line = |l: &Value| l["name"] == "receipt" && l["status"] != "holds";
+        if !b["lines"].as_array().into_iter().flatten().any(line) {
+            return Self::Holds;
+        }
+        let why = &b["review"];
+        if let Some(head) = text(&why["breaks_at"]) {
+            return Self::Breaks(head);
+        }
+        match why["wrote"].as_array() {
+            Some(wrote) => Self::Wrote(wrote.iter().filter_map(text).collect()),
+            None => Self::Missing,
+        }
+    }
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -58,7 +89,7 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
     let named = |(repo, pr, head): &(String, u64, Option<String>), a: &About| {
         a.repo.as_ref() == Some(repo) && a.pr == Some(*pr) && a.head == *head
     };
-    let (target, what) = match (m.env.kind.as_str(), m.env.v) {
+    let (target, request, what) = match (m.env.kind.as_str(), m.env.v) {
         ("evt.lander.status", 1) => {
             ensure!(
                 m.env.sender == "lander"
@@ -68,12 +99,7 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
             );
             let t = target(b)?;
             ensure!(named(&t, &about), "status names another change");
-            let review_missing = b["lines"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|l| l["name"] == "receipt" && l["status"] != "holds");
-            (t, What::Status { review_missing })
+            (t, text(&b["request"]), What::Status(Review::read(b)))
         }
         ("evt.lander.override", 1) => {
             ensure!(
@@ -88,7 +114,7 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
                 item["id"].as_str().is_some_and(is_id) && item["head"].is_string(),
                 "missing dropped ask"
             );
-            (target(item)?, What::Dropped)
+            (target(item)?, text(&item["id"]), What::Dropped)
         }
         ("evt.watcher.stall", 1) => {
             ensure!(
@@ -100,7 +126,7 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
             }
             let t = target(b)?;
             ensure!(named(&t, &about), "stall names another change");
-            (t, What::NotRun)
+            (t, None, What::NotRun)
         }
         _ => anyhow::bail!("unsupported event"),
     };
@@ -111,6 +137,7 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
         issue: about.issue.filter(|n| *n > 0),
         head,
         seq: m.place.seq,
+        request,
         what,
     }))
 }
@@ -130,10 +157,15 @@ mod tests {
     }
     #[test]
     fn a_status_reports_the_review_from_its_typed_line() {
-        for (name, review_missing) in [
-            ("ready", false),
-            ("missing-gate", false),
-            ("review-missing-families-wrote", true),
+        let breaks = "0f0e0d0c0b0a09080706050403020100ffeeddcc";
+        for (name, review) in [
+            ("ready", Review::Holds),
+            ("missing-gate", Review::Holds),
+            (
+                "review-missing-families-wrote",
+                Review::Wrote(vec!["claude".into(), "gpt".into()]),
+            ),
+            ("review-missing-chain-breaks", Review::Breaks(breaks.into())),
         ] {
             let mut v = example(&format!(
                 "lander/evt.lander.status.v1.examples/ok/{name}.json"
@@ -141,7 +173,8 @@ mod tests {
             // Text that claims otherwise changes nothing.
             v["body"]["summary"] = json!("missing: receipt; all hold");
             let a = answer(&v).unwrap().unwrap();
-            assert_eq!(a.what, What::Status { review_missing }, "{name}");
+            assert_eq!(a.what, What::Status(review), "{name}");
+            assert_eq!(a.request.as_deref(), v["body"]["request"].as_str());
             assert_eq!((a.repo.as_str(), a.pr, a.seq), ("hgl-ai", 2410, 9));
         }
     }
@@ -158,6 +191,7 @@ mod tests {
             json!({"repo":"demo","pr":34,"head":"a".repeat(40),"at":1,"id":"ask-1"});
         let a = answer(&drop).unwrap().unwrap();
         assert_eq!((a.pr, a.what), (34, What::Dropped));
+        assert_eq!(a.request.as_deref(), Some("ask-1"));
         drop["body"]["outcome"] = json!("refused");
         drop["body"]["refusal"] = json!("entry changed");
         assert_eq!(answer(&drop).unwrap(), None);

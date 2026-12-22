@@ -76,6 +76,8 @@ struct SeatEffort {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Request {
     head: String,
+    /// The Ready that it rests on. #2946 kept the place its visit started
+    /// after, which `Visit::holds` reads the same way.
     visit: u64,
     worker: Worker,
     binding: Binding,
@@ -570,6 +572,7 @@ impl Proofs {
         let rules = pool.rules;
         let contributors = history.writers.contributors()?;
         let after = history.ready_after();
+        let visit = history.visit();
         let mut past = Vec::new();
         let mut receipts = Vec::new();
         let mut objections = Vec::new();
@@ -581,6 +584,7 @@ impl Proofs {
         let mut earlier_finding = None;
         let mut signed_at = 0;
         let mut conflict = false;
+        let mut split = BTreeSet::new();
         let receipt = |s: &Seen, seat: String, how: Carry| Receipt {
             seq: s.seq,
             seat,
@@ -604,8 +608,9 @@ impl Proofs {
             },
             main: match (main, carry) {
                 (Some(main), _) if s.main == main => MainFact::Current,
-                (None, Some(after)) if s.seq > after => MainFact::Current,
-                (Some(_), Some(after)) if s.seq > after => MainFact::Disjoint,
+                // Possible, not proved. A stage that needs current `main`
+                // takes no receipt while `main` is unknown.
+                (_, Some(after)) if s.seq > after => MainFact::Disjoint,
                 _ => MainFact::NotCarried("requires current main".into()),
             },
             carry: how,
@@ -645,7 +650,10 @@ impl Proofs {
             {
                 // A return push needs fresh credit, but cannot repair two
                 // contradictory answers for this PR and head.
-                conflict |= s.head == c.head && (previous.is_empty() || previous != &s.original);
+                if previous.is_empty() || previous != &s.original {
+                    conflict |= s.head == c.head;
+                    split.insert(&s.head);
+                }
                 continue;
             }
             // The target and bridge authenticate the finding independently
@@ -691,7 +699,7 @@ impl Proofs {
                 continue;
             }
             past.push(s);
-            if !here || request.visit < after {
+            if !here || !visit.as_ref().is_some_and(|v| v.holds(request.visit)) {
                 continue;
             }
             if s.verdict == "findings" {
@@ -702,6 +710,8 @@ impl Proofs {
         let evidence = receipts.iter().map(|r| r.seq).max().unwrap_or(0);
         if let Some(after) = carry
             && let Some(old) = past.iter().rev().find(|s| s.head != c.head)
+            && !split.contains(&old.head)
+            && !self.review_conflicts.contains(&(c.pr, old.head.clone()))
         {
             last_finding = last_finding.max(earlier_finding);
             for s in past.iter().filter(|s| s.head == old.head && s.seq > after) {
@@ -737,6 +747,13 @@ impl Proofs {
 }
 
 impl Checked<'_> {
+    pub fn last_finding(&self) -> Option<u64> {
+        match self.change.last_finding {
+            Fact::Known(at) => at,
+            _ => None,
+        }
+    }
+
     pub fn latest(&self, seat: &Seat, head: &str, binding: &Binding) -> Option<u64> {
         self.past
             .iter()

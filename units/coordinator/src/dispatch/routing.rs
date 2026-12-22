@@ -32,14 +32,19 @@ pub(super) struct Routing {
     // While it stands no review or landing goes out for the same head.
     #[serde(default)]
     sendback: Option<Order>,
-    // The last Ready that came for a head already sent back.
+    // Each Ready folded after its head was sent back, with that order, until
+    // its wait is on record.
     #[serde(default)]
-    repeated: u64,
+    pub(super) repeated: Vec<(u64, String)>,
     waiting: Option<Waiting>,
     #[serde(default)]
     blocked: Option<(Revision, Intent)>,
     #[serde(default)]
     pub(super) land: Option<landing::Land>,
+    // The newest status of an ask that is not the step's own, for when the
+    // step adopts that ask.
+    #[serde(default)]
+    pub(super) heard: Option<crate::lander::Answer>,
 }
 
 /// Routed in this order. A send-back goes before the reviews it retires.
@@ -378,6 +383,12 @@ fn main_key(repo: &str) -> Result<String> {
     ))
 }
 
+/// The newest `main` that a lander event named, and its place.
+fn known_main(doc: &Value) -> Option<(u64, &str)> {
+    let known = doc.get("known").unwrap_or(doc);
+    Some((known["at"].as_u64()?, known["main"].as_str()?))
+}
+
 pub(super) async fn published(
     hub: &dyn Hub,
     draft: &Draft,
@@ -415,13 +426,28 @@ impl Dispatch {
         } else {
             &m.body["main"]
         };
-        let value = json!({"at":m.place.seq,"main":main});
-        if let Some(old) = hub.doc_get(&k).await? {
-            if old.value["at"].as_u64().context("bad main place")? < m.place.seq {
-                hub.doc_update(&k, value, old.revision).await?;
+        let new = json!({"at":m.place.seq,"main":main});
+        let Some(old) = hub.doc_get(&k).await? else {
+            let mut value = new.clone();
+            if main.is_string() {
+                value["known"] = new;
             }
-        } else {
             hub.doc_create(&k, value).await?;
+            return Ok(Some(repo.clone()));
+        };
+        let mut value = old.value.clone();
+        if value["at"].as_u64().context("bad main place")? < m.place.seq {
+            value = new.clone();
+        }
+        // An event that could not read `main` hides no move seen before it.
+        let known = known_main(&old.value);
+        if main.is_string() && known.is_none_or(|(at, _)| at < m.place.seq) {
+            value["known"] = new;
+        } else if let Some((at, main)) = known {
+            value["known"] = json!({"at":at,"main":main});
+        }
+        if value != old.value {
+            hub.doc_update(&k, value, old.revision).await?;
         }
         Ok(Some(repo.clone()))
     }
@@ -495,6 +521,14 @@ impl Dispatch {
             rev = j.save(hub, Some(rev)).await?;
         }
         self.settle(hub, &mut j, &mut rev).await?;
+        // Only a new head goes on after a send-back. Say so once for each
+        // later Ready, so that none vanishes.
+        if !j.row.routing.repeated.is_empty() {
+            for (ready, order) in std::mem::take(&mut j.row.routing.repeated) {
+                crate::wake::sent_back(hub, task, ready, &order).await?;
+            }
+            rev = j.save(hub, Some(rev)).await?;
+        }
         self.show_drop(hub, &j.row).await?;
         // Persist what the row waits for before this delivery is done.
         let wait = (j.row.review.step.is_some() && !j.row.work.ended)
@@ -507,21 +541,25 @@ impl Dispatch {
         }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
-        let candidate = j
+        let mut candidate = j
             .row
             .review
             .current(task, &rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|_| !j.row.work.ended);
-        let ready_at = candidate.as_ref().map_or(0, |c| c.ready_at);
+        let ready_at = candidate.as_ref().map(|c| c.ready_at);
+        let visit = j.row.review.visit();
         let mut signoff = None;
         let mut review = None;
-        let mut sendback = self.standing(hub, &j.row, rules_doc.revision).await?;
+        let mut sendback = self.standing(hub, &j.row).await?;
         let mut snapshot = Snapshot::default();
         let mut evidence = None;
-        let visit = j.row.review.ready_after();
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
+        let known = main.as_ref().and_then(|d| known_main(&d.value));
         let main = main.as_ref().and_then(|d| d.value["main"].as_str());
+        if let Some(c) = &mut candidate {
+            c.writers.extend(j.row.routing.wrote(visit.as_ref()));
+        }
         if let Some(c) = candidate.as_ref() {
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
@@ -532,15 +570,11 @@ impl Dispatch {
                 .is_some_and(|key| contributors.as_ref().is_ok_and(|a| !a.contains(&key)));
             j.row.proofs.restore(&mut snapshot);
             // A retry competes for its own reservation, never against it.
-            for order in [&j.row.routing.review, &j.row.routing.sendback]
-                .into_iter()
-                .flatten()
+            if let Some(order) = &j.row.routing.review
+                && let Some((w, b)) = &order.intent.reviewer
+                && snapshot.pending.get(w) == Some(b)
             {
-                if let Some((w, b)) = &order.intent.reviewer
-                    && snapshot.pending.get(w) == Some(b)
-                {
-                    snapshot.pending.remove(w);
-                }
+                snapshot.pending.remove(w);
             }
             let mut work = j.row.work.clone();
             work.writers.extend(c.writers.iter().cloned());
@@ -560,7 +594,7 @@ impl Dispatch {
             };
             let checked = check(None);
             if sendback.is_none() {
-                let objections = checked
+                let objections: Vec<_> = checked
                     .as_ref()
                     .ok()
                     .filter(|facts| !facts.conflict)
@@ -571,7 +605,23 @@ impl Dispatch {
                             .collect()
                     })
                     .unwrap_or_default();
-                sendback = sendback::correct(hub, &j.row, c, &pool, objections, &tuning).await?;
+                // The implementor that takes over must leave the reviewer
+                // that may still be bound independent. Settle that bind first.
+                if let Some(order) = &j.row.routing.review
+                    && !order.sent
+                    && order.step().is_some()
+                    && sendback::starts(&j.row, c, &pool, &objections, known)
+                {
+                    let order = order.clone();
+                    self.retire(hub, &mut j, &order).await?;
+                    j.row.routing.review = None;
+                    j.row.routing.waiting = None;
+                    j.row.routing.blocked = None;
+                    j.save(hub, Some(rev)).await?;
+                    return Box::pin(self.route(hub, task, trigger)).await;
+                }
+                sendback =
+                    sendback::correct(hub, &j.row, c, &pool, &objections, known, &tuning).await?;
             }
             let signed = c.assessment.bar != Some(Bar::Architect)
                 || checked.as_ref().is_ok_and(|v| v.signed);
@@ -598,7 +648,7 @@ impl Dispatch {
                 None
             };
             // Ask the lander before another review of what may still carry.
-            let reviewed = [None, Some(j.row.routing.denied(c, visit))]
+            let reviewed = [None, Some(j.row.routing.denied(visit.as_ref()))]
                 .into_iter()
                 .filter(|_| sendback.is_none())
                 .filter_map(|carry| check(carry).ok())
@@ -611,7 +661,18 @@ impl Dispatch {
                     if sendback.is_some() && !facts.conflict {
                         return Ok(None);
                     }
-                    plan_item(&j.row, c, doc, &facts, &pool, main, tuning)
+                    let open = facts.open_finding.then(|| facts.last_finding()).flatten();
+                    match (
+                        plan_item(&j.row, c, doc, &facts, &pool, main, tuning)?,
+                        open,
+                    ) {
+                        // Its reviewer was not asked, so nothing goes back.
+                        (None, Some(at)) if sendback.is_none() => Err(format!(
+                            "the finding at EVT {at} has no later clean receipt"
+                        )
+                        .into()),
+                        (want, _) => Ok(want),
+                    }
                 }) {
                     Ok(want) => want,
                     Err(e) => Some(Intent::escalate(c, &rules, e, tuning.escalation_bytes)),
@@ -625,7 +686,7 @@ impl Dispatch {
             main,
         });
         if let Some(ask) = &ask
-            && let Some(why) = j.row.routing.attention(ask, visit)
+            && let Some(why) = j.row.routing.attention(ask, visit.as_ref())
         {
             review = Some(Intent::escalate(
                 ask.change,
@@ -643,7 +704,8 @@ impl Dispatch {
             let old = j.row.routing.slot(slot).clone();
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    o.visit == j.row.review.ready_after() && o.matches(i, rules_doc.revision)
+                    visit.as_ref().is_some_and(|v| v.holds(o.visit))
+                        && o.matches(i, rules_doc.revision)
                 }
                 (None, None) => true,
                 _ => false,
@@ -683,7 +745,15 @@ impl Dispatch {
                 if let Some(previous) = &old
                     && !previous.sent
                 {
-                    self.retire(hub, &mut j, previous).await?;
+                    let evidence = self.retire(hub, &mut j, previous).await?;
+                    // The implementor started after all. The next delivery
+                    // finds that bind and finishes its send-back.
+                    ensure!(
+                        slot != Slot::Sendback
+                            || previous.step().is_none()
+                            || evidence != Evidence::Written,
+                        "send-back bind won during routing"
+                    );
                     // A late write or void can consume the proposed number.
                     // Rebuild this pick from the updated history on redelivery.
                     if let Some(step) = previous.step()
@@ -724,7 +794,9 @@ impl Dispatch {
                             crate::review::scope(task)
                         ),
                         trigger,
-                        visit: j.row.review.ready_after(),
+                        visit: ready_at
+                            .or(old.as_ref().map(|o| o.visit))
+                            .unwrap_or_default(),
                         intent,
                         revision: rules_doc.revision,
                         supersedes,
@@ -760,19 +832,11 @@ impl Dispatch {
             }
             rev = j.save(hub, Some(rev)).await?;
         }
-        // Only a new head goes on after a send-back. Say so once for a
-        // later Ready, so it does not vanish.
-        if let Some(order) = &j.row.routing.sendback
-            && order.sent
-            && order.intent.action == "sendback"
-            && ready_at > order.trigger.max(j.row.routing.repeated)
-        {
-            crate::wake::sent_back(hub, task, ready_at, &order.id).await?;
-            j.row.routing.repeated = ready_at;
-            rev = j.save(hub, Some(rev)).await?;
-        }
         if let Some(ask) = &ask {
-            self.land(hub, &mut j, rev, trigger, ask).await?;
+            // A request that the lander refuses at once has no later event.
+            if self.land(hub, &mut j, rev, trigger, ask).await? {
+                return Box::pin(self.route(hub, task, trigger)).await;
+            }
         }
         Ok(())
     }

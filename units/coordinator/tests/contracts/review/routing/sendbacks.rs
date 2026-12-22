@@ -320,7 +320,9 @@ async fn a_failure_counts_before_its_ready_but_not_when_its_head_returns() {
     // The same head is a new candidate now. It gets its own review.
     sent_back(&p, ["note", "decision"]);
     assert_eq!(asks(&p).len(), 1);
-    play(&ctx, &refused(17, "BLOCKED", "checks_failed")).await;
+    let mut again = refused(17, "BLOCKED", "checks_failed");
+    again.body["request"] = json!("req-second-visit");
+    play(&ctx, &again).await;
     assert_eq!(all(&p, "note.sendback").len(), 2);
     assert_eq!(decisions(&p, "sendback").len(), 2);
     assert!(answering.findings().is_empty());
@@ -379,8 +381,15 @@ fn pinned(seq: u64) -> Message {
     w
 }
 
-/// A pin update at HEAD, ready, with room for `n` tasks in hand.
+/// A pin update at HEAD that failed its gate, and its Ready.
 pub(super) async fn pin_update(n: u64) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = pin_ready(n).await;
+    play(&ctx, &refused(8, "BLOCKED", "checks_failed")).await;
+    (p, unit, ctx, m)
+}
+
+/// A pin update at HEAD, ready, with room for `n` tasks in hand.
+async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, _) = setup_candidate(19, true, false, Some(MAIN), None).await;
     let pin = json!({"kind":"worker","role":"pin","repo":"demo","issue":12});
     p.connect("bridge.host-a")
@@ -405,7 +414,6 @@ pub(super) async fn pin_update(n: u64) -> (Player, UnitToml, Ctx, Message) {
         .await
         .unwrap();
     play(&ctx, &pinned(7)).await;
-    play(&ctx, &refused(8, "BLOCKED", "checks_failed")).await;
     (p, unit, ctx, ready(9, HEAD, Some(40)))
 }
 
@@ -563,3 +571,6 @@ async fn a_pin_takeover_that_won_before_a_push_is_recorded_and_keeps_its_place()
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
+
+#[path = "sendback_order.rs"]
+mod order;
