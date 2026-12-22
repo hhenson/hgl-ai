@@ -204,10 +204,23 @@ async fn waiting(h: &H, asks: Value) {
 
 /// Sends `body` to the seat desk as the `kind` note of `from` that answers `ask`.
 async fn reply(h: &H, from: &str, id: &str, kind: &str, ask: &str, body: &Value) -> Place {
+    reply_to(h, &desk(), from, id, kind, ask, body).await
+}
+
+/// [`reply`], to the seat `to`.
+async fn reply_to(
+    h: &H,
+    to: &Value,
+    from: &str,
+    id: &str,
+    kind: &str,
+    ask: &str,
+    body: &Value,
+) -> Place {
     let about = serde_json::from_value(json!({"repo":"demo","issue":12,"ask":ask})).unwrap();
     let note = Draft::new(kind, body.clone()).id(id).about(about);
     let hub = h.p.connect(&h.p.identity(from));
-    let to = serde_json::from_value(desk()).unwrap();
+    let to = serde_json::from_value(to.clone()).unwrap();
     hub.send_note_to(&to, note).await.unwrap().place
 }
 
@@ -495,6 +508,113 @@ async fn a_direct_test_of_another_seats_build_ends_its_wait() {
     let running = h.start().await;
     h.state("waiting", None).await;
     let place = reply(&h, "tester", "tested", "note.test", "ask-t", &note).await;
+    h.ack(&place).await;
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// A run that a request asked for is of its build's purpose where the request
+/// names none: a seat's own test of a gate build is a gate run with a target,
+/// by name or by parts, and it ends the seat's wait, passed or failed (#3346).
+#[tokio::test(start_paused = true)]
+async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
+    let parts = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    for (to, named, status) in [desk(), parts].iter().flat_map(|to| {
+        [None, Some("gate")]
+            .into_iter()
+            .flat_map(move |named| ["pass", "fail"].map(|status| (to.clone(), named, status)))
+    }) {
+        let case = format!("{} {named:?} {status}", to["kind"]);
+        let mut h = H::new(json!([])).await;
+        let (run, build) = ("20261217-020000-000001", BUILDS[0]);
+        let mut row = json!({"kind":"test","id":"ask-t","task":task(),"ref":run,
+            "of_build":build,"expected":"custom",
+            "request":{"about":{"repo":"demo","issue":12,"ask":"ask-t"},
+                "body":{"repo":"demo","id":run,"kind":"custom","build":build,"steps":["unit"]}}});
+        if let Some(purpose) = named {
+            row["purpose"] = json!(purpose);
+            row["request"]["body"]["purpose"] = json!(purpose);
+        }
+        let mut note = direct_wrote(&h.p, &to, &row).await;
+        row.as_object_mut().unwrap().remove("request");
+        // The lander asked for the build, so no seat is its target.
+        amend(&h, "builder", &build_doc(build), |record| {
+            record["purpose"] = json!("gate");
+            record.as_object_mut().unwrap().remove("notify");
+            record.as_object_mut().unwrap().remove("notify_parts");
+            record["asked"]["request"]["env"] = json!({"id":"gate-1","kind":"req.builder.run",
+                "v":2,"time":"20261217T000000Z","sender":"lander","about":task()});
+            let body = &mut record["asked"]["request"]["body"];
+            body["purpose"] = json!("gate");
+            body["base"] = json!(HEAD);
+            body["platform"] = json!("linux");
+            body["arch"] = json!("x86_64");
+        })
+        .await;
+        note["purpose"] = json!("gate");
+        note["status"] = json!(status);
+        if status == "fail" {
+            note["steps"] = json!([{"name":"unit","status":"fail","exit":1}]);
+            note["tests"] = json!({"passed":0,"failed":1,"skipped":0});
+        }
+        amend(&h, "tester", &format!("doc.tester.run.{run}"), |record| {
+            for key in ["purpose", "status", "steps", "tests"] {
+                record[key] = note[key].clone();
+            }
+        })
+        .await;
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        let (seat, doc) = if to["kind"] == "control" {
+            waiting(&h, json!([row, held()])).await;
+            (to.clone(), SEAT)
+        } else {
+            let own = json!({"seat":desk(),"asks":[],"topics":[to]});
+            bridge.doc_create(SEAT, own).await.unwrap();
+            let topic = json!({"seat":to,"repo":"demo","issue":12,"bindings":[],"turns":[],
+                "asks":[row, held()]});
+            bridge.doc_create(TOPIC, topic).await.unwrap();
+            (to.clone(), TOPIC)
+        };
+        let running = h.start().await;
+        h.state("waiting", None).await;
+        // The wait outlives the bridge that was there when it was asked.
+        running.stop().await.unwrap();
+        let running = h.start().await;
+        let place = reply_to(&h, &seat, "tester", "tested", "note.test", "ask-t", &note).await;
+        h.ack(&place).await;
+        assert_eq!(ids(&h.doc(doc).await), json!(["ask-held"]), "{case}");
+        assert_eq!(stated(&h, "tested"), "ask-t", "{case}");
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// A custom build that does not compile ends its wait, also where the build
+/// under test was replaced meanwhile: no test ran it, and no other reply comes.
+#[tokio::test(start_paused = true)]
+async fn a_custom_compile_failure_ends_its_wait_after_its_artifact_was_replaced() {
+    let mut h = H::new(json!([])).await;
+    let (build, artifact) = (BUILDS[0], BUILDS[1]);
+    let mut row = build_row("ask-a", build, "custom");
+    row["purpose"] = json!("custom");
+    row["for"] = json!(artifact);
+    let older = build_row("ask-other", artifact, "build");
+    builder_wrote(&h.p, &desk(), "ask-other", &older, "pass").await;
+    let failed = builder_wrote(&h.p, &desk(), "ask-a", &row, "fail").await;
+    amend(&h, "builder", &build_doc(build), |record| {
+        record["for"] = json!(artifact);
+        record["asked"]["request"]["body"]["test"] = json!({"steps":["unit"]});
+    })
+    .await;
+    amend(&h, "builder", &build_doc(artifact), |record| {
+        record["replaced"] = json!({"by":BUILDS[2],"override":"override-1"})
+    })
+    .await;
+    waiting(&h, json!([row, held()])).await;
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let place = reply(&h, "builder", "of-a", "note.build", "ask-a", &failed).await;
     h.ack(&place).await;
     assert_eq!(ids(&h.record().await), json!(["ask-held"]));
     running.stop().await.unwrap();
