@@ -245,7 +245,9 @@ impl Played {
 
     async fn seat(&self, seat: &Seat, bindings: Value) {
         let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
-        let doc = json!({"seat":seat,"bindings":bindings});
+        let parts = json!(seat);
+        let doc = json!({"seat":seat,"repo":parts["repo"],"issue":parts["issue"],
+            "bindings":bindings});
         self.bridge.doc_create(&key, doc).await.unwrap();
     }
 

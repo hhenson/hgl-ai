@@ -1470,8 +1470,9 @@ async fn frees_the_last_place(kind: &str, body: &Value) {
             .contains(&m.body["number"].to_string())
     );
     assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-    // The bind, its decision and note, then the end's decision and note.
-    assert_eq!(p.hub.stored().len(), 5);
+    // The bind, its decision and note, the end's decision and note, then the
+    // decision of the other end, which nobody else is told.
+    assert_eq!(p.hub.stored().len(), 6);
     let mut second = next_task(&p, &m).await;
     second.place.seq = 4;
     revise(&p, "state", "doc.state.task.ready", |r| {

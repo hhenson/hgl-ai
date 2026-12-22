@@ -236,6 +236,7 @@ impl Journal {
         if let Some(history) = s.tasks.remove(&self.row.task) {
             self.row.work.writers.extend(history.writers);
         }
+        s.set_aside(&self.row.task, &self.row.work.prior);
         Ok(s)
     }
 
@@ -265,16 +266,18 @@ impl Journal {
 }
 
 async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Value>> {
-    let mut values = Vec::new();
+    let docs = keyed(hub, prefix).await?;
+    Ok(docs.into_iter().map(|(_, value)| value).collect())
+}
+
+async fn keyed(hub: &dyn Hub, prefix: &str) -> Result<Vec<(String, Value)>> {
+    let mut docs = Vec::new();
     for name in hub.doc_keys(prefix).await? {
-        values.push(
-            hub.doc_get(&name)
-                .await?
-                .context("document moved during admission")?
-                .value,
-        );
+        let doc = hub.doc_get(&name).await?;
+        let value = doc.context("document moved during admission")?.value;
+        docs.push((name, value));
     }
-    Ok(values)
+    Ok(docs)
 }
 
 async fn rules(hub: &dyn Hub) -> Result<Rules> {
@@ -658,14 +661,16 @@ impl Dispatch {
             .chain(s.pending.keys())
             .map(|w| &w.task)
             .chain(&s.slots)
+            .cloned()
             .collect();
         for task in tasks {
-            if task != current {
-                let mut work = Row::read(hub, task).await?.work;
-                if let Some(history) = s.tasks.remove(task) {
+            if task != *current {
+                let mut work = Row::read(hub, &task).await?.work;
+                if let Some(history) = s.tasks.remove(&task) {
                     work.writers.extend(history.writers);
                 }
-                s.tasks.insert(task.clone(), work);
+                s.set_aside(&task, &work.prior);
+                s.tasks.insert(task, work);
             }
         }
         for pr in documents(hub, "doc.state.pr.").await? {
@@ -969,18 +974,30 @@ impl Dispatch {
             let Some(mut rev) = revision else {
                 return Ok(Handled::Done);
             };
+            let issue = &mut journal.row.review.issue_state;
+            let newer = match fact {
+                Fact::Closed(_, None) => issue.close(trigger),
+                Fact::Reopened(_) => issue.open(trigger),
+                _ => false,
+            };
             match fact {
                 Fact::Bound(_, seat) => self.late(hub, &mut journal, &mut rev, seat).await?,
                 Fact::Seat(w) => self.late(hub, &mut journal, &mut rev, w.seat()).await?,
-                Fact::Reopened(_) if journal.row.closing.reopens(trigger) => {
+                Fact::Reopened(_) if journal.row.reopens() => {
                     self.close_out(hub, &mut journal, &mut rev).await?;
                     self.settled(&journal)?;
-                    let mut next = Row::new(&task);
-                    next.closing = std::mem::take(&mut journal.row.closing).next(trigger);
-                    journal.row = next;
+                    journal.row.next(hub).await?;
                     journal.save(hub, Some(rev)).await?;
                     return Ok(Handled::Done);
                 }
+                Fact::Closed(_, Some(l)) if journal.row.corrects(&l) => {
+                    if let Err(why) = journal.row.lands(hub, &l).await? {
+                        return Ok(Handled::Refused(why.into()));
+                    }
+                    journal.correct(hub, m, l).await?;
+                    rev = journal.save(hub, Some(rev)).await?;
+                }
+                _ if newer => rev = journal.save(hub, Some(rev)).await?,
                 _ => (),
             }
             self.close_out(hub, &mut journal, &mut rev).await?;
@@ -1020,7 +1037,10 @@ impl Dispatch {
             }
             Fact::Ready(_) => {
                 match row.review.ready(m) {
-                    Err(why) => return Ok(Handled::Refused(why.into())),
+                    Err(why) => {
+                        journal.save(hub, revision).await?;
+                        return Ok(Handled::Refused(why.into()));
+                    }
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
@@ -1031,14 +1051,14 @@ impl Dispatch {
             }
             Fact::Pull(o) => {
                 let staged = initial.context("missing staged PR")?;
-                if let Some(old) = row.review.supersede(o.number) {
-                    row.closing.retire(old);
-                }
-                if !row.review.has_pull() {
+                if !row.review.knows(o.number) {
                     row.refusals.absorb(staged.refusals, task.issue);
                 }
                 match row.review.observe(hub, &o, staged.pull).await? {
-                    Err(why) => return Ok(Handled::Refused(why.into())),
+                    Err(why) => {
+                        journal.save(hub, revision).await?;
+                        return Ok(Handled::Refused(why.into()));
+                    }
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
@@ -1083,28 +1103,24 @@ impl Dispatch {
                 false
             }
             Fact::Closed(_, Some(landing)) => {
-                if row
-                    .review
-                    .open_pull()
-                    .is_some_and(|n| landing.pr.is_some_and(|pr| pr != n))
-                {
-                    return Ok(Handled::Refused("landing of another PR for task".into()));
+                if let Err(why) = row.lands(hub, &landing).await? {
+                    return Ok(Handled::Refused(why.into()));
                 }
                 journal.end(hub, m, Some(landing)).await?;
                 false
             }
             Fact::Closed(_, None) => {
-                changed = row.review.issue_closed(true);
+                changed = row.review.issue_state.close(trigger);
                 if row.review.over() {
                     journal.end(hub, m, None).await?;
                 }
                 false
             }
             Fact::Reopened(_) => {
-                if !row.closing.open(trigger) {
+                changed = row.review.issue_state.open(trigger);
+                if !changed {
                     return Ok(Handled::Done);
                 }
-                changed = row.review.issue_closed(false);
                 false
             }
             Fact::Done(w, ask) => {

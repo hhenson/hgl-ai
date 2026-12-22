@@ -2,6 +2,7 @@
 //! Order by the hub's EVT place, not a sender's clock.
 use crate::{
     Assessment, LandingSettings, Requirement, Rules, Task,
+    events::Landing,
     pull::{Observation, Pull},
     writers::Writers,
 };
@@ -14,14 +15,44 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct History {
     ready: BTreeMap<String, Vec<Ready>>,
     seen: BTreeSet<String>,
+    // The PR that is followed, and the task's others by number.
     pull: Option<Pull>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    others: BTreeMap<u64, Pull>,
+    // Where the PR followed before this one closed.
+    #[serde(default)]
+    followed_from: u64,
     issue_labels: Option<Vec<String>>,
     issue_risk_high: bool,
-    // The issue closed while its PR's outcome was open.
     #[serde(default)]
-    issue_closed: bool,
+    pub issue_state: IssueState,
     pub writers: Writers,
     pub step: Option<ReviewDecision>,
+}
+
+/// The EVT places of the issue's newest opening and closure. The later one
+/// holds, in whatever order they come.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct IssueState {
+    pub opened: u64,
+    closed: u64,
+}
+
+impl IssueState {
+    pub fn closed(&self) -> bool {
+        self.closed > self.opened
+    }
+    /// True if this opening is the newest.
+    pub fn open(&mut self, at: u64) -> bool {
+        let newer = at > self.opened;
+        self.opened = self.opened.max(at);
+        newer
+    }
+    pub fn close(&mut self, at: u64) -> bool {
+        let newer = at > self.closed;
+        self.closed = self.closed.max(at);
+        newer
+    }
 }
 
 /// One stay of a PR at a head.
@@ -122,10 +153,6 @@ impl History {
         })
     }
 
-    pub fn has_pull(&self) -> bool {
-        self.pull.is_some()
-    }
-
     pub fn active(&self) -> bool {
         self.pull.is_some() || !self.ready.is_empty()
     }
@@ -140,49 +167,108 @@ impl History {
         step.choice = self.plan_item(task, rules, settings).map_err(str::to_owned);
         Some(step)
     }
-    pub fn pull_number(&self) -> Option<u64> {
-        self.pull.as_ref().map(|p| p.number)
+
+    fn pulls(&self) -> impl Iterator<Item = &Pull> {
+        self.pull.iter().chain(self.others.values())
     }
 
-    pub fn open_pull(&self) -> Option<u64> {
-        self.pull.as_ref().filter(|p| !p.closed).map(|p| p.number)
+    pub fn numbers(&self) -> impl Iterator<Item = u64> {
+        self.pulls().map(|p| p.number)
+    }
+
+    pub fn knows(&self, pr: u64) -> bool {
+        self.numbers().any(|n| n == pr)
     }
 
     /// Whether the issue is closed and no landing can follow. A PR that is
     /// open can still have merged, and a merged one waits for the lander.
     pub fn over(&self) -> bool {
-        self.issue_closed && self.pull.as_ref().is_none_or(|p| p.closed && !p.merged)
+        self.issue_state.closed() && self.pulls().all(Pull::gone)
     }
 
-    pub fn issue_closed(&mut self, closed: bool) -> bool {
-        std::mem::replace(&mut self.issue_closed, closed) != closed
+    /// Whether the landing is of this task's PR, at the head that merged.
+    /// False if the forge has not yet stated that head.
+    pub fn lands(&self, l: &Landing) -> Result<bool, &'static str> {
+        let head = |p: &Pull| match &p.merged {
+            Some(head) => *head == l.head,
+            None => p.current().head == Some(&l.head),
+        };
+        let found = self.pulls().find(|p| match l.pr {
+            Some(n) => p.number == n,
+            None => head(p),
+        });
+        match found {
+            None if self.pulls().next().is_none() => Ok(true),
+            None => Err("landing of another PR for task"),
+            Some(p) if p.merged.is_some() && !head(p) => {
+                Err("landing at another head than its PR's merge")
+            }
+            Some(p) => Ok(head(p)),
+        }
     }
 
-    /// A closed PR that did not merge gives way to the task's next one.
-    /// Gives the number that it leaves behind.
-    pub fn supersede(&mut self, next: u64) -> Option<u64> {
-        let old = self
-            .pull
-            .take_if(|p| p.closed && !p.merged && p.number != next)?;
-        Some(old.number)
+    // A closed PR that did not merge gives way to the task's next one.
+    fn follow(&mut self) -> bool {
+        if let Some(p) = &self.pull
+            && (!p.closed || p.merged.is_some())
+        {
+            return false;
+        }
+        let open = self.others.values().find(|p| !p.closed);
+        let next = open.or(self.others.values().next().filter(|_| self.pull.is_none()));
+        let Some(next) = next.map(|p| p.number) else {
+            return false;
+        };
+        let next = self.others.remove(&next);
+        if let Some(old) = std::mem::replace(&mut self.pull, next) {
+            self.followed_from = self.followed_from.max(old.closed_at);
+            self.others.insert(old.number, old);
+        }
+        true
     }
 
+    // A Ready that names no PR belongs to the one followed at its place.
+    // The close of an earlier PR can come late, and so can the Ready.
+    fn unnamed_after(&self, pr: u64) -> u64 {
+        self.others
+            .range(..pr)
+            .filter(|(_, p)| p.closed)
+            .map(|(_, p)| p.closed_at)
+            .fold(self.followed_from, u64::max)
+    }
+
+    /// Whether a Ready at this place can count for the PR's current visit.
+    pub fn counts(&self, pr: Option<u64>, at: u64) -> bool {
+        let Some(pull) = &self.pull else {
+            return false;
+        };
+        at > pull.current().ready_after
+            && match pr {
+                Some(n) => n == pull.number,
+                None => at > self.unnamed_after(pull.number),
+            }
+    }
+
+    /// Another PR of the task is kept while one is open, and refused so that
+    /// it is seen. It is followed once the first has closed.
     pub async fn observe(
         &mut self,
         hub: &dyn Hub,
         o: &Observation,
         initial: Pull,
     ) -> anyhow::Result<Result<bool, &'static str>> {
-        let first = self.pull.is_none();
-        let pull = self.pull.get_or_insert(initial);
-        if pull.number != o.number {
+        let first = !self.knows(o.number);
+        let pull = match &mut self.pull {
+            Some(pull) if pull.number == o.number => pull,
+            _ => self.others.entry(o.number).or_insert(initial),
+        };
+        let changed = pull.apply(hub, o).await?;
+        let moved = self.follow();
+        let open = |p: Option<&Pull>| p.is_some_and(|p| !p.closed);
+        if open(self.pull.as_ref()) && open(self.others.get(&o.number)) {
             return Ok(Err("conflicting PR for task"));
         }
-        let changed = pull.apply(hub, o).await?;
-        if changed && pull.closed {
-            self.ready.clear();
-        }
-        Ok(Ok(first || changed))
+        Ok(Ok(first || changed || moved))
     }
 
     pub fn ready(&mut self, m: &Message) -> Result<bool, &'static str> {
@@ -190,15 +276,6 @@ impl History {
         let head = about.head.as_ref().unwrap();
         if !self.seen.insert(m.env.id.clone()) {
             return Ok(false);
-        }
-        if let Some(pull) = &self.pull {
-            // Once a PR is closed, only a Ready for another can count.
-            if pull.closed && about.pr == Some(pull.number) {
-                return Ok(true);
-            }
-            if !pull.closed && about.pr.is_some_and(|n| n != pull.number) {
-                return Err("Ready names another PR");
-            }
         }
         let topic = match m.env.seat_parts.as_ref().map(|p| &p.seat) {
             Some(hgl_ai_kit::Seat::Topic { name, .. }) => {
@@ -219,7 +296,12 @@ impl History {
                 topic,
             });
         }
-        Ok(true)
+        // It is kept for when its own PR is followed.
+        let followed = self.pull.as_ref().filter(|p| !p.closed);
+        match (followed, about.pr) {
+            (Some(pull), Some(n)) if n != pull.number => Err("Ready names another PR"),
+            _ => Ok(true),
+        }
     }
 
     fn plan_item(
@@ -232,14 +314,15 @@ impl History {
             .pull
             .as_ref()
             .ok_or("waiting for verified task and PR")?;
-        if self.issue_closed {
-            return Err(if pull.merged {
+        let merged = self.pulls().any(|p| p.merged.is_some());
+        if self.issue_state.closed() {
+            return Err(if merged {
                 "issue closed, waiting for the lander's record of the merge"
             } else {
                 "issue closed, waiting for the PR to close or land"
             });
         }
-        if pull.merged {
+        if merged {
             return Err("PR merged, waiting for the lander's record");
         }
         if pull.closed {
@@ -255,7 +338,10 @@ impl History {
             .get(head)
             .into_iter()
             .flatten()
-            .filter(|r| r.at > current.ready_after)
+            .filter(|r| {
+                r.at > current.ready_after
+                    && (r.pr.is_some() || r.at > self.unnamed_after(pull.number))
+            })
             .peekable();
         claims.peek().ok_or("waiting for Ready at current head")?;
         if current.awaiting_push {
@@ -343,8 +429,10 @@ impl History {
             step.choice = Err("task closed".into());
         }
         self.ready.clear();
-        self.issue_closed = false;
-        self.pull = None;
+        // A landing can still show that one of them merged.
+        if let Some(pull) = self.pull.take() {
+            self.others.insert(pull.number, pull);
+        }
         self.writers = Writers::default();
     }
 }

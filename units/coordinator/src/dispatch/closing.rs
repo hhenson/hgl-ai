@@ -8,10 +8,10 @@ use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+const SEATS: &str = "doc.bridge.seat.";
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Closing {
-    // The newest opening of the issue. An older closure is out of date.
-    opened: u64,
     // Where this lifetime began, after an earlier one ended.
     started: u64,
     // Pull requests of earlier lifetimes.
@@ -23,9 +23,15 @@ pub(super) struct Closing {
 struct End {
     trigger: u64,
     landing: Option<Landing>,
+    // The end without a landing that this one corrects.
+    supersedes: Option<String>,
+    // The decision is on record.
+    decided: bool,
     recipients: Vec<Recipient>,
     // Binds asked before the end, with no known outcome.
     binds: Vec<Asked>,
+    // A send-back whose note may be out with no decision that names it.
+    told: Option<routing::Order>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,16 +46,27 @@ struct Asked {
     trigger: u64,
     worker: Worker,
     binding: Binding,
+    // What records the bind, should it have been written.
+    about: About,
+    body: Value,
 }
 
 impl Asked {
-    fn new(b: Bind<'_>) -> Self {
+    fn new((b, decision): (Bind<'_>, Draft)) -> Self {
         Self {
             id: b.id,
             trigger: b.trigger,
             worker: b.worker.clone(),
             binding: b.binding.clone(),
+            about: decision.about.unwrap_or_default(),
+            body: decision.body,
         }
+    }
+    fn decision(&self) -> Draft {
+        Draft::new("evt.coordinator.decision", self.body.clone())
+            .v(2)
+            .id(&self.id)
+            .about(self.about.clone())
     }
     fn bind(&self) -> Bind<'_> {
         Bind {
@@ -111,8 +128,11 @@ impl End {
     }
 
     fn decision(&self, task: &Task) -> Draft {
-        let body = json!({"trigger":self.trigger,"rule":"task-end","action":self.action(),
+        let mut body = json!({"trigger":self.trigger,"rule":"task-end","action":self.action(),
             "state":"applied","to":null,"candidates":[],"reason":self.text(task)});
+        if let Some(old) = &self.supersedes {
+            body["supersedes"] = json!(old);
+        }
         Draft::new("evt.coordinator.decision", body)
             .v(2)
             .id(self.id(task))
@@ -134,8 +154,9 @@ impl End {
     }
 }
 
-/// Whether the document shows this worker or topic of the task in force.
-fn in_force(doc: &Value, task: &Task) -> Result<Option<Seat>> {
+/// Whether the document shows this worker or topic of the task in force. One
+/// whose key or task is not its seat's shows nothing.
+fn in_force(key: &str, doc: &Value, task: &Task) -> Result<Option<Seat>> {
     if !matches!(doc["seat"]["kind"].as_str(), Some("worker" | "topic")) || doc["cleared"] == true {
         return Ok(None);
     }
@@ -146,7 +167,14 @@ fn in_force(doc: &Value, task: &Task) -> Result<Option<Seat>> {
         return Ok(None);
     }
     let seat: Seat = serde_json::from_value(doc["seat"].clone())?;
-    Ok(owns(&seat, task).then_some(seat))
+    let named = json!({"repo":doc["repo"],"issue":doc["issue"]}) == json!(task);
+    let own = owns(&seat, task) && named && key == doc_key(&seat)?;
+    Ok(own.then_some(seat))
+}
+
+fn doc_key(seat: &Seat) -> Result<String> {
+    let key = seat.key().map_err(anyhow::Error::msg)?;
+    Ok(format!("{SEATS}{key}"))
 }
 
 fn owns(seat: &Seat, task: &Task) -> bool {
@@ -158,7 +186,6 @@ impl Closing {
     /// Events of an earlier lifetime, delivered late.
     pub(super) fn stale(&self, trigger: u64, fact: &Fact) -> bool {
         trigger < self.started
-            || matches!(fact, Fact::Closed(_, None) if trigger < self.opened)
             || matches!(fact, Fact::Closed(_, Some(l)) if self.retires(l.pr))
             || matches!(fact, Fact::Pull(o) if self.retires(Some(o.number)))
     }
@@ -167,30 +194,71 @@ impl Closing {
         pr.is_some_and(|n| self.retired.contains(&n))
     }
 
-    pub(super) fn retire(&mut self, pr: u64) {
-        self.retired.insert(pr);
-    }
-
-    pub(super) fn open(&mut self, trigger: u64) -> bool {
-        let newer = trigger > self.opened;
-        self.opened = self.opened.max(trigger);
-        newer
-    }
-
-    /// An issue opened again after the end starts the next lifetime.
-    pub(super) fn reopens(&self, trigger: u64) -> bool {
-        self.end.as_ref().is_none_or(|e| trigger > e.trigger)
-    }
-
     pub(super) fn ended_at(&self, trigger: u64) -> bool {
         self.end.as_ref().is_some_and(|e| e.trigger == trigger)
     }
+}
 
-    pub(super) fn next(mut self, trigger: u64) -> Self {
-        self.opened = trigger;
-        self.started = trigger;
-        self.end = None;
-        self
+impl Row {
+    /// An issue opened again after the end starts the next lifetime. A
+    /// landing is itself the end. Otherwise the closure is, and the later
+    /// event that let it end the task is not.
+    pub(super) fn reopens(&self) -> bool {
+        let issue = self.review.issue_state;
+        let landed = self.closing.end.as_ref().filter(|e| e.landing.is_some());
+        !issue.closed() && landed.is_none_or(|e| issue.opened > e.trigger)
+    }
+
+    pub(super) async fn next(&mut self, hub: &dyn Hub) -> Result<()> {
+        let mut seats = Snapshot::default();
+        for doc in documents(hub, SEATS).await? {
+            seats.seat(doc)?;
+        }
+        let mut next = Self::new(&self.task);
+        next.work.prior = std::mem::take(&mut self.work.prior);
+        for (w, h) in seats.workers {
+            if w.task == self.task && !h.cleared && h.current.is_some() {
+                next.work.prior.insert(w.role, h.last_number);
+            }
+        }
+        next.review.issue_state = self.review.issue_state;
+        next.closing.retired = std::mem::take(&mut self.closing.retired);
+        next.closing.started = next.review.issue_state.opened;
+        *self = next;
+        Ok(())
+    }
+
+    /// Whether this is the landing of a PR of the task. An error leaves it
+    /// for when the forge has stated the head that merged.
+    pub(super) async fn lands(
+        &self,
+        hub: &dyn Hub,
+        l: &Landing,
+    ) -> Result<Result<(), &'static str>> {
+        match self.review.lands(l) {
+            Ok(true) => Ok(Ok(())),
+            // Once the task has ended its PRs are followed no more.
+            Ok(false) if self.work.ended => Ok(Ok(())),
+            Ok(false) => bail!("waiting for the forge to state the landed head"),
+            Err(why) => {
+                // The PR is proved to be the task's, though not yet in its row.
+                let own = match l.pr {
+                    Some(n) if !self.review.knows(n) => {
+                        crate::pull::Observation::answered(hub, (&l.repo, n), |_| false)
+                            .await?
+                            .is_some_and(|t| t == self.task)
+                    }
+                    _ => false,
+                };
+                Ok(if own { Ok(()) } else { Err(why) })
+            }
+        }
+    }
+
+    /// The landing of a PR of a task that ended without one.
+    pub(super) fn corrects(&self, l: &Landing) -> bool {
+        let end = self.closing.end.as_ref();
+        end.is_some_and(|e| e.landing.is_none()) && l.pr.is_some_and(|n| self.review.knows(n))
     }
 }
 
@@ -209,18 +277,21 @@ impl Journal {
         if let Some(step) = &row.pending
             && step.choice.is_ok()
         {
-            binds.push(Asked::new(step.request()));
+            binds.push(Asked::new((step.request(), step.decision_event())));
         }
-        binds.extend(row.routing.asked().map(Asked::new));
+        binds.extend(row.routing.asked(&task).map(Asked::new));
         let pr = landing.as_ref().and_then(|l| l.pr);
         let mut end = End {
             trigger,
             landing,
+            supersedes: None,
+            decided: false,
             recipients: Vec::new(),
             binds,
+            told: row.routing.told().cloned(),
         };
-        for doc in documents(hub, "doc.bridge.seat.").await? {
-            if let Some(seat) = in_force(&doc, &task)? {
+        for (key, doc) in keyed(hub, SEATS).await? {
+            if let Some(seat) = in_force(&key, &doc, &task)? {
                 end.add(seat);
             }
         }
@@ -233,7 +304,7 @@ impl Journal {
         self.reservations.retain(|(w, _)| w.task != task);
         self.reserved_asks.retain(|r| r.worker.task != task);
         row.closing.retired.extend(pr);
-        row.closing.retired.extend(row.review.pull_number());
+        row.closing.retired.extend(row.review.numbers());
         row.closing.end = Some(end);
         row.review.close(trigger);
         // The land step stays, marked with how its change ended.
@@ -250,8 +321,33 @@ impl Journal {
         row.deferred = None;
         row.work = Work {
             ended: true,
+            prior: std::mem::take(&mut row.work.prior),
             ..Work::default()
         };
+        Ok(())
+    }
+
+    /// The forge can state a close and then a merge of the same PR. The
+    /// lander's record then corrects an end without a landing.
+    pub(super) async fn correct(
+        &mut self,
+        hub: &dyn Hub,
+        m: &Message,
+        landing: Landing,
+    ) -> Result<()> {
+        let row = &mut self.row;
+        let end = row.closing.end.as_mut().context("task has not ended")?;
+        let old = end.id(&row.task);
+        end.supersedes = hub.fetch(&old).await?.map(|_| old);
+        end.trigger = m.place.seq;
+        end.landing = Some(landing);
+        end.decided = false;
+        for r in &mut end.recipients {
+            r.sent = false;
+        }
+        if let Some(land) = &mut row.routing.land {
+            land.ended(m);
+        }
         Ok(())
     }
 }
@@ -265,6 +361,11 @@ impl Dispatch {
         j: &mut Journal,
         rev: &mut Revision,
     ) -> Result<()> {
+        // What was issued before the end is on record before it.
+        if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.told.take()) {
+            self.record_told(hub, &j.row.task, &order).await?;
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
         self.notify(hub, j, rev).await?;
         // An outstanding bind can still be written. Void its number, or
         // clear the worker that it made.
@@ -278,7 +379,12 @@ impl Dispatch {
         let mut written = Vec::new();
         for asked in &end.binds {
             match self.revoke(hub, asked).await? {
-                Evidence::Written => written.push(asked.worker.seat()),
+                Evidence::Written => {
+                    if hub.fetch(&asked.id).await?.is_none() {
+                        hub.publish(asked.decision()).await?;
+                    }
+                    written.push(asked.worker.seat());
+                }
                 Evidence::Voided => (),
                 Evidence::Unknown => open.push(asked.id.clone()),
             }
@@ -294,6 +400,16 @@ impl Dispatch {
 
     async fn notify(&self, hub: &dyn Hub, j: &mut Journal, rev: &mut Revision) -> Result<()> {
         let task = j.row.task.clone();
+        if let Some(end) = &mut j.row.closing.end
+            && !end.decided
+        {
+            let decision = end.decision(&task);
+            if routing::published(hub, &decision, None).await?.is_none() {
+                hub.publish(decision).await?;
+            }
+            end.decided = true;
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
         loop {
             let Some(end) = &j.row.closing.end else {
                 return Ok(());
@@ -301,10 +417,6 @@ impl Dispatch {
             let Some(i) = end.recipients.iter().position(|r| !r.sent) else {
                 return Ok(());
             };
-            let decision = end.decision(&task);
-            if routing::published(hub, &decision, None).await?.is_none() {
-                hub.publish(decision).await?;
-            }
             let seat = &end.recipients[i].seat;
             let note = end.note(&task, seat)?;
             if routing::published(hub, &note, Some(seat)).await?.is_none() {
@@ -345,11 +457,11 @@ impl Dispatch {
         rev: &mut Revision,
         seat: Seat,
     ) -> Result<()> {
-        let key = seat.key().map_err(anyhow::Error::msg)?;
-        let Some(doc) = hub.doc_get(&format!("doc.bridge.seat.{key}")).await? else {
+        let key = doc_key(&seat)?;
+        let Some(doc) = hub.doc_get(&key).await? else {
             return Ok(());
         };
-        if let Some(seat) = in_force(&doc.value, &j.row.task)?
+        if let Some(seat) = in_force(&key, &doc.value, &j.row.task)?
             && let Some(end) = &mut j.row.closing.end
         {
             end.add(seat);
@@ -361,11 +473,9 @@ impl Dispatch {
     /// The next lifetime uses the same worker names. Settle the last first.
     pub(super) fn settled(&self, j: &Journal) -> Result<()> {
         ensure!(
-            j.row
-                .closing
-                .end
-                .as_ref()
-                .is_none_or(|e| e.binds.is_empty() && e.recipients.iter().all(|r| r.sent)),
+            j.row.closing.end.as_ref().is_none_or(|e| {
+                e.decided && e.binds.is_empty() && e.recipients.iter().all(|r| r.sent)
+            }),
             "waiting for obsolete bind or void"
         );
         Ok(())

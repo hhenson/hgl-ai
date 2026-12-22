@@ -225,9 +225,14 @@ pub(crate) struct Staged {
 pub(crate) struct Pull {
     pub number: u64,
     pub closed: bool,
-    // Only the lander's record ends the task of a merged PR.
+    // The head that merged. Only the lander's record then ends the task.
     #[serde(default)]
-    pub merged: bool,
+    pub merged: Option<String>,
+    // EVT places of the newest close, and of an opening seen after a close.
+    #[serde(default)]
+    pub closed_at: u64,
+    #[serde(default)]
+    reopened_at: u64,
     seen: BTreeSet<String>,
     timeline: BTreeMap<u64, Stamp>,
     // Keep the paths separate from the small stamps needed to reconstruct
@@ -304,12 +309,8 @@ impl Current<'_> {
 
 impl Pull {
     pub async fn apply(&mut self, hub: &dyn Hub, o: &Observation) -> Result<bool> {
-        let merged = matches!(o.change, Change::Close { merged: true });
         if self.closed {
-            // The merge can follow a plain close of the same PR.
-            let learned = merged && !self.merged;
-            self.merged |= merged;
-            return Ok(learned);
+            return Ok(self.after_close(o));
         }
         if !self.seen.insert(o.id.clone()) {
             return Ok(false);
@@ -317,7 +318,12 @@ impl Pull {
         self.number = o.number;
         if matches!(o.change, Change::Close { .. }) {
             self.closed = true;
-            self.merged = merged;
+            self.after_close(o);
+            // The reopening can come before the close that it follows.
+            let mut opened = self.timeline.iter().rev();
+            self.reopened_at = opened
+                .find(|(_, s)| matches!(s.change, Change::Open { push: None, .. }))
+                .map_or(0, |(&at, _)| at);
             self.files.clear();
             return Ok(true);
         }
@@ -338,6 +344,33 @@ impl Pull {
         }
         self.reconcile_files(hub, &o.repo).await?;
         Ok(true)
+    }
+
+    // A closed PR is reviewed no more, even if it opens again (#2970). What
+    // becomes of it still decides how its task ends.
+    fn after_close(&mut self, o: &Observation) -> bool {
+        match o.change {
+            Change::Close { merged } => {
+                let learned = merged && self.merged.is_none();
+                if learned {
+                    self.merged.clone_from(&o.head);
+                }
+                let newer = o.seq > self.closed_at;
+                self.closed_at = self.closed_at.max(o.seq);
+                learned || newer
+            }
+            // A push can be stated after the close that it preceded.
+            Change::Open { push: None, .. } if o.seq > self.closed_at.max(self.reopened_at) => {
+                self.reopened_at = o.seq;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Closed, not opened again since, and not known to have merged.
+    pub fn gone(&self) -> bool {
+        self.closed && self.merged.is_none() && self.closed_at > self.reopened_at
     }
 
     // A skipped push can make even a same-head supplement stale. Cache

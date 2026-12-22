@@ -168,8 +168,10 @@ impl Notes for Away {
 #[tokio::test]
 async fn a_cut_after_any_write_of_the_end_repeats_no_note() {
     let notes = own().len();
-    // The end itself, then one record for each note.
-    let mut cuts: Vec<_> = (0..=notes).map(|n| ("doc.coordinator.pool", n)).collect();
+    // The end itself, its decision, then one record for each note.
+    let mut cuts: Vec<_> = (0..=notes + 1)
+        .map(|n| ("doc.coordinator.pool", n))
+        .collect();
     cuts.push(("evt.coordinator.decision", 0));
     cuts.extend((0..notes).map(|n| ("note", n)));
     for (point, after) in cuts {
@@ -291,7 +293,9 @@ async fn a_superseded_pr_does_not_end_the_task_and_its_successor_lands() {
         .await;
     assert!(matches!(other, Handled::Refused(_)), "{other:?}");
     assert!(!ended(&ctx).await);
-    play(&ctx, &landed(26, Some(12), Some(41))).await;
+    let mut own = landed(26, Some(12), Some(41));
+    own.env.about.as_mut().unwrap().head = Some(NEXT.into());
+    play(&ctx, &own).await;
     assert!(ended(&ctx).await);
     assert_eq!(told(&p, "note.landed").len(), 1);
 }
@@ -542,11 +546,20 @@ async fn a_pin_is_told_and_so_is_the_implementor_bound_late_to_take_it_over() {
     assert_eq!(outcome, Handled::Done);
     let pin = worker("pin", "demo", 12);
     assert_eq!(told(&p, "note.landed"), [key(&pin)]);
+    assert!(decisions(&p, "sendback").is_empty());
     bridge_wrote(&p, &request).await;
     let mut wrote = event("bridge/evt.bridge.seat.v1.examples/ok/bound", 30);
     wrote.body["seat"] = impl_.clone();
     play(&ctx, &wrote).await;
     play(&ctx, &wrote).await;
+    // The takeover did start, so it is on record, though nobody gets its work.
+    let said = decisions(&p, "sendback");
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].env.id, request.body["step"]);
+    assert_eq!(said[0].body["binding"]["worker"], impl_);
     assert_eq!(told(&p, "note.landed"), sorted(&[pin, impl_]));
     assert!(all(&p, "note.sendback").is_empty());
 }
+
+#[path = "closing_order.rs"]
+mod order;

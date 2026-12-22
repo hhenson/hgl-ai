@@ -179,7 +179,7 @@ async fn implementor(p: &Player, issue: u64) {
     p.connect("bridge.host-a")
         .doc_create(
             &format!("doc.bridge.seat.worker.impl.demo.{issue}"),
-            json!({"seat":worker,"bindings":[
+            json!({"seat":worker,"repo":"demo","issue":issue,"bindings":[
                 {"number":1,"host":"host-a","account":"claude-a","model":"model-a"}]}),
         )
         .await
@@ -829,7 +829,7 @@ async fn bridge_wrote(p: &Player, request: &Message) {
     let seat: Seat = serde_json::from_value(worker.clone()).unwrap();
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
     p.connect("bridge.host-b")
-        .doc_create(&key, json!({"seat":worker,"bindings":[binding]}))
+        .doc_create(&key, json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],"bindings":[binding]}))
         .await
         .unwrap();
 }

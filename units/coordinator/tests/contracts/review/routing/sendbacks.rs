@@ -245,7 +245,7 @@ impl Notes for Lost {
 }
 
 /// Play the event over a hub or inbox that goes away at one write.
-async fn stopped(p: &Player, ctx: &Ctx, m: &Message, point: &str, after: usize) {
+pub(super) async fn stopped(p: &Player, ctx: &Ctx, m: &Message, point: &str, after: usize) {
     let mut d = service();
     match point {
         "inbox" => d.notes = Arc::new(Lost { written: false }),
@@ -395,7 +395,7 @@ async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
     p.connect("bridge.host-a")
         .doc_create(
             PIN,
-            json!({"seat":pin,"bindings":[{"number":1,"host":"host-a"}]}),
+            json!({"seat":pin,"repo":"demo","issue":12,"bindings":[{"number":1,"host":"host-a"}]}),
         )
         .await
         .unwrap();

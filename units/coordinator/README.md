@@ -346,23 +346,39 @@ A task ends once, by the first of these:
 
 - `evt.lander.landed.v1` for its issue. A record that names the PR alone,
   as for a merge by the owner's hand, ends the task that the PR was proved
-  to belong to. One that names another task or another open PR is refused.
-- Its issue is closed and no landing can follow: it has no PR, or its PR
-  closed without a merge. While that PR is open or merged the task waits,
-  and its `park` decision says for what. Only the lander's record ends the
-  task of a merged PR.
+  to belong to. One that names another task, another PR or another head than
+  the forge's merge is refused. One for a head that the forge has not yet
+  stated waits for it.
+- Its issue is closed and no landing can follow: each of its PRs, if it has
+  any, closed without a merge and is not open again. While one is open or
+  merged the task waits, and its `park` decision says for what. Only the
+  lander's record ends the task of a merged PR.
 
-A closed PR alone ends nothing. The task's next PR takes its place.
+The later EVT place says whether the issue, or a PR, is open or closed,
+whatever comes first.
+
+A closed PR alone ends nothing. The task's next PR takes its place. While two
+are open the second one's events are refused, so that it is seen, but kept
+for when the first closes. A Ready that names no PR counts only for the PR
+followed at its place.
+
+The forge can state a close and later a merge of one PR. If the task has
+ended by then, the lander's record corrects it: a second `task-end` decision
+supersedes the first, and the same seats get `note.landed.v1`.
 
 The end is one pool revision. It frees the place in N and every limit,
 drops pending work and saves the recipients: each worker and topic of the
 task that the bridge documents show bound and not cleared. Delivery to a
-held seat cannot delay it. One `task-end` decision follows, then one
-`note.landed.v1` or `note.closed.v1` for each seat. The row records each
-note once sent. A restart checks the note's ID first, so none is repeated.
+held seat cannot delay it. One `task-end` decision follows, even with nobody
+to tell, then one `note.landed.v1` or `note.closed.v1` for each seat. The row
+records each once sent. A restart checks its ID first, so none is repeated.
+A seat document whose key, `repo` or `issue` is not its seat's is passed over.
 
-A bind with no known outcome is voided. If the bridge wrote it all the
-same, that worker gets the note too, as does any seat bound after the end.
-An issue opened again starts a new lifetime once the old notes are out.
+What went out before the end is recorded, and no more work is sent: a
+send-back whose note is out gets its decision. A bind with no known outcome
+is voided. If the bridge wrote it all the same, its decision follows and that
+worker gets the note too, as does any seat bound after the end.
+An issue opened again starts a new lifetime once the old notes are out. A
+worker that the bridge has yet to clear takes no place in it.
 Events of the earlier one, and its PRs, then change nothing. Reopening a
 closed PR is not followed: the task needs a new PR.

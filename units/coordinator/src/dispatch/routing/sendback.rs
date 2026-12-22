@@ -359,12 +359,14 @@ impl Dispatch {
         row: &Row,
         m: &Message,
     ) -> Result<Option<String>> {
-        let head = m.env.about.as_ref().and_then(|a| a.head.as_ref());
+        let about = m.env.about.as_ref();
+        let head = about.and_then(|a| a.head.as_ref());
+        let pr = about.and_then(|a| a.pr);
         let Some(order) = row.routing.sendback.as_ref().filter(|o| {
             o.intent.action == "sendback"
                 && row.visits(o)
                 && head == Some(&o.intent.head)
-                && m.place.seq > row.review.ready_after()
+                && row.review.counts(pr, m.place.seq)
         }) else {
             return Ok(None);
         };
@@ -404,13 +406,8 @@ impl Dispatch {
         };
         let current = j.row.visits(&order);
         if order.told_first() {
-            let note = order
-                .note(&j.row.task, self.notes.as_ref())
-                .context("missing send-back note")?;
-            match published(hub, &note, order.intent.recipient.as_ref()).await? {
-                Some(seq) => self.decide(hub, &j.row.task, &order, seq).await?,
-                None if current => return Ok(()),
-                None => (),
+            if !self.record_told(hub, &j.row.task, &order).await? && current {
+                return Ok(());
             }
         } else if current {
             return Ok(());
@@ -424,6 +421,23 @@ impl Dispatch {
         j.row.routing.sendback = current.then_some(order);
         *rev = j.save(hub, Some(*rev)).await?;
         Ok(())
+    }
+
+    /// Record a send-back whose note is out. False if it is not.
+    pub(in crate::dispatch) async fn record_told(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        order: &Order,
+    ) -> Result<bool> {
+        let note = order
+            .note(task, self.notes.as_ref())
+            .context("missing send-back note")?;
+        let Some(seq) = published(hub, &note, order.intent.recipient.as_ref()).await? else {
+            return Ok(false);
+        };
+        self.decide(hub, task, order, seq).await?;
+        Ok(true)
     }
 
     pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<()> {
