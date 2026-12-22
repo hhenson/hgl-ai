@@ -7,6 +7,14 @@ use std::io::ErrorKind;
 
 const PUSHED_HEAD: &str = "pushed-head.json";
 
+/// Whether the tree in `dir` keeps the proof that `head` was on the forge.
+pub fn kept_head(dir: &Path, head: &str) -> bool {
+    read_regular(&dir.join(PUSHED_HEAD))
+        .ok()
+        .and_then(|text| serde_json::from_str::<String>(&text).ok())
+        .is_some_and(|kept| kept == head)
+}
+
 pub(crate) fn invalid(reason: &str) -> TreeError {
     TreeError::Invalid(reason.into())
 }
@@ -244,10 +252,7 @@ impl Place {
     }
 
     pub fn kept_head(&self, head: &str) -> bool {
-        read_regular(&self.dir.join(PUSHED_HEAD))
-            .ok()
-            .and_then(|text| serde_json::from_str::<String>(&text).ok())
-            .is_some_and(|kept| kept == head)
+        kept_head(&self.dir, head)
     }
 
     /// Update the proof before releasing the claim, under the place lock.
@@ -266,21 +271,12 @@ impl Place {
         let file = self.file(task)?;
         let head = trees.clean_head(&self.dir, &self.repo)?;
         let src = self.dir.join("src");
-        let kept = self.kept_head(&head);
-        let other_tip = trees.local_tip(&src, &file)?.filter(|tip| *tip != head);
-        if kept && other_tip.is_none() {
+        if self.kept_head(&head) && trees.local_tip(&src, &file)?.is_none_or(|tip| tip == head) {
             return Ok(());
         }
         let (_, tips) = trees.pushed_heads(&src, &self.repo, "")?;
-        // The branch of a kept head may be gone. Only the other tip is unproved.
-        let pushed = match other_tip {
-            Some(tip) if kept => trees.is_pushed(&src, &tip, &tips)?,
-            _ => trees.published(&self.dir, &file, &head, &tips)?,
-        };
-        if !pushed {
-            return Err(TreeError::BranchBlocked(
-                "unpushed commit in checkout or local branch".into(),
-            ));
+        if !trees.proved(&self.dir, &file, &head, &tips)? {
+            return Err(crate::checkout::unpushed());
         }
         self.keep_head(&head)
     }

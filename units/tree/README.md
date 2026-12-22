@@ -29,7 +29,9 @@ when both recorded parents are pushed. An unchanged clean head needs no
 forge lookup unless the local branch points elsewhere. Edits or a failed
 proof clear the record and still free the tree. `make` and `copy` at a named
 commit keep that proved head too, so a tree whose pull request closes and
-loses its branch during a review, test or debug turn can still go.
+loses its branch during a review, test or debug turn can still go. The
+next commit in a clean tree also needs no more than that proof, so a review
+follows a rebased branch. A build still needs its commit on the forge.
 
 `remove KEY` checks every claim and reports unpublished commits and edits
 in each worker tree as `not-on-forge`. It accepts the exact head kept by
