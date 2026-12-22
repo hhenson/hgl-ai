@@ -21,8 +21,14 @@ mod sendback;
 enum Delivery {
     Sent,
     Pending,
-    Refused,
+    /// No bind was made: why the bridge refused it, or nothing if its number
+    /// was made void.
+    Refused(String),
 }
+
+/// The kit refuses a request with this reason if it came after its time. Then
+/// the bridge did not judge it, and a new one can still be taken.
+const LATE: &str = "late: received after its until";
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Routing {
@@ -39,6 +45,8 @@ pub(super) struct Routing {
     waiting: Option<Waiting>,
     #[serde(default)]
     blocked: Option<(Revision, Intent)>,
+    #[serde(default)]
+    unbound: Option<sendback::Unbound>,
     #[serde(default)]
     pub(super) land: Option<landing::Land>,
     // What the lander said of each ask, for when the step adopts one.
@@ -61,6 +69,21 @@ impl Routing {
             Slot::Sendback => &mut self.sendback,
             Slot::Review => &mut self.review,
         }
+    }
+
+    /// Binds whose outcome is not on record, each with the decision that
+    /// records it: a review's, and that of an implementor who takes over a
+    /// pin update.
+    pub(super) fn asked<'a>(&'a self, t: &'a Task) -> impl Iterator<Item = (Bind<'a>, Draft)> {
+        let orders = [&self.review, &self.sendback].into_iter().flatten();
+        orders
+            .filter(|o| !o.sent)
+            .filter_map(|o| Some((o.step()?, o.decision(t))))
+    }
+
+    /// A send-back whose note may be out with no decision that names it.
+    pub(super) fn told(&self) -> Option<&Order> {
+        self.sendback.as_ref().filter(|o| !o.sent && o.told_first())
     }
 
     pub(super) fn complete_turn(&mut self, m: &Message) {
@@ -104,7 +127,7 @@ struct Missing {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Order {
+pub(super) struct Order {
     id: String,
     trigger: u64,
     #[serde(default)]
@@ -549,6 +572,11 @@ impl Dispatch {
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
         let known = main.as_ref().and_then(|d| known_main(&d.value));
         let main = main.as_ref().and_then(|d| d.value["main"].as_str());
+        if let Some(now) = &visit
+            && self.follow(hub, &mut j.row, now).await?
+        {
+            rev = j.save(hub, Some(rev)).await?;
+        }
         if let Some(c) = &mut candidate {
             c.writers.extend(j.row.routing.wrote(visit.as_ref()));
         }
@@ -614,6 +642,11 @@ impl Dispatch {
                 }
                 sendback =
                     sendback::correct(hub, &j.row, c, &pool, &objections, known, &tuning).await?;
+                if let (Some(want), Some(old)) = (&sendback, &j.row.routing.unbound)
+                    && let Some(told) = old.instead(want, c, &rules, rules_doc.revision, &tuning)
+                {
+                    sendback = Some(told);
+                }
             }
             let signed = c.assessment.bar != Some(Bar::Architect)
                 || checked.as_ref().is_ok_and(|v| v.signed);
@@ -655,17 +688,22 @@ impl Dispatch {
                 // No reviewer and no signoff mends a chain of turns.
                 let why = why.into();
                 review = Some(Intent::escalate(c, &rules, why, tuning.escalation_bytes));
-            } else if !holds && let Some(doc) = &doc {
+            } else if !holds {
                 review = match checked.map_err(Why::from).and_then(|facts| {
                     // What goes back asks for no further review.
                     if sendback.is_some() && !facts.conflict {
                         return Ok(None);
                     }
                     let open = facts.open_finding.then(|| facts.last_finding()).flatten();
-                    match (
-                        plan_item(&j.row, c, doc, &facts, &pool, main, tuning)?,
-                        open,
-                    ) {
+                    let next = match &doc {
+                        Some(doc) => plan_item(&j.row, c, doc, &facts, &pool, main, tuning)?,
+                        // No review is due, but contradictions stop the ask.
+                        None if facts.conflict => {
+                            return Err("conflicting evidence for landing".into());
+                        }
+                        None => None,
+                    };
+                    match (next, open) {
                         // Its reviewer was not asked, so nothing goes back.
                         (None, Some(at)) if sendback.is_none() => Err(format!(
                             "the finding at EVT {at} has no later clean receipt"
@@ -684,9 +722,15 @@ impl Dispatch {
             evidence,
             rules: rules_doc.revision,
             main,
+            known,
         });
-        if let Some(ask) = &ask
-            && let Some(why) = j.row.routing.attention(ask, visit.as_ref())
+        if let (Some(ask), Some(now)) = (&ask, &visit)
+            && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
+            && let unwatched = self.unwatched(hub, &j.row, now).await?
+            && let Some(why) =
+                j.row
+                    .routing
+                    .attention(ask, &j.row.refusals, visit.as_ref(), dropped, unwatched)
         {
             review = Some(Intent::escalate(
                 ask.change,
@@ -816,6 +860,11 @@ impl Dispatch {
                 }
                 order
             };
+            if slot == Slot::Sendback && order.step().is_some() {
+                // Only this bind's own refusal says what to wait for now.
+                j.row.routing.waiting = None;
+                j.row.routing.blocked = None;
+            }
             rev = j.save(hub, Some(rev)).await?;
             let done = self
                 .deliver(hub, &mut j, &order, &mut rev, rules_doc.revision, same)
@@ -823,10 +872,20 @@ impl Dispatch {
             match done {
                 Delivery::Sent => j.row.routing.slot(slot).as_mut().unwrap().sent = true,
                 Delivery::Pending => continue,
-                Delivery::Refused => {
+                Delivery::Refused(why) => {
                     *j.row.routing.slot(slot) = None;
-                    if reviewing && j.row.routing.waiting.is_some() {
+                    let waits = j.row.routing.waiting.is_some();
+                    if reviewing && waits {
                         j.row.routing.blocked = Some((order.revision, order.intent));
+                    } else if why == LATE || (!reviewing && !waits && why.is_empty()) {
+                        // No later event tries this again. The next delivery
+                        // makes a new pick under its own request.
+                        j.save(hub, Some(rev)).await?;
+                        bail!("the bind was not taken in time: trying again");
+                    } else if !reviewing && !waits {
+                        j.row.routing.unbound = Some(sendback::Unbound::new(&order, &why, &tuning));
+                        j.save(hub, Some(rev)).await?;
+                        return Box::pin(self.route(hub, task, trigger)).await;
                     }
                 }
             }
@@ -834,7 +893,7 @@ impl Dispatch {
         }
         if let Some(ask) = &ask {
             // A request that the lander refuses at once has no later event.
-            if self.land(hub, &mut j, rev, trigger, ask).await? {
+            if Box::pin(self.land(hub, &mut j, rev, trigger, ask)).await? {
                 return Box::pin(self.route(hub, task, trigger)).await;
             }
         }
@@ -898,7 +957,7 @@ impl Dispatch {
                 let b = step.binding;
                 match reconcile(hub, &step, "", &mut None).await? {
                     Evidence::Written => (),
-                    Evidence::Voided => return Ok(Delivery::Refused),
+                    Evidence::Voided => return Ok(Delivery::Refused(String::new())),
                     Evidence::Unknown => {
                         let until =
                             hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
@@ -922,6 +981,11 @@ impl Dispatch {
                                 .unwrap_or_default();
                             let mut evidence =
                                 reconcile(hub, &step, why, &mut j.row.routing.waiting).await?;
+                            // Its number is gone, whatever the refusal says.
+                            let why = match evidence {
+                                Evidence::Voided => "",
+                                _ => why,
+                            };
                             if evidence == Evidence::Unknown {
                                 ensure!(refusal.is_some(), "binding unanswered");
                                 if retry {
@@ -936,7 +1000,7 @@ impl Dispatch {
                             if evidence != Evidence::Written {
                                 j.reservations
                                     .retain(|(w, held)| w != step.worker || held != b);
-                                return Ok(Delivery::Refused);
+                                return Ok(Delivery::Refused(why.to_owned()));
                             }
                         }
                     }

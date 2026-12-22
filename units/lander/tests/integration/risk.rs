@@ -31,7 +31,7 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
     let same: Reshape = |_| {};
     let keep: Rewrite = |_| {};
     let r = Rig::new().await?;
-    let cases: [(&str, Reshape, Rewrite); 12] = [
+    let cases: [(&str, Reshape, Rewrite); 14] = [
         (
             "the forge refused to refresh the risk: too large",
             |reply| *reply = Some(Reply::refused("too large")),
@@ -75,6 +75,16 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
             doc["read"]["complete"] = json!(false);
             doc["read"]["subjects"][1]["transitions"] = json!({"state":"unknown","reason":"cut"});
         }),
+        ("held by the pull request's label Hold", same, |doc| {
+            doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "Hold"])
+        }),
+        (
+            "held by the pull request's label hold, freeze",
+            same,
+            |doc| {
+                doc["read"]["subjects"][0]["labels"]["names"] = json!(["hold", "tier-2", "freeze"])
+            },
+        ),
         (
             "events of a closing issue are still to be read",
             same,
@@ -652,6 +662,8 @@ async fn without_a_document_the_ask_waits_and_says_so() -> Result<()> {
     // The rules here accept this review for a class that is `unknown`.
     let last = stated(&hub, STATUS).pop().unwrap();
     assert_eq!(row(&last, 2), NOT_JUDGED);
+    let unread = "the labels of the pull request are unknown";
+    assert_eq!(row(&last, 7), ("missing", unread));
     assert_eq!(fleet.adaptor.asked(), 0);
     let head = &fleet.rig.staged.head;
     fleet.adaptor.refresh(34, head, None).await?;
@@ -764,4 +776,158 @@ async fn the_wait_for_the_forge_ends_with_the_lease() -> Result<()> {
     assert_eq!(why, "the forge did not refresh the risk in time");
     assert!(journal.record().is_none());
     unmoved(&r).await
+}
+
+/// The forge's event for these labels of the pull request.
+fn pull_labelled(facts: &[Message], id: &str, names: &[&str]) -> Message {
+    let of = |m: &&Message| m.body["kind"] == "pull-request-labelled";
+    let mut m = facts.iter().find(of).unwrap().clone();
+    m.env.id = id.into();
+    m.body["names"] = json!(names);
+    m.body["labels"] = json!((1..=names.len()).collect::<Vec<_>>());
+    m
+}
+
+/// Line 7 of the last status.
+fn held_by(hub: &MemoryHub, label: &str) -> bool {
+    let why = format!("held by the pull request's label {label}");
+    let last = stated(hub, STATUS).pop();
+    last.is_some_and(|m| row(&m, 7) == ("fails", &why))
+}
+
+/// No setting of the owner's questions lets it through, and other names can
+/// be set. No gate is asked for while it is held.
+#[tokio::test]
+async fn a_label_put_on_before_the_ask_holds_the_landing_until_it_is_taken_off() -> Result<()> {
+    for (label, setting) in [
+        ("hold", None),
+        ("Freeze", None),
+        ("wait", Some("hold_labels=['wait']")),
+    ] {
+        let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+        let landing = fleet.dir.path().join("landing.toml");
+        let text = std::fs::read_to_string(&landing)?;
+        let text = text.replace("tier3_paths=[]", "tier3_paths=[]\nowner_question_labels=[]");
+        std::fs::write(&landing, text)?;
+        if let Some(setting) = setting {
+            let host = fleet.dir.path().join("host.toml");
+            let text = std::fs::read_to_string(&host)?;
+            std::fs::write(&host, format!("{text}{setting}\n"))?;
+        }
+        let facts = fleet.facts().await?;
+        fleet.publish(&facts).await?;
+        let on = pull_labelled(&facts, "label-on", &["tier-2", label]);
+        fleet.publish(&[on]).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let reply = fleet.ask("coordinator", fleet.landing()).await?;
+        assert_eq!(reply.state, Said::Accepted);
+        let either = |hub: &MemoryHub| held_by(hub, label) || landed(hub);
+        until(&lander, &hub, either).await;
+        assert!(held_by(&hub, label) && !landed(&hub), "{label}");
+        assert_eq!(fleet.adaptor.asked(), 0);
+        assert!(!saved(&hub) && stated(&hub, "req.builder.run").is_empty());
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        let off = pull_labelled(&facts, "label-off", &["tier-2"]);
+        fleet.publish(&[off]).await?;
+        until(&lander, &hub, landed).await;
+        assert!(stated(&hub, REFUSED).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The label is put on once the attempt is saved. The event alone stops the
+/// push, and so does the document alone, for a webhook that is late.
+#[tokio::test]
+async fn a_label_put_on_between_the_ask_and_the_push_stops_it() -> Result<()> {
+    for by_event in [true, false] {
+        let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+        let facts = fleet.facts().await?;
+        fleet.publish(&facts).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        let head = fleet.rig.staged.head.clone();
+        let on = pull_labelled(&facts, "label-on", &["tier-2", "hold"]);
+        let act = async {
+            // The write after the save is held: the second check follows.
+            loop {
+                let write = hub.gate(&format!("put:{KEY}"));
+                write.reached().await;
+                if saved(&hub) {
+                    if by_event {
+                        let forge = fleet.hub("forge");
+                        forge.publish(jetstream::draft(&on)).await?;
+                    } else {
+                        fleet.adaptor.on_result(|doc| {
+                            let names = &mut doc["read"]["subjects"][0]["labels"]["names"];
+                            *names = json!(["tier-2", "hold"]);
+                        });
+                        fleet.adaptor.refresh(34, &head, None).await?;
+                    }
+                    write.open();
+                    break;
+                }
+                write.open();
+            }
+            let missed = |hub: &MemoryHub| {
+                let mut writes = hub.writes().into_iter();
+                writes.any(|w| w.name == KEY && w.value["attempt"]["state"] == "Missed")
+            };
+            hub.until(|hub| missed(hub) || landed(hub)).await;
+            assert!(!landed(&hub), "{by_event}");
+            fleet.adaptor.refresh(34, &head, None).await?;
+            wake(&fleet, "read-held").await?;
+            hub.until(|hub| held_by(hub, "hold") || landed(hub)).await;
+            assert!(!landed(&hub), "{by_event}");
+            assert!(attempts(&fleet.rig.primary).is_empty());
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));
+            fleet.adaptor.on_result(|_| {});
+            let off = pull_labelled(&facts, "label-off", &["tier-2"]);
+            fleet.publish(&[off]).await?;
+            hub.until(landed).await;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            done = act => done?,
+            ended = lander.work() => panic!("{ended:?}"),
+        }
+        assert!(stated(&hub, REFUSED).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// Only the read asked for by the attempt shows the label. The status after
+/// that attempt names it.
+#[tokio::test]
+async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Played::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        if doc["read"]["refresh"]["asks"].is_array() {
+            doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "freeze"]);
+        }
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        tokio::select! {
+            () = idle.notified() => {}
+            () = hub.until(landed) => {}
+        }
+        assert!(held_by(&hub, "freeze"));
+        assert!(!saved(&hub));
+        assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
+    Ok(())
 }

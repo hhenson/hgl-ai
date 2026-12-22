@@ -296,7 +296,11 @@ pub(super) async fn correct(
 impl Row {
     fn faults(&self, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
         let visit = self.review.visit();
-        visit.map_or_else(Vec::new, |now| self.refusals.faults(&now, main))
+        visit.map_or_else(Vec::new, |now| {
+            let mut found = self.refusals.faults(&now, main);
+            found.retain(|(r, _)| !self.routing.replaced(&now, r));
+            found
+        })
     }
 
     /// A decision applies to one visit of one head.
@@ -305,6 +309,51 @@ impl Row {
             && self.review.visit().is_some_and(|now| {
                 now.holds(order.visit) && order.intent.pr == now.pr && order.intent.head == now.head
             })
+    }
+}
+
+/// A takeover whose bind the bridge refused for a reason that no new try
+/// mends. Under the same rules, tell the controller and do not ask again.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Unbound {
+    revision: Revision,
+    intent: Intent,
+    reason: String,
+}
+
+impl Unbound {
+    pub(super) fn new(order: &Order, reason: &str, tuning: &Tuning) -> Self {
+        Self {
+            revision: order.revision,
+            intent: Self::plain(&order.intent),
+            reason: single_line(reason, tuning.escalation_bytes),
+        }
+    }
+
+    // The note's text says nothing of the bind, and can be long.
+    fn plain(intent: &Intent) -> Intent {
+        Intent {
+            text: None,
+            ..intent.clone()
+        }
+    }
+
+    /// What to do in place of this send-back, if it is the refused one.
+    pub(super) fn instead(
+        &self,
+        want: &Intent,
+        c: &Candidate,
+        rules: &Rules,
+        at: Revision,
+        tuning: &Tuning,
+    ) -> Option<Intent> {
+        if self.revision != at || self.intent != Self::plain(want) {
+            return None;
+        }
+        let why = format!("no implementor took over the pin update: {}", self.reason);
+        let mut told = Intent::escalate(c, rules, why.into(), tuning.escalation_bytes);
+        told.rule = want.rule.clone();
+        Some(told)
     }
 }
 
@@ -359,12 +408,14 @@ impl Dispatch {
         row: &Row,
         m: &Message,
     ) -> Result<Option<String>> {
-        let head = m.env.about.as_ref().and_then(|a| a.head.as_ref());
+        let about = m.env.about.as_ref();
+        let head = about.and_then(|a| a.head.as_ref());
+        let pr = about.and_then(|a| a.pr);
         let Some(order) = row.routing.sendback.as_ref().filter(|o| {
             o.intent.action == "sendback"
                 && row.visits(o)
                 && head == Some(&o.intent.head)
-                && m.place.seq > row.review.ready_after()
+                && row.review.counts(pr, m.place.seq)
         }) else {
             return Ok(None);
         };
@@ -404,13 +455,8 @@ impl Dispatch {
         };
         let current = j.row.visits(&order);
         if order.told_first() {
-            let note = order
-                .note(&j.row.task, self.notes.as_ref())
-                .context("missing send-back note")?;
-            match published(hub, &note, order.intent.recipient.as_ref()).await? {
-                Some(seq) => self.decide(hub, &j.row.task, &order, seq).await?,
-                None if current => return Ok(()),
-                None => (),
+            if !self.record_told(hub, &j.row.task, &order).await? && current {
+                return Ok(());
             }
         } else if current {
             return Ok(());
@@ -424,6 +470,23 @@ impl Dispatch {
         j.row.routing.sendback = current.then_some(order);
         *rev = j.save(hub, Some(*rev)).await?;
         Ok(())
+    }
+
+    /// Record a send-back whose note is out. False if it is not.
+    pub(in crate::dispatch) async fn record_told(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        order: &Order,
+    ) -> Result<bool> {
+        let note = order
+            .note(task, self.notes.as_ref())
+            .context("missing send-back note")?;
+        let Some(seq) = published(hub, &note, order.intent.recipient.as_ref()).await? else {
+            return Ok(false);
+        };
+        self.decide(hub, task, order, seq).await?;
+        Ok(true)
     }
 
     pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<()> {

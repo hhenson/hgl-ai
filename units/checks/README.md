@@ -26,6 +26,8 @@ merge #PR`, and holds what git's own merge of its parents holds. A member that g
 not merge cleanly is refused and must be rebased: no batch lands with a resolved conflict.
 A change with one such merge that is not proved is refused, whatever it touches. A member
 is judged by its pull request's own diff and by what it changes once merged onto the base.
+What the base holds already is not the member's, also where its branch has several merge
+bases, as one stacked on a pull request that has landed since.
 An earlier member is its base only where its head holds that member's. The check does not
 ask the forge whether a merged head is that pull request's: the batch review does.
 

@@ -323,6 +323,8 @@ struct Peers {
 }
 static NO_ISSUES: std::sync::LazyLock<hgl_ai_lander::risk::Issues> =
     std::sync::LazyLock::new(Default::default);
+static HOLD_LABELS: std::sync::LazyLock<[String; 2]> =
+    std::sync::LazyLock::new(|| ["hold", "freeze"].map(String::from));
 impl Peers {
     fn gate(&self) -> Gate<'_> {
         *self.given.lock().unwrap() = self.events.clone();
@@ -335,6 +337,7 @@ impl Peers {
             full_repo: "acme/demo",
             issues: &NO_ISSUES,
             risk_wait: chrono::Duration::seconds(30),
+            hold_labels: &*HOLD_LABELS,
             unit: "demo",
             work: &self.work,
             revoked: &|_, _| false,

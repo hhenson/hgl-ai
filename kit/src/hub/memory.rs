@@ -32,12 +32,13 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
+use crate::hub::nats::bucket;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
-    Seat, SendReceipt, StreamState, check_durable, check_event_filters, check_inbox_filters,
-    check_kv_key, check_message_stream, check_name, covers, event_step, first_after, gap_before,
-    is_host, matches, reply_kind, stream_and_subject, unit_of,
+    Seat, SendReceipt, StreamState, bucket_made_again, check_durable, check_event_filters,
+    check_inbox_filters, check_kv_key, check_message_stream, check_name, covers, event_step,
+    first_after, gap_before, is_host, is_token, matches, reply_kind, stream_and_subject, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -138,8 +139,9 @@ struct State {
     /// Every publish, note and request attempt (subject, id), in call order.
     sent_calls: Vec<(String, String)>,
     consumers: HashMap<String, Consumer>,
-    /// By which consumer, too: each settles a message for itself alone.
-    events: Vec<(String, Place, Ev)>,
+    /// By which consumer, too: each settles a message for itself alone. By the message's
+    /// order: another stream of the name gives its place again.
+    events: Vec<(String, u64, Ev)>,
     replies: HashMap<String, Message>,
     /// Every reply sent, with its subject, taken or not.
     answered: Vec<(String, Message)>,
@@ -215,6 +217,17 @@ impl State {
         self.orders.insert((stream, stored.place.seq), self.order);
         self.messages.push(stored.clone());
         stored
+    }
+
+    /// What each consumer did with the message at `place` of the stream as it is now.
+    fn events_at(&self, place: &Place) -> impl Iterator<Item = (&str, &Ev)> {
+        let order = self
+            .orders
+            .get(&(place.stream.as_str(), place.seq))
+            .copied();
+        let of = move |(_, o, _): &&(String, u64, Ev)| Some(*o) == order;
+        let events = self.events.iter().filter(of);
+        events.map(|(by, _, e)| (by.as_str(), e))
     }
 
     /// The unit of an identity: as a `hub.toml` declares it, `<identity>`, and per host
@@ -513,39 +526,32 @@ impl MemoryHub {
     /// Delete `stream` with all that it holds and make it again, as an administrator may:
     /// [`EVENTS`], or a unit's bucket, `KV_doc_<unit>`. Its sequence starts again after
     /// zero, and its time in [`Hub::stream_state`] is always another, also where the
-    /// clock stood still. A watch sees each document deleted. Other streams have no
+    /// clock stood still. A watch of a document in it ends. Other streams have no
     /// state to read, and panic.
     pub fn remake_stream(&self, stream: &str) {
+        let unit = stream.strip_prefix("KV_doc_").filter(|u| is_token(u));
+        assert!(
+            stream == EVENTS || unit.is_some(),
+            "{stream:?} is not EVT or KV_doc_<unit>"
+        );
         {
             let mut state = self.lock();
             let state = &mut *state;
             let now = self.clock.now();
-            if stream == EVENTS {
+            if let Some(unit) = unit {
+                let prefix = format!("doc.{unit}.");
+                // Nothing written so far is of the new bucket.
+                let last = state.writes.len().saturating_sub(1);
+                for w in state.writes.iter().filter(|w| w.name.starts_with(&prefix)) {
+                    state.docs.remove(&w.name);
+                    state.purged.insert(w.name.clone(), last);
+                }
+                state.buckets.insert(unit.to_owned(), 0);
+            } else {
                 state.messages.retain(|m| m.place.stream != EVENTS);
                 state.orders.retain(|(s, _), _| *s != EVENTS);
                 state.ids.retain(|(s, _), _| *s != EVENTS);
                 state.places.remove(EVENTS);
-            } else {
-                let unit = stream
-                    .strip_prefix("KV_doc_")
-                    .expect("EVT or KV_doc_<unit>");
-                let prefix = format!("doc.{unit}.");
-                let mut names = BTreeMap::new();
-                for w in state.writes.iter().filter(|w| w.name.starts_with(&prefix)) {
-                    names.insert(w.name.clone(), w.revision);
-                }
-                for (name, _) in names.into_iter().filter(|(_, r)| *r != Revision(0)) {
-                    state.docs.remove(&name);
-                    state.purged.insert(name.clone(), state.writes.len());
-                    state.writes.push(Write {
-                        name,
-                        value: Value::Null,
-                        revision: Revision(0),
-                        created: now,
-                        writer: String::new(),
-                    });
-                }
-                state.buckets.insert(unit.to_owned(), 0);
             }
             let made = state.remade.get(stream).copied().unwrap_or(self.since);
             let next = now.max(made + chrono::Duration::nanoseconds(1));
@@ -597,19 +603,16 @@ impl MemoryHub {
 
     /// What readers did with the message at `place`, in order; in-progress left out.
     pub fn events(&self, place: &Place) -> Vec<Ev> {
-        self.lock()
-            .events
-            .iter()
-            .filter(|(_, p, e)| p == place && *e != Ev::Progress)
-            .map(|(_, _, e)| e.clone())
-            .collect()
+        let state = self.lock();
+        let done = state.events_at(place).map(|(_, e)| e);
+        done.filter(|e| **e != Ev::Progress).cloned().collect()
     }
 
     /// Whether `reader` itself, and not another reader of it, ended the message at `place`.
     pub fn ended_by(&self, reader: &NoteReader, place: &Place) -> bool {
-        let by =
-            |(c, p, e): &(String, Place, Ev)| *c == reader.consumer && p == place && *e == Ev::Term;
-        self.lock().events.iter().any(by)
+        let state = self.lock();
+        let mut done = state.events_at(place);
+        done.any(|(by, e)| by == reader.consumer && *e == Ev::Term)
     }
 
     /// Each durable of which `unit` holds a stream of notes now, in the
@@ -649,8 +652,8 @@ impl MemoryHub {
 
     pub fn progress_count(&self, place: &Place) -> usize {
         let state = self.lock();
-        let progress = |(_, p, e): &&(String, Place, Ev)| p == place && *e == Ev::Progress;
-        state.events.iter().filter(progress).count()
+        let done = state.events_at(place);
+        done.filter(|(_, e)| **e == Ev::Progress).count()
     }
 
     /// Every reply sent, with its subject, in order, taken by its asker or not.
@@ -776,8 +779,8 @@ impl MemoryHub {
         self.bump();
     }
 
-    fn record(&self, consumer: &str, place: &Place, e: Ev) {
-        let event = (consumer.to_owned(), place.clone(), e);
+    fn record(&self, consumer: &str, order: u64, e: Ev) {
+        let event = (consumer.to_owned(), order, e);
         self.lock().events.push(event);
         self.bump();
     }
@@ -841,7 +844,7 @@ impl MemoryAck {
     }
 
     fn record(&self, e: Ev) {
-        self.hub.record(&self.consumer, &self.place, e);
+        self.hub.record(&self.consumer, self.order, e);
     }
 }
 
@@ -1406,7 +1409,8 @@ impl Hub for MemoryClient {
     }
 
     /// Where units are declared, a bucket that is of none of them and was never written
-    /// is a stream that the hub does not have, as the layout makes none.
+    /// is a stream that the hub does not have, as the layout makes none. The operator is
+    /// an identity, and no unit with a bucket.
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         let (stream, subject) = stream_and_subject(of)?;
         self.check_read(of)?;
@@ -1416,7 +1420,7 @@ impl Hub for MemoryClient {
             None => state.places.get(EVENTS).copied(),
             Some(unit) => {
                 let last = state.buckets.get(unit).copied();
-                let declared = state.units.iter().any(|(u, ..)| u == unit);
+                let declared = unit != OPERATOR && state.units.iter().any(|(u, ..)| u == unit);
                 if last.is_none() && !declared && !state.units.is_empty() {
                     return Err(HubError::Invalid(format!("stream {stream} not found")));
                 }
@@ -1501,30 +1505,35 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        check_doc(name)?;
+        let stream = format!("KV_{}", bucket(check_doc(name)?));
         self.check_read(name)?;
         let rx = self.hub.changed.subscribe();
         let name = name.to_owned();
         // The current value first, then each write after it: a position in the writes.
-        let from = {
+        let (from, made) = {
             let state = self.hub.lock();
-            state.docs.get(&name).copied().unwrap_or(state.writes.len())
+            let from = state.docs.get(&name).copied().unwrap_or(state.writes.len());
+            (from, state.remade.get(&stream).copied())
         };
-        let hub = self.hub.clone();
-        let later = futures::stream::unfold((hub, rx, from), move |(hub, mut rx, from)| {
-            let name = name.clone();
+        let open = Some((self.hub.clone(), rx, from));
+        let later = futures::stream::unfold(open, move |open| {
+            let (name, stream) = (name.clone(), stream.clone());
             async move {
+                let (hub, mut rx, from) = open?;
                 loop {
                     rx.borrow_and_update();
                     let next = {
                         let state = hub.lock();
+                        if state.remade.get(&stream).copied() != made {
+                            return Some((Err(bucket_made_again(&name)), None));
+                        }
                         // A purge rolls up even the revisions a slow watch has yet to read.
                         let from = from.max(state.purged.get(&name).copied().unwrap_or(0));
                         let found = state.writes[from..].iter().position(|w| w.name == name);
                         found.map(|i| (from + i, doc_of(&state.writes[from + i])))
                     };
                     if let Some((at, doc)) = next {
-                        return Some((Ok(doc), (hub, rx, at + 1)));
+                        return Some((Ok(doc), Some((hub, rx, at + 1))));
                     }
                     if rx.changed().await.is_err() {
                         return None;
@@ -1704,8 +1713,17 @@ mod tests {
         let mut watch = docs.doc_watch("doc.docs.a").await.unwrap();
         assert_eq!(watch.next().await.unwrap().unwrap().revision, first);
 
+        let mut behind = docs.doc_watch("doc.docs.b").await.unwrap();
+        let mut others = other.doc_watch("doc.other.a").await.unwrap();
+        others.next().await.unwrap().unwrap();
+
         hub.remake_stream("KV_doc_docs");
-        assert!(watch.next().await.unwrap().unwrap().is_deleted());
+        for old in [&mut watch, &mut behind] {
+            let ended = old.next().await.unwrap();
+            assert!(matches!(ended, Err(HubError::Invalid(_))), "{ended:?}");
+            assert!(old.next().await.is_none());
+        }
+        assert!(futures::poll!(others.next()).is_pending());
         assert_eq!(docs.doc_get("doc.docs.a").await.unwrap(), None);
         assert_eq!(docs.doc_get_at("doc.docs.a", first).await.unwrap(), None);
         assert_eq!(
@@ -1717,8 +1735,68 @@ mod tests {
         assert_eq!(again, first);
         let doc = docs.doc_get_at("doc.docs.a", again).await.unwrap().unwrap();
         assert_eq!(doc.value, 2);
-        assert_eq!(watch.next().await.unwrap().unwrap().value, 2);
         assert!(other.doc_get("doc.other.a").await.unwrap().is_some());
+    }
+
+    /// The place comes again in the stream made again, and what was done with the old
+    /// message there is none of the new one's, a late delivery's progress too.
+    #[tokio::test]
+    async fn what_was_done_at_a_place_stays_with_its_message() {
+        let (hub, _) = MemoryHub::scripted();
+        let feed = hub.connect("feed");
+        let said = || Draft::new("evt.feed.said", json!({}));
+        let mut reader = feed.consume("all", &["evt.feed.>".into()]).await.unwrap();
+        let old = feed.publish(said()).await.unwrap().place;
+        reader.next().await.unwrap().unwrap().ack().await.unwrap();
+        hub.redeliver(&old);
+        let mut late = feed.consume("late", &["evt.feed.>".into()]).await.unwrap();
+        let held = late.next().await.unwrap().unwrap().into_acker();
+        held.in_progress().await.unwrap();
+        assert_eq!(
+            (hub.events(&old), hub.progress_count(&old)),
+            (vec![Ev::Ack], 1)
+        );
+
+        hub.remake_stream(EVENTS);
+        assert!(hub.events(&old).is_empty());
+        let new = feed.publish(said()).await.unwrap().place;
+        assert_eq!(new, old);
+        held.in_progress().await.unwrap();
+        held.term().await.unwrap();
+        assert_eq!((hub.events(&new), hub.progress_count(&new)), (vec![], 0));
+        let given = reader.next().await.unwrap().unwrap();
+        given.in_progress().await.unwrap();
+        given.ack().await.unwrap();
+        assert_eq!(
+            (hub.events(&new), hub.progress_count(&new)),
+            (vec![Ev::Ack], 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_stream_that_has_a_state_is_made_again() {
+        let (hub, _) = MemoryHub::scripted();
+        let docs = hub.connect("docs");
+        docs.doc_create("doc.docs.a.b", 1.into()).await.unwrap();
+        let before = docs.stream_state("doc.docs.>").await.unwrap();
+        for bad in ["KV_doc_docs.a", "KV_doc_", "KV_doc_*", "NOTE", "docs"] {
+            let hub = std::panic::AssertUnwindSafe(&hub);
+            let made = std::panic::catch_unwind(|| hub.remake_stream(bad));
+            assert!(made.is_err(), "{bad}");
+        }
+        assert!(docs.doc_get("doc.docs.a.b").await.unwrap().is_some());
+        assert_eq!(docs.stream_state("doc.docs.>").await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn the_operator_has_no_bucket() {
+        let (hub, _) = MemoryHub::scripted();
+        hub.rights(&json!({"operator": "op"}));
+        hub.rights(&json!({"unit": "rules", "identity": "rules"}));
+        let reader = hub.connect("rules");
+        assert_eq!(reader.stream_state("doc.rules.x").await.unwrap().last, 0);
+        let missing = reader.stream_state("doc.operator.x").await;
+        assert!(matches!(missing, Err(HubError::Invalid(_))), "{missing:?}");
     }
 
     #[tokio::test]

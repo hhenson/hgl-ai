@@ -179,7 +179,7 @@ async fn implementor(p: &Player, issue: u64) {
     p.connect("bridge.host-a")
         .doc_create(
             &format!("doc.bridge.seat.worker.impl.demo.{issue}"),
-            json!({"seat":worker,"bindings":[
+            json!({"seat":worker,"repo":"demo","issue":issue,"bindings":[
                 {"number":1,"host":"host-a","account":"claude-a","model":"model-a"}]}),
         )
         .await
@@ -222,7 +222,10 @@ async fn final_history(p: &Player, bindings: Value) {
     let worker: Seat = serde_json::from_value(seat.clone()).unwrap();
     let key = format!("doc.bridge.seat.{}", worker.key().unwrap());
     p.connect("bridge.host-b")
-        .doc_create(&key, json!({"seat":seat, "bindings":bindings}))
+        .doc_create(
+            &key,
+            json!({"seat":seat,"repo":seat["repo"],"issue":seat["issue"],"bindings":bindings}),
+        )
         .await
         .unwrap();
 }
@@ -829,7 +832,7 @@ async fn bridge_wrote(p: &Player, request: &Message) {
     let seat: Seat = serde_json::from_value(worker.clone()).unwrap();
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
     p.connect("bridge.host-b")
-        .doc_create(&key, json!({"seat":worker,"bindings":[binding]}))
+        .doc_create(&key, json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],"bindings":[binding]}))
         .await
         .unwrap();
 }
@@ -1094,7 +1097,7 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
 
 #[path = "routing/altered.rs"]
 mod altered;
-use altered::{Altered, during, expire};
+use altered::{Altered, during, expire, keeping};
 
 #[path = "routing/recovery.rs"]
 mod recovery;
@@ -1113,3 +1116,6 @@ mod sendbacks;
 
 #[path = "routing/landing.rs"]
 mod landing;
+
+#[path = "routing/closing.rs"]
+mod closing;

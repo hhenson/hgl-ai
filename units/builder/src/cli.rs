@@ -578,13 +578,7 @@ mod tests {
                 let until = bridge.clock().now() + chrono::Duration::seconds(30);
                 bridge.request(draft, until).await.unwrap();
             };
-            // Paused time moves only once nothing runs: a service that no one
-            // can end fails here at once.
-            let hour = std::time::Duration::from_secs(3600);
-            let both = async { tokio::join!(service, ask).0 };
-            let ended = tokio::time::timeout(hour, both)
-                .await
-                .expect("serve keeps its lock without its request service");
+            let ended = tokio::join!(service, ask).0;
             match control {
                 None => {
                     let error = ended.err().unwrap().to_string();

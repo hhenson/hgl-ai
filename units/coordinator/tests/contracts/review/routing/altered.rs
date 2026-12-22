@@ -16,6 +16,9 @@ pub(super) struct Altered {
     pub during: Mutex<Option<(Call, Event)>>,
     // EVT places the stream no longer holds.
     pub expired: std::collections::BTreeSet<u64>,
+    // The reply that the hub kept for a request. It gives this to the next
+    // try, once that is sent. The hub in memory keeps none for a new try.
+    pub kept: Mutex<Option<Message>>,
     // Reads by place in hand now, and the most at once.
     pub reads: Arc<Mutex<(usize, usize)>>,
 }
@@ -27,6 +30,7 @@ impl Altered {
             race: Mutex::new(None),
             during: Mutex::new(None),
             expired: Default::default(),
+            kept: Mutex::new(None),
             reads: Default::default(),
         }
     }
@@ -52,6 +56,16 @@ pub(super) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
     let mut ctx = ctx.clone();
     ctx.hub = Arc::new(Altered {
         during: Mutex::new(Some((call, event))),
+        ..Altered::new(&ctx)
+    });
+    ctx
+}
+
+/// The same unit, whose next request meets the kept reply to an earlier try.
+pub(super) fn keeping(ctx: &Ctx, reply: Message) -> Ctx {
+    let mut ctx = ctx.clone();
+    ctx.hub = Arc::new(Altered {
+        kept: Mutex::new(Some(reply)),
         ..Altered::new(&ctx)
     });
     ctx
@@ -103,7 +117,14 @@ impl hgl_ai_kit::Hub for Altered {
         request: hgl_ai_kit::Draft,
         until: hgl_ai_kit::Time,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
-        self.hub.request(request, until).await
+        let kept = self.kept.lock().unwrap().take();
+        let sent = self.hub.request(request, until);
+        let Some(reply) = kept else {
+            return sent.await;
+        };
+        let answer = futures::FutureExt::now_or_never(sent);
+        assert!(answer.is_none(), "answered at once: {answer:?}");
+        Ok(hgl_ai_kit::Answer::Reply(Box::new(reply)))
     }
     async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
         self.hub.requests(unit).await

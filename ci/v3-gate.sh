@@ -17,6 +17,8 @@
 # and the contracts' files are `hgl-ai-ci v3-locks` and `v3-contracts`
 # (crates/ci/src/v3.rs). HGL_AI_CI names a built hgl-ai-ci to run in place of
 # `cargo run -p hgl-ai-ci` (its tests set it).
+# In a build (HGL_AI_BUILD_ID and HGL_AI_BUILD_DIR), a second attempt runs only the
+# targets that have not passed (hgl-ai#3322); the file checks run every time.
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -350,6 +352,41 @@ else
 fi
 stop_on_failure
 
+# The builder runs a failed step again in the same build and checkout. A target's pass is
+# kept in the build directory, and counts only for the same build, tree and base with no
+# file changed. A named target takes the working copy, so it neither reads nor keeps one.
+passes=
+pass_key=
+unchanged() {
+  changes=$(git status --porcelain --untracked-files=normal) && [ -z "$changes" ]
+}
+if [ -z "$name" ] && [ -n "${HGL_AI_BUILD_ID:-}" ] && [ -d "${HGL_AI_BUILD_DIR:-}" ]; then
+  tree=$(git rev-parse --verify 'HEAD^{tree}') || die "cannot read the tree of HEAD"
+  if ! unchanged; then
+    say "the checkout differs from HEAD: every target runs, and no pass is kept"
+  elif mkdir -p "$HGL_AI_BUILD_DIR/v3-gate-passed/units"; then
+    passes=$HGL_AI_BUILD_DIR/v3-gate-passed
+    pass_key="$HGL_AI_BUILD_ID $tree $base"
+  else
+    say "cannot keep passes in $HGL_AI_BUILD_DIR: every target runs"
+  fi
+fi
+# Runs a target's command, unless the target passed in an earlier attempt.
+target() {
+  goal=$1
+  shift
+  if [ -n "$passes" ] && [ -f "$passes/$goal" ] &&
+    [ "$(cat "$passes/$goal")" = "$pass_key" ]; then
+    say "$goal: passed in an earlier attempt of build $HGL_AI_BUILD_ID at this tree; not run again"
+    return
+  fi
+  before=$failed
+  "$@"
+  if [ -n "$passes" ] && [ "$failed" = "$before" ] && unchanged; then
+    printf '%s\n' "$pass_key" >"$passes/$goal" || say "$goal: cannot keep its pass"
+  fi
+}
+
 run() {
   dir=$1
   shift
@@ -402,7 +439,7 @@ gate_unit() {
   fi
 }
 
-if [ "$contracts" = 1 ]; then
+gate_contracts() {
   if [ -f kit/tests/contracts.rs ]; then
     run kit cargo test --locked --test contracts
   elif [ -n "$checked" ]; then
@@ -411,11 +448,12 @@ if [ "$contracts" = 1 ]; then
     say "contracts: each schema and example parses; each contract has ok and bad examples"
     ci v3-contracts --root "$root" || fail "contracts"
   fi
-fi
-[ "$kit" = 0 ] || gate kit
+}
+[ "$contracts" = 0 ] || target contracts gate_contracts
+[ "$kit" = 0 ] || target kit gate kit
 runner=
 for unit in $gated; do
-  HGL_AI_BUILD_DIR="$scratch/build-$unit" CARGO_NET_OFFLINE=true gate_unit "$unit"
+  HGL_AI_BUILD_DIR="$scratch/build-$unit" CARGO_NET_OFFLINE=true target "units/$unit" gate_unit "$unit"
 done
 for unit in $recipes; do verify_recipe "$unit"; done
 

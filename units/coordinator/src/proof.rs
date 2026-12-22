@@ -708,11 +708,14 @@ impl Proofs {
             receipts.push(receipt(s, key, Carry::Exact));
         }
         let evidence = receipts.iter().map(|r| r.seq).max().unwrap_or(0);
+        let found_here = last_finding;
+        let mut found_before = None;
         if let Some(after) = carry
             && let Some(old) = past.iter().rev().find(|s| s.head != c.head)
             && !split.contains(&old.head)
             && !self.review_conflicts.contains(&(c.pr, old.head.clone()))
         {
+            found_before = earlier_finding;
             last_finding = last_finding.max(earlier_finding);
             for s in past.iter().filter(|s| s.head == old.head && s.seq > after) {
                 let key = s.reviewer.as_ref().ok_or("missing reviewer")?.key()?;
@@ -730,8 +733,18 @@ impl Proofs {
             risk: Fact::Known(format!("{:?}", c.class.risk).to_ascii_lowercase()),
             last_finding: Fact::Known(last_finding),
         };
-        let open_finding = last_finding
-            .is_some_and(|at| !receipts.iter().any(|r| r.seq > at && r.verdict == "clean"));
+        // Only a review that can earn credit answers a finding, and one of
+        // the earlier head says nothing of a finding at this one (#3314).
+        let open = |found: Option<u64>, exact: bool| {
+            let answers = |r: &Receipt, at| {
+                r.seq > at
+                    && r.verdict == "clean"
+                    && matches!(r.proof, ProofFact::Proven { .. })
+                    && (!exact || r.carry == Carry::Exact)
+            };
+            found.is_some_and(|at| !receipts.iter().any(|r| answers(r, at)))
+        };
+        let open_finding = open(found_here, true) || open(found_before, false);
         Ok(Checked {
             change,
             receipts,

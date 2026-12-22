@@ -29,10 +29,12 @@ pub(crate) struct Answer {
 pub(crate) enum What {
     /// Where the ask stands. It never ends the ask.
     Status(Review),
-    /// The operator took the ask out of the queue.
-    Dropped,
-    /// The watcher reports a gate that waits as not run (workflow 4).
-    NotRun,
+    /// The operator took the ask out of the queue: the entry's issue, or its
+    /// PR where that is its own task. `None` if the record does not say.
+    Dropped(Option<u64>),
+    /// The watcher reports a gate that waits as not run (workflow 4): the
+    /// `main` of the attempt, and the builds and test runs it lacked.
+    NotRun { main: String, ids: Vec<String> },
 }
 
 /// What the lander says of the review.
@@ -40,6 +42,8 @@ pub(crate) enum What {
 pub(crate) enum Review {
     Holds,
     Missing,
+    /// The lander did not come to judge the review.
+    Unjudged,
     /// A receipt is of one of these families, which wrote the change.
     Wrote(Vec<String>),
     /// Who wrote the change is not known: a turn is missing at this head.
@@ -48,8 +52,11 @@ pub(crate) enum Review {
 
 impl Review {
     fn read(b: &Value) -> Self {
-        let line = |l: &Value| l["name"] == "receipt" && l["status"] != "holds";
-        if !b["lines"].as_array().into_iter().flatten().any(line) {
+        let unmet = |name: &str| {
+            let line = |l: &Value| l["name"] == name && l["status"] != "holds";
+            b["lines"].as_array().into_iter().flatten().any(line)
+        };
+        if !unmet("receipt") {
             return Self::Holds;
         }
         let why = &b["review"];
@@ -58,6 +65,8 @@ impl Review {
         }
         match why["wrote"].as_array() {
             Some(wrote) => Self::Wrote(wrote.iter().filter_map(text).collect()),
+            // It judges in order, and states the rest as missing too.
+            None if unmet("pull request") => Self::Unjudged,
             None => Self::Missing,
         }
     }
@@ -114,7 +123,11 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
                 item["id"].as_str().is_some_and(is_id) && item["head"].is_string(),
                 "missing dropped ask"
             );
-            (target(item)?, text(&item["id"]), What::Dropped)
+            let t = target(item)?;
+            // The lander leaves the task out where the PR is its own.
+            let entry = b["before"].as_object();
+            let task = entry.map(|e| e.get("issue").and_then(Value::as_u64).unwrap_or(t.1));
+            (t, text(&item["id"]), What::Dropped(task))
         }
         ("evt.watcher.stall", 1) => {
             ensure!(
@@ -126,7 +139,12 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
             }
             let t = target(b)?;
             ensure!(named(&t, &about), "stall names another change");
-            (t, None, What::NotRun)
+            let ids = b["ids"].as_array().into_iter().flatten();
+            let what = What::NotRun {
+                main: text(&b["main"]).context("missing main")?,
+                ids: ids.filter_map(text).collect(),
+            };
+            (t, None, what)
         }
         _ => anyhow::bail!("unsupported event"),
     };
@@ -149,7 +167,7 @@ mod tests {
     use serde_json::json;
 
     fn example(path: &str) -> Value {
-        let path = format!("{}/../../contracts/{path}", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("../../contracts/{path}");
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
     fn answer(v: &Value) -> Result<Option<Answer>> {
@@ -180,6 +198,16 @@ mod tests {
     }
 
     #[test]
+    fn a_receipt_that_was_not_judged_is_not_missing() {
+        let mut v = example("lander/evt.lander.status.v1.examples/ok/ready.json");
+        for (line, review) in [(1, Review::Missing), (0, Review::Unjudged)] {
+            v["body"]["lines"][line]["status"] = json!("missing");
+            let a = answer(&v).unwrap().unwrap();
+            assert_eq!(a.what, What::Status(review));
+        }
+    }
+
+    #[test]
     fn a_drop_and_a_gate_stall_name_the_change_and_others_say_nothing() {
         let mut drop = example("common/override-record.v1.examples/ok/rewrite-done.json");
         drop["env"]["kind"] = json!("evt.lander.override");
@@ -190,15 +218,24 @@ mod tests {
         drop["body"]["item"] =
             json!({"repo":"demo","pr":34,"head":"a".repeat(40),"at":1,"id":"ask-1"});
         let a = answer(&drop).unwrap().unwrap();
-        assert_eq!((a.pr, a.what), (34, What::Dropped));
+        assert_eq!((a.pr, a.what), (34, What::Dropped(Some(34))));
         assert_eq!(a.request.as_deref(), Some("ask-1"));
+        drop["body"]["before"]["issue"] = json!(12);
+        let a = answer(&drop).unwrap().unwrap();
+        assert_eq!(a.what, What::Dropped(Some(12)));
+        drop["body"].as_object_mut().unwrap().remove("before");
+        let a = answer(&drop).unwrap().unwrap();
+        assert_eq!(a.what, What::Dropped(None));
         drop["body"]["outcome"] = json!("refused");
         drop["body"]["refusal"] = json!("entry changed");
         assert_eq!(answer(&drop).unwrap(), None);
 
         let mut stall = example("watcher/evt.watcher.stall.v1.examples/ok/not-run-wait-gate.json");
         let a = answer(&stall).unwrap().unwrap();
-        assert_eq!((a.pr, a.what), (2420, What::NotRun));
+        let main = "dd89230b3cad6c215c3fa63ace259db25906413a".into();
+        let ids = ["20261218-172959-0c1d2e", "20261218-172240-4b5c6d"];
+        let ids = ids.map(str::to_owned).to_vec();
+        assert_eq!((a.pr, a.what), (2420, What::NotRun { main, ids }));
         stall["env"]["about"]["pr"] = json!(2421);
         assert!(answer(&stall).is_err());
         let build = example("watcher/evt.watcher.stall.v1.examples/ok/not-run-wait.json");

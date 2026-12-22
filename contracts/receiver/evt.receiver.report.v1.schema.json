@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.receiver.report: a landing push whose end a person has to look at. New: v2 has no receiver (hgl-ai#3329). The envelope's about names the repository, pull request and head; the last two are absent where the receiver could not read them. The envelope's id is the report's: one sent again keeps it. The envelope's time is that of the sending. Only the notifier consumes this event (contracts/README.md).",
+  "properties": {
+    "what": {
+      "type": "string",
+      "enum": [
+        "locks_lost",
+        "end_unknown",
+        "end_unrecorded"
+      ],
+      "description": "locks_lost: the push landed, but its locks were lost or gave no answer. end_unknown: the push was killed and its end is not known; nothing lands until the operator has checked the repository and renewed it. end_unrecorded: the end of the push could not be recorded."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The sentence for the person: what happened and what to check."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the receiver found it, UTC, in the envelope's `time` shape. A report sent again can be much older than the envelope's time."
+    }
+  },
+  "required": [
+    "what",
+    "text",
+    "at"
+  ]
+}

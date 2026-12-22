@@ -136,8 +136,9 @@ reads from its `unit.toml`. An `access` row with `r` adds a read, and the layout
 it whatever `consumes` lists. The forge's `receiver` needs that: it has an identity but
 no `unit.toml`, so `contracts/receiver/hub.toml` lists its reads. Once the layout gives
 each identity only its own reads (#2479), a landing by the rules that binds a stream with
-no row is refused; an override binds none. No unit consumes `evt.receiver.*` or
-`doc.receiver.*`.
+no row is refused; an override binds none. Only the notifier consumes `evt.receiver.report`,
+to tell a person. No unit decides anything by `evt.receiver.*` or `doc.receiver.*`, and
+no landing attempt binds them.
 
 **Identities.** A unit has one hub identity, or, where it runs on every work host,
 one for each host, such as `bridge.<host>`. `sender` names it, and the hub checks

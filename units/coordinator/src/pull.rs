@@ -28,7 +28,7 @@ enum Change {
     Open { compared: bool, push: Option<u64> },
     Read(bool),
     Labels(Vec<String>),
-    Close,
+    Close { merged: bool },
     Edit,
 }
 
@@ -111,7 +111,9 @@ impl Observation {
                 );
                 Change::Labels(crate::tier::pr_floors(&names))
             }
-            Some("pull-request-closed") if timestamp(&b["closed_at"]) => Change::Close,
+            Some("pull-request-closed") if timestamp(&b["closed_at"]) => {
+                Change::Close { merged: false }
+            }
             Some("pull-request-merged") => {
                 ensure!(
                     known
@@ -120,7 +122,7 @@ impl Observation {
                             .all(|key| b["merge"][key].as_str().is_some_and(commit)),
                     "invalid PR merge"
                 );
-                Change::Close
+                Change::Close { merged: true }
             }
             Some("pull-request-edited") if crate::events::revision(&b["revision"]) => Change::Edit,
             _ => bail!("invalid PR event"),
@@ -158,6 +160,21 @@ impl Observation {
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
         Ok(None)
+    }
+
+    /// The PRs proved to be the task's, each as it was then. A cut between
+    /// that proof and the task's row leaves one known only here.
+    pub async fn proved(hub: &dyn Hub, task: &Task) -> Result<Vec<Staged>> {
+        let mut found = Vec::new();
+        for key in hub.doc_keys(&stage_prefix(&task.repo)?).await? {
+            if let Some((s, _)) = crate::evidence::recover::<Stage>(hub, &key).await?
+                && s.issue == Some(task.issue)
+            {
+                let (pull, refusals) = (s.pull, s.refusals);
+                found.push(Staged { pull, refusals });
+            }
+        }
+        Ok(found)
     }
 
     // Refusal is permanent. A CAS miss instead leaves the event for redelivery.
@@ -198,11 +215,15 @@ impl Observation {
     }
 }
 
-fn stage_key(repo: &str, number: u64) -> Result<String> {
+fn stage_prefix(repo: &str) -> Result<String> {
     Ok(format!(
-        "doc.coordinator.pull.{}.{number}",
+        "doc.coordinator.pull.{}.",
         hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)?
     ))
+}
+
+fn stage_key(repo: &str, number: u64) -> Result<String> {
+    Ok(format!("{}{number}", stage_prefix(repo)?))
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -223,6 +244,12 @@ pub(crate) struct Staged {
 pub(crate) struct Pull {
     pub number: u64,
     pub closed: bool,
+    // The head that merged. Only the lander's record then ends the task.
+    #[serde(default)]
+    pub merged: Option<String>,
+    // Once it has closed: whether each EVT place that says so shows it open.
+    #[serde(default)]
+    states: BTreeMap<u64, bool>,
     seen: BTreeSet<String>,
     timeline: BTreeMap<u64, Stamp>,
     // Keep the paths separate from the small stamps needed to reconstruct
@@ -299,12 +326,22 @@ impl Current<'_> {
 
 impl Pull {
     pub async fn apply(&mut self, hub: &dyn Hub, o: &Observation) -> Result<bool> {
-        if self.closed || !self.seen.insert(o.id.clone()) {
+        if self.closed {
+            return Ok(self.after_close(o));
+        }
+        if !self.seen.insert(o.id.clone()) {
             return Ok(false);
         }
         self.number = o.number;
-        if matches!(o.change, Change::Close) {
+        if matches!(o.change, Change::Close { .. }) {
             self.closed = true;
+            // A reopening can come before the close that it follows.
+            let opened = self.timeline.iter();
+            self.states = opened
+                .filter(|(_, s)| matches!(s.change, Change::Open { push: None, .. }))
+                .map(|(&at, _)| (at, true))
+                .collect();
+            self.after_close(o);
             self.files.clear();
             return Ok(true);
         }
@@ -325,6 +362,47 @@ impl Pull {
         }
         self.reconcile_files(hub, &o.repo).await?;
         Ok(true)
+    }
+
+    // A closed PR is reviewed no more, even if it opens again (#2970). What
+    // becomes of it still decides how its task ends.
+    pub fn after_close(&mut self, o: &Observation) -> bool {
+        let open = match o.change {
+            Change::Close { merged } => {
+                if merged && self.merged.is_none() {
+                    self.merged.clone_from(&o.head);
+                }
+                false
+            }
+            // A push can be stated after the close that it preceded.
+            Change::Open { push: None, .. } => true,
+            _ => return false,
+        };
+        self.states.insert(o.seq, open).is_none()
+    }
+
+    /// Closed, not opened again since, and not merged. The forge states a
+    /// merge onto main as one, and never as a close alone.
+    pub fn gone(&self) -> bool {
+        let last = self.states.last_key_value();
+        self.closed && self.merged.is_none() && last.is_some_and(|(_, open)| !open)
+    }
+
+    /// Where this PR gave way to one first seen at `from`: the close that
+    /// held then, else the next one. What became of it later moves nothing.
+    pub fn gave_way(&self, from: u64) -> Option<u64> {
+        match self.states.range(..=from).next_back() {
+            Some((&at, false)) => Some(at),
+            _ => {
+                let mut later = self.states.range(from..);
+                later.find(|(_, open)| !**open).map(|(&at, _)| at)
+            }
+        }
+    }
+
+    /// The first EVT place that names this PR.
+    pub fn first(&self) -> u64 {
+        self.timeline.keys().next().copied().unwrap_or_default()
     }
 
     // A skipped push can make even a same-head supplement stale. Cache
