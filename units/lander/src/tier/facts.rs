@@ -160,7 +160,12 @@ impl<'a> Pull<'a> {
             Some("pull-request-read") => self.read = Some(m),
             Some("pull-request-opened") if !self.visit.needs_push() => {
                 self.visit = Visit::Established;
-                self.comparison = Some(m);
+                // The forge's own webhook can follow the bound opening. One
+                // that carries no comparison replaces none (evt.forge.pr.v1).
+                let bare = m.body.get("files").is_none() && m.body.get("whole").is_none();
+                if self.comparison.is_none() || !bare {
+                    self.comparison = Some(m);
+                }
             }
             _ => {}
         }

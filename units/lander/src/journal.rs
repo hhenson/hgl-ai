@@ -115,6 +115,17 @@ struct Dropped {
     ask: LandAsk,
 }
 
+/// A head whose entry an operator dropped (#3384). A request that was sent
+/// before the drop can still come: the coordinator's count no more, until the
+/// branch has left the head and is pushed to it again after this EVT place.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+struct Fence {
+    pr: u64,
+    task: u64,
+    head: String,
+    after: u64,
+}
+
 /// A refusal decided and not yet known to be stated. It is saved before its
 /// event is sent: from then on this ask can only end.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -129,6 +140,7 @@ struct Kept {
     queue: Queue,
     attempt: Option<Record>,
     dropped: Option<Dropped>,
+    fences: Vec<Fence>,
     refusal: Option<Refusal>,
     counted: Counted,
 }
@@ -226,6 +238,7 @@ impl Journal {
                 queue: Queue::new(repo)?,
                 attempt: None,
                 dropped: None,
+                fences: Vec::new(),
                 refusal: None,
                 counted: Counted::default(),
             });
@@ -250,6 +263,10 @@ impl Journal {
             queue,
             attempt,
             dropped: serde_json::from_value(part("dropped"))?,
+            fences: match value.get("fences") {
+                Some(fences) => serde_json::from_value(fences.clone())?,
+                None => Vec::new(),
+            },
             refusal,
             counted: match value.get("counted") {
                 Some(counted) => serde_json::from_value(counted.clone())?,
@@ -342,6 +359,9 @@ impl Journal {
         if let Some(dropped) = &kept.dropped {
             value["dropped"] = json!(dropped);
         }
+        if !kept.fences.is_empty() {
+            value["fences"] = json!(kept.fences);
+        }
         if let Some(refusal) = &kept.refusal {
             value["refusal"] = json!(refusal);
         }
@@ -384,10 +404,12 @@ impl Journal {
     /// [Self::withdraw] for the override `by`, whose answer is saved with it.
     /// `None`: there is no such entry. After an error the drop may be saved.
     /// Ask again under a new lease: that fences a write still on its way.
+    /// `tail`: the last EVT place that was given before this drop.
     pub async fn drop_ask(
         &mut self,
         by: &str,
         item: &Value,
+        tail: u64,
     ) -> Result<Option<(LandAsk, Withdrawal)>> {
         if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
             let action = match self.queue().asks().contains(&done.ask) {
@@ -406,8 +428,26 @@ impl Journal {
             by: by.into(),
             ask: ask.clone(),
         });
+        // Only an earlier drop of the same head is replaced: this one can be
+        // a stale head, and the branch still at another dropped one (#3468).
+        let fence = Fence {
+            pr: ask.pr,
+            task: ask.task(),
+            head: ask.head.clone(),
+            after: tail,
+        };
+        let same = |f: &Fence| (f.pr, f.task, &f.head) == (fence.pr, fence.task, &fence.head);
+        kept.fences.retain(|f| !same(f));
+        kept.fences.push(fence);
         self.save(kept).await?;
         Ok(Some((ask, action)))
+    }
+
+    /// The EVT place of the newest drop for this task at this head.
+    pub fn dropped_at(&self, pr: u64, task: u64, head: &str) -> Option<u64> {
+        let mut fences = self.kept.fences.iter();
+        let fence = fences.find(|f| (f.pr, f.task, &*f.head) == (pr, task, head));
+        fence.map(|f| f.after)
     }
 
     /// End an ask. The decision is saved first, so after an interruption the
@@ -644,6 +684,7 @@ impl Journal {
         state_once(self.hub.as_ref(), record.landed()?).await?;
         let mut kept = self.kept.clone();
         kept.queue.settle(&record.ask, true)?;
+        kept.fences.retain(|f| f.pr != record.ask.pr);
         record.state = State::Finished;
         kept.attempt = Some(record);
         self.save(kept).await

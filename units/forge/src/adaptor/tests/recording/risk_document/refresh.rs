@@ -439,7 +439,8 @@ async fn the_document_goes_when_the_pull_request_is_closed_and_its_task_is_over(
     rig.idle().await;
     let doc = rig.doc().await.unwrap().value;
     assert_eq!(doc["state"], "refreshing");
-    assert_eq!(doc["refreshing"]["causes"], json!(["start"]));
+    // The start also publishes the closure that no delivery told.
+    assert_eq!(doc["refreshing"]["causes"], json!(["event", "start"]));
     rig.world(|w| w.item(12).closed = true);
     rig.hook("issues", "closed", 12).await;
     rig.when(Value::is_null).await;

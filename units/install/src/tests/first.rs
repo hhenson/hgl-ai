@@ -1,0 +1,442 @@
+//! What the operator does around a first start (hgl-ai#2426): stage a service,
+//! correct it later, and run commands of their own.
+use super::*;
+use crate::{
+    client::{Host, INTERRUPT, Stage, digest},
+    doctor::ANY_OWNER,
+};
+use futures::StreamExt;
+use hgl_ai_kit::Level;
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+
+const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
+    [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
+
+struct Beside {
+    dir: OwnedDir,
+    p: Profile,
+    base: PathBuf,
+    // The hub ends with it.
+    _manager: FixtureManager,
+}
+
+fn said(program: &str, arg: &str) -> Result<String> {
+    let out = Command::new(program).arg(arg).output()?;
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+fn port() -> Result<u16> {
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port())
+}
+
+impl Beside {
+    async fn new() -> Result<Self> {
+        let (dir, mut p, _, server) = setup()?;
+        p.client = port()?;
+        p.account = said("id", "-un")?;
+        p.machine = said("uname", "-n")?;
+        let manager = FixtureManager::new(&dir, server, &p);
+        run(&p, &manager, Mode::Apply).await?;
+        let base = p.home.join(".local/share/hgl-v3");
+        let _manager = manager;
+        Ok(Self {
+            dir,
+            p,
+            base,
+            _manager,
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("nats://127.0.0.1:{}", self.p.client)
+    }
+
+    fn head(&self) -> String {
+        format!(
+            "host='one'\nmachine='{}'\nuser='{}'\nendpoint='{}'\n",
+            self.p.machine,
+            self.p.account,
+            self.url()
+        )
+    }
+
+    // `unit`'s table, with a private copy of `bytes` as its reviewed build.
+    fn program(&self, unit: &str, bytes: &[u8], more: &str) -> Result<String> {
+        let sha = digest(bytes);
+        let path = self.dir.path().join(format!("{unit}-{}", &sha[..12]));
+        fs::write(&path, bytes)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        // The packed tests have no other unit's directory.
+        let text = match unit {
+            "rules" => include_str!("../../../rules/unit.toml").to_owned(),
+            _ => fs::read_to_string(Path::new("..").join(unit).join("unit.toml"))?,
+        };
+        let manifest = self.dir.path().join(format!("{unit}.toml"));
+        write(&manifest, &text)?;
+        Ok(format!(
+            "[program.{unit}]\npath='{}'\nsha256='{sha}'\nmanifest='{}'\n{more}",
+            path.display(),
+            manifest.display()
+        ))
+    }
+
+    fn stage(&self, tables: &str, stopped: bool) -> Result<()> {
+        let s: Stage = toml::from_str(&format!("{}{tables}", self.head()))?;
+        Host::open_at(self.p.home.clone(), false)?.stage_with(s, |_, _| stopped)
+    }
+
+    fn staged(&self, file: &str) -> Result<String> {
+        Ok(fs::read_to_string(self.base.join("services").join(file))?)
+    }
+}
+
+// A Mac stages no service that has settings. What it does stage is replaced in
+// `a_staged_command_is_replaced_only_where_its_table_says_so`.
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "services with settings are Linux only")]
+async fn a_staged_service_is_replaced_only_where_its_table_says_so() -> Result<()> {
+    let f = Beside::new().await?;
+    let table = |code: &str, note: &str, replace: bool| {
+        let more = format!("replace={replace}\n[program.rules.settings]\nnote='{note}'\n");
+        f.program("rules", code.as_bytes(), &more)
+    };
+    let (old, new) = ("#!/bin/sh\necho old\n", "#!/bin/sh\necho new\n");
+    let state =
+        || -> Result<(String, String)> { Ok((f.staged("bin/rules")?, f.staged("rules.toml")?)) };
+    f.stage(&table(old, "one", false)?, false)?;
+    let first = state()?;
+    // The same table again changes nothing, with the word and without.
+    for replace in [true, false] {
+        f.stage(&table(old, "one", replace)?, false)?;
+        assert_eq!(state()?, first);
+    }
+
+    for (code, note) in [(old, "two"), (new, "one")] {
+        let e = f.stage(&table(code, note, false)?, true).unwrap_err();
+        assert!(e.to_string().contains("say replace = true"), "{e}");
+        assert_eq!(state()?, first);
+    }
+    // Settings may change under a running service, which reads some of them live.
+    f.stage(&table(old, "two", true)?, false)?;
+    assert_eq!(f.staged("bin/rules")?, old);
+    assert!(f.staged("rules.toml")?.contains("note = \"two\""));
+    let second = state()?;
+    let e = f.stage(&table(new, "two", true)?, false).unwrap_err();
+    assert!(e.to_string().contains("rules is not seen stopped"), "{e}");
+    assert_eq!(state()?, second);
+
+    // Cut off between the program and its settings. Both sides are known, but
+    // only the same table may go on.
+    INTERRUPT.set(Some("services/rules.toml"));
+    let next = table(new, "three", true)?;
+    assert!(f.stage(&next, true).is_err());
+    INTERRUPT.set(None);
+    assert_eq!(state()?, (new.to_owned(), second.1.clone()));
+    let other = f
+        .stage("[limits]\nadaptor_seconds=600\n", true)
+        .unwrap_err();
+    assert!(
+        other.to_string().contains("Repeat its stage first"),
+        "{other}"
+    );
+    f.stage(&next, true)?;
+    assert!(f.staged("rules.toml")?.contains("note = \"three\""));
+    f.stage("[limits]\nadaptor_seconds=600\n", true)?;
+
+    // A file that changed by itself is no replacement.
+    write(&f.base.join("services/rules.toml"), "changed")?;
+    let e = f.stage(&next, true).unwrap_err();
+    assert!(e.to_string().contains("artifact drift"), "{e}");
+    Ok(())
+}
+
+fn copy(from: &Path, to: &Path) -> Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            DirBuilder::new().mode(0o700).recursive(true).create(&to)?;
+            copy(&entry.path(), &to)?;
+        } else {
+            write(&to, &fs::read_to_string(entry.path())?)?;
+        }
+    }
+    Ok(())
+}
+
+struct Running(Vec<(&'static str, std::process::Child)>);
+impl Drop for Running {
+    fn drop(&mut self) {
+        for (_, child) in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+const COMMANDS: [&str; 7] = [
+    "cap",
+    "tree",
+    "checks",
+    "cli",
+    "roles",
+    "seat-claude",
+    "seat-codex",
+];
+const SERVICES: [&str; 9] = [
+    "rules",
+    "state",
+    "usage",
+    "coordinator",
+    "lander",
+    "builder",
+    "tester",
+    "deploy",
+    "forge",
+];
+
+/// The programs of the other units on this installer's files. `real.sh` builds
+/// them and runs this. No unit's suite does.
+#[tokio::test]
+#[ignore = "needs the units' programs: sh real.sh"]
+async fn the_real_services_start_from_a_stage() -> Result<()> {
+    let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
+    let f = Beside::new().await?;
+    ANY_OWNER.set(true);
+    copy(Path::new("../../contracts"), &f.base.join("contracts"))?;
+    let policy = f.dir.path().join("landing.toml");
+    write(&policy, LANDING)?;
+    let signer = Credential::generate("signer")?;
+    let private = |name: &str, text: &str| -> Result<String> {
+        let path = f.p.home.join(name);
+        write(&path, text)?;
+        Ok(path.display().to_string())
+    };
+    let word = "0123456789abcdef0123456789abcdef";
+    let forge = format!(
+        "url='http://127.0.0.1:{}/hook'\nevents=['pull_request','push','issues']\n\
+         secret_file='{}'\ntoken_file='{}'\napi_base='http://127.0.0.1:1/api/v1'\nowner='owner'\n\
+         repositories=['demo']\nmain_branch='main'\nreview_bot='bot'\n",
+        port()?,
+        private("hook.secret", word)?,
+        private("forge.token", word)?
+    );
+    let settings = |unit: &str| -> Result<String> {
+        Ok(match unit {
+            "forge" => forge.clone(),
+            "coordinator" => "bind_seconds=60\n".into(),
+            "builder" => "toolchain='fixture'\n".into(),
+            "lander" => format!(
+                "full_name='owner/{{repo}}'\nforge={{url='http://127.0.0.1:1/{{repo}}.git',credential='{}'}}\n\
+                 mirror={{url='http://127.0.0.1:1/m/{{repo}}.git'}}\n",
+                private("lander.auth", "Basic eDp5\n")?
+            ),
+            "deploy" => format!(
+                "repo='hgl-ai'\nsigner='{}'\nkeys={{install=['{}']}}\n",
+                private("signer.cred", &signer.render())?,
+                signer.public_key()
+            ),
+            _ => String::new(),
+        })
+    };
+    // Stage takes no input that others can change, and a checkout may be such.
+    let manifest = f.dir.path().join("archived.toml");
+    write(&manifest, include_str!("../../../rules/unit.toml"))?;
+    let mut tables = format!(
+        "[landing]\npath='{}'\nsha256='{}'\n[tree]\nclone_url='https://example.invalid/{{repo}}'\n\
+         [manifests.\"{}\"]\n\"rules/unit.toml\"={{path='{}',sha256='{}'}}\n",
+        policy.display(),
+        digest(LANDING.as_bytes()),
+        "a".repeat(40),
+        manifest.display(),
+        digest(&fs::read(&manifest)?)
+    );
+    for unit in COMMANDS.into_iter().chain(SERVICES) {
+        let includes = match unit {
+            "tester" => "includes=['hgl-ai#3193']\n",
+            "lander" => "includes=['hgl-ai#2410/evt-made']\n",
+            _ => "",
+        };
+        tables += &f.program(unit, &fs::read(bin.join(unit))?, includes)?;
+        let own = settings(unit)?;
+        if !own.is_empty() {
+            tables += &format!("[program.{unit}.settings]\n{own}");
+        }
+    }
+    f.stage(&tables, true)?;
+
+    // Doctor on this host with nothing started, as before the first start.
+    // The user manager here is the tester's own and knows none of the services.
+    let host = Host::open_at(f.p.home.clone(), false)?;
+    let (rows, unreachable) = crate::doctor::run(&host).await?;
+    assert!(!unreachable);
+    let bad = |c: &&hgl_ai_kit::Check| c.level == Level::Fail;
+    let bad: Vec<_> = rows.iter().filter(bad).map(|c| c.line()).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    drop(host);
+
+    let log = |unit: &str| f.dir.path().join(format!("{unit}.log"));
+    let start = |unit: &'static str| -> Result<_> {
+        let out = fs::File::create(log(unit))?;
+        let child = Command::new(f.base.join("bin").join(unit))
+            .env_clear()
+            .env("HOME", &f.p.home)
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .spawn()?;
+        Ok((unit, child))
+    };
+    let mut running = Running(vec![]);
+    for unit in SERVICES {
+        running.0.push(start(unit)?);
+    }
+    let key = f.base.join("nats/credentials/operator.cred");
+    let key = Credential::load("operator", &key)?;
+    let operator = NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?;
+    let guard = Duration::from_secs(120);
+    // The adaptor asks its forge first, and none answers here. It has read all
+    // its settings by then.
+    let (_, mut adaptor) = running.0.pop().context("forge")?;
+    assert!(!adaptor.wait()?.success());
+    assert_eq!(
+        fs::read_to_string(log("forge"))?,
+        "Error: forge request was not sent\n"
+    );
+    for (unit, _) in &running.0 {
+        let checks = crate::doctor::service_within(&operator, unit, None, guard).await;
+        let checks = checks.with_context(|| fs::read_to_string(log(unit)).unwrap_or_default())?;
+        for check in checks.iter().filter(|c| c.level == Level::Fail) {
+            // Until the rules are in, which the operator sets.
+            assert_eq!(check.name, "coordinator pool", "{}", check.line());
+        }
+    }
+
+    // The operator's own commands, through the staged front.
+    let command = |program: PathBuf, words: &[&str]| -> Result<String> {
+        let out = Command::new(program)
+            .args(words)
+            .env_clear()
+            .env("HOME", &f.p.home)
+            .env("HGL_AI_HOST_FILE", f.base.join("operator.toml"))
+            .output()?;
+        let error = String::from_utf8_lossy(&out.stderr);
+        ensure!(out.status.success(), "{words:?}: {error}");
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    let front = |words: &[&str]| command(f.base.join("bin/hgl-ai"), words);
+    front(&["hold", "set", "--all", "--reason", "first start"])?;
+    assert!(front(&["hold", "list"])?.contains("first start"));
+    front(&["hold", "clear", "--all"])?;
+    for words in [
+        &["rules", "show"][..],
+        &["status"],
+        &["usage", "show"],
+        &["build", "list"],
+        &["test", "list"],
+    ] {
+        front(words)?;
+    }
+    // The runbook's rules, first and later, once the bridge has reported their
+    // logins.
+    let key = f.base.join("nats/credentials/bridge.one.cred");
+    let key = Credential::load("bridge.one", &key)?;
+    let bridge = NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?;
+    for heading in ["## First rules", "### Later: Codex and AGY"] {
+        let text = include_str!("../../README.md")
+            .split_once(heading)
+            .and_then(|(_, text)| text.split_once("```json\n"))
+            .and_then(|(_, text)| text.split_once("```"))
+            .context(heading)?
+            .0
+            .replace("\"host-a\"", "\"one\"");
+        let rules: serde_json::Value = serde_json::from_str(&text)?;
+        // In the order of the text, as the runbook says.
+        let mut keys: Vec<_> = rules.as_object().context("rules")?.iter().collect();
+        keys.sort_by_key(|(key, _)| text.find(&format!("\n  \"{key}\"")));
+        // A map's rows, whole or one by one.
+        let rows = |map: &str| -> Vec<(String, serde_json::Value)> {
+            let mut rows = vec![];
+            for (key, value) in &keys {
+                if let Some(name) = key.strip_prefix(&format!("{map}.")) {
+                    rows.push((name.to_owned(), (*value).clone()));
+                }
+            }
+            let whole = rules.pointer(&format!("/{}", map.replace('.', "/")));
+            let whole = whole.and_then(|v| v.as_object()).into_iter().flatten();
+            rows.extend(whole.map(|(k, v)| (k.clone(), v.clone())));
+            rows
+        };
+        let (accounts, guards) = (rows("accounts"), rows("usage_dispatch.guards"));
+        assert_eq!(accounts.len(), 2);
+        for (name, row) in accounts {
+            let own = guards.iter().find(|(_, g)| g["profile"] == *name);
+            let (_, own) = own.with_context(|| format!("no guard for {name}"))?;
+            assert_eq!(own["runtime"], row["runtime"]);
+            let runtime = row["runtime"].as_str().context("runtime")?;
+            let account = own["account"].as_str().context("account")?;
+            let now = hgl_ai_kit::clock::utc_stamp(bridge.clock().now());
+            let windows = own["limits"].as_array().context("limits")?.iter();
+            let buckets: Vec<_> = windows
+                .map(|l| json!({"scope": l["scope"], "window": l["window"], "used_pct": 1}))
+                .collect();
+            let separate = match runtime {
+                "claude" => json!({"available": true, "how": "env", "name": "CLAUDE_CONFIG_DIR"}),
+                "codex" => json!({"available": true, "how": "env", "name": "CODEX_HOME"}),
+                _ => json!({"available": false}),
+            };
+            let report = json!({
+                "login": name, "user": row["user"], "host": row["host"], "runtime": runtime,
+                "signed_in": true, "account": account, "observed_at": now,
+                "collected_at": now, "source_age_s": 0, "buckets": buckets,
+                "adaptor": {"runtime": runtime, "login_dir": separate, "proven": []},
+            });
+            bridge
+                .publish(Draft::new("evt.bridge.account", report))
+                .await?;
+            for doc in [
+                format!("doc.rules.login.one.{name}"),
+                format!("doc.usage.account.{runtime}.{account}"),
+            ] {
+                let mut seen = operator.doc_watch(&doc).await?;
+                let taken = tokio::time::timeout(guard, seen.next()).await?;
+                taken.context(doc)??;
+            }
+            assert!(front(&["usage", "show"])?.contains(account));
+        }
+        for (key, value) in keys {
+            let value = value.to_string();
+            front(&["rules", "set", key, &value, "--reason", "first rules"])?;
+        }
+        let checks = crate::doctor::service_within(&operator, "coordinator", None, guard).await?;
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "coordinator pool" && c.level == Level::Ok)
+        );
+    }
+
+    // Not through the front, which passes its group word on.
+    let lander =
+        f.p.home
+            .join(".local/bin/v3/units/lander/bin/hgl-ai-lander");
+    assert_eq!(command(lander, &["pending"])?, "No open Land asks.\n");
+
+    // The first task's row comes after the first stage.
+    let row = "[[program.forge.settings.ready]]\nrepo='demo'\nissue=1\nbranch='tasks/demo-1'\n\
+        bridge='bridge.one'\nlabel='unit:demo'\npaths=['units/demo/']\nwriter_id=7\n";
+    let table = f.program("forge", &fs::read(bin.join("forge"))?, "replace=true\n")?;
+    f.stage(
+        &format!("{table}[program.forge.settings]\n{forge}{row}"),
+        false,
+    )?;
+    let (_, mut adaptor) = start("forge")?;
+    assert!(!adaptor.wait()?.success());
+    assert_eq!(
+        fs::read_to_string(log("forge"))?,
+        "Error: forge request was not sent\n"
+    );
+    Ok(())
+}

@@ -23,6 +23,9 @@ use url::{Host, Url};
 
 use super::ForgejoForge;
 use crate::{Result, http::Http, invalid, private_text};
+mod figures;
+mod pulls;
+pub use pulls::Figures as ReadFigures;
 mod read;
 mod ready;
 pub use ready::Assignment;
@@ -33,8 +36,11 @@ pub use risk::Figures;
 mod normalize;
 mod review;
 mod sync;
+pub(crate) use sync::Anchor;
 mod threads;
+mod tiers;
 use normalize::Delivery;
+pub use tiers::Figures as TierFigures;
 
 pub const ROLE: &str = "forge";
 
@@ -55,6 +61,10 @@ pub struct Settings {
     pub review_bot: String,
     #[serde(default)]
     pub risk: Figures,
+    #[serde(default)]
+    pub read: ReadFigures,
+    #[serde(default)]
+    pub tier: TierFigures,
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -74,6 +84,9 @@ struct Ingress {
     hub: Arc<dyn Hub>,
     order: [Mutex<()>; 64],
     risk: risk::Risk,
+    deferred: read::Deferred,
+    pulls: pulls::Pulls,
+    tiers: tiers::Tiers,
     stats: Arc<Stats>,
 }
 
@@ -104,7 +117,8 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// `file` is the host file that `cfg` came from: `[forge.risk]` is read again there.
+    /// `file` is the host file that `cfg` came from: `[forge.risk]`, `[forge.read]`
+    /// and `[forge.tier]` are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -118,6 +132,8 @@ impl Receiver {
         }
         ready::validate(cfg)?;
         let figures = cfg.risk.valid()?;
+        let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());
+        let tiers = tiers::Tiers::new(cfg.tier.valid()?, file.clone());
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -175,9 +191,12 @@ impl Receiver {
                 ready: cfg.ready.clone(),
                 review_bot: cfg.review_bot.clone(),
                 risk: risk::Risk::new(&repos, figures, file),
+                pulls,
+                tiers,
                 repos,
                 hub,
                 stats: Arc::default(),
+                deferred: Default::default(),
                 order: std::array::from_fn(|_| Mutex::new(())),
             }),
         })
@@ -186,32 +205,30 @@ impl Receiver {
     pub async fn run(self) -> anyhow::Result<()> {
         let ingress = self.ingress.clone();
         risk::load(&ingress).await?;
+        tiers::load(&ingress).await?;
         let service = async move {
-            use futures::stream::{FuturesUnordered, StreamExt};
-            let mut refresh = ingress
-                .reconcile()
-                .await?
-                .into_iter()
-                .map(|(repo, number)| ingress.refresh(repo, number))
-                .collect::<FuturesUnordered<_>>();
+            for (repo, number) in ingress.reconcile().await? {
+                ingress.defer(repo, number);
+            }
             risk::start(&ingress).await?;
             let mut workers = ready::workers(&ingress);
             workers.spawn(risk::work(ingress.clone()));
+            workers.spawn(pulls::work(ingress.clone()));
+            workers.spawn(tiers::work(ingress.clone()));
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
-                .consume(&[ready::SUBJECT])
+                .consume(&[ready::SUBJECT, tiers::SUBJECT])
                 .ways(&["read"])
                 .start(read::Reader(ingress.clone()))
                 .await?;
             let service = running.join();
-            tokio::pin!(service);
-            loop {
-                tokio::select! {
-                    result = &mut service => break result?,
-                    Some(()) = refresh.next() => (),
-                    Some(result) = workers.join_next() => {
-                        result?;
-                        anyhow::bail!("forge worker stopped");
-                    }
+            let refreshes = ingress.refreshes();
+            tokio::pin!(service, refreshes);
+            tokio::select! {
+                result = &mut service => result?,
+                () = &mut refreshes => anyhow::bail!("forge refresh stopped"),
+                Some(result) = workers.join_next() => {
+                    result?;
+                    anyhow::bail!("forge worker stopped");
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -356,27 +373,48 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         return Ok(());
     }
     let number = delivery.number(&payload)?;
+    let result = record_delivery(ingress, repo, number, delivery, payload).await;
+    // Forgejo need not send this delivery again. Read the item itself
+    // once the unskip that holds its cursor has finished.
+    if result == Err(StatusCode::LOCKED) {
+        ingress.defer(repo, number);
+    }
+    result
+}
+
+async fn record_delivery(
+    ingress: &Ingress,
+    repo: &ForgejoForge,
+    number: u64,
+    delivery: Delivery,
+    payload: Value,
+) -> std::result::Result<(), StatusCode> {
     let key = record::key(&repo.repo, number);
     let _guard = ingress.lock(&key).await;
+    let hub = ingress.hub.as_ref();
+    let about = delivery.concerns(number, &payload);
+    if !matches!(about, risk::Subject::Issue(_)) {
+        // Whatever becomes of this delivery. The read waits for the lock.
+        ingress.pulls.due(&repo.repo, number, hub.clock().now());
+    }
+    // Before anything replaces or drops what the hook shows: its labels are a
+    // sighting that the forge may not repeat. A changed inline comment can name
+    // a closing issue, and no event says so.
+    let names = delivery.shown(&payload);
+    let _fence = if !names.is_empty() || matches!(delivery, Delivery::Threads) {
+        let fence = ingress.risk.before(hub, &repo.repo, about, &names).await;
+        fence.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    } else {
+        None
+    };
     if let Delivery::Comment { pull } = delivery
         && payload["action"] != "deleted"
     {
-        let hub = ingress.hub.as_ref();
         record::resume(hub, &ingress.risk, &key).await?;
         if record::superseded(hub, repo, number, pull, &payload).await? {
             return Ok(());
         }
     }
-    let hub = ingress.hub.as_ref();
-    // A changed inline comment can name a closing issue, and no event says so.
-    let _fence = match delivery {
-        Delivery::Threads => {
-            let text = risk::Subject::Text(number);
-            let fence = ingress.risk.before(hub, &repo.repo, text, &[]).await;
-            fence.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        }
-        _ => None,
-    };
     let (delivery, payload, pushes) = delivery.current(ingress, repo, number, payload).await?;
     let events = ingress
         .observations(

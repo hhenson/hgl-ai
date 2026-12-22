@@ -103,7 +103,7 @@ pub(crate) async fn unproved(
     once(hub, task, id, place, "proof-history", "park", reason).await
 }
 
-async fn once(
+pub(crate) async fn once(
     hub: &dyn Hub,
     task: &Task,
     id: String,
@@ -145,11 +145,19 @@ pub async fn wakes(hub: &dyn Hub) -> Result<()> {
     Ok(())
 }
 
+/// Wake each parked row and each land ask that is due again.
+pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
+    tokio::select! {
+        ended = timelines(hub.clone()) => ended,
+        ended = crate::again::watch(hub) => ended,
+    }
+}
+
 /// Follow the waits document and each listed task's timeline. A watch
 /// opened while its document is first written can start after that write,
 /// so each opened watch is reconciled with a read of the current value. A
 /// restart resumes from the persisted list.
-pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
+async fn timelines(hub: Arc<dyn Hub>) -> Result<()> {
     let mut waits_doc = hub.doc_watch(WAITS).await?;
     let mut waits = BTreeMap::new();
     let mut timelines = SelectAll::new();

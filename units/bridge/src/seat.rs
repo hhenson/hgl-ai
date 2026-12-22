@@ -99,11 +99,17 @@ pub(super) fn tree(seat: &Seat, host: &str) -> Option<String> {
     let Seat::Worker { role, repo, issue } = seat else {
         return None;
     };
-    let tree = format!("{host}={repo}={issue}");
+    let tree = task_tree(&json!({"repo":repo,"issue":issue}), host)?;
     Some(match role.as_str() {
         "debug" | "test" => format!("{tree}={role}"),
         _ => tree,
     })
+}
+
+/// The task's own tree, as roles names its claim.
+pub(super) fn task_tree(task: &Value, host: &str) -> Option<String> {
+    let (repo, issue) = (task["repo"].as_str()?, task["issue"].as_u64()?);
+    Some(format!("{host}={repo}={issue}"))
 }
 
 pub(super) fn task(seat: &Seat) -> Value {

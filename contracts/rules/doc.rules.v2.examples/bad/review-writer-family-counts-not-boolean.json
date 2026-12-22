@@ -1,0 +1,28 @@
+{
+  "review": {
+    "rule": [
+      {
+        "id": "any-family",
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "proof": [
+                  "bridge"
+                ],
+                "seat_not_in": [
+                  "contributors"
+                ],
+                "main": "any",
+                "after_findings": true,
+                "writer_family_counts": "yes"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

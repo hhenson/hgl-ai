@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.state.unit.<unit>: a unit's overrides and what it has set aside. No v2 source (new by the ruling of 2026-12-18). An override's item, way, by and reason are override-record.v1's, and an aside's message and place are aside.v1's.",
+  "description": "doc.state.unit.<unit>: a unit's overrides and what it has set aside. No v2 source (new by the ruling of 2026-12-18). An override's item, way, by and reason are override-record.v1's, and an aside's message and place are aside.v1's. In parts (hgl-ai#2717): a unit's history larger than one document is held in parts, part 1 at the bare key `doc.state.unit.<unit>` and part n, from 2, at `doc.state.unit.<unit>.<n>`. A history that fits one document has none of `parts`, `part` and `set_id`. Every part has the same `unit`, `folded` and `set_id`. Each entry of `overrides` and `aside` is whole in one part. A reader takes the count from part 1 alone, reads that many parts, and joins the `overrides` of all parts, and likewise their `aside`, in the order of the parts, so `overrides` stay oldest first; a key above the count is no part of the set. It refuses the set, and reads again, where a part is missing or its number, `unit`, `folded` or `set_id` is not the one expected: a write was cut short, or a retry put in an earlier skip without a change of `folded`. Withdrawn: state removes no key, so a document that no longer counts stays with `withdrawn` true and is outside the set, whatever else it holds. Such is each key above the count when a history takes fewer parts than before: it has `unit`, `folded`, its `part` and `withdrawn`, and no `set_id`. A reader takes a withdrawn document as absent.",
   "properties": {
     "unit": {
       "type": "string",
@@ -199,10 +199,85 @@
         "place",
         "id"
       ]
+    },
+    "parts": {
+      "type": "integer",
+      "minimum": 2,
+      "description": "Part 1 of several only: how many parts there are."
+    },
+    "part": {
+      "type": "integer",
+      "minimum": 2,
+      "description": "A part after the first only: its number, as its key ends."
+    },
+    "set_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "On every live part of a history in several parts, the same on each: the SHA-256 in hex of the JSON array of the parts in order, each as it is written but without `parts` and `set_id`. It changes where an entry changes though `folded` does not. A reader compares it and does not work it out again."
+    },
+    "withdrawn": {
+      "const": true,
+      "description": "Only on a document that no longer counts: a reader takes it as absent. A live document does not have it."
     }
   },
   "required": [
     "unit",
     "folded"
+  ],
+  "oneOf": [
+    {
+      "description": "Every document matches this branch. Each further match rules it out."
+    },
+    {
+      "description": "Part 1 has no `part`, and a later part no `parts`.",
+      "required": [
+        "parts",
+        "part"
+      ]
+    },
+    {
+      "description": "Part 1 of several without the set's id.",
+      "required": [
+        "parts"
+      ],
+      "properties": {
+        "set_id": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    },
+    {
+      "description": "A live later part without the set's id. A withdrawn one is outside the set and has none.",
+      "required": [
+        "part"
+      ],
+      "properties": {
+        "set_id": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "withdrawn": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    },
+    {
+      "description": "A set's id on a document that is no part.",
+      "required": [
+        "set_id"
+      ],
+      "properties": {
+        "parts": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "part": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    }
   ]
 }

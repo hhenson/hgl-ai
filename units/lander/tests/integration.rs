@@ -323,6 +323,8 @@ struct Peers {
 }
 static NO_ISSUES: std::sync::LazyLock<hgl_ai_lander::risk::Issues> =
     std::sync::LazyLock::new(Default::default);
+static HOLD_LABELS: std::sync::LazyLock<[String; 2]> =
+    std::sync::LazyLock::new(|| ["hold", "freeze"].map(String::from));
 impl Peers {
     fn gate(&self) -> Gate<'_> {
         *self.given.lock().unwrap() = self.events.clone();
@@ -335,6 +337,7 @@ impl Peers {
             full_repo: "acme/demo",
             issues: &NO_ISSUES,
             risk_wait: chrono::Duration::seconds(30),
+            hold_labels: &*HOLD_LABELS,
             unit: "demo",
             work: &self.work,
             revoked: &|_, _| false,
@@ -824,6 +827,29 @@ fn frozen_rules() -> Result<Value> {
     let mut doc: Value = serde_json::from_str(DEC14)?;
     doc["freezes"] = json!({"demo":{"reason":"release","by":"owner","at":"20261218T000000Z"}});
     Ok(doc)
+}
+
+/// One stage that a clean receipt from before a finding still fills.
+fn earlier_credit_rules() -> Result<Value> {
+    let mut doc: Value = serde_json::from_str(DEC14)?;
+    let stage = json!({"id":"only","proof":["bridge"],"main":"current"});
+    doc["review"] = json!({"rule":[{"id":"any","path":[{"id":"one","stage":[stage]}]}]});
+    Ok(doc)
+}
+
+/// Another seat's answer to its own checkout request.
+fn second_review(clean: &Message, id: &str, request: u64, verdict: &str) -> Result<Message> {
+    let mut m = clean.clone();
+    m.env.id = id.into();
+    m.env.account = Some("review-b".into());
+    m.body["reviewer"]["role"] = json!("review-alt");
+    m.env.seat_parts = Some(serde_json::from_value(m.body["reviewer"].clone())?);
+    m.body["receipt_checkout"]["request"] = json!(request);
+    m.body["verdict"] = json!(verdict);
+    if verdict == "findings" {
+        m.body["findings"] = json!([{"rule":"PC-10"}]);
+    }
+    Ok(m)
 }
 
 #[tokio::test]

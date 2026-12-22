@@ -333,7 +333,7 @@ async fn install(args: &[&str]) -> Result<()> {
             return Ok(());
         }
         ["install", "secret", path] => return client::keep_secret(path.as_ref(), &read_input()?),
-        ["install", "hub", verb @ ("stop" | "start")] => {
+        ["install", "hub", verb @ ("free" | "stop" | "start")] => {
             let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
             return start::hub(verb, |args| linux::control(&home, args));
         }

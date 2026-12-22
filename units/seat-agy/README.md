@@ -11,6 +11,8 @@ of this dedicated OS user. With no selection or a different account, the
 adaptor refuses the login. Separate login directories are unavailable (#2453).
 `login` runs `agy login --no-browser` with a pasted code. Agy uses file storage
 on both platforms. `usage` checks `models` before the structured `/usage` call.
+Only the CLI's own request to sign in makes that `not-signed-in`: any other failure has
+no code, and ends a run as `spawn-failed` (#3031).
 
 Optional settings are `program` (default `agy` on PATH), `host` (hostname),
 `max_line` (16 MiB), `usage_timeout` (2m), `cleanup_timeout` (5s, for the CLI’s

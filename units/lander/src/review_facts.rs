@@ -132,6 +132,14 @@ pub struct Receipt {
     pub carry: Carry,
 }
 
+impl Receipt {
+    /// Whether its reviewer is known: without a proved seat, seat is empty and the
+    /// family is only a claim.
+    pub(crate) fn authenticated(&self) -> bool {
+        !self.seat.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

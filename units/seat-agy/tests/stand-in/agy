@@ -45,6 +45,18 @@ test "$AGY_CLI_INTERACTIVE_HEADLESS" = 0
 if test "$1" = models && test -f "$HOME/record-models"; then
     touch "$HOME/models-called"
 fi
+if test "$1" = models; then
+    # As 1.6.2: exit 1 either way, and only the text says why.
+    echo 'Fetching available models...' >&2
+    if test -f "${0%/*}/offline"; then
+        echo 'Error: timed out waiting for available models' >&2
+        exit 1
+    fi
+    if test "$(cat "$token")" != disposable; then
+        echo 'Error: Please sign in to view available models. Launch the CLI without arguments to sign in.' >&2
+        exit 1
+    fi
+fi
 test "$(cat "$token")" = disposable
 case "$1" in
   models) echo fixture-model; exit 0 ;;

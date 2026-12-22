@@ -218,3 +218,58 @@ async fn tree_pages_must_complete_without_repeating_directories() {
         ["docs/a.md", "link", "sub"]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_corrupt_reply_is_retryable_and_proves_nothing() {
+    let retryable = |result| matches!(result, Err(crate::Error::Response { .. }));
+    let two = json!([commit(HEAD, &[&sha('1'), &sha('2')])]).to_string();
+    let counted = json!([commit(&sha('1'), &[])]).to_string();
+    for (body, count) in [
+        (counted.as_str(), None),
+        ("<html>Bad gateway</html>", Some(1)),
+        ("{}", Some(1)),
+    ] {
+        let fx = forgejo(script().page(&range_url(MAIN, HEAD), &two, 1, None).reply(
+            &count_url(&sha('1'), &sha('2')),
+            200,
+            body,
+            count,
+            None,
+        ));
+        let result = fx.f.compare_files("alpha", MAIN, HEAD).await;
+        assert!(retryable(result), "{body} {count:?}");
+    }
+
+    let whole = tree(MAIN, 1, 1, &[("a", "100644", "blob", HEAD)]);
+    let without = |field: &str| {
+        let mut page: Value = serde_json::from_str(&whole).unwrap();
+        page.as_object_mut().unwrap().remove(field);
+        page.to_string()
+    };
+    for body in [
+        "<html>Bad gateway</html>".to_owned(),
+        whole[..whole.len() - 9].to_owned(),
+        without("total_count"),
+        without("page"),
+        without("sha"),
+        without("tree"),
+        tree(HEAD, 1, 0, &[]),
+        tree(MAIN, 2, 0, &[]),
+    ] {
+        let fx = forgejo(comparison().ok(&tree_url(MAIN, 1, true), &body));
+        let result = fx.f.compare_files("alpha", MAIN, HEAD).await;
+        assert!(retryable(result), "{body}");
+    }
+
+    // The first page said that a second one exists.
+    let part = tree(MAIN, 1, 2, &[("a", "100644", "blob", HEAD)]);
+    let fx = forgejo(comparison().ok(&tree_url(MAIN, 1, true), &part).reply(
+        &tree_url(MAIN, 2, true),
+        404,
+        "",
+        None,
+        None,
+    ));
+    let result = fx.f.compare_files("alpha", MAIN, HEAD).await;
+    assert!(retryable(result));
+}

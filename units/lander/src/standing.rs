@@ -75,6 +75,17 @@ pub(crate) fn on(item: usize, why: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
+/// Failed at that item, until something changes on the forge. The ask waits.
+pub(crate) fn fails(item: usize, why: impl Into<String>) -> anyhow::Error {
+    Unmet {
+        item: Some(item),
+        status: Status::Fails,
+        end: None,
+        why: why.into(),
+    }
+    .into()
+}
+
 /// Nothing that arrives later can change it for this ask.
 pub(crate) fn ends(
     status: Status,

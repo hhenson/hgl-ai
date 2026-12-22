@@ -1,6 +1,7 @@
 //! A bridge serves the control seats assigned to one host and the workers bound
 //! to it. The host loop owns admission, binding and drain decisions. Only the
 //! roles and adaptor commands run concurrently.
+mod accounts;
 mod activity;
 mod bindings;
 mod bound;
@@ -12,6 +13,7 @@ mod events;
 mod held;
 mod lock;
 mod note_send;
+mod outage;
 mod prepared;
 mod program;
 mod recovery;
@@ -25,6 +27,7 @@ mod topics;
 mod tuning;
 mod work;
 
+pub use accounts::own_user;
 use activity::Activity;
 use anyhow::{Context, Result, ensure};
 use dispatch_hold::{Hold, SeatConfig};
@@ -75,7 +78,15 @@ pub struct Options {
     /// The host file that these are of. `tuning` follows it.
     #[serde(skip)]
     pub file: Option<PathBuf>,
+    /// For tests: answers a reading of a login in place of its adaptor's
+    /// program. No host file can set it.
+    #[serde(skip)]
+    pub played: Option<Played>,
 }
+
+/// The exit code and the result of an adaptor's `describe` or `usage`, given
+/// the bridge's host, the login and the command's words.
+pub type Played = Arc<dyn Fn(&str, &Login, &[&str]) -> (i32, Value) + Send + Sync>;
 
 /// `[bridge.logins.<account>]`, as install writes it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -109,6 +120,8 @@ struct Bus {
     publications: Arc<events::Publications>,
     bound: Arc<bound::Documents>,
     senders: Senders,
+    /// The seat loop's hold on the hub, where a loop runs.
+    link: Option<outage::Link>,
 }
 
 impl Bus {
@@ -340,6 +353,8 @@ struct RunningTurn {
     delivery: Option<Delivery>,
     /// The topic whose session runs, for a control seat's turn on a task.
     topic: Option<Document>,
+    /// The task tree that a topic's turn has to itself, as a worker's has.
+    claims: Option<String>,
     decision: mpsc::Sender<Value>,
     warning: Arc<Mutex<Option<String>>>,
     ending: bool,
@@ -366,6 +381,8 @@ struct RunState {
     holds: Vec<Hold>,
     stopped: bool,
     tuning: Tuning,
+    /// What was read of the logins here, for the check before a turn.
+    logins: accounts::Shown,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
     retirements: tokio::task::JoinSet<(String, Result<()>)>,
@@ -388,6 +405,7 @@ pub struct Bridge {
     turns: Turns,
     drain: service::Drain,
     shown: tuning::Shown,
+    accounts: accounts::Accounts,
 }
 
 impl Bridge {
@@ -417,7 +435,7 @@ impl Bridge {
         mut self,
         mut rules: kit::Revisions,
         mut requests: mpsc::Receiver<RunRequest>,
-        mut stops: mpsc::Receiver<()>,
+        mut stops: mpsc::Receiver<oneshot::Sender<()>>,
     ) -> Result<()> {
         let clock = self.bus.hub.clock();
         let mut forwarded = self
@@ -455,10 +473,15 @@ impl Bridge {
         };
         let mut late = tokio::select! {
             biased;
-            Some(()) = stops.recv() => return Ok(()),
+            Some(done) = stops.recv() => return stopped(done).await,
             late = start => late?,
         };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
+        // Each call of a control seat below waits a short outage out, up to
+        // `expiry`. A worker's fail alone, and are made again at a beat.
+        let bus = self.bus.waiting();
+        let link = self.bus.link.clone().context("no link to the hub")?;
+        link.serves();
         loop {
             // A hanging refresh must release the seat before another host
             // may acquire it. The hub revision still fences a late write.
@@ -467,17 +490,23 @@ impl Bridge {
                 tokio::select! {
                     biased;
                     // A stop: what this bridge holds goes back to the hub.
-                    Some(()) = stops.recv() => {
+                    Some(done) = stops.recv() => {
                         self.give_back().await;
-                        return Ok(false);
+                        stopped(done).await?;
                     }
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
                         self.retune();
+                        self.accounts.set(
+                            &self.bus,
+                            &self.opts,
+                            &self.state.tuning,
+                            &self.state.rules,
+                        );
                         for seat in self.seats.values_mut() {
                             seat.activity.serving(clock.now());
-                            seat.refresh(&self.bus).await?;
-                            seat.resume_sends(&self.bus).await?;
+                            seat.refresh(&bus).await?;
+                            seat.resume_sends(&bus).await?;
                         }
                         self.beat_bound().await;
                         self.retry_binds().await;
@@ -493,15 +522,20 @@ impl Bridge {
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
+                        let spent = out.as_ref().is_ok_and(|out| out.outcome == "quota");
+                        self.accounts
+                            .turn_ended(&self.account_of(&name), spent.then(|| clock.now()));
                         if self.bound.contains_key(&name) {
                             self.finish_bound(&name, out).await;
                         } else {
-                            self.seats.get_mut(&name).unwrap().finish(&self.bus, out).await?;
+                            self.seats.get_mut(&name).unwrap().finish(&bus, out).await?;
                         }
                     }
+                    // A login that was read may let a note that waits start.
+                    () = self.state.logins.changed() => {}
                     Some(done) = self.chores.join_next() => {
                         let (name, done) = done?;
-                        self.finish_chore(&name, done).await?;
+                        self.finish_chore(&name, done).await;
                     }
                     Some(retired) = self.state.retirements.join_next() => {
                         let (key, result) = retired?;
@@ -539,7 +573,7 @@ impl Bridge {
                     }
                     (seat, d) = next_delivery(&mut self.seats) => {
                         if let Some(d) = d? {
-                            self.seats.get_mut(&seat).unwrap().on_delivery(&self.bus,d).await?;
+                            self.seats.get_mut(&seat).unwrap().on_delivery(&bus, d).await?;
                         }
                     }
                 }
@@ -549,11 +583,18 @@ impl Bridge {
             };
             tokio::select! {
                 biased;
-                () = clock.until(expiry) => anyhow::bail!("seat lease refresh overdue"),
+                () = clock.until(expiry) => return Err(link.overdue().into()),
                 keep = step => if !keep? {return Ok(())}
             }
         }
     }
+}
+
+/// Say that the loop has done what a stop asks of it, and wait for the service
+/// to end its task: an end of the loop itself is the service's failure.
+async fn stopped(done: oneshot::Sender<()>) -> Result<()> {
+    let _ = done.send(());
+    std::future::pending().await
 }
 
 impl Bridge {
@@ -587,6 +628,16 @@ impl Bridge {
                 return;
             }
         }
+    }
+
+    /// The login of the turn that a seat here ran last.
+    fn account_of(&self, name: &str) -> Value {
+        let bound = self
+            .bound
+            .get(name)
+            .and_then(|b| bindings::in_force(&b.seen));
+        let binding = bound.or_else(|| self.seats.get(name).map(|s| &s.cfg.binding));
+        binding.map_or(Value::Null, |b| b["account"].clone())
     }
 
     /// A bind whose outcome is unknown is decided again from the document. At

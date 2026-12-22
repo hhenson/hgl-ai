@@ -20,6 +20,26 @@ impl Assignment {
         tip(repo, &self.branch).await
     }
 
+    /// The PR of this task's create claim, verified or only reported.
+    pub(in crate::adaptor) async fn bound(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+    ) -> Result<Option<u64>> {
+        if self.repo != repo.repo {
+            return Ok(None);
+        }
+        let key = super::binding_key(&self.repo, self.issue);
+        let Some(doc) = hub.doc_get(&key).await.map_err(|_| retry())? else {
+            return Ok(None);
+        };
+        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
+        Ok(intent
+            .pr
+            .or(intent.created)
+            .filter(|_| intent.repository == repo.full(&self.repo)))
+    }
+
     // A scan or sync may recover this PR before the next Ready attempt.
     // Only import the claim's observations after verifying its marker.
     pub(in crate::adaptor) async fn recover_claim(

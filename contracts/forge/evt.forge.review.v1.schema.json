@@ -54,6 +54,26 @@
           "type": "integer",
           "minimum": 262145,
           "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+        },
+        "wire_cut": {
+          "type": "object",
+          "required": [
+            "prefix",
+            "original_bytes"
+          ],
+          "properties": {
+            "prefix": {
+              "type": "string",
+              "description": "The longest proper prefix of the body, ending at a character boundary, with which the message fits: its envelope, its other fields and this object, as JSON."
+            },
+            "original_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 262144,
+              "description": "The full body's length in UTF-8 bytes, before JSON's escapes."
+            }
+          },
+          "description": "Added (hgl-ai#2716). In place of `body`, for a body of at most 262144 bytes with which the message, JSON's escapes included, would pass the 1048576 bytes of an EVT message. Three rules need words that the schema does not have, so the adaptor holds them: neither `body` nor `cut` is with it; `prefix` is shorter than `original_bytes` in UTF-8 bytes; and it is sent only where the whole body does not fit. A body over 262144 bytes keeps `body` and `cut`, whichever limit cut it, and `title_cut` is apart from both. A reader that does not know this object finds no body, as when the adaptor left it out, and never takes the prefix for the whole. (The examples' texts are shortened.)"
         }
       },
       "required": [

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "override.v1: the body of `req.<unit>.override`, a way out (design/v3/3-contracts.md, \"The way out\"). Only the operator's identity sends it. Asked again under the same envelope id, the unit answers what was done. `override.<unit>.v1` lists the unit's ways and what each names.",
+  "description": "override.v1: the body of `req.<unit>.override`, a way out (design/v3/3-contracts.md, \"The way out\"). Only the operator's identity sends it. Asked again under the same envelope id, the unit answers what was done. `override.<unit>.v1` lists the unit's ways and what each names. A service on the kit refuses a request that is outside override.v2's bounds (hgl-ai#2718).",
   "type": "object",
   "required": [
     "way",

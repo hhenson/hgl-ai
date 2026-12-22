@@ -13,7 +13,7 @@ use crate::{
     review_judge::{Judgement, judge},
     review_policy::PolicyDoc,
     risk,
-    standing::{Broken, Standing, Status, ends, on},
+    standing::{Broken, Standing, Status, ends, fails, on},
 };
 use anyhow::{Context, Result, ensure};
 use futures::future::LocalBoxFuture;
@@ -70,6 +70,8 @@ pub struct Gate<'a> {
     pub issues: &'a risk::Issues,
     /// How long the forge has to read the risk again.
     pub risk_wait: chrono::Duration,
+    /// The labels that keep a pull request from landing.
+    pub hold_labels: &'a [String],
     pub unit: &'a str,
     pub work: &'a BTreeMap<String, Work>,
     pub revoked: &'a dyn Fn(&str, u64) -> bool,
@@ -89,17 +91,14 @@ pub(super) struct Decision {
     risk: risk::At,
 }
 
-fn judged(policy: &Result<PolicyDoc, String>, facts: &Checked<'_>) -> Result<Judgement> {
-    facts.require_review(judge(
-        policy.as_ref().map_err(String::as_str),
-        &facts.change,
-        &facts.receipts,
-    ))
+fn judged(policy: Result<&PolicyDoc, &str>, facts: &Checked<'_>) -> Judgement {
+    judge(policy, &facts.change, &facts.receipts)
 }
 
 async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<(Judgement, PolicyDoc)> {
     let policy = PolicyDoc::read(hub).await;
-    let review = judged(&policy, facts)?;
+    let rules = policy.as_ref().map_err(String::as_str);
+    let review = facts.require_review(rules, judged(rules, facts))?;
     let rules = policy.map_err(anyhow::Error::msg)?;
     require_unfrozen(&rules, facts.target.repo, hub.clock().now())?;
     Ok((review, rules))
@@ -112,6 +111,22 @@ fn require_unfrozen(rules: &PolicyDoc, repo: &str, now: hgl_ai_kit::Time) -> Res
         rules.revision()
     );
     Ok(())
+}
+
+/// v2's `holds_status`, by the labels of the document that gives the tier. Its
+/// revision is read again last before the push, so a label put on until then
+/// stops it.
+fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
+    let held = pr.iter().filter(|label| {
+        let label = label.trim();
+        holds.iter().any(|h| h.trim().eq_ignore_ascii_case(label))
+    });
+    let held: Vec<_> = held.map(String::as_str).collect();
+    if held.is_empty() {
+        return Ok(());
+    }
+    let why = format!("held by the pull request's label {}", held.join(", "));
+    Err(fails(7, why))
 }
 
 impl Decision {
@@ -377,25 +392,44 @@ impl Gate<'_> {
         };
         let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
         let risk = st.take(1, risk);
+        if let Some((at, labels)) = &risk {
+            st.take(1, at.closes_only_the_task());
+            st.take(7, require_unheld(&labels.pr.current, self.hold_labels));
+        }
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
+        let policy = PolicyDoc::read(hub).await;
+        let writer_family = policy
+            .as_ref()
+            .is_ok_and(PolicyDoc::may_count_writer_family);
         let facts = self
-            .facts(remote, target, names, &originals, after, &file)
+            .facts(
+                remote,
+                target,
+                names,
+                &originals,
+                after,
+                &file,
+                writer_family,
+            )
             .await;
         let facts = match facts {
             Ok(facts) => Some(facts),
             Err(e) => st.take(2, Err(e)),
         };
-        let policy = PolicyDoc::read(hub).await;
         let mut review = None;
         if let Some(facts) = &facts {
+            let rules = policy.as_ref().map_err(String::as_str);
+            let mut writer_family = false;
             // Unread labels are not `unknown`, which a rule can accept: without
             // the document the review is not judged and a finding ends nothing.
             if names.is_some() {
-                review = st.take(2, judged(&policy, facts));
+                let judged = judged(rules, facts);
+                writer_family = judged.counts_writer_family(rules);
+                review = st.take(2, facts.require_review(rules, judged));
             }
-            if review.is_none()
-                && let Some(at) = facts.unanswered_finding()
-            {
+            // Whatever the policy asks after findings, an open one stops the
+            // landing, also where an earlier clean fills every stage (#3388).
+            if let Some(at) = facts.unanswered_finding(writer_family) {
                 let why = format!("review findings at EVT {at}");
                 let e = match names {
                     Some(_) => ends(Status::Fails, "findings", "BLOCKED", why),
@@ -452,6 +486,10 @@ impl Gate<'_> {
             subjects.extend(labels.subjects.iter().cloned());
         }
         let questions = st.take(7, require_clear_questions(hub, &subjects).await);
+        if risk.is_none() {
+            let unread = anyhow::anyhow!("the labels of the pull request are unknown");
+            st.take::<()>(7, Err(unread));
+        }
         let merge = async {
             ensure!(
                 remote.verify_target(target, mark).await? == staged.merge,
@@ -504,6 +542,10 @@ impl Gate<'_> {
         Ok((text, file))
     }
 
+    /// `writer_family`: whether the policy can count a review by a family that wrote
+    /// the change. If not, such a review must not cause a Git read: what it names
+    /// could stop a landing that needs nothing of it.
+    #[allow(clippy::too_many_arguments)]
     async fn facts<'a>(
         &self,
         remote: &Remotes,
@@ -512,6 +554,7 @@ impl Gate<'_> {
         originals: &[&Message],
         after: u64,
         file: &Value,
+        writer_family: bool,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
         let chain = Writers::trace(&target, originals).map_err(broken)?;
@@ -537,21 +580,21 @@ impl Gate<'_> {
             (self.revoked)(sender, seq) || listed(sender, seq)
         })
         .map_err(anyhow::Error::msg)?;
+        let credible = || {
+            let all = reviews.eligible.iter();
+            all.filter(|r| writer_family || !r.by_writer_family(&writers))
+        };
         prove_ancestors(
             remote,
             target.main,
-            reviews.eligible.iter().filter_map(Review::base),
+            credible().filter_map(Review::base),
             &mut on_main,
         )
         .await?;
         // One proof per distinct reviewed main, scoped to this gate pass.
         // The judge still decides independently for each original and stage.
         let mut mains = BTreeMap::new();
-        for reviewed in reviews
-            .eligible
-            .iter()
-            .filter_map(|r| r.reviewed_main(|s| on_main.contains(s)))
-        {
+        for reviewed in credible().filter_map(|r| r.reviewed_main(|s| on_main.contains(s))) {
             if reviewed != target.main && !mains.contains_key(reviewed) {
                 let fact =
                     main_carries(&remote.ws, target.head, reviewed, target.main, &global).await?;

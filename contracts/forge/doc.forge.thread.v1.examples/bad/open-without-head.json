@@ -1,0 +1,16 @@
+{
+  "repo": "demo",
+  "pr": 18,
+  "thread": "502",
+  "comments": [
+    {
+      "id": 502,
+      "changed_at": "2026-12-19T10:01:00Z"
+    },
+    {
+      "id": 505,
+      "changed_at": "2026-12-19T10:20:00Z"
+    }
+  ],
+  "version": "8f14e45fceea167a5a36dedd4bea2543"
+}

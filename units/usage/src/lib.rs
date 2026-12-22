@@ -6,6 +6,7 @@ pub mod record;
 pub mod schema;
 pub mod service;
 pub mod store;
+pub mod way;
 
 pub use display::{Stale, hours_to, stale, table, window_minutes};
 pub use record::{

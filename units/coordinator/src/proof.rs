@@ -5,6 +5,8 @@ use crate::{
     events::commit,
     redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
+    review_judge::possible,
+    tuning::Tuning,
     worker::valid_family as family,
 };
 use hgl_ai_kit::{Message, Seat, hub};
@@ -327,6 +329,8 @@ pub(crate) struct Checked<'a> {
     /// The newest place of a credited receipt or signoff at this head.
     pub evidence: u64,
     past: Vec<&'a Seen>,
+    /// Places of the receipts whose reviewer's family may review this change.
+    credit: BTreeSet<u64>,
     requests: &'a BTreeMap<u64, Request>,
 }
 
@@ -598,13 +602,9 @@ impl Proofs {
             verdict: s.verdict.clone(),
             // A later writing turn revokes stage credit, while the
             // original finding still sets the cutoff and round history.
-            proof: if c.writers.contains(&s.family) {
-                ProofFact::Refused("reviewer's family wrote the change".into())
-            } else {
-                ProofFact::Proven {
-                    kind: Proof::Bridge,
-                    note: None,
-                }
+            proof: ProofFact::Proven {
+                kind: Proof::Bridge,
+                note: None,
             },
             main: match (main, carry) {
                 (Some(main), _) if s.main == main => MainFact::Current,
@@ -708,11 +708,14 @@ impl Proofs {
             receipts.push(receipt(s, key, Carry::Exact));
         }
         let evidence = receipts.iter().map(|r| r.seq).max().unwrap_or(0);
+        let found_here = last_finding;
+        let mut found_before = None;
         if let Some(after) = carry
             && let Some(old) = past.iter().rev().find(|s| s.head != c.head)
             && !split.contains(&old.head)
             && !self.review_conflicts.contains(&(c.pr, old.head.clone()))
         {
+            found_before = earlier_finding;
             last_finding = last_finding.max(earlier_finding);
             for s in past.iter().filter(|s| s.head == old.head && s.seq > after) {
                 let key = s.reviewer.as_ref().ok_or("missing reviewer")?.key()?;
@@ -726,12 +729,38 @@ impl Proofs {
             authors: Fact::Known(c.writers.iter().cloned().collect()),
             contributors: Fact::Known(contributors.into_iter().collect()),
             signers: Fact::Known(signers.into_iter().collect()),
-            class: Fact::Known(format!("{:?}", c.class.complexity).to_ascii_lowercase()),
-            risk: Fact::Known(format!("{:?}", c.class.risk).to_ascii_lowercase()),
+            class: Fact::Known(c.class.complexity.text()),
+            risk: Fact::Known(c.class.risk.text()),
             last_finding: Fact::Known(last_finding),
         };
-        let open_finding = last_finding
-            .is_some_and(|at| !receipts.iter().any(|r| r.seq > at && r.verdict == "clean"));
+        // A receipt of a family that wrote the change earns credit only where a
+        // stage of the policy says so.
+        let applies = rules
+            .review
+            .as_ref()
+            .map(|policy| (policy, possible(policy, &change, &Tuning::default())));
+        let earns = |s: &Seen| {
+            !c.writers.contains(&s.family)
+                || applies.as_ref().is_some_and(|(policy, rules)| {
+                    let Some(Seat::Worker { role, .. }) = &s.reviewer else {
+                        return false;
+                    };
+                    policy.writers_in_role(rules, role, &s.family, &s.model) == Some(true)
+                })
+        };
+        let credit: BTreeSet<_> = past.iter().filter(|s| earns(s)).map(|s| s.seq).collect();
+        // Only a review that can earn credit answers a finding, and one of
+        // the earlier head says nothing of a finding at this one (#3314).
+        let open = |found: Option<u64>, exact: bool| {
+            let answers = |r: &Receipt, at| {
+                r.seq > at
+                    && r.verdict == "clean"
+                    && credit.contains(&r.seq)
+                    && (!exact || r.carry == Carry::Exact)
+            };
+            found.is_some_and(|at| !receipts.iter().any(|r| answers(r, at)))
+        };
+        let open_finding = open(found_here, true) || open(found_before, false);
         Ok(Checked {
             change,
             receipts,
@@ -741,12 +770,22 @@ impl Proofs {
             evidence: evidence.max(signed_at),
             conflict: conflict || self.review_conflicts.contains(&(c.pr, c.head.clone())),
             past,
+            credit,
             requests: &self.requests,
         })
     }
 }
 
 impl Checked<'_> {
+    /// The `main` in the checkout of the newest review that counts here and
+    /// came after this place. It proves nothing of `main` now.
+    pub fn checkout_main(&self, after: u64) -> Option<String> {
+        let counts = |r: &&Receipt| r.seq > after && self.credit.contains(&r.seq);
+        let newest = self.receipts.iter().filter(counts).map(|r| r.seq).max()?;
+        let seen = self.past.iter().find(|s| s.seq == newest)?;
+        Some(seen.main.clone())
+    }
+
     pub fn last_finding(&self) -> Option<u64> {
         match self.change.last_finding {
             Fact::Known(at) => at,

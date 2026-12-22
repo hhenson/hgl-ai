@@ -34,6 +34,13 @@ pub(super) fn ends_task(msg: &Message, seat: &kit::hub::Seat) -> bool {
     closes(msg) && dispatch::task(msg) == seat::task(seat)
 }
 
+/// Whether a topic's turn for this note claims the task's tree (roles, turn and
+/// close): an architect's sign-off reads it, and a closure removes it. A
+/// second claim ends busy, with its note spent.
+pub(super) fn claims(msg: &Message) -> bool {
+    msg.env.kind == "note.signoff" || closes(msg)
+}
+
 /// A note for a worker or a topic that names another task, or a closure that
 /// names none. Its turn would run in the wrong task.
 pub(super) fn foreign(msg: &Message, seat: &kit::hub::Seat) -> bool {
@@ -628,7 +635,7 @@ pub(super) fn run(
     let (decision, rx) = mpsc::channel(4);
     let warning = Arc::new(Mutex::new(None));
     let handler = note_send::Handler::new(
-        bus.clone(),
+        bus.direct(),
         cfg,
         doc,
         (turn.clone(), job.id.clone()),
@@ -639,6 +646,7 @@ pub(super) fn run(
         job: job.id.clone(),
         delivery: None,
         topic: None,
+        claims: None,
         decision,
         warning,
         ending: false,
@@ -1755,6 +1763,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         (bus, state)
     }
@@ -1860,6 +1869,7 @@ mod tests {
                 publications: Default::default(),
                 bound: Default::default(),
                 senders: Default::default(),
+                link: None,
             };
             let (key, handoff) = (seat::document(name), handoff_doc(name));
             let at = bus.hub.doc_create(&handoff, record.clone()).await.unwrap();
@@ -2005,6 +2015,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let rules = rules_hub.doc_create(RULES, json!({})).await.unwrap();
         let name = seat::document("worker.impl.demo.12");

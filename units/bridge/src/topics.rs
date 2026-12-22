@@ -249,17 +249,18 @@ impl SeatRt {
     /// A cleared topic leaves the list that a new session is given.
     pub(super) async fn close_topic(&mut self, bus: &Bus, name: &str) -> Result<()> {
         let topic = json!(seat::parts(name)?);
-        self.topics.remove(name);
         let mut doc = bus.record(&self.doc).await?;
-        if !list(&doc.value, "topics").contains(&topic) {
-            return Ok(());
+        if list(&doc.value, "topics").contains(&topic) {
+            let mut next = doc.value.clone();
+            next["topics"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|t| *t != topic);
+            doc.save(bus, next).await?;
         }
-        let mut next = doc.value.clone();
-        next["topics"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|t| *t != topic);
-        doc.save(bus, next).await
+        // Only now: a removal that failed is made again.
+        self.topics.remove(name);
+        Ok(())
     }
 
     /// The seat's document names a topic before the topic has its own.
@@ -296,8 +297,8 @@ impl SeatRt {
         state: &RunState,
         opts: &Options,
         turns: &mut Turns,
-        i: usize,
-        name: &str,
+        trees: &bound::Trees,
+        (i, name): (usize, &str),
     ) -> Result<Taken> {
         let topic = seat::parts(name)?;
         let delivery = &self.pending[i];
@@ -395,13 +396,27 @@ impl SeatRt {
         };
         let journal = dispatch::journal(bus, &seat::document(name), &value).await?;
         let own = bus.record(&self.doc).await?.value.clone();
+        let task = seat::task(&topic);
+        // Also a close: it has a turn only where the role distils, with a model.
+        let barred = state.barred(&cfg, &task, bus.hub.clock().now()).is_some();
         // A reply to the seat's own older ask passes the topic's waits, which
         // stay.
-        if state.holding(&cfg, &seat::task(&topic)).is_some()
+        if state.holding(&cfg, &task).is_some()
+            || barred
             || (dispatch::waits(&bus.senders, &value, &msg)
                 && !dispatch::replies_to(&bus.senders, &own, &msg))
             || dispatch::publishing(&bus.senders, &value, &journal, &msg)
         {
+            return Ok(Taken::Waits);
+        }
+        // A sign-off waits, unspent, until nobody else has the task's tree. A
+        // closure that ends busy runs again by itself (`closing`).
+        let claims = work::claims(&msg)
+            .then(|| seat::task_tree(&seat::task(&topic), &opts.host))
+            .flatten();
+        let mine = [self.cfg.name.as_str(), name];
+        let reads = claims.as_ref().filter(|_| !work::closes(&msg));
+        if reads.is_some_and(|tree| trees.others(tree, &mine) != bound::Tree::Free) {
             return Ok(Taken::Waits);
         }
         let topics = own["topics"].clone();
@@ -432,9 +447,18 @@ impl SeatRt {
                 return Ok(Taken::Waits);
             }
         }
+        // As a worker's admission: a wait on the tree that is written after
+        // the look at the trees is seen here.
+        let admission = match reads {
+            Some(_) => trees.admission(&seat::task(&topic), &mine),
+            None => Default::default(),
+        };
+        let Some(held) = admission.hold(bus).await else {
+            return Ok(Taken::Waits);
+        };
         let asked = Some((parent.name.as_str(), &parent.value));
         let begun = work::begin(bus, &doc, &mut job, Some(&msg), state.revision, asked).await?;
-        drop(parent);
+        drop((held, parent));
         self.settle_claim(bus, &doc).await?;
         match begun {
             work::Begun::Not => Ok(Taken::Waits),
@@ -449,6 +473,7 @@ impl SeatRt {
                 let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
                 run.delivery = self.pending.remove(i);
                 run.topic = Some(doc);
+                run.claims = claims;
                 self.running = Some(run);
                 Ok(Taken::Started)
             }
@@ -496,7 +521,10 @@ impl SeatRt {
             };
             // A hold of the control seat, or of its topic, holds the close.
             let task = seat::task(&topic);
-            if state.holding(&self.cfg, &task).is_some() || state.holding(&cfg, &task).is_some() {
+            if state.holding(&self.cfg, &task).is_some()
+                || state.holding(&cfg, &task).is_some()
+                || state.barred(&cfg, &task, now).is_some()
+            {
                 continue;
             }
             let Some(msg) = work::closing_note(bus, &name, closing).await? else {
@@ -523,6 +551,7 @@ impl SeatRt {
                 let job = (job.id.clone(), job);
                 let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
                 run.topic = Some(doc);
+                run.claims = seat::task_tree(&task, &opts.host);
                 self.running = Some(run);
                 return Ok(true);
             }

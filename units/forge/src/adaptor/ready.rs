@@ -38,6 +38,10 @@ pub struct Assignment {
 }
 
 impl Assignment {
+    pub(super) fn is_for(&self, repo: &str, issue: u64) -> bool {
+        self.repo == repo && self.issue == issue
+    }
+
     // Track moves even if a lost create response delayed the binding.
     // The branch alone never authorizes a Ready publication.
     pub(super) fn tracks(&self, repo: &ForgejoForge, pull: &serde_json::Value) -> bool {
@@ -267,7 +271,6 @@ struct Work {
     id: String,
     head: String,
     pr: Option<u64>,
-    has_branch: bool,
 }
 
 fn assignment_id(ingress: &Ingress, row: &Assignment) -> String {
@@ -303,6 +306,8 @@ fn checked<'a>(ingress: &'a Ingress, msg: &Message) -> Result<Option<(&'a Assign
     {
         return Err(refuse());
     }
+    // The branch is optional in v1. The assignment names the branch, whose
+    // live tip must be this head. A stated branch can only disagree.
     let branch = msg.body["branch"].as_str();
     if row.bridge != msg.env.sender
         || branch.is_some_and(|s| s != row.branch)
@@ -317,7 +322,6 @@ fn checked<'a>(ingress: &'a Ingress, msg: &Message) -> Result<Option<(&'a Assign
             id: msg.env.id.clone(),
             head: head.to_owned(),
             pr: about.pr,
-            has_branch: branch.is_some(),
         },
     )))
 }
@@ -381,6 +385,23 @@ pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u
     Ok(bound)
 }
 
+/// Whether the saved binding of this issue is verified, and with this pull request.
+pub(super) async fn is_bound(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    pr: u64,
+    issue: u64,
+) -> std::result::Result<bool, hgl_ai_kit::HubError> {
+    let doc = hub.doc_get(&binding_key(&repo.repo, issue)).await?;
+    Ok(doc.is_some_and(|doc| {
+        serde_json::from_value::<Intent>(doc.value).is_ok_and(|intent| {
+            intent.repository == repo.full(&repo.repo)
+                && intent.issue == issue
+                && intent.pr == Some(pr)
+        })
+    }))
+}
+
 // Publication commits after the PR binding. Use the original task only
 // to locate its cursor, and finish only this leased message's batch.
 // No live assignment or provider read is required to replay saved facts.
@@ -416,6 +437,7 @@ async fn apply(
     row: &Assignment,
     work: &Work,
     attempt: Attempt,
+    mut held: Option<&mut queue::Held<'_>>,
 ) -> Result<()> {
     let _task = row.serial.lock().await;
     if work.assignment != assignment_id(ingress, row) {
@@ -481,10 +503,6 @@ async fn apply(
             None,
         ),
     };
-    // Old branchless messages can refresh an independently proven binding.
-    if !work.has_branch && intent.pr.is_none() {
-        return Err(refuse());
-    }
     let request = attempt.request(&work.id);
     // Save exact tips on the claim before PR discovery can fail.
     // They affect a PR only after ownership verification.
@@ -578,6 +596,11 @@ async fn apply(
                 return Err(refuse());
             }
             ready.check_create(&intent, &base).await?;
+            // A skip between the claim and the outcome of the POST would
+            // leave the claim spent with no proof of what was created.
+            if let Some(held) = held.as_deref_mut() {
+                held.writing().await?;
+            }
             let available = match prior {
                 Some(revision) => revision,
                 None => hub
@@ -605,6 +628,9 @@ async fn apply(
                 .doc_update(&key, json!(intent), claim)
                 .await
                 .map_err(|_| retry())?;
+            if let Some(held) = held.as_deref_mut() {
+                held.written().await?;
+            }
             if intent.confirmed_head.is_none() {
                 return Err(retry());
             }
@@ -622,6 +648,7 @@ async fn apply(
     // this fresh, supplemental snapshot with webhook and startup reads.
     let pending = record::key(name, number);
     let guard = ingress.lock(&pending).await;
+    ingress.pulls.due(name, number, hub.clock().now());
     record::resume(hub, &ingress.risk, &pending)
         .await
         .map_err(|_| retry())?;
@@ -670,7 +697,11 @@ async fn apply(
             .map_err(|_| retry())?;
     }
     drop(binding);
-    let (position, updates) = sync::current_position(repo, number, &pull, &progress, moved, None)
+    let sync::Position {
+        push: position,
+        updates,
+        anchor,
+    } = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
         .map_err(|_| retry())?;
     let fact = if moved {
@@ -688,6 +719,7 @@ async fn apply(
         files,
         position,
         updates,
+        anchor,
     });
     // Include the current labels and thread count in the same ordered batch.
     let payload = json!({"pull_request":pull});
@@ -695,6 +727,9 @@ async fn apply(
         .observations(repo, Delivery::PullLabel, &payload, None, vec![snapshot])
         .await
         .map_err(|_| retry())?;
+    if let Some(held) = held {
+        held.writing().await?;
+    }
     let result = record::publish(hub, &ingress.risk, repo, events, &payload, Some(&request)).await;
     drop(guard);
     if attempt == Attempt::Unskip
@@ -712,12 +747,17 @@ async fn apply(
 #[cfg(test)]
 pub(super) async fn attempt(ingress: &Ingress, msg: &Message) -> Handled {
     match checked(ingress, msg) {
-        Ok(Some((row, work))) => {
-            apply(ingress, ingress.hub.as_ref(), row, &work, Attempt::Delivery)
-                .await
-                .err()
-                .unwrap_or(Handled::Done)
-        }
+        Ok(Some((row, work))) => apply(
+            ingress,
+            ingress.hub.as_ref(),
+            row,
+            &work,
+            Attempt::Delivery,
+            None,
+        )
+        .await
+        .err()
+        .unwrap_or(Handled::Done),
         Ok(None) => Handled::Done,
         Err(result) => result,
     }

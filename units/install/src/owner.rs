@@ -240,6 +240,11 @@ struct Snap<'a> {
     limit: Duration,
 }
 
+/// Where the snapshot of a generation of the hub is.
+fn snapshot(dir: &Path, name: &str, generation: &str) -> PathBuf {
+    dir.join(format!("{name}-{}", &generation[..12]))
+}
+
 /// Directories that this run made. They go again if it changed nothing.
 #[derive(Default)]
 struct Made(Vec<PathBuf>);
@@ -772,12 +777,16 @@ impl Owner<'_> {
         Ok(path)
     }
 
+    fn taken(&self, snapshot: &Path) -> bool {
+        self.at(snapshot).join("manifest.json").is_file()
+    }
+
     /// One copy of the forge's database and the stopped hub's store, with that
     /// hub's own record of buckets, by which this installer checks it. A
     /// finished one is never taken again.
     fn snapshot(&self, s: &Snap, name: &str, generation: &str) -> Result<()> {
-        let done = s.dir.join(format!("{name}-{}", &generation[..12]));
-        if self.at(&done).join("manifest.json").is_file() {
+        let done = snapshot(s.dir, name, generation);
+        if self.taken(&done) {
             report!("snapshot {} is already there", done.display());
             return Ok(());
         }
@@ -1167,6 +1176,10 @@ impl Owner<'_> {
             dir.display()
         );
         self.protected(&dir.join("x"))?;
+        // Each snapshot stops the hub, which a running service would lose.
+        if upgrade || !self.taken(&snapshot(dir, "after", &generation)) {
+            self.install(v3(), &["hub", "free"], String::new(), limit)?;
+        }
 
         let forge = self.forge(&plan, hub.url(), trial, has)?;
         let open = access::reaches_loopback(forge.hosts.as_deref());
@@ -1804,8 +1817,13 @@ mod tests {
     #[test]
     fn every_check_comes_first_and_a_second_run_makes_nothing_new() {
         let host = Host::new();
-        let first: Vec<&str> = CHECKS
-            .into_iter()
+        // Only a run that stops the hub asks whether a service uses it.
+        let (before, after) = CHECKS.split_at(6);
+        let first: Vec<&str> = before
+            .iter()
+            .chain(&["hub free"])
+            .chain(after)
+            .copied()
             .chain(COPY)
             .chain(["apply", "profile"])
             .chain(COPY)
@@ -2107,6 +2125,7 @@ mod tests {
             "install prepare",
             "install first-event",
             "install admission",
+            "install hub free",
             "systemctl",
             "install access",
             "install receiver",

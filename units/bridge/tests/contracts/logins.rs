@@ -1,0 +1,335 @@
+//! No model starts under a login that its last reading does not allow, and a
+//! reading that allows it proves nothing of the turn itself. A script plays
+//! `roles`.
+use super::*;
+
+const GUARDED: &str = "7a3c9e1b2d44";
+
+/// What the adaptor says of the login from its next reading on.
+fn says(w: &W, usage: Value) {
+    let file = w.h.opts.data_dir.join("usage.login");
+    std::fs::write(file, usage.to_string()).unwrap();
+}
+
+fn signed_out() -> Value {
+    json!({"error":"private words","code":"not-signed-in"})
+}
+
+/// Figures read at `at`, as the hub's clock counts.
+fn figures(account: &str, at: kit::Time) -> Value {
+    let at = kit::clock::utc_stamp(at);
+    json!({"runtime":"codex","account":account,"host":PLAYED_HOST,"login":"login",
+        "observed_at":at,"collected_at":at,"source_age_s":0,
+        "buckets":[{"scope":"all","window":"5h","used_pct":12.5}]})
+}
+
+/// Rules that name the account behind the login.
+fn guarded(account: &str) -> Value {
+    let mut rules = worker_rules();
+    rules["usage_dispatch"] = json!({"reservations":[],"guards":{"impl":{"runtime":"codex",
+        "profile":"login","model":"model-a","account":account,"max_age_s":4_000_000_000_u64,
+        "limits":[{"scope":"all","window":"5h"}]}}});
+    rules
+}
+
+impl W {
+    /// The worker's newest state says that its login keeps `queued` notes.
+    async fn kept(&self, state: &str, why: &str, queued: u64) {
+        let worker = json!(worker("impl"));
+        self.h
+            .p
+            .hub
+            .until(|hub| {
+                let seats = messages(hub, "evt.bridge.seat");
+                let last = seats.iter().rev().find(|m| m.body["seat"] == worker);
+                last.is_some_and(|m| {
+                    let held = &m.body["held"];
+                    m.body["state"] == state
+                        && (state == "limited"
+                            || (held["queued"] == queued
+                                && held["reason"].as_str().is_some_and(|r| r.contains(why))))
+                })
+            })
+            .await;
+    }
+
+    async fn read(&self, readings: usize) {
+        self.h
+            .p
+            .hub
+            .until(|hub| {
+                let all = messages(hub, "evt.bridge.account");
+                all.iter().filter(|m| m.body["login"] == "login").count() >= readings
+            })
+            .await;
+    }
+
+    /// The next reading of the login on its interval.
+    async fn read_again(&self) {
+        let all = self.h.events("evt.bridge.account");
+        let seen = all.iter().filter(|m| m.body["login"] == "login").count();
+        while {
+            let all = self.h.events("evt.bridge.account");
+            all.iter().filter(|m| m.body["login"] == "login").count() == seen
+        } {
+            self.beats(1).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signed_out_login_keeps_its_notes_and_lets_the_task_close() {
+    let mut w = W::new().await;
+    says(&w, signed_out());
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let first = w.assign("first").await;
+    w.kept("held", "login login: not signed in", 1).await;
+    assert!(w.roles.runs().is_empty() && !w.h.p.hub.events(&first).contains(&Ev::Ack));
+
+    // The reading after the sign-in starts it, with no restart.
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    w.read_again().await;
+    w.h.ack(&first).await;
+    assert_eq!(notes_of(&w.roles.runs()), ["first"]);
+
+    // Signed out again: work waits, and the task's end, which runs no model,
+    // does not.
+    says(&w, signed_out());
+    w.read_again().await;
+    w.roles.answers(quiet());
+    let closed = w
+        .note("impl", "closed", "note.closed", json!({"reason":"done"}))
+        .await;
+    w.h.ack(&closed).await;
+    assert_eq!(notes_of(&w.roles.runs()), ["first", "closed"]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The rules name the account behind a login, and only that one takes the
+/// session of a worker bound to it.
+#[tokio::test(start_paused = true)]
+async fn another_account_behind_the_login_starts_and_resumes_nothing() {
+    let mut w = W::new().await;
+    w.h.change(guarded(GUARDED)).await;
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+
+    says(&w, figures("0123456789ab", w.h.p.clock.now()));
+    w.read_again().await;
+    let second = w.assign("second").await;
+    let why = "signed in as 0123456789ab, and the rules have 7a3c9e1b2d44";
+    w.kept("held", why, 1).await;
+    // A restart learns no other answer.
+    running.stop().await.unwrap();
+    let running = w.start().await;
+    w.kept("held", why, 1).await;
+    assert_eq!(w.roles.runs().len(), 1);
+
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    w.read_again().await;
+    w.h.ack(&second).await;
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1]["binding"]["session"], "model-a-[impl-demo#12]");
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A turn that spent the allowance leaves figures that say otherwise: only a
+/// reading from after it starts the next.
+#[tokio::test(start_paused = true)]
+async fn after_a_turn_spent_the_allowance_only_a_later_reading_counts() {
+    let mut w = W::new().await;
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    let mut spent = wrote(H1);
+    spent["outcome"] = json!("quota");
+    spent["why"] = json!("allowance spent");
+    spent["run"]["result_ok"] = json!(false);
+    w.roles.answer(1, spent);
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    let second = w.assign("second").await;
+    w.kept("limited", "", 1).await;
+
+    // Read again, with the figures of before the turn.
+    w.read_again().await;
+    w.beats(2).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    w.read_again().await;
+    w.h.ack(&second).await;
+    assert_eq!(notes_of(&w.roles.runs()), ["first", "second"]);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// An adaptor with no login directory serves one native login (decision 15).
+/// Two workers under it have a session each.
+#[tokio::test(start_paused = true)]
+async fn one_native_login_serves_two_bindings_each_with_its_own_session() {
+    let mut w = W::new().await;
+    std::fs::write(w.h.opts.data_dir.join("native"), "").unwrap();
+    let running = w.start().await;
+    for (role, id) in [("impl", "write"), ("review", "read")] {
+        w.bind(role, 1).await;
+        let mut answer = wrote(H1);
+        answer["run"]["session"] = json!(format!("model-a-[{role}-demo#12]"));
+        if role == "review" {
+            answer = json!({"outcome":"clean","messages":[],"run":answer["run"]});
+        }
+        w.roles.answers(answer);
+        for n in 1..=2 {
+            let id = format!("{id}-{n}");
+            let place = w.note(role, &id, "note.assign", json!({"text":"work"}));
+            let place = place.await;
+            w.h.ack(&place).await;
+        }
+    }
+    let of = |run: &Value| {
+        let binding = &run["binding"];
+        (
+            run["seat"]["role"].clone(),
+            binding["account"].clone(),
+            binding["session"].clone(),
+        )
+    };
+    let runs: Vec<_> = w.roles.runs().iter().map(of).collect();
+    let login = || json!("login");
+    let session = |role: &str| json!(format!("model-a-[{role}-demo#12]"));
+    assert_eq!(
+        runs,
+        [
+            (json!("impl"), login(), Value::Null),
+            (json!("impl"), login(), session("impl")),
+            (json!("review"), login(), Value::Null),
+            (json!("review"), login(), session("review")),
+        ]
+    );
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// `usage` runs outside cap. Where the confined role then cannot read its
+/// login, or its binding's directory is not its own, the turn fails: no model
+/// ran, no session is kept and nothing runs it another way.
+#[tokio::test(start_paused = true)]
+async fn a_role_that_cannot_reach_its_login_or_isolate_its_session_runs_no_model() {
+    for why in [
+        "the login's file is not readable",
+        "reviewer session overlaps the task tree",
+    ] {
+        let mut w = W::new().await;
+        let ending = json!({"kind":"start-failed","why":why});
+        let failure = json!({"turn_id":"TURN_ID","why":why,"ending":ending});
+        // The round end is the role's own step, also after a failed start.
+        w.roles
+            .answers(json!({"outcome":"failed","messages":[],"failure":failure,
+            "round_end":{"head":"START_HEAD","branch":"task","pushed":true,"commits":[]}}));
+        let running = w.start().await;
+        w.read(1).await;
+        w.bind("impl", 1).await;
+        let first = w.assign("first").await;
+        w.h.ack(&first).await;
+        w.beats(2).await;
+        assert_eq!(notes_of(&w.roles.runs()), ["first"]);
+        let failed = w.turns("failed");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].body["ending"], ending);
+        assert!(w.turns("ended").is_empty());
+        let doc = w.h.doc(DOC).await;
+        assert!(doc["bindings"][0].get("session").is_none(), "{doc:#}");
+        assert_eq!(doc["turns"][0]["model_ran"], false, "{doc:#}");
+        let events = w.h.events("evt.bridge.account");
+        assert!(events.iter().all(|e| e.body["signed_in"] == true));
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
+/// The control seat's own turn and its topic's are checked alike.
+#[tokio::test(start_paused = true)]
+async fn a_control_seat_waits_for_its_login_in_every_turn() {
+    let mut w = W::new().await;
+    says(&w, signed_out());
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    let own = w.h.send("own").await;
+    let task = w.h.send_task("task").await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            let seats = messages(hub, "evt.bridge.seat");
+            let last = seats.iter().rev().find(|m| m.body["role"] == "designer");
+            last.is_some_and(|m| m.body["state"] == "held" && m.body["held"]["queued"] == 2)
+        })
+        .await;
+    assert!(w.roles.runs().is_empty());
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    w.read_again().await;
+    w.h.ack(&own).await;
+    w.h.ack(&task).await;
+    assert_eq!(w.roles.runs().len(), 2);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The close of a topic whose role distils runs its model, so it waits too,
+/// also where it is to run again.
+#[tokio::test(start_paused = true)]
+async fn a_distilling_close_waits_for_its_login_and_so_does_its_second_run() {
+    let mut w = W::new().await;
+    let mut config = worker_rules();
+    config["context"] = json!({"distil":["designer"]});
+    w.h.change(config).await;
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    let run = json!({"session":"model-a-[desk-demo#12]","result_ok":true});
+    let done = json!({"outcome":"clean","messages":[],"run":run});
+    w.roles.answers(done.clone());
+    let running = w.start().await;
+    let open = w.h.send_task("open").await;
+    w.h.ack(&open).await;
+
+    says(&w, signed_out());
+    w.read_again().await;
+    let busy = json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
+    w.roles.answers(busy);
+    let note = Draft::new("note.closed", json!({"text":"Closed"}))
+        .id("closed")
+        .about(demo());
+    let hub = w.h.p.connect("coordinator");
+    hub.send_note("desk", note).await.unwrap();
+    w.beats(3).await;
+    assert_eq!(w.roles.runs().len(), 1);
+
+    // It starts with the login and is busy: it is to run again.
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    w.read_again().await;
+    let waits = |d: &Value| d.get("closing").is_some() && d.get("turn").is_none();
+    w.until(TOPIC, waits).await;
+    running.stop().await.unwrap();
+    let tried = w.roles.runs().len();
+    let readings = w.h.events("evt.bridge.account").len();
+    says(&w, signed_out());
+    let running = w.start().await;
+    w.h.p
+        .hub
+        .until(|hub| messages(hub, "evt.bridge.account").len() == readings + 2)
+        .await;
+    w.beats(3).await;
+    assert_eq!(w.roles.runs().len(), tried);
+
+    w.roles.answers(done);
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    w.read_again().await;
+    w.until(TOPIC, |d| d.get("cleared_by").is_some()).await;
+    assert_eq!(w.roles.runs().len(), tried + 1);
+    running.stop().await.unwrap();
+    w.check();
+}

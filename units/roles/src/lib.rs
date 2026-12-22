@@ -3,20 +3,26 @@ use hgl_ai_kit::clock::{Clock, UtcClock, utc_stamp};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+mod child;
 mod close;
 mod endpoint;
 mod git;
 mod job;
 mod launch;
+mod limits;
 mod note_checks;
 mod note_send;
+mod prepared;
 mod prompt;
 mod record;
 mod redact;
+mod replies;
 mod review;
+mod run_lock;
 #[cfg(test)]
 mod scripted;
 mod soft_limit;
+mod target;
 mod turn;
 pub mod work;
 pub use git::Git;
@@ -64,7 +70,10 @@ impl Trees {
     pub fn new(checkout: PathBuf, git: Git) -> Self {
         Self {
             checkout,
-            git: git::TreeGit { git },
+            git: git::TreeGit {
+                git,
+                stop: child::Stop::new(&Env::new()),
+            },
         }
     }
     fn rev(&self, cwd: &Path, rev: impl AsRef<OsStr>) -> Result<String> {
@@ -241,7 +250,11 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             .enable_all()
             .build()?;
         let args = ctx.args.as_slice();
-        if args == ["roles", "turn"] || args == ["turn"] {
+        let (words, bound) = match args.split_last() {
+            Some((last, words)) if last == prepared::FLAG => (words, true),
+            _ => (args, false),
+        };
+        if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
             // A closing note never reaches a model's turn.
             let closing = close::is_closing(request)
@@ -260,11 +273,12 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
                     path.as_os_str().to_owned(),
                 );
             }
+            let bridge = bound.then(|| prepared::Bridge::new(&env)).transpose()?;
             if let Some(c) = &closing {
                 // No model runs, but a turn-level end still applies.
                 let result = rt.block_on(async {
                     let (tx, rx) = tokio::sync::mpsc::channel(8);
-                    let turn = close::turn(&env, c, rx);
+                    let turn = close::turn(&env, c, rx, bridge);
                     tokio::pin!(turn);
                     tokio::select! {
                         done = &mut turn => done,
@@ -276,7 +290,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             let j = j.expect("a task turn");
             let result = rt.block_on(async {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
-                let turn = turn::turn(&env, &j, out, rx);
+                let turn = turn::turn(&env, &j, out, rx, bridge);
                 tokio::pin!(turn);
                 tokio::select! {
                     done = &mut turn => done,

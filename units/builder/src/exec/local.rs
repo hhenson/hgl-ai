@@ -1754,7 +1754,6 @@ cargo fetch --offline --locked --target "$host""#;
         let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
         let mut out = Vec::new();
-        let mut total = target.kept_bytes();
         for p in patterns {
             let p = expand_vars(p, env);
             let full = if Path::new(&p).is_absolute() {
@@ -1808,10 +1807,9 @@ cargo fetch --offline --locked --target "$host""#;
                     continue;
                 }
                 let to = dest.join(&n);
-                let budget = ARTIFACT_LIMIT.saturating_sub(total);
-                let count = out.len() + target.kept.len();
+                let budget = ARTIFACT_LIMIT.saturating_sub(target.spent.bytes);
                 // The copy limit must not truncate the first attempt's inventory.
-                if count >= ARTIFACT_FILES
+                if target.spent.files >= ARTIFACT_FILES
                     || !meta.is_file()
                     || meta.len() > budget
                     || target.keeps(&to)
@@ -1836,7 +1834,8 @@ cargo fetch --offline --locked --target "$host""#;
                     && tmp.as_file().set_permissions(permissions).is_ok()
                     && tmp.persist(&to).is_ok()
                 {
-                    total += bytes;
+                    target.spent.files += 1;
+                    target.spent.bytes += bytes;
                     out.push(to);
                 }
             }

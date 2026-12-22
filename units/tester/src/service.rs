@@ -267,16 +267,20 @@ fn refusal(e: anyhow::Error) -> anyhow::Error {
     Refusal(e.to_string()).into()
 }
 
+async fn cancelled(cancel: &Cancel) {
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let wake = stop.clone();
+    let _hook = cancel.hook(move || wake.notify_one());
+    stop.notified().await
+}
+
 async fn acquire<'a>(
     slots: &'a tokio::sync::Semaphore,
     cancel: &Cancel,
 ) -> Result<tokio::sync::SemaphorePermit<'a>> {
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let wake = stop.clone();
-    let _hook = cancel.hook(move || wake.notify_one());
     tokio::select! {
         biased;
-        _=stop.notified()=>bail!("ended"),
+        _=cancelled(cancel)=>bail!("ended"),
         permit=slots.acquire()=>Ok(permit?)
     }
 }
@@ -306,6 +310,7 @@ mod request;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {
+    Nights,
     BindingList(Arc<BTreeSet<String>>),
     Binding(Arc<BTreeSet<String>>, Option<Revision>),
     Run,
@@ -487,7 +492,13 @@ impl Worker {
         // able to serve requests while this worker fills gaps in the queue.
         let worker = self.clone();
         *self.discovery.lock().unwrap() = Some(tokio::spawn(async move {
-            worker.restore_requests(&h, rows).await;
+            let nights = async {
+                if let Err(e) = worker.restore_nights(h.as_ref()).await {
+                    tracing::warn!(%e, "nightly plans need recovery");
+                    worker.retry(h.clone(), "nightly plans".into(), Recovery::Nights);
+                }
+            };
+            tokio::join!(worker.restore_requests(&h, rows), nights);
         }));
         Ok(())
     }
@@ -522,6 +533,7 @@ impl Worker {
                 },
                 || async {
                     match &work {
+                        Recovery::Nights => worker.restore_nights(h.as_ref()).await,
                         Recovery::BindingList(known) => worker.restore_prefix(&h, &id, known).await,
                         Recovery::Binding(known, intent) => {
                             return worker
@@ -687,6 +699,19 @@ impl Worker {
         Ok(reply)
     }
     fn dispatch(&self, id: String) {
+        self.activate(id, |worker, h, id, cancel| async move {
+            if let Err(e) = worker.run_job(h.clone(), &id, &cancel).await {
+                tracing::warn!(%id,%e,"test run needs recovery");
+                worker.finish_job(h, &id, Err(e)).await;
+            }
+        });
+    }
+    /// Work under `id` beside the service, once at a time. Shutdown cancels
+    /// it and waits for its end.
+    fn activate<F>(&self, id: String, work: impl FnOnce(Self, Bus, String, Cancel) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let mut active = self.active.lock().unwrap();
         let Some(h) = self.serving.lock().unwrap().clone() else {
             return;
@@ -698,11 +723,9 @@ impl Worker {
         let (tx, rx) = tokio::sync::watch::channel(false);
         active.insert(id.clone(), (cancel.clone(), rx));
         let worker = self.clone();
+        let work = work(self.clone(), h, id.clone(), cancel);
         tokio::spawn(async move {
-            if let Err(e) = worker.run_job(h.clone(), &id, &cancel).await {
-                tracing::warn!(%id,%e,"test run needs recovery");
-                worker.finish_job(h, &id, Err(e)).await;
-            }
+            work.await;
             worker.active.lock().unwrap().remove(&id);
             tx.send_replace(true);
         });
@@ -1080,10 +1103,11 @@ impl Worker {
     /// A run for a role names it from its start to its end. So the builder's
     /// record must show that role's request first: without one there is no
     /// run, and nobody is told of any.
-    async fn check_asked(&self, h: &dyn Hub, id: &str, r: &Value) -> Result<()> {
+    async fn check_asked(&self, h: &dyn Hub, r: &Value) -> Result<()> {
         let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
-        let read = || async { Ok(h.doc_get(&name).await?) };
-        let doc = retry_unreachable(h, id, read).await?;
+        // One read for each delivery. The kit gives the event again after an
+        // unreachable hub, and takes requests until then.
+        let doc = h.doc_get(&name).await?;
         let doc = doc.context("unknown build").map_err(refusal)?;
         // An error is this host's own, and is tried again.
         if let Some(why) = self.lane.judge_build(&name, &doc.value)? {
@@ -1097,15 +1121,15 @@ impl Worker {
             "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
                 let id = next_id(m, field(b, "id")?);
                 let r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
+                // No later try would make room for a result.
+                Self::check_submission(&r).map_err(refusal)?;
                 if crate::asker::of(&r).map_err(refusal)?.is_some() {
-                    self.check_asked(h, &id, &r).await?;
+                    self.check_asked(h, &r).await?;
                 }
                 self.submit(h, r).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
-                for r in nightly::runs(h, &self.lane, m).await? {
-                    self.submit(h, r).await?;
-                }
+                self.plan_night(h, m).await?;
             }
             "evt.coordinator.decision"
                 if b["state"] == "applied"

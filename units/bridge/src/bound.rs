@@ -201,7 +201,10 @@ impl Admission {
     /// The records held, seats before topics as a seat's own pass takes
     /// them, each as the hub has it; none where one of them now waits on the
     /// tree, or cannot be read, for this pass.
-    async fn hold(&self, bus: &Bus) -> Option<Vec<tokio::sync::OwnedMutexGuard<Record>>> {
+    pub(super) async fn hold(
+        &self,
+        bus: &Bus,
+    ) -> Option<Vec<tokio::sync::OwnedMutexGuard<Record>>> {
         let mut held = Vec::new();
         let task = |a: &Value| {
             a["task"]["repo"] == self.task["repo"] && a["task"]["issue"] == self.task["issue"]
@@ -233,6 +236,49 @@ impl Admission {
             held.push(record);
         }
         Some(held)
+    }
+}
+
+/// The trees of this host in one pass: who does what to each, and the records
+/// where a wait on one is written.
+#[derive(Default)]
+pub(super) struct Trees {
+    host: String,
+    uses: BTreeMap<String, Vec<(String, Tree)>>,
+    seats: Vec<(String, Document)>,
+    topics: Vec<(String, Value, Document)>,
+}
+
+impl Trees {
+    fn add(&mut self, tree: String, name: &str, does: Tree) {
+        self.uses.entry(tree).or_default().push((name.into(), does));
+    }
+
+    /// What the seats other than `mine` do to `tree`.
+    pub fn others(&self, tree: &str, mine: &[&str]) -> Tree {
+        [tree, &format!("{}={ANY_TREE}=0", self.host)]
+            .into_iter()
+            .filter_map(|tree| self.uses.get(tree))
+            .flatten()
+            .filter(|(name, _)| !mine.contains(&name.as_str()))
+            .map(|(_, does)| *does)
+            .fold(Tree::Free, |a, b| if b > a { b } else { a })
+    }
+
+    /// The records where a wait on the tree of `task` is written, but for
+    /// those of `mine`, whose waits its own rules hold.
+    pub fn admission(&self, task: &Value, mine: &[&str]) -> Admission {
+        let other = |name: &String| !mine.contains(&name.as_str());
+        let seats = self.seats.iter().filter(|(name, _)| other(name));
+        let topics = self
+            .topics
+            .iter()
+            .filter(|(name, of, _)| of == task && other(name));
+        Admission {
+            seats: seats.map(|(_, doc)| doc.clone()).collect(),
+            topics: topics.map(|(_, _, doc)| doc.clone()).collect(),
+            task: task.clone(),
+        }
     }
 }
 
@@ -813,6 +859,7 @@ impl Bound {
         }
         let journal = dispatch::journal(bus, &seat::document(&self.name), &self.seen).await?;
         let owing = bindings::owing(&self.seen, host).last();
+        let barred = state.barred(&cfg, &seat::task(&self.seat), now).is_some();
         let mut i = 0;
         while let Some(d) = self.pending.get(i) {
             let msg = d.message.as_ref().unwrap();
@@ -824,7 +871,8 @@ impl Bound {
                 continue;
             }
             let last = work::ends_task(msg, &self.seat);
-            if last && owes {
+            // Only a note that ends the task runs no model.
+            if (last && owes) || (!last && barred) {
                 i += 1;
                 continue;
             }
@@ -951,10 +999,13 @@ impl Bound {
         let mut body = seat_event(&self.name, binding, &state.rules, "idle")?;
         body["activity"] = json!(self.activity.advertise());
         body["binding"] = json!({"number":binding["number"],"host":binding["host"]});
-        let hold = cfg
-            .ok()
-            .and_then(|cfg| state.holding(&cfg, &seat::task(&self.seat)));
         let queued = self.pending.len();
+        let task = seat::task(&self.seat);
+        let hold = cfg.as_ref().ok().and_then(|cfg| state.holding(cfg, &task));
+        let login = cfg
+            .as_ref()
+            .ok()
+            .and_then(|cfg| state.login_status(cfg, &task, queued, bus.hub.clock().now()));
         let status = if self.running.is_some() {
             body["turn"] = turn_event(&self.seen["turn"]);
             "busy"
@@ -967,6 +1018,11 @@ impl Bound {
             body["held"] =
                 json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":queued});
             "held"
+        } else if let Some((status, held)) = login {
+            if !held.is_null() {
+                body["held"] = held;
+            }
+            status
         } else if list(&self.seen, "asks").iter().any(dispatch::waiting) {
             "waiting"
         } else {
@@ -1243,69 +1299,53 @@ impl Bridge {
             .filter_map(|(name, doc)| Some((name, seat::task(&seat::parts(name).ok()?), doc)))
     }
 
-    /// The records where a wait on the tree of worker `name` is written.
-    fn admission(&self, name: &str) -> Admission {
-        let Some(b) = self.bound.get(name) else {
-            return Admission::default();
-        };
-        if seat::tree(&b.seat, &self.opts.host).is_none() {
-            return Admission::default();
-        }
-        let task = seat::task(&b.seat);
-        let topics = self
-            .topics()
-            .filter(|(_, of, _)| *of == task)
-            .map(|(_, _, doc)| doc.clone())
-            .collect();
-        let seats = self.seats.values().map(|s| s.doc.clone()).collect();
-        Admission {
-            seats,
-            topics,
-            task,
-        }
-    }
-
     /// The tree of each worker here and what the others do to it, in one pass.
-    fn trees(&self) -> BTreeMap<String, Vec<(String, Tree)>> {
+    pub(super) fn trees(&self) -> Trees {
         let host = self.opts.host.as_str();
-        let mut trees: BTreeMap<String, Vec<(String, Tree)>> = BTreeMap::new();
+        let seats = self.seats.iter();
+        let topics = self.topics();
+        let mut trees = Trees {
+            host: host.into(),
+            uses: BTreeMap::new(),
+            seats: seats.map(|(n, s)| (n.clone(), s.doc.clone())).collect(),
+            topics: topics
+                .map(|(n, of, d)| (n.clone(), of, d.clone()))
+                .collect(),
+        };
         for b in self.bound.values() {
             if let Some(tree) = seat::tree(&b.seat, host) {
-                trees
-                    .entry(tree)
-                    .or_default()
-                    .push((b.name.clone(), b.tree_state(host)));
+                trees.add(tree, &b.name, b.tree_state(host));
             }
         }
         // A topic or a control seat that waits on a build or a test run of a
         // task holds that task's tree: no worker's turn, nor a round end,
         // changes it meanwhile. The record written here is read, not the
         // watch's copy, which can lag an admission.
-        let mut wait = |name: &str, task: &Value| {
-            if let (Some(repo), Some(issue)) = (task["repo"].as_str(), task["issue"].as_u64()) {
-                trees
-                    .entry(format!("{host}={repo}={issue}"))
-                    .or_default()
-                    .push((name.to_owned(), Tree::Busy));
-            }
-        };
         for (name, task, doc) in self.topics() {
-            if topic_waits(doc, self.bound.get(name).map(|b| &b.seen)) {
-                wait(name, &task);
+            if topic_waits(doc, self.bound.get(name).map(|b| &b.seen))
+                && let Some(tree) = seat::task_tree(&task, host)
+            {
+                trees.add(tree, name, Tree::Busy);
             }
         }
         for (name, seat) in &self.seats {
+            // A sign-off or a close of one of its topics runs there.
+            if let Some(tree) = seat.running.as_ref().and_then(|r| r.claims.clone()) {
+                trees.add(tree, name, Tree::Busy);
+            }
             match seat.doc.try_lock() {
                 Ok(doc) => {
                     for ask in list(&doc.value, "asks")
                         .iter()
                         .filter(|a| dispatch::waiting(a))
                     {
-                        wait(name, &ask["task"]);
+                        if let Some(tree) = seat::task_tree(&ask["task"], host) {
+                            trees.add(tree, name, Tree::Busy);
+                        }
                     }
                 }
                 // Being written now, for any task: every tree waits a pass.
-                Err(_) => wait(name, &json!({"repo":ANY_TREE,"issue":0})),
+                Err(_) => trees.add(format!("{host}={ANY_TREE}=0"), name, Tree::Busy),
             }
         }
         // A seat whose document could not be read may run or owe there: its
@@ -1315,13 +1355,17 @@ impl Bridge {
                 && let Ok(seat) = seat::parts(name)
                 && let Some(tree) = seat::tree(&seat, host)
             {
-                trees
-                    .entry(tree)
-                    .or_default()
-                    .push((name.clone(), Tree::Busy));
+                trees.add(tree, name, Tree::Busy);
             }
         }
         trees
+    }
+
+    /// Judge the waits of every worker here, before anyone looks at the trees.
+    pub(super) async fn judge_bound(&mut self) {
+        for bound in self.bound.values_mut() {
+            bound.judge(&self.bus).await;
+        }
     }
 
     pub(super) async fn reconcile_bound(&mut self, start: bool) {
@@ -1334,28 +1378,19 @@ impl Bridge {
         }
         self.bound
             .retain(|name, b| b.kept(&host) || listed.contains(name));
-        for bound in self.bound.values_mut() {
-            bound.judge(&self.bus).await;
-        }
         let mut trees = self.trees();
         let names: Vec<_> = self.bound.keys().cloned().collect();
         for name in names {
-            let admission = self.admission(&name);
             let (bus, opts, state) = (&self.bus, &self.opts, &self.state);
             let bound = self.bound.get_mut(&name).unwrap();
             let tree = seat::tree(&bound.seat, &host);
+            let admission = match &tree {
+                Some(_) => trees.admission(&seat::task(&bound.seat), &[&name]),
+                None => Admission::default(),
+            };
             let others = tree
                 .as_ref()
-                .and_then(|t| trees.get(t))
-                .into_iter()
-                .chain(
-                    tree.as_ref()
-                        .and(trees.get(&format!("{host}={ANY_TREE}=0"))),
-                )
-                .flatten()
-                .filter(|(n, _)| *n != name)
-                .map(|(_, t)| *t)
-                .fold(Tree::Free, |a, b| if b > a { b } else { a });
+                .map_or(Tree::Free, |t| trees.others(t, &[&name]));
             let turns = &mut self.turns;
             let step = async {
                 bound.drop_notes(bus).await?;
@@ -1372,7 +1407,7 @@ impl Bridge {
             // A turn that started holds the tree for the workers after it.
             let now = bound.tree_state(&host);
             if let Some(entry) = tree
-                .and_then(|t| trees.get_mut(&t))
+                .and_then(|t| trees.uses.get_mut(&t))
                 .and_then(|v| v.iter_mut().find(|(n, _)| *n == name))
             {
                 entry.1 = now;
@@ -1524,6 +1559,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let name = "worker.impl.demo.12";
         let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
@@ -1579,6 +1615,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_sign_off_is_kept_from_the_tree_by_every_wait_but_its_own() {
+        let contracts = std::path::PathBuf::from("../../contracts");
+        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let task = json!({"repo":"demo","issue":12});
+        let tree = seat::task_tree(&task, "one").unwrap();
+        let name = "topic.desk.demo.12";
+        // Written after the look at the trees, which are free.
+        let trees = Trees {
+            host: "one".into(),
+            topics: vec![(name.into(), task.clone(), bus.bound.open(name))],
+            ..Default::default()
+        };
+        let wait = json!([{"id":"req-0104-7c1e","kind":"build","task":task}]);
+        bus.hub
+            .doc_create(&seat::document(name), json!({"asks":wait}))
+            .await
+            .unwrap();
+        assert!(trees.others(&tree, &[]) == Tree::Free);
+        assert!(trees.admission(&task, &[]).hold(&bus).await.is_none());
+        assert!(trees.admission(&task, &[name]).hold(&bus).await.is_some());
+        // Seen by the look, a use of the tree or of every tree.
+        for used in [tree.clone(), format!("one={ANY_TREE}=0")] {
+            let mut trees = Trees {
+                host: "one".into(),
+                ..Default::default()
+            };
+            trees.add(used, name, Tree::Busy);
+            assert!(trees.others(&tree, &[]) == Tree::Busy);
+            assert!(trees.others(&tree, &[name]) == Tree::Free);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_late_note_waits_through_a_clearing_not_yet_marked() {
         use futures::StreamExt;
         let contracts = std::path::PathBuf::from("../../contracts");
@@ -1590,6 +1667,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let host = bus.host().unwrap().to_owned();
         let seat = Seat::Worker {

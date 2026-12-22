@@ -17,9 +17,21 @@ hand, the picker counts how many tasks can land by fitting each task's
 remaining reviews together and releasing its slots on landing. It takes
 the first candidate in preference order that maximizes this count and
 waits if every choice would lower it. A new writing family must leave
-an independent family with a configured account for each unbound review,
+a family that may review with a configured account for each unbound review,
 even during a hold. A pending handover keeps both bindings in force for
 independence checks.
+
+Whether a family that wrote the change may review it is the review policy's
+to say, for each stage: `writer_family_counts` in `doc.rules` (#3470). Without
+it, or without a readable policy, it may not. The picker, the judge and the
+receipts' check read that field at each step, so a change needs no restart. At
+bind time the picker takes the stage by its role (`review` for a path's first
+stage, `review-<stage>` for another) in the first rule that matches. A rule
+that an unknown risk leaves open must allow it too. A row of the mix whose role
+has no stage allows it if some stage of the rule does. `family_not_in` still
+excludes what it names. The `writer-family` health check says at which stages
+the setting is on, and a review decision says when its reviewer's family wrote
+the change.
 
 An issue label change supplies the class. If the queue has folded later
 events, the coordinator checks the task timeline and reads intervening
@@ -77,6 +89,7 @@ service one level above the test program, never from a build-time path.
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request. The request itself stays good for 14 days |
+| `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -125,8 +138,9 @@ Only the selected comparison keeps its paths. If a skipped push makes a
 supplement stale, the coordinator recovers the earlier comparison at its
 original EVT ID and place. If that event is unavailable, the review waits
 for a fresh comparison and the consumer continues.
-The coordinator publishes its candidate or wait as
-`not-acted`. `review_inputs` checks the saved facts against current rules
+The coordinator publishes a wait as `not-acted`. It publishes a candidate as
+`applied` with its `tier`, and again when the tier at the head changes: the
+forge adaptor puts the tier label on the PR by it (#3382). `review_inputs` checks the saved facts against current rules
 and orders candidates by repository priority and Ready place in EVT.
 
 A candidate needs issue and PR labels, a whole comparison, a non-draft
@@ -151,7 +165,7 @@ Each candidate has separate review and architect orders. Judge authenticated
 receipts against the retained rules revision, try the closest path's first
 miss, then the remaining paths in policy order. Try other equally long
 prefixes within the path's search budget (`review_search_limit`). Apply stage constraints and
-writer independence before preferences. Include carried families from the
+the writer's family rule before preferences. Include carried families from the
 first worker start on binding 1 at the root, even if main has reached it.
 For older rows, recover start order from retained bridge events using
 the task timeline when the event and turn IDs differ. A pin contributes
@@ -207,9 +221,13 @@ A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
 alone and names each original receipt's EVT place.
 
-Lander status and landing events supply the observed main. The first
-request can precede this evidence. Current and disjoint proofs wait for
-a baseline. Only the lander proves Git carry. A configured architect
+Lander status and landing events supply the observed main. The lander names
+`main` only for an ask, so the first ask cannot wait for one (#3386). While
+no event names `main`, go by the checkout of the newest review that counts.
+That orders the reviews and the ask, and proves nothing: the lander judges
+each ask against the real `main`, and its word replaces the checkout's. A
+review that it did not count gives no such baseline. Only the lander proves
+Git carry. A configured architect
 outside the contributors can sign the current visit independently.
 
 ## Send-backs
@@ -226,7 +244,8 @@ current visit, for a `BLOCKED` with failure `checks_failed` or
 with any other failure is refused as contradictory. Only the typed fields of
 `evt.lander.refused` count, and only with `retry` false at the current head.
 The request it answers must first be seen in this visit, in a status or a
-refusal, and no later lander event may have named another main. An event that
+refusal, and no later lander event may have named another main. It must
+also be of the entry that the land step stands in. An event that
 could not read `main` hides no earlier one, and one whose `main` is no commit
 is refused. Any other refusal, a lander status,
 evidence for another visit and contradictory answers send nothing back.
@@ -241,7 +260,10 @@ where only the pin update's own PR and slot are left out. A review bind that
 is still open is settled first, so that its reviewer counts. The order is
 bind, decision, note, and the pin's binding stays. With no room one `park`
 decision gives the reason, and each later event that routes the task tries
-again. An author that cannot be named goes to the controller.
+again. A bind that came too late, or whose number was made void, is picked
+again at the next delivery. If the bridge refuses it for any other reason and
+no turn runs, one `escalate` says so, and the same pick is not asked for
+again under the same rules. An author that cannot be named goes to the controller.
 
 A send-back is made once for each visit. It stays as decided once its note,
 decision or bind is out, and until then it is decided again from what is
@@ -296,6 +318,18 @@ earlier try that came late. That refusal does not end the ask: the lander can
 still take the later try, and a second id beside it could undo a drop. Any
 other refusal goes to the controller.
 
+A lander that does not answer holds back only the asks (#3407). The step
+stays at `Asking` and the event is done, so other tasks go on. The next ask
+of any change goes out `land_retry_seconds` later: a lander that is down
+costs one wait for a reply in that time, not one per change.
+`doc.coordinator.asks` lists the changes that wait, each with the time of its
+next try. A watcher publishes a `land-again` decision at that time, which the
+coordinator consumes to route the change again. An event of the lander about
+the ask is taken up when it comes. An ended ask that is still in the lander's
+queue, and the kept refusal of a late try, wait in the same list and hold back
+no other change. The health check `land-asks` warns while a lander does not
+answer, with the time since when and that of the next try.
+
 If `doc.lander.queue.<repo>` already lists the change for this task, adopt
 that request in the step's first save, before anything is sent: a drop can
 empty the queue before a replay reads it. Its newest status counts, whatever
@@ -304,8 +338,17 @@ controller. An ask that the lander took and no longer lists waits for the
 event that says why, since a drop leaves the queue before its event is out.
 A status, a refusal or a drop counts only if it names the step's request or
 its entry. Once the entry is known only its request counts, so late events of
-an ended ask say nothing of the entry that replaced it. A listed entry is
-never renewed: a drop could come first, and the renewal would undo it.
+an ended ask say nothing of the entry that replaced it, and its failed gate
+goes back to nobody. A listed entry is never renewed: a drop could come
+first, and the renewal would undo it.
+
+Read the queue before anything rests on the step (#3314). The step moves to
+an entry that somebody else made since. The lander keeps the first request of
+an entry and tells a later one only its place, so our ask can join an entry
+that has gone when the queue is read again. If the queue lists nothing, a
+newer answer that ended an ask for this head ends the step. The queue
+corrects that if it lists our own request later. An answer that came before
+any step, such as before the signoff, counts when the step starts.
 
 Keep an operator's drop as a fact of its head, even if no step knows the
 entry yet or the PR's task is not proved. It counts for the task that the
@@ -313,16 +356,21 @@ record's `before` names, or for the PR's task if that is missing. It ends
 with a new head, or with a push that returns to this one. Until then no
 request goes out. A step without an entry ends there, with its decision once
 the review and the signoff hold. An entry made after the drop is the
-operator's own: the step stands in it, but asks nothing when it ends. If the
-entry is of the step's own request, that went out before the drop was known.
+operator's own: the step stands in it, but asks nothing when it ends. That
+includes a step which the drop had already ended (#3384). If the entry is of
+the step's own request, that went out before the drop was known.
 Only an operator can take it out, so one `escalate` asks for that.
 
 Ask the lander before reviewing again when only `main` moved, or when a
 merge may carry the earlier head's receipt and the policy stage allows it
 (#2409). Contradictory answers at the earlier head carry nothing. If the
 lander then names the review as missing, evidence through that place carries
-no more and slice 3 requests the review. A family that the lander names as a
-writer reviews no more at this head. A broken chain of turns goes to the
+no more and slice 3 requests the review. Only the newest status of the entry
+counts, in whatever order they come, and one that did not come to judge the
+review says nothing of it. If the lander misses a review that holds here on
+older evidence, one `escalate` says so, since the two then read different
+settings. A family that the lander names as a
+writer reviews no more at this head, unless the stage lets it. A broken chain of turns goes to the
 controller, whether or not the review and the signoff here still hold, since
 neither mends it.
 
@@ -330,8 +378,8 @@ neither mends it.
 | --- | --- |
 | status, or a refusal with `retry` | hold: the lander keeps the ask |
 | `review` refused | review, then a new step on newer evidence |
-| `build_not_run` | a new step once this refusal and the watcher's `not_run_wait` gate report are both in; one report renews one ask |
-| failed gate or conflict | slice 4 sends it back; a new head asks again |
+| `build_not_run` | a new step once this refusal and the watcher's `not_run_wait` gate report are both in. The report names the same `main` and work that no earlier ask has used. If `doc.state.pr` holds no such work, no report can come: one `escalate` |
+| failed gate or conflict | slice 4 sends it back; a new head asks again. If `main` moved first, nothing goes back and a new step gets a fresh gate |
 | `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
 | any other refusal | one `escalate`, then a new step on newer evidence or Ready |
 | the request itself refused | one `escalate` at once, then as for any other refusal or when `main` moves |
@@ -343,7 +391,9 @@ The end of the task marks the step landed or closed.
 A policy whose stages need current `main` cannot use an unknown one. It
 waits or escalates until a lander event names `main`. A finding from a
 reviewer that was not asked holds the ask and goes to the controller, unless
-the policy asks for another review after it.
+the policy asks for another review after it. That holds at a tier that waives
+the review too, as do contradictory answers. Only a clean review of the same
+head, by a family that may review it, answers a finding at this head.
 
 Not moved from v2: the tests of the forge poll, Git merge proof, train and
 Land note text. The lander owns the proof and the queue (#2410), and the

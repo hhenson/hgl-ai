@@ -1,16 +1,16 @@
 //! The forge's own state for one pull request, read from its database and from
 //! the source repository. The caller decides what is locked while it is read.
-use super::{Config, Land, Source, hold::Locker, none, output, wait};
-use anyhow::{Context, Result, ensure};
+use super::{Config, Land, Source, hold::Locker, output, wait};
+use anyhow::{Context, Result, bail, ensure};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{BufRead, Read, Write},
+    io::{BufRead, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// One transaction on the forge's database, in a `sqlite3` process of its own.
@@ -57,13 +57,17 @@ impl Database {
     }
 
     fn row<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Option<T>> {
+        let mut rows = self.rows(sql)?;
+        ensure!(rows.len() <= 1, "more than one row");
+        Ok(rows.pop())
+    }
+
+    fn rows<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Vec<T>> {
         let text = self.text(sql)?;
         if text.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let mut rows: Vec<T> = serde_json::from_str(&text)?;
-        ensure!(rows.len() == 1, "more than one row");
-        Ok(rows.pop())
+        Ok(serde_json::from_str(&text)?)
     }
 
     /// End the transaction. True if it was open, and so locked, until now.
@@ -180,9 +184,10 @@ pub(super) fn bind(
     })
 }
 
-/// The entries of the newest move's second. Its own entry alone can repeat when
-/// a branch leaves and returns within a second. Older ones may expire.
-pub(super) fn newest(log: &str, head: &str) -> Result<String> {
+/// The entries of the newest move's second, and that second. Its own entry alone
+/// can repeat when a branch leaves and returns within a second. Older ones may
+/// expire.
+pub(super) fn newest(log: &str, head: &str) -> Result<(String, i64)> {
     let time = |line: &str| {
         let who = line.split('\t').next()?;
         Some(who.rsplit(' ').nth(1)?.to_owned())
@@ -201,7 +206,28 @@ pub(super) fn newest(log: &str, head: &str) -> Result<String> {
         .rev()
         .take_while(|line| time(line).as_ref() == Some(&at))
         .collect();
-    Ok(same.join("\n"))
+    Ok((same.join("\n"), at.parse()?))
+}
+
+/// The time as Git writes it into a branch's history: the kernel's coarse clock,
+/// which is a little behind the exact one.
+fn clock() -> Result<(i64, Duration)> {
+    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `now` is writable for the whole struct.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, now.as_mut_ptr()) };
+    ensure!(read == 0, "clock: {}", std::io::Error::last_os_error());
+    // SAFETY: a zero return means that the call filled `now`.
+    let now = unsafe { now.assume_init() };
+    Ok((now.tv_sec, Duration::from_nanos(now.tv_nsec.try_into()?)))
+}
+
+/// How much is left of the second `moved` at the time `now`. `None`: it is over.
+pub(super) fn left(moved: i64, now: (i64, Duration)) -> Result<Option<Duration>> {
+    ensure!(
+        moved <= now.0,
+        "the source branch's newest move is later than the forge's clock"
+    );
+    Ok((moved == now.0).then(|| Duration::from_secs(1).saturating_sub(now.1)))
 }
 
 /// Git in another repository, free of the hook's own environment and hooks.
@@ -224,35 +250,24 @@ impl Binding {
             .with_context(|| format!("the source branch {} is gone", self.branch))
     }
 
-    /// The branch's newest move. Git writes it with the ref itself, so it never
-    /// lags as webhooks and the timeline do. A branch that was deleted and made
-    /// again within a second has the same history in another file.
-    fn visit(&self, head: &str) -> Result<String> {
-        use std::os::unix::fs::MetadataExt;
-        let mut file = File::open(self.dir.join("logs").join(&self.branch))
+    /// The branch's newest move, and its second. Git writes it with the ref
+    /// itself, so it never lags as webhooks and the timeline do. Only the text
+    /// counts: `git gc` puts the same text in another file.
+    fn visit(&self, head: &str) -> Result<(String, i64)> {
+        let log = std::fs::read_to_string(self.dir.join("logs").join(&self.branch))
             .context("the source branch has no history")?;
-        let mut log = String::new();
-        file.read_to_string(&mut log)?;
-        let newest = newest(&log, head)?;
-        let mut text = format!("{}\n{}\n{newest}", self.repo, self.branch);
-        if newest
-            .lines()
-            .any(|l| l.split(' ').next().is_some_and(none))
-        {
-            let meta = file.metadata()?;
-            let born = meta
-                .created()
-                .context("the file system does not say when a file was made")?
-                .duration_since(std::time::UNIX_EPOCH)?;
-            text += &format!("\n{}\n{}", meta.ino(), born.as_nanos());
-        }
-        Ok(hex::encode(Sha256::digest(text)))
+        let (newest, moved) = newest(&log, head)?;
+        let text = format!("{}\n{}\n{newest}", self.repo, self.branch);
+        Ok((hex::encode(Sha256::digest(text)), moved))
     }
 
     /// Everything the forge holds that the evidence can rest on, as `facts` of
     /// `receiver-answer.v1` lists it. Each input of the blocking count is here:
     /// an edit can turn a P2 into a P1, the lowest comment at a place opens its
-    /// thread, and the opener's name and commit say if and where it blocks.
+    /// thread, and the opener's name and commit say if and where it blocks. The
+    /// risk evidence also rests on what any text of the pull request closes, in
+    /// each repository of the forge, and on who added and removed each label.
+    /// Whatever else is new on a subject counts too, of any kind.
     fn digest(&self, db: &mut Database, repo: u64, issues: &[u64]) -> Result<String> {
         let mut ids = vec![self.issue];
         for n in issues {
@@ -264,17 +279,53 @@ impl Binding {
                     .n,
             );
         }
+        let pull = self.issue;
+        // The forge records a closing reference on the issue that it closes,
+        // whichever text has it: 1 closes, 2 reopens.
+        let closes = format!("FROM comment WHERE ref_issue_id = {pull} AND ref_action IN (1, 2)");
+        let closing: Vec<Number> = db.rows(&format!(
+            "SELECT DISTINCT issue_id AS n {closes} ORDER BY n;"
+        ))?;
+        for issue in closing {
+            if !ids.contains(&issue.n) {
+                ids.push(issue.n);
+            }
+        }
         let mut hash = Sha256::new();
-        hash.update(db.text(&format!(
-            "SELECT hex(name) AS title, hex(content) AS text FROM issue WHERE id = {};",
-            self.issue
-        ))?);
+        for query in [
+            format!(
+                "SELECT hex(name) AS title, hex(content) AS text FROM issue WHERE id = {pull};"
+            ),
+            // An ordinary comment can name an issue that is on record already.
+            format!(
+                "SELECT id, hex(content) AS text FROM comment \
+                 WHERE issue_id = {pull} AND type = 0 ORDER BY id;"
+            ),
+            format!("SELECT id, issue_id, ref_action {closes} ORDER BY id;"),
+        ] {
+            hash.update(db.text(&query)?);
+            hash.update(END);
+        }
         for id in ids {
             for query in [
-                format!("SELECT id, is_closed, is_pull FROM issue WHERE id = {id};"),
+                format!(
+                    "SELECT id, repo_id, \"index\", is_closed, is_pull FROM issue WHERE id = {id};"
+                ),
                 format!(
                     "SELECT l.id, l.name FROM issue_label i JOIN label l ON l.id = i.label_id \
                      WHERE i.issue_id = {id} ORDER BY l.id;"
+                ),
+                // The whole timeline: any record since is a new one.
+                format!(
+                    "SELECT count(*) AS records, max(id) AS last FROM comment \
+                     WHERE issue_id = {id};"
+                ),
+                // The history of the labels, which outlives them.
+                format!(
+                    "SELECT id, {}, label_id, hex(content) AS added, created_unix, \
+                     (SELECT hex(l.name) FROM label l WHERE l.id = label_id) AS label \
+                     FROM comment WHERE issue_id = {id} AND type = 7 ORDER BY id;",
+                    author("poster_id")
                 ),
                 format!(
                     "SELECT id, type, {}, reviewer_team_id, official, commit_id, stale, \
@@ -297,29 +348,62 @@ impl Binding {
         Ok(hex::encode(hash.finalize()))
     }
 
+    /// With the second of the branch's newest move.
     pub(super) fn source(
         &self,
         db: &mut Database,
         repo: u64,
         pr: u64,
         issues: &[u64],
-    ) -> Result<Source> {
+    ) -> Result<(Source, i64)> {
         let head = self.head()?;
-        let visit = self.visit(&head)?;
+        let (visit, moved) = self.visit(&head)?;
         let facts = self.digest(db, repo, issues)?;
-        Ok(Source {
+        let source = Source {
             pr,
             head,
             visit,
             facts,
-        })
+        };
+        Ok((source, moved))
     }
 }
 
-/// Read without any lock on the source: an answer, never an acceptance.
-pub(super) fn read(cfg: &Config, dir: &Path, repo: u64, pr: u64, issues: &[u64]) -> Result<Source> {
+/// Read without any lock on the source: never an acceptance.
+pub(super) fn read(
+    cfg: &Config,
+    dir: &Path,
+    repo: u64,
+    pr: u64,
+    issues: &[u64],
+) -> Result<(Source, i64)> {
     let mut db = Database::open(cfg, "BEGIN")?;
     bind(&mut db, cfg, dir, repo, pr)?.source(&mut db, repo, pr, issues)
+}
+
+/// The answer to a question. A branch that is deleted and made again within a
+/// second has the same history as before. So the visit is told only once its
+/// second was over when it was read: whatever is made later has a later time.
+pub(super) fn answer(
+    cfg: &Config,
+    dir: &Path,
+    repo: u64,
+    pr: u64,
+    issues: &[u64],
+) -> Result<Source> {
+    let end = Instant::now() + wait(&cfg.check_limit)?;
+    loop {
+        // Before the history is read.
+        let now = clock()?;
+        let (source, moved) = read(cfg, dir, repo, pr, issues)?;
+        let Some(left) = left(moved, now)? else {
+            return Ok(source);
+        };
+        if Instant::now() + left > end {
+            bail!("the source branch still moves: ask again");
+        }
+        std::thread::sleep(left);
+    }
 }
 
 impl Source {
@@ -330,7 +414,7 @@ impl Source {
             "the branch moved since the attempt's visit"
         );
         ensure!(
-            land.rules.as_ref().is_none_or(|r| r.facts == self.facts),
+            land.evidence.as_ref().is_none_or(|e| e.facts == self.facts),
             "reviews, threads or labels changed on the forge"
         );
         Ok(())

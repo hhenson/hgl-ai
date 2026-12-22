@@ -1,7 +1,7 @@
 //! The risk evidence at a dispatch: asked for once, proven, and held to the
 //! last read before the push.
 use super::*;
-use adaptor::{closes, closes_moved, subject};
+use adaptor::{closes, moves_task, subject};
 use hgl_ai_kit::{Reply, State as Said};
 use service::{
     Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, landed, row, saved, stated, until,
@@ -31,7 +31,7 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
     let same: Reshape = |_| {};
     let keep: Rewrite = |_| {};
     let r = Rig::new().await?;
-    let cases: [(&str, Reshape, Rewrite); 12] = [
+    let cases: [(&str, Reshape, Rewrite); 14] = [
         (
             "the forge refused to refresh the risk: too large",
             |reply| *reply = Some(Reply::refused("too large")),
@@ -75,6 +75,16 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
             doc["read"]["complete"] = json!(false);
             doc["read"]["subjects"][1]["transitions"] = json!({"state":"unknown","reason":"cut"});
         }),
+        ("held by the pull request's label Hold", same, |doc| {
+            doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "Hold"])
+        }),
+        (
+            "held by the pull request's label hold, freeze",
+            same,
+            |doc| {
+                doc["read"]["subjects"][0]["labels"]["names"] = json!(["hold", "tier-2", "freeze"])
+            },
+        ),
         (
             "events of a closing issue are still to be read",
             same,
@@ -111,25 +121,31 @@ async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
     Ok(())
 }
 
-/// The refresh names one more closing issue than the receiver was asked about.
-/// Events of another owner's issue with its name and number were read.
+/// The refresh names an issue that the receiver was not asked about, or one
+/// more that would be closed, also one that the question did name.
 #[tokio::test]
-async fn a_closing_issue_that_the_receiver_was_not_asked_about_starts_no_attempt() -> Result<()> {
+async fn an_issue_not_asked_about_or_not_the_task_starts_no_attempt() -> Result<()> {
     let r = Rig::new().await?;
     let known = [("demo".to_owned(), 77)].into();
-    for (issues, why) in [
+    let closing = "the title, the description or a comment would close #77, which is not the task";
+    for (closed, issues, why) in [
         (
-            vec![12],
-            Some("the forge's receiver was not asked about issue #77"),
+            false,
+            vec![],
+            Some("the forge's receiver was not asked about issue #12"),
         ),
-        (vec![12, 77], None),
+        (true, vec![12], Some(closing)),
+        (true, vec![12, 77], Some(closing)),
+        // Last, since it moves `main`.
+        (false, vec![12], None),
     ] {
         let (hub, _) = MemoryHub::scripted();
         let (mut journal, mut peers) = queued(&hub, &r).await?;
         peers.asked.issues = issues;
-        peers
-            .adaptor
-            .on_result(|doc| closes(doc, subject("acme/demo", 77, &[])));
+        if closed {
+            let adaptor = &peers.adaptor;
+            adaptor.on_result(|doc| closes(doc, subject("acme/demo", 77, &[])));
+        }
         let mut gate = peers.gate();
         gate.issues = &known;
         let position = async || Ok(9);
@@ -168,14 +184,14 @@ async fn a_bound_place_without_an_answer_starts_no_attempt() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_question_on_the_first_name_of_a_moved_closing_issue_holds() -> Result<()> {
+async fn a_question_on_either_name_of_a_moved_task_holds() -> Result<()> {
     let r = Rig::new().await?;
-    let moved = [("demo".to_owned(), 17), ("tools".to_owned(), 5)].into();
-    for (issue, held) in [("demo#17", true), ("tools#5", true), ("demo#18", false)] {
+    let moved = [("demo".to_owned(), 12), ("tools".to_owned(), 5)].into();
+    for (issue, held) in [("demo#12", true), ("tools#5", true), ("demo#18", false)] {
         let (hub, _) = MemoryHub::scripted();
         let (mut journal, peers) = queued(&hub, &r).await?;
         peers.adaptor.on_result(|doc| {
-            closes_moved(doc, ("acme/demo", 17), subject("acme/tools", 5, &[]));
+            moves_task(doc, subject("acme/tools", 5, &["risk:ordinary"]));
         });
         let id = "q-0123abcd";
         let question = json!({"id":id,"kind":"question","title":"choice","state":"open",
@@ -501,19 +517,19 @@ async fn wake(fleet: &Fleet, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// An issue of another repository, which the change closes, turns risk-high
+/// The task, which has moved to another repository, turns risk-high there
 /// after the attempt is saved. Nothing lands until the owner has cleared it.
 #[tokio::test]
-async fn a_closing_issue_raised_after_the_save_holds_the_landing_until_the_owner_clears_it()
+async fn a_moved_task_raised_after_the_save_holds_the_landing_until_the_owner_clears_it()
 -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
-    let names = Arc::new(std::sync::Mutex::new((vec![], json!([]))));
+    let names = Arc::new(std::sync::Mutex::new((vec!["risk:ordinary"], json!([]))));
     let now = names.clone();
     fleet.adaptor.on_result(move |doc| {
         let (labels, latest) = now.lock().unwrap().clone();
         let mut issue = subject("acme/tools", 7, &labels);
         issue["transitions"]["latest"] = latest;
-        closes(doc, issue);
+        moves_task(doc, issue);
     });
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
@@ -521,7 +537,7 @@ async fn a_closing_issue_raised_after_the_save_holds_the_landing_until_the_owner
     let head = fleet.rig.staged.head.clone();
     let act = async {
         hub.until(saved).await;
-        *names.lock().unwrap() = (vec!["risk-high"], json!([]));
+        *names.lock().unwrap() = (vec!["risk:ordinary", "risk-high"], json!([]));
         let raised = labelled("raised", "tools", 7, &["risk-high"]);
         // The event alone stops it: the document still stands as it was.
         fleet.publish(&[raised]).await?;
@@ -538,7 +554,7 @@ async fn a_closing_issue_raised_after_the_save_holds_the_landing_until_the_owner
         let owner = json!({"id":8,"login":"Owner","owner":true});
         let removed = json!([{"label":"risk-high","action":"removed","id":9,
             "at":"2026-12-22T09:00:00Z","actor":owner}]);
-        *names.lock().unwrap() = (vec![], removed);
+        *names.lock().unwrap() = (vec!["risk:ordinary"], removed);
         fleet
             .publish(&[labelled("cleared", "tools", 7, &[])])
             .await?;
@@ -569,8 +585,6 @@ async fn a_task_without_a_label_event_is_reviewed_by_the_documents_labels() -> R
     let now = names.clone();
     fleet.adaptor.on_result(move |doc| {
         doc["read"]["subjects"][1]["labels"]["names"] = json!(*now.lock().unwrap());
-        // A closing issue's class is not the task's.
-        closes(doc, subject("acme/tools", 7, &["complexity:standard"]));
     });
     let mut facts = fleet.facts().await?;
     facts.retain(|m| m.env.kind != "evt.forge.issue");
@@ -652,6 +666,8 @@ async fn without_a_document_the_ask_waits_and_says_so() -> Result<()> {
     // The rules here accept this review for a class that is `unknown`.
     let last = stated(&hub, STATUS).pop().unwrap();
     assert_eq!(row(&last, 2), NOT_JUDGED);
+    let unread = "the labels of the pull request are unknown";
+    assert_eq!(row(&last, 7), ("missing", unread));
     assert_eq!(fleet.adaptor.asked(), 0);
     let head = &fleet.rig.staged.head;
     fleet.adaptor.refresh(34, head, None).await?;
@@ -764,4 +780,266 @@ async fn the_wait_for_the_forge_ends_with_the_lease() -> Result<()> {
     assert_eq!(why, "the forge did not refresh the risk in time");
     assert!(journal.record().is_none());
     unmoved(&r).await
+}
+
+/// The forge's event for these labels of the pull request.
+fn pull_labelled(facts: &[Message], id: &str, names: &[&str]) -> Message {
+    let of = |m: &&Message| m.body["kind"] == "pull-request-labelled";
+    let mut m = facts.iter().find(of).unwrap().clone();
+    m.env.id = id.into();
+    m.body["names"] = json!(names);
+    m.body["labels"] = json!((1..=names.len()).collect::<Vec<_>>());
+    m
+}
+
+/// Line 7 of the last status.
+fn held_by(hub: &MemoryHub, label: &str) -> bool {
+    let why = format!("held by the pull request's label {label}");
+    let last = stated(hub, STATUS).pop();
+    last.is_some_and(|m| row(&m, 7) == ("fails", &why))
+}
+
+/// No setting of the owner's questions lets it through, and other names can
+/// be set. No gate is asked for while it is held.
+#[tokio::test]
+async fn a_label_put_on_before_the_ask_holds_the_landing_until_it_is_taken_off() -> Result<()> {
+    for (label, setting) in [
+        ("hold", None),
+        ("Freeze", None),
+        ("wait", Some("hold_labels=['wait']")),
+    ] {
+        let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+        let landing = fleet.dir.path().join("landing.toml");
+        let text = std::fs::read_to_string(&landing)?;
+        let text = text.replace("tier3_paths=[]", "tier3_paths=[]\nowner_question_labels=[]");
+        std::fs::write(&landing, text)?;
+        if let Some(setting) = setting {
+            let host = fleet.dir.path().join("host.toml");
+            let text = std::fs::read_to_string(&host)?;
+            std::fs::write(&host, format!("{text}{setting}\n"))?;
+        }
+        let facts = fleet.facts().await?;
+        fleet.publish(&facts).await?;
+        let on = pull_labelled(&facts, "label-on", &["tier-2", label]);
+        fleet.publish(&[on]).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let reply = fleet.ask("coordinator", fleet.landing()).await?;
+        assert_eq!(reply.state, Said::Accepted);
+        let either = |hub: &MemoryHub| held_by(hub, label) || landed(hub);
+        until(&lander, &hub, either).await;
+        assert!(held_by(&hub, label) && !landed(&hub), "{label}");
+        assert_eq!(fleet.adaptor.asked(), 0);
+        assert!(!saved(&hub) && stated(&hub, "req.builder.run").is_empty());
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        let off = pull_labelled(&facts, "label-off", &["tier-2"]);
+        fleet.publish(&[off]).await?;
+        until(&lander, &hub, landed).await;
+        assert!(stated(&hub, REFUSED).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The label is put on once the attempt is saved. The event alone stops the
+/// push, and so does the document alone, for a webhook that is late.
+#[tokio::test]
+async fn a_label_put_on_between_the_ask_and_the_push_stops_it() -> Result<()> {
+    for by_event in [true, false] {
+        let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+        let facts = fleet.facts().await?;
+        fleet.publish(&facts).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        let head = fleet.rig.staged.head.clone();
+        let on = pull_labelled(&facts, "label-on", &["tier-2", "hold"]);
+        let act = async {
+            // The write after the save is held: the second check follows.
+            loop {
+                let write = hub.gate(&format!("put:{KEY}"));
+                write.reached().await;
+                if saved(&hub) {
+                    if by_event {
+                        let forge = fleet.hub("forge");
+                        forge.publish(jetstream::draft(&on)).await?;
+                    } else {
+                        fleet.adaptor.on_result(|doc| {
+                            let names = &mut doc["read"]["subjects"][0]["labels"]["names"];
+                            *names = json!(["tier-2", "hold"]);
+                        });
+                        fleet.adaptor.refresh(34, &head, None).await?;
+                    }
+                    write.open();
+                    break;
+                }
+                write.open();
+            }
+            let missed = |hub: &MemoryHub| {
+                let mut writes = hub.writes().into_iter();
+                writes.any(|w| w.name == KEY && w.value["attempt"]["state"] == "Missed")
+            };
+            hub.until(|hub| missed(hub) || landed(hub)).await;
+            assert!(!landed(&hub), "{by_event}");
+            fleet.adaptor.refresh(34, &head, None).await?;
+            wake(&fleet, "read-held").await?;
+            hub.until(|hub| held_by(hub, "hold") || landed(hub)).await;
+            assert!(!landed(&hub), "{by_event}");
+            assert!(attempts(&fleet.rig.primary).is_empty());
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));
+            fleet.adaptor.on_result(|_| {});
+            let off = pull_labelled(&facts, "label-off", &["tier-2"]);
+            fleet.publish(&[off]).await?;
+            hub.until(landed).await;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            done = act => done?,
+            ended = lander.work() => panic!("{ended:?}"),
+        }
+        assert!(stated(&hub, REFUSED).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// Only the read asked for by the attempt shows the label. The status after
+/// that attempt names it.
+#[tokio::test]
+async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Played::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        if doc["read"]["refresh"]["asks"].is_array() {
+            doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "freeze"]);
+        }
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        tokio::select! {
+            () = idle.notified() => {}
+            () = hub.until(landed) => {}
+        }
+        assert!(held_by(&hub, "freeze"));
+        assert!(!saved(&hub));
+        assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
+    Ok(())
+}
+
+/// Line 1 of the last status, with the refusal that it became.
+fn refused_on_line_one(hub: &MemoryHub, why: &str) {
+    let refused = stated(hub, REFUSED).pop().unwrap();
+    assert_eq!(refused.body["failure"], "blocked");
+    assert_eq!(refused.body["kind"], "BLOCKED");
+    assert_eq!(refused.body["retry"], false);
+    let line = refused.body["line"].as_str().unwrap();
+    assert!(line.contains(why), "{line}");
+    let last = stated(hub, STATUS).pop().unwrap();
+    assert_eq!(row(&last, 1), ("fails", why));
+}
+
+/// A comment closes a second issue, without any risk-high. The forge drops
+/// its record once the comment is edited, and the next ask lands.
+#[tokio::test]
+async fn a_second_closing_issue_in_the_risk_document_refuses_until_it_is_gone() -> Result<()> {
+    for (full, number, name) in [
+        ("acme/demo", 99, "#99"),
+        ("team/demo", 12, "team/demo#12"),
+        ("acme/tools", 12, "acme/tools#12"),
+    ] {
+        let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+        fleet.adaptor.on_result(move |doc| {
+            let task = doc["read"]["task"].clone();
+            let closing = &mut doc["read"]["closing"]["references"];
+            closing.as_array_mut().unwrap().push(task);
+            closes(doc, subject(full, number, &[]));
+        });
+        fleet.publish(&fleet.facts().await?).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        let over = |hub: &MemoryHub| !stated(hub, REFUSED).is_empty() || landed(hub);
+        until(&lander, &hub, over).await;
+        let why = format!(
+            "the title, the description or a comment would close {name}, which is not the task"
+        );
+        refused_on_line_one(&hub, &why);
+        // Neither a build nor a read of the forge was worth it.
+        assert!(stated(&hub, "req.builder.run").is_empty());
+        assert_eq!(fleet.adaptor.asked(), 0);
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+
+        fleet.adaptor.on_result(|_| {});
+        let head = &fleet.rig.staged.head;
+        fleet.adaptor.refresh(34, head, None).await?;
+        let again = fleet.landing().id("land-again");
+        fleet.ask("coordinator", again).await?;
+        until(&lander, &hub, landed).await;
+        assert_eq!(stated(&hub, REFUSED).len(), 1);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The task and a pull request are named by closing keywords.
+#[tokio::test]
+async fn a_closing_reference_to_the_task_or_a_pull_request_lands() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        let pull = json!({"full_repo":"acme/demo","number":39});
+        let pull = json!({"named":pull,"is":"pull-request","to":pull});
+        let task = doc["read"]["task"].clone();
+        doc["read"]["closing"]["references"] = json!([task, pull]);
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let over = |hub: &MemoryHub| !stated(hub, REFUSED).is_empty() || landed(hub);
+    until(&lander, &hub, over).await;
+    assert!(stated(&hub, REFUSED).is_empty() && landed(&hub));
+    running.stop().await?;
+    Ok(())
+}
+
+/// The keyword is written after the last event: only the read asked for by
+/// the attempt shows it. That attempt pushes nothing, and the ask ends.
+#[tokio::test]
+async fn a_closing_issue_first_shown_by_the_attempts_own_read_refuses() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        if doc["read"]["refresh"]["asks"].is_array() {
+            closes(doc, subject("acme/demo", 99, &[]));
+        }
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let over = |hub: &MemoryHub| !stated(hub, REFUSED).is_empty() || landed(hub);
+    let act = async {
+        hub.until(|_| fleet.adaptor.asked() == 1).await;
+        wake(&fleet, "read-again").await?;
+        hub.until(over).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let why = "the title, the description or a comment would close #99, which is not the task";
+    refused_on_line_one(&hub, why);
+    assert!(attempts(&fleet.rig.primary).is_empty());
+    assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
 }

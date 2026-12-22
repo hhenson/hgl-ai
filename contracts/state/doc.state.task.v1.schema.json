@@ -48,9 +48,10 @@
             "moved",
             "report",
             "said",
-            "test"
+            "test",
+            "escalate"
           ],
-          "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test."
+          "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test, escalate (a pass to the controller: no assignment, so it adds no pending row and takes no slot)."
         },
         "sender": {
           "type": "string",
@@ -113,9 +114,10 @@
               "moved",
               "report",
               "said",
-              "test"
+              "test",
+              "escalate"
             ],
-            "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test."
+            "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test, escalate (a pass to the controller: no assignment, so it adds no pending row and takes no slot)."
           },
           "sender": {
             "type": "string",
@@ -203,9 +205,10 @@
                   "moved",
                   "report",
                   "said",
-                  "test"
+                  "test",
+                  "escalate"
                 ],
-                "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test."
+                "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test, escalate (a pass to the controller: no assignment, so it adds no pending row and takes no slot)."
               },
               "sender": {
                 "type": "string",

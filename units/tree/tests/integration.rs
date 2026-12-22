@@ -124,6 +124,17 @@ impl Fixture {
             .run(&self.seed, ["push", "origin", "--delete", "topic"])
             .unwrap();
     }
+    /// Rebase the topic branch, so that no branch on the forge holds `head`.
+    fn rebase_topic(&self) -> String {
+        self.git
+            .run(&self.seed, ["checkout", "-B", "topic", "main"])
+            .unwrap();
+        let head = commit(&self.git, &self.seed, "topic", "rebased", "topic");
+        self.git
+            .run(&self.seed, ["push", "--force", "origin", "topic"])
+            .unwrap();
+        head
+    }
     fn disconnect(&self) {
         fs::rename(self.root.join("demo.git"), self.root.join("offline")).unwrap();
     }
@@ -627,6 +638,64 @@ fn a_tree_freed_after_its_pull_request_closed_can_retire() {
         assert_eq!(removed["salvage"], Value::Null, "{role}");
         assert!(!dir(&tree).exists(), "{role}");
     }
+}
+
+/// hgl-ai#3056: the head that a tree stands at was proved, and a rebase then took it off
+/// the forge. The tree still moves to the next commit.
+#[test]
+fn a_clean_tree_moves_on_after_its_branch_was_rebased() {
+    let review = |at: &str| json!({"task":task(),"user":turn("review"),"at":at});
+    for next in ["review", "debug", "implement"] {
+        let f = Fixture::new();
+        let (word, key, user, first) = match next {
+            "debug" => ("copy", format!("{KEY}=debug"), "debug", copy(next, &f.head)),
+            _ => ("make", KEY.to_owned(), "review", review(&f.head)),
+        };
+        let tree = dir(&f.ok(&[word], first));
+        f.free(&key, turn(user));
+        let head = f.rebase_topic();
+        let moved = match next {
+            "review" => dir(&f.ok(&["make"], review(&head))),
+            "debug" => dir(&f.ok(&["copy"], copy(next, &head))),
+            _ => f.topic(),
+        };
+        assert_eq!(moved, tree, "{next}");
+        assert_eq!(f.head(&tree), head, "{next}");
+    }
+}
+
+#[test]
+fn a_rebase_does_not_let_a_reviewers_own_work_go() {
+    for work in ["commit", "edit"] {
+        let f = Fixture::new();
+        let review = |at: &str| json!({"task":task(),"user":turn("review"),"at":at});
+        let tree = dir(&f.ok(&["make"], review(&f.head)));
+        let src = tree.join("src");
+        if work == "commit" {
+            commit(&f.git, &src, "draft", "keep", "private");
+        } else {
+            fs::write(src.join("draft"), "keep").unwrap();
+        }
+        let left = f.head(&tree);
+        f.free(KEY, turn("review"));
+        let head = f.rebase_topic();
+        f.err(&["make"], review(&head), "not-clean");
+        assert_eq!(f.head(&tree), left);
+        assert_eq!(fs::read_to_string(src.join("draft")).unwrap(), "keep");
+    }
+}
+
+#[test]
+fn a_build_does_not_take_a_worker_tree_whose_head_left_the_forge() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    f.free(KEY, turn("impl"));
+    f.delete_topic();
+    let mut req = make();
+    req["user"] = build();
+    req["create"]["branch"] = "topic".into();
+    f.err(&["make"], req, "not-clean");
+    assert_eq!(f.head(&worker), f.head);
 }
 
 #[test]

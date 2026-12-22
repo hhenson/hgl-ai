@@ -15,6 +15,10 @@ impl command::Command for State {
         env!("CARGO_PKG_VERSION")
     }
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        // The list of ways needs no hub.
+        if let Some(done) = hgl_ai_state::command::ways(&ctx.args) {
+            return Ok(done);
+        }
         let cfg: Settings = settings::load_from(&ctx.host_file()?, "state")?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

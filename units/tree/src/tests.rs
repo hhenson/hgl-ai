@@ -4169,7 +4169,7 @@ fn git_output_that_is_not_utf8_keeps_the_tree() {
     let src = dir.join("src");
     let lossy = src.join("a\u{FFFD}");
     std::fs::create_dir_all(&lossy).unwrap();
-    let h = commit(
+    commit(
         &e.git,
         &src,
         "a\u{FFFD}/Cargo.toml",

@@ -1,13 +1,20 @@
 //! Changed paths from immutable trees, including both sides of a rename.
-use super::{ForgejoForge, MAX_JSON, MAX_LIST, Result, http, invalid, not_found, sha_at};
+use super::{ForgejoForge, MAX_JSON, MAX_LIST, Result, http, invalid, not_found, resp, sha_at};
 use crate::fact::exact_commit;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const TREE_PAGE: usize = 1000;
 const MAX_BOUNDARY: usize = 16;
+/// The forge answered, and the answer cannot prove the whole comparison.
 fn incomplete(msg: &str) -> crate::Error {
     crate::Error::IncompleteComparison(msg.into())
+}
+
+/// An HTTP 200 that is not the answer asked for, such as a proxy's error
+/// page or a truncated body. It proves nothing, so the read can be retried.
+fn corrupt(msg: &str) -> crate::Error {
+    resp("comparison", msg)
 }
 
 fn parse_parents(commit: &Value) -> Result<Vec<String>> {
@@ -64,12 +71,12 @@ impl ForgejoForge {
         let count = reply
             .header("x-total-count")
             .and_then(|t| t.trim().parse::<usize>().ok())
-            .ok_or_else(|| incomplete("no X-Total-Count"))?;
+            .ok_or_else(|| corrupt("no X-Total-Count"))?;
         // The limit-one page must agree with the count: empty for zero, one commit
         // reachable from `from` otherwise.
         let page = match serde_json::from_str::<Value>(&reply.body) {
             Ok(Value::Array(page)) => page,
-            _ => return Err(incomplete("page is not a JSON array")),
+            _ => return Err(corrupt("page is not a JSON array")),
         };
         match (count, page.as_slice()) {
             (0, []) => {}
@@ -162,33 +169,33 @@ impl ForgejoForge {
                 if page == 1 {
                     return Ok(None);
                 }
-                return Err(incomplete("a tree page is missing"));
+                return Err(corrupt("a tree page is missing"));
             };
             bytes = bytes.saturating_add(reply.body.len());
             if bytes > MAX_LIST {
                 return Err(crate::Error::ResponseTooLarge);
             }
             let v: Value =
-                serde_json::from_str(&reply.body).map_err(|_| incomplete("invalid JSON"))?;
+                serde_json::from_str(&reply.body).map_err(|_| corrupt("invalid JSON"))?;
             let count = v
                 .get("total_count")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
-                .ok_or_else(|| incomplete("no total_count"))?;
+                .ok_or_else(|| corrupt("no total_count"))?;
             if total.replace(count).is_some_and(|prev| prev != count) {
                 return Err(incomplete("tree total_count changed between pages"));
             }
             if v.get("page").and_then(Value::as_u64) != Some(page as u64) {
-                return Err(incomplete("tree page number differs from the one asked"));
+                return Err(corrupt("tree page number differs from the one asked"));
             }
             // Every page names the commit or tree asked for (r5 5877).
             if v.get("sha").and_then(Value::as_str) != Some(sha) {
-                return Err(incomplete("tree page names a different object"));
+                return Err(corrupt("tree page names a different object"));
             }
             let list = match v.get("tree") {
                 Some(Value::Array(list)) => list.as_slice(),
                 Some(Value::Null) if count == 0 => &[],
-                _ => return Err(incomplete("missing tree array")),
+                _ => return Err(corrupt("missing tree array")),
             };
             if list.is_empty() && entries.len() < count {
                 return Err(incomplete(

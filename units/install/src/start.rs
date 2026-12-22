@@ -18,9 +18,9 @@ pub async fn first_event_is_there(js: &async_nats::jetstream::Context) -> Result
 }
 
 /// Stop the hub for a snapshot, or start it again. Starting waits until it is
-/// ready. No service may lose it.
+/// ready. No service may lose it: `free` only checks that.
 pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()> {
-    if verb == "stop" {
+    if verb != "start" {
         for name in hub::APPLICATIONS {
             let service = format!("hgl-v3-{name}.service");
             let is = |ask: &str, yes: &str| control(&[ask, &service]).is_ok_and(|s| s == yes);
@@ -29,6 +29,9 @@ pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()
                 "{name} uses the hub. Stop and disable the v3 services first"
             );
         }
+    }
+    if verb == "free" {
+        return Ok(());
     }
     control(&[verb, "hgl-v3-nats.service"]).with_context(|| format!("cannot {verb} the v3 hub"))?;
     Ok(())

@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.forge.thread.<repo>.<pr>.<thread> (key-token.v1 for each part of the key): the adaptor's record of one review thread on a pull request (hgl-ai#2392, hgl-ai#2752). Level: the task's. From v2's FindingRecord (crates/forge/src/forge/forgejo/findings.rs): repo, pr, thread, resolved (head, covered), and of publication the version and the disposition. Added: the head and the comments as last read, and whose request resolved it. Left out: forge (one adaptor serves one forge); marker, pending and replies (v3 posts no reply that a secret must find again); attempt and opened_after (the kit's put-if-revision and `comments` say it); closing (a resolution counts by the comparison below, so none is half made). Written when the adaptor first reads the thread, and at each forge event that touches the thread or moves the head. Who resolves: only the owner, whom the console or slack authenticated, by a request of its own, for the head and the conversation that the owner saw. The operator's relay of the owner's words, a seat of any role, a resolver flag of the forge and a resolution that v2 recorded do not resolve a thread: each such thread is open. When it counts: the thread is resolved only while `resolved.head` is the pull request's head, the digest of the conversation through `resolved.last_comment` is still `resolved.version`, a disposition's comment still has its digest, and no comment but the disposition's is newer. Otherwise it is open. Order of a resolving: commit this record at the revision read; read it again as committed; read the pull request's head and the thread live; publish evt.forge.review for the pull request and the head that it now has, with the count that follows; only then reply. Where the head or the conversation has moved, the thread counts as open and the reply says which moved. Where a read is incomplete, the published count is `blocking: null` and no resolution is confirmed. The reply acknowledges the request; the count carries no key of a write. A restart between two of these steps does the rest again from the record.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The pull request."
+    },
+    "thread": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The opaque forge thread id, as evt.forge.comment `thread.id` has it. On Forgejo the opening comment's id in decimal."
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The pull request's head when the thread was last read."
+    },
+    "comments": {
+      "type": "array",
+      "description": "The thread's comments as last read, in the forge's order, the opening one first. At least one, which the schema cannot state.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The comment's id, as evt.forge.comment `comment` has it."
+          },
+          "changed_at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+            "description": "The forge's time of its last change, RFC 3339 in UTC with Z."
+          }
+        },
+        "required": [
+          "id",
+          "changed_at"
+        ]
+      }
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "The version of the conversation through the last of `comments`, without the disposition's: the digest of v2's Conversation::version (each comment's id, author, text, time of change and commit; the first 16 bytes of its SHA-256, in hex)."
+    },
+    "resolved": {
+      "type": "object",
+      "description": "The owner's resolution, for one head and one conversation. Absent: never resolved. It stays when the head or the conversation moves, and then does not count.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The envelope id of the owner's request."
+        },
+        "face": {
+          "enum": [
+            "console",
+            "slack"
+          ],
+          "description": "The face that authenticated the owner: the request's sender, as the hub proved it. Never the operator."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The head that it covers (v2 Resolved.head)."
+        },
+        "last_comment": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The newest comment that it covers (v2 Resolved.covered)."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "The version of the conversation through `last_comment` (v2 Publication.version)."
+        },
+        "disposition": {
+          "type": "object",
+          "description": "The comment that the resolving left on the thread, where it left one (v2 Disposition).",
+          "properties": {
+            "comment": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The comment's id."
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$",
+              "description": "The digest of its text (v2 reply_digest)."
+            }
+          },
+          "required": [
+            "comment",
+            "digest"
+          ]
+        }
+      },
+      "required": [
+        "request",
+        "face",
+        "head",
+        "last_comment",
+        "version"
+      ]
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "thread",
+    "head",
+    "comments",
+    "version"
+  ]
+}

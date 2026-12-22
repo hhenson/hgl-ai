@@ -32,8 +32,9 @@ and files.
      changed path must match the recipe row in `units/checks/one-area.tsv`.
      Contract compatibility rules still apply.
 2. **A unit builds against the kit and the contracts of its own tree,** by path. A
-   change to the kit or contracts also gates every unit. After its first task the
-   kit's interface only grows, as a contract does.
+   change to the kit or contracts gates the kit and every unit: the kit's own tests
+   read `contracts/` too, some of them in its integration tier. After its first task
+   the kit's interface only grows, as a contract does.
 3. **A lock file of the kit or of a unit takes its third-party packages only at the
    versions that the root `Cargo.lock` names,** from the same source. A package that v2
    does not have needs a change to v2 first.
@@ -46,7 +47,8 @@ and files.
    README names the v2 commit that it was copied from, so a later fix to v2 can be
    found and carried over.
 6. **The gate of a v3 change is two steps of v2's recipe,** `v3` and `v3-hub`, which
-   run `ci/v3-gate.sh`, for pull requests only. A unit that runs on the hub host only
+   run `ci/v3-gate.sh`, for pull requests only. They run no integration test: the
+   nightly and the release do. A unit that runs on the hub host only
    is listed in `ci/v3-hub-units.txt` and gated on Linux by `v3-hub`. Every other unit,
    the kit and the contracts are gated on Linux and macOS by `v3`. A unit's own change
    cannot edit the list: that change would touch two areas.
@@ -81,13 +83,22 @@ it.
   has a name and a version, and one with a `source` must be in the root lock with
   that name, version and source.
 - **A unit:** in `units/<unit>/`, `cargo fmt --check`,
-  `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` (the
-  unit and contract tiers) and `cargo test --locked --features integration` (its own
-  integration tier). So each unit, and the kit, has a feature named `integration`.
+  `cargo clippy --all-targets --locked -- -D warnings`, the same with
+  `--all-features`, and `cargo test --locked` (the unit and contract tiers).
+- **The integration tier** is not in the gate (hgl-ai#3362). A test that starts a
+  program, or that joins two units, is behind the feature `integration`, which each
+  unit and the kit have. `sh ci/v3-gate.sh --integration [--hub] [NAME]` runs
+  `cargo test --locked --no-fail-fast --features integration` for each, without a base
+  or a change rule. The steps `v3-integration` and `v3-hub-integration` do so for
+  the nightly and the release. `--integration --hub landing` (the step
+  `v3-landing-integration`) runs the real lander with the real receiver
+  (`integration/landing/`). `v3-hub` lints that package when it, the kit or the
+  contracts change.
 - **The kit:** the same in `kit/`, then each unit.
 - **The contracts:** by `hgl-ai-ci v3-contracts`, each JSON file under `contracts/`
   parses, and each `<id>.schema.json` has `ok` and `bad` examples. Where the kit has
-  its test target `contracts` (`kit/tests/contracts.rs`), that runs in place of this.
+  its test target `contracts` (`kit/tests/contracts.rs`), that runs in place of this:
+  alone for the named target `contracts`, and as part of the kit's gate for a change.
 - **`units/checks`:** where it exists, the gate runs its four commands from the
   repository root, with `cargo run --locked --manifest-path units/checks/Cargo.toml --`,
   in place of the change and lock rules: `change --base BASE` (a run with no base

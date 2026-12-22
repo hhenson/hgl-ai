@@ -624,3 +624,67 @@ async fn recovery_collects_abandoned_parts_without_deleting_a_newer_revision() {
     play(&ctx, &pr(11, "opened-with-files", HEAD, Some(12))).await;
     assert!(parts().await.unwrap().is_empty());
 }
+
+fn candidates(p: &Player) -> Vec<Message> {
+    let all = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    all.filter(|m| m.body["action"] == "candidate").collect()
+}
+
+// hgl-ai#3382. The land step is kept for the whole visit, so only a new
+// candidate can tell the forge adaptor of the higher tier.
+#[tokio::test]
+async fn a_risk_high_after_the_landing_ask_publishes_the_candidate_at_tier_three() {
+    let (p, ctx, _a) = joined().await;
+    let asked = |p: &Player| {
+        let all = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        all.filter(|m| m.body["action"] == "land").count()
+    };
+    assert_eq!(asked(&p), 1);
+    let mut raised = pr(7, "labelled", HEAD, None);
+    raised.body["names"] = json!(["risk-high"]);
+    play(&ctx, &raised).await;
+    play(&ctx, &raised).await;
+    let told = candidates(&p);
+    assert_eq!(told.len(), 2);
+    for (m, tier) in told.iter().zip([2, 3]) {
+        assert_eq!(
+            (&m.body["state"], &m.body["tier"]),
+            (&json!("applied"), &json!(tier))
+        );
+        let about = m.env.about.as_ref().unwrap();
+        assert_eq!((about.pr, about.head.as_deref()), (Some(40), Some(HEAD)));
+    }
+    assert_eq!(told[1].body["supersedes"], told[0].env.id);
+}
+
+// The label that the adaptor sets comes back as an event. It decides nothing new.
+#[tokio::test]
+async fn the_adaptors_own_label_publishes_no_second_candidate() {
+    let (p, ctx, _a) = joined().await;
+    let mut labelled = pr(7, "labelled", HEAD, None);
+    labelled.body["names"] = json!(["tier-2"]);
+    play(&ctx, &labelled).await;
+    assert_eq!(candidates(&p).len(), 1);
+}
+
+#[tokio::test]
+async fn a_candidate_that_was_published_without_a_tier_is_published_with_it() {
+    let (p, _, ctx, _a) = answered().await;
+    // As the coordinator wrote it before #3382.
+    let old = hgl_ai_kit::Draft::new(
+        "evt.coordinator.decision",
+        json!({"trigger":6,"rule":"ready-review","action":"candidate","state":"not-acted",
+            "to":null,"candidates":[],"reason":"Ready at 4 and verified PR, tier 2"}),
+    );
+    ctx.hub.publish(old.v(2).id("inputs-6")).await.unwrap();
+    for m in [
+        ready(4, HEAD, None),
+        pr(5, "opened-with-files", HEAD, Some(12)),
+        pr(6, "read", HEAD, None),
+    ] {
+        play(&ctx, &m).await;
+    }
+    let told = candidates(&p);
+    assert_eq!(told.len(), 2);
+    assert_eq!(told[1].body["tier"], 2);
+}

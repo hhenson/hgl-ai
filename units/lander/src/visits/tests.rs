@@ -1,5 +1,5 @@
 use super::*;
-use hgl_ai_kit::{About, Draft, hub::memory::MemoryHub};
+use hgl_ai_kit::{About, Draft, Place, hub::memory::MemoryHub};
 
 async fn event(hub: &MemoryHub, pr: u64, kind: &str) -> Result<Message> {
     let forge = hub.connect("forge");
@@ -88,4 +88,41 @@ async fn an_open_pull_request_is_known_by_the_last_event_of_its_head() -> Result
     );
     assert!(of("other").is_empty());
     Ok(())
+}
+
+#[test]
+fn a_head_came_back_only_by_a_newer_push_after_it_was_left() {
+    let told = |seq, head: &str, push: Option<u64>| {
+        let kind = push.map_or("pull-request-read", |_| "pull-request-synchronized");
+        let mut body = json!({"kind":kind});
+        if let Some(n) = push {
+            body["push"] = json!(n);
+        }
+        let v = json!({"env":{"id":format!("e-{seq}"),"kind":PULLS,"v":1,
+            "time":"20261222T090000Z","sender":"forge",
+            "about":{"repo":"demo","pr":34,"head":head.repeat(40)}},"body":body});
+        Message::decode(v.to_string().as_bytes(), Place::new("EVT", seq)).unwrap()
+    };
+    let head = "a".repeat(40);
+    for (facts, want) in [
+        (vec![], false),
+        // Its first push is told only after the drop.
+        (vec![told(6, "a", Some(1))], false),
+        (vec![told(6, "b", Some(2))], false),
+        (vec![told(6, "b", Some(2)), told(7, "a", Some(3))], true),
+        // It was left before the drop, which is of the later visit.
+        (vec![told(4, "b", Some(2)), told(5, "a", Some(3))], false),
+        (vec![told(4, "b", Some(2)), told(6, "a", Some(3))], false),
+        // A read shows no push, and a copy of an old one is no return.
+        (vec![told(6, "b", Some(2)), told(7, "a", None)], false),
+        (vec![told(6, "b", Some(2)), told(7, "a", Some(1))], false),
+        (vec![told(6, "b", None), told(7, "a", Some(2))], true),
+    ] {
+        let mut all = vec![told(2, "a", Some(1))];
+        all.extend(facts);
+        let change = ("demo", 34, &*head);
+        assert_eq!(came_back(all.iter(), change, 5), want, "{all:?}");
+        assert!(!came_back(all.iter(), ("demo", 35, &head), 5));
+        assert!(!came_back(all.iter(), ("other", 34, &head), 5));
+    }
 }

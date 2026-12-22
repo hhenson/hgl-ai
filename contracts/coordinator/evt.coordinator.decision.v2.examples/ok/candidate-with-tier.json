@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "inputs-88001-tier-2",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261218T170000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2385,
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "trigger": 88001,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "ready-review",
+    "action": "candidate",
+    "reason": "Ready at 88001 and verified PR, tier 2",
+    "tier": 2
+  }
+}

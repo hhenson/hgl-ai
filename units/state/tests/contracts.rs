@@ -1,55 +1,39 @@
 use hgl_ai_kit::testing::contract;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
 
-fn roots() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    root.read_dir()
+#[path = "support/inputs.rs"]
+mod inputs;
+#[path = "support/staged.rs"]
+mod staged;
+use staged::Staged;
+
+fn roots(staged: &Staged) -> Vec<PathBuf> {
+    staged
+        .contracts()
+        .read_dir()
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.is_dir())
         .collect()
 }
+
 // The kit plays every example on one hub. Independent turn examples reuse
 // NOTE places for unrelated tasks. Stage the contracts with one
 // original turn at a time so each gets its own stream and binding history.
-fn copy_except(src: &Path, dst: &Path, except: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    if src == except {
-        return;
-    }
-    for entry in fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let target = dst.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_except(&entry.path(), &target, except);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 #[tokio::test]
 async fn service() {
-    use hgl_ai_kit::testing::hub_process::OwnedDir;
-    let dir = OwnedDir::new("state-contracts").unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    let turns = "bridge/evt.bridge.turn.v2.examples/ok";
-    let originals = source.join(turns);
-    copy_except(&source, dir.path(), &originals);
-    let roots = [dir.path().to_owned()];
-    let examples = dir.path().join(turns);
+    let turns = "bridge/evt.bridge.turn.v2.examples/ok/";
+    let staged = Staged::new(|name| !name.starts_with(turns));
+    let roots = [staged.contracts()];
+    fs::create_dir_all(roots[0].join(turns)).unwrap();
     let mut count = 0;
-    for entry in fs::read_dir(originals).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().extension().is_none_or(|ext| ext != "json") {
-            continue;
-        }
-        let target = examples.join(entry.file_name());
-        fs::copy(entry.path(), &target).unwrap();
-        contract::service(&roots, Path::new("unit.toml"), hgl_ai_state::start)
+    for (name, text) in inputs::CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.starts_with(turns) && name.ends_with(".json"))
+    {
+        let target = roots[0].join(name);
+        fs::write(&target, text).unwrap();
+        contract::service(&roots, &staged.unit(), hgl_ai_state::start)
             .await
             .assert_clean();
         fs::remove_file(target).unwrap();
@@ -60,7 +44,8 @@ async fn service() {
 
 #[tokio::test]
 async fn retention() {
-    contract::documents(&roots(), Path::new("unit.toml"), |hub, name| async move {
+    let staged = Staged::new(|_| true);
+    contract::documents(&roots(&staged), &staged.unit(), |hub, name| async move {
         hgl_ai_state::command::rules(hub.as_ref(), &name)
             .await
             .map(|_| ())
@@ -68,6 +53,31 @@ async fn retention() {
     })
     .await
     .assert_clean();
+}
+
+// The tester runs the pack's programs by these lines, on stable Rust.
+#[test]
+fn release_tests_run_every_packed_program_with_stable_options() {
+    let lines = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("run = "))
+            .map(|run| run.trim_matches('"').to_owned())
+            .collect()
+    };
+    assert_eq!(
+        lines(include_str!("../tests.toml")),
+        [
+            "tests/hgl_ai_state",
+            "tests/unit",
+            "tests/contracts",
+            "tests/integration"
+        ]
+    );
+    // The integration tier starts the program that the same step built.
+    let compile = lines(include_str!("../recipe.toml")).pop().unwrap();
+    for option in ["--bins", "--tests", "--features integration"] {
+        assert!(compile.contains(option), "{compile}: no {option}");
+    }
 }
 
 // Run the actual fold for each valid event, including combinations of
@@ -79,8 +89,9 @@ async fn projections_satisfy_their_own_schemas() {
     };
     use hgl_ai_state::Projector;
     use serde_json::{Value, json};
-    use std::{fs, sync::Arc};
-    let roots = roots();
+    use std::sync::Arc;
+    let staged = Staged::new(|_| true);
+    let roots = roots(&staged);
     let mut schemas = Schemas::new(&roots);
     let mut events = Vec::new();
     let manifest = include_str!("../unit.toml");
@@ -162,8 +173,9 @@ async fn projections_satisfy_their_own_schemas() {
             } else {
                 1
             };
-            let path = Path::new("../../contracts/state")
-                .join(format!("doc.state.{kind}.v{major}.schema.json"));
+            let path = staged
+                .contracts()
+                .join(format!("state/doc.state.{kind}.v{major}.schema.json"));
             let doc = c.hub.doc_get(&name).await.unwrap().unwrap();
             let errors = schemas.validate(&path, &doc.value);
             assert!(

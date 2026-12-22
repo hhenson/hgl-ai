@@ -1,30 +1,37 @@
 //! Hub document storage helpers for `doc.usage.account.*`, `doc.usage.label.*` and
 //! `doc.usage.forgotten.*`, adapted from v2 `crates/bus/src/usage.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
-use hgl_ai_kit::{
-    Doc, Hub, HubError, Revision,
-    clock::{parse_stamp, utc_stamp},
-};
+use hgl_ai_kit::{Doc, Hub, HubError, Revision, clock::utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::record::{
-    UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name, label_doc_name,
+    Runtime, UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name,
+    label_doc_name, usage_doc_name,
 };
 
 const ACCOUNT_PREFIX: &str = "doc.usage.account.";
 const LABEL_PREFIX: &str = "doc.usage.label.";
 const FORGOTTEN_PREFIX: &str = "doc.usage.forgotten.";
+pub(crate) const REWRITE_PREFIX: &str = "doc.usage.rewrite.";
 
 /// Private tombstone marking forgotten keys for an account because `Hub` has no delete.
 /// A key stays forgotten while its `doc.usage.account.<key>` `place` is `<=` the stored
 /// place; a newer `evt.bridge.account` reading restores visibility automatically.
+///
+/// So does an operator's `rewrite` that the `forget` did not know of (hgl-ai#2985): it
+/// keeps the record's place until its own event arrives, and the record names it in
+/// `operator`. The write of the record is then the only one that a crash can lose.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forgotten {
     pub keys: BTreeMap<String, u64>,
+    /// The `rewrite` requests forgotten with those keys: held in a record, or journalled
+    /// and not finished.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub requests: BTreeSet<String>,
 }
 
 /// Update `name` with compare-and-set retries until `transform` returns `Ok(None)`.
@@ -136,6 +143,40 @@ pub async fn write_label(hub: &dyn Hub, account: &str, label: Option<&str>) -> R
     Ok(())
 }
 
+/// Give `rec`'s document the label in force, where a `usage label` that ran before the
+/// document was there could not (hgl-ai#2987). The label is read after the document: one
+/// set later finds the document and updates it, and then this write conflicts or came first.
+pub async fn refresh_label(hub: &dyn Hub, rec: &UsageRecord) -> Result<()> {
+    let name = rec.doc_name();
+    loop {
+        let Some((mut held, revision)) = load_record(hub, &name).await? else {
+            return Ok(());
+        };
+        let label = read_label(hub, &rec.account).await?;
+        if held.label == label {
+            return Ok(());
+        }
+        held.label = label;
+        match hub
+            .doc_update(&name, serde_json::to_value(&held)?, revision)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The runtimes that have a `doc.usage.account.<runtime>.<account>`, forgotten or not.
+pub(crate) async fn runtimes_of(hub: &dyn Hub, account: &str) -> Result<Vec<Runtime>> {
+    let keys = hub.doc_keys(ACCOUNT_PREFIX).await?;
+    Ok(Runtime::ALL
+        .into_iter()
+        .filter(|runtime| keys.contains(&usage_doc_name(*runtime, account)))
+        .collect())
+}
+
 /// All forgotten-key markers, keyed by account fingerprint.
 pub async fn read_forgotten(hub: &dyn Hub) -> Result<BTreeMap<String, Forgotten>> {
     let mut out = BTreeMap::new();
@@ -170,6 +211,32 @@ pub fn is_record_forgotten(record: &UsageRecord, forgotten: &Forgotten) -> bool 
         .keys
         .get(&record.key())
         .is_some_and(|&place| record.place <= place)
+        && held_requests(record).all(|request| forgotten.requests.contains(request))
+}
+
+/// The `rewrite` requests whose figures `record` holds.
+fn held_requests(record: &UsageRecord) -> impl Iterator<Item = &String> {
+    record
+        .operator
+        .iter()
+        .flat_map(|op| op.windows.iter().map(|w| &w.request))
+}
+
+/// The requests of the unfinished `rewrite` journals, by the document that each writes.
+async fn pending_rewrites(hub: &dyn Hub) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut out = BTreeMap::<_, BTreeSet<_>>::new();
+    for key in hub.doc_keys(REWRITE_PREFIX).await? {
+        if let Some(doc) = hub.doc_get(&key).await?
+            && doc.value["state"] == "pending"
+            && let Some(target) = doc.value["target"].as_str()
+            && let Some(request) = doc.value["request_id"].as_str()
+        {
+            out.entry(target.to_owned())
+                .or_default()
+                .insert(request.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 pub fn is_forgotten(record: &UsageRecord, forgotten: &BTreeMap<String, Forgotten>) -> bool {
@@ -178,7 +245,8 @@ pub fn is_forgotten(record: &UsageRecord, forgotten: &BTreeMap<String, Forgotten
         .is_some_and(|f| is_record_forgotten(record, f))
 }
 
-/// Mark every live `doc.usage.account.*.<account>` record forgotten at its current place.
+/// Mark every live `doc.usage.account.*.<account>` record forgotten at its current place,
+/// with the rewrites made on it so far, also one that a stopped service has yet to finish.
 /// Labels stay in `doc.usage.label.<account>`. Returns the forgotten `<runtime>.<account>` keys.
 pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>> {
     check_account(account)?;
@@ -187,8 +255,10 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
         .await?
         .and_then(|d| serde_json::from_value::<Forgotten>(d.value).ok())
         .unwrap_or_default();
+    let pending = pending_rewrites(hub).await?;
     let suffix = format!(".{account}");
     let mut to_forget = BTreeMap::new();
+    let mut requests = BTreeSet::new();
     for name in hub.doc_keys(ACCOUNT_PREFIX).await? {
         if !name.ends_with(&suffix) {
             continue;
@@ -202,15 +272,13 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
         if record.account != account {
             continue;
         }
-        let key = record.key();
-        if existing
-            .keys
-            .get(&key)
-            .is_some_and(|&place| record.place <= place)
-        {
+        let unfinished = pending.get(&name).cloned().unwrap_or_default();
+        if is_record_forgotten(&record, &existing) && unfinished.is_subset(&existing.requests) {
             continue;
         }
-        to_forget.insert(key, record.place);
+        requests.extend(held_requests(&record).cloned());
+        requests.extend(unfinished);
+        to_forget.insert(record.key(), record.place);
     }
     if to_forget.is_empty() {
         return Ok(Vec::new());
@@ -227,6 +295,7 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
                 .and_modify(|p| *p = (*p).max(*place))
                 .or_insert(*place);
         }
+        marker.requests.extend(requests.iter().cloned());
         Ok(Some(json!(marker)))
     })
     .await?;
@@ -291,43 +360,6 @@ pub async fn read_records(hub: &dyn Hub) -> Result<Vec<UsageRecord>> {
     Ok(records)
 }
 
-/// Whether `other` was reported before `rec` on the same login: an earlier `observed_at`,
-/// or the same second with a lower stream `place`. Adapted from v2 `crates/bus/src/usage.rs`.
-fn reported_before(old: &UsageRecord, rec: &UsageRecord, own_place: Option<u64>) -> bool {
-    match (parse_stamp(&old.observed_at), parse_stamp(&rec.observed_at)) {
-        (Some(old_at), Some(new_at)) if old_at == new_at => {
-            own_place.is_some_and(|own| old.place < own)
-        }
-        (Some(old_at), Some(new_at)) => old_at < new_at,
-        _ => false,
-    }
-}
-
-/// Ordering rank for a same-login record observed after `rec`: `(observed_at, unmarked, place)`.
-/// Adapted from v2 `crates/bus/src/usage.rs` (hgl-ai#1923).
-fn reported_after(
-    other: &UsageRecord,
-    rec: &UsageRecord,
-    own_place: Option<u64>,
-) -> Option<(hgl_ai_kit::Time, bool, u64)> {
-    let (Some(other_at), Some(rec_at)) = (
-        parse_stamp(&other.observed_at),
-        parse_stamp(&rec.observed_at),
-    ) else {
-        return None;
-    };
-    if other_at > rec_at {
-        Some((other_at, other.replaced_by.is_none(), other.place))
-    } else if other_at == rec_at
-        && other.replaced_by.is_none()
-        && own_place.is_some_and(|own| other.place > own)
-    {
-        Some((other_at, true, other.place))
-    } else {
-        None
-    }
-}
-
 fn same_login(a: &UsageRecord, b: &UsageRecord) -> bool {
     a.host == b.host
         && a.runtime == b.runtime
@@ -337,113 +369,124 @@ fn same_login(a: &UsageRecord, b: &UsageRecord) -> bool {
         && a.login == b.login
 }
 
+/// The other accounts that `rec`'s login has reported, without the forgotten ones.
+async fn login_siblings(
+    hub: &dyn Hub,
+    rec: &UsageRecord,
+    forgotten: &BTreeMap<String, Forgotten>,
+) -> Result<Vec<UsageRecord>> {
+    let own = rec.doc_name();
+    let mut out = Vec::new();
+    for name in hub
+        .doc_keys(&format!("{ACCOUNT_PREFIX}{}.", rec.runtime))
+        .await?
+    {
+        if name != own
+            && let Some(other) = load_winning_record(hub, &name).await?
+            && same_login(&other, rec)
+            && !is_forgotten(&other, forgotten)
+        {
+            out.push(other);
+        }
+    }
+    Ok(out)
+}
+
+/// The account that the login reported after `rec`, if any. A marked one is left out: the
+/// login has left it, and its place may be that of a rewrite and not of a report.
+fn reported_after<'a>(rec: &UsageRecord, siblings: &'a [UsageRecord]) -> Option<&'a UsageRecord> {
+    siblings
+        .iter()
+        .filter(|other| other.place > rec.place && other.replaced_by.is_none())
+        .max_by_key(|other| other.place)
+}
+
+/// What an operator's `rewrite` starts from: `record` as held or, where it was forgotten,
+/// without the holds, exhaustion and forecast that were forgotten with it. Its windows and
+/// its reached limit stay (also one that a forgotten hold had set aside), so that the
+/// coordinator can judge the account and the rewrite can set the limit aside. `supersede` passes over a forgotten record, so an account that
+/// its login has left since then is marked here.
+pub async fn rewrite_base(hub: &dyn Hub, record: &UsageRecord) -> Result<UsageRecord> {
+    let mut base = record.clone();
+    let forgotten = read_forgotten(hub).await?;
+    if is_forgotten(record, &forgotten) {
+        if let Some(limit) = base
+            .operator
+            .take()
+            .and_then(|mut op| op.limit_reached.pop())
+        {
+            base.limit_reached.get_or_insert(limit.limit);
+        }
+        base.exhaustion.clear();
+        base.forecast.clear();
+        if base.replaced_by.is_none() {
+            let siblings = login_siblings(hub, record, &forgotten).await?;
+            base.replaced_by = reported_after(record, &siblings).map(|r| r.account.clone());
+        }
+    }
+    Ok(base)
+}
+
 /// Mark other accounts of the same `(host, runtime, user, login)` (profile-less) as replaced
-/// by `rec`, or mark `rec` itself replaced if a newer login is already held. Returns the
-/// `<runtime>.<account>` keys marked. Adapted from v2 `Bus::usage_supersede`.
+/// by `rec`, or mark `rec` itself replaced if the login reported another account later.
+/// "Later" is the stream place, never the sender's `observed_at` (hgl-ai#2984): an account
+/// that the login returns to can carry an older observation than the one it left. Returns
+/// the `<runtime>.<account>` keys marked. Adapted from v2 `Bus::usage_supersede`.
 pub async fn supersede(hub: &dyn Hub, rec: &UsageRecord) -> Result<Vec<String>> {
     rec.validate()?;
-    let mut marked = Vec::new();
     if rec.profile.is_some() {
-        return Ok(marked);
+        return Ok(Vec::new());
     }
     let forgotten = read_forgotten(hub).await?;
     let own = rec.doc_name();
-    let own_place = load_record(hub, &own).await?.and_then(|(held, _)| {
-        (held.host == rec.host
-            && held.profile.is_none()
-            && held.user == rec.user
-            && held.login == rec.login
-            && held.observed_at == rec.observed_at
-            && held.replaced_by.is_none()
-            && !is_forgotten(&held, &forgotten))
-        .then_some(held.place)
-    });
-
-    let prefix = format!("{ACCOUNT_PREFIX}{}.", rec.runtime);
-    let mut earlier = Vec::new();
-    let mut newest: Option<(hgl_ai_kit::Time, bool, u64, String)> = None;
-    for name in hub.doc_keys(&prefix).await? {
-        if name == own {
-            continue;
-        }
-        let Some(other) = load_winning_record(hub, &name).await? else {
-            continue;
-        };
-        if is_forgotten(&other, &forgotten)
-            || !same_login(&other, rec)
-            || other.account == rec.account
-        {
-            continue;
-        }
-        if let Some(rank) = reported_after(&other, rec, own_place) {
-            if newest
-                .as_ref()
-                .is_none_or(|best| rank > (best.0, best.1, best.2))
-            {
-                newest = Some((rank.0, rank.1, rank.2, other.account));
-            }
-        } else if other.replaced_by.as_deref() != Some(rec.account.as_str())
-            && reported_before(&other, rec, own_place)
-        {
-            earlier.push(name);
-        }
+    // Only a record that is still held, and not yet left by its login, marks or is marked.
+    let is_held = |held: &UsageRecord| {
+        same_login(held, rec) && held.place == rec.place && held.replaced_by.is_none()
+    };
+    if !load_record(hub, &own)
+        .await?
+        .is_some_and(|(held, _)| is_held(&held) && !is_forgotten(&held, &forgotten))
+    {
+        return Ok(Vec::new());
     }
 
-    if let Some((_, _, _, replacer)) = newest {
-        if own_place.is_some() {
-            let updated = update_cas(hub, &own, |doc| {
-                let Some(doc) = doc else {
-                    return Ok(None);
-                };
-                let Ok(mut held) = serde_json::from_value::<UsageRecord>(doc.value.clone()) else {
-                    return Ok(None);
-                };
-                if held.validate().is_err()
-                    || held.doc_name() != own
-                    || held.host != rec.host
-                    || held.profile.is_some()
-                    || held.user != rec.user
-                    || held.login != rec.login
-                    || held.observed_at != rec.observed_at
-                    || held.replaced_by.is_some()
-                {
-                    return Ok(None);
-                }
-                held.replaced_by = Some(replacer.clone());
-                Ok(Some(serde_json::to_value(&held)?))
-            })
-            .await?;
-            if updated.is_some() {
-                marked.push(rec.key());
-            }
-        }
-        return Ok(marked);
-    }
-
-    for name in earlier {
+    let is_earlier = |other: &UsageRecord| {
+        same_login(other, rec)
+            && other.place < rec.place
+            && other.replaced_by.as_deref() != Some(rec.account.as_str())
+    };
+    let siblings = login_siblings(hub, rec, &forgotten).await?;
+    let (targets, replacer) = match reported_after(rec, &siblings) {
+        Some(later) => (vec![rec], later.account.clone()),
+        None => (
+            siblings.iter().filter(|other| is_earlier(other)).collect(),
+            rec.account.clone(),
+        ),
+    };
+    let mut marked = Vec::new();
+    for target in targets {
+        let name = target.doc_name();
         let updated = update_cas(hub, &name, |doc| {
             let Some(doc) = doc else {
                 return Ok(None);
             };
-            let Ok(mut old) = serde_json::from_value::<UsageRecord>(doc.value.clone()) else {
+            let Ok(mut held) = serde_json::from_value::<UsageRecord>(doc.value.clone()) else {
                 return Ok(None);
             };
-            if old.validate().is_err()
-                || old.doc_name() != name
-                || !same_login(&old, rec)
-                || old.account == rec.account
-                || old.replaced_by.as_deref() == Some(rec.account.as_str())
-                || !reported_before(&old, rec, own_place)
-            {
+            let still = if name == own {
+                is_held(&held)
+            } else {
+                is_earlier(&held)
+            };
+            if held.validate().is_err() || held.doc_name() != name || !still {
                 return Ok(None);
             }
-            old.replaced_by = Some(rec.account.clone());
-            Ok(Some(serde_json::to_value(&old)?))
+            held.replaced_by = Some(replacer.clone());
+            Ok(Some(serde_json::to_value(&held)?))
         })
         .await?;
         if updated.is_some() {
-            let key = name.strip_prefix(ACCOUNT_PREFIX).unwrap_or(&name);
-            marked.push(key.to_owned());
+            marked.push(target.key());
         }
     }
     Ok(marked)

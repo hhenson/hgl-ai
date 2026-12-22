@@ -221,6 +221,45 @@ impl Worker {
         Ok(d)
     }
 
+    /// Take the queued record of build `id`. `None`: it is not this worker's to start. An
+    /// error of the hub says nothing of an accepted build, which waits for the next try.
+    pub(super) async fn take_queued(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<Doc>> {
+        loop {
+            let error = match self.claim_queued(h, id).await {
+                Err(error) if error.is::<HubError>() => error,
+                taken => return taken,
+            };
+            tracing::warn!(%id, %error, "cannot take a queued build yet");
+            let clock = h.clock();
+            tokio::select! {
+                () = cancelled(cancel) => bail!("ended"),
+                () = cancelled(&self.shutdown) => return Ok(None),
+                () = self.lane.cfg.waits.pause(clock.as_ref(), |w| w.owner_retry) => {}
+            }
+        }
+    }
+
+    async fn claim_queued(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+        if !self.leads(h).await? {
+            return Ok(None);
+        }
+        let queued =
+            |d: &Doc| d.value["host"] == self.lane.cfg.host && d.value["status"] == "queued";
+        let d = get(h, id).await?;
+        if !queued(&d) {
+            return Ok(None);
+        }
+        // Only the job itself takes its record. Another write to it here would make the
+        // job's next one fail.
+        let d = self.claim_record(h, d).await?;
+        Ok(queued(&d).then_some(d))
+    }
+
     /// Start the queued builds that an earlier owner still accepted after this one had
     /// looked at the queue.
     pub(super) async fn adopt(&self, h: &Bus) -> Result<()> {
@@ -370,6 +409,7 @@ impl Worker {
     }
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
         self.check_identity(h.as_ref())?;
+        *self.own.lock().unwrap() = Some(h.clone());
         let owner = owner_doc(&self.lane.cfg.host);
         let (epoch, generation) = claim(h.as_ref(), &owner).await?;
         self.generation

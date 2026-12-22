@@ -56,6 +56,13 @@ pub(super) fn closes_moved(doc: &mut Value, name: (&str, u64), issue: Value) {
     references.last_mut().unwrap()["named"] = id;
 }
 
+/// The task has moved and is this issue now.
+pub(super) fn moves_task(doc: &mut Value, issue: Value) {
+    let id = json!({"full_repo":issue["full_repo"],"number":issue["number"]});
+    doc["read"]["task"]["to"] = id;
+    doc["read"]["subjects"][1] = issue;
+}
+
 /// Make this issue one that the pull request closes.
 pub(super) fn closes(doc: &mut Value, issue: Value) {
     let id = json!({"full_repo":issue["full_repo"],"number":issue["number"]});

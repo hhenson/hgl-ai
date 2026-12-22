@@ -128,6 +128,15 @@ the command line.
    retain the bootstrap Git directory before system tools. Private vendor
    programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
 
+   Stage replaces nothing that it staged before, unless the program's table
+   says `replace = true`. Then the program and its settings become the ones in
+   the table, which has to be complete. Stop a service before its program is
+   replaced (`systemctl --user stop hgl-v3-<component>.service`): stage refuses
+   while it is not seen stopped. Settings alone may change while it runs, and
+   those that it reads only at its start need a restart. The word may stay in
+   the table. The contracts tree, the landing policy (#3260), the skills and
+   `[tree]` cannot be replaced this way.
+
    No application is enabled. Retry interruptions with the same inputs.
    Stage and doctor check the host generation, file digests and Linux
    application definitions after setup. Keep the original bootstrap stub
@@ -146,7 +155,13 @@ the command line.
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
    (#2684).
-6. For an existing further user, `install root BRIDGE USER` **prints** the
+6. The first hosts need no further user: every login there runs under the
+   bridge's own. A login of another user is reported and takes no turn yet
+   (#2684), so give no worker or control seat to one. It would be needed for a
+   second account of a runtime whose CLI keeps one login per user: AGY, and
+   Claude on macOS.
+
+   For an existing further user, `install root BRIDGE USER` **prints** the
    owner script. Both dedicated logins must already belong to
    `hgl-v3-places`. Review the script and run it as root with the same
    reviewed installer binary as its only argument. It verifies the digest,
@@ -195,7 +210,8 @@ For each component, one at a time:
    file is masked, linked or enabled for this run of the host only.
 2. Check the conditions below. Stage the program from its reviewed build. The
    first stage writes the settings that the later ones extend.
-3. Run `doctor` again. The component's row now has its start command,
+3. Run `doctor` again. No row may fail that did not before. The component's
+   row now has its start command,
    `systemctl --user enable --now hgl-v3-<component>.service`. Start it.
 4. Run `doctor` once more. The service row says `running` and the health rows
    are ok.
@@ -208,7 +224,10 @@ unverified and does not ask it: check it there.
 | Component | Before its first start on a live hub | `includes` |
 | --- | --- | --- |
 | tester | #3193 has landed and the build holds it. To start one earlier, ask the architect first. | `hgl-ai#3193` |
-| lander | The build saves when `EVT` was made in `doc.lander.evidence`, and compares it at each start and before each judgement: #2410 comment 122886, item 1. Verify the lander change that does this. Neither the service (#3251) nor the kit's read of that time (#3270) does it, alone or together. | `hgl-ai#2410/evt-made` |
+| lander | #3299 has landed and the build holds it: it saves when `EVT` was made in `doc.lander.evidence`, and compares it at each start and before each judgement (#2410 comment 122886, item 1). | `hgl-ai#2410/evt-made` |
+| builder, tester, deploy | The contract tree of the build is in `.local/share/hgl-v3/contracts`, directories 0700 and files 0600. | |
+| coordinator | The first rules are set, see "First rules". Until then its `pool` row fails. | |
+| forge | The forge answers at `api_base`. | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -234,6 +253,217 @@ hand. A lander that ran before and is stopped has a `lander restart` row
 instead: only it can say whether its saved evidence is complete. In both cases
 `lander evidence` must be ok before the next landing, with no place missing.
 
+**The operator's commands.** Stage writes `.local/share/hgl-v3/operator.toml`,
+which names the hub and the operator's key by path and holds no secret. As the
+service login:
+
+```sh
+v3=$HOME/.local/share/hgl-v3
+HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set KEY JSON --reason TEXT
+```
+
+It serves `rules`, `hold`, `status`, `usage`, `build` and `test`. The lander's
+commands need its own program with the same file:
+`.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
+
+**The first task.** The adaptor opens a pull request only for a task with a
+`[[forge.ready]]` row (units/forge), and reads the rows at its start. Stage the
+forge again with the row and `replace = true`, then restart it. If its token was
+made without rows, it cannot write: see "Rights" below.
+
+`sh real.sh` starts the real programs of this checkout from a stage on a hub of
+their own, with doctor, the operator's commands, the first rules below and a later
+row. It joins units, so no suite runs it. Run it before a first start from a new
+release set.
+
+## First rules
+
+The rules take an account only once the bridge has reported its login as
+signed in. So start rules, state, usage and the bridge, sign the logins in
+(step 5), and set the rules before the coordinator starts.
+
+The first landing uses Claude alone: the implementor on one login, the reviewer
+on another. Host, user, names, models and figures here are examples:
+
+```json
+{
+  "models": {
+    "model-a": { "family": "claude" },
+    "model-b": { "family": "claude" }
+  },
+  "accounts": {
+    "claude-a": { "host": "host-a", "user": "hgl-v3", "runtime": "claude", "workers": 1 },
+    "claude-b": { "host": "host-a", "user": "hgl-v3", "runtime": "claude", "workers": 1 }
+  },
+  "usage_dispatch": {
+    "guards": {
+      "claude-a": {
+        "runtime": "claude",
+        "profile": "claude-a",
+        "model": "model-a",
+        "account": "7a3c9e1b2d44",
+        "max_age_s": 1800,
+        "limits": [{ "scope": "all", "window": "week", "stop_at_pct": 90 }]
+      },
+      "claude-b": {
+        "runtime": "claude",
+        "profile": "claude-b",
+        "model": "model-b",
+        "account": "5e1f0c2a9b77",
+        "max_age_s": 1800,
+        "limits": [{ "scope": "all", "window": "week", "stop_at_pct": 90 }]
+      }
+    },
+    "reservations": []
+  },
+  "review": {
+    "rule": [
+      {
+        "id": "first-landing",
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "reviewer": { "model": ["model-b"] },
+                "proof": ["bridge"],
+                "seat_not_in": ["contributors"],
+                "main": "any",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "mix": [
+    { "role": "impl", "class": "standard", "models": [{ "model": "model-a", "accounts": ["claude-a"] }] },
+    { "role": "review-final", "class": "standard", "models": [{ "model": "model-b", "accounts": ["claude-b"] }] }
+  ],
+  "tasks_in_hand": 1
+}
+```
+
+**These rules are not enough yet (#3470).** `review` has no `family_not_in`, so
+it accepts a reviewer of the writer's family. The coordinator and the lander
+still refuse one in code: the task is not started, and nothing lands. #3470 adds
+a setting to the stage that lets one count. Put it in the `review` stage here,
+and use builds of both that read it.
+
+Set the keys in the order of the file, since each is checked against those
+before it:
+
+```sh
+file=first-rules.json
+for key in $(jq -r 'keys_unsorted[]' $file); do
+  HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set "$key" \
+    "$(jq -c --arg key "$key" '.[$key]' $file)" --reason 'first rules' || break
+done
+```
+
+The mix needs a row for each class and role that the first task takes.
+
+**Every login has a guard.** Only a guard names the vendor account behind a
+login. Without one, a login that was signed in as another account is not
+noticed.
+
+- `profile` is the login's name. The guard's own key is free.
+- `account` is the fingerprint that `hgl-ai usage show` has under ACCOUNT once
+  the bridge has reported the login. Check first that it is the account you
+  want: the guard fixes what is there.
+- `limits` name only windows that `usage show` always lists for the login. One
+  that is missing stops the login. Claude lists `5h` only while a session
+  window runs, so name `week`. A full `5h` window stops the login anyway.
+  If it lists a week of the model's own, such as `fable`, name that too: only the
+  guard makes it count.
+- A guard's stops and age count for its `model` alone, so a login that runs two
+  models has two guards.
+- After a change of account the login takes no turn until its guard has the new
+  fingerprint.
+
+### Later: Codex and AGY
+
+Once their logins are signed in, add them the same way, from a second file.
+Its keys add to the maps and replace `review` and `mix`. From then on the
+reviewer is of another family:
+
+```json
+{
+  "models.model-c": { "family": "gpt" },
+  "models.model-d": { "family": "gemini" },
+  "accounts.codex-a": { "host": "host-a", "user": "hgl-v3", "runtime": "codex", "workers": 1 },
+  "accounts.agy-a": { "host": "host-a", "user": "hgl-v3", "runtime": "agy", "workers": 1 },
+  "usage_dispatch.guards.codex-a": {
+    "runtime": "codex",
+    "profile": "codex-a",
+    "model": "model-c",
+    "account": "0a1b2c3d4e5f",
+    "max_age_s": 1800,
+    "limits": [
+      { "scope": "all", "window": "5h", "stop_at_pct": 90 },
+      { "scope": "all", "window": "week", "stop_at_pct": 90 }
+    ]
+  },
+  "usage_dispatch.guards.agy-a": {
+    "runtime": "agy",
+    "profile": "agy-a",
+    "model": "model-d",
+    "account": "f5e4d3c2b1a0",
+    "max_age_s": 1800,
+    "limits": [
+      { "scope": "gemini", "window": "5h", "stop_at_pct": 90 },
+      { "scope": "gemini", "window": "week", "stop_at_pct": 90 }
+    ]
+  },
+  "review": {
+    "rule": [
+      {
+        "id": "other-family",
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "proof": ["bridge"],
+                "family_not_in": ["authors", "signers"],
+                "seat_not_in": ["contributors"],
+                "main": "any",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "mix": [
+    {
+      "role": "impl",
+      "class": "standard",
+      "models": [
+        { "model": "model-c", "accounts": ["codex-a"] },
+        { "model": "model-a", "accounts": ["claude-a"] }
+      ]
+    },
+    {
+      "role": "review-final",
+      "class": "standard",
+      "models": [
+        { "model": "model-d", "accounts": ["agy-a"] },
+        { "model": "model-b", "accounts": ["claude-b"] }
+      ]
+    }
+  ]
+}
+```
+
+AGY's scope is `gemini`, not `all`. An AGY login gets no worker without a
+guard: only the guard says that the scope holds the model. The coordinator's
+build needs #3466 for this. The first landing does not.
+
 ## Health
 
 `doctor [--json]` reports local checks and aggregates health for staged
@@ -257,6 +487,11 @@ unsupported. The bridge owns admission for each real binding (#2684).
 `install landing FILE`, run as root, is the owner's one step for v3's first
 landing (#2426, #3266). It works on a hub that already runs. All checks come
 first, and a refusal there has changed nothing.
+
+The hub stops for a snapshot, so the v3 services must be stopped and disabled
+before the first run, and before a run that changes the hub. It is one of the
+checks. The command starts those that its file names. Start the others again
+yourself.
 
 **First condition: v2's landings are stopped until the command has ended.** It
 cannot see v2's landing lease. Before the restart, and before the services start,
@@ -351,7 +586,8 @@ service = "forgejo.service"         # the default
   given. The lander's token may only write repositories. The adaptor's may only
   read, unless `[[forge.ready]]` has rows. To change a token's rights remove its
   file and run the command again. Remove the old token on the forge.
-- **Needed first.** `main` protected with named users, and any other credential that
+- **Needed first.** The v3 user can read `landing.path` and each program,
+  manifest and credential that the file names. `main` protected with named users, and any other credential that
   the settings name, such as the mirror's. What is missing is named.
 - **v2.** The list of users who may push `main` gets one more name. v2's own checks
   of that list expect its lander alone and report the difference, and its

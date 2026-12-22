@@ -258,3 +258,93 @@ async fn a_stream_made_again_is_refused_at_any_sequence() {
     assert!(err.contains("is not the one"), "{err}");
     reader.unchanged(&[again]).await.unwrap();
 }
+
+/// Every refusal in the output of a push, or in what the hooks wrote.
+fn stated(text: &str) -> Vec<Refusal> {
+    text.lines()
+        .filter_map(|l| l.split_once("hgl-refused "))
+        .map(|(_, line)| serde_json::from_str(line.trim()).unwrap())
+        .collect()
+}
+
+/// The early check tells the lander. The check under Git's locks tells the
+/// forge's log the same.
+#[tokio::test]
+async fn a_refusal_states_the_attempt_and_the_place_that_the_hub_passed() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "stated", false).await;
+    let attempt = |land: Option<Land>| Attempt {
+        v: 1,
+        receiver: r.receiver.clone(),
+        nonce: hgl_ai_kit::hub::new_id(),
+        land,
+    };
+    let refused = |mut push: Command| {
+        let out = push.output().unwrap();
+        assert!(!out.status.success());
+        r.assert_unmoved("refused");
+        let [said] = <[Refusal; 1]>::try_from(stated(&text(&out))).unwrap();
+        said
+    };
+    let want = |bound: &Bound, found: u64| Passed {
+        stream: bound.stream.clone(),
+        subject: bound.subject.clone(),
+        after: bound.after,
+        found,
+    };
+
+    // Stored after the lander's read, before the push.
+    let old = attempt(Some(r.land().await));
+    let events = |a: &Attempt| {
+        let hub = &a.land.as_ref().unwrap().evidence.as_ref().unwrap().hub;
+        let find = |b: &&Bound| b.subject == "evt.builder.>";
+        hub.iter().find(find).unwrap().clone()
+    };
+    event(&forge.hub, "bridge.host-a", "evt.bridge.seat").await;
+    event(&forge.hub, "builder", "evt.builder.built").await;
+    event(&forge.hub, "builder", "evt.builder.built").await;
+    let said = refused(r.landing(&r.mark_with(&r.mark, &old)));
+    assert_eq!(said.nonce.as_ref(), Some(&old.nonce));
+    let at = events(&old);
+    // The first one after the place, and not an event of another subject.
+    assert_eq!(said.hub, Some(want(&at, at.after + 2)));
+
+    // Stored after the early check: only the forge's log has it.
+    let late = attempt(Some(r.land().await));
+    r.arm("before");
+    let mut push = Repo::spawn(&mut r.landing(&r.mark_with(&r.mark, &late)));
+    r.reached("before", &mut push);
+    event(&forge.hub, "builder", "evt.builder.built").await;
+    r.open("before");
+    let out = push.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    r.assert_unmoved("late");
+    let [said] = <[Refusal; 1]>::try_from(stated(&r.refusals())).unwrap();
+    let at = events(&late);
+    assert_eq!(said.nonce.as_ref(), Some(&late.nonce));
+    assert_eq!(said.hub, Some(want(&at, at.after + 1)));
+
+    // Every other reason, with the nonce wherever it can be read.
+    let good = r.land().await;
+    let mut visit = attempt(Some(good.clone()));
+    visit.land.as_mut().unwrap().visit = "0".repeat(64);
+    let mut version = attempt(Some(good.clone()));
+    version.v = 2;
+    let mut bare = attempt(Some(good));
+    bare.land.as_mut().unwrap().evidence = None;
+    for (stated, why) in [
+        (visit, "since the attempt's visit"),
+        (version, "does not know the version"),
+        (bare, "no valid attempt"),
+    ] {
+        let said = refused(r.landing(&r.mark_with(&r.mark, &stated)));
+        assert_eq!((said.nonce, said.hub), (Some(stated.nonce), None), "{why}");
+        assert!(said.reason.contains(why), "{}", said.reason);
+    }
+    let mut fence = attempt(None);
+    fence.receiver = "0".repeat(32);
+    let said = refused(r.fence(&r.mark_with(&r.mark, &fence)));
+    assert_eq!(said.nonce, Some(fence.nonce));
+    let said = refused(r.landing(&r.commit("lander", &[&r.mark])));
+    assert_eq!((said.nonce, said.hub), (None, None));
+}

@@ -5,6 +5,7 @@
 use crate::{
     Env,
     job::{check_handoff, id, matches, turn_id},
+    prepared::{self, Answer, Bridge},
     redact::single_line,
 };
 use anyhow::{Result, ensure};
@@ -16,6 +17,7 @@ const LAYERS: [&str; 3] = ["core", "project", "role"];
 
 pub struct Closing {
     turn_id: String,
+    binding: u64,
     role: String,
     repo: String,
     issue: u64,
@@ -169,6 +171,7 @@ impl Closing {
         }
         Ok(Self {
             turn_id: v["turn_id"].as_str().unwrap().into(),
+            binding: b["number"].as_u64().unwrap(),
             role: role.into(),
             repo: repo.into(),
             issue,
@@ -224,6 +227,36 @@ impl Closing {
             "messages":self.distil(),
             "failure":{"turn_id":self.turn_id,"task":{"repo":self.repo,"issue":self.issue},"why":why,"ending":ending},
         })
+    }
+
+    /// [`Closing::failed`] before the bridge let the turn act: it sends nothing.
+    fn early(&self, why: &str, ending: Option<Value>, bridge: Option<&Bridge>) -> Value {
+        let mut result = self.failed(why, ending);
+        if bridge.is_some() {
+            result["messages"] = json!([]);
+        }
+        result
+    }
+
+    /// Wait for a step that no end cuts short, and keep the first end's reason.
+    async fn beside<T>(
+        &self,
+        step: impl Future<Output = T>,
+        replies: &mut crate::soft_limit::Replies,
+        ended: &mut Option<String>,
+    ) -> T {
+        tokio::pin!(step);
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut step => return done,
+                Some(line) = replies.recv() => {
+                    if let Some(reason) = self.ended(&line) {
+                        ended.get_or_insert(reason);
+                    }
+                }
+            }
+        }
     }
 
     /// A turn-level end for this turn (cmd.roles.turn.v2 `control.in`).
@@ -324,15 +357,18 @@ pub(crate) fn removal(key: &str, exit: Option<i32>, v: &Value) -> std::result::R
     }
 }
 
-pub async fn turn(env: &Env, c: &Closing, mut replies: crate::soft_limit::Replies) -> Value {
-    // A closing note cannot erase an unpaid round end: the bridge runs the
-    // owed round end alone first, and then this note again.
-    if c.unpaid {
-        return c.failed(
-            "an owed round end must be paid before the place is removed",
-            None,
-        );
-    }
+fn controller_ended(reason: &str) -> (String, Option<Value>) {
+    let ending = json!({"kind":"controller-ended","reason":reason});
+    (format!("controller ended: {reason}"), Some(ending))
+}
+
+pub async fn turn(
+    env: &Env,
+    c: &Closing,
+    mut replies: crate::soft_limit::Replies,
+    bridge: Option<Bridge>,
+) -> Value {
+    let bridge = bridge.as_ref();
     let key = c.key();
     // Fence this account's own turns on the task, as a turn does. A
     // deferred turn comes again, with the same drafts.
@@ -341,8 +377,52 @@ pub async fn turn(env: &Env, c: &Closing, mut replies: crate::soft_limit::Replie
         Err(e) if e.to_string() == "in-use" => {
             return json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
         }
-        Err(e) => return c.failed(&e.to_string(), None),
+        Err(e) => return c.early(&e.to_string(), None, bridge),
     };
+    let mut ended = None;
+    // First end a run that outlived its role: it could still write there.
+    let settle = async {
+        crate::run_lock::RunLock::new(env, &key)?.settle().await?;
+        anyhow::Ok(())
+    };
+    let settled = c.beside(settle, &mut replies, &mut ended).await;
+    if let Some(reason) = &ended {
+        let (why, ending) = controller_ended(reason);
+        return c.early(&why, ending, bridge);
+    }
+    match settled {
+        Ok(()) => {}
+        Err(e) if e.to_string() == "in-use" => {
+            return json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
+        }
+        Err(e) => return c.early(&e.to_string(), None, bridge),
+    }
+    let answer = match bridge {
+        Some(bridge) => {
+            let asked = prepared::request((&c.turn_id, c.binding), false, None, "none");
+            c.beside(bridge.ask(&asked), &mut replies, &mut ended).await
+        }
+        None => Answer::Accepted,
+    };
+    let denied = answer.denied();
+    if let Some(reason) = &ended {
+        let (why, ending) = controller_ended(reason);
+        return match denied {
+            Some(_) => c.early(&why, ending, bridge),
+            None => c.failed(&why, ending),
+        };
+    }
+    if let Some(why) = denied {
+        return json!({"outcome":"prep-failed","why":why,"place_removed":false,"messages":[]});
+    }
+    // A closing note cannot erase an unpaid round end: the bridge runs the
+    // owed round end alone first, and then this note again.
+    if c.unpaid {
+        return c.failed(
+            "an owed round end must be paid before the place is removed",
+            None,
+        );
+    }
     // Never `--salvage`: work not on the forge keeps the place (#2609).
     // The place is the task's whole place, by its unsuffixed key.
     let remove = crate::launch::remove(env, &key);
@@ -355,12 +435,15 @@ pub async fn turn(env: &Env, c: &Closing, mut replies: crate::soft_limit::Replie
                 // An applied end drops the command, which kills tree. Its
                 // removal is whole or none; a replay answers `gone`.
                 if let Some(reason) = c.ended(&line) {
-                    let ending = json!({"kind":"controller-ended","reason":reason});
-                    return c.failed(&format!("controller ended: {reason}"), Some(ending));
+                    let (why, ending) = controller_ended(&reason);
+                    return c.failed(&why, ending);
                 }
             }
         }
     };
+    if matches!(&answer, Err(e) if e.to_string() == "in-use") {
+        return json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
+    }
     match answer
         .map_err(|e| e.to_string())
         .and_then(|(exit, v)| removal(&key, exit, &v))

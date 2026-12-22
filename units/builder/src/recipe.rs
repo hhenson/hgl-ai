@@ -1290,6 +1290,15 @@ time = "40m"
             // Without a job budget the step limit bounds it.
             ("min_jobs=2\nmemory_per_job_mib=512\nmemcap_gb=1", true),
             ("min_jobs=3\nmemory_per_job_mib=512\nmemcap_gb=1", false),
+            // Both fit the budget; the second does not fit 32 bits (`step.v1`).
+            (
+                "min_jobs=4294967295\nmemory_per_job_mib=1\nmemcap_gb=4194304",
+                true,
+            ),
+            (
+                "min_jobs=4294967296\nmemory_per_job_mib=1\nmemcap_gb=4194304",
+                false,
+            ),
         ] {
             assert_eq!(parse(fields).is_ok(), ok, "{fields}");
         }

@@ -349,37 +349,17 @@ async fn dated_fixtures_route_the_judges_missing_stage_with_n_full() {
 }
 
 #[tokio::test]
-async fn empty_history_allows_the_first_request_but_a_checkout_cannot_prove_main() {
-    for any in [false, true] {
-        let (p, unit, ctx, m) = setup_with_main(19, true, false, None).await;
-        let answering = p.answer_requests(&unit).await;
-        play(&ctx, &m).await;
-        let first = &asks(&p)[0];
-        play(&ctx, &receipt(first, 41, NEON, "clean")).await;
-        assert_eq!(asks(&p).len(), 1);
-        assert!(
-            decisions(&p, "escalate")[0].body["reason"]
-                .as_str()
-                .unwrap()
-                .contains("current main unknown")
-        );
-        if any {
-            revise(&p, "rules", "doc.rules.rules", |r| {
-                for stage in r["review"]["rule"][0]["path"][0]["stage"]
-                    .as_array_mut()
-                    .unwrap()
-                {
-                    stage["main"] = json!("any");
-                }
-            })
-            .await;
-            play(&ctx, &changed(42)).await;
-        } else {
-            play(&ctx, &status(42, MAIN)).await;
-        }
-        assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);
-        assert!(answering.findings().is_empty());
-    }
+async fn empty_history_takes_a_change_through_both_reviews() {
+    let (p, unit, ctx, m) = setup_with_main(19, true, false, None).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    play(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);
+    play(&ctx, &receipt(&asks(&p)[1], 42, CARBON, "clean")).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert!(decisions(&p, "escalate").is_empty());
+    assert!(all(&p, "evt.lander.status").is_empty());
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
@@ -1107,6 +1087,9 @@ mod originals;
 
 #[path = "routing/writers.rs"]
 mod writers;
+
+#[path = "routing/writer_family.rs"]
+mod writer_family;
 
 #[path = "routing/tuning.rs"]
 mod tuning;

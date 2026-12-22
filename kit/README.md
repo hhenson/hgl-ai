@@ -47,6 +47,11 @@ NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>
 stream that was deleted and made again has another `created`, whatever its sequence. In a
 test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
 
+`Hub::doc_watch` gives the revisions of one bucket. Where the bucket is deleted and made
+again, or put back from an older copy, its revisions start again, so the watch ends with
+an error and never goes on in the new one: open another and read the document again. Only
+its consumer lost, a watch goes on after the last revision that it gave.
+
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
 Serialized places still contain only `stream` and `seq`. A bare place has no
