@@ -10,7 +10,7 @@
     "branch": {
       "type": "string",
       "minLength": 1,
-      "description": "The remote branch from TaskFile.branch (cmd.tree.make.v1) that roles verified at exactly env.about.head. Use the checked branch, never a local alias or worker input. A first Ready names about.repo, issue and head and omits pr until a pull request exists. Older events may omit branch. In first-issue-branch, changing only body.branch to the empty string is invalid. See cmd.roles.turn.v2 bad/empty-branch for that Ready draft."
+      "description": "The remote branch from TaskFile.branch (cmd.tree.make.v1) that roles verified at exactly env.about.head. Use the checked branch, never a local alias or worker input. A first Ready names about.repo, issue and head and omits pr until a pull request exists. Older events may omit branch. In first-issue-branch, changing only body.branch to the empty string is invalid. See ready-draft.v1 bad/empty-branch for that Ready draft."
     },
     "ready_authors": {
       "type": "object",

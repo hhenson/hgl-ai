@@ -987,12 +987,7 @@
                     "description": "The message's kind: a role event, a note, or a request that the role may send."
                   },
                   "body": {
-                    "properties": {
-                      "branch": {
-                        "$ref": "./evt.roles.ready.v1.schema.json#/properties/branch"
-                      }
-                    },
-                    "description": "The body, by that kind's contract."
+                    "description": "Check the body against the contract selected by kind before publishing. Only evt.roles.ready selects ready-draft.v1. In landed-distil, note.distil ignores an extra body.branch even when empty."
                   },
                   "about": {
                     "type": "object"
