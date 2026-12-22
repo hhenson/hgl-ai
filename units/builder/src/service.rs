@@ -228,6 +228,9 @@ pub struct Worker {
     /// The revision of the owner document that this worker wrote, 0 before it did. The
     /// pending records that it took have it as `owner`.
     generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The connection of `start`, for work that outlives a delivery. The kit fences the
+    /// hub that it gives a handler for `unskip` as soon as the handler returns.
+    own: Arc<Mutex<Option<Bus>>>,
     finished: Arc<tokio::sync::Notify>,
 }
 impl Worker {
@@ -251,6 +254,7 @@ impl Worker {
             shutdown: Cancel::default(),
             fenced: Cancel::default(),
             generation: Default::default(),
+            own: Default::default(),
         }
     }
     pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
@@ -318,7 +322,10 @@ impl Worker {
         }
         Ok(())
     }
+    /// Run the queued build `id` on the worker's own connection. `h` is the caller's, and
+    /// serves only a worker that was never started.
     fn dispatch(&self, h: Bus, id: String) {
+        let h = self.own.lock().unwrap().clone().unwrap_or(h);
         let cancel = Cancel::default();
         let mut active = self.active.lock().unwrap();
         if active.contains_key(&id) {
