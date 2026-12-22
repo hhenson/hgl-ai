@@ -18,6 +18,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/hand_over.rs"]
+mod hand_over;
+#[path = "roll/limits.rs"]
+mod limits;
+
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
@@ -58,6 +63,8 @@ enum LateVerdict {
 impl Fleet {
     fn new(clients: Vec<Arc<dyn Hub>>, key: String) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        std::fs::write(&file, "[deploy]\nhost = 'demo'\n").unwrap();
         let root = PathBuf::from("../../contracts");
         let opts = Options {
             contracts: root.clone(),
@@ -72,6 +79,7 @@ impl Fleet {
             credential: PathBuf::new(),
             signer: None,
             agent: None,
+            file: Some(file),
         };
         Self {
             clients: clients
@@ -622,6 +630,7 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        file: f.opts.file.clone(),
     };
     let running = Deploy::new(opts, key.keypair())
         .unwrap()
@@ -881,6 +890,11 @@ async fn dependent_recovery_on_jetstream() {
 
 #[cfg(feature = "integration")]
 async fn jetstream(story: impl AsyncFnOnce(&Fleet)) {
+    jetstream_from(None, story).await;
+}
+
+#[cfg(feature = "integration")]
+async fn jetstream_from(set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
     use hgl_ai_kit::testing::layout::{LaidOut, Layout};
     let layout = Layout::read(std::path::Path::new("../../contracts")).unwrap();
     let ids = [IDS.as_slice(), &["operator"]].concat();
@@ -906,6 +920,9 @@ async fn jetstream(story: impl AsyncFnOnce(&Fleet)) {
     } else {
         env!("CARGO_BIN_EXE_hgl-ai-deploy")
     };
+    if let Some(set) = set {
+        f.hub("deploy").doc_create(SET, set).await.unwrap();
+    }
     let mut service = tokio::process::Command::new(program)
         .arg("serve")
         .env("HGL_AI_HOST_FILE", path)
@@ -1311,11 +1328,10 @@ async fn heartbeat_proof_binds_the_slot_the_bytes_and_the_switch() {
         let m = delivery.message.as_ref().unwrap();
         assert_eq!(m.env.kind, "req.builder.health");
         assert_eq!(m.env.host.as_deref(), Some("demo"));
+        let mut health = example("common/health.v1.examples/ok/healthy");
+        health["id"] = p.up["demo"]["builder"]["id"].clone();
         builder
-            .answer(
-                m,
-                Reply::value(example("common/health.v1.examples/ok/healthy")).body(&m.env.id),
-            )
+            .answer(m, Reply::value(health).body(&m.env.id))
             .await
             .unwrap();
         delivery.ack().await.unwrap();
@@ -4004,8 +4020,28 @@ async fn request_signed_roll(
     unit: &str,
     build: &str,
 ) -> hgl_ai_deploy::proto::SignedOrder {
+    let (signed, reply) = signed_roll(f, key, unit, build).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+    signed
+}
+
+async fn signed_roll(
+    f: &Fleet,
+    key: &Credential,
+    unit: &str,
+    build: &str,
+) -> (hgl_ai_deploy::proto::SignedOrder, Reply) {
     use hgl_ai_deploy::proto::{Operation, Order};
     let hub = f.hub("deploy");
+    // An order for a landing that deploy has not read yet is refused.
+    hub.doc_watch(SET)
+        .await
+        .unwrap()
+        .filter(|d| std::future::ready(!d.as_ref().unwrap().value["landed"][unit][MAIN].is_null()))
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
     let signed = Order {
         id: "signed-roll".into(),
         operation: Operation {
@@ -4029,11 +4065,7 @@ async fn request_signed_roll(
     let hgl_ai_kit::Answer::Reply(reply) = answer else {
         panic!()
     };
-    assert_eq!(
-        Reply::of(&reply.body).unwrap().1.state,
-        hgl_ai_kit::State::Accepted
-    );
-    signed
+    (signed, Reply::of(&reply.body).unwrap().1)
 }
 
 #[cfg(feature = "integration")]
@@ -4059,6 +4091,7 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
             reboot: PathBuf::from("disabled"),
             lock: dir.path().join("agent.lock"),
         }),
+        file: None,
     };
     let mut reports = deploy.doc_watch(HOST).await.unwrap();
     let (agent, ()) = tokio::join!(hgl_ai_deploy::serve(deploy.clone(), &opts, BOOT), async {

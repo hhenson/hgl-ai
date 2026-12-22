@@ -111,18 +111,34 @@ fn draft_for(bus: &Bus, seat: &str, ask: &Value) -> Result<Draft> {
     let id = ask["id"].as_str().context("missing request id")?;
     let body = &request["body"];
     let about: kit::About = serde_json::from_value(request["about"].clone())?;
+    // The answer to a worker or a topic goes by the seat parts of the
+    // envelope. Only a control seat has a name that v2's `notify` can hold.
+    let notify = if seat::is_bound(seat) {
+        body.get("notify").is_none()
+    } else {
+        body["notify"] == seat
+    };
     ensure!(
-        about.ask.as_deref() == Some(id) && body["notify"] == seat && body["id"] == ask["ref"],
+        about.ask.as_deref() == Some(id) && notify && body["id"] == ask["ref"],
         "wrong pending request"
     );
+    let login: Option<seat::Login> = request
+        .get("login")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
     let role = request["role"].as_str().context("missing request role")?;
     let version = note_send::version(role, kind).context("invalid request role")?;
     bus.check(&format!("{kind}.v{version}"), body)?;
-    Ok(Draft::new(kind, body.clone())
-        .v(version)
-        .id(id)
-        .about(about)
-        .from_seat(seat, role))
+    seat::stamp(
+        Draft::new(kind, body.clone())
+            .v(version)
+            .id(id)
+            .about(about),
+        seat,
+        role,
+        login.as_ref(),
+    )
 }
 
 fn mailbox(sender: &str) -> Result<String> {
@@ -139,10 +155,8 @@ fn mailbox(sender: &str) -> Result<String> {
 // The new lease holder supplies only a reference. Read the original
 // draft here, under the identity that the hub bound to its request ID.
 async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
-    let seat = reference["seat"]
-        .as_str()
-        .filter(|s| kit::hub::is_seat(s))
-        .context("invalid seat")?;
+    let seat = reference["seat"].as_str().context("invalid seat")?;
+    let parts = seat::parts(seat)?;
     if let Some(id) = reference["event"].as_str() {
         ensure!(
             reference["protocol"] == events::REPLAY_PROTOCOL,
@@ -162,12 +176,11 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
             events::Event::at_sender(bus, seat, owner, id, authorization, Some(until)).await?;
         return Ok(json!({"event":id,"protocol":events::REPLAY_PROTOCOL,"refused":refused}));
     }
-    let key = format!("{}{seat}", dispatch::CONTROL);
+    let key = seat::document(seat);
     let record = bus.hub.doc_get(&key).await?.context("missing seat")?.value;
     ensure!(
-        record["serving"].is_string()
-            && record["serving"] == reference["owner"]
-            && record["seat"] == json!({"kind":"control","name":seat}),
+        bindings::holder(&record).is_some_and(|host| reference["owner"] == host)
+            && record["seat"] == json!(parts),
         "seat moved"
     );
     let ask = record["asks"]
@@ -344,42 +357,63 @@ impl SeatRt {
         if self.retiring || !self.replays.is_empty() {
             return Ok(());
         }
-        let doc = bus.record(&self.doc).await?;
-        for event in events::pending(&doc.value)? {
-            if self.running.as_ref().is_some_and(|r| event.turn == r.id) {
-                continue;
+        let running = self.running.as_ref().map(|r| r.id.as_str());
+        resume(bus, &self.cfg.name, &self.doc, running, &mut self.replays).await?;
+        for (name, doc) in &self.topics {
+            // A topic that another host held moves here with its next note.
+            let here = {
+                let mut doc = doc.lock().await;
+                doc.reload(bus).await?;
+                bindings::host(&doc.value) == Some(bus.host()?)
+            };
+            if here {
+                resume(bus, name, doc, running, &mut self.replays).await?;
             }
-            let seat = self.cfg.name.clone();
-            let record = self.doc.clone();
-            let bus = bus.clone();
-            self.replays.spawn(async move {
-                if let Err(e) = event.replay(&bus, &record, &seat).await {
-                    tracing::warn!("event {} still pending: {e}", event.id);
-                }
-                Ok(())
-            });
-        }
-        for ask in doc.value["asks"].as_array().into_iter().flatten() {
-            if ask.get("request").is_none()
-                || !dispatch::waiting(ask)
-                || self.running.as_ref().is_some_and(|r| ask["turn"] == r.id)
-            {
-                continue;
-            }
-            let id = ask["id"].as_str().context("missing request id")?.to_owned();
-            let seat = self.cfg.name.clone();
-            let record = self.doc.clone();
-            let bus = bus.clone();
-            self.replays.spawn(async move {
-                match replay(&bus, &record, &seat, &id).await {
-                    Err(e) if e.is::<Unknown>() => {
-                        tracing::warn!("{e}");
-                        Ok(())
-                    }
-                    other => other,
-                }
-            });
         }
         Ok(())
     }
+}
+
+/// Send again what an ended turn of this seat drafted and nobody confirmed.
+pub(super) async fn resume(
+    bus: &Bus,
+    seat: &str,
+    record: &Document,
+    running: Option<&str>,
+    replays: &mut Replays,
+) -> Result<()> {
+    let doc = bus.record(record).await?;
+    for event in events::pending(&doc.value)? {
+        if running == Some(event.turn.as_str()) {
+            continue;
+        }
+        let (bus, record, seat) = (bus.clone(), record.clone(), seat.to_owned());
+        replays.spawn(async move {
+            if let Err(e) = event.replay(&bus, &record, &seat).await {
+                tracing::warn!("event {} still pending: {e}", event.id);
+            }
+            Ok(())
+        });
+    }
+    for ask in doc.value["asks"].as_array().into_iter().flatten() {
+        if ask.get("request").is_none()
+            || !dispatch::waiting(ask)
+            || running.is_some_and(|turn| ask["turn"] == turn)
+        {
+            continue;
+        }
+        let id = ask["id"].as_str().context("missing request id")?.to_owned();
+        let (bus, record, seat) = (bus.clone(), record.clone(), seat.to_owned());
+        replays.spawn(async move {
+            match replay(&bus, &record, &seat, &id).await {
+                // A bind can move a worker while its draft is sent again.
+                Err(e) if e.is::<Unknown>() || seat::is_bound(&seat) => {
+                    tracing::warn!("{e}");
+                    Ok(())
+                }
+                other => other,
+            }
+        });
+    }
+    Ok(())
 }

@@ -564,12 +564,31 @@ fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
 /// The binding's directory, made ready: cap is given it before the run.
 fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
-    let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
-    let dir = session::prepare(&login, &b)
-        .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
+    let account = str_of(req, "account");
+    let login = login_of(cfg, account, Some("no-login"))?;
+    let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
+    // A busy binding is refused before the CLI is asked for its version.
+    let claim = session::claim(&login, &b).map_err(unusable)?;
     let token = runtime(crate::agy::auth::active(cfg))?.map_err(|e| refuse(None, e.why))?;
+    if token.is_none() {
+        // A signed-out turn cannot start, so say it before cap does (#2806).
+        // Leave no link to a stale token behind.
+        if let Some(dir) = claim.held()
+            && let Err(e) = session::link_login(&cfg.home, dir, None)
+        {
+            tracing::warn!("unlinking the binding's login: {e}");
+        }
+        return Err(refuse(
+            Some("no-login"),
+            format!("the login of {account} is not signed in"),
+        ));
+    }
+    let dir = claim.make().and_then(session::ready).map_err(unusable)?;
     session::link_login(&cfg.home, &dir, token)
         .map_err(|e| refuse(None, format!("binding login: {e}")))?;
+    session::settle(&login, &b, &dir);
+    session::carry_forgotten(&login, &b, &dir);
+    session::carry_settings(&dir, &cfg.logins.root);
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
@@ -595,7 +614,25 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             )];
         }
     };
-    let mut out = vec![Check::ok("settings", format!("[{UNIT}] reads"))];
+    let cleanup = cfg.cleanup();
+    let in_force = format!(
+        "usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}",
+        cfg.usage_timeout, cleanup.gone, cleanup.drain
+    );
+    let bad: Vec<_> = cfg
+        .kept
+        .bad()
+        .map(|(name, why)| format!("{name}: {why}"))
+        .collect();
+    let mut out = vec![if bad.is_empty() {
+        Check::ok("settings", format!("[{UNIT}] reads: {in_force}"))
+    } else {
+        Check::warn(
+            "settings",
+            format!("{}. In force: {in_force}", bad.join(", ")),
+            format!("correct [{UNIT}] of the host file"),
+        )
+    }];
     let spec = proc::CmdSpec {
         program: cfg.program.clone(),
         args: Vec::new(),
@@ -769,17 +806,40 @@ mod tests {
             );
         }
         let ok = json!({"account": "agy-a", "binding": worker()});
-        let dir = where_(&cfg, &ok).unwrap()["dir"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(Path::new(&dir).is_dir());
-        assert!(dir.ends_with("sessions/worker.impl.demo.12.2"), "{dir}");
+        // #2806: signed out, there is nothing to prepare.
+        let e = where_(&cfg, &ok).unwrap_err();
+        assert_eq!(code(&e), "no-login");
+        assert_eq!(e.to_string(), "the login of agy-a is not signed in");
+        assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": false}));
+        let login = cfg.checked("agy-a").unwrap();
+        drop(session::prepare(&login, &binding_of(&ok).unwrap()).unwrap());
+        assert!(login.join("sessions/worker.impl.demo.12.2").is_dir());
         assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": true}));
         assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": false}));
         let missing = json!({"account": "agy-b", "binding": worker()});
         assert_eq!(code(&where_(&cfg, &missing).unwrap_err()), "no-login");
         assert_eq!(code(&forget(&cfg, &missing).unwrap_err()), "no-login");
+    }
+
+    /// The missing program shows that the CLI is not asked for its version first.
+    #[test]
+    fn where_refuses_a_busy_binding_before_it_starts_the_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let native = cfg.home.join(crate::agy::auth::NATIVE);
+        hgl_ai_kit::adaptor::login::private_dir(&native).unwrap();
+        let token = native.join(crate::agy::auth::UNIFIED);
+        std::fs::write(&token, "fixture").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let req = json!({"account": "agy-a", "binding": worker()});
+        let login = cfg.checked("agy-a").unwrap();
+        let held = session::prepare(&login, &binding_of(&req).unwrap()).unwrap();
+        let busy = where_(&cfg, &req).unwrap_err().to_string();
+        assert!(busy.contains("in use by another command"), "{busy}");
+        drop(held);
+        let e = where_(&cfg, &req).unwrap_err().to_string();
+        assert!(e.contains("not installed"), "{e}");
     }
 
     #[test]

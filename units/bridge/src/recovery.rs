@@ -36,10 +36,7 @@ struct Proposal {
 }
 
 fn key(seat: &str) -> String {
-    format!(
-        "doc.bridge.recovery.{}",
-        seat.strip_prefix(dispatch::CONTROL).unwrap()
-    )
+    format!("doc.bridge.recovery.{}", seat::name_of(seat))
 }
 
 fn decode(doc: &Option<Doc>) -> Result<Journal> {
@@ -62,8 +59,8 @@ impl Journal {
     }
 
     pub fn owner<'a>(&'a self, value: &'a Value, at: Option<Revision>) -> Option<&'a str> {
-        if let Some(serving) = value.get("serving") {
-            return serving.as_str();
+        if value.get("serving").is_some() || value["bindings"].is_array() {
+            return bindings::holder(value);
         }
         self.retirement
             .as_ref()
@@ -121,8 +118,8 @@ pub(super) async fn owner(
     value: &Value,
     at: Option<Revision>,
 ) -> Result<Option<String>> {
-    if let Some(serving) = value.get("serving") {
-        return Ok(serving.as_str().map(str::to_owned));
+    if value.get("serving").is_some() || value["bindings"].is_array() {
+        return Ok(bindings::holder(value).map(str::to_owned));
     }
     if value["events"].as_array().is_none_or(Vec::is_empty) {
         return Ok(None);
@@ -254,6 +251,7 @@ mod tests {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(Contracts::open(&contracts).unwrap())),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let key = "doc.bridge.seat.control.desk";
         let value = json!({"seat":{"kind":"control","name":"desk"},

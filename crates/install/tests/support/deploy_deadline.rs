@@ -209,7 +209,7 @@ fn expires(listener: &UnixListener, verb: &str) {
     // Exit of the unprivileged launcher alone is insufficient.
     if reserved {
         // The unprivileged caller expired, its launcher is gone and the
-        // privileged install has not yet committed. Only D2 still owns it.
+        // privileged install has not yet committed. D2 still owns it.
         let current = File::open(BINARY).unwrap();
         assert!(matches!(
             current.try_lock_shared(),
@@ -218,7 +218,10 @@ fn expires(listener: &UnixListener, verb: &str) {
         assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
         fs::write("hold", "release\n").unwrap();
         assert_eq!(helper.wait().unwrap().code(), Some(9));
-        current.try_lock_shared().unwrap();
+        // The caller's worker drops its copy only after it reaps the launcher,
+        // which can follow D2's exit. Block until that last copy closes: the
+        // caller lives until `complete` drops, so its exit cannot release it.
+        current.lock_shared().unwrap();
         eprintln!("install: reservation survived launcher expiry until privileged exit");
     } else {
         assert_eq!(helper.wait().unwrap().code(), Some(124));

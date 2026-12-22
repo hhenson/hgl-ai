@@ -32,6 +32,14 @@ the operator by the common `hub.toml`'s.
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
 for stream order. The sender's clock remains in `env.time`.
 
+`Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
+no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
+after `Place::new(EVENTS, 0)` or a place kept earlier, and go on after each step's
+`place()` until `EventStep::End`. Every place is accounted for: an `Event`, one `Unread`,
+one `Passed` by the filters, or a `Gap` that names the places whose events the stream no
+longer holds, as past its 14 days. A read that met a gap does not cover its range. Each
+step is one call to the hub.
+
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
 Serialized places still contain only `stream` and `seq`. A bare place has no
@@ -118,10 +126,11 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 | Document | |
 | --- | --- |
 | `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. |
+| `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. |
-| `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`). An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
-| `doc.<unit>.stuck.<id>` | A message that the unit could not get past, whole at its place, and its delivery's state: `stuck`, `trying`, `past`, `aside`, `termed`. It names the consumer whose delivery it is; only that consumer's settlement moves it on. Each step is put-if-revision; `past` is written before the delivery is acknowledged, and `termed` after it is terminated. A `skip` is done once it is `termed`, or the hub says the delivery is settled. |
+| `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), and `accepted_at`, when the hub took it. An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
+| `doc.<unit>.stuck.<id>` | A message that the unit could not get past, whole at its place, when the hub took it, and its delivery's state: `stuck`, `trying`, `past`, `aside`, `termed`. It names the consumer whose delivery it is; only that consumer's settlement moves it on. Each step is put-if-revision; `past` is written before the delivery is acknowledged, and `termed` after it is terminated. A `skip` is done once it is `termed`, or the hub says the delivery is settled. |
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
@@ -198,6 +207,10 @@ contents of a named file or carrying other fields such as `control`.
   and actual input. Use synthetic input in these tests.
 
 ## Sources
+
+The bounded event read (#2649) puts v2's `event_next` and `events_tail_seq`
+(`crates/bus/src/feed.rs` at `f1bda8ff`) behind `Hub`. New: the upper place, the gaps and
+the filters applied by the kit, so that a passed event is told from a lost one.
 
 The lease helpers (#2480) adapt `crates/bus/src/{leases,fence}.rs` and
 `crates/bus/tests/live/lease.rs` at `96f595fd`. The kit uses a document

@@ -35,7 +35,7 @@ pub fn valid_nonce(nonce: &str) -> bool {
 
 /// The slice this process's caps join: [`SLICE_ENV`](crate::SLICE_ENV) (a turn's), else
 /// `app.slice`, where `systemd-run --user` puts them by default.
-fn parent_slice() -> String {
+pub(crate) fn parent_slice() -> String {
     std::env::var(crate::SLICE_ENV)
         .ok()
         .filter(|s| crate::valid_slice(s))
@@ -160,7 +160,7 @@ impl StepSlice {
     pub fn limit(name: &str, spec: &crate::CapSpec) -> std::io::Result<Self> {
         let dir = container_cgroup(name, None)
             .ok_or_else(|| std::io::Error::other("cannot locate recorded step slice"))?;
-        if !crate::make_slice(name, spec) {
+        if !crate::make_slice(name, spec, None) {
             return Err(std::io::Error::other(format!(
                 "cannot set {name} memory limit"
             )));

@@ -87,9 +87,9 @@ check() {
     [ "${#candidate}" = 63 ] && printf '%s\n' "$candidate" |
         /usr/bin/grep -Eq '^[0-9a-f]{40}\.[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$' || die 'invalid release'
     sync_set "$next/new"
-    /usr/bin/sync "$next/commit" "$next" "$state"
+    fsync "$next/commit" "$next" "$state"
     /usr/bin/ln -s "${next##*/}" "$state/checked"
-    /usr/bin/sync "$state"
+    fsync "$state"
     hash=$(/usr/bin/sha256sum "$next/new/${binary##*/}")
     printf '%s\nchecked %s over %s\n' "${hash%% *}" "$candidate" "$installed"
 }
@@ -98,16 +98,16 @@ replace() {
     for dest in $files; do
         tmp=$(/usr/bin/mktemp "$dest.XXXXXXXX")
         /usr/bin/install -m 0755 "$1/${dest##*/}" "$tmp"
-        /usr/bin/sync "$tmp"
+        fsync "$tmp"
         /usr/bin/mv -fT "$tmp" "$dest"
-        /usr/bin/sync "${dest%/*}"
+        fsync "${dest%/*}"
     done
     match_set '' "$1"
 }
 
 verify_installed() {
     match_set '' "$2"
-    /usr/bin/sync "$1/journal" "$1"
+    fsync "$1/journal" "$1"
 
     publish_phase "$1" complete
 }
@@ -117,7 +117,7 @@ verify_installed() {
 deploy() {
     [ "$(/usr/bin/readlink "$state/checked")" = "${next##*/}" ] || die 'check required'
     /usr/bin/rm "$state/checked"
-    /usr/bin/sync "$state"
+    fsync "$state"
     [ "$phase" = complete ] || die "incomplete $phase"
     match_set '' "$active"
     if [ -n "$manager" ]; then
@@ -135,12 +135,12 @@ deploy() {
     printf 'install %s over %s\n' "$candidate" "$installed" >> "$next/journal"
     sync_set "$next/old"
     sync_set "$next/new"
-    /usr/bin/sync "$next/journal"
+    fsync "$next/journal"
     publish_phase "$next" install
-    /usr/bin/sync "$state"
+    fsync "$state"
     /usr/bin/ln -sfn "${next##*/}" "$state/switch"
     /usr/bin/mv -Tf "$state/switch" "$state/live"
-    /usr/bin/sync "$state"
+    fsync "$state"
     replace "$next/new"
     verify_installed "$next" "$next/new"
 }
@@ -157,15 +157,15 @@ rollback() {
     replace "$live/old"
     /usr/bin/cp "$live/journal" "$live/restored"
     printf 'rollback %s over %s\n' "$previous" "$installed" >> "$live/restored"
-    /usr/bin/sync "$live/restored"
+    fsync "$live/restored"
     /usr/bin/mv -Tf "$live/restored" "$live/journal"
-    /usr/bin/sync "$live"
+    fsync "$live"
     verify_installed "$live" "$live/old"
 }
 
 
 case $1 in
-    check|rollback) /usr/bin/rm -f "$state/checked"; /usr/bin/sync "$state" ;;
+    check|rollback) /usr/bin/rm -f "$state/checked"; fsync "$state" ;;
 esac
 case $1 in
     check) check ;;
