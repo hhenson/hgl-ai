@@ -138,7 +138,7 @@ impl Decision {
             "rules changed during gate"
         );
         self.verify_work(hub).await?;
-        // The last hub read before the push (req.forge.refresh.v1, step 6).
+        // The last hub read before the push (req.forge.refresh-risk.v1, step 6).
         self.risk.verify(hub).await
     }
 

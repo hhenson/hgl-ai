@@ -1,5 +1,5 @@
 //! The forge adaptor, played: it writes the risk evidence of a pull request
-//! from the forge's events and answers `req.forge.refresh`.
+//! from the forge's events and answers `req.forge.refresh-risk`.
 use super::*;
 use futures::StreamExt;
 use hgl_ai_kit::{Reply, hub};
@@ -195,12 +195,11 @@ impl Adaptor {
         while let Some(delivery) = requests.next().await {
             let delivery = delivery?;
             let m = delivery.message.clone().unwrap();
-            assert_eq!(m.env.kind, "req.forge.refresh");
-            assert_eq!(m.body["what"], json!({"risk":true}));
+            assert_eq!(m.env.kind, "req.forge.refresh-risk");
             let about = m.env.about.clone().unwrap();
             let (pr, head) = (about.pr.unwrap(), about.head.unwrap());
             let (revision, refresh) = self.refresh(pr, &head, Some(&m.env.id)).await?;
-            let value = json!({"risk":{"revision":revision,"refresh":refresh}});
+            let value = json!({"revision":revision,"refresh":refresh});
             let mut reply = Some(Reply::value(value));
             (self.reply.lock().unwrap())(&mut reply);
             self.asks.lock().unwrap().push(m.clone());

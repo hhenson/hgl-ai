@@ -53,8 +53,8 @@ document shows its removal by the owner of the pull request's repository.
 
 - A moved issue counts under every name that the document gives it: for a
   `risk-high` once seen, for owner questions and for its events.
-- Before each attempt the lander sends one `req.forge.refresh` under its
-  lease, with a new ID. Both checks of the attempt need the document of that
+- Before each attempt the lander sends one `req.forge.refresh-risk` under
+  its lease, with a new ID. Both checks of the attempt need the document of that
   answer, at that revision, for this head and this stay at it. Its revision is
   the last thing read from the hub before the push. A retry or a restart
   before the push asks again. Recovery after a push does not.
@@ -64,11 +64,13 @@ document shows its removal by the owner of the pull request's repository.
   then line 1 is `missing`, with the reason if the forge gave none or refused.
 - No document, one being refreshed, an old one, an unknown closing set or
   unknown labels leave line 1 `missing`, and the ask waits. So does an event
-  after the document's `through` that makes the forge read again.
+  after the document's `through` that makes the forge read again. A comment or
+  a review on the pull request is one: its text can name a closing issue.
 - An unknown history keeps the floor at tier 3. It holds up nothing else.
 - A label in the document's own memory (`seen`) is not cleared, also not by
   the owner's removal, which can be older than the sighting. Where the memory
-  is not whole, that holds for every label.
+  is not whole, any label may have been seen: only a removal by the owner with
+  at least the id `seen.from` clears one, and none does without that id.
 - Every closing issue counts for `risk-high` and for owner questions, in any
   repository. The task alone gives the `risk:` label and a named tier, and
   the class and risk for the review rules. The pull request is never its own

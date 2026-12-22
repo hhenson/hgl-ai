@@ -1,8 +1,8 @@
 //! The forge's retained risk evidence, `doc.forge.risk.v1`, and the request
-//! that has it read again, `req.forge.refresh.v1` (#2930). v2 read the forge
-//! at each use: `issue_labels_with_forge` and `risk_high_with_forge` in
-//! crates/gh/src/tier.rs. Only a document proven current gives labels. Any
-//! other is an error, so the ask waits.
+//! that has it read again, `req.forge.refresh-risk.v1` (#2930, #3292). v2
+//! read the forge at each use: `issue_labels_with_forge` and
+//! `risk_high_with_forge` in crates/gh/src/tier.rs. Only a document proven
+//! current gives labels. Any other is an error, so the ask waits.
 use crate::{
     evidence::Target,
     git::full_head,
@@ -60,20 +60,17 @@ pub(crate) async fn ask(hub: &dyn Hub, t: Target<'_>, stay: Stay, until: Time) -
     let until = Time::from_timestamp(until.timestamp(), 0).context("no time")?;
     ensure!(hub.clock().now() < until, "no time to refresh the risk");
     let id = format!("risk-{}", hub::new_id());
-    let request = Draft::new(
-        "req.forge.refresh",
-        json!({"what":{"risk":true},"visit":stay.json()}),
-    )
-    .id(&id)
-    .about(About {
-        repo: Some(t.repo.into()),
-        issue: Some(t.issue),
-        pr: Some(t.pr),
-        head: Some(t.head.into()),
-        ..Default::default()
-    });
+    let request = Draft::new("req.forge.refresh-risk", json!({"visit":stay.json()}))
+        .id(&id)
+        .about(About {
+            repo: Some(t.repo.into()),
+            issue: Some(t.issue),
+            pr: Some(t.pr),
+            head: Some(t.head.into()),
+            ..Default::default()
+        });
     ensure!(
-        schema::accepts("req.forge.refresh.v1", &request.body),
+        schema::accepts("req.forge.refresh-risk.v1", &request.body),
         "invalid risk refresh"
     );
     let Answer::Reply(m) = hub.request(request, until).await? else {
@@ -96,12 +93,8 @@ fn proof(m: &Message, id: String) -> Result<Proof> {
         "the risk refresh is not of this request"
     );
     let value = reply.value.unwrap_or_default();
-    let only = value.as_object().is_some_and(|v| v.len() == 1);
-    let (Some(revision), Some(refresh), true) = (
-        value["risk"]["revision"].as_u64(),
-        value["risk"]["refresh"].as_str(),
-        only,
-    ) else {
+    let (Some(revision), Some(refresh)) = (value["revision"].as_u64(), value["refresh"].as_str())
+    else {
         anyhow::bail!("incomplete reply to a risk refresh");
     };
     Ok(Proof {
@@ -282,6 +275,7 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
     }
 
     let memory = &doc["seen"];
+    let left_out = (memory["whole"] == false).then(|| memory["from"].as_u64());
     let mut found = BTreeMap::new();
     for (id, s) in &subjects {
         let names = &named[id];
@@ -298,10 +292,10 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
             let label = r["label"].as_str().unwrap_or_default();
             label.eq_ignore_ascii_case(HIGH) && identity(r).is_ok_and(|r| names.contains(&r))
         };
-        let remembered = memory["whole"] == false || all().any(high);
+        let remembered = all().any(high);
         let mut events = names.iter().map(own_events);
         let seen = events.any(|name| now.seen.high.contains(&name));
-        found.insert(id.clone(), subject(s, remembered, seen)?);
+        found.insert(id.clone(), subject(s, remembered, seen, left_out)?);
     }
     let pr = found[&own].clone();
     let issue = found[&task].clone();
@@ -332,6 +326,11 @@ fn begins(m: &Message, t: Target<'_>, subjects: &Issues) -> bool {
         "evt.forge.issue" => m.body["number"]
             .as_u64()
             .is_none_or(|n| subjects.contains(&(short(repo), n))),
+        // Their texts can name a closing issue.
+        "evt.forge.comment" | "evt.forge.review" => {
+            let of = a.pr.or(m.body["number"].as_u64());
+            repo == t.repo && of.is_none_or(|n| n == t.pr)
+        }
         _ => false,
     }
 }
@@ -356,10 +355,18 @@ fn row<'a>(s: &'a Value, label: &str) -> Option<&'a Value> {
 /// document's memory, and a removal on record can be older than that
 /// sighting, so none clears it. `seen`: an event showed it, so an empty
 /// history does not clear it. An unknown history clears nothing either.
-/// Unknown labels can also hide an owner question.
-fn subject(s: &Value, remembered: bool, seen: bool) -> Result<LabelHistory> {
+/// Unknown labels can also hide an owner question. `left_out`: the memory is
+/// not whole, so any label may have been seen, and only a removal with at
+/// least this id is later. With no id, none is.
+fn subject(
+    s: &Value,
+    remembered: bool,
+    seen: bool,
+    left_out: Option<Option<u64>>,
+) -> Result<LabelHistory> {
     let id = || format!("{}#{}", s["full_repo"].as_str().unwrap_or("?"), s["number"]);
     let current = names(s).with_context(|| format!("labels of {} unknown", id()))?;
+    let last = s["transitions"]["last"].as_u64();
     let mut once = BTreeSet::new();
     for r in s["transitions"]["latest"].as_array().into_iter().flatten() {
         let label = r["label"].as_str().unwrap_or_default();
@@ -369,12 +376,21 @@ fn subject(s: &Value, remembered: bool, seen: bool) -> Result<LabelHistory> {
             "labels and history of {} disagree",
             id()
         );
+        ensure!(
+            last.is_none_or(|last| r["id"].as_u64().is_some_and(|id| id <= last)),
+            "the history of {} has a record after its last",
+            id()
+        );
     }
+    let later = |r: &Value| match left_out {
+        None => true,
+        Some(from) => from.is_some_and(|from| r["id"].as_u64().is_some_and(|id| id >= from)),
+    };
     let cleared = !remembered
         && known(&s["transitions"])
         && match row(s, HIGH) {
-            Some(r) => r["action"] == "removed" && r["actor"]["owner"] == true,
-            None => !seen,
+            Some(r) => r["action"] == "removed" && r["actor"]["owner"] == true && later(r),
+            None => !seen && left_out.is_none(),
         };
     let high = has_label(&current, HIGH) || !cleared;
     Ok(LabelHistory { current, high })
