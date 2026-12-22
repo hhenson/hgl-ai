@@ -295,8 +295,7 @@ async fn a_late_reply_to_an_earlier_try_makes_no_second_ask() {
         // The hub no longer knows the id, and still has the late reply. The
         // retry is a new message that the lander has not seen yet.
         p.clock.advance(chrono::Duration::minutes(23 * 60 + 10));
-        let end = lands().handle(&keeping(&ctx, late), &m).await;
-        assert!(matches!(end, Handled::Stuck(_)), "{end:?}");
+        give(&keeping(&ctx, late), &m).await;
         assert_eq!(asked(&p).len(), 2);
         lander.takes(&p, 1).await;
         assert_eq!(*lander.0.lock().unwrap(), std::slice::from_ref(&first));
@@ -355,4 +354,127 @@ async fn a_drop_that_our_own_ask_overtook_holds_and_goes_to_the_controller() {
         assert_eq!(state(&ctx).await, "Dropped");
         keeps_contracts(&mut p, &unit);
     }
+}
+
+/// Our request on issue 12's pull request, still without a known answer, and
+/// a status of the entry that it makes.
+async fn on_its_way() -> (Player, UnitToml, Ctx, Message, impl Fn(u64) -> Message) {
+    let (p, unit, ctx, m) = unanswered().await;
+    let ours = asked(&p)[0].env.id.clone();
+    let said = move |seq| {
+        let mut said = on_34(names(status(seq, MAIN), &ours));
+        said.body["pr"] = json!(34);
+        said
+    };
+    (p, unit, ctx, m, said)
+}
+
+/// The lander takes our request after the drop is on record here (#3384).
+#[tokio::test]
+async fn our_own_ask_that_comes_alive_after_the_drop_goes_to_the_controller() {
+    for (told_first, again) in [(true, true), (true, false), (false, true)] {
+        let (mut p, unit, ctx, m, said) = on_its_way().await;
+        let ours = asked(&p)[0].clone();
+        give(&ctx, &on_34(drop_of(8, "their-ask", Some(12)))).await;
+        assert_eq!((state(&ctx).await, parked(&p).len()), (json!("Dropped"), 1));
+        assert!(decisions(&p, "escalate").is_empty());
+        // The queue shows it at the next event, whichever that is.
+        queue(&p, Some(&ours)).await;
+        let first = if told_first { said(9) } else { changed(9) };
+        for m in [first, said(10), changed(11), m] {
+            give(&ctx, &m).await;
+        }
+        let told = decisions(&p, "escalate");
+        assert_eq!(told.len(), 1, "{told_first}");
+        let why = told[0].body["reason"].as_str().unwrap();
+        assert!(why.contains(&ours.env.id), "{why}");
+        assert_eq!(state(&ctx).await, "Queued");
+        // However it leaves, the drop still holds for this head.
+        queue(&p, None).await;
+        let end = if again {
+            on_34(drop_of(12, &ours.env.id, Some(12)))
+        } else {
+            let mut end = on_34(names(
+                refusal(12, "unresolved", "BLOCKED", false),
+                &ours.env.id,
+            ));
+            end.body["pr"] = json!(34);
+            end
+        };
+        for m in [end, said(13), ready(14, HEAD, Some(34)), changed(15)] {
+            give(&ctx, &m).await;
+        }
+        assert_eq!(state(&ctx).await, "Dropped", "{again}");
+        assert_eq!((asked(&p).len(), decisions(&p, "land").len()), (1, 1));
+        // A refusal by the lander is told as any other.
+        let told = decisions(&p, "escalate").len();
+        assert_eq!(told, 1 + usize::from(!again));
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_cut_after_our_ask_comes_alive_still_tells_the_controller_once() {
+    let mut cuts = 0;
+    for point in ["doc.coordinator.pool", "evt.coordinator.decision"] {
+        for after in 0.. {
+            let (mut p, unit, ctx, _, said) = on_its_way().await;
+            give(&ctx, &on_34(drop_of(8, "their-ask", Some(12)))).await;
+            queue(&p, asked(&p).first()).await;
+            p.hub.cut(point, after);
+            if lands().handle(&ctx, &said(9)).await == Handled::Done {
+                break;
+            }
+            // A new process gets the delivery again.
+            for m in [said(9), said(9), changed(10)] {
+                give(&ctx, &m).await;
+            }
+            assert_eq!(decisions(&p, "escalate").len(), 1, "{point} {after}");
+            assert_eq!((state(&ctx).await, asked(&p).len()), (json!("Queued"), 1));
+            keeps_contracts(&mut p, &unit);
+            cuts += 1;
+        }
+    }
+    assert!(cuts >= 2, "{cuts}");
+}
+
+#[tokio::test]
+async fn an_entry_of_the_operator_after_the_drop_is_followed_and_not_told() {
+    let (mut p, unit, ctx, _, _) = on_its_way().await;
+    give(&ctx, &on_34(drop_of(8, "their-ask", Some(12)))).await;
+    let mut theirs = asked(&p)[0].clone();
+    theirs.env.id = "second-ask".into();
+    queue(&p, Some(&theirs)).await;
+    give(&ctx, &changed(9)).await;
+    let land = standing(&ctx).await["routing"]["land"].clone();
+    assert_eq!(
+        (&land["state"], &land["entry"]),
+        (&json!("Queued"), &json!("second-ask"))
+    );
+    assert!(decisions(&p, "escalate").is_empty());
+    queue(&p, None).await;
+    give(&ctx, &on_34(drop_of(10, "second-ask", Some(12)))).await;
+    give(&ctx, &changed(11)).await;
+    assert_eq!((state(&ctx).await, asked(&p).len()), (json!("Dropped"), 1));
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The lander refuses our request for a drop that was not told here yet.
+#[tokio::test]
+async fn a_drop_ends_a_step_that_the_lander_refused_for_it() {
+    let (mut p, unit, ctx, m) = issue_12().await;
+    let why = "an operator dropped this head";
+    p.fixtures = p.fixtures.reply("req.lander.land.v1", Reply::refused(why));
+    let _answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    assert!(state(&ctx).await["Denied"].is_object());
+    give(&ctx, &on_34(drop_of(8, "their-ask", Some(12)))).await;
+    // No new evidence has to come first.
+    assert_eq!((state(&ctx).await, parked(&p).len()), (json!("Dropped"), 1));
+    for m in [changed(9), ready(10, HEAD, Some(34))] {
+        give(&ctx, &m).await;
+    }
+    assert_eq!((state(&ctx).await, parked(&p).len()), (json!("Dropped"), 1));
+    assert_eq!(asked(&p).len(), 1);
+    keeps_contracts(&mut p, &unit);
 }

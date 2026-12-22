@@ -1178,6 +1178,8 @@ impl Dispatch {
                 changed = true;
                 false
             }
+            // Nothing new is known. The route below tries the ask again.
+            Fact::Again(_) => false,
             Fact::Rules | Fact::Other | Fact::Landed(_) | Fact::Bound(..) => {
                 return Ok(Handled::Done);
             }
@@ -1240,7 +1242,11 @@ impl Unit for Dispatch {
                 "check rules and coordinator settings",
             ),
         };
-        vec![check, self.tuning.check()]
+        vec![
+            check,
+            self.tuning.check(),
+            crate::again::check(ctx.hub.as_ref()).await,
+        ]
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();

@@ -262,62 +262,69 @@ async fn late_history_that_shows_a_return_asks_for_no_second_landing() {
     assert!(answering.findings().is_empty());
 }
 
+/// Three changes that the next rules event makes eligible: 13 before 12, and
+/// 14 of the other repository, which can go first.
+async fn eligible(first: Option<&'static str>) -> (Player, UnitToml, Ctx, Answering) {
+    let (p, unit, ctx) = prepared().await;
+    let answering = p.answer_requests(&unit).await;
+    let family = |known: bool| {
+        move |r: &mut Value| {
+            r["models"]["model-a"] = if known {
+                json!({"family":"one"})
+            } else {
+                Value::Null
+            };
+            if !known {
+                r["models"].as_object_mut().unwrap().remove("model-a");
+            }
+            r["queue_priority"] = json!(first.into_iter().collect::<Vec<_>>());
+        }
+    };
+    revise(&p, "rules", "doc.rules.rules", family(false)).await;
+    // Ready arrives for 13 before 12, and last for the other repository.
+    for (i, (repo, issue, n)) in [("demo", 13, 41), ("demo", 12, 40), ("other", 14, 42)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 10 * (i as u64 + 1);
+        if issue != 12 {
+            labels(&p, &ctx, at, repo, issue, "ordinary").await;
+            let mut w = writer(at + 1);
+            w.body["id"] = json!(format!("20261220T09000{i}Z-w"));
+            for key in ["seat", "task"] {
+                w.body[key]["repo"] = json!(repo);
+                w.body[key]["issue"] = json!(issue);
+            }
+            w.env.about = None;
+            give(&ctx, &w).await;
+        }
+        for (k, mut m) in [
+            pr(at + 2, "unlabelled", HEAD, None),
+            pr(at + 3, "opened-with-files", HEAD, Some(issue)),
+            pr(at + 4, "read", HEAD, None),
+            ready(at + 5, HEAD, Some(n)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a = m.env.about.as_mut().unwrap();
+            (a.repo, a.pr) = (Some(repo.into()), Some(n));
+            if k == 3 {
+                a.issue = Some(issue);
+                m.body = json!({"text":"Ready"});
+            }
+            give(&ctx, &m).await;
+        }
+    }
+    assert!(asked(&p).is_empty());
+    revise(&p, "rules", "doc.rules.rules", family(true)).await;
+    (p, unit, ctx, answering)
+}
+
 #[tokio::test]
 async fn candidates_freed_by_one_event_ask_by_priority_then_ready_order() {
     for first in [None, Some("other")] {
-        let (mut p, unit, ctx) = prepared().await;
-        let answering = p.answer_requests(&unit).await;
-        let family = |known: bool| {
-            move |r: &mut Value| {
-                r["models"]["model-a"] = if known {
-                    json!({"family":"one"})
-                } else {
-                    Value::Null
-                };
-                if !known {
-                    r["models"].as_object_mut().unwrap().remove("model-a");
-                }
-                r["queue_priority"] = json!(first.into_iter().collect::<Vec<_>>());
-            }
-        };
-        revise(&p, "rules", "doc.rules.rules", family(false)).await;
-        // Ready arrives for 13 before 12, and last for the other repository.
-        for (i, (repo, issue, n)) in [("demo", 13, 41), ("demo", 12, 40), ("other", 14, 42)]
-            .into_iter()
-            .enumerate()
-        {
-            let at = 10 * (i as u64 + 1);
-            if issue != 12 {
-                labels(&p, &ctx, at, repo, issue, "ordinary").await;
-                let mut w = writer(at + 1);
-                w.body["id"] = json!(format!("20261220T09000{i}Z-w"));
-                for key in ["seat", "task"] {
-                    w.body[key]["repo"] = json!(repo);
-                    w.body[key]["issue"] = json!(issue);
-                }
-                w.env.about = None;
-                give(&ctx, &w).await;
-            }
-            for (k, mut m) in [
-                pr(at + 2, "unlabelled", HEAD, None),
-                pr(at + 3, "opened-with-files", HEAD, Some(issue)),
-                pr(at + 4, "read", HEAD, None),
-                ready(at + 5, HEAD, Some(n)),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let a = m.env.about.as_mut().unwrap();
-                (a.repo, a.pr) = (Some(repo.into()), Some(n));
-                if k == 3 {
-                    a.issue = Some(issue);
-                    m.body = json!({"text":"Ready"});
-                }
-                give(&ctx, &m).await;
-            }
-        }
-        assert!(asked(&p).is_empty());
-        revise(&p, "rules", "doc.rules.rules", family(true)).await;
+        let (mut p, unit, ctx, answering) = eligible(first).await;
         give(&ctx, &changed(50)).await;
         // One repository's two asks wait in the lander's queue together.
         let sent = asked(&p);
@@ -373,7 +380,10 @@ async fn a_restart_between_any_two_writes_finishes_one_step() {
     assert!(cuts >= 5, "{cuts}");
 }
 
-/// Leave the first ask without an answer.
+/// The default `land_retry_seconds`.
+const RETRY: chrono::Duration = chrono::Duration::seconds(300);
+
+/// Leave the first ask without an answer, until it is due again.
 async fn unanswered() -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, m) = issue_12().await;
     let d = lands();
@@ -381,7 +391,8 @@ async fn unanswered() -> (Player, UnitToml, Ctx, Message) {
         p.hub.until(|_| !asked(&p).is_empty()).await;
         p.clock.set(asked(&p)[0].env.until.unwrap());
     });
-    assert!(matches!(outcome, Handled::Stuck(_)));
+    assert_eq!(outcome, Handled::Done);
+    p.clock.advance(RETRY);
     (p, unit, ctx, m)
 }
 
@@ -540,8 +551,7 @@ async fn a_renewal_with_a_lost_reply_asks_for_one_request() {
     .await;
     // The ended ask has yet to leave the queue: do not stand in it again.
     let again = stall(46);
-    let early = lands().handle(&ctx, &again).await;
-    assert!(matches!(early, Handled::Stuck(_)), "{early:?}");
+    give(&ctx, &again).await;
     assert_eq!(asked(&p).len(), 1);
     queue(&p, None).await;
     let d = lands();
@@ -549,7 +559,7 @@ async fn a_renewal_with_a_lost_reply_asks_for_one_request() {
         p.hub.until(|_| asked(&p).len() == 2).await;
         p.clock.set(asked(&p)[1].env.until.unwrap());
     });
-    assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+    assert_eq!(outcome, Handled::Done);
     let second = asked(&p)[1].clone();
     assert_ne!(second.env.id, first.env.id);
     queue(&p, Some(&second)).await;
@@ -1360,7 +1370,7 @@ async fn the_wait_for_a_reply_is_short_and_the_ask_outlasts_it() {
     p.clock.advance(chrono::Duration::seconds(6));
     assert!(futures::poll!(&mut turn).is_pending());
     p.clock.advance(chrono::Duration::seconds(1));
-    assert!(matches!(turn.await, Handled::Stuck(_)));
+    assert_eq!(turn.await, Handled::Done);
     let ask = asked(&p).remove(0).env;
     assert_eq!((ask.until.unwrap() - ask.time).num_days(), 14);
 }
@@ -1369,3 +1379,5 @@ async fn the_wait_for_a_reply_is_short_and_the_ask_outlasts_it() {
 mod drops;
 #[path = "landing_reconcile.rs"]
 mod reconcile;
+#[path = "landing_silence.rs"]
+mod silence;
