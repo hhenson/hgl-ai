@@ -30,20 +30,20 @@ fn compiler_job_budgets_follow_the_platform() {
         ("fmt", 128, 256, 2),
         ("clippy", 512, 6144, 8),
         ("check-analyser-layers", 512, 3072, 4),
-        ("test", 512, 6144, 8),
+        ("test", 448, 5376, 8),
         ("test-full", 512, 6144, 8),
     ];
     let linux = [
-        ("runtime-plain", 1024, 10240, 36),
+        ("runtime-plain", 1024, 10240, 14),
         ("runtime-plain-test", 128, 1024, 2),
-        ("runtime-sanitize", 1536, 12288, 40),
+        ("runtime-sanitize", 1536, 12288, 14),
         ("runtime-sanitize-test", 256, 1024, 2),
-        ("sdk-plain", 1024, 20480, 36),
-        ("sdk-full", 1024, 20480, 36),
-        ("sdk-sanitize", 1536, 30720, 44),
+        ("sdk-plain", 768, 15360, 18),
+        ("sdk-full", 768, 15360, 20),
+        ("sdk-sanitize", 1024, 20480, 29),
         ("sdk-sanitize-full", 1536, 30720, 44),
         ("build-tool-test", 512, 3072, 4),
-        ("core-cases", 1280, 12288, 16),
+        ("core-cases", 1024, 9216, 11),
         ("core-doc-examples", 1280, 6144, 8),
     ];
     let mac = [
@@ -1588,7 +1588,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             .iter()
             .map(|s| s.name.as_str())
             .collect::<Vec<_>>(),
-        ["compiler"]
+        ["script-tests", "compiler", "core-body-tests"]
     );
     assert!(r.plan(Platform::Windows, None).unwrap().is_empty());
 
@@ -1598,7 +1598,9 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
         [
             "rule-heads",
             "conformance-map",
+            "script-tests",
             "compiler",
+            "core-body-tests",
             "core-bodies",
             "conformance-rejections",
             "core-conformance-rejections",
@@ -1628,13 +1630,13 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "34a5debc69586ae642300130fd155abd20faef88",
+                "211357bce665d80d7b0b0fb4560a7f826412990f",
                 true
             ),
             (
                 "core",
                 "hgl_core",
-                "21892146446e8f4afb234cf0a8dbb897c945d3fa",
+                "9ca7aee956c5f01b2f82aac419956220b2faf2a6",
                 false
             ),
         ]
@@ -1730,8 +1732,20 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
     );
     assert_eq!(
         selected(&r, Platform::Linux, &["scripts/check_core_bodies.py"]),
-        ["compiler", "core-bodies"]
+        ["compiler", "core-body-tests", "core-bodies"]
     );
+    // hgl_core#683: changed Python suites run in the gate, the body checker's
+    // with the pinned compiler.
+    for platform in [Platform::Linux, Platform::Macos] {
+        assert_eq!(
+            selected(&r, platform, &["scripts/test_check_core_bodies.py"]),
+            ["script-tests", "compiler", "core-body-tests"]
+        );
+        assert_eq!(
+            selected(&r, platform, &["scripts/check_case_names.py"]),
+            ["script-tests"]
+        );
+    }
     assert_eq!(
         selected(
             &r,
@@ -1779,7 +1793,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
 
 /// hgl-ai#1940: hgl_core runs the run-output checker and its unit tests on Linux
 /// with the compiler step's environment, gated to Core, native, core_conformance
-/// cases/expectations, the checker scripts and recipes.
+/// cases/expectations, the checker and recipes.
 #[test]
 fn hgl_core_run_output_step_and_selection() {
     use hgl_ai_build::recipe::{Need, ParserKind};
@@ -1823,18 +1837,20 @@ fn hgl_core_run_output_step_and_selection() {
         ),
         ["conformance-map", "compiler", "core-run-output"]
     );
-    for path in [
-        "scripts/check_run_output.py",
-        "scripts/test_check_run_output.py",
-    ] {
+    let checker = "scripts/check_run_output.py";
+    assert_eq!(
+        selected(&r, Platform::Linux, &[checker]),
+        ["compiler", "core-run-output"]
+    );
+    assert!(
+        selected(&r, Platform::Macos, &[checker]).is_empty(),
+        "{checker} does not select macOS compiler"
+    );
+    // The checker's unit tests use a fake compiler (hgl_core#683).
+    for platform in [Platform::Linux, Platform::Macos] {
         assert_eq!(
-            selected(&r, Platform::Linux, &[path]),
-            ["compiler", "core-run-output"],
-            "{path}"
-        );
-        assert!(
-            selected(&r, Platform::Macos, &[path]).is_empty(),
-            "{path} does not select macOS compiler"
+            selected(&r, platform, &["scripts/test_check_run_output.py"]),
+            ["script-tests"]
         );
     }
     assert!(
@@ -1988,7 +2004,6 @@ fn hgl_core_conformance_map_step_and_selection() {
     for path in [
         ".gitmodules",
         "scripts/check_conformance.py",
-        "scripts/test_check_conformance.py",
         "tests/conformance/rule-map.json",
     ] {
         assert_eq!(
@@ -1998,10 +2013,16 @@ fn hgl_core_conformance_map_step_and_selection() {
         );
     }
     assert_eq!(
+        selected(&r, Platform::Linux, &["scripts/test_check_conformance.py"]),
+        ["conformance-map", "script-tests"]
+    );
+    assert_eq!(
         selected(&r, Platform::Linux, &["recipes/hgl_core.toml"]),
         [
             "conformance-map",
+            "script-tests",
             "compiler",
+            "core-body-tests",
             "core-bodies",
             "conformance-rejections",
             "core-conformance-rejections",
@@ -2977,7 +2998,9 @@ fn hgl_compiler_and_core_steps_can_overlap() {
     let core_groups = [
         "rule-heads",
         "conformance-map",
+        "script-tests",
         "compiler",
+        "core-body-tests",
         "core-bodies",
         "conformance-rejections",
         "core-conformance-rejections",

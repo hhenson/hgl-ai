@@ -1,0 +1,13 @@
+{
+  "model": {
+    "turn": "20261220T015000Z-host-a-impl-demo-7-1-2",
+    "done": "Fixed drain.",
+    "next": "Check the debug report."
+  },
+  "role": {
+    "turn": "20261220T015000Z-host-a-impl-demo-7-1-2",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "commits": ["4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"],
+    "asked": ["20261220-020100-ab0000", "ask-ready-worker"]
+  }
+}

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "health.v1: a unit's health. It is the `value` of the reply to `req.<unit>.health`, and the JSON result of a command unit's `<command> health`. The kit serves it. Each check is v2's doctor `Check` and `Level` (crates/install/src/doctor.rs); `version` and `unit` are added.",
+  "description": "health.v1: a unit's health. It is the `value` of the reply to `req.<unit>.health`, and the JSON result of a command unit's `<command> health`. The kit serves it. Each check is v2's doctor `Check` and `Level` (crates/install/src/doctor.rs); `version`, `unit`, `id` and `running_commit` are added.",
   "type": "object",
   "required": [
     "version",
@@ -16,6 +16,17 @@
       "description": "The unit's version.",
       "type": "string",
       "minLength": 1
+    },
+    "id": {
+      "description": "The instance id of the process that answers: the `id` of its own `up.v1`. During a hand-over two processes can answer. A reader that waits for one of them compares this id; an answer without it does not say which process gave it.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "running_commit": {
+      "description": "The full commit of a stamped build, as in `up.v1`.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
     },
     "checks": {
       "type": "array",
