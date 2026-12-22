@@ -117,16 +117,42 @@ static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(^|[\s"'`(=\[:])/[^/\s"'`<>(),:;][^\s"'`<>(),:;]*"#).expect("path pattern")
 });
 
+/// Put a name for each configured path that is absolute, where the text has
+/// it as a path or as the start of one. These can have spaces in them. A
+/// relative one tells nothing about the host and can be a plain word.
+fn name_paths(s: &str, known: &[(&std::path::Path, &str)]) -> String {
+    let mut s = s.to_owned();
+    for (path, name) in known {
+        let Some(path) = path.to_str().filter(|p| p.starts_with('/') && p.len() > 1) else {
+            continue;
+        };
+        let path = regex::escape(path.trim_end_matches('/'));
+        let whole = Regex::new(&format!(
+            r#"(^|[\s"'`(=\[:]){path}(?P<after>$|[/\s"'`<>(),:;])"#
+        ));
+        if let Ok(whole) = whole {
+            s = whole
+                .replace_all(&s, |m: &regex::Captures<'_>| {
+                    format!("{}{name}{}", &m[1], &m["after"])
+                })
+                .into_owned();
+        }
+    }
+    s
+}
+
 /// One line for readers on other hosts: also without this host's paths.
 /// `known` holds paths that can have spaces. The text itself stays local.
 pub fn shared(s: &str, known: &[&std::path::Path], max_bytes: usize) -> String {
-    let mut s = s.to_owned();
-    for path in known.iter().filter_map(|p| p.to_str()) {
-        if path.len() > 1 {
-            s = s.replace(path, "[path]");
-        }
-    }
+    let known: Vec<_> = known.iter().map(|p| (*p, "[path]")).collect();
+    let s = name_paths(s, &known);
     single_line(&LOCAL_PATH.replace_all(&s, "${1}[path]"), max_bytes)
+}
+
+/// One line for this host's log. The configured paths keep a name each, since
+/// a home directory is masked with all that follows it.
+pub fn local(s: &str, known: &[(&std::path::Path, &str)], max_bytes: usize) -> String {
+    single_line(&name_paths(s, known), max_bytes)
 }
 
 /// Mask sensitive text, escape control characters and bound the rendered bytes.
@@ -266,5 +292,28 @@ mod tests {
             assert_eq!(shared(text, &[root], 240), told);
         }
         assert!(shared(&"a ".repeat(400), &[], 240).len() <= 240);
+    }
+
+    #[test]
+    fn a_configured_path_is_named_only_where_the_text_has_that_path() {
+        let path = std::path::Path::new;
+        for (root, text, told) in [
+            // A relative root can be any word.
+            ("tester", "tester restarted", "tester restarted"),
+            ("token", "token=fixture", "[redacted]"),
+            ("token", "token: fixture", "[redacted]"),
+            ("/srv/a b", "/srv/a b/logs: denied", "[path]/logs: denied"),
+            ("/srv/a b/", "in /srv/a b: denied", "in [path]: denied"),
+            ("/srv/a", "/srv/ab/x: denied", "[path]: denied"),
+            ("/srv/a", "https://forge/srv/a", "https://forge/srv/a"),
+            ("/srv/a", "password=/srv/a", "[redacted]"),
+        ] {
+            assert_eq!(shared(text, &[path(root)], 300), told, "{root}: {text}");
+        }
+        let known = [(path("/home/someone/tester root"), "[root]")];
+        let text = "/home/someone/tester root/index/a: password=fixture\nis wrong";
+        let told = local(text, &known, 300);
+        assert_eq!(told, r"[root]/index/a: [redacted]\nis wrong");
+        assert!(local(&"a ".repeat(400), &known, 300).len() <= 300);
     }
 }

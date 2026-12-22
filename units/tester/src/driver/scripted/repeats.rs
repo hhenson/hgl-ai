@@ -70,3 +70,27 @@ fn an_unsaved_log_after_passes_judges_nothing() {
         "{reason}"
     );
 }
+
+/// The failure stays the result, and the exhausted host still gets no other step.
+#[test]
+fn a_host_out_of_memory_after_a_failure_stops_the_other_steps() {
+    use crate::build::HOST_OOM;
+    let mut build = Build::new(&[("suite", &[]), ("pending", &[])]);
+    build.opts.times = 2;
+    build.opts.keep_going = true;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+        assert_eq!(step.name, "suite");
+        std::fs::write(log, "broken\n").unwrap();
+        let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        StepRun {
+            exit: Some(if first { 101 } else { 137 }),
+            error: (!first).then(|| HOST_OOM.into()),
+            ..Default::default()
+        }
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    failed(&s);
+    assert_eq!(s.steps[1].status, StepStatus::Skipped);
+    assert_eq!(s.steps[1].reason.as_deref(), Some(HOST_OOM));
+}

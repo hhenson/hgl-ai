@@ -32,6 +32,8 @@ pub(super) struct Completion {
     pub summary: StepSummary,
     pub parsed: Parsed,
     pub unreachable: bool,
+    /// The host ran out of memory in some attempt, whatever the row says.
+    pub host_oom: bool,
 }
 
 /// One execution of a step: its workspace, and its command there.
@@ -356,7 +358,18 @@ impl StepContext<'_> {
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
         let mut versions = ArtifactVersions::new();
-        let (at, run) = match self.attempt(spec, cancel) {
+        let ready = self.attempt(spec, cancel).and_then(|at| {
+            // Repetitions are compared by their reports, so the first one
+            // leaves out what a prerequisite wrote, as the later ones do.
+            if self.opts.times > 1 {
+                versions = self.inherited(step, &at, cancel).map_err(|e| StepRun {
+                    error: Some(format!("could not list the reports before a run: {e}")),
+                    ..Default::default()
+                })?;
+            }
+            Ok(at)
+        });
+        let (at, run) = match ready {
             Ok(at) => {
                 let run = self
                     .exec
@@ -437,6 +450,7 @@ impl StepContext<'_> {
                         first.parsed.unnamed.1 += next.parsed.unnamed.1;
                         first.parsed.unnamed.2 += next.parsed.unnamed.2;
                         first.unreachable = next.unreachable;
+                        first.host_oom |= next.host_oom;
                         let row = &mut first.summary;
                         let more = next.summary;
                         row.artifacts.extend(more.artifacts);
@@ -457,8 +471,9 @@ impl StepContext<'_> {
                 joined.persist(&logs)?;
                 Ok(())
             };
+            // Only a pass needs the joined log. Any other outcome has its reason.
             if let Err(e) = repeat()
-                && first.summary.status != StepStatus::Fail
+                && first.summary.status == StepStatus::Pass
             {
                 first.summary.status = StepStatus::NotRun;
                 first.summary.reason = Some(format!("saving repeated test output: {e}"));
@@ -627,15 +642,15 @@ impl StepContext<'_> {
                 summary: st,
                 parsed: Parsed::default(),
                 unreachable: true,
+                host_oom: false,
             };
         }
+        let host_oom = r.error.as_deref() == Some(crate::build::HOST_OOM);
         st.exit = r.exit;
         st.limit = r.limit.map(String::from);
         st.status = if r.stopped {
             StepStatus::Stopped
-        } else if (r.launched.is_none() && r.error.is_some())
-            || matches!(r.error.as_deref(), Some(crate::build::HOST_OOM))
-        {
+        } else if (r.launched.is_none() && r.error.is_some()) || host_oom {
             StepStatus::NotRun
         } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
             StepStatus::Pass
@@ -729,6 +744,7 @@ impl StepContext<'_> {
             summary: st,
             parsed,
             unreachable: false,
+            host_oom,
         }
     }
 }
@@ -782,6 +798,7 @@ fn failed_rotation_preserves_observed_attempt_costs() {
             summary: row.clone(),
             parsed: Parsed::default(),
             unreachable: false,
+            host_oom: false,
         };
         let done = first.rotation_failed(
             StepSummary::new("suite", StepStatus::Running),

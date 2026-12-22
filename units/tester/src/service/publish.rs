@@ -60,20 +60,14 @@ pub(super) async fn started(h: &dyn Hub, r: &Value) -> Result<()> {
     .await?;
     Ok(())
 }
-pub(super) fn progress(
-    r: &Value,
-    seq: u64,
-    passed: u64,
-    failed: u64,
-    left: u64,
-    suite: Option<&str>,
-) -> Draft {
+pub(super) fn progress(r: &Value, seq: u64, now: &super::progress::Change) -> Draft {
+    let (passed, failed, left) = (now.passed, now.failed, now.left);
     let mut fields = vec![
         json!({"name":"passed","value":passed,"unit":"tests"}),
         json!({"name":"failed","value":failed,"unit":"tests"}),
         json!({"name":"suites_left","value":left,"unit":"suites"}),
     ];
-    if let Some(name) = suite {
+    if let Some(name) = &now.suite {
         fields.push(json!({"name":"suite","value":crate::redact::single_line(name, 200)}))
     }
     let mut v = json!({"work":{"kind":"run","id":r["id"]},"fields":fields});

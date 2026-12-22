@@ -274,6 +274,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
+use crate::client::summary::HUB_MESSAGE;
 use crate::{
     build::{BuildStatus, ReuseKind, StepStatus, Summary},
     exec::Cancel,
@@ -562,8 +563,19 @@ impl Worker {
     }
     /// The error in full goes to this host's log. Others get it without paths.
     fn told(&self, m: &Message, e: &anyhow::Error) -> String {
-        tracing::warn!(id = %m.env.id, kind = %m.env.kind, error = %format!("{e:#}"), "refused");
-        self.shared(&e.to_string(), 1024)
+        let (error, cause) = self.logged(e);
+        tracing::warn!(id = %m.env.id, kind = %m.env.kind, %error, %cause, "refused");
+        self.shared(&e.to_string(), HUB_MESSAGE)
+    }
+    /// An error and its first cause for this host's log.
+    fn logged(&self, e: &anyhow::Error) -> (String, String) {
+        let cfg = &self.lane.cfg;
+        let known = [
+            (cfg.contracts.as_path(), "[contracts]"),
+            (cfg.root.as_path(), "[root]"),
+        ];
+        let line = |s: String| crate::redact::local(&s, &known, HUB_MESSAGE);
+        (line(e.to_string()), line(e.root_cause().to_string()))
     }
     fn shared(&self, text: &str, max: usize) -> String {
         let cfg = &self.lane.cfg;
@@ -602,6 +614,8 @@ impl Worker {
                 && old["retry_request"] == r["retry_request"],
             "run id is already taken"
         );
+        // The row answers for its run, not the submission that repeats it.
+        crate::asker::of(old)?;
         Ok(())
     }
 
@@ -866,13 +880,16 @@ impl Worker {
                 }
             }
             Err(e) => {
-                tracing::warn!(%id, error = %format!("{e:#}"), "run ends without a result");
-                let reason = self.shared(&e.to_string(), 240);
+                let (error, cause) = self.logged(e);
+                tracing::warn!(%id, %error, %cause, "run ends without a result");
+                // The error itself tells the cause, not what is left to share.
+                let whole = e.to_string();
+                let reason = self.shared(&whole, 240);
                 r["status"] = "not-run".into();
-                if matches!(reason.as_str(), "ended" | "tester restarted") {
+                if matches!(whole.as_str(), "ended" | "tester restarted") {
                     r["not_run_cause"] = "ended".into()
                 }
-                if reason == "no tester for this platform" {
+                if whole == "no tester for this platform" {
                     r["not_run_cause"] = "no-tester".into()
                 }
                 r["reason"] = reason.into();

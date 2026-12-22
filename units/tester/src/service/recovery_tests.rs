@@ -689,7 +689,12 @@ async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
         run["about"] = about;
         // None of these has an asker who waits for a note.
         run.as_object_mut().unwrap().remove("notify");
-        run["asked"] = json!({"event":{"kind":"evt.builder.built","purpose":purpose}});
+        let source = match purpose {
+            "nightly" => "evt.scheduler.tick",
+            _ => "evt.builder.built",
+        };
+        run["asked"] = json!({"event":{"kind":source,"purpose":purpose,"build":run["build"],
+            "unit":run["unit"],"worktree_trigger":run["worktree_trigger"]}});
         h.doc_create(&key(field(&run, "id").unwrap()), run.clone())
             .await
             .unwrap();
@@ -720,5 +725,26 @@ async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
             .collect();
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].body["task"].is_object(), *bound, "{saved}");
+    }
+}
+
+#[test]
+fn a_local_log_line_names_its_file_and_holds_no_secret() {
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let recipe = "repo='password=fixture'\n[[step]]\nname='unit'\nrun='tests/check'\n";
+    let refused = crate::Recipe::parse(recipe).unwrap_err();
+    assert!(refused.to_string().contains("fixture"));
+    let long = "x".repeat(4000);
+    let file = root.path().join("index/a").display().to_string();
+    let e = anyhow::Error::from(refused).context(format!("cannot read {file}: {long}\n"));
+    let (error, cause) = w.logged(&e);
+    assert!(
+        error.starts_with("cannot read [root]/index/a: x"),
+        "{error}"
+    );
+    assert!(cause.contains("[redacted]"), "{cause}");
+    for line in [error, cause] {
+        assert!(line.len() <= HUB_MESSAGE && !line.contains("fixture") && !line.contains('\n'));
     }
 }
