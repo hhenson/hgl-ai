@@ -61,6 +61,14 @@ fn overlaps(c: &Info, unit: &str) -> bool {
     }
 }
 
+/// Whether nothing reads this worker's requests, under any name.
+pub fn unread(rows: &[Info], unit: &str) -> bool {
+    let name = request_consumer(unit);
+    !rows
+        .iter()
+        .any(|c| c.name.starts_with(&name) || overlaps(c, unit))
+}
+
 pub fn diagnose(
     rows: &[Info],
     unit: &str,
