@@ -14,7 +14,7 @@ use std::time::Duration;
 
 // Unlike an Instant relative to service startup this epoch is shared by
 // the incoming and outgoing process on the same host.
-fn monotonic() -> Duration {
+pub(crate) fn monotonic() -> Duration {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -27,6 +27,8 @@ fn monotonic() -> Duration {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 type Sample = Box<dyn Fn(&Rules) -> std::io::Result<Capacity> + Send + Sync>;
+/// The resident bytes of the step with this nonce, launched at this [`monotonic`] time.
+type Residency = fn(&str, Duration) -> Option<u64>;
 type Probe = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
 #[cfg(test)]
@@ -340,8 +342,11 @@ impl Running {
                 && self.launched.is_none())
     }
 
-    fn rss(&self, read: fn(&str) -> Option<u64>) -> Option<u64> {
-        self.slice.as_deref().and_then(read)
+    fn rss(&self, read: Residency) -> Option<u64> {
+        let launched = self.launched.unwrap_or_default();
+        self.slice
+            .as_deref()
+            .and_then(|nonce| read(nonce, launched))
     }
 
     fn starting_jobs(&self, since: Option<Duration>) -> usize {
@@ -416,7 +421,7 @@ pub struct Host {
     measures: Measures,
     #[cfg(test)]
     clock: Option<Clock>,
-    rss: fn(&str) -> Option<u64>,
+    rss: Residency,
     state: Mutex<State>,
     /// What this pool holds beside the lane's other builder processes on the host.
     ledger: Option<Ledger>,
@@ -428,50 +433,92 @@ pub struct Host {
 
 // The cap command owns the cgroup name. The private record nonce
 // identifies the processes of one reservation across launcher restarts.
-pub(crate) fn live_rss(nonce: &str) -> Option<u64> {
+pub(crate) fn live_rss(nonce: &str, launched: Duration) -> Option<u64> {
     if !cfg!(target_os = "linux") || !crate::container::valid_nonce(nonce) {
         return None;
     }
-    residency(crate::procs::table(), |pid| {
+    let own = crate::procs::cgroup(std::process::id()).ok()?;
+    let read = |pid| {
         let process = crate::procs::Process::open(pid)?;
-        if !process.carries(crate::container::NONCE_ENV, nonce)? {
-            return Ok(None);
+        let carries = match process.carries(crate::container::NONCE_ENV, nonce) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let cgroup = crate::procs::cgroup(pid)?;
+                let start = process.start_token()?;
+                return Ok(if may_be_the_steps(&own, &cgroup, start, launched) {
+                    Reading::Hidden
+                } else {
+                    Reading::Other
+                });
+            }
+            carries => carries?,
+        };
+        if !carries {
+            return Ok(Reading::Other);
         }
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
         // The pid is still this process, so the file was its own.
         process.signal(0)?;
         let Some(line) = status.lines().find_map(|l| l.strip_prefix("RssAnon:")) else {
             // It has given back its memory: it exits.
-            return Ok(Some(0));
+            return Ok(Reading::Step(0));
         };
         let kib = line.split_whitespace().next().map(str::parse::<u64>);
         let kib = kib
             .and_then(Result::ok)
             .ok_or(std::io::ErrorKind::InvalidData)?;
-        Ok(Some(kib.saturating_mul(1024)))
-    })
+        Ok(Reading::Step(kib.saturating_mul(1024)))
+    };
+    residency(crate::procs::table(), read)
+}
+
+/// Whether a process that may not be read can be of a step launched at `launched`. It is
+/// not where it is older: `start` is in clock ticks since boot, rounded down, and that
+/// clock is never behind [`monotonic`]. It is not where it is outside the tree of this
+/// user's service manager either: what a step starts stays in there, a detached or
+/// set-user-ID helper too. Without a manager only the age tells.
+fn may_be_the_steps(own: &str, cgroup: &str, start: u64, launched: Duration) -> bool {
+    // SAFETY: sysconf has no preconditions.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap_or(0);
+    let older = ticks > 0
+        && u128::from(start.saturating_add(1)) * 1_000_000_000
+            <= launched.as_nanos() * u128::from(ticks);
+    let manager = own
+        .split_inclusive('/')
+        .scan(0, |end, part| {
+            *end += part.len();
+            Some((*end, part))
+        })
+        .find(|(_, part)| part.starts_with("user@") && part.ends_with(".service/"));
+    !older && manager.is_none_or(|(end, _)| cgroup.starts_with(&own[..end]))
+}
+
+/// What one process is to a step.
+enum Reading {
+    /// The step's, with its resident bytes.
+    Step(u64),
+    Other,
+    /// It may be the step's, and what it holds is not known.
+    Hidden,
 }
 
 /// The sum of what `read` finds in the processes of `table` that are the step's. `None`
-/// where it can be too low: a read failed, or no process was found, though a step that
-/// was started has one. Its charge then stays whole. A process that has gone holds
-/// nothing. One that may not be read is another's, unless its parent is the step's.
+/// where it can be too low: a read failed, a process that may be the step's is hidden, or
+/// no process was found, though a step that was started has one. Its charge then stays
+/// whole. A process that has gone holds nothing.
 fn residency(
     table: std::io::Result<Vec<crate::procs::Proc>>,
-    read: impl Fn(u32) -> std::io::Result<Option<u64>>,
+    read: impl Fn(u32) -> std::io::Result<Reading>,
 ) -> Option<u64> {
-    let (mut found, mut hidden) = (BTreeMap::new(), Vec::new());
+    let mut sum = None;
     for p in table.ok()?.into_iter().filter(|p| !p.zombie) {
         match read(p.pid) {
-            Ok(Some(bytes)) => drop(found.insert(p.pid, bytes)),
-            Ok(None) => {}
+            Ok(Reading::Step(bytes)) => sum = Some(bytes.saturating_add(sum.unwrap_or(0))),
+            Ok(Reading::Other) => {}
             Err(e) if crate::procs::is_gone(&e) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => hidden.push(p.ppid),
-            Err(_) => return None,
+            Ok(Reading::Hidden) | Err(_) => return None,
         }
     }
-    let whole = !found.is_empty() && !hidden.iter().any(|parent| found.contains_key(parent));
-    whole.then(|| found.values().fold(0u64, |sum, n| sum.saturating_add(*n)))
+    sum
 }
 
 impl Host {
@@ -663,7 +710,7 @@ impl Host {
             },
             #[cfg(test)]
             clock: None,
-            rss: |_| None,
+            rss: |_, _| None,
             allows_slices,
             state: Mutex::default(),
             ledger,
@@ -2474,7 +2521,7 @@ mod tests {
             true,
             Some(Ledger::open(dir.path()).unwrap()),
         );
-        Arc::get_mut(&mut incoming).unwrap().rss = |name| (name == "resident").then_some(60);
+        Arc::get_mut(&mut incoming).unwrap().rss = |name, _| (name == "resident").then_some(60);
         let old = outgoing.build().client(|| {});
         let new = incoming.build().client(|| {});
         let held = old.take(60, false).unwrap();
@@ -2497,7 +2544,7 @@ mod tests {
         static SCRIPT: std::cell::RefCell<std::collections::VecDeque<bool>> = Default::default();
     }
 
-    fn resident(slice: &str) -> Option<u64> {
+    fn resident(slice: &str, _: Duration) -> Option<u64> {
         if SCRIPT.with(|s| s.borrow_mut().pop_front()) == Some(false) {
             return None;
         }
@@ -4217,30 +4264,56 @@ mod tests {
             rss: 0,
         };
         let table = || Ok(vec![proc(10, 1), proc(11, 10), proc(20, 1)]);
-        let sum = |third: fn() -> std::io::Result<Option<u64>>, at: u32| {
+        let sum = |third: fn() -> std::io::Result<Reading>, at: u32| {
             residency(table(), move |pid| match pid {
                 pid if pid == at => third(),
-                10 => Ok(Some(40)),
-                11 => Ok(Some(15)),
-                _ => Ok(None),
+                10 => Ok(Reading::Step(40)),
+                11 => Ok(Reading::Step(15)),
+                _ => Ok(Reading::Other),
             })
         };
         let gone = || Err(Error::from_raw_os_error(libc::ESRCH));
         let denied = || Err(ErrorKind::PermissionDenied.into());
         let no_descriptor = || Err(Error::from_raw_os_error(libc::EMFILE));
-        assert_eq!(sum(|| Ok(None), 20), Some(55));
+        assert_eq!(sum(|| Ok(Reading::Other), 20), Some(55));
         assert_eq!(sum(gone, 11), Some(40));
         assert_eq!(sum(|| Err(ErrorKind::NotFound.into()), 11), Some(40));
-        assert_eq!(sum(denied, 20), Some(55), "another user's process");
-        assert_eq!(sum(denied, 11), None, "a child of the step");
         for pid in [10, 11, 20] {
+            assert_eq!(sum(|| Ok(Reading::Hidden), pid), None);
+            assert_eq!(sum(denied, pid), None);
             assert_eq!(sum(no_descriptor, pid), None);
         }
-        let none = |_| Ok(None);
+        let none = |_| Ok(Reading::Other);
         assert_eq!(residency(table(), none), None, "no process of the step");
         assert_eq!(residency(Err(ErrorKind::Other.into()), none), None);
         let hold = Hold::new(60, 55, None, None);
         assert_eq!((hold.charged, hold.growth), (60, 0), "whole, no share");
+    }
+
+    /// hgl-ai#3008: a detached helper that may not be read has no parent of the step, so
+    /// only its age or its place proves it another's.
+    #[test]
+    fn a_hidden_process_is_anothers_only_by_age_or_place() {
+        // SAFETY: sysconf has no preconditions.
+        let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap();
+        let launched = Duration::from_secs(100);
+        let user = "/user.slice/user-7.slice/user@7.service/";
+        let own = format!("{user}app.slice/builder.service");
+        let ours = |cgroup: &str, start| may_be_the_steps(&own, cgroup, start, launched);
+        let step = format!("{user}app.slice/step.scope");
+        assert!(ours(&step, 101 * ticks), "a detached helper");
+        assert!(ours(&step, 100 * ticks), "started as the step was");
+        assert!(!ours(&step, 100 * ticks - 1), "older than the step");
+        assert!(!ours("/", 101 * ticks), "a kernel thread");
+        assert!(!ours("/system.slice/cron.service", 101 * ticks));
+        assert!(!ours(
+            "/user.slice/user-7.slice/user@70.service/a",
+            101 * ticks
+        ));
+        // Without a launch time, or a manager to look in, nothing is ruled out by it.
+        assert!(may_be_the_steps(&own, &step, 1, Duration::ZERO));
+        let system = |start| may_be_the_steps("/system.slice/b.service", "/", start, launched);
+        assert!(system(101 * ticks) && !system(99 * ticks));
     }
 
     #[test]
@@ -4263,7 +4336,7 @@ mod tests {
                 true,
                 Some(Ledger::open(dir.path()).unwrap()),
             );
-            Arc::get_mut(&mut h).unwrap().rss = |_| Some(RSS.load(Ordering::SeqCst));
+            Arc::get_mut(&mut h).unwrap().rss = |_, _| Some(RSS.load(Ordering::SeqCst));
             h
         };
         let (a, b) = (pool(), pool());

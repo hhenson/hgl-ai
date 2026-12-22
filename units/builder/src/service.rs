@@ -280,7 +280,7 @@ impl Worker {
             ..Reply::accepted()
         };
         match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) if r["status"] == "queued" => self.dispatch(h, id.into()),
+            Ok(_) if r["status"] == "queued" => self.start_queued(h, id).await?,
             Ok(_) => publish(h.as_ref(), &r).await?,
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?;
@@ -292,7 +292,7 @@ impl Worker {
                     "build id is already taken"
                 );
                 if old.value["status"] == "queued" {
-                    self.dispatch(h, id.into());
+                    self.start_queued(h, id).await?;
                 } else if old.value["status"] == "not-run" {
                     publish(h.as_ref(), &old.value).await?;
                 }
@@ -301,6 +301,18 @@ impl Worker {
             Err(e) => return Err(e.into()),
         }
         Ok(reply)
+    }
+    /// Start a build whose queued record is on the hub, or wake the successor for it.
+    /// A successor that came after this look at the owner finds the record in the queue.
+    /// One that came before may have missed it, so without the wake the caller must not
+    /// accept the build: the same request again gets here again.
+    async fn start_queued(&self, h: Bus, id: &str) -> Result<()> {
+        if self.leads(h.as_ref()).await? {
+            self.dispatch(h, id.into());
+        } else {
+            self.wake_successor(h.as_ref()).await?;
+        }
+        Ok(())
     }
     fn dispatch(&self, h: Bus, id: String) {
         let cancel = Cancel::default();
@@ -314,7 +326,7 @@ impl Worker {
             let result = worker.run_job(h.clone(), &id, &cancel).await;
             if worker.lost(h.as_ref(), &id).await {
                 tracing::warn!(%id, "build left to the successor");
-                worker.leave(&id).await;
+                worker.leave(h.as_ref(), &id).await;
             } else {
                 if let Err(error) = result {
                     tracing::warn!(%id,%error,"builder could not finish");
@@ -330,17 +342,24 @@ impl Worker {
             worker.finished.notify_one();
         });
     }
-    /// Give back a tree that a fenced build still has. Its record is the successor's.
-    async fn leave(&self, id: &str) {
+    /// Give back a tree that a fenced build still has. Its record is the successor's, and
+    /// may say nothing of the tree. Tree itself still names the build as the user, so a
+    /// successor that is woken, or a later start, finds what could not be given back.
+    async fn leave(&self, h: &dyn Hub, id: &str) {
         if !self.lane.holds(id) {
             return;
         }
-        let (lane, user) = (self.lane.clone(), id.to_owned());
-        let freed = tokio::task::spawn_blocking(move || lane.free_owned(&user)).await;
-        match freed.map_err(anyhow::Error::from).and_then(|r| r) {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(%id, "tree left to the successor"),
-            Err(e) => tracing::error!(%id,%e,"tree needs recovery"),
+        loop {
+            match self.free_owned(id).await {
+                Ok(true) => return,
+                Ok(false) => tracing::warn!(%id, "tree left to the successor"),
+                Err(e) => tracing::error!(%id,%e,"tree left to the successor"),
+            }
+            match self.wake_successor(h).await {
+                Ok(()) => return,
+                Err(e) => tracing::error!(%id,%e,"cannot tell the successor of the tree"),
+            }
+            self.kept_pause(h).await;
         }
     }
     /// Save the record of a build that this worker still owns. A successor's claim of
@@ -415,15 +434,20 @@ impl Worker {
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
         if !self.leads(h.as_ref()).await? {
-            // The record may be later than the successor's look at the queue.
-            owner::replace(h.as_ref(), &owner::late_doc(&self.lane.cfg.host), json!({})).await?;
             return Ok(());
         }
         let mut d = get(h.as_ref(), id).await?;
-        if d.value["host"] != self.lane.cfg.host || d.value["status"] != "queued" {
+        let queued =
+            |d: &Doc| d.value["host"] == self.lane.cfg.host && d.value["status"] == "queued";
+        if !queued(&d) {
             return Ok(());
         }
-        self.check_owner(&d.value)?;
+        // Only the job itself takes its record. Another write to it here would make the
+        // job's next one fail.
+        d = self.claim_record(h.as_ref(), d).await?;
+        if !queued(&d) {
+            return Ok(());
+        }
         let tree_lock = self.tree_lock(&d.value);
         let Some((mut main_guard, permit)) = self
             .claim_tree(h.as_ref(), &mut d, cancel, &tree_lock)

@@ -307,6 +307,101 @@ async fn a_checkout_that_comes_after_a_takeover_is_given_back() {
     assert_eq!(site.saved(FIRST).await["status"], "running");
 }
 
+/// hgl-ai#3028, item 2: the former builder cannot free such a checkout, and the record of
+/// the build, which the successor has ended, says nothing of it.
+#[tokio::test]
+async fn a_checkout_that_the_former_builder_could_not_free_is_the_successors_to_free() {
+    use std::io::{Read, Write};
+    // Dropped after the site: tree opens this pipe twice for one request.
+    let asked;
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let root = &site.fixture.root;
+    let answer = fs::read(root.join("make-response.json")).unwrap();
+    fs::remove_file(root.join("make-response.json")).unwrap();
+    let late = root.join("response.json");
+    let made = std::process::Command::new("mkfifo").arg(&late).status();
+    assert!(made.unwrap().success());
+    site.submit(FIRST).await;
+    // It opens once tree has the request.
+    let open = move || fs::File::options().write(true).open(late).unwrap();
+    let mut late = tokio::task::spawn_blocking(open).await.unwrap();
+    // The successor finds no checkout and ends the build.
+    let mut cfg = site.fixture.lane.cfg.clone();
+    cfg.root = root.join("next");
+    let next = Worker::new(Lane::new(cfg).await.unwrap());
+    let ownership = next.start(site.h.clone()).await.unwrap();
+    let ended = site.saved(FIRST).await;
+    assert!(
+        !pending(&ended) && ended["taking_tree"].is_null(),
+        "{ended}"
+    );
+    // Then the former builder gets it, and tree refuses to take it back.
+    let dir: Value = serde_json::from_slice(&answer).unwrap();
+    let row = json!([{"host":"host-a","key":PLACE,"path":dir["dir"],
+        "user":{"kind":"build","build":FIRST}}]);
+    fs::write(root.join("list.json"), row.to_string()).unwrap();
+    let free = fs::read(root.join("free.json")).unwrap();
+    fs::remove_file(root.join("free.json")).unwrap();
+    site.worker.fenced.cancel();
+    for c in site.worker.active.lock().unwrap().values() {
+        c.cancel();
+    }
+    // The first such wake, so the successor has looked only in its start until now.
+    let wake = owner::late_doc("host-a");
+    let told = site.memory.gate(&format!("get:{wake}"));
+    late.write_all(&answer).unwrap();
+    drop(late);
+    told.reached().await;
+    assert!(root.join("freed").is_file());
+    fs::remove_file(root.join("freed")).unwrap();
+    fs::write(root.join("free.json"), free).unwrap();
+    // The successor's own request, which the test reads as it comes.
+    let freed = root.join("freed");
+    let made = std::process::Command::new("mkfifo").arg(&freed).status();
+    assert!(made.unwrap().success());
+    let pipe = fs::File::options().read(true).write(true).open(freed);
+    asked = pipe.unwrap();
+    told.open();
+    let mut request = asked.try_clone().unwrap();
+    let read = tokio::task::spawn_blocking(move || {
+        let mut bytes = [0; 4096];
+        let n = request.read(&mut bytes).unwrap();
+        String::from_utf8_lossy(&bytes[..n]).into_owned()
+    });
+    let freed = read.await.unwrap();
+    assert!(freed.contains(PLACE) && freed.contains(FIRST), "{freed}");
+    site.worker.drained().await;
+    ownership.abort();
+}
+
+/// hgl-ai#3028, item 2: the same request comes to the successor while it takes over what
+/// the former builder accepted.
+#[tokio::test]
+async fn a_repeat_during_an_adoption_leaves_the_build_to_one_job() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    let busy = site.worker.slots.acquire().await.unwrap();
+    let name = key(FIRST);
+    site.h.doc_create(&name, site.ask(FIRST)).await.unwrap();
+    let listed = site.memory.gate(&format!("get:{name}"));
+    let repeat = async {
+        listed.reached().await;
+        let read = site.memory.gate(&format!("get:{name}"));
+        listed.open();
+        read.reached().await;
+        site.submit(FIRST).await;
+        tokio::task::yield_now().await;
+        read.open();
+    };
+    let (adopted, ()) = tokio::join!(site.worker.adopt(&site.h), repeat);
+    adopted.unwrap();
+    drop(busy);
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+    ownership.abort();
+}
+
 /// hgl-ai#3017
 #[tokio::test]
 async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {

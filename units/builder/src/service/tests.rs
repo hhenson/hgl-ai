@@ -239,7 +239,10 @@ async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
     assert!(memory.stored().is_empty());
     // What the first is still asked goes to the second, which had looked at the queue.
     r["id"] = SECOND.into();
-    first.submit(h.clone(), r).await.unwrap();
+    // It is not accepted while the second may have missed it.
+    memory.cut(&owner::late_doc("host-a"), 0);
+    first.submit(h.clone(), r.clone()).await.unwrap_err();
+    assert!(first.submit(h.clone(), r).await.unwrap().repeated);
     first.drained().await;
     let owner = second.generation.load(std::sync::atomic::Ordering::SeqCst);
     let mut late = h.doc_watch(&key(SECOND)).await.unwrap();
@@ -282,38 +285,67 @@ async fn a_takeover_ends_the_writes_that_were_under_way() {
     next.abort();
 }
 
+/// A scripted clock that tells how long each wait is, once it is armed.
+#[cfg(feature = "integration")]
+struct Waits {
+    clock: hgl_ai_kit::clock::ScriptedClock,
+    armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
+}
+
+#[cfg(feature = "integration")]
+#[async_trait]
+impl hgl_ai_kit::Clock for Waits {
+    fn now(&self) -> hgl_ai_kit::clock::Time {
+        self.clock.now()
+    }
+    async fn until(&self, time: hgl_ai_kit::clock::Time) {
+        let _ = self.armed.send(time - self.clock.now());
+        self.clock.until(time).await;
+    }
+}
+
 /// hgl-ai#3028, item 3
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_failed_listing_of_the_landings_is_tried_again() {
-    let (memory, clock) = MemoryHub::scripted();
+    let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+    let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let memory = MemoryHub::new(Arc::new(Waits {
+        clock: clock.clone(),
+        armed,
+    }));
     // An identity whose reads of the builder's documents the test can refuse.
     memory.grant("lane", "doc.builder.>");
     let h: Bus = Arc::new(memory.connect("lane"));
     let root = tempfile::tempdir().unwrap();
-    let worker = worker(root.path()).await;
+    // The retry is the only wait of 30 seconds.
+    let file = root.path().join("host.toml");
+    let others = "[builder.waits]\nreread = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
+    std::fs::write(&file, others).unwrap();
+    let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
+        "root":root.path(),"contracts":"unused","tree":"unused","checks":"unused",
+        "toolchain":"example"}))
+    .unwrap();
+    cfg.waits = crate::waits::Live::of(file);
+    let worker = Worker::new(Lane::new(cfg).await.unwrap());
     let ownership = worker.start(h.clone()).await.unwrap();
     let name = "doc.builder.landing.demo.12";
     let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"salvaged":true});
     h.doc_create(name, row).await.unwrap();
     memory.reads("lane", &["doc.builder.owner.>".into()]);
     worker.retry_landing.notify_one();
-    let mut turns = 0..1000;
-    // One turn of the lane at a time. Each passes the time of a retry.
-    let mut turn = async || {
-        turns.next().expect("no retry");
-        assert!(!ownership.is_finished(), "the lane ended");
-        clock.advance(chrono::Duration::seconds(31));
-        tokio::task::yield_now().await;
+    let mut armed = async || {
+        while waits.recv().await.unwrap() != chrono::Duration::seconds(30) {}
+        clock.advance(chrono::Duration::seconds(30));
     };
+    armed().await;
+    // The refused listing arms the next one.
     let listing = ("lane".to_owned(), "doc.builder.landing.>".to_owned());
-    while !memory.refused_reads().contains(&listing) {
-        turn().await;
-    }
+    armed().await;
+    assert!(memory.refused_reads().contains(&listing));
     memory.reads("lane", &["doc.builder.>".into()]);
-    while h.doc_get(name).await.unwrap().unwrap().value["done"] != true {
-        turn().await;
-    }
+    let mut landing = h.doc_watch(name).await.unwrap();
+    while landing.next().await.unwrap().unwrap().value["done"] != true {}
     ownership.abort();
 }
 

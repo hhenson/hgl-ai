@@ -498,6 +498,18 @@ impl Lane {
         self.taking.lock().unwrap().contains(id)
     }
 
+    /// The builds that have a checkout on this host, by tree's own list.
+    pub(crate) fn build_users(&self) -> Result<std::collections::BTreeSet<String>> {
+        let rows = self.tree("list", &[], None)?;
+        let users = rows.as_array().context("invalid tree list")?.iter();
+        Ok(users
+            .filter(|row| row["host"] == self.cfg.host && row["user"]["kind"] == "build")
+            .filter_map(|row| row["user"]["build"].as_str())
+            .filter(|id| crate::build::check_build_id(id).is_ok())
+            .map(str::to_owned)
+            .collect())
+    }
+
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
     pub fn free_owned(&self, id: &str) -> Result<bool> {
