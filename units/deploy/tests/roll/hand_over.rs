@@ -1,0 +1,320 @@
+//! Two processes of the unit run until the drain. Either can answer.
+use super::*;
+
+const PIN: &str = "req.rules.set";
+
+struct Answer {
+    id: Option<&'static str>,
+    ok: bool,
+}
+const fn says(id: &'static str, ok: bool) -> Answer {
+    Answer { id: Some(id), ok }
+}
+
+async fn as_service(f: &Fleet) {
+    f.seed_builder().await;
+    let h = f.hub("deploy");
+    let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
+    doc.value["services"] = json!(["builder"]);
+    h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
+}
+
+async fn up(f: &Fleet, id: &str, version: &str) {
+    let mut up = example("common/up.v1.examples/ok/started")["body"].clone();
+    up["running_commit"] = json!(version);
+    up["boot"] = json!(BOOT);
+    up["host"] = json!("demo");
+    up["id"] = json!(id);
+    f.check("up.v1", &up);
+    let up = Draft::new("evt.builder.up", up);
+    f.hub("builder").publish(up).await.unwrap();
+}
+
+// Play both processes behind the one consumer that they share. The last
+// answer repeats. Returns how often deploy asked.
+async fn apply(f: &Fleet, p: &Plan, local: &Fake, answers: &[Answer]) -> usize {
+    let builder = f.hub("builder");
+    let mut stream = builder.requests("builder").await.unwrap();
+    let mut asked = 0;
+    let play = async {
+        loop {
+            let delivery = stream.next().await.unwrap().unwrap();
+            let m = delivery.message.as_ref().unwrap();
+            assert_eq!(m.env.kind, "req.builder.health");
+            let a = &answers[asked.min(answers.len() - 1)];
+            let name = if a.ok { "healthy" } else { "a-failed-check" };
+            let mut health = example(&format!("common/health.v1.examples/ok/{name}"));
+            if let Some(id) = a.id {
+                health["id"] = json!(id);
+            }
+            asked += 1;
+            builder
+                .answer(m, Reply::value(health).body(&m.env.id))
+                .await
+                .unwrap();
+            delivery.ack().await.unwrap();
+        }
+    };
+    tokio::select! {
+        r = f.apply(p, local) => r.unwrap(),
+        () = play => {}
+    }
+    asked
+}
+
+async fn verifying(f: &Fleet) -> (Plan, Fake) {
+    as_service(f).await;
+    let local = Fake::new(false);
+    let p = f.tick().await;
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(state(f).await, "verifying");
+    up(f, "new", MAIN).await;
+    (f.tick().await, local)
+}
+
+async fn state(f: &Fleet) -> String {
+    let report = f.report().await;
+    report["units"]["builder"]["state"].as_str().unwrap().into()
+}
+
+async fn installed(f: &Fleet) -> Value {
+    f.report().await["units"]["builder"]["installed"].clone()
+}
+
+// The restored process is another one again, with a start of its own.
+async fn restored(f: &Fleet, local: &Fake, answers: &[Answer]) -> usize {
+    assert_eq!(state(f).await, "restoring");
+    up(f, "restored", OLD).await;
+    let p = f.tick().await;
+    let (asked, pin) = tokio::join!(
+        async {
+            let asked = apply(f, &p, local, answers).await;
+            // Checked here: a host left broken never asks for the pin.
+            assert_eq!(
+                (state(f).await.as_str(), installed(f).await),
+                ("idle", json!(OLD))
+            );
+            asked
+        },
+        f.answer("rules", PIN, json!({"changed":1}))
+    );
+    assert_eq!(pin.body["value"]["version"], OLD);
+    asked
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_new_process_is_rolled_back_though_the_old_one_answers_first() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    let asked = apply(&f, &p, &local, &[says("old", true), says("new", false)]).await;
+    assert_eq!(asked, 2);
+    let asked = restored(&f, &local, &[says("new", false), says("restored", true)]).await;
+    assert_eq!(asked, 2);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_new_process_is_kept_though_a_stuck_old_one_answers_first() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    let answers = [says("old", false), says("old", false), says("new", true)];
+    assert_eq!(apply(&f, &p, &local, &answers).await, 3);
+    assert_eq!(
+        (state(&f).await.as_str(), installed(&f).await),
+        ("idle", json!(MAIN))
+    );
+    assert_eq!(*local.calls.lock().unwrap(), ["check", "install"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_process_is_not_judged_by_the_failed_one() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[says("new", false)]).await;
+    assert_eq!(state(&f).await, "restoring");
+    up(&f, "restored", OLD).await;
+    let p = f.tick().await;
+    let answers = [says("new", true), says("restored", false)];
+    assert_eq!(apply(&f, &p, &local, &answers).await, 2);
+    assert_eq!(state(&f).await, "broken");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_only_from_another_process_fails_the_roll_in_time() {
+    // An answer without an ID says nothing about which process gave it.
+    for id in [Some("old"), None] {
+        let (f, running) = memory().await;
+        let (p, local) = verifying(&f).await;
+        let start = tokio::time::Instant::now();
+        let asked = apply(&f, &p, &local, &[Answer { id, ok: true }]).await;
+        assert!(asked > 2);
+        assert!(start.elapsed() <= std::time::Duration::from_secs(300));
+        // The version put back runs alone, so there it is enough.
+        let answers = [Answer { id: None, ok: true }];
+        restored(&f, &local, &answers).await;
+        running.stop().await.unwrap();
+    }
+}
+
+// The hub's clock stands still, so move the start of the stage instead.
+async fn in_stage_for(f: &Fleet, seconds: i64) {
+    let h = f.hub("deploy");
+    let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
+    let since = &mut doc.value["units"]["builder"]["since_us"];
+    *since = json!(since.as_i64().unwrap() - seconds * 1_000_000);
+    h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_answer_after_the_deadline_does_not_save_the_roll() {
+    // At 299 seconds the second question, two seconds on, is too late. At 300
+    // there is none.
+    for (spent, most) in [(299, 1), (300, 0), (400, 0)] {
+        let (f, running) = memory().await;
+        let (p, local) = verifying(&f).await;
+        in_stage_for(&f, spent).await;
+        let start = tokio::time::Instant::now();
+        let asked = apply(&f, &p, &local, &[says("old", true), says("new", true)]).await;
+        assert_eq!((asked, state(&f).await.as_str()), (most, "restoring"));
+        assert!(start.elapsed() <= std::time::Duration::from_secs(1));
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_process_is_still_asked_after_the_agent_was_away() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    apply(&f, &p, &local, &[says("new", false)]).await;
+    in_stage_for(&f, 400).await;
+    restored(&f, &local, &[says("restored", true)]).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pace_and_the_restored_minimum_are_settings_of_a_running_agent() {
+    let seconds = std::time::Duration::from_secs;
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    limits::write_limits(
+        &f,
+        "health_every_seconds = 50\nhealth_restored_seconds = 100",
+    );
+    let start = tokio::time::Instant::now();
+    let asked = apply(&f, &p, &local, &[says("old", true)]).await;
+    assert!((6..=7).contains(&asked), "{asked}");
+    // The minimum gives a roll no time after its deadline.
+    assert!((seconds(300)..seconds(301)).contains(&start.elapsed()));
+    assert_eq!(state(&f).await, "restoring");
+
+    // This file is refused, so the minimum is still 100 seconds.
+    limits::write_limits(&f, "health_restored_seconds = 1000");
+    up(&f, "restored", OLD).await;
+    in_stage_for(&f, 400).await;
+    let p = f.tick().await;
+    let start = tokio::time::Instant::now();
+    let asked = apply(&f, &p, &local, &[says("new", true)]).await;
+    assert!((2..=3).contains(&asked), "{asked}");
+    assert!((seconds(100)..seconds(101)).contains(&start.elapsed()));
+    assert_eq!(state(&f).await, "broken");
+    let limits = &f.report().await["limits"];
+    assert_eq!(limits["health_every_seconds"], 50);
+    assert_eq!(limits["health_restored_seconds"], 100);
+    let refused = limits["refused"].as_str().unwrap();
+    assert!(refused.contains("1000 <= 300"), "{refused}");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_process_that_restarts_is_known_by_its_latest_start() {
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    up(&f, "again", MAIN).await;
+    f.tick().await;
+    assert_eq!(apply(&f, &p, &local, &[says("again", true)]).await, 1);
+    assert_eq!(installed(&f).await, MAIN);
+    running.stop().await.unwrap();
+}
+
+#[cfg(feature = "integration")]
+struct Checked(bool);
+#[cfg(feature = "integration")]
+#[async_trait::async_trait]
+impl hgl_ai_kit::Unit for Checked {
+    async fn checks(&self, _: &hgl_ai_kit::Ctx) -> Vec<hgl_ai_kit::Check> {
+        match self.0 {
+            true => vec![hgl_ai_kit::Check::ok("own", "fine")],
+            false => vec![hgl_ai_kit::Check::fail("own", "broken", "replace it")],
+        }
+    }
+}
+
+// A real builder service. A test build has no commit stamp, so its own `up`
+// is repeated with the commit that this process stands for.
+#[cfg(feature = "integration")]
+async fn process(f: &Fleet, ok: bool, version: &str) -> hgl_ai_kit::Running {
+    let hub = f.clients["builder"].clone();
+    let running = hgl_ai_kit::Service::new("builder", "0.1.0", hub.clone())
+        .boot(parse_stamp(BOOT).unwrap(), Some("demo"))
+        .start(Checked(ok))
+        .await
+        .unwrap();
+    let operator = f.hub("operator");
+    let mut ups = operator
+        .consume("ups", &["evt.builder.up".into()])
+        .await
+        .unwrap();
+    loop {
+        let d = ups.next().await.unwrap().unwrap();
+        let mut up = d.message.as_ref().unwrap().body.clone();
+        d.ack().await.unwrap();
+        // The repeat of an earlier process, not this one's own.
+        if up["running_commit"] == OLD || up["running_commit"] == MAIN {
+            continue;
+        }
+        up["running_commit"] = json!(version);
+        hub.publish(Draft::new("evt.builder.up", up)).await.unwrap();
+        return running;
+    }
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn two_live_services_are_told_apart_on_jetstream() {
+    for good in [false, true] {
+        jetstream(async |f| {
+            as_service(f).await;
+            // The old process passes its check exactly when the new one fails.
+            let old = process(f, !good, OLD).await;
+            let local = Fake::new(false);
+            f.apply(&f.tick().await, &local).await.unwrap();
+            assert_eq!(state(f).await, "verifying");
+            let new = process(f, good, MAIN).await;
+            f.apply(&f.tick().await, &local).await.unwrap();
+            if good {
+                assert_eq!(state(f).await, "idle");
+                assert_eq!(installed(f).await, MAIN);
+                old.stop().await.unwrap();
+                new.stop().await.unwrap();
+                return;
+            }
+            assert_eq!(state(f).await, "restoring");
+            // As the helper does: stop the new one, restart the old one.
+            new.stop().await.unwrap();
+            old.stop().await.unwrap();
+            let restored = process(f, true, OLD).await;
+            let p = f.tick().await;
+            let ((), pin) = tokio::join!(
+                async { f.apply(&p, &local).await.unwrap() },
+                f.answer("rules", PIN, json!({"changed":1}))
+            );
+            assert_eq!(pin.body["value"]["version"], OLD);
+            assert_eq!(state(f).await, "idle");
+            assert_eq!(installed(f).await, OLD);
+            restored.stop().await.unwrap();
+        })
+        .await;
+    }
+}

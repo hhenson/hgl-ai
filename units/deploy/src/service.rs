@@ -1,5 +1,6 @@
 use super::*;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
+use limits::Limits;
 use nkeys::KeyPair;
 use proof::{Flight, Proof, Replaced, Roll};
 
@@ -16,6 +17,9 @@ pub struct Options {
     pub credential: PathBuf,
     pub signer: Option<PathBuf>,
     pub agent: Option<local::Config>,
+    /// The host file, for the settings that a running process reads again.
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
 }
 
 impl Options {
@@ -27,6 +31,7 @@ impl Options {
                 local.host_file = path.to_owned();
             }
         }
+        options.file = Some(path.to_owned());
         Ok(options)
     }
 
@@ -81,6 +86,11 @@ impl Deploy {
                 "requires deploy identity".into(),
             ));
         }
+        // Every event saves the set, so make room before the first one. A
+        // process that is still draining can win the save. Then it had room.
+        if let Err(e) = self.reduce(h.as_ref()).await {
+            tracing::warn!(error = %e, "cannot prune the deploy set");
+        }
         Service::new("deploy", env!("CARGO_PKG_VERSION"), h.clone())
             .boot(boot, Some(&self.options.host))
             .started(h.clock().now())
@@ -99,10 +109,57 @@ impl Deploy {
             .await
     }
 
-    async fn queue(&self, h: &dyn Hub, m: &Message, roll: Roll) -> Result<()> {
+    fn proof<'a>(&'a self, h: &'a dyn Hub) -> Proof<'a> {
+        Proof {
+            hub: h,
+            schemas: &self.schemas,
+            repo: &self.options.repo,
+            manifests: &self.options.manifests,
+        }
+    }
+
+    // The plan, with the limits that now apply to it. Changed ones are saved
+    // before the caller edits the plan: it can still refuse the request, and
+    // the next file can be a bad one.
+    async fn load(&self, h: &dyn Hub) -> Result<(Plan, Revision)> {
+        let (mut p, mut rev) = Plan::load(h).await?;
+        if p.limits.refresh(self.options.file.as_deref()) {
+            rev = p.save(h, rev).await?;
+        }
+        Ok((p, rev))
+    }
+
+    async fn reduce(&self, h: &dyn Hub) -> Result<()> {
+        // A full set has no room for new limits until it is pruned.
         let (mut p, rev) = Plan::load(h).await?;
-        if p.seen.insert(m.env.id.clone()) {
-            p.asks.insert(m.env.id.clone(), roll);
+        let limits = p.limits.refresh(self.options.file.as_deref());
+        let before = json!(p);
+        let pruned = async {
+            // An older service named a pending attempt only in its retries.
+            // The prune follows `runs`, and would drop that name.
+            p.restore_attempts(h, &self.options.repo).await?;
+            self.proof(h).reduce(&mut p).await
+        };
+        if let Err(e) = pruned.await {
+            self.load(h).await?;
+            return Err(e);
+        }
+        if limits || json!(p) != before {
+            p.save(h, rev).await?;
+        }
+        Ok(())
+    }
+
+    // Save the plan that admitted the roll. One read again could have lost
+    // the landing or the build to a prune of another process.
+    async fn queue(
+        &self,
+        h: &dyn Hub,
+        m: &Message,
+        (mut p, rev): (Plan, Revision),
+        roll: Roll,
+    ) -> Result<()> {
+        if p.take_request(&m.env.id, utc_stamp(m.env.time), roll)? {
             p.save(h, rev).await?;
         }
         Ok(())
@@ -121,6 +178,7 @@ impl Deploy {
             prior: b["prior"].as_str().map(String::from),
             ..Default::default()
         };
+        let (plan, rev) = self.load(h).await?;
         if b.get("host").is_some() {
             ensure!(m.env.sender == "deploy", "agent orders require deploy");
             let signed = SignedOrder {
@@ -134,8 +192,7 @@ impl Deploy {
             signed
                 .verify(string(&b["host"]), &self.options.keys)
                 .map_err(anyhow::Error::msg)?;
-            let (plan, _) = Plan::load(h).await?;
-            if let Some(f) = plan.flight.filter(|f| f.id() == m.env.id) {
+            if let Some(f) = plan.flight.as_ref().filter(|f| f.id() == m.env.id) {
                 ensure!(
                     f.signed.order == signed.order && f.signed.signature == signed.signature,
                     "wrong order"
@@ -144,7 +201,10 @@ impl Deploy {
             }
             // A delayed confirmation of an order we already issued must
             // never be interpreted as a fresh request to roll the unit.
-            ensure!(!plan.seen.contains(&m.env.id), "inactive signed order");
+            ensure!(
+                !prune::own_order(&m.env.id) && !plan.seen.contains(&m.env.id),
+                "inactive signed order"
+            );
             roll.signed = Some(signed);
         } else {
             ensure!(
@@ -155,12 +215,36 @@ impl Deploy {
                 "unknown sender"
             );
         }
-        self.queue(h, m, roll).await
+        // It would wait for a landing that is not coming.
+        ensure!(
+            plan.landed
+                .get(&roll.unit)
+                .is_some_and(|versions| versions.contains_key(&roll.version)),
+            "{} {} has not landed or is no longer kept",
+            roll.unit,
+            roll.version
+        );
+        // Its build would never come, and the other rolls would wait for it.
+        if let Some(s) = &roll.signed {
+            let op = &s.order.operation;
+            let key = host_key(&op.host);
+            let host = match h.doc_get(&key).await? {
+                Some(_) => Some(self.proof(h).host(&key).await?),
+                None => None,
+            };
+            roll.awaits = plan.awaits(op, host.as_ref())?;
+        }
+        self.queue(h, m, (plan, rev), roll).await
     }
 
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
+        // The save below stores the limits, once there is room for them.
         let (mut p, rev) = Plan::load(h).await?;
+        let limits = p.limits.refresh(self.options.file.as_deref());
         if m.place.seq <= p.seq {
+            if limits {
+                p.save(h, rev).await?;
+            }
             return Ok(());
         }
         p.restore_attempts(h, &self.options.repo).await?;
@@ -173,46 +257,35 @@ impl Deploy {
             }
             p.blocked = Some(e.to_string());
         }
+        self.proof(h).relieve(&mut p).await?;
         p.save(h, rev).await?;
         Ok(())
     }
 
     async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
-        let proof = Proof {
-            hub: h,
-            schemas: &self.schemas,
-            repo: &self.options.repo,
-            manifests: &self.options.manifests,
-        };
+        let proof = self.proof(h);
         p.last_round = stamp(h);
         let mut hosts = Map::new();
-        let mut names = p
-            .health
-            .active
-            .keys()
-            .map(|host| host_key(host))
-            .collect::<Set<_>>();
-        names.extend(h.doc_keys("doc.deploy.host.").await?);
         let mut unreadable = Vec::new();
-        for key in names {
-            let host = key
-                .strip_prefix("doc.deploy.host.")
-                .context("invalid host key")?;
-            let record = proof.host(&key).await.ok();
+        for (host, record) in proof.hosts().await? {
+            let record = record.ok();
             p.health
-                .observe(host, record.as_ref(), &p.main, &p.wanted, h.clock().now());
+                .observe(&host, record.as_ref(), &p.main, &p.wanted, h.clock().now());
             match record {
                 Some(host_doc) => {
-                    hosts.insert(host.to_owned(), host_doc);
+                    hosts.insert(host, host_doc);
                 }
-                None => unreadable.push(host.to_owned()),
+                None => unreadable.push(host),
             }
         }
+        p.health
+            .retain(|name| hosts.contains_key(name) || unreadable.iter().any(|u| u == name));
         ensure!(
             unreadable.is_empty(),
             "unreadable host reports for {}",
             unreadable.join(", ")
         );
+        proof.prune(p, &hosts).await?;
         if let Some(f) = &p.flight {
             let op = f.op();
             let r = hosts
@@ -223,7 +296,6 @@ impl Deploy {
             if r.completed.as_deref() != Some(f.id()) {
                 return Ok(());
             }
-            p.seen.insert(f.id().into());
             if let Some(id) = &f.request
                 && p.asks.get(id).is_some_and(|r| r.signed.is_some())
             {
@@ -377,6 +449,7 @@ impl Deploy {
                 .map(|(name, entry)| (name.clone(), entry.version.clone()))
                 .collect(),
         };
+        let orders = prune::next_order(p, &hosts)?;
         // Finish a partially rolled unit before considering its successors.
         let mut jobs = Vec::new();
         for (unit, version) in targets {
@@ -459,7 +532,7 @@ impl Deploy {
                     s.clone()
                 } else {
                     Order {
-                        id: digest((&p.tick, &op)),
+                        id: prune::order_id(orders, &digest((&p.tick, &op))),
                         operation: op,
                     }
                     .sign(&self.signer)
@@ -474,6 +547,7 @@ impl Deploy {
                     request: req.map(|(id, _)| id.clone()),
                     proof: fingerprint,
                 });
+                p.orders = orders;
                 return Ok(());
             }
             if !pending && let Some((id, _)) = req {
@@ -509,7 +583,7 @@ impl Proof<'_> {
         Ok((entry, checked.proof))
     }
 
-    async fn host(&self, key: &str) -> Result<Host> {
+    pub(crate) async fn host(&self, key: &str) -> Result<Host> {
         let doc = self
             .schemas
             .doc(self.hub, key, "doc.deploy.host.v1")
@@ -807,6 +881,35 @@ impl Unit for Deploy {
             )];
         };
         let mut checks = vec![];
+        let mut documents = vec![("set".to_owned(), prune::size(&plan), plan.limits.clone())];
+        for host in plan.health.active.keys() {
+            if let Some(d) = ctx.hub.doc_get(&host_key(host)).await.ok().flatten() {
+                let limits = serde_json::from_value(d.value["limits"].clone()).unwrap_or_default();
+                documents.push((host.clone(), prune::size(d.value), limits));
+            }
+        }
+        for (name, bytes, limits) in documents {
+            checks.push(match &limits.refused {
+                None => Check::ok(format!("{name}-limits"), limits.to_string()),
+                Some(why) => Check::warn(
+                    format!("{name}-limits"),
+                    format!("{why}. Still in force: {}", limits.values),
+                    "correct [deploy.limits] in the host file, no restart is needed",
+                ),
+            });
+            let warn = Limits::bytes(limits.warn);
+            if let Some(bytes) = bytes.ok().filter(|n| *n > warn) {
+                checks.push(Check::warn(
+                    format!("{name}-size"),
+                    format!(
+                        "{bytes} bytes, above limit warn {} ({warn} bytes), the hub refuses more than {}",
+                        limits.warn,
+                        hgl_ai_kit::hub::nats::MAX_DOC_BYTES
+                    ),
+                    "repair unreadable host reports or delete those of retired hosts, then see Limits in units/deploy/README.md",
+                ));
+            }
+        }
         for (host, conditions) in plan.health.active {
             for condition in conditions {
                 checks.push(Check::warn(
@@ -869,7 +972,7 @@ impl Unit for Deploy {
                 .transpose()?
                 .unwrap_or_default();
             let h = ctx.hub.as_ref();
-            let (p, _) = Plan::load(h).await?;
+            let (p, rev) = self.load(h).await?;
             let platforms = p
                 .landed
                 .get(unit)
@@ -885,12 +988,7 @@ impl Unit for Deploy {
                 "contract order".to_string(),
                 "pin and previous failure checks".into(),
             ];
-            let proof = Proof {
-                hub: h,
-                schemas: &self.schemas,
-                repo: &self.options.repo,
-                manifests: &self.options.manifests,
-            };
+            let proof = self.proof(h);
             for key in h.doc_keys("doc.deploy.host.").await? {
                 let host = proof.host(&key).await?;
                 if host.units.contains_key(unit) {
@@ -920,6 +1018,7 @@ impl Unit for Deploy {
             self.queue(
                 h,
                 m,
+                (p, rev),
                 Roll {
                     unit: unit.into(),
                     version: version.into(),

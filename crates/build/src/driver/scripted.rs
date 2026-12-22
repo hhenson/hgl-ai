@@ -1544,6 +1544,33 @@ fn pooled_build(
     b
 }
 
+/// hgl-ai#3051: a step's caps go without a share of the host only where the pool counted
+/// the step; a recipe cannot claim it.
+#[test]
+fn only_a_pooled_step_is_marked_as_admitted() {
+    let host = super::admission::Host::new(8 << 30, 8, true);
+    for pooled in [true, false] {
+        let mut build = pooled_build(&host, &[("a", 1, None)]);
+        if !pooled {
+            build.opts.admission = None;
+        }
+        let forged = (super::POOLED_ENV.to_owned(), "forged".to_owned());
+        build.recipe.env.extend([forged]);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let marks: Vec<_> = step
+                .env
+                .iter()
+                .filter(|(k, _)| k == super::POOLED_ENV)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(marks, if pooled { vec!["1"] } else { vec![] });
+            pass()
+        });
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        assert_eq!(statuses(&done.summary), [StepStatus::Pass]);
+    }
+}
+
 #[test]
 fn only_dispatchable_waiters_can_hold_up_other_builds() {
     for (group, busy, peer_can_start) in [
@@ -1732,7 +1759,7 @@ fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
     assert!(steps.iter().map(|s| s.name.as_str()).eq(names));
     assert_eq!(
         steps.iter().map(|s| s.memcap_bytes()).sum::<u64>(),
-        64 << 30
+        46 << 30
     );
     let groups: BTreeSet<_> = steps.iter().map(|s| s.cargo_group.as_deref()).collect();
     assert_eq!(groups.len(), names.len());

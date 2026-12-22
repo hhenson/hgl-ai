@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::Digest;
 
 use crate::clock::{Clock, Time, compact};
 
@@ -43,6 +44,17 @@ fn check_durable(durable: &str) -> Result<()> {
     if !is_token(durable) {
         return Err(HubError::Invalid(format!(
             "{durable:?} is not a durable name"
+        )));
+    }
+    Ok(())
+}
+
+/// A request is read only as a delivery, so its stream is refused by place.
+fn check_message_stream(place: &Place) -> Result<()> {
+    if ![EVENTS, NOTES].contains(&place.stream.as_str()) {
+        return Err(HubError::Invalid(format!(
+            "{:?} is not a message stream",
+            place.stream
         )));
     }
     Ok(())
@@ -526,6 +538,21 @@ pub struct Message {
 struct Wire {
     env: Envelope,
     body: Value,
+}
+
+/// What `msg` fixed: the hex SHA-256 of its fixed envelope and its body. A request asked
+/// again under its id is the same request only where this is the same.
+pub(crate) fn binding(msg: &Message) -> String {
+    let mut env = msg.env.fixed();
+    if msg.env.passed
+        && let Some(fields) = env.as_object_mut()
+    {
+        // Only the unit's private pass subject can attest that the asker named no host.
+        fields.remove("host");
+    }
+    let fixed = serde_json::json!({ "env": env, "body": msg.body });
+    let digest = sha2::Sha256::digest(fixed.to_string().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 enum NoteTarget<'a> {
@@ -1046,6 +1073,38 @@ pub trait Hub: Send + Sync {
     /// The event or note with the id `id`.
     async fn fetch(&self, id: &str) -> Result<Option<Message>>;
 
+    /// The event or note stored at `place`. A copy published again under an earlier
+    /// id has its own place. `None`: the stream holds no record there, as at sequence
+    /// zero, which no record has, or holds one that the kit cannot read. Any other
+    /// stream, that of the requests included, is [`HubError::Invalid`].
+    async fn read_at(&self, _place: &Place) -> Result<Option<Message>> {
+        Err(HubError::Invalid("reading by place is unsupported".into()))
+    }
+
+    /// The last place that the hub gave an event, also of one that it no longer holds;
+    /// sequence zero before the first. Read once, it is the fixed upper place of a read
+    /// with [`Self::event_next`], which no later event moves.
+    async fn events_tail(&self) -> Result<Place> {
+        Err(HubError::Invalid("bounded reads are unsupported".into()))
+    }
+
+    /// One step of a read of the events after `after` up to and including `through`, a
+    /// place that [`Self::events_tail`] gave: the event at the next place, or the gap
+    /// there. Begin after sequence zero, and go on after [`EventStep::place`]. Each place
+    /// up to `through` is accounted for once, so a read with no [`EventStep::Gap`] is
+    /// complete. An event that none of `filters` (`evt.builder.>`) matches is only passed.
+    ///
+    /// It reads by place: no consumer is made, nothing is acknowledged, and what a
+    /// durable name is given stays as it was. One call to the hub for each step.
+    async fn event_next(
+        &self,
+        _filters: &[String],
+        _after: &Place,
+        _through: &Place,
+    ) -> Result<EventStep> {
+        Err(HubError::Invalid("bounded reads are unsupported".into()))
+    }
+
     /// The delivery of the message at `place` to `identity`'s durable name `durable`
     /// is settled: acknowledged or terminated, so it is not given again. It confirms a
     /// settlement whose settler stopped before it could write it down. Both hubs
@@ -1081,6 +1140,85 @@ pub trait Hub: Send + Sync {
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
     /// (`state_keys`).
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>>;
+}
+
+/// One step of a bounded read of the events ([`Hub::event_next`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventStep {
+    /// The event at the next place.
+    Event(Box<Message>),
+    /// An event at the next place that the kit cannot read.
+    Unread(Malformed),
+    /// The stream holds an event at the next place, which no filter matches.
+    Passed(Place),
+    /// The stream holds no event from `first` to `last`, both included: aged out, purged
+    /// or lost. What was there is not known, so the read does not cover these places.
+    Gap { first: Place, last: Place },
+    /// The upper place is reached.
+    End,
+}
+
+impl EventStep {
+    /// The last place that this step covers: where the next step goes on from, and what a
+    /// reader keeps to go on from later. `None` at the end.
+    pub fn place(&self) -> Option<&Place> {
+        match self {
+            Self::Event(m) => Some(&m.place),
+            Self::Unread(m) => Some(&m.place),
+            Self::Passed(place) | Self::Gap { last: place, .. } => Some(place),
+            Self::End => None,
+        }
+    }
+}
+
+/// The step to the record at `place`, read as a delivery of it would be.
+fn event_step(subject: &str, bytes: &[u8], place: Place) -> EventStep {
+    match Message::decode_on(subject, bytes, place.clone()) {
+        Ok(m) => EventStep::Event(Box::new(m)),
+        Err(reason) => EventStep::Unread(Malformed {
+            subject: subject.to_owned(),
+            place,
+            bytes: bytes.to_vec(),
+            reason,
+        }),
+    }
+}
+
+/// Filters of events only, `evt.` and tokens, `*` for one and `>` for the rest.
+fn check_event_filters(filters: &[String]) -> Result<()> {
+    let good = |f: &str| {
+        let tokens: Vec<&str> = f.split('.').collect();
+        let last = tokens.len() - 1;
+        let token = |(i, t): (usize, &&str)| is_token(t) || *t == "*" || (*t == ">" && i == last);
+        tokens[0] == "evt" && last > 0 && tokens.iter().enumerate().all(token)
+    };
+    match filters.iter().find(|f| !good(f)) {
+        Some(f) => Err(HubError::Invalid(format!("{f:?} is not a filter of evt."))),
+        None => Ok(()),
+    }
+}
+
+/// The bounds of one step: the first sequence it may read, or `None` at the end. Both
+/// places are of the events.
+fn first_after(after: &Place, through: &Place) -> Result<Option<u64>> {
+    if let Some(p) = [after, through].into_iter().find(|p| p.stream != EVENTS) {
+        return Err(HubError::Invalid(format!("{p} is not a place of {EVENTS}")));
+    }
+    Ok((after.seq < through.seq).then(|| after.seq + 1))
+}
+
+/// The gap that a step from `first` finds, where the next event that the stream holds is
+/// at `found`: both hubs count it here.
+fn gap_before(first: u64, found: Option<u64>, through: &Place) -> Option<EventStep> {
+    let last = match found {
+        Some(seq) if seq == first => return None,
+        Some(seq) => through.seq.min(seq - 1),
+        None => through.seq,
+    };
+    Some(EventStep::Gap {
+        first: Place::new(EVENTS, first),
+        last: Place::new(EVENTS, last),
+    })
 }
 
 /// The unit a name belongs to: `evt.<unit>.x`, `req.<unit>.x`, `doc.<unit>.x`.
@@ -1262,6 +1400,7 @@ mod tests {
         let aside = crate::Aside {
             message: m.to_json(),
             place,
+            accepted_at: None,
             skip: None,
             unskip: None,
             extra: Map::new(),

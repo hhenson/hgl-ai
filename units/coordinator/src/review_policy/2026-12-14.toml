@@ -1,0 +1,66 @@
+# Owner's rule of 2026-12-14 (#2324), the second fixture:
+# GPT-only work takes Neon alone, or Sol; complex or unlabelled work on Sol adds a high-effort Astra final.
+
+[reviewers.neon]
+model = ["gemini-*-neon*"]
+[reviewers.sol]
+model = ["gpt-*-sol"]
+[reviewers.astra-high]
+model = ["gpt-*-astra"]
+effort = ["high", "xhigh"]
+
+[[rule]]
+id = "gpt-only-complex"
+when = { authors_within = ["gpt"], class = ["complex", "unknown"] }
+  [[rule.path]]
+  id = "neon"
+    [[rule.path.stage]]
+    id = "first"
+    reviewer = "neon"
+    proof = ["sender", "key", "bridge"]
+    seat_not_in = ["contributors"]
+    main = "current"
+    after_findings = true
+  [[rule.path]]
+  id = "sol-then-astra"
+    [[rule.path.stage]]
+    id = "first"
+    reviewer = "sol"
+    proof = ["sender", "key", "bridge"]
+    seat_not_in = ["contributors"]
+    main = "current"
+    after_findings = true
+    [[rule.path.stage]]
+    id = "final"
+    reviewer = "astra-high"
+    proof = ["sender", "key", "bridge"]
+    after = ["first"]
+    seat_not_in = ["contributors", "stage:first"]
+    main = "current"
+    after_findings = true
+
+[[rule]]
+id = "gpt-only"
+when = { authors_within = ["gpt"] }
+  [[rule.path]]
+  id = "one"
+    [[rule.path.stage]]
+    id = "first"
+    reviewer = { model = ["gemini-*-neon*", "gpt-*-sol"] }
+    proof = ["sender", "key", "bridge"]
+    seat_not_in = ["contributors"]
+    main = "current"
+    after_findings = true
+
+[[rule]]
+id = "other-family"
+  [[rule.path]]
+  id = "one"
+    [[rule.path.stage]]
+    id = "review"
+    proof = ["sender", "key", "bridge", "stamp"]
+    family_not_in = ["authors", "signers"]
+    seat_not_in = ["contributors"]
+    main = "any"
+    carry = ["merge", "same-patch", "generated", "delta"]
+    after_findings = true

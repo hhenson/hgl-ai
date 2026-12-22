@@ -250,6 +250,8 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         ("fleet.bridge_hosts.build-a", json!(["control"])),
         ("fleet", json!({"bridge_hosts":{"build-b":["control"]}})),
         ("fleet", json!({"owner_only":actions})),
+        ("builder.step_growth_percent.build-1", json!(50)),
+        ("builder", json!({"step_growth_percent":{"build-1":25}})),
     ];
     for (i, (key, value)) in cases.into_iter().enumerate() {
         let m = set(&format!("c{i}"), key, value);
@@ -268,6 +270,8 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         ("screen_rules", json!({})),
         ("accounts.b", Value::Null),
         ("fleet", json!({})),
+        ("builder", json!({})),
+        ("builder.step_growth_percent.build-1", Value::Null),
     ] {
         refuse_intact(&ctx, &controller(set("clear", key, value))).await;
     }
@@ -278,6 +282,7 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         "screen_rules",
         "accounts",
         "fleet",
+        "builder",
     ] {
         let same = ok(&ctx, &set(&format!("same-{key}"), key, doc[key].clone())).await;
         assert_eq!(same["state"], "unchanged", "{key}");
@@ -297,6 +302,25 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
     }
     refuse_intact(&ctx, &controller(set("drop", "accounts", Value::Null))).await;
     assert_eq!(current(&ctx).await["accounts"]["a"], limits);
+}
+
+#[tokio::test]
+async fn the_controller_neither_sets_a_builder_figure_nor_reverts_past_one() {
+    let (_, ctx) = fixture();
+    let first = ok(&ctx, &controller(set("one", "tasks_in_hand", json!(1)))).await;
+    let figure = set("figure", "builder.step_pool_gib.build-1", json!(96));
+    let refused = Rules.request(&ctx, &controller(figure.clone())).await;
+    assert_eq!(refused.state, State::Refused);
+    let why = "only the owner and the operator may set builder.step_pool_gib.build-1";
+    assert!(format!("{refused:?}").contains(why), "{refused:?}");
+    ok(&ctx, &figure).await;
+    refuse_intact(&ctx, &controller(revert("undo", &first["revision"]))).await;
+    assert_eq!(
+        current(&ctx).await["builder"],
+        json!({"step_pool_gib":{"build-1":96}})
+    );
+    // Its own keys stay open beside the figure.
+    ok(&ctx, &controller(set("two", "tasks_in_hand", json!(2)))).await;
 }
 
 #[tokio::test]

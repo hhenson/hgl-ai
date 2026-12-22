@@ -20,7 +20,7 @@ use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
 use hgl_ai_kit::testing::layout::{LaidOut, Layout};
-use hgl_ai_kit::{Clock, Message, Reply, ScriptedClock, Seat, State};
+use hgl_ai_kit::{Clock, Message, Place, Reply, ScriptedClock, Seat, State};
 use serde_json::json;
 
 const COMMON: &str = "operator = \"operator\"\n\
@@ -68,6 +68,7 @@ impl Nats {
             "rights",
             "stranger",
             "unread",
+            "bounds",
         ]
         .iter()
         .map(|u| unit(u, ""))
@@ -90,6 +91,7 @@ impl Nats {
         units.push(unit("intake", &ask("req.intake.x", "asker")));
         units.push(unit("late", &ask("req.late.x", "asker2")));
         units.push(unit("due", &ask("req.due.x", "asker3")));
+        units.push(unit("aside", &ask("req.aside.override", "asker")));
         let mut ids: Vec<&str> = vec![
             "stamp",
             "once",
@@ -106,11 +108,13 @@ impl Nats {
             "rights",
             "stranger",
             "unread",
+            "bounds",
             "noter",
             "answerer",
             "intake",
             "late",
             "due",
+            "aside",
         ];
         ids.extend(["per-host.host-a", "per-host.host-b", "per-host.host-c"]);
         let hub = LaidOut::start(&layout(&units), &ids).await;
@@ -141,6 +145,17 @@ impl Fixture for Nats {
             .unwrap();
     }
 
+    async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
+        let sent = self.hub.admin().publish(subject.to_owned(), bytes.into());
+        let ack = sent.await.unwrap().await.unwrap();
+        Place::new(&ack.stream, ack.sequence)
+    }
+
+    async fn remove(&self, place: &Place) {
+        let stream = self.hub.admin().get_stream(&place.stream).await.unwrap();
+        assert!(stream.delete_message(place.seq).await.unwrap());
+    }
+
     async fn check_request_time(&self, message: &Message) {
         // Work-queue retention removes the record on ack. Read it directly
         // before returning it for replay through the service.
@@ -164,6 +179,37 @@ impl Fixture for Nats {
 #[tokio::test]
 async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
+}
+
+/// A bounded read leaves no consumer behind and moves none, with the rights that the
+/// layout already gives every unit.
+#[tokio::test]
+async fn a_bounded_read_makes_no_consumer() {
+    let f = Nats::start().await;
+    let hub = f.connect("order").await;
+    let sent = hub
+        .publish(Draft::new("evt.order.x", json!({})))
+        .await
+        .unwrap();
+    drop(hub.consume("c", &["evt.order.>".into()]).await.unwrap());
+    let state = async || {
+        let mut stream = f.hub.admin().get_stream("EVT").await.unwrap();
+        let count = stream.info().await.unwrap().state.consumer_count;
+        let c = stream.consumer_info("order~c").await.unwrap();
+        (count, c.delivered, c.ack_floor, c.num_pending)
+    };
+    let before = state().await;
+    // An identity with no rows of its own.
+    let other = f.connect("stranger").await;
+    let through = other.events_tail().await.unwrap();
+    assert_eq!(through, sent.place);
+    let start = Place::new("EVT", 0);
+    let step = other
+        .event_next(&["evt.order.>".into()], &start, &through)
+        .await
+        .unwrap();
+    assert_eq!(step.place(), Some(&through));
+    assert_eq!(state().await, before);
 }
 
 // The old bridge interpolated the raw control name in both subjects.
@@ -569,6 +615,217 @@ async fn the_sample_unit_runs_under_its_own_identity() {
     let up = up.next().await.unwrap().unwrap();
     assert_eq!(up.message.unwrap().env.sender, "sample");
     running.stop().await.unwrap();
+}
+
+/// Answers with a value of as many characters as it is asked for.
+struct Sized;
+
+#[async_trait]
+impl hgl_ai_kit::Unit for Sized {
+    async fn request(&self, _: &hgl_ai_kit::Ctx, m: &Message) -> Reply {
+        let n = m.body["size"].as_u64().unwrap() as usize;
+        Reply::value(json!("x".repeat(n)))
+    }
+}
+
+/// Let `stream` take no more, or as before: a stand-in for a full store, which JetStream
+/// refuses with the same status, 503.
+async fn set_full(f: &Nats, stream: &str, full: bool) {
+    use async_nats::jetstream::stream::DiscardPolicy;
+    let mut s = f.hub.admin().get_stream(stream).await.unwrap();
+    let mut config = s.info().await.unwrap().config.clone();
+    config.max_bytes = if full { 1 } else { -1 };
+    config.discard = if full {
+        DiscardPolicy::New
+    } else {
+        DiscardPolicy::Old
+    };
+    f.hub.admin().update_stream(config).await.unwrap();
+}
+
+/// A reply that the hub cannot store now keeps its request: the service ends, and the
+/// next one answers it, by then late. One that may never be sent is still settled
+/// without an answer (hgl-ai#3037).
+#[tokio::test]
+async fn a_request_whose_reply_cannot_be_stored_now_is_kept() {
+    let f = Nats::start().await;
+    let asker = f.connect("asker").await;
+    let start = async || {
+        hgl_ai_kit::Service::new("answerer", "v1", f.connect("answerer").await)
+            .boot(f.clock.now(), None)
+            .start(Sized)
+            .await
+            .unwrap()
+    };
+    let ask = async |id: &str, size: usize| {
+        let until = f.clock.now() + chrono::Duration::seconds(30);
+        let draft = Draft::new("req.answerer.add", json!({ "size": size })).id(id);
+        asker.request(draft, until).await.unwrap()
+    };
+    let kept = async || {
+        let mut s = f.hub.admin().get_stream("REQ").await.unwrap();
+        s.info().await.unwrap().state.messages
+    };
+    let service = start().await;
+    set_full(&f, "REPLY", true).await;
+    let (none, ()) = tokio::join!(ask("full", 1), async {
+        let ended = service.join().await;
+        assert!(
+            matches!(ended, Err(HubError::Unreachable { .. })),
+            "{ended:?}"
+        );
+        f.clock.advance(chrono::Duration::seconds(31));
+    });
+    assert_eq!(none, Answer::NoAnswer { id: "full".into() });
+    assert_eq!(kept().await, 1);
+    set_full(&f, "REPLY", false).await;
+    let mut service = start().await;
+    let Answer::Reply(reply) = ask("full", 1).await else {
+        panic!("no reply")
+    };
+    assert_eq!(
+        reply.body,
+        json!({ "id": "full", "state": "done", "value": "x" })
+    );
+    // Larger than any message.
+    let (none, ()) = tokio::join!(ask("large", MAX_MESSAGE_BYTES), async {
+        let status = service.wait(|s| s.settled.len() == 2).await;
+        assert_eq!((status.answered.len(), status.unread.len()), (1, 1));
+        f.clock.advance(chrono::Duration::seconds(31));
+    });
+    assert_eq!(none, Answer::NoAnswer { id: "large".into() });
+    // Its status comes before its acknowledgement, which the stop waits for.
+    service.stop().await.unwrap();
+    assert_eq!(kept().await, 0);
+}
+
+/// A document that the hub could not make is not refused: the hub is away, whether the
+/// key is new or was deleted, and it is made once the hub can (hgl-ai#2787).
+#[tokio::test]
+async fn a_document_that_cannot_be_stored_now_is_the_hub_away() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let gone = docs.doc_create("doc.docs.gone", json!(1)).await.unwrap();
+    docs.doc_delete("doc.docs.gone", gone).await.unwrap();
+    let held = docs.doc_create("doc.docs.held", json!(1)).await.unwrap();
+    set_full(&f, "KV_doc_docs", true).await;
+    for name in ["doc.docs.new", "doc.docs.gone"] {
+        let made = docs.doc_create(name, json!(2)).await;
+        assert!(
+            matches!(made, Err(HubError::Unreachable { .. })),
+            "{name}: {made:?}"
+        );
+    }
+    set_full(&f, "KV_doc_docs", false).await;
+    for name in ["doc.docs.new", "doc.docs.gone"] {
+        docs.doc_create(name, json!(2)).await.unwrap();
+        let again = docs.doc_create(name, json!(3)).await;
+        assert!(matches!(again, Err(HubError::Conflict { expected: 0, .. })));
+        assert_eq!(docs.doc_get(name).await.unwrap().unwrap().value, json!(2));
+    }
+    let kept = docs.doc_get("doc.docs.held").await.unwrap().unwrap();
+    assert_eq!((kept.value, kept.revision), (json!(1), held));
+}
+
+/// A document that the hub dropped for its age, with a marker in its place, is not there,
+/// and a watch passes the marker over (hgl-ai#2824).
+#[tokio::test]
+async fn an_expired_document_is_not_there() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let name = "doc.docs.row";
+    let first = docs.doc_create(name, json!(1)).await.unwrap();
+    let mut watch = docs.doc_watch(name).await.unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap().revision, first);
+    let admin = f.hub.admin();
+    let store = admin.get_key_value("doc_docs").await.unwrap();
+    let mut raw = store.watch("row").await.unwrap();
+    let set_age = async |age: std::time::Duration| {
+        let mut s = admin.get_stream("KV_doc_docs").await.unwrap();
+        let mut config = s.info().await.unwrap().config.clone();
+        config.max_age = age;
+        config.duplicate_window = std::time::Duration::from_secs(1);
+        config.allow_message_ttl = true;
+        config.subject_delete_marker_ttl = Some(std::time::Duration::from_secs(600));
+        admin.update_stream(config).await.unwrap();
+    };
+    set_age(std::time::Duration::from_secs(1)).await;
+    let marker = raw.next().await.unwrap().unwrap();
+    assert!(marker.revision > first.0 && marker.value.is_empty());
+    // No age for what follows.
+    set_age(std::time::Duration::ZERO).await;
+    assert_eq!(docs.doc_get(name).await.unwrap(), None);
+    assert!(docs.doc_keys("doc.docs.").await.unwrap().is_empty());
+    let at = hgl_ai_kit::Revision(marker.revision);
+    assert_eq!(docs.doc_get_at(name, at).await.unwrap(), None);
+    let restored = docs.doc_create(name, json!(2)).await.unwrap();
+    let seen = watch.next().await.unwrap().unwrap();
+    assert_eq!((seen.revision, seen.value), (restored, json!(2)));
+}
+
+/// Fails its own check, or not: which of two processes it is.
+struct Checked(bool);
+
+#[async_trait::async_trait]
+impl hgl_ai_kit::Unit for Checked {
+    async fn checks(&self, _: &hgl_ai_kit::Ctx) -> Vec<hgl_ai_kit::Check> {
+        match self.0 {
+            true => vec![hgl_ai_kit::Check::ok("own", "fine")],
+            false => vec![hgl_ai_kit::Check::fail("own", "broken", "roll back")],
+        }
+    }
+}
+
+/// While an old and a new process of one unit run, either can take a health request.
+/// The answer names the one that gave it, by the `id` of its `up`.
+#[tokio::test]
+async fn health_names_which_of_two_live_processes_answered() {
+    let hub = LaidOut::start(&layout(&[unit("sample", "")]), &["sample", "operator"]).await;
+    let clock = ScriptedClock::at_epoch();
+    let as_ = async |id: &str| -> Arc<dyn Hub> {
+        let c: Arc<dyn Clock> = Arc::new(clock.clone());
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
+        hub
+    };
+    let operator = as_("operator").await;
+    let mut ups = operator
+        .consume("ups", &["evt.sample.up".into()])
+        .await
+        .unwrap();
+    let mut running = vec![];
+    let mut ids = vec![];
+    for good in [true, false] {
+        running.push(
+            hgl_ai_kit::Service::new("sample", "0.1.0", as_("sample").await)
+                .boot(clock.now(), None)
+                .start(Checked(good))
+                .await
+                .unwrap(),
+        );
+        let up = ups.next().await.unwrap().unwrap();
+        ids.push(up.message.as_ref().unwrap().body["id"].clone());
+        up.ack().await.unwrap();
+    }
+    assert_ne!(ids[0], ids[1]);
+    let ask = async || {
+        let until = clock.now() + chrono::Duration::seconds(30);
+        let answer = operator
+            .request(Draft::new("req.sample.health", json!({})), until)
+            .await
+            .unwrap();
+        let Answer::Reply(reply) = answer else {
+            panic!("no reply")
+        };
+        Reply::of(&reply.body).unwrap().1.value.unwrap()
+    };
+    for _ in 0..6 {
+        let health = ask().await;
+        let good = health["checks"][1]["level"] == "ok";
+        assert_eq!(health["id"], ids[usize::from(!good)]);
+    }
+    running.remove(0).stop().await.unwrap();
+    assert_eq!(ask().await["id"], ids[1]);
+    running.remove(0).stop().await.unwrap();
 }
 
 /// A reader goes on when the hub drops its consumer, as it drops an idle reader's or

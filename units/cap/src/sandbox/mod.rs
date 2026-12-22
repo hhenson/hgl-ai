@@ -12,6 +12,8 @@ use std::process::Command;
 mod agy;
 #[cfg(target_os = "linux")]
 mod linux;
+mod root;
+use root::Root;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Profile {
@@ -66,7 +68,9 @@ pub fn executable(name: &OsStr) -> io::Result<PathBuf> {
 
 struct LaunchOptions {
     role: Role,
-    writable: Vec<PathBuf>,
+    writable: Vec<Root>,
+    // The directories the caller named to read. For fetch, the checkouts.
+    readable: Vec<Root>,
     read: Vec<PathBuf>,
     credential: Option<PathBuf>,
     agy: Option<agy::Login>,
@@ -140,20 +144,33 @@ fn login_file(binding: &Path, program: &Path, args: &[OsString]) -> Option<PathB
 }
 
 impl LaunchOptions {
-    // The first fetch grant is the read-only checkout. Neither a second
-    // grant nor the per-run scratch directory may make it writable.
-    fn check_fetch_writes(&self, scratch: &Path) -> io::Result<()> {
-        if self.role == Role::Fetch
-            && let Some((work, extra)) = self.writable.split_first()
-            && extra
-                .iter()
-                .map(PathBuf::as_path)
-                .chain([scratch])
-                .any(|dir| dir.starts_with(work) || work.starts_with(dir))
-        {
-            return Err(io::Error::other("fetch writes overlap the checkout"));
+    // Grants add up, so a wider writable one would cancel a readable one.
+    // A step may write a build directory inside its source. A fetch may not
+    // write any part of a checkout, the per-run scratch directory included.
+    fn check_readable(&self, scratch: &Root) -> io::Result<()> {
+        let fetch = self.role == Role::Fetch;
+        for read in &self.readable {
+            for write in self.writable.iter().chain([scratch]) {
+                let inside = read.within(write);
+                if fetch && (inside || write.within(read)) {
+                    return Err(io::Error::other("fetch writes overlap the checkout"));
+                }
+                if inside {
+                    return Err(io::Error::other(
+                        "a readable directory is inside a writable one",
+                    ));
+                }
+            }
         }
         Ok(())
+    }
+
+    fn readable(mut self, dirs: &[PathBuf]) -> io::Result<Self> {
+        self.readable = dirs
+            .iter()
+            .map(|dir| Root::open(dir))
+            .collect::<io::Result<_>>()?;
+        Ok(self)
     }
 
     fn new(
@@ -189,9 +206,8 @@ impl LaunchOptions {
             .iter()
             .enumerate()
             .map(|(index, dir)| {
-                let path = std::path::absolute(dir)?;
-                let root = seatbelt::writable_root(&path)?;
-                if agy_run && index == session_index && root != path {
+                let root = Root::open(dir)?;
+                if agy_run && index == session_index && root.path != std::path::absolute(dir)? {
                     return Err(io::Error::other("redirected Agy session directory"));
                 }
                 Ok(root)
@@ -211,7 +227,7 @@ impl LaunchOptions {
         {
             let session = writable
                 .get(session_index)
-                .map(PathBuf::as_path)
+                .map(|root| root.path.as_path())
                 .filter(|dir| {
                     dir.parent().and_then(Path::file_name) == Some(OsStr::new("sessions"))
                 });
@@ -258,6 +274,7 @@ impl LaunchOptions {
         Ok(Self {
             role,
             writable,
+            readable: Vec::new(),
             read,
             credential,
             agy,
@@ -282,14 +299,16 @@ impl Launch {
     pub fn prepare(
         profile: Option<Profile>,
         writable: &[PathBuf],
+        readable: &[PathBuf],
         program: &Path,
         args: &[OsString],
     ) -> io::Result<Option<Self>> {
         // The reviewer example names its grants without an explicit profile.
-        if profile.is_none() && writable.is_empty() {
+        if profile.is_none() && writable.is_empty() && readable.is_empty() {
             return Ok(None);
         }
-        let opts = LaunchOptions::new(profile.unwrap_or(Profile::Seat), writable, program, args)?;
+        let opts = LaunchOptions::new(profile.unwrap_or(Profile::Seat), writable, program, args)?
+            .readable(readable)?;
         // A parent Seatbelt profile can grant the whole checkout. It cannot
         // stand in for the requested narrower grants, and profiles cannot nest.
         #[cfg(target_os = "macos")]
@@ -340,16 +359,20 @@ impl Launch {
         let placeholder = root.join("work");
         let scratch = root.join("scratch");
         std::fs::create_dir(&scratch)?;
-        if opts.writable.is_empty() {
+        // WORK is the read-only checkout of a fetch, else the first writable tree.
+        let fetch = opts.role == Role::Fetch;
+        let (first, state) = if fetch {
+            (opts.readable.first(), None)
+        } else {
+            (opts.writable.first(), opts.writable.get(1))
+        };
+        let [first, state] = [first, state].map(|root| root.map(|root| root.path.as_path()));
+        if first.is_none() {
             std::fs::create_dir(&placeholder)?;
         }
-        let work = opts.writable.first().unwrap_or(&placeholder);
-        opts.check_fetch_writes(&scratch)?;
-        let cache = if opts.role == Role::Fetch {
-            &scratch
-        } else {
-            work
-        };
+        let work = first.unwrap_or(&placeholder);
+        opts.check_readable(&Root::open(&scratch)?)?;
+        let cache: &Path = if fetch { &scratch } else { work };
         let network = match opts.role {
             Role::Seat => Network::LoopbackSeat(443),
             // net-local excludes SSH and v2's default egress proxy port.
@@ -363,14 +386,15 @@ impl Launch {
             work,
             cache,
             &scratch,
-            opts.writable.get(1).map(PathBuf::as_path),
+            state,
             &scratch,
             &scratch,
         )?;
+        run.check_roots(work, cache, state)?;
         if opts.role == Role::BuilderStep {
             run = run.builder_step(false);
         }
-        if opts.writable.is_empty() {
+        if first.is_none() {
             run.deny_tree(&placeholder)?;
         }
         run.grant_program(program)?;
@@ -386,7 +410,6 @@ impl Launch {
             run.grant_login_file(path);
         }
         if let Some(login) = &opts.agy {
-            run.check_seat_roots(work, opts.writable.get(1).map(PathBuf::as_path))?;
             // Only the adaptor sees the original HOME. HUB_CONFIG and the
             // scratch grants still refer to Seatbelt's private directory.
             run.set_env("HOME", &login.home);
@@ -400,8 +423,16 @@ impl Launch {
             let granted = run.grant(host, false)?;
             run.set_env(hgl_ai_kit::settings::HOST_FILE_ENV, granted);
         }
-        for path in opts.writable.iter().skip(1) {
-            run.grant_prepared_scratch(path)?;
+        for root in opts.writable.iter().skip(usize::from(!fetch)) {
+            run.grant_prepared_scratch(&root.path)?;
+        }
+        for root in opts.readable.iter().skip(usize::from(fetch)) {
+            run.grant_readable(&root.path)?;
+        }
+        if fetch {
+            for root in &opts.readable {
+                run.deny_git(&root.path)?;
+            }
         }
         run.stdio_file(&marker)?;
         run.deny_file(&record)?;
@@ -915,6 +946,95 @@ fn seatbelt_grants_and_names_an_explicit_host_file() {
     }
 }
 
+// The generated grants, which a confined builder step cannot apply.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn seatbelt_reads_but_never_writes_a_readable_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let [src, clone, build, cache] = ["src", "clone", "src/build", "cache"].map(|d| root.join(d));
+    for dir in [&build, &clone, &cache] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let program = Path::new("/bin/sh");
+    for (profile, writable) in [
+        (Profile::Build, vec![build]),
+        (Profile::Build, vec![]),
+        (Profile::Fetch, vec![cache.clone()]),
+        (Profile::Fetch, vec![]),
+    ] {
+        let fetch = matches!(profile, Profile::Fetch);
+        let opts = LaunchOptions::new(profile, &writable, program, &[])
+            .unwrap()
+            .readable(&[src.clone(), clone.clone()])
+            .unwrap();
+        let launch = Launch::seat(&opts, program).unwrap();
+        let command = launch.command(program).unwrap();
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        let rules = args[args.iter().position(|a| *a == "-p").unwrap() + 1];
+        let keys = |path: &Path| -> Vec<&str> {
+            args.iter()
+                .filter_map(|a| a.split_once('='))
+                .filter(|(_, value)| Path::new(value) == path)
+                .map(|(key, _)| key)
+                .collect()
+        };
+        for path in [&src, &clone] {
+            let keys = keys(path);
+            assert_eq!(keys.len(), 1, "{path:?}");
+            let key = keys[0];
+            assert!(rules.contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#)));
+            assert!(!rules.contains(&format!(r#"file-write* (subpath (param "{key}"))"#)));
+            // A fetch has the network: no checkout's .git, at any depth.
+            let git = seatbelt::git_entries(path).unwrap();
+            let git = args
+                .iter()
+                .filter_map(|a| a.split_once('='))
+                .find(|(_, value)| OsStr::new(value) == git)
+                .map(|(key, _)| key);
+            assert_eq!(git.is_some(), fetch, "{path:?}");
+            if let Some(key) = git {
+                assert!(rules.contains(&format!(r#"(string-append "^" (param "{key}") "(/|$)")"#)));
+            }
+        }
+        if fetch {
+            for path in &writable {
+                let key = keys(path)[0];
+                let rule = format!(r#"(allow file-read* file-write* (subpath (param "{key}")))"#);
+                assert!(rules.contains(&rule));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_parent_changed_after_the_check_never_reaches_the_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let program = Path::new("/bin/sh");
+    for profile in [Profile::Build, Profile::Fetch] {
+        for tree in ["checked/tree", "other/tree"] {
+            std::fs::create_dir_all(root.join(tree)).unwrap();
+        }
+        let first = [root.join("checked/tree")];
+        let (writable, readable) = match profile {
+            Profile::Fetch => (&[][..], &first[..]),
+            _ => (&first[..], &[][..]),
+        };
+        let opts = LaunchOptions::new(profile, writable, program, &[])
+            .unwrap()
+            .readable(readable)
+            .unwrap();
+        std::fs::rename(root.join("checked"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(root.join("other"), root.join("checked")).unwrap();
+        let error = Launch::seat(&opts, program).err().unwrap();
+        assert_eq!(error.to_string(), "redirected grant directory");
+        std::fs::remove_file(root.join("checked")).unwrap();
+        std::fs::remove_dir_all(root.join("moved")).unwrap();
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn private_scratch_is_outside_work_and_builder_loopback_is_local() {
@@ -927,7 +1047,16 @@ fn private_scratch_is_outside_work_and_builder_loopback_is_local() {
         } else {
             std::slice::from_ref(&checkout)
         };
-        let opts = LaunchOptions::new(profile, dirs, program, &[]).unwrap();
+        let fetch = matches!(profile, Profile::Fetch);
+        let (writable, readable) = if fetch {
+            (&[][..], dirs)
+        } else {
+            (dirs, &[][..])
+        };
+        let opts = LaunchOptions::new(profile, writable, program, &[])
+            .unwrap()
+            .readable(readable)
+            .unwrap();
         let launch = Launch::seat(&opts, program).unwrap();
         let command = launch.command(program).unwrap();
         let mut args = command.get_args().map(|arg| arg.to_str().unwrap());

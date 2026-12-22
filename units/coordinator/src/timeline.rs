@@ -18,21 +18,52 @@ struct Part {
     folded: Fold,
 }
 
-async fn read_part(hub: &dyn Hub, task: &Task, number: usize) -> Result<Part> {
-    let mut key = format!("doc.state.timeline.{}", task.key());
+/// The first timeline part, which carries the folded place.
+pub(crate) fn key(task: &Task) -> String {
+    format!("doc.state.timeline.{}", task.key())
+}
+
+/// The place a first timeline part has been folded through.
+pub(crate) fn folded_in(first: &serde_json::Value) -> Option<u64> {
+    first["folded"]["place"].as_u64()
+}
+
+pub(crate) async fn folded(hub: &dyn Hub, task: &Task) -> Result<Option<u64>> {
+    Ok(hub
+        .doc_get(&key(task))
+        .await?
+        .and_then(|d| folded_in(&d.value)))
+}
+
+async fn read_part(hub: &dyn Hub, task: &Task, number: usize) -> Result<Option<Part>> {
+    let mut key = key(task);
     if number > 1 {
         key.push_str(&format!(".{number}"));
     }
-    let doc = hub
-        .doc_get(&key)
-        .await?
-        .context("waiting for task timeline")?;
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(None);
+    };
     let part: Part = serde_json::from_value(doc.value)?;
     ensure!(
         part.task == *task && part.part.unwrap_or(1) == number,
         "wrong timeline part"
     );
-    Ok(part)
+    Ok(Some(part))
+}
+
+async fn read_parts(hub: &dyn Hub, task: &Task) -> Result<Option<Vec<Part>>> {
+    let Some(first) = read_part(hub, task, 1).await? else {
+        return Ok(None);
+    };
+    let count = first.parts.unwrap_or(1);
+    let mut parts = vec![first];
+    for number in 2..=count {
+        let Some(part) = read_part(hub, task, number).await? else {
+            return Ok(None);
+        };
+        parts.push(part);
+    }
+    Ok(Some(parts))
 }
 
 #[derive(Deserialize)]
@@ -46,6 +77,28 @@ struct Event {
     place: u64,
     id: String,
     kind: String,
+}
+
+/// The task's retained events of one kind in EVT order, and the place
+/// through which the state unit has folded the timeline (none when it is
+/// absent).
+pub(crate) async fn events(
+    hub: &dyn Hub,
+    task: &Task,
+    kind: &str,
+) -> Result<(Vec<(String, u64)>, Option<u64>)> {
+    let Some(parts) = read_parts(hub, task).await? else {
+        return Ok((Vec::new(), None));
+    };
+    let folded = parts.iter().map(|p| p.folded.place).max();
+    let mut turns: Vec<_> = parts
+        .into_iter()
+        .flat_map(|p| p.rows)
+        .filter(|e| e.kind == kind)
+        .map(|e| (e.id, e.place))
+        .collect();
+    turns.sort_by_key(|(_, at)| *at);
+    Ok((turns, folded))
 }
 
 pub(crate) struct Label {
@@ -65,12 +118,9 @@ pub(crate) async fn labels(
     if anchor == through {
         return Ok(Vec::new());
     }
-    let first = read_part(hub, task, 1).await?;
-    let count = first.parts.unwrap_or(1);
-    let mut parts = vec![first];
-    for number in 2..=count {
-        parts.push(read_part(hub, task, number).await?);
-    }
+    let parts = read_parts(hub, task)
+        .await?
+        .context("waiting for task timeline")?;
     ensure!(
         parts.iter().any(|p| p.folded.place > through.0
             || (p.folded.place == through.0 && p.folded.id == through.1)),
