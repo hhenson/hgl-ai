@@ -2642,6 +2642,10 @@
                           "after_findings": {
                             "type": "boolean",
                             "description": "Require a receipt later than every finding at the head. Defaults to false."
+                          },
+                          "writer_family_counts": {
+                            "type": "boolean",
+                            "description": "Added (#3470): whether a receipt counts whose reviewer is of a family that wrote the change. Defaults to false: such a receipt is refused, also where family_not_in does not name the authors. With true the family alone refuses nothing here, and family_not_in and seat_not_in still exclude what they name. A receipt states its true family either way."
                           }
                         },
                         "required": [
