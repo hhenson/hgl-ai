@@ -14,7 +14,8 @@
         {
           "stream": "EVT",
           "subject": "evt.roles.receipt",
-          "after": 4100
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
         }
       ],
       "settings": "043a718774c572bd8a25adbeb1bfcd5c0256ae11cecf9f9c3f925d0e52beaf89"

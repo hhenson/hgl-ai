@@ -17,32 +17,38 @@
         {
           "stream": "EVT",
           "subject": "evt.roles.receipt",
-          "after": 4100
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
         },
         {
           "stream": "EVT",
           "subject": "evt.builder.>",
-          "after": 4100
+          "after": 4100,
+          "created": "2026-12-20T04:15:30.123456789Z"
         },
         {
           "stream": "KV_doc_rules",
           "subject": "$KV.doc_rules.rules",
-          "after": 31
+          "after": 31,
+          "created": "2026-12-20T04:15:31.5Z"
         },
         {
           "stream": "KV_doc_builder",
           "subject": "$KV.doc_builder.build.20261222-120000-ab0001",
-          "after": 870
+          "after": 870,
+          "created": "2026-12-20T04:15:31.75Z"
         },
         {
           "stream": "KV_doc_tester",
           "subject": "$KV.doc_tester.run.>",
-          "after": 512
+          "after": 512,
+          "created": "2026-12-20T04:15:32Z"
         },
         {
           "stream": "KV_doc_owner",
           "subject": "$KV.doc_owner.thread.>",
-          "after": 0
+          "after": 44,
+          "created": "2026-12-20T04:15:32.25Z"
         }
       ],
       "settings": "043a718774c572bd8a25adbeb1bfcd5c0256ae11cecf9f9c3f925d0e52beaf89"

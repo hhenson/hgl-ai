@@ -63,9 +63,10 @@
                     "properties": {
                       "stream": {"description": "`EVT`, or a unit's bucket as its stream, `KV_doc_<unit>`.", "type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
                       "subject": {"description": "One subject, or a filter for a set. A document's key is `$KV.doc_<unit>.<key>`.", "type": "string", "pattern": "^[^\\s]+$"},
-                      "after": {"description": "How far the lander has read the subject: a document's revision, or the stream's last sequence from before the read. 0: from the start.", "type": "integer", "minimum": 0}
+                      "after": {"description": "How far the lander has read the subject: a document's revision, or the stream's last sequence from before the read. For a subject with nothing on it, that is also the stream's last sequence. The receiver refuses if the stream no longer holds everything after it, because a later message could have been stored and removed.", "type": "integer", "minimum": 0},
+                      "created": {"description": "When the hub made the stream, as its stream info says. A stream that was deleted and made again has another time, and the receiver refuses.", "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"}
                     },
-                    "required": ["stream", "subject", "after"]
+                    "required": ["stream", "subject", "after", "created"]
                   }
                 },
                 "settings": {
