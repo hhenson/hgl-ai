@@ -18,11 +18,46 @@ struct Landing {
     _overriders: Vec<String>,
 }
 
+/// A row of `landing.revoked`, refused unless it is exact. A row read loosely
+/// would revoke nothing, or all that its host ever sent.
 #[derive(Debug, Deserialize)]
+#[serde(try_from = "BTreeMap<String, toml::Value>")]
 struct Revocation {
     identity: String,
     through_seq: Option<NonZeroU64>,
 }
+impl TryFrom<BTreeMap<String, toml::Value>> for Revocation {
+    type Error = &'static str;
+    fn try_from(row: BTreeMap<String, toml::Value>) -> Result<Self, Self::Error> {
+        let identity = row
+            .get("identity")
+            .and_then(toml::Value::as_str)
+            .filter(|id| id.strip_prefix("bridge.").is_some_and(host_token))
+            .ok_or("revoked identity must be bridge.<host>")?;
+        // A float is refused even when integral: TOML may have rounded it.
+        let through_seq = row
+            .get("through_seq")
+            .map(|n| {
+                n.as_integer()
+                    .and_then(|n| NonZeroU64::new(u64::try_from(n).ok()?))
+                    .ok_or("revoked through_seq must be an integer from 1")
+            })
+            .transpose()?;
+        Ok(Self {
+            identity: identity.into(),
+            through_seq,
+        })
+    }
+}
+
+fn host_token(host: &str) -> bool {
+    (1..=32).contains(&host.len())
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
 #[derive(Debug, Deserialize)]
 struct Github {
     gate: BTreeMap<String, Gate>,
@@ -247,6 +282,50 @@ mod tests {
                 serde_json::from_value::<LandingSettings>(file).is_err(),
                 "{paths}"
             );
+        }
+    }
+
+    #[test]
+    fn a_revoked_row_is_exact() {
+        let read = |rows: &str| {
+            toml::from_str::<LandingSettings>(&format!(
+                "github.gate = {{}}\n[landing]\noverriders = []\nrevoked = [{rows}]"
+            ))
+        };
+        let longest = "a".repeat(32);
+        let settings = read(&format!(
+            r#"{{ identity = "bridge.host-a", through_seq = 1 }},
+            {{ identity = "bridge.host-b", through_seq = 9223372036854775807 }},
+            {{ identity = "bridge.{longest}" }}"#
+        ))
+        .unwrap();
+        assert!(settings.revoked("bridge.host-a", 1));
+        assert!(!settings.revoked("bridge.host-a", 2));
+        assert!(settings.revoked("bridge.host-b", i64::MAX as u64));
+        assert!(!settings.revoked("bridge.host-b", i64::MAX as u64 + 1));
+        assert!(settings.revoked(&format!("bridge.{longest}"), u64::MAX));
+        for row in [
+            r#"["bridge.host-a", 48210]"#.into(),
+            r#"{ through_seq = 48210 }"#.into(),
+            r#"{ identity = 1 }"#.into(),
+            r#"{ identity = "bridge-host-a" }"#.into(),
+            r#"{ identity = "bridge." }"#.into(),
+            r#"{ identity = "bridge.-a" }"#.into(),
+            r#"{ identity = "bridge.host_a" }"#.into(),
+            r#"{ identity = "bridge.Host" }"#.into(),
+            format!(r#"{{ identity = "bridge.{longest}a" }}"#),
+            r#"{ identity = "bridge.host-a", through_seq = 0 }"#.into(),
+            r#"{ identity = "bridge.host-a", through_seq = -1 }"#.into(),
+            r#"{ identity = "bridge.host-a", through_seq = 48210.0 }"#.into(),
+            r#"{ identity = "bridge.host-a", through_seq = "48210" }"#.into(),
+        ] {
+            let row: String = row;
+            assert!(read(&row).is_err(), "{row}");
+        }
+        // JSON alone has null and integers above TOML's.
+        for seq in [serde_json::Value::Null, (i64::MAX as u64 + 1).into()] {
+            let row = serde_json::json!({"identity":"bridge.host-a","through_seq":seq});
+            assert!(serde_json::from_value::<Revocation>(row).is_err(), "{seq}");
         }
     }
 
