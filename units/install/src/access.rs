@@ -14,8 +14,13 @@ const MAIL: &str = "v3.invalid";
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Step {
+    /// Make this run's administrator token.
+    Open,
     /// Look only.
     Check,
+    /// Wait until the forge answers, then see that it still takes the pushes
+    /// of those who may push main.
+    Pushes,
     /// The users and what they may do in each repository, not yet with main.
     Users,
     /// The webhook that feeds the adaptor.
@@ -24,6 +29,8 @@ pub enum Step {
     Allow,
     /// Take the lander's right to write away again.
     Undo,
+    /// Remove this run's token file and say what is left of the token.
+    Close,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -34,8 +41,13 @@ pub struct Request {
     pub forge: PathBuf,
     pub config: PathBuf,
     pub work: PathBuf,
-    /// An administrator's token file, which only the forge's user can read.
+    /// Where this run keeps its administrator token: a file that only the
+    /// forge's user can read. A run that was killed leaves it for the next.
     pub admin_token: PathBuf,
+    /// The name of that token on the forge.
+    pub label: String,
+    /// Seconds that the forge has to answer after a restart.
+    pub wait: u64,
     pub api: String,
     pub main: String,
     pub lander: User,
@@ -81,17 +93,41 @@ pub fn token(text: &str) -> Result<&str> {
     Ok(t)
 }
 
+/// What the forge's administrator token may do: read users, and change a
+/// repository's collaborators, protection and webhooks.
+const ADMIN_SCOPES: &str = "read:user,write:repository";
+
+/// The token file: the administrator, the token's name, the token.
+struct Admin {
+    name: String,
+    label: String,
+    token: String,
+}
+
 struct Api<'a> {
     sys: &'a dyn System,
     base: &'a str,
-    token: String,
+    admin: Admin,
+}
+
+/// Forgejo has no command that removes a token, and takes no token as the
+/// login for that.
+fn left(name: &str, label: &str) -> String {
+    format!(
+        "NOT REMOVED: the forge has no command that removes a token. Token {label} of its \
+         administrator {name} is still valid. No copy of it is kept. Remove it on the forge as \
+         {name}, under Settings, Applications"
+    )
 }
 
 impl Api<'_> {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
         let mut text = line("url", &format!("{}{path}", self.base.trim_end_matches('/')))?;
         text += &line("request", method)?;
-        text += &line("header", &format!("Authorization: token {}", self.token))?;
+        text += &line(
+            "header",
+            &format!("Authorization: token {}", self.admin.token),
+        )?;
         text += &line("header", "Accept: application/json")?;
         if let Some(body) = body {
             text += &line("header", "Content-Type: application/json")?;
@@ -138,6 +174,10 @@ fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+fn sys_ok(sys: &dyn System, cmd: &Cmd) -> Result<bool> {
+    Ok(sys.run(cmd)?.ok())
+}
+
 impl Request {
     fn admin(&self, args: &[&str]) -> Result<Cmd> {
         let text = |p: &Path| p.to_str().map(str::to_owned).context("bad path");
@@ -153,29 +193,170 @@ impl Request {
             .bounded_output(1 << 16))
     }
 
-    fn api<'a>(&'a self, sys: &'a dyn System) -> Result<Api<'a>> {
-        let file = self.admin_token.display();
-        let dir = self.admin_token.parent().context("bad path")?;
+    fn token_file(&self) -> Result<Option<Admin>> {
+        use std::io::ErrorKind::NotFound;
+        if matches!(self.admin_token.symlink_metadata(), Err(e) if e.kind() == NotFound) {
+            return Ok(None);
+        }
+        let dir = std::fs::File::open(self.admin_token.parent().context("bad path")?)?;
         let name = self.admin_token.file_name().and_then(|n| n.to_str());
-        let bytes = std::fs::File::open(dir)
-            .map_err(anyhow::Error::from)
-            .and_then(|dir| crate::files::read_at(&dir, name.context("bad path")?, 4096))
-            .with_context(|| {
-                format!(
-                    "{file} is not a private file of the forge's user with an administrator's token"
-                )
-            })?;
+        let bytes = crate::files::read_at(&dir, name.context("bad path")?, 4096)
+            .with_context(|| format!("{} is not this command's", self.admin_token.display()))?;
+        let mut lines = std::str::from_utf8(&bytes)?.lines().map(str::to_owned);
+        let mut next = || lines.next().unwrap_or_default();
+        Ok(Some(Admin {
+            name: next(),
+            label: next(),
+            token: next(),
+        }))
+    }
+
+    /// The first active administrator that the forge lists.
+    fn administrator(&self, sys: &dyn System) -> Result<String> {
+        let out = sys.run(&self.admin(&["list", "--admin"])?)?;
+        ensure!(out.ok(), "the forge does not list its administrators");
+        let mut lines = out.stdout.lines();
+        let head: Vec<_> = lines
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        ensure!(
+            head[..] == ["ID", "Username", "Email", "IsActive"],
+            "the forge lists its administrators in an unknown form"
+        );
+        lines
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .find(|w| w.len() == 4 && w[3] == "true")
+            .map(|w| w[1].to_owned())
+            .context("the forge has no active administrator")
+    }
+
+    /// Make the token, and say first in the file whose it is.
+    fn open(&self, sys: &dyn System) -> Result<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        if self.token_file()?.is_some() {
+            report!("an earlier run was stopped before its end");
+            self.close()?;
+        }
+        let name = self.administrator(sys)?;
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&self.admin_token)
+            .with_context(|| format!("cannot make {}", self.admin_token.display()))?;
+        writeln!(file, "{name}\n{}", self.label)?;
+        file.sync_all()?;
+        let token = self.generate(sys, &name, &self.label, ADMIN_SCOPES)?;
+        writeln!(file, "{token}")?;
+        file.sync_all()?;
+        report!(
+            "made token {} of the administrator {name} ({ADMIN_SCOPES}) for this run",
+            self.label
+        );
+        Ok(())
+    }
+
+    fn close(&self) -> Result<()> {
+        // Before the file goes: one that is not ours is never removed.
+        let Some(admin) = self.token_file()? else {
+            return Ok(());
+        };
+        std::fs::remove_file(&self.admin_token)?;
+        if admin.token.is_empty() {
+            report!(
+                "The forge may have made token {} of its administrator {}, but gave no answer. \
+                 If it is there, remove it on the forge as {1}, under Settings, Applications",
+                admin.label,
+                admin.name
+            );
+        } else {
+            report!("{}", left(&admin.name, &admin.label));
+        }
+        Ok(())
+    }
+
+    fn api<'a>(&'a self, sys: &'a dyn System) -> Result<Api<'a>> {
+        let admin = self
+            .token_file()?
+            .context("this run has no administrator token")?;
+        token(&admin.token)?;
         let api = Api {
             sys,
             base: &self.api,
-            token: token(std::str::from_utf8(&bytes)?)?.to_owned(),
+            admin,
         };
         let me = api.get("/user")?.context("no forge user")?;
         ensure!(
             me["is_admin"] == true,
-            "{file} is not an administrator's token"
+            "{} is no administrator of the forge",
+            api.admin.name
         );
         Ok(api)
+    }
+
+    fn base(&self) -> Result<&str> {
+        let api = self.api.trim_end_matches('/');
+        api.strip_suffix("/api/v1").context("unknown api_base")
+    }
+
+    fn answers(&self, sys: &dyn System) -> Result<()> {
+        let wait = self.wait.to_string();
+        // Without a login, also where the forge asks for one to read.
+        let url = format!("{}/api/healthz", self.base()?);
+        let cmd = Cmd::new("curl")
+            .args(["-q", "-sS", "--fail", "--noproxy", "*"])
+            .args(["--retry", &wait, "--retry-delay", "1"])
+            .args(["--retry-connrefused", "--retry-max-time", &wait])
+            .args(["--max-time", "30", "--output", "/dev/null", "--url", &url])
+            .limit(std::time::Duration::from_secs(self.wait + 60));
+        ensure!(
+            sys.run(&cmd)?.ok(),
+            "the forge does not answer at {}",
+            self.api
+        );
+        report!("the forge answers");
+        Ok(())
+    }
+
+    /// Those who may push main today: each may still write, and the forge
+    /// takes a push at all. It pushes nothing.
+    fn pushes(&self, api: &Api) -> Result<()> {
+        use base64::Engine;
+        for repo in &self.lander.repositories {
+            let (_, rule) = self.rule(api, repo)?;
+            let mut users = names(&rule);
+            users.retain(|n| !same(n, &self.lander.name));
+            for user in &users {
+                let path = format!("/repos/{repo}/collaborators/{user}/permission");
+                let may = api.get(&path)?.unwrap_or_default();
+                ensure!(
+                    ["write", "admin", "owner"]
+                        .iter()
+                        .any(|p| may["permission"] == *p),
+                    "{user} may push {} of {repo}, but may not write there",
+                    self.main
+                );
+            }
+            let base = self.base()?;
+            let url = format!("{base}/{repo}.git/info/refs?service=git-receive-pack");
+            let login = format!("{}:{}", api.admin.name, api.admin.token);
+            let login = base64::engine::general_purpose::STANDARD.encode(login);
+            let text =
+                line("url", &url)? + &line("header", &format!("Authorization: Basic {login}"))?;
+            let cmd = Cmd::new("curl")
+                .args(["-q", "-sS", "--fail", "--noproxy", "*", "--max-time", "30"])
+                .args(["--output", "/dev/null", "--config", "-"])
+                .secret(text);
+            ensure!(sys_ok(api.sys, &cmd)?, "the forge takes no push to {repo}");
+            report!(
+                "{repo} takes pushes, {} still may push {}",
+                users.join(", "),
+                self.main
+            );
+        }
+        Ok(())
     }
 
     /// True if the user is there. It must be one that this command made.
@@ -362,9 +543,20 @@ impl Request {
     }
 
     pub fn run(&self, sys: &dyn System) -> Result<()> {
+        match self.step {
+            Step::Open => return self.open(sys),
+            Step::Close => return self.close(),
+            Step::Pushes => self.answers(sys)?,
+            _ => (),
+        }
         let api = self.api(sys)?;
         match self.step {
-            Step::Check => self.check(&api),
+            Step::Open | Step::Close => Ok(()),
+            Step::Check => {
+                self.check(&api)?;
+                self.pushes(&api)
+            }
+            Step::Pushes => self.pushes(&api),
             Step::Users => self.users(sys, &api),
             Step::Hook => self.hook(&api),
             Step::Allow => {
@@ -391,6 +583,10 @@ impl Request {
             .into_iter()
             .find(|u| u.name == name)
             .context("unknown user")?;
+        self.generate(sys, name, label, &user.scopes)
+    }
+
+    fn generate(&self, sys: &dyn System, name: &str, label: &str, scopes: &str) -> Result<String> {
         let out = sys.run(&self.admin(&[
             "generate-access-token",
             "--username",
@@ -398,7 +594,7 @@ impl Request {
             "--token-name",
             label,
             "--scopes",
-            &user.scopes,
+            scopes,
             "--raw",
         ])?)?;
         ensure!(out.ok(), "the forge made no token for {name}");
@@ -429,7 +625,12 @@ mod tests {
         rule: RefCell<Value>,
         hooks: RefCell<Vec<Value>>,
         writes: RefCell<Vec<String>>,
+        admins: RefCell<&'static str>,
     }
+
+    const ADMINS: &str = "ID   Username Email       IsActive\n\
+                          1    gone     g@x.invalid false\n\
+                          2    root1    r@x.invalid true\n";
 
     impl Forge {
         fn answer(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
@@ -492,13 +693,25 @@ mod tests {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
             let line = cmd.line();
             assert!(!line.contains("admintoken") && !line.contains("hooksecret"));
+            if line.ends_with(" http://f/api/healthz") {
+                assert!(line.contains(" --retry 7 ") && line.contains(" --retry-connrefused "));
+                return Ok(Output::success(""));
+            }
+            if line.ends_with(" user list --admin") {
+                return Ok(Output::success(*self.admins.borrow()));
+            }
             if cmd.program != "curl" {
                 let word = |key: &str| {
                     let at = cmd.args.iter().position(|a| a == key).unwrap();
                     cmd.args[at + 1].clone()
                 };
                 if line.contains(" generate-access-token ") {
-                    return Ok(Output::success("abc123\n"));
+                    if word("--username") != "root1" {
+                        return Ok(Output::success("abc123\n"));
+                    }
+                    assert_eq!(word("--scopes"), "read:user,write:repository");
+                    assert_eq!(word("--token-name"), "label1");
+                    return Ok(Output::success("admintoken\n"));
                 }
                 assert!(line.contains(" --restricted") && !line.contains(" --admin"));
                 let user = json!({"email": word("--email"), "is_admin": false});
@@ -509,6 +722,11 @@ mod tests {
                 panic!("no request")
             };
             let text = std::str::from_utf8(text).unwrap();
+            if text.contains("git-receive-pack") {
+                let url = "http://f/o/one.git/info/refs?service=git-receive-pack";
+                assert!(text.contains(url) && text.contains("Basic cm9vdDE6YWRtaW50b2tlbg=="));
+                return Ok(Output::success(""));
+            }
             assert!(text.contains("Authorization: token admintoken"));
             let get = |key: &str| {
                 let line = text.lines().find_map(|l| l.strip_prefix(key));
@@ -526,14 +744,12 @@ mod tests {
     }
 
     fn setup() -> (hgl_ai_kit::testing::hub_process::OwnedDir, Forge, Request) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("access").unwrap();
         let admin_token = dir.path().join("admin.token");
-        std::fs::write(&admin_token, "admintoken\n").unwrap();
-        std::fs::set_permissions(&admin_token, PermissionsExt::from_mode(0o600)).unwrap();
         let forge = Forge {
             users: Default::default(),
-            members: Default::default(),
+            members: RefCell::new([("v2".into(), "write".into())].into()),
+            admins: RefCell::new(ADMINS),
             rule: RefCell::new(json!({
                 "enable_push": true, "enable_push_whitelist": true,
                 "push_whitelist_usernames": ["v2"], "required_approvals": 1,
@@ -553,6 +769,8 @@ mod tests {
             config: "/f/app.ini".into(),
             work: "/f".into(),
             admin_token,
+            label: "label1".into(),
+            wait: 7,
             api: "http://f/api/v1/".into(),
             main: "main".into(),
             lander: user("v3-lander"),
@@ -563,6 +781,11 @@ mod tests {
                 secret: Some("hooksecret".into()),
             },
         };
+        let open = Request {
+            step: Step::Open,
+            ..request.clone()
+        };
+        open.run(&forge).unwrap();
         (dir, forge, request)
     }
 
@@ -575,6 +798,7 @@ mod tests {
             forge.writes.take()
         };
         assert_eq!(go(Step::Check), Vec::<String>::new());
+        assert_eq!(go(Step::Pushes), Vec::<String>::new());
         let members = [
             "PUT /repos/o/one/collaborators/v3-lander",
             "PUT /repos/o/one/collaborators/v3-forge",
@@ -600,6 +824,57 @@ mod tests {
         assert_eq!(forge.rule.borrow()["required_approvals"], 1);
         assert_eq!(r.issue(&forge, "v3-lander", "t").unwrap(), "abc123");
         assert!(r.issue(&forge, "v2", "t").is_err());
+    }
+
+    #[test]
+    fn the_administrator_token_is_private_and_its_rest_is_named() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (_dir, forge, r) = setup();
+        let go = |step: Step| {
+            crate::MESSAGES.set(Some(vec![]));
+            let done = Request { step, ..r.clone() }.run(&forge);
+            let said = crate::MESSAGES.take().unwrap().join("\n");
+            assert!(!said.contains("admintoken"), "{said}");
+            done.map(|()| said).map_err(|e| format!("{e:#}"))
+        };
+        let file = &r.admin_token;
+        let mode = std::fs::metadata(file).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let text = std::fs::read_to_string(file).unwrap();
+        // The first active one that the forge itself names.
+        assert_eq!(text, "root1\nlabel1\nadmintoken\n");
+        // A run that was killed: the next one says what is left, and goes on.
+        let said = go(Step::Open).unwrap();
+        assert!(
+            said.contains("NOT REMOVED") && said.contains("Token label1"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+        // Killed while the forge made it.
+        std::fs::write(file, "root1\nlabel1\n").unwrap();
+        assert!(go(Step::Check).is_err());
+        let said = go(Step::Close).unwrap();
+        assert!(
+            said.contains("may have made token label1") && !file.exists(),
+            "{said}"
+        );
+        assert_eq!(go(Step::Close).unwrap(), "");
+
+        for bad in [
+            "",
+            "Name\n",
+            "ID Username Email IsActive\n1 gone g@x false\n",
+        ] {
+            forge.admins.replace(bad);
+            assert!(go(Step::Open).is_err() && !file.exists(), "{bad:?}");
+        }
+        // Another file is neither read nor removed.
+        std::fs::write(file, "x").unwrap();
+        std::fs::set_permissions(file, PermissionsExt::from_mode(0o644)).unwrap();
+        for step in [Step::Open, Step::Close, Step::Check] {
+            assert!(go(step).unwrap_err().contains("not this command's"));
+        }
+        assert_eq!(std::fs::read(file).unwrap(), b"x");
     }
 
     #[test]
@@ -631,7 +906,16 @@ mod tests {
             admin_token: "/none/admin.token".into(),
             ..r.clone()
         };
-        assert!(refused(&none).contains("not a private file"));
+        assert!(refused(&none).contains("no administrator token"));
+        // One of those who push main today could not: named before any change.
+        forge.rule.replace(json!({
+            "enable_push": true, "enable_push_whitelist": true,
+            "push_whitelist_usernames": ["v2", "other"],
+        }));
+        for step in [Step::Check, Step::Pushes] {
+            let r = Request { step, ..r.clone() };
+            assert!(refused(&r).contains("other may push main of o/one, but may not write"));
+        }
         assert!(line("url", "a\nb").is_err());
         assert_eq!(line("k", r#"a"b\"#).unwrap(), "k = \"a\\\"b\\\\\"\n");
         assert!(!reaches_loopback(None) && !reaches_loopback(Some("external, 10.0.0.0/8")));

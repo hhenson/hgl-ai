@@ -12,13 +12,31 @@ use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs,
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+
+/// Set by a signal to stop. A run then ends at its next step, and still takes
+/// its administrator token back and starts what it stopped.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+/// For the program's main thread, before a run. A child has the default again.
+pub fn stop_by_signals() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let handler = stop as extern "C" fn(libc::c_int);
+        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    }
+}
 
 /// v3's own copy of the landing rules, beside no file of v2.
 fn policy_path() -> PathBuf {
@@ -36,6 +54,32 @@ fn step_wait() -> String {
 fn adaptor_user() -> String {
     "v3-forge".into()
 }
+fn snapshots() -> PathBuf {
+    "/var/backups/hgl-v3".into()
+}
+/// Root's own record of what this command changed in the forge's settings.
+const STATE: &str = "/etc/hgl-v3";
+/// The settings as they were, for `--undo`.
+const BEFORE: &str = "app.ini.before";
+/// The settings changed and the forge has not started with them yet.
+const RESTART: &str = "restart-forge";
+/// Git commands that change nothing. A restart may cut them off.
+const READS: [&str; 14] = [
+    "upload-pack",
+    "pack-objects",
+    "cat-file",
+    "rev-list",
+    "rev-parse",
+    "log",
+    "show",
+    "diff",
+    "diff-tree",
+    "for-each-ref",
+    "ls-tree",
+    "archive",
+    "blame",
+    "grep",
+];
 const LIBEXEC: &str = "/usr/local/libexec/hgl-v3";
 /// Work directories of a run, removed at its end or by the next one.
 const WORK: &str = ".run-";
@@ -74,27 +118,37 @@ pub struct Plan {
     /// The services to stage and start, as `install stage` takes them.
     program: BTreeMap<String, toml::Table>,
     receiver: Receiver,
+    #[serde(default)]
     forge: Forges,
+    #[serde(default)]
     snapshot: Snapshot,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Forges {
-    /// An administrator's token file that only the forge's user can read.
-    admin_token: PathBuf,
     /// The adaptor's own user. The lander's is `receiver.lander`.
     #[serde(default = "adaptor_user")]
     adaptor: String,
+}
+impl Default for Forges {
+    fn default() -> Self {
+        Self {
+            adaptor: adaptor_user(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
-    /// Root's own directory, better on another disk.
+    /// Root's own directory, better on another disk. Made if missing.
     dir: PathBuf,
-    /// The installer that made the running hub. A newer one refuses its store.
-    installer: Policy,
+}
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self { dir: snapshots() }
+    }
 }
 
 #[derive(Deserialize)]
@@ -136,7 +190,10 @@ pub struct Owner<'a> {
 struct Forge {
     hosts: Option<String>,
     user: String,
-    pid: String,
+    /// Of the running service. A restart changes it.
+    pid: RefCell<String>,
+    group: String,
+    service: String,
     ini: String,
     request: receiver::Request,
     access: access::Request,
@@ -149,9 +206,30 @@ struct Secrets {
     hook: PathBuf,
 }
 
+/// The administrator token of a run. It goes at the end, however the run ends.
+struct Token<'a> {
+    close: &'a dyn Fn() -> Result<Vec<String>>,
+    file: &'a Path,
+    left: &'a RefCell<Option<String>>,
+}
+impl Drop for Token<'_> {
+    fn drop(&mut self) {
+        let left = match (self.close)() {
+            Ok(said) => said.last().cloned(),
+            Err(e) => Some(format!(
+                "NOT REMOVED: the administrator token of this run, in {}: {e:#}. Run the \
+                 command again: it removes that file and names the token",
+                self.file.display()
+            )),
+        };
+        self.left.replace(left);
+    }
+}
+
 /// What a snapshot needs of this run.
 struct Snap<'a> {
     dir: &'a Path,
+    installer: &'a Path,
     home: &'a str,
     forge: &'a Forge,
     /// The v3 user with this installer and without it, and the forge's user.
@@ -358,7 +436,21 @@ impl Owner<'_> {
         self.base.join(path.strip_prefix("/").unwrap_or(path))
     }
 
+    fn go_on(&self) -> Result<()> {
+        let stopped = STOP.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let stopped = stopped || tests::STOPPED.get();
+        ensure!(!stopped, "stopped by a signal");
+        Ok(())
+    }
+
     fn run(&self, cmd: Cmd, what: &str) -> Result<String> {
+        self.go_on()?;
+        self.finish(cmd, what)
+    }
+
+    /// Also after a signal: for what must not stay half done.
+    fn finish(&self, cmd: Cmd, what: &str) -> Result<String> {
         let out = self
             .sys
             .run(&cmd)
@@ -383,6 +475,15 @@ impl Owner<'_> {
 
     /// Run this installer as another user and pass on what it says.
     fn install(&self, cmd: Cmd, words: &[&str], input: String, limit: Duration) -> Result<()> {
+        self.go_on()?;
+        for line in self.ask(cmd, words, input, limit)? {
+            report!("  {line}");
+        }
+        Ok(())
+    }
+
+    /// The same, also after a signal, and the caller passes on what it says.
+    fn ask(&self, cmd: Cmd, words: &[&str], input: String, limit: Duration) -> Result<Vec<String>> {
         let cmd = cmd
             .args(["--json", "install"])
             .args(words.iter().copied())
@@ -397,8 +498,21 @@ impl Owner<'_> {
             bail!("{why}");
         }
         ensure!(out.ok() && said["ok"] == true, "`install {what}` failed");
-        for line in said["messages"].as_array().into_iter().flatten() {
-            report!("  {}", line.as_str().unwrap_or_default());
+        let lines = said["messages"].as_array().into_iter().flatten();
+        Ok(lines
+            .map(|l| l.as_str().unwrap_or_default().to_owned())
+            .collect())
+    }
+
+    /// Missing directories on the way to `path`, and `path` with `mode`.
+    fn dirs(&self, path: &Path, mode: u32) -> Result<()> {
+        self.protected(&path.join("x"))?;
+        let at = self.at(path);
+        let missing: Vec<_> = at.ancestors().take_while(|d| !d.exists()).collect();
+        for dir in missing.into_iter().rev() {
+            fs::create_dir(dir)?;
+            let mode = if dir == at { mode } else { 0o755 };
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
         }
         Ok(())
     }
@@ -446,17 +560,8 @@ impl Owner<'_> {
             return Ok(());
         }
         let at = self.at(path);
+        self.dirs(path.parent().context("no directory")?, 0o755)?;
         let dir = at.parent().context("no directory")?;
-        for missing in dir
-            .ancestors()
-            .take_while(|d| !d.exists())
-            .collect::<Vec<_>>()
-            .iter()
-            .rev()
-        {
-            fs::create_dir(missing)?;
-            fs::set_permissions(missing, fs::Permissions::from_mode(0o755))?;
-        }
         let stage = dir.join(format!(".hgl-v3-{}", hgl_ai_kit::hub::new_id()));
         let done = (|| -> Result<()> {
             let mut file = fs::OpenOptions::new()
@@ -497,24 +602,9 @@ impl Owner<'_> {
         [lander_token, adaptor_token]: [bool; 2],
     ) -> Result<Forge> {
         let r = &plan.receiver;
-        let shown = self.run(
-            Cmd::new("systemctl")
-                .args([
-                    "show",
-                    "-p",
-                    "User,MainPID,ExecStart,ActiveState,WorkingDirectory",
-                    "--",
-                ])
-                .arg(&r.service),
-            "reading the forge's service",
-        )?;
-        let field = |name: &str| {
-            shown
-                .lines()
-                .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
-                .unwrap_or_default()
-                .to_owned()
-        };
+        self.go_on()?;
+        let shown = self.service(&r.service)?;
+        let field = |name: &str| shown_field(&shown, name);
         let (user, pid) = (field("User"), field("MainPID"));
         ensure!(
             field("ActiveState") == "active"
@@ -569,7 +659,12 @@ impl Owner<'_> {
             forge: binary.into(),
             config: file.into(),
             work: field("WorkingDirectory").into(),
-            admin_token: plan.forge.admin_token.clone(),
+            admin_token: state
+                .parent()
+                .context("no directory")?
+                .join(".hgl-v3-admin-token"),
+            label: format!("hgl-v3-admin-{}", &hgl_ai_kit::hub::new_id()[..8]),
+            wait: wait(&plan.health_wait)?.as_secs().max(1),
             api: plan.word("forge", &["api_base"])?.into(),
             main: main.unwrap_or("main").into(),
             lander: access::User {
@@ -621,7 +716,9 @@ impl Owner<'_> {
                 undo: false,
             },
             user,
-            pid,
+            pid: RefCell::new(pid),
+            group: field("ControlGroup"),
+            service: r.service.clone(),
         })
     }
 
@@ -656,9 +753,10 @@ impl Owner<'_> {
         Ok(path)
     }
 
-    /// One copy of the forge's database and the stopped hub's store, checked by
-    /// the installer that fits that hub. A finished one is never taken again.
-    fn snapshot(&self, s: &Snap, name: &str, generation: &str, installer: &Path) -> Result<()> {
+    /// One copy of the forge's database and the stopped hub's store, with that
+    /// hub's own record of buckets, by which this installer checks it. A
+    /// finished one is never taken again.
+    fn snapshot(&self, s: &Snap, name: &str, generation: &str) -> Result<()> {
         let done = s.dir.join(format!("{name}-{}", &generation[..12]));
         if self.at(&done).join("manifest.json").is_file() {
             report!("snapshot {} is already there", done.display());
@@ -679,19 +777,33 @@ impl Owner<'_> {
                 .limit(s.limit);
             self.run(cmd, what).map(drop)
         };
+        let private = |name: &str, bytes: &[u8]| -> Result<()> {
+            let mut new = fs::OpenOptions::new();
+            let new = new.write(true).create_new(true).mode(0o600);
+            Ok(new.open(from.join(name))?.write_all(bytes)?)
+        };
+        let buckets = self.run(
+            (s.v3)().args(["install", "buckets"]),
+            "reading the v3 hub's record of buckets",
+        )?;
+        private(crate::plan::BUCKETS, buckets.as_bytes())?;
         report!("v3 hub: stopped for a moment, for the snapshot");
-        self.install((s.v3)(), &["hub", "stop"], String::new(), s.limit)?;
-        let copied = pipe(
-            TO_DIR,
-            &from,
-            (s.plain)().args(["tar", "-cf", "-", "-C"]).args([
-                format!("{}/.local/share/hgl-v3/nats", s.home),
-                "store".into(),
-            ]),
-            "copying the v3 hub's store",
-        );
-        self.install((s.v3)(), &["hub", "start"], String::new(), s.limit)?;
+        let stopped = self.install((s.v3)(), &["hub", "stop"], String::new(), s.limit);
+        let copied = stopped.and_then(|()| {
+            pipe(
+                TO_DIR,
+                &from,
+                (s.plain)().args(["tar", "-cf", "-", "-C"]).args([
+                    format!("{}/.local/share/hgl-v3/nats", s.home),
+                    "store".into(),
+                ]),
+                "copying the v3 hub's store",
+            )
+        });
+        // Whatever went wrong, and also after a signal.
+        let started = self.ask((s.v3)(), &["hub", "start"], String::new(), s.limit);
         copied?;
+        started?;
         let place = s.forge.request.state.parent().context("no directory")?;
         pipe(
             TO_FILE,
@@ -703,14 +815,11 @@ impl Owner<'_> {
             "copying the forge's database",
         )?;
         let ini = fs::read(self.at(Path::new(&s.forge.ini)))?;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(from.join("app.ini"))?
-            .write_all(&ini)?;
+        private("app.ini", &ini)?;
         self.install(
-            Cmd::new(text(installer)?).cwd("/").bounded_output(1 << 20),
+            Cmd::new(text(s.installer)?)
+                .cwd("/")
+                .bounded_output(1 << 20),
             &["backup", text(&from)?, text(&to)?],
             String::new(),
             s.limit,
@@ -721,7 +830,191 @@ impl Owner<'_> {
         Ok(())
     }
 
+    fn service(&self, name: &str) -> Result<String> {
+        let fields = "User,MainPID,ExecStart,ActiveState,WorkingDirectory,ControlGroup";
+        self.finish(
+            Cmd::new("systemctl")
+                .args(["show", "-p", fields, "--"])
+                .arg(name),
+            "reading the forge's service",
+        )
+    }
+
+    /// The forge's settings, read as what they are: a plain file that the
+    /// forge's user may have replaced.
+    fn settings(&self, forge: &Forge) -> Result<(String, fs::Metadata)> {
+        let path = self.at(Path::new(&forge.ini));
+        let mut file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .with_context(|| format!("cannot read {}", forge.ini))?;
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file() && m.nlink() == 1 && m.len() <= 1 << 20,
+            "{} is not a plain file",
+            forge.ini
+        );
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text)?;
+        Ok((text, m))
+    }
+
+    /// Replace the forge's settings in one step, with the same owner and mode.
+    fn write_settings(&self, forge: &Forge, text: &str) -> Result<()> {
+        let (_, m) = self.settings(forge)?;
+        let path = self.at(Path::new(&forge.ini));
+        let dir = path.parent().context("no directory")?;
+        let new = dir.join(format!(".hgl-v3-{}", hgl_ai_kit::hub::new_id()));
+        let done = (|| -> Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&new)?;
+            file.write_all(text.as_bytes())?;
+            std::os::unix::fs::fchown(&file, Some(m.uid()), Some(m.gid()))?;
+            file.set_permissions(fs::Permissions::from_mode(m.mode() & 0o7777))?;
+            file.sync_all()?;
+            fs::rename(&new, &path)?;
+            Ok(fs::File::open(dir)?.sync_all()?)
+        })();
+        if done.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        done
+    }
+
+    /// Root's own file, of this command alone. It may replace an older one.
+    fn note(&self, name: &str, text: &str) -> Result<()> {
+        self.dirs(Path::new(STATE), 0o755)?;
+        let dir = self.at(Path::new(STATE));
+        let new = dir.join(format!(".hgl-v3-{}", hgl_ai_kit::hub::new_id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&new)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&new, dir.join(name))?;
+        Ok(fs::File::open(dir)?.sync_all()?)
+    }
+
+    /// Wait until the forge runs no Git command that may write: no push, no
+    /// merge, no landing's own. A restart would cut it off.
+    fn quiet(&self, forge: &Forge, limit: Duration) -> Result<()> {
+        ensure!(
+            forge.group.starts_with('/') && forge.group.len() > 1,
+            "{} has no control group",
+            forge.service
+        );
+        let procs = format!("/sys/fs/cgroup{}/cgroup.procs", forge.group);
+        for second in 0..=limit.as_secs() {
+            let procs = fs::read_to_string(self.at(Path::new(&procs)))
+                .context("cannot see what the forge runs")?;
+            let busy = procs.lines().any(|pid| {
+                // One that has ended meanwhile is gone.
+                let line = self.at(Path::new(&format!("/proc/{pid}/cmdline")));
+                let line = fs::read(line).unwrap_or_default();
+                let words: Vec<_> = line.split(|b| *b == 0).filter(|w| !w.is_empty()).collect();
+                let reads = words
+                    .iter()
+                    .any(|w| READS.iter().any(|r| r.as_bytes() == *w));
+                pid != *forge.pid.borrow() && !words.is_empty() && !reads
+            });
+            if !busy {
+                return Ok(());
+            }
+            if second == 0 {
+                report!("waiting until no push or merge runs on the forge");
+            }
+            self.run(Cmd::new("sleep").arg("1"), "waiting")?;
+        }
+        bail!(
+            "the forge was never without a push or merge for {} seconds",
+            limit.as_secs()
+        )
+    }
+
+    fn restart(
+        &self,
+        forge: &Forge,
+        limit: Duration,
+        works: &dyn Fn() -> Result<Vec<String>>,
+    ) -> Result<()> {
+        let restart = Cmd::new("systemctl").args(["restart", "--"]);
+        self.finish(
+            restart.arg(&forge.service).limit(limit),
+            "restarting the forge",
+        )?;
+        let pid = shown_field(&self.service(&forge.service)?, "MainPID");
+        ensure!(
+            pid.parse::<u32>().is_ok_and(|n| n > 1),
+            "the forge did not start"
+        );
+        forge.pid.replace(pid);
+        for line in works()? {
+            report!("  {line}");
+        }
+        fs::remove_file(self.at(Path::new(STATE)).join(RESTART))?;
+        Ok(())
+    }
+
+    /// Give the forge other settings and restart it once, when no push runs.
+    /// If it then does not work, the earlier settings come back.
+    fn change_settings(
+        &self,
+        forge: &Forge,
+        new: &str,
+        limit: Duration,
+        works: &dyn Fn() -> Result<Vec<String>>,
+    ) -> Result<()> {
+        let (old, _) = self.settings(forge)?;
+        self.quiet(forge, limit)?;
+        self.note(RESTART, "")?;
+        if old != new {
+            self.write_settings(forge, new)?;
+        }
+        report!("restarting {} once", forge.service);
+        let Err(why) = self.restart(forge, limit, works) else {
+            return Ok(());
+        };
+        if old == new {
+            return Err(why);
+        }
+        let back = self
+            .write_settings(forge, &old)
+            .and_then(|()| self.restart(forge, limit, works));
+        match back {
+            Ok(()) => bail!("{why:#}. The forge runs again with its earlier settings"),
+            Err(e) => bail!(
+                "{why:#}. THE FORGE MAY BE DOWN: putting its earlier settings back failed too: \
+                 {e:#}. They are in {STATE}/{BEFORE}. Copy them to {} and restart {}",
+                forge.ini,
+                forge.service
+            ),
+        }
+    }
+
+    fn restart_is_due(&self) -> bool {
+        self.at(Path::new(STATE)).join(RESTART).exists()
+    }
+
+    /// `undo` takes the hook off again. The last line of all says what is left
+    /// of the run's administrator token.
     pub fn landing(&self, file: &Path, undo: bool) -> Result<()> {
+        let left = RefCell::new(None);
+        let result = self.go(file, undo, &left);
+        match (result, left.take()) {
+            (Ok(()), Some(left)) => report!("{left}"),
+            (Err(e), Some(left)) => bail!("{e:#}\n{left}"),
+            (result, None) => return result,
+        }
+        Ok(())
+    }
+
+    fn go(&self, file: &Path, undo: bool, left: &RefCell<Option<String>>) -> Result<()> {
         ensure!(
             unsafe { libc::geteuid() } == self.uid,
             "run this command as root: it works for two users of this host"
@@ -730,7 +1023,10 @@ impl Owner<'_> {
         let limit = wait(&plan.step_wait)?;
         let account = plan.account.as_str();
 
-        report!("Checking first. Nothing is changed until every check passes.");
+        report!(
+            "Checking first. Until every check passes, the one change is a token for an \
+             administrator of the forge. The last line says what became of it."
+        );
         let policy = self.reviewed(&plan.landing.path, &plan.landing.sha256, "the landing file")?;
         let rules = crate::doctor::reviewed_policy(std::str::from_utf8(&policy)?)?;
         for repo in &plan.receiver.repositories {
@@ -759,8 +1055,6 @@ impl Owner<'_> {
             self.has(&plan.policy, &policy)?;
         }
         self.has(&installed, &receiver)?;
-        let before = &plan.snapshot.installer;
-        let before = self.reviewed(&before.path, &before.sha256, "the earlier installer")?;
 
         let mut made = Made::default();
         made.dirs(self, Path::new(LIBEXEC))?;
@@ -769,7 +1063,6 @@ impl Owner<'_> {
             .map_err(|_| anyhow::anyhow!("another run of this command is not done yet"))?;
         let work = self.work(Path::new(LIBEXEC), 0o755)?;
         let this = self.program(&work, "hgl-ai-install", &fs::read(&self.installer)?)?;
-        let before = self.program(&work, "hgl-ai-install-before", &before)?;
         let trial = self.program(&work, "hgl-ai-receiver", &receiver)?;
 
         let entry = self.run(
@@ -786,7 +1079,7 @@ impl Owner<'_> {
         let plain = || self.as_user(account, None, home);
         let v3 = || plain().arg(this);
         if undo {
-            return self.undo(&plan, trial, this, limit);
+            return self.undo(&plan, trial, this, limit, left);
         }
         let unread = |cmd: &dyn Fn() -> Cmd, files: &[(String, PathBuf)]| -> Result<Vec<String>> {
             let mut out = Vec::new();
@@ -843,29 +1136,45 @@ impl Owner<'_> {
         self.install(v3(), &["first-event"], String::new(), limit)?;
         let dir = &plan.snapshot.dir;
         ensure!(
-            dir.is_absolute() && self.at(dir).is_dir(),
+            dir.is_absolute() && (self.at(dir).is_dir() || !self.at(dir).exists()),
             "snapshot.dir {} is no directory",
             dir.display()
         );
         self.protected(&dir.join("x"))?;
 
         let forge = self.forge(&plan, hub.url(), trial, has)?;
-        ensure!(
-            access::reaches_loopback(forge.hosts.as_deref()),
-            "the forge sends no webhook to this host itself. Add `loopback` to \
-             [webhook] ALLOWED_HOST_LIST in {} and restart {}",
-            forge.ini,
-            plan.receiver.service
-        );
-        let (user, pid) = (forge.user.clone(), forge.pid.clone());
-        let git_plain = || self.as_user(&user, Some(&pid), "/");
-        let git = || git_plain().arg(this);
+        let open = access::reaches_loopback(forge.hosts.as_deref());
         report!("forge:");
+        if !open {
+            crate::forge::with_loopback(&self.settings(&forge)?.0)?;
+            report!(
+                "{} sends no webhook to this host itself. `loopback` will be added to \
+                 [webhook] ALLOWED_HOST_LIST in {}, with one restart",
+                forge.service,
+                forge.ini
+            );
+        }
+        let git_plain = || self.as_user(&forge.user, Some(&forge.pid.borrow()), "/");
+        let git = || git_plain().arg(this);
         let ask = |r: &receiver::Request| Ok::<_, anyhow::Error>(serde_json::to_string(r)?);
         let access = |r: &access::Request, step: Step| -> Result<()> {
             let r = access::Request { step, ..r.clone() };
             self.install(git(), &["access"], serde_json::to_string(&r)?, limit)
         };
+        let ask_forge = |step: Step| -> Result<Vec<String>> {
+            let r = access::Request {
+                step,
+                ..forge.access.clone()
+            };
+            self.ask(git(), &["access"], serde_json::to_string(&r)?, limit)
+        };
+        let close = || ask_forge(Step::Close);
+        let _token = Token {
+            close: &close,
+            file: &forge.access.admin_token,
+            left,
+        };
+        access(&forge.access, Step::Open)?;
         access(&forge.access, Step::Check)?;
         self.install(git(), &["receiver"], ask(&forge.request)?, limit)?;
 
@@ -874,8 +1183,10 @@ impl Owner<'_> {
         let change = || -> Result<()> {
             self.put(&plan.policy, &policy, 0o644)?;
             self.put(&installed, &receiver, 0o755)?;
+            self.dirs(dir, 0o700)?;
             let snap = Snap {
                 dir,
+                installer: Path::new(this),
                 home,
                 forge: &forge,
                 v3: &v3,
@@ -884,14 +1195,24 @@ impl Owner<'_> {
                 limit,
             };
             if upgrade {
-                self.snapshot(&snap, "before", &generation, &before)?;
+                self.snapshot(&snap, "before", &generation)?;
                 report!("v3 hub:");
                 self.install(v3(), &["apply"], hub_text.clone(), limit)?;
             }
             let (generation, _) = profile()?;
-            self.snapshot(&snap, "after", &generation, Path::new(this))?;
+            self.snapshot(&snap, "after", &generation)?;
 
             report!("forge:");
+            if !open || self.restart_is_due() {
+                let (old, _) = self.settings(&forge)?;
+                let mut new = old.clone();
+                if !open {
+                    new = crate::forge::with_loopback(&old)?;
+                    self.note(BEFORE, &old)?;
+                    report!("kept a copy of {} in {STATE}/{BEFORE}", forge.ini);
+                }
+                self.change_settings(&forge, &new, limit, &|| ask_forge(Step::Pushes))?;
+            }
             access(&forge.access, Step::Users)?;
             let keep = |path: &Path, secret: String, what: &str| -> Result<()> {
                 let words = ["secret", text(path)?];
@@ -982,19 +1303,49 @@ impl Owner<'_> {
     }
 
     /// First the lander's right to push main, then the hook that guards it.
-    fn undo(&self, plan: &Plan, program: PathBuf, this: &str, limit: Duration) -> Result<()> {
+    fn undo(
+        &self,
+        plan: &Plan,
+        program: PathBuf,
+        this: &str,
+        limit: Duration,
+        left: &RefCell<Option<String>>,
+    ) -> Result<()> {
         let forge = self.forge(plan, String::new(), program, [false; 2])?;
-        let git = || self.as_user(&forge.user, Some(&forge.pid), "/").arg(this);
+        let git = || {
+            let pid = forge.pid.borrow();
+            self.as_user(&forge.user, Some(&pid), "/").arg(this)
+        };
+        let ask_forge = |step: Step| -> Result<Vec<String>> {
+            let r = access::Request {
+                step,
+                ..forge.access.clone()
+            };
+            self.ask(git(), &["access"], serde_json::to_string(&r)?, limit)
+        };
+        let close = || ask_forge(Step::Close);
+        let _token = Token {
+            close: &close,
+            file: &forge.access.admin_token,
+            left,
+        };
+        let hook_stays = |e: anyhow::Error| {
+            anyhow::anyhow!(
+                "{e:#}. The hook stays: without it the v3 lander could push main unchecked"
+            )
+        };
+        let open = access::Request {
+            step: Step::Open,
+            ..forge.access.clone()
+        };
+        self.install(git(), &["access"], serde_json::to_string(&open)?, limit)
+            .map_err(hook_stays)?;
         let access = access::Request {
             step: Step::Undo,
             ..forge.access.clone()
         };
         self.install(git(), &["access"], serde_json::to_string(&access)?, limit)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "{e:#}. The hook stays: without it the v3 lander could push main unchecked"
-                )
-            })?;
+            .map_err(hook_stays)?;
         let request = receiver::Request {
             undo: true,
             ..forge.request.clone()
@@ -1005,12 +1356,36 @@ impl Owner<'_> {
             serde_json::to_string(&request)?,
             limit,
         )?;
+        let copy = self.at(Path::new(STATE)).join(BEFORE);
+        let works = || ask_forge(Step::Pushes);
+        if copy.exists() {
+            let before = fs::read_to_string(&copy)?;
+            let (now, _) = self.settings(&forge)?;
+            if now == before && !self.restart_is_due() {
+                fs::remove_file(&copy)?;
+            } else if now == before || now == crate::forge::with_loopback(&before)? {
+                self.change_settings(&forge, &before, limit, &works)?;
+                fs::remove_file(&copy)?;
+                report!("{} is as it was before", forge.ini);
+            } else {
+                report!(
+                    "{} has changed since this command added `loopback` to [webhook] \
+                     ALLOWED_HOST_LIST, so it stays. The copy from before is {STATE}/{BEFORE}",
+                    forge.ini
+                );
+            }
+        }
         report!(
             "Done. The v3 lander cannot push main any more. Its users, tokens, webhook and \
              services stay. Run the command without --undo to switch the hook on again."
         );
         Ok(())
     }
+}
+
+fn shown_field(shown: &str, name: &str) -> String {
+    let line = |l: &str| Some(l.strip_prefix(name)?.strip_prefix('=')?.to_owned());
+    shown.lines().find_map(line).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1033,7 +1408,22 @@ mod tests {
         /// The secret files of the v3 user, and whether the hub is upgraded.
         kept: RefCell<BTreeMap<String, String>>,
         applied: Cell<bool>,
+        /// How often the forge started, and starts that fail.
+        starts: Cell<u32>,
+        failing: Cell<u32>,
+        /// The seconds for which a push runs, and the one with a signal.
+        busy: Cell<u32>,
+        signal: Cell<Option<u32>>,
+        /// The forge's processes whose view of the files was used.
+        entered: RefCell<Vec<String>>,
     }
+
+    thread_local! {
+        /// A signal, played for one test alone.
+        pub static STOPPED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    const LEFT: &str = "NOT REMOVED: token x";
 
     impl System for Host {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
@@ -1044,6 +1434,12 @@ mod tests {
             };
             for secret in [KEY, "tok1", "tok2"] {
                 assert!(!line.contains(secret), "a secret on a command line");
+            }
+            if let Some(rest) = line.strip_prefix("nsenter --target ") {
+                let pid = rest.split(' ').next().unwrap().to_owned();
+                if self.entered.borrow().last() != Some(&pid) {
+                    self.entered.borrow_mut().push(pid);
+                }
             }
             let last = line.rsplit(' ').next().unwrap();
             let refused = self.refuse.borrow().is_some_and(|r| line.contains(r));
@@ -1059,6 +1455,11 @@ mod tests {
                     "apply" if !refused => self.applied.set(true),
                     _ => (),
                 }
+                if first == "access" && input.contains(r#""step":"close""#) {
+                    self.ran.borrow_mut().push((words.clone(), input));
+                    let said = serde_json::json!({"ok": true, "messages": [LEFT]});
+                    return Ok(Output::success(said.to_string()));
+                }
                 if refused || first == "verify" && !self.applied.get() {
                     let mut out = Output::success(r#"{"ok":false,"error":"played refusal"}"#);
                     out.code = Some(1);
@@ -1071,11 +1472,29 @@ mod tests {
             } else if line.starts_with("getent ") {
                 Output::success("svc:x:7:7::/home/svc:/bin/sh\n")
             } else if line.starts_with("systemctl show ") {
-                Output::success(
-                    "User=git\nMainPID=77\nActiveState=active\nWorkingDirectory=/f\n\
-                     ExecStart={ path=/f/bin ; \
-                     argv[]=/f/bin web --config /etc/f/app.ini ; ignore_errors=no }\n",
-                )
+                Output::success(format!(
+                    "User=git\nMainPID={}\nActiveState=active\nWorkingDirectory=/f\n\
+                     ControlGroup=/system.slice/f\nExecStart={{ path=/f/bin ; \
+                     argv[]=/f/bin web --config /etc/f/app.ini ; ignore_errors=no }}\n",
+                    77 + self.starts.get()
+                ))
+            } else if line == "systemctl restart -- forgejo.service" {
+                self.starts.set(self.starts.get() + 1);
+                self.forge_runs();
+                if self.failing.get() > 0 {
+                    self.failing.set(self.failing.get() - 1);
+                    Output::failure(1, "")
+                } else {
+                    Output::success("")
+                }
+            } else if line == "sleep 1" {
+                let left = self.busy.get() - 1;
+                self.busy.set(left);
+                STOPPED.set(self.signal.get() == Some(left));
+                self.forge_runs();
+                Output::success("")
+            } else if line.ends_with(" install buckets") {
+                Output::success("admin\nstate")
             } else if line.starts_with("bash ") {
                 let at = cmd.args.iter().position(|a| a == "sh").unwrap() + 1;
                 let out = Path::new(&cmd.args[at]);
@@ -1131,23 +1550,49 @@ mod tests {
                 refuse: Default::default(),
                 kept: Default::default(),
                 applied: Default::default(),
+                starts: Default::default(),
+                failing: Default::default(),
+                busy: Default::default(),
+                signal: Default::default(),
+                entered: Default::default(),
                 dir,
             };
+            host.forge_runs();
             host.ini("loopback");
             let rules: serde_json::Value = serde_json::from_str(RULES).unwrap();
             fs::write(host.file("landing.toml"), toml::to_string(&rules).unwrap()).unwrap();
-            for name in [
-                "lander",
-                "rules",
-                "forge",
-                "receiver",
-                "before",
-                "installer",
-            ] {
+            for name in ["lander", "rules", "forge", "receiver", "installer"] {
                 fs::write(host.file(name), name).unwrap();
             }
             host.plan(|_| {});
             host
+        }
+
+        fn pushes_for(&self, seconds: u32) {
+            self.busy.set(seconds);
+            self.forge_runs();
+        }
+
+        /// The forge's own process, a fetch, and perhaps a push.
+        fn forge_runs(&self) {
+            let group = self.file("base/sys/fs/cgroup/system.slice/f");
+            fs::create_dir_all(&group).unwrap();
+            let main = (77 + self.starts.get()).to_string();
+            let mut all = vec![
+                (main.as_str(), "/f/bin\0web\0"),
+                ("5", "git\0upload-pack\0"),
+            ];
+            if self.busy.get() > 0 {
+                all.push(("6", "git\0receive-pack\0/f/repos/o/one.git\0"));
+            }
+            let mut procs = String::from("8\n");
+            for (pid, line) in all {
+                let dir = self.file("base/proc").join(pid);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("cmdline"), line).unwrap();
+                procs += &format!("{pid}\n");
+            }
+            fs::write(group.join("cgroup.procs"), procs).unwrap();
         }
 
         fn ini(&self, hosts: &str) {
@@ -1184,14 +1629,12 @@ mod tests {
                  token_file = \"~/s/forge.token\"\napi_base = \"http://127.0.0.1:3/api/v1\"\n\
                  owner = \"o\"\nrepositories = [\"{repo}\"]\n\
                  [receiver]\nlander = \"v3-lander\"\nrepositories = [\"o/{repo}\"]\n{}\
-                 [forge]\nadmin_token = \"/f/admin.token\"\n\
-                 [snapshot]\ndir = \"/backup\"\n[snapshot.installer]\n{}",
+                 [snapshot]\ndir = \"/backup/v3\"\n",
                 program("landing.toml"),
                 program("lander"),
                 program("rules"),
                 program("forge"),
                 program("receiver"),
-                program("before"),
             );
             let mut table: toml::Table = toml::from_str(&text).unwrap();
             change(&mut table);
@@ -1212,8 +1655,8 @@ mod tests {
                 .landing(&self.file("plan.toml"), undo)
                 .map_err(|e| e.to_string())?;
             // No program or copy of a run outlives it.
-            for dir in ["base/backup", &format!("base{LIBEXEC}")] {
-                for entry in fs::read_dir(self.file(dir)).unwrap() {
+            for dir in ["base/backup/v3", &format!("base{LIBEXEC}")] {
+                for entry in fs::read_dir(self.file(dir)).into_iter().flatten() {
                     let name = entry.unwrap().file_name();
                     assert!(!name.to_str().unwrap().starts_with(WORK), "{name:?}");
                 }
@@ -1250,6 +1693,7 @@ mod tests {
                     }
                     "bash" if l.contains(" tar -cf ") => "copy store".into(),
                     "bash" => "copy database".into(),
+                    "systemctl" => l.split(' ').take(2).collect::<Vec<_>>().join(" "),
                     "token" => l.split(' ').take(2).collect::<Vec<_>>().join(" "),
                     "secret" => l.replace("/home/svc/s/", ""),
                     "hub" | "start" => l.to_owned(),
@@ -1263,22 +1707,25 @@ mod tests {
         fn untouched(&self) -> bool {
             !self.file("base/etc/hgl-v3").exists()
                 && !self.file("base/usr").exists()
+                && self.starts.get() == 0
                 && fs::read_dir(self.file("base/backup")).unwrap().count() == 0
                 && self.kept.borrow().is_empty()
         }
     }
 
-    const CHECKS: [&str; 8] = [
+    const CHECKS: [&str; 9] = [
         "getent",
         "profile",
         "prepare",
         "verify",
         "first-event",
-        "systemctl",
+        "systemctl show",
+        "access Open",
         "access Check",
         "receiver check",
     ];
-    const COPY: [&str; 5] = [
+    const COPY: [&str; 6] = [
+        "buckets",
         "hub stop",
         "copy store",
         "hub start",
@@ -1308,6 +1755,7 @@ mod tests {
                 "receiver on",
                 "access Allow",
                 "start 60s lander forge rules",
+                "access Close",
             ])
             .collect();
         assert_eq!(host.run().unwrap(), first);
@@ -1319,11 +1767,11 @@ mod tests {
         let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
         assert_eq!((mode(&policy), mode(&program)), (0o644, 0o755));
         assert_eq!(fs::read(&program).unwrap(), b"receiver");
-        // The earlier installer reads the earlier hub, this one the new hub.
-        for (name, g, by) in [("before", "a", "-before "), ("after", "b", "-install ")] {
-            let dir = host.file(&format!("base/backup/{name}-{}", g.repeat(12)));
+        assert_eq!(mode(&host.file("base/backup/v3")), 0o700);
+        for (name, g) in [("before", "a"), ("after", "b")] {
+            let dir = host.file(&format!("base/backup/v3/{name}-{}", g.repeat(12)));
             assert_eq!(mode(&dir), 0o700);
-            assert!(dir.join("manifest.json").exists(), "{by}");
+            assert!(dir.join("manifest.json").exists());
         }
 
         let kept = host.kept.borrow().clone();
@@ -1339,7 +1787,7 @@ mod tests {
             let mut all = ran.iter().filter(|(l, _)| l == word);
             all.nth(n).unwrap().1.clone()
         };
-        let hook: access::Request = serde_json::from_str(&input("access", 2)).unwrap();
+        let hook: access::Request = serde_json::from_str(&input("access", 3)).unwrap();
         let secret = kept["/home/svc/s/hook.secret"].trim_end();
         assert_eq!(hook.hook.secret.as_deref(), Some(secret));
         // Each token has its own user, and only the rights that it needs.
@@ -1367,18 +1815,154 @@ mod tests {
                 "receiver on",
                 "access Allow",
                 "start 60s lander forge rules",
+                "access Close",
             ])
             .collect();
         assert_eq!(host.run().unwrap(), again);
         assert_eq!(*host.kept.borrow(), kept);
 
         // The lander loses its right before the hook goes.
-        let off = ["getent", "systemctl", "access Undo", "receiver off"];
+        let off = [
+            "getent",
+            "systemctl show",
+            "access Open",
+            "access Undo",
+            "receiver off",
+            "access Close",
+        ];
         assert_eq!(host.go(true).unwrap(), off);
         host.refuse.replace(Some("install access"));
         let why = host.go(true).unwrap_err();
-        assert!(why.contains("The hook stays"), "{why}");
-        assert_eq!(host.steps(), off[..3]);
+        assert!(
+            why.contains("The hook stays") && why.ends_with(LEFT),
+            "{why}"
+        );
+        assert_eq!(host.steps(), [off[0], off[1], off[2], off[5]]);
+        // Nothing to change in the forge's settings, so no restart.
+        assert_eq!(host.starts.get(), 0);
+        assert!(!host.file(&format!("base{STATE}/{BEFORE}")).exists());
+    }
+
+    #[test]
+    fn the_forge_gets_loopback_with_one_restart_and_undo_puts_the_copy_back() {
+        let host = Host::new();
+        host.ini("external, 10.0.0.0/8");
+        let at = host.file("base/etc/f/app.ini");
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o640)).unwrap();
+        let ini = || fs::read_to_string(&at).unwrap();
+        let state = |name: &str| host.file(&format!("base{STATE}")).join(name);
+        let old = ini();
+        let new = old.replace("10.0.0.0/8", "10.0.0.0/8, loopback");
+        let part = |steps: &[String]| -> Vec<String> {
+            let words = [
+                "systemctl restart",
+                "sleep",
+                "access Pushes",
+                "access Users",
+            ];
+            let has = |s: &&String| words.contains(&s.as_str());
+            steps.iter().filter(has).cloned().collect()
+        };
+        // It waits for the push, and not for the fetch.
+        host.pushes_for(2);
+        let steps = host.run().unwrap();
+        let wanted = [
+            "sleep",
+            "sleep",
+            "systemctl restart",
+            "access Pushes",
+            "access Users",
+        ];
+        assert_eq!(part(&steps), wanted);
+        assert_eq!(ini(), new);
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
+        assert_eq!(mode(&at), 0o640);
+        assert_eq!(fs::read_to_string(state(BEFORE)).unwrap(), old);
+        assert_eq!(mode(&state(BEFORE)), 0o600);
+        // The new process of the forge is the one that is entered from then on.
+        assert_eq!(host.entered.take(), ["77", "78"]);
+        assert_eq!(part(&host.run().unwrap()), ["access Users"]);
+
+        // Someone changed the settings since: they stay, and the hook is off.
+        let other = format!("{new}[log]\nMODE = file\n");
+        fs::write(&at, &other).unwrap();
+        assert!(host.go(true).unwrap().contains(&"receiver off".into()));
+        assert_eq!((ini(), host.starts.get()), (other, 1));
+        assert!(state(BEFORE).exists());
+        fs::write(&at, &new).unwrap();
+        let steps = host.go(true).unwrap();
+        assert_eq!(part(&steps), ["systemctl restart", "access Pushes"]);
+        assert_eq!((ini(), host.starts.get()), (old, 2));
+        assert!(!state(BEFORE).exists() && !state(RESTART).exists());
+        assert!(part(&host.go(true).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_forge_that_does_not_come_back_gets_its_settings_back() {
+        let host = Host::new();
+        host.ini("external");
+        let at = host.file("base/etc/f/app.ini");
+        let old = fs::read_to_string(&at).unwrap();
+        let users = || host.steps().iter().any(|s| s == "access Users");
+        // The second restart, with the old settings, works.
+        host.failing.set(1);
+        let why = host.run().unwrap_err();
+        assert!(
+            why.contains("runs again with its earlier settings"),
+            "{why}"
+        );
+        assert!(why.ends_with(LEFT) && !users(), "{why}");
+        assert_eq!(fs::read_to_string(&at).unwrap(), old);
+        host.failing.set(2);
+        let why = host.run().unwrap_err();
+        assert!(why.contains("THE FORGE MAY BE DOWN") && !users(), "{why}");
+        assert_eq!(fs::read_to_string(&at).unwrap(), old);
+        // A restart that is still due is not forgotten.
+        let due = host.file(&format!("base{STATE}/{RESTART}"));
+        assert!(due.exists());
+        host.ini("loopback");
+        let starts = host.starts.get();
+        host.run().unwrap();
+        assert_eq!(host.starts.get(), starts + 1);
+        assert!(!due.exists());
+        host.run().unwrap();
+        assert_eq!(host.starts.get(), starts + 1);
+
+        // A forge that is never without a push is not restarted.
+        let host = Host::new();
+        host.ini("external");
+        host.plan(|t| {
+            t.insert("step_wait".into(), "3s".into());
+        });
+        host.pushes_for(9);
+        let why = host.run().unwrap_err();
+        assert!(
+            why.contains("never without a push") && why.ends_with(LEFT),
+            "{why}"
+        );
+        assert_eq!(host.starts.get(), 0);
+        // Nor does a link in place of the settings lead root elsewhere.
+        fs::rename(host.file("base/etc/f/app.ini"), host.file("real.ini")).unwrap();
+        std::os::unix::fs::symlink(host.file("real.ini"), host.file("base/etc/f/app.ini")).unwrap();
+        assert!(host.run().unwrap_err().contains("cannot read"));
+    }
+
+    #[test]
+    fn a_signal_ends_the_run_at_its_next_step_and_still_takes_the_token_back() {
+        let host = Host::new();
+        host.ini("external");
+        host.pushes_for(5);
+        host.signal.set(Some(3));
+        let why = host.run().unwrap_err();
+        STOPPED.set(false);
+        assert!(
+            why.contains("stopped by a signal") && why.ends_with(LEFT),
+            "{why}"
+        );
+        let steps = host.steps();
+        assert_eq!(steps.last().unwrap(), "access Close");
+        assert_eq!(steps.iter().filter(|s| *s == "sleep").count(), 2);
+        assert_eq!(host.starts.get(), 0);
     }
 
     #[test]
@@ -1398,6 +1982,9 @@ mod tests {
             let why = host.run().unwrap_err();
             assert!(host.untouched() && !why.contains("Stopped."), "{step}");
             assert!(!host.steps().iter().any(|s| s == "apply"), "{step}");
+            // Whatever refuses after it was made, the token goes.
+            let made = host.steps().iter().any(|s| s == "access Open");
+            assert_eq!(why.ends_with(LEFT), made, "{step}: {why}");
             let reasons = ["played refusal", "failed", "cannot read"];
             assert!(reasons.iter().any(|r| why.contains(r)), "{step}: {why}");
             if step.contains("mirror") {
@@ -1405,7 +1992,7 @@ mod tests {
             }
         }
         host.refuse.replace(None);
-        host.ini("external");
+        host.ini("`a#b`");
         let why = host.run().unwrap_err();
         assert!(
             why.contains("ALLOWED_HOST_LIST") && host.untouched(),
@@ -1413,18 +2000,15 @@ mod tests {
         );
         host.ini("loopback");
         type Change = fn(&mut toml::Table);
-        let bad: [(&str, Change); 11] = [
+        let bad: [(&str, Change); 10] = [
             ("not the reviewed file", |t| {
                 t["landing"]["sha256"] = "0".into();
             }),
             ("receiver program", |t| {
                 t["receiver"]["sha256"] = "0".into();
             }),
-            ("earlier installer", |t| {
-                t["snapshot"]["installer"]["sha256"] = "0".into();
-            }),
             ("snapshot.dir", |t| {
-                t["snapshot"]["dir"] = "/none".into();
+                t["snapshot"]["dir"] = "none".into();
             }),
             ("no rules for other", |t| {
                 t["receiver"]["repositories"] = vec!["o/other"].into();

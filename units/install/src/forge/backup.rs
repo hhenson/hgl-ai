@@ -57,11 +57,23 @@ fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
     let store = root.join("store");
     crate::managed::check_snapshot(&files::directory(&store, false)?)?;
     let inventory = Inventory::read(&store)?;
-    inventory.verify_hub(&store)?;
+    let held = root.join(crate::plan::BUCKETS).try_exists()?;
+    let record = if held {
+        let mut text = String::new();
+        let file = source(&root.join(crate::plan::BUCKETS))?;
+        io::Read::read_to_string(&mut io::Read::take(file, LIMIT), &mut text)?;
+        Some(text)
+    } else {
+        None
+    };
+    inventory.verify_hub(&store, record.as_deref())?;
     let database = root.join("forge.db").try_exists()?;
     let mut names = vec![if database { "forge.db" } else { "forge.zip" }];
     if database && root.join("app.ini").try_exists()? {
         names.push("app.ini");
+    }
+    if held {
+        names.push(crate::plan::BUCKETS);
     }
     // A SQLite .backup is self-contained. Never silently omit a journal
     // or choose between competing dumps in a staging directory.
@@ -275,7 +287,7 @@ mod fixtures {
         let restored = dir("restored")?;
         let store = dir("source/store")?;
         let streams = store.join("jetstream/HUB/streams");
-        for name in store::required_streams()? {
+        for name in store::required_streams(None)? {
             let d = streams.join(name);
             fs::DirBuilder::new()
                 .recursive(true)
@@ -331,6 +343,27 @@ mod fixtures {
             doctor_check(&legacy, &old_pin, stamp, MAX_AGE_SECS).level,
             hgl_ai_kit::Level::Fail
         );
+
+        // A hub from before a new identity: it is asked only for its own
+        // buckets, before and after a restore, and for every one of those.
+        let older = dir("older")?;
+        transfer(&restored, &older, Some(&old_pin))?;
+        fs::remove_file(older.join(MANIFEST))?;
+        fs::remove_dir_all(older.join("store/jetstream/HUB/streams/KV_doc_receiver"))?;
+        let whole = |to: &Path, pin| transfer(&older, to, pin).map_err(|e| e.to_string());
+        let (kept, back) = (dir("kept")?, dir("back")?);
+        assert!(whole(&kept, None).unwrap_err().contains("incomplete"));
+        let record = older.join(crate::plan::BUCKETS);
+        for bad in ["", "admin\n", "admin\n../x", "admin\nstate\nreceiver"] {
+            fs::write(&record, bad)?;
+            fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
+            assert!(whole(&kept, None).is_err(), "{bad:?}");
+        }
+        fs::write(&record, "admin\nstate\nusage")?;
+        whole(&kept, None).unwrap();
+        let pin = sha256_file(&kept.join(MANIFEST))?;
+        transfer(&kept, &back, Some(&pin))?;
+        assert_eq!(fs::read(back.join("buckets"))?, b"admin\nstate\nusage");
 
         fs::write(off.join("forge.zip"), "lost")?;
         let bad = dir("bad")?;

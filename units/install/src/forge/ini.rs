@@ -147,6 +147,19 @@ impl<'a> Ini<'a> {
             .map(String::as_str)
     }
 
+    /// Whether only this one key differs.
+    pub(super) fn same_but(&self, other: &Self, section: &str, key: &str) -> bool {
+        let rest = |ini: &Self| {
+            let all = ini.0.iter().flat_map(|(s, keys)| {
+                keys.iter()
+                    .map(|(k, v)| (s.to_string(), k.to_string(), v.clone()))
+            });
+            all.filter(|(s, k, _)| s != section || k != key)
+                .collect::<Vec<_>>()
+        };
+        rest(self) == rest(other)
+    }
+
     pub(super) fn storage_sections(&self) -> impl Iterator<Item = &str> {
         self.0
             .keys()
