@@ -9,6 +9,8 @@ use std::{
 
 #[path = "tests/beside.rs"]
 mod beside;
+#[path = "tests/first.rs"]
+mod first;
 
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
