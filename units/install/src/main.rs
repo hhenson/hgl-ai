@@ -272,7 +272,12 @@ async fn install(args: &[&str]) -> Result<()> {
             "--quiesced",
             "--effects-settled",
         ] => Mode::RecoverRemoval,
-        ["install", "stage"] => return client::Host::open()?.stage(input()?),
+        ["install", "stage"] => {
+            let mut host = client::Host::open()?;
+            let stage = input()?;
+            host.check_first(&stage).await?;
+            return host.stage(stage);
+        }
         ["install", "root", bridge, user] => return login::root_script(bridge, user),
         [
             "install",

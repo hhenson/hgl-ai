@@ -1072,27 +1072,51 @@ fn a_first_start_condition_is_stated_before_the_program_is_staged() {
         write(&path, &text);
         let before = fs::read(&f.file).unwrap();
         let out = run(&f.home, &["install", "stage"], &profile);
-        assert!(!out.status.success());
         assert_eq!(fs::read(&f.file).unwrap(), before);
         assert!(!f.base.join("bin").join(unit).exists());
-        String::from_utf8(out.stderr).unwrap()
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
     };
-    let e = stage("tester", "", "");
-    assert!(e.contains("needs a build with hgl-ai#3193"), "{e}");
-    let e = stage("tester", "", "includes=['hgl-ai#3192']\n");
-    assert!(e.contains("needs a build with hgl-ai#3193"), "{e}");
-    // Stated, it gets as far as its next missing input.
-    let e = stage("tester", "", "includes=['hgl-ai#3193']\n");
-    assert!(!e.contains("hgl-ai#3193"), "{e}");
+    for includes in ["", "includes=['hgl-ai#3192']\n"] {
+        let (code, e) = stage("tester", "", includes);
+        assert!(e.contains("includes = [\"hgl-ai#3193\"]"), "{e}");
+        assert_eq!(code, Some(1));
+    }
+    // Stated, the hub's record comes first, and this fixture has no hub. On
+    // macOS it gets as far as its next missing input.
+    let (code, e) = stage("tester", "", "includes=['hgl-ai#3193']\n");
+    assert!(!e.contains("includes"), "{e}");
+    let mac = cfg!(target_os = "macos");
+    assert_eq!(code, Some(if mac { 1 } else { 10 }), "{e}");
 
     // The lander provides the settings that the coordinator consumes.
     let id = "file.lander.landing.v1";
-    let e = stage("lander", &format!("provides=['{id}']\n"), "");
+    let (_, e) = stage("lander", &format!("provides=['{id}']\n"), "");
     assert!(e.contains("missing reviewed landing policy"), "{e}");
     for manifest in [String::new(), format!("consumes=['{id}']\n")] {
-        let e = stage("lander", &manifest, "");
+        let (_, e) = stage("lander", &manifest, "");
         assert!(e.contains("does not support"), "{e}");
     }
+}
+
+// The first step beside v2: the hub is applied and nothing is staged.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn doctor_reads_the_bootstrap_stub_before_the_first_stage() {
+    let f = Fixture::new();
+    let doctor = || run(&f.home, &["doctor", "--json"], "");
+    let before = fs::read(&f.file).unwrap();
+    let out = doctor();
+    // No hub runs here.
+    assert_eq!(out.status.code(), Some(10));
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let services = rows
+        .iter()
+        .filter(|r| r["name"].as_str().unwrap().ends_with(" service"));
+    assert_eq!(services.count(), 11);
+    assert_eq!(fs::read(&f.file).unwrap(), before);
+    // Only the stub that apply wrote is read.
+    write(&f.file, "[bridge]\nhost = 'one'\n");
+    assert_eq!(doctor().status.code(), Some(1));
 }
 
 #[test]
@@ -1117,6 +1141,13 @@ fn staged_bridge_roles_and_command_front() {
                     .success()
             );
             profile += "[tree]\nclone_url='https://example.invalid/{repo}'\n";
+            let skill = f.home.join("guide");
+            write(&skill, "v3 skill\n");
+            profile += &format!(
+                "[skills.worker]\npath='{}'\nsha256='{:x}'\n",
+                skill.display(),
+                Sha256::digest("v3 skill\n")
+            );
         }
         let out = run(&f.home, &["install", "stage", "--json"], &profile);
         ok(&out);
@@ -1162,6 +1193,8 @@ set -eu
 hgl-ai tree make --json
 if [ -n "${AUDITED_GIT-}" ]; then [ "$(command -v git)" = "$AUDITED_GIT/git" ]; fi
 seat-claude describe --json
+# The skills beside the command that the turn finds.
+cat "$(dirname "$(command -v hgl-ai)")/../skills/worker/SKILL.md"
 "#,
     );
     stage(
@@ -1194,30 +1227,31 @@ seat-claude describe --json
         .output()
         .unwrap();
     ok(&out);
-    assert_eq!(out.stdout, b"tree\nseat\n");
-    // v2's own command and skill, first on the caller's path, stay out of a v3
-    // turn. The played one leaves a mark if it runs.
+    assert_eq!(out.stdout, b"tree\nseat\nv3 skill\n");
+    // v2's commands, first on the caller's path, and its skill beside them
+    // stay out of a v3 turn. A played command leaves a mark if it runs.
     let v2 = f.home.join("v2");
-    fs::create_dir(&v2).unwrap();
-    let command = "#!/bin/sh\ntouch \"$0.ran\"\n";
-    for name in ["hgl-ai", "seat-claude", "SKILL.md"] {
-        write(&v2.join(name), command);
-        fs::set_permissions(v2.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    let files = ["bin/hgl-ai", "bin/seat-claude", "skills/worker/SKILL.md"].map(|p| v2.join(p));
+    let command = "#!/bin/sh\ntouch \"$0.ran\"\necho v2\n";
+    for path in &files {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(path, command);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let out = Command::new(f.base.join("bin/bridge"))
         .env_clear()
         .env(
             "PATH",
-            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", v2.display()),
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", v2.join("bin").display()),
         )
         .env("ROLE", f.base.join("bin/roles"))
         .output()
         .unwrap();
     ok(&out);
-    assert_eq!(out.stdout, b"tree\nseat\n");
-    assert_eq!(fs::read_dir(&v2).unwrap().count(), 3);
-    for name in ["hgl-ai", "seat-claude", "SKILL.md"] {
-        assert_eq!(fs::read_to_string(v2.join(name)).unwrap(), command);
+    assert_eq!(out.stdout, b"tree\nseat\nv3 skill\n");
+    assert_eq!(fs::read_dir(v2.join("bin")).unwrap().count(), 2);
+    for path in &files {
+        assert_eq!(fs::read_to_string(path).unwrap(), command);
     }
     let tree: toml::Table = hgl_ai_kit::settings::load_from(&f.file, "tree").unwrap();
     assert_eq!(tree["host"].as_str(), Some("one"));

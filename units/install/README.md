@@ -173,20 +173,26 @@ settings (step 7) and a further user (step 6).
 
 For each component, one at a time:
 
-1. Run `doctor`. On the hub host it has a `<component> service` row for each
-   application, staged or not. A component that is not staged must be stopped.
-2. Check the conditions below. Stage the program from its reviewed build.
-3. Start it with the command in its row,
-   `systemctl --user enable --now hgl-v3-<component>.service`.
-4. Run `doctor` again. Its service row says `running` and its health rows
-   are ok. Doctor sends no health ask to a stopped service.
+1. Run `doctor`. It works from `apply` on, before anything is staged. On the
+   hub host it has a `<component> service` row for each application. A
+   component that is not staged must be stopped. The row fails if the unit
+   file is masked, linked or enabled for this run of the host only.
+2. Check the conditions below. Stage the program from its reviewed build. The
+   first stage writes the settings that the later ones extend.
+3. Run `doctor` again. The component's row now has its start command,
+   `systemctl --user enable --now hgl-v3-<component>.service`. Start it.
+4. Run `doctor` once more. The service row says `running` and the health rows
+   are ok.
 
-| Component | Before its first start on a live hub |
-| --- | --- |
-| tester | #3193 has landed and the build holds it. `tester first start` is ok: no tester has stored state on this hub. To start one earlier, ask the architect first. |
-| lander | The build saves when `EVT` was made (#2410, with #3270). `lander first start` gives the time at which `EVT` loses place 1, by the stream's own age limit. Start the lander before it. Once place 1 is gone nothing may land: ask the architect, and set no place by hand. |
+Doctor sends no health ask to a service that is stopped, or whose state is
+unknown or changed during the check, for the ask would wait in `REQ`. The
+latter two fail. It cannot see a bridge on another host, reports it as
+unverified and does not ask it: check it there.
 
-Before the first landing `lander evidence` must be ok, with no place missing.
+| Component | Before its first start on a live hub | `includes` |
+| --- | --- | --- |
+| tester | #3193 has landed and the build holds it. To start one earlier, ask the architect first. | `hgl-ai#3193` |
+| lander | The build saves when `EVT` was made in `doc.lander.evidence`, and compares it at each start and before each judgement: #2410 comment 122886, item 1. Verify the lander change that does this. Neither the service (#3251) nor the kit's read of that time (#3270) does it, alone or together. | `hgl-ai#2410/evt-made` |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -197,9 +203,20 @@ build>`, then state it in the program's table. Without it `stage` refuses.
 includes = ["hgl-ai#3193"]
 ```
 
-A program staged by an earlier installer has no such statement. Doctor then
-says what it waits for. If its build has the change, stage the same table
-again with `includes`. A staged program is not replaced by another build.
+The first stage of a tester or lander with its statement also needs the hub
+running, and is refused if the hub holds state of one: it was never admitted
+here. Ask the architect. Doctor fails `<component> first start` for the same
+reason. This includes a program that an earlier installer staged without a
+statement. If the hub holds no state of it and its build has the change, stage
+the same table again with `includes`. A staged program is not replaced by
+another build.
+
+`lander first start` gives the time at which `EVT` loses place 1, by the
+stream's own age limit. Start the lander before it. Once place 1 is gone and no
+lander has read it, nothing may land: ask the architect, and set no place by
+hand. A lander that ran before and is stopped has a `lander restart` row
+instead: only it can say whether its saved evidence is complete. In both cases
+`lander evidence` must be ok before the next landing, with no place missing.
 
 ## Health
 

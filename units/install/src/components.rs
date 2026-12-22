@@ -6,7 +6,7 @@ use crate::{
     hub::APPLICATIONS,
     sys::{Cmd, RealSystem, System},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use async_nats::jetstream::{Context, stream::State as Stream};
 use hgl_ai_kit::{
     Check, Time,
@@ -15,9 +15,10 @@ use hgl_ai_kit::{
 };
 use std::collections::BTreeMap;
 
-/// A change that a component's build holds before it first starts on a live
-/// hub: unit, change, what it is for. The program cannot be asked, so the
-/// reviewed profile states it in `includes`.
+/// What a component's build holds before it first starts on a live hub: unit,
+/// statement, what it is for. The program cannot be asked, so the reviewed
+/// profile states it in `includes`. The lander's is no issue number: neither
+/// its service (#3251) nor the kit's read (#3270) saves the time by itself.
 const NEEDS: [(&str, &str, &str); 2] = [
     (
         "tester",
@@ -26,8 +27,8 @@ const NEEDS: [(&str, &str, &str); 2] = [
     ),
     (
         "lander",
-        "hgl-ai#3270",
-        "its saved evidence records when EVT was made",
+        "hgl-ai#2410/evt-made",
+        "it saves when EVT was made and compares it at each start and judgement, #2410 comment 122886 item 1",
     ),
 ];
 
@@ -42,12 +43,19 @@ fn lacking(unit: &str, stated: &[String]) -> Vec<Need> {
         .collect()
 }
 
+/// Whether an earlier stage admitted `unit`: it was stated to hold what it
+/// needs, and the hub held no state of it then.
+fn admitted(s: &Settings, unit: &str) -> bool {
+    let stated = s.includes.get(unit).map_or(&[][..], Vec::as_slice);
+    lacking(unit, stated).is_empty()
+}
+
 /// Refuse to stage a program whose profile does not state what it needs, and
 /// record what it states. The service cannot start without a staged program.
 pub fn admit(settings: &mut Settings, unit: &str, stated: &[String]) -> Result<()> {
     if let Some((change, why)) = lacking(unit, stated).first() {
         anyhow::bail!(
-            "{unit} needs a build with {change} ({why}), then includes = [\"{change}\"] in its program table"
+            "{unit} needs a build of which this holds: {why}. Then state includes = [\"{change}\"] in its program table"
         );
     }
     if !stated.is_empty() {
@@ -56,19 +64,74 @@ pub fn admit(settings: &mut Settings, unit: &str, stated: &[String]) -> Result<(
     Ok(())
 }
 
+/// The units that this profile would admit for the first time. The hub must
+/// hold no state of them. One that lacks its statement is refused later.
+pub fn first_time<'a>(
+    s: &Settings,
+    programs: impl Iterator<Item = (&'a str, &'a [String])>,
+) -> Vec<&'static str> {
+    let given: Vec<_> = programs.collect();
+    NEEDS
+        .iter()
+        .map(|(unit, ..)| *unit)
+        .filter(|unit| {
+            !admitted(s, unit)
+                && given.iter().any(|(role, stated)| {
+                    role.split('.').next() == Some(unit) && lacking(unit, stated).is_empty()
+                })
+        })
+        .collect()
+}
+
+async fn written(js: &Context, unit: &str) -> Result<bool> {
+    let name = format!("KV_{}", nats::bucket(unit));
+    let bucket = js.get_stream(name).await?;
+    Ok(bucket.cached_info().state.last_sequence > 0)
+}
+
+pub async fn unwritten(js: &Context, units: &[&str]) -> Result<()> {
+    for unit in units {
+        ensure!(
+            !written(js, unit).await?,
+            "the hub holds state of a {unit} that was never admitted here, ask the architect (hgl-ai#2426)"
+        );
+    }
+    Ok(())
+}
+
 fn service(app: &str) -> String {
     format!("hgl-v3-{app}.service")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Unit {
-    active: bool,
-    stopped: bool,
-    enabled: bool,
+#[derive(Clone, Debug, PartialEq)]
+enum File {
+    Enabled,
+    Disabled,
+    /// Such as `masked`, `linked` or `enabled-runtime`, which a restart of
+    /// the host forgets. The operator's steps lead to none of them.
+    Other(String),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unit {
+    active: bool,
+    stopped: bool,
+    file: File,
+}
+
+/// Whether a service of this host may be asked for its health.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Local {
+    Running,
+    Stopped,
+    /// Unknown, between two states, or changed since it was first read.
+    Unsure,
+}
+
+pub type Units = BTreeMap<String, Unit>;
+
 // `systemctl show` prints one block for each unit, a blank line between.
-fn units(text: &str) -> BTreeMap<String, Unit> {
+fn units(text: &str) -> Units {
     text.split("\n\n")
         .filter_map(|block| {
             let fields: BTreeMap<_, _> = block.lines().filter_map(|l| l.split_once('=')).collect();
@@ -78,16 +141,22 @@ fn units(text: &str) -> BTreeMap<String, Unit> {
                 Unit {
                     active: *state == "active",
                     stopped: *state == "inactive",
-                    enabled: !matches!(*fields.get("UnitFileState")?, "" | "disabled"),
+                    file: match *fields.get("UnitFileState")? {
+                        "enabled" => File::Enabled,
+                        "" | "disabled" => File::Disabled,
+                        other => File::Other(other.into()),
+                    },
                 },
             ))
         })
         .collect()
 }
 
-pub fn manager(host: &Host) -> Cmd {
+/// The state of each application on this host. Empty if the manager does not
+/// answer.
+pub fn read(host: &Host, apps: &[&str]) -> Units {
     let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
-    Cmd::new("/usr/bin/systemctl")
+    let cmd = Cmd::new("/usr/bin/systemctl")
         .env("HOME", host.home.display().to_string())
         .env("XDG_RUNTIME_DIR", &runtime)
         .env(
@@ -95,41 +164,44 @@ pub fn manager(host: &Host) -> Cmd {
             format!("unix:path={runtime}/bus"),
         )
         .args(["--user", "--no-pager", "--no-ask-password"])
-}
-
-/// One row for each application of the hub host, with the operator's next step.
-pub fn components(host: &Host, s: &Settings) -> Vec<Check> {
-    let out = RealSystem.run(
-        &manager(host)
-            .args(["show", "--all", "-p", "Id,ActiveState,UnitFileState"])
-            .args(APPLICATIONS.iter().map(|app| service(app)))
-            .bounded_output(1 << 16),
-    );
-    let found = out
+        .args(["show", "--all", "-p", "Id,ActiveState,UnitFileState"])
+        .args(apps.iter().map(|app| service(app)))
+        .bounded_output(1 << 16);
+    RealSystem
+        .run(&cmd)
         .ok()
         .filter(|o| o.ok() && !o.stdout_invalid)
         .map(|o| units(&o.stdout))
-        .unwrap_or_default();
-    rows(s, &found)
+        .unwrap_or_default()
 }
 
-fn rows(s: &Settings, found: &BTreeMap<String, Unit>) -> Vec<Check> {
+/// The state of `app`, where the read that made its row and one just now agree.
+pub fn local(app: &str, before: &Units, now: &Units) -> Local {
+    let name = service(app);
+    match (before.get(&name), now.get(&name)) {
+        (Some(a), Some(b)) if a.active && b.active => Local::Running,
+        (Some(a), Some(b)) if a.stopped && b.stopped => Local::Stopped,
+        _ => Local::Unsure,
+    }
+}
+
+/// One row for each application of the hub host, with the operator's next step.
+pub fn rows(s: &Settings, found: &Units) -> Vec<Check> {
     APPLICATIONS
         .iter()
         .map(|app| {
-            let name = service(app);
             let stated = s.includes.get(*app).map_or(&[][..], Vec::as_slice);
             component(
                 app,
                 s.program.contains_key(*app),
-                found.get(&name).copied(),
+                found.get(&service(app)),
                 &lacking(app, stated),
             )
         })
         .collect()
 }
 
-fn component(app: &str, staged: bool, unit: Option<Unit>, lacking: &[Need]) -> Check {
+fn component(app: &str, staged: bool, unit: Option<&Unit>, lacking: &[Need]) -> Check {
     let name = format!("{app} service");
     let service = service(app);
     let Some(unit) = unit else {
@@ -139,17 +211,25 @@ fn component(app: &str, staged: bool, unit: Option<Unit>, lacking: &[Need]) -> C
             "check the service user's manager",
         );
     };
+    if let File::Other(state) = &unit.file {
+        return Check::fail(
+            name,
+            format!("its unit file is {state}, not enabled or disabled"),
+            format!("inspect it: systemctl --user status {service}"),
+        );
+    }
+    let enabled = unit.file == File::Enabled;
     let stop = format!("systemctl --user disable --now {service}");
     if !staged {
-        return if unit.stopped && !unit.enabled {
+        return if unit.stopped && !enabled {
             Check::ok(name, "stopped, no program staged")
         } else {
             Check::fail(name, "started or enabled without a staged program", stop)
         };
     }
     if let Some((change, why)) = lacking.first() {
-        let detail = format!("first start waits for {change}: {why}");
-        return if unit.stopped && !unit.enabled {
+        let detail = format!("its build is not stated to hold {change}: {why}");
+        return if unit.stopped && !enabled {
             Check::warn(
                 name,
                 format!("stopped, {detail}"),
@@ -159,7 +239,7 @@ fn component(app: &str, staged: bool, unit: Option<Unit>, lacking: &[Need]) -> C
             Check::fail(name, format!("started or enabled, but {detail}"), stop)
         };
     }
-    match (unit.active, unit.enabled) {
+    match (unit.active, enabled) {
         (true, true) => Check::ok(name, "running"),
         (true, false) => Check::warn(
             name,
@@ -184,35 +264,39 @@ fn component(app: &str, staged: bool, unit: Option<Unit>, lacking: &[Need]) -> C
 pub async fn records(
     js: &Context,
     s: &Settings,
-    active: impl Fn(&str) -> bool,
+    local: impl Fn(&str) -> Local,
 ) -> Result<Vec<Check>> {
     let mut checks = vec![];
-    let bucket = js
-        .get_stream(format!("KV_{}", nats::bucket("tester")))
-        .await?;
-    let written = bucket.cached_info().state.last_sequence;
-    checks.extend(tester(written, s.program.contains_key("tester")));
-    if !active("lander") {
-        let stream = js.get_stream(EVENTS).await?;
-        let info = stream.cached_info();
-        checks.push(lander(&info.state, info.config.max_age.as_secs())?);
+    for (unit, ..) in NEEDS {
+        let written = written(js, unit).await?;
+        if written && !admitted(s, unit) {
+            checks.push(Check::fail(
+                format!("{unit} first start"),
+                format!("the hub holds state of a {unit} that was never admitted here"),
+                "do not start it, ask the architect (hgl-ai#2426)",
+            ));
+        } else if unit != "lander" {
+            if !written {
+                checks.push(Check::ok(
+                    format!("{unit} first start"),
+                    format!("no {unit} has stored state on this hub"),
+                ));
+            }
+        } else if local(unit) != Local::Running {
+            checks.push(if written {
+                Check::warn(
+                    "lander restart",
+                    "a lander ran here before, and only it can say whether its saved evidence is complete",
+                    "start it again, then lander evidence must be ok",
+                )
+            } else {
+                let stream = js.get_stream(EVENTS).await?;
+                let info = stream.cached_info();
+                lander(&info.state, info.config.max_age.as_secs())?
+            });
+        }
     }
     Ok(checks)
-}
-
-fn tester(written: u64, staged: bool) -> Option<Check> {
-    let name = "tester first start";
-    if written == 0 {
-        Some(Check::ok(name, "no tester has stored state on this hub"))
-    } else if !staged {
-        Some(Check::fail(
-            name,
-            "this hub holds state of a tester that was never staged here",
-            "do not start a tester, ask the architect (hgl-ai#3193)",
-        ))
-    } else {
-        None
-    }
 }
 
 // The lander reads EVT from place 1. The stream's own age limit says for how
@@ -225,7 +309,7 @@ fn lander(events: &Stream, max_age: u64) -> Result<Check> {
     if events.messages == 0 || events.first_sequence != 1 {
         return Ok(Check::fail(
             name,
-            "EVT no longer has place 1 and no lander runs, so nothing may land",
+            "EVT no longer has place 1 and no lander has read it, so nothing may land",
             "ask the architect (hgl-ai#2410), set no place by hand",
         ));
     }
@@ -233,11 +317,10 @@ fn lander(events: &Stream, max_age: u64) -> Result<Check> {
         return Ok(Check::ok(name, "EVT has place 1 and keeps it"));
     }
     let end = events.first_timestamp.unix_timestamp() + i64::try_from(max_age)?;
-    let end = Time::from_timestamp(end, 0);
-    ensure!(end.is_some(), "unreadable event time");
+    let end = Time::from_timestamp(end, 0).context("unreadable event time")?;
     Ok(Check::warn(
         name,
-        format!("EVT loses place 1 at {}", utc_stamp(end.unwrap())),
+        format!("EVT loses place 1 at {}", utc_stamp(end)),
         "start the lander before then, or nothing may land",
     ))
 }
@@ -261,12 +344,12 @@ mod tests {
     const ON: Unit = Unit {
         active: true,
         stopped: false,
-        enabled: true,
+        file: File::Enabled,
     };
     const OFF: Unit = Unit {
         active: false,
         stopped: true,
-        enabled: false,
+        file: File::Disabled,
     };
 
     #[test]
@@ -299,39 +382,73 @@ mod tests {
 
     #[test]
     fn started_is_told_from_stopped_and_from_failed() {
-        let level = |staged, unit| component("rules", staged, Some(unit), &[]).level;
+        let level = |staged, unit: Unit| component("rules", staged, Some(&unit), &[]).level;
         assert_eq!(level(true, ON), Level::Ok);
         assert_eq!(level(true, OFF), Level::Warn);
         let by_hand = Unit {
-            enabled: false,
+            file: File::Disabled,
             ..ON
         };
-        assert_eq!(level(true, by_hand), Level::Warn);
+        assert_eq!(level(true, by_hand.clone()), Level::Warn);
         assert_eq!(level(false, by_hand), Level::Fail);
         for state in ["failed", "activating"] {
             for file in ["enabled", "disabled"] {
                 let text = format!("Id=x\nActiveState={state}\nUnitFileState={file}");
-                assert_eq!(
-                    level(true, units(&text)["x"]),
-                    Level::Fail,
-                    "{state} {file}"
-                );
-                assert_eq!(level(false, units(&text)["x"]), Level::Fail);
+                let unit = &units(&text)["x"];
+                assert_eq!(level(true, unit.clone()), Level::Fail, "{state} {file}");
+                assert_eq!(level(false, unit.clone()), Level::Fail);
             }
         }
         let enabled = Unit {
-            enabled: true,
+            file: File::Enabled,
             ..OFF
         };
-        assert_eq!(level(true, enabled), Level::Fail);
+        assert_eq!(level(true, enabled.clone()), Level::Fail);
         assert_eq!(level(false, enabled), Level::Fail);
+        for file in ["enabled-runtime", "masked", "linked"] {
+            for state in ["active", "inactive"] {
+                let text = format!("Id=x\nActiveState={state}\nUnitFileState={file}");
+                for staged in [true, false] {
+                    let row = component("rules", staged, units(&text).get("x"), &[]);
+                    assert!(row.level == Level::Fail && row.detail.contains(file));
+                }
+            }
+        }
+    }
+
+    // The row and the health ask must rest on one state.
+    #[test]
+    fn a_state_that_changed_or_is_unknown_is_neither_running_nor_stopped() {
+        let at = |state: &str| {
+            units(&format!(
+                "Id=hgl-v3-rules.service\nActiveState={state}\nUnitFileState=enabled"
+            ))
+        };
+        let [on, off, failed] = ["active", "inactive", "failed"].map(at);
+        let local = |a, b| super::local("rules", a, b);
+        assert_eq!(local(&on, &on), Local::Running);
+        assert_eq!(local(&off, &off), Local::Stopped);
+        let none = Units::new();
+        for (a, b) in [
+            (&on, &off),
+            (&off, &on),
+            (&on, &failed),
+            (&failed, &failed),
+            (&on, &none),
+            (&none, &none),
+        ] {
+            assert_eq!(local(a, b), Local::Unsure);
+        }
     }
 
     #[test]
     fn tester_and_lander_wait_for_the_stated_change() {
-        for (unit, change) in [("tester", "hgl-ai#3193"), ("lander", "hgl-ai#3270")] {
+        for (unit, change) in [
+            ("tester", "hgl-ai#3193"),
+            ("lander", "hgl-ai#2410/evt-made"),
+        ] {
             let mut s = Settings::default();
-            for stated in [vec![], vec!["hgl-ai#1".to_owned()]] {
+            for stated in [vec![], vec!["hgl-ai#3251".into(), "hgl-ai#3270".into()]] {
                 let e = admit(&mut s, unit, &stated).unwrap_err().to_string();
                 assert!(e.contains(change), "{e}");
                 assert!(s.includes.is_empty());
@@ -348,7 +465,12 @@ mod tests {
             assert!(held.level == Level::Warn && held.detail.contains(change));
             let early = row(&s, ON);
             assert!(early.level == Level::Fail && early.detail.contains(change));
-            admit(&mut s, unit, &[change.to_owned()]).unwrap();
+            let stated = [change.to_owned()];
+            let first = |s: &Settings, stated| first_time(s, [(unit, stated)].into_iter());
+            assert_eq!(first(&s, &stated[..]), [unit]);
+            assert!(first(&s, &[]).is_empty());
+            admit(&mut s, unit, &stated).unwrap();
+            assert!(first(&s, &stated[..]).is_empty());
             assert_eq!(row(&s, ON).level, Level::Ok);
             assert_eq!(row(&s, OFF).detail, "staged and stopped");
         }

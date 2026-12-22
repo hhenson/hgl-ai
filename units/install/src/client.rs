@@ -352,6 +352,59 @@ impl Host {
         Ok(settings)
     }
 
+    /// What doctor reads. Before the first stage the hub host has the verified
+    /// bootstrap stub alone: no program, and the endpoint of its own hub.
+    pub fn checked(&self) -> Result<Settings> {
+        if self.tables.contains_key("install") || self.base == self.home {
+            return self.settings();
+        }
+        let host = self
+            .tables
+            .get("bridge")
+            .and_then(|v| v.get("host"))
+            .and_then(|v| v.as_str())
+            .context("apply the hub first")?;
+        let conf = self
+            .managed
+            .read(&self.base.join("nats/nats.conf"))?
+            .context("apply the hub first")?;
+        Ok(Settings::bootstrap(
+            host,
+            &identity("id", "-un")?,
+            &crate::hub::endpoint(&conf)?,
+        ))
+    }
+
+    /// A first admission rests on what the hub holds, so `stage` asks it
+    /// before it changes anything. Every other profile needs no hub.
+    pub async fn check_first(&self, s: &Stage) -> Result<()> {
+        if cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let settings = self.checked()?;
+        self.check_first_at(s, &settings, &settings.endpoint).await
+    }
+
+    pub(crate) async fn check_first_at(
+        &self,
+        s: &Stage,
+        settings: &Settings,
+        url: &str,
+    ) -> Result<()> {
+        let programs = s
+            .program
+            .iter()
+            .map(|(role, p)| (role.as_str(), p.includes.as_slice()));
+        let units = crate::components::first_time(settings, programs);
+        if units.is_empty() {
+            return Ok(());
+        }
+        let (keys, _, name) = self.audit(settings)?;
+        let (running, js) = keys.admin(url).await?;
+        ensure!(running == name, "hub generation drift");
+        crate::components::unwritten(&js, &units).await
+    }
+
     // Kit readers see only their own table. Rebuild the bridge view on
     // every save, including logins installed before bridge staging.
     fn record(&self, tables: &mut toml::Table, settings: &Settings) -> Result<String> {

@@ -1,6 +1,11 @@
 //! v3's hub as the second server of a host (hgl-ai#2426), beside a stand-in
 //! of v2's: another server with its own keys, store, commands and skills.
 use super::*;
+use crate::{
+    client::{Host, Settings, Stage},
+    components::{self, Local},
+    doctor,
+};
 use async_nats::jetstream;
 use hgl_ai_kit::Level;
 use std::collections::BTreeMap;
@@ -182,6 +187,26 @@ async fn v3_installs_restarts_and_stops_beside_v2() -> Result<()> {
     Ok(())
 }
 
+type Rows = Vec<(String, Level)>;
+
+// The rows on the first starts and the restart, by name.
+async fn records(js: &jetstream::Context, s: &Settings, lander: Local) -> Result<Rows> {
+    let local = |unit: &str| {
+        if unit == "lander" {
+            lander
+        } else {
+            Local::Stopped
+        }
+    };
+    let rows = components::records(js, s, local).await?;
+    Ok(rows.into_iter().map(|c| (c.name, c.level)).collect())
+}
+
+const CHANGES: [(&str, &str); 2] = [
+    ("tester", "hgl-ai#3193"),
+    ("lander", "hgl-ai#2410/evt-made"),
+];
+
 #[tokio::test]
 async fn first_starts_are_judged_by_the_hubs_own_records() -> Result<()> {
     let (dir, p, paths, server) = setup()?;
@@ -189,49 +214,90 @@ async fn first_starts_are_judged_by_the_hubs_own_records() -> Result<()> {
     run(&p, &manager, Mode::Apply).await?;
     let plan = Plan::build(&p, &paths, &manager.server, &hub::contracts()?)?;
     let (_, js) = plan.keys.admin(&manager.url()).await?;
-    let mut s = crate::client::Settings::default();
-    let row = async |s: &crate::client::Settings, name: &str, lander: bool| -> Result<_> {
-        let rows = crate::components::records(&js, s, |unit| lander && unit == "lander").await?;
-        Ok(rows
-            .into_iter()
-            .find(|c| c.name == format!("{name} first start")))
+    let host = Host::open_at(p.home.clone(), false)?;
+    let bootstrap = host.checked()?;
+    let url = manager.url();
+    let stage = async |unit: &str, change: &str| {
+        let profile = format!(
+            "host='one'\nuser='x'\nmachine='x'\nendpoint='x'\n[program.{unit}]\nincludes=['{change}']\nmanifest='x'\npath='x'\nsha256='x'\n"
+        );
+        let profile: Stage = toml::from_str(&profile)?;
+        host.check_first_at(&profile, &bootstrap, &url).await
     };
-    let level = |c: Option<hgl_ai_kit::Check>| c.map(|c| c.level);
+    let mut s = Settings::default();
+    let row = |name: &str, level| (name.to_owned(), level);
+    let tester = |level| row("tester first start", level);
+    let lander = |level| row("lander first start", level);
+    let restart = row("lander restart", Level::Warn);
 
-    assert_eq!(level(row(&s, "tester", false).await?), Some(Level::Ok));
-    assert_eq!(level(row(&s, "lander", false).await?), Some(Level::Ok));
+    let fresh = [tester(Level::Ok), lander(Level::Ok)];
+    assert_eq!(records(&js, &s, Local::Stopped).await?, fresh);
+    for (unit, change) in CHANGES {
+        stage(unit, change).await?;
+    }
 
     js.publish("evt.rules.changed", "one".into()).await?.await?;
-    let dated = row(&s, "lander", false).await?.context("no date")?;
+    let rows = components::records(&js, &s, |_| Local::Stopped).await?;
     let info = js.get_stream("EVT").await?.cached_info().clone();
     let end = info.state.first_timestamp.unix_timestamp() + info.config.max_age.as_secs() as i64;
     let end = hgl_ai_kit::Time::from_timestamp(end, 0).unwrap();
-    assert_eq!(dated.level, Level::Warn);
-    assert!(
-        dated
-            .detail
-            .contains(&hgl_ai_kit::clock::utc_stamp(end).to_string()),
-        "{dated:?}"
-    );
+    let end = hgl_ai_kit::clock::utc_stamp(end).to_string();
+    assert!(rows[1].level == Level::Warn && rows[1].detail.contains(&end));
     // Place 1 is gone, with a later event and with none.
     js.publish("evt.rules.changed", "two".into()).await?.await?;
     let events = js.get_stream("EVT").await?;
+    let lost = [tester(Level::Ok), lander(Level::Fail)];
     events.delete_message(1).await?;
-    assert_eq!(level(row(&s, "lander", false).await?), Some(Level::Fail));
+    assert_eq!(records(&js, &s, Local::Stopped).await?, lost);
     events.purge().await?;
-    assert_eq!(level(row(&s, "lander", false).await?), Some(Level::Fail));
+    assert_eq!(records(&js, &s, Local::Unsure).await?, lost);
     // A lander that runs reports its evidence itself.
-    assert_eq!(level(row(&s, "lander", true).await?), None);
+    assert_eq!(records(&js, &s, Local::Running).await?, [tester(Level::Ok)]);
 
-    let kv = js.get_key_value("doc_tester").await?;
-    kv.put("run.old", "older tester".into()).await?;
-    assert_eq!(level(row(&s, "tester", false).await?), Some(Level::Fail));
-    s.program.insert("tester".into(), "sha".into());
-    assert_eq!(level(row(&s, "tester", false).await?), None);
+    // An older tester's state. A program pin from an installer that did not
+    // ask for the statement hides nothing, and no first stage passes over it.
+    for (unit, change) in CHANGES {
+        let kv = js.get_key_value(format!("doc_{unit}")).await?;
+        kv.put("old", "state".into()).await?;
+        let e = stage(unit, change).await.unwrap_err().to_string();
+        assert!(e.contains("never admitted here"), "{e}");
+        // Deleted state was state.
+        kv.purge("old").await?;
+        assert!(stage(unit, change).await.is_err());
+    }
+    let foreign = [tester(Level::Fail), lander(Level::Fail)];
+    for staged in [false, true] {
+        if staged {
+            s.program.insert("tester".into(), "sha".into());
+            s.program.insert("lander".into(), "sha".into());
+        }
+        for state in [Local::Running, Local::Stopped] {
+            assert_eq!(records(&js, &s, state).await?, foreign, "{staged}");
+        }
+    }
 
-    // A stopped service gets no ask, which would wait for its first start.
+    // Admitted before it wrote: its own state, and a stop is no first start.
+    for (unit, change) in CHANGES {
+        components::admit(&mut s, unit, &[change.to_owned()])?;
+    }
+    assert_eq!(records(&js, &s, Local::Stopped).await?, [restart]);
+    assert_eq!(records(&js, &s, Local::Running).await?, []);
+    Ok(())
+}
+
+// An ask to a service that does not run would wait in REQ for its next start.
+#[tokio::test]
+async fn doctor_asks_no_service_that_it_cannot_see_running() -> Result<()> {
+    let (dir, mut p, paths, server) = setup()?;
+    p.other_hosts = vec!["second".into()];
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let layout = hub::contracts()?;
+    let plan = Plan::build(&p, &paths, &manager.server, &layout)?;
+    let (_, js) = plan.keys.admin(&manager.url()).await?;
+    let mut s = Settings::default();
     s.host = p.host.clone();
-    for app in ["rules", "lander"] {
+    for app in ["rules", "lander", "bridge"] {
         s.program.insert(app.into(), "sha".into());
     }
     let operator = plan.keys.users.iter().find(|k| k.identity == "operator");
@@ -239,10 +305,17 @@ async fn first_starts_are_judged_by_the_hubs_own_records() -> Result<()> {
     let operator =
         NatsHub::connect_with(&manager.url(), operator.context("operator")?, clock).await?;
     let req = js.get_stream("REQ").await?;
-    crate::doctor::service_checks(&req, &operator, &hub::contracts()?, &p.hosts(), &s, |_| {
-        false
-    })
-    .await?;
-    assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 0);
+    for state in [Local::Stopped, Local::Unsure] {
+        let checks =
+            doctor::service_checks(&req, &operator, &layout, &p.hosts(), &s, |_| state).await?;
+        let of = |name: &str| checks.iter().find(|c| c.name == name).map(|c| c.level);
+        // The bridge of the second host has a key and no process here.
+        assert_eq!(of("second bridge"), Some(Level::Warn));
+        let here = (state == Local::Unsure).then_some(Level::Fail);
+        for app in ["rules", "lander", "bridge"] {
+            assert_eq!(of(app), here, "{app} {state:?}");
+        }
+        assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 0);
+    }
     Ok(())
 }
