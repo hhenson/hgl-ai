@@ -249,7 +249,7 @@ impl Coordinator {
             let read = self
                 .candidates
                 .read(forge, s, bus, repo, &main, &preference);
-            let list = Box::pin(spans.time("candidates", repo, read)).await?;
+            let list = spans.time("candidates", repo, Box::pin(read)).await?;
             let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
             let record = entry
                 .map(|e| serde_json::from_str::<Record>(&e.value))
@@ -388,7 +388,10 @@ impl<F: Forge> Round<'_, F> {
         let read = self
             .candidates
             .read(self.forge, self.s, bus, repo, main, &self.preference);
-        let fresh = Box::pin(self.spans.time("confirmation", repo, read)).await?;
+        let fresh = self
+            .spans
+            .time("confirmation", repo, Box::pin(read))
+            .await?;
         if fresh != self.list
             || self.candidates.stream() != self.stream
             || self.forge.main_head(repo).await? != main
@@ -493,7 +496,7 @@ impl Replacement<'_> {
                 }
             } else {
                 let walk = round.project(self, &next.main, &next.targets);
-                Box::pin(spans.time("projection", repo, walk)).await?
+                spans.time("projection", repo, Box::pin(walk)).await?
             };
             if report.pin_changed {
                 return Err(Error::Locked(report.stopped.unwrap_or_default()));
@@ -733,7 +736,7 @@ impl Replacement<'_> {
                 round.confirm_order(self.bus, repo).await?;
                 let mut queue = Queue::default();
                 let replace = queue.replace(forge, self, &next.targets, &mut report, Some(&refill));
-                Box::pin(spans.time("dispatch", repo, replace)).await?;
+                spans.time("dispatch", repo, Box::pin(replace)).await?;
                 next.queue_revision = queue.revision.expect("replaced queue");
                 // A free slot can still lose the lease or lack the SDK.
                 // The queue record precedes dispatch, so even after a crash

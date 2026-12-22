@@ -125,6 +125,7 @@ impl Rig {
             .unwrap();
         assert_eq!(self.snapshot().await["positions"], warm["positions"]);
         self.git.fetches();
+        self.git.wanted();
     }
 
     async fn finish(&self, job: &BuildJob, tree: &Value, status: BuildStatus) {
@@ -4342,6 +4343,7 @@ async fn a_changed_queue_fetches_only_what_the_checkout_lacks() {
     t.review(8, &t.b, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.git.fetches(), 1);
+    assert_eq!(t.git.wanted(), [t.b.clone()]);
     let moved = t.snapshot().await;
     assert_eq!(moved["positions"][1]["head"], json!(t.b));
     assert_eq!(moved["positions"][0], left["positions"][0]);
@@ -4349,6 +4351,7 @@ async fn a_changed_queue_fetches_only_what_the_checkout_lacks() {
     t.main = commit_on(&t.r.seed, "main", &t.main, "main.txt", "again");
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.git.fetches(), 1);
+    assert_eq!(t.git.wanted(), [t.main.clone()]);
     let landed = t.snapshot().await;
     assert_eq!(landed["main"], json!(t.main));
     assert_eq!(landed["positions"].as_array().unwrap().len(), 2);

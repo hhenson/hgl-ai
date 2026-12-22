@@ -1977,38 +1977,39 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         let spans = Spans::new("routing", std::time::Duration::ZERO);
         let result = async {
             lease.confirm("recording PR authorship").await?;
-            let trees = spans.time("task trees", "-", bus.trees()).await?;
+            let trees = spans.time("task trees", "-", Box::pin(bus.trees())).await?;
             spans
                 .time(
                     "authorship",
                     "-",
-                    crate::authors::record_round(bus, infos, &trees),
+                    Box::pin(crate::authors::record_round(bus, infos, &trees)),
                 )
                 .await?;
             spans
                 .time(
                     "controller Readys",
                     "-",
-                    crate::authors::record_controller_readys(
+                    Box::pin(crate::authors::record_controller_readys(
                         bus,
                         &settings.controller,
                         &trees,
                         &lease,
                         through,
-                    ),
+                    )),
                 )
                 .await?;
-            Box::pin(spans.time(
-                "owner requests",
-                "-",
-                crate::authors::record_owner_requests(
-                    |repo| forge::for_repo(gh, settings, repo),
-                    settings,
-                    bus,
-                    through,
-                ),
-            ))
-            .await?;
+            spans
+                .time(
+                    "owner requests",
+                    "-",
+                    Box::pin(crate::authors::record_owner_requests(
+                        |repo| forge::for_repo(gh, settings, repo),
+                        settings,
+                        bus,
+                        through,
+                    )),
+                )
+                .await?;
             if manual {
                 Ok(false)
             } else {
@@ -2035,12 +2036,13 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         let result = if result.as_ref().is_err_and(stop_round) {
             result
         } else {
-            match Box::pin(spans.time(
-                "stalled Readys",
-                "-",
-                watchdog::alert(gh, settings, bus, infos, &lease, now),
-            ))
-            .await
+            match spans
+                .time(
+                    "stalled Readys",
+                    "-",
+                    Box::pin(watchdog::alert(gh, settings, bus, infos, &lease, now)),
+                )
+                .await
             {
                 Err(e) if stop_round(&e) => Err(e),
                 alerts => result.and_then(|retry| alerts.map(|_| retry)),
@@ -2049,15 +2051,16 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         // Scheduled audits take only spare seats after finals, without
         // releasing arbitration to another routing pass between the two.
         let result = match result {
-            Ok(retry) if scheduled => Box::pin(spans.time(
-                "wide reviews",
-                "-",
-                wide::round(bus, settings, infos, &lease, |repo| {
-                    forge::for_repo(gh, settings, repo)
-                }),
-            ))
-            .await
-            .map(|()| retry),
+            Ok(retry) if scheduled => spans
+                .time(
+                    "wide reviews",
+                    "-",
+                    Box::pin(wide::round(bus, settings, infos, &lease, |repo| {
+                        forge::for_repo(gh, settings, repo)
+                    })),
+                )
+                .await
+                .map(|()| retry),
             other => other,
         };
         lease.release().await;
@@ -2307,7 +2310,7 @@ async fn run<G: Gh>(
             let facts = match &facts {
                 Some(facts) => facts,
                 None => {
-                    let load = Facts::load(bus, settings, infos);
+                    let load = Box::pin(Facts::load(bus, settings, infos));
                     facts.insert(spans.time("note history", "-", load).await?)
                 }
             };
@@ -2315,7 +2318,9 @@ async fn run<G: Gh>(
                 report_direct_ready(bus, settings, &facts.hosts, lease, &item).await?;
             }
             // Keep both planning sites off the routing pass's stack.
-            Box::pin(spans.time("plan", note_repo(n), facts.plan_item(gh, &item))).await?
+            spans
+                .time("plan", note_repo(n), Box::pin(facts.plan_item(gh, &item)))
+                .await?
         };
         if c.delta_retry.remove(&item.seq) {
             if matches!(action, Action::Review { .. } | Action::RetryDelta) {
@@ -2332,16 +2337,16 @@ async fn run<G: Gh>(
         // Boxed: two inline copies of this future overflow a test thread's stack.
         let repo = note_repo(&item.note);
         let dispatch = route.dispatch(&mut c, &mut revision, &mut facts, &item, action);
-        Box::pin(spans.time("dispatch", repo, dispatch)).await?;
+        spans.time("dispatch", repo, Box::pin(dispatch)).await?;
     }
     for parked in [ParkedKind::Draft, ParkedKind::MergeWait] {
         let recheck = route.recheck_parked(parked, &mut c, &mut revision, &mut facts);
-        Box::pin(spans.time("parked Readys", "-", recheck)).await?;
+        spans.time("parked Readys", "-", Box::pin(recheck)).await?;
     }
     // Review sets whose window has ended or that are full, and a send a restart cut short.
     if c.sending.is_some() || !c.sets.is_empty() {
         let sets = route.send_sets(&mut c, &mut revision, &mut facts);
-        Box::pin(spans.time("review sets", "-", sets)).await?;
+        spans.time("review sets", "-", Box::pin(sets)).await?;
     }
     // Keep the digest ID tied to its routed input when the page ends with
     // controller inbox traffic. A replay can read the earlier digest itself.
@@ -2509,12 +2514,13 @@ impl<'r, G: Gh> Route<'r, G> {
                     Some(loaded) => loaded,
                     None => facts.insert(Facts::load(self.bus, self.settings, self.infos).await?),
                 };
-                Box::pin(self.spans.time(
-                    "plan parked",
-                    note_repo(&item.note),
-                    loaded.plan_item(self.gh, &item),
-                ))
-                .await?
+                self.spans
+                    .time(
+                        "plan parked",
+                        note_repo(&item.note),
+                        Box::pin(loaded.plan_item(self.gh, &item)),
+                    )
+                    .await?
             };
             if matches!(kind, ParkedKind::MergeWait) {
                 match &action {

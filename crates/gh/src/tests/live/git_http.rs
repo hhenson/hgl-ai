@@ -1,9 +1,10 @@
 //! Forgejo projection fetches use HTTP. Serve just smart HTTP reads from one local bare repo.
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -20,6 +21,7 @@ use tokio_util::task::AbortOnDropHandle;
 pub(crate) struct GitHttp {
     pub url: String,
     fetches: Arc<AtomicUsize>,
+    wanted: Arc<Mutex<BTreeSet<String>>>,
     _server: AbortOnDropHandle<()>,
 }
 
@@ -32,6 +34,8 @@ impl GitHttp {
         let advertise = bare.clone();
         let fetches = Arc::new(AtomicUsize::new(0));
         let asked = fetches.clone();
+        let wanted = Arc::new(Mutex::new(BTreeSet::new()));
+        let wants = wanted.clone();
         let routes = Router::new()
             .route(
                 "/repo.git/info/refs",
@@ -49,6 +53,9 @@ impl GitHttp {
             .route(
                 "/repo.git/git-upload-pack",
                 post(move |body: Bytes| async move {
+                    let request = String::from_utf8_lossy(&body);
+                    let ids = request.split("want ").skip(1).map(|w| w[..40].to_owned());
+                    wants.lock().unwrap().extend(ids);
                     (
                         [(CONTENT_TYPE, "application/x-git-upload-pack-result")],
                         upload_pack(bare, Some(body)).await,
@@ -59,6 +66,7 @@ impl GitHttp {
         Self {
             url,
             fetches,
+            wanted,
             _server: AbortOnDropHandle::new(server),
         }
     }
@@ -66,6 +74,13 @@ impl GitHttp {
     /// Fetches begun since this was last asked.
     pub fn fetches(&self) -> usize {
         self.fetches.swap(0, Ordering::SeqCst)
+    }
+
+    /// Commits asked for since this was last asked.
+    pub fn wanted(&self) -> Vec<String> {
+        std::mem::take(&mut *self.wanted.lock().unwrap())
+            .into_iter()
+            .collect()
     }
 }
 

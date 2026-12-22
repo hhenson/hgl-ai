@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -86,13 +87,16 @@ pub async fn stage<F: Future>(stage: &'static str, work: F) -> F::Output {
     STAGE.scope(stage, work).await
 }
 
+/// Calls and time by sub-phase and repository.
+type Spent = BTreeMap<(&'static str, String), (u32, Duration)>;
+
 /// Time by sub-phase and repository in one pass of a round phase (hgl-ai#3047). Each gets
 /// one line when the pass ends, also when it fails or is cancelled.
 pub struct Spans {
     phase: &'static str,
     /// Shorter spans are not logged: a loop that looks every few seconds stays quiet.
     least: Duration,
-    spent: Mutex<BTreeMap<(&'static str, String), (u32, Duration)>>,
+    spent: Mutex<Spent>,
 }
 
 struct Span<'a> {
@@ -119,8 +123,14 @@ impl Spans {
         }
     }
 
-    /// Charge `work` to `part` of `repo` (`-`: work for every repository).
-    pub async fn time<F: Future>(&self, part: &'static str, repo: &str, work: F) -> F::Output {
+    /// Charge `work` to `part` of `repo` (`-`: work for every repository). Boxed by the
+    /// caller: a debug build would copy an inline future into its poll frame more than once.
+    pub async fn time<F: Future>(
+        &self,
+        part: &'static str,
+        repo: &str,
+        work: Pin<Box<F>>,
+    ) -> F::Output {
         let _span = Span {
             spans: self,
             key: (part, repo.to_owned()),
@@ -573,12 +583,12 @@ mod tests {
             ("quick", "alpha", 0),
         ] {
             spans
-                .time(part, repo, advance(Duration::from_secs(secs)))
+                .time(part, repo, Box::pin(advance(Duration::from_secs(secs))))
                 .await;
         }
         tokio::select! {
             biased;
-            () = spans.time("trees", "-", std::future::pending()) => unreachable!(),
+            () = spans.time("trees", "-", Box::pin(std::future::pending())) => unreachable!(),
             () = advance(Duration::from_secs(9)) => {}
         }
         assert_eq!(

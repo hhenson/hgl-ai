@@ -1267,7 +1267,7 @@ pub(super) async fn drain(
                 &mut c.merge_wait,
                 &mut c.merge_carried,
             );
-            match Box::pin(spans.time("pre-checks", repo, advance)).await {
+            match spans.time("pre-checks", repo, Box::pin(advance)).await {
                 Ok(true) => (),
                 Ok(false) => continue,
                 Err(e) if stop_round(&e) => return Err(e),

@@ -261,7 +261,7 @@ struct Readys {
     through: u64,
 }
 
-/// Record the Readys sent to `controller` up to `through` that no earlier pass recorded.
+/// Record the Readys in the controller's inbox up to `through` that no earlier pass did.
 /// Returns how many it read. The cursor moves only after its page is recorded, so a pass
 /// cut short records the rest next time.
 pub(crate) async fn record_controller_readys(

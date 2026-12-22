@@ -1,12 +1,8 @@
 use super::*;
 
+/// One round over three repositories, the first capped and read in full.
 #[cfg(feature = "integration-tests")]
-#[tokio::test]
-async fn coordinator_runs_train_hook_once_and_never_under_hold() {
-    use hgl_ai_proto::capacity::{KEY, Snapshot};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
+fn capped_round() -> (crate::Settings, impl crate::exec::Gh, CoordOpts) {
     let mut s = settings();
     s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
     s.open_pr_caps.insert("alpha".into(), 5);
@@ -22,6 +18,17 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
         dry_run: false,
         interval: coord::MIN_INTERVAL,
     };
+    (s, gh, opts)
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn coordinator_runs_train_hook_once_and_never_under_hold() {
+    use hgl_ai_proto::capacity::{KEY, Snapshot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let (s, gh, opts) = capped_round();
     let calls = AtomicUsize::new(0);
     Box::pin(coord::run_with_hook(
         &gh,
@@ -607,21 +614,7 @@ async fn the_capacity_row_is_published_before_routing_even_when_routing_fails() 
     use hgl_ai_proto::capacity::{KEY, Snapshot};
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let mut s = settings();
-    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-    s.open_pr_caps.insert("alpha".into(), 5);
-    let mut batch: serde_json::Value = serde_json::from_str(&fixture("coord-batch.json")).unwrap();
-    batch["data"]["r0"]["pullRequests"]["pageInfo"] = serde_json::json!({"hasNextPage": false});
-    let gh = FakeGh::default()
-        .on("auth status", "")
-        .on("query Backlog", &fixture("backlog-batch.json"))
-        .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &batch.to_string());
-    let opts = CoordOpts {
-        once: true,
-        dry_run: false,
-        interval: coord::MIN_INTERVAL,
-    };
+    let (s, gh, opts) = capped_round();
     // The routing pass cannot get past this pull request's authors.
     let ledger = crate::authors::key("alpha", 11);
     b.state_put(&ledger, "unreadable").await.unwrap();
