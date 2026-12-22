@@ -219,8 +219,9 @@ comes first and refuses both refs, or follows both.
   branch that was deleted and made again. If Git has expired that entry, the
   attempt is refused.
 - **Facts:** a digest of the state and labels of the PR and the named issues, the
-  PR's title and text, the reviews with their text and dismissal, and the code
-  threads with their text and resolution.
+  PR's title and text, each review with its author, verdict, text, commit and
+  dismissal, and each code thread comment with its author, text, place, commits
+  and resolution. An author counts with name and kind of account.
 - **Hub places:** stream, its creation time, subject and sequence for each
   document, set of documents and event subject that the lander read. The receiver
   reads the hub last, under the locks, and refuses if anything is stored there

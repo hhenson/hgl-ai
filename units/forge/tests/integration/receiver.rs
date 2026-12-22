@@ -964,6 +964,68 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
     }
 }
 
+/// Each input of `facts` in `receiver-answer.v1`, changed alone and with no
+/// webhook. The landing compares the same digest.
+#[tokio::test]
+async fn every_forge_fact_changes_the_digest() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "facts", false).await;
+    let sql = |text: &str| {
+        let mut db = Command::new("sqlite3");
+        db.args(["-batch", "-bail", "-init", "/dev/null", "-cmd"]);
+        db.args([".timeout 2000000000"]).arg(forge.path("forge.db"));
+        ok(db.arg(text))
+    };
+    let review = json!({"event": "COMMENT", "commit_id": r.head, "body": "P2: slow"});
+    let path = "repos/owner/facts/pulls/1/reviews";
+    let review = forge.api("writer", "POST", path, review).await["id"].to_string();
+    // The commits here have no files, so the forge itself takes no code comment.
+    let comment = sql(&format!(
+        "INSERT INTO comment (type, poster_id, original_author, original_author_id, issue_id, \
+         review_id, resolve_doer_id, invalidated, tree_path, line, commit_sha, old_ref, content) \
+         SELECT 21, reviewer_id, '', 0, issue_id, id, 0, 0, 'a.rs', 3, '{0}', '{0}', 'P2' \
+         FROM review WHERE id = {review}; SELECT last_insert_rowid();",
+        r.head
+    ));
+    let writer = sql(&format!(
+        "SELECT reviewer_id FROM review WHERE id = {review};"
+    ));
+    let pull = sql(&format!("SELECT issue_id FROM review WHERE id = {review};"));
+    let facts = || r.probe(Some("")).source.unwrap().facts;
+    let mut last = facts();
+    assert_eq!(facts(), last);
+    for (table, id, change) in [
+        ("comment", &comment, "poster_id = 2"),
+        ("comment", &comment, "original_author = 'someone'"),
+        ("comment", &comment, "original_author_id = 9"),
+        ("comment", &comment, "tree_path = 'b.rs'"),
+        ("comment", &comment, "line = -3"),
+        ("comment", &comment, "commit_sha = 'c'"),
+        ("comment", &comment, "old_ref = 'c'"),
+        ("comment", &comment, "content = 'P1'"),
+        ("comment", &comment, "resolve_doer_id = 2"),
+        ("comment", &comment, "invalidated = 1"),
+        // The review still has its first author: another name, another kind.
+        ("user", &writer, "lower_name = 'bot'"),
+        ("user", &writer, "type = 4"),
+        ("review", &review, "reviewer_id = 2"),
+        ("review", &review, "reviewer_team_id = 1"),
+        ("review", &review, "original_author = 'someone'"),
+        ("review", &review, "original_author_id = 9"),
+        ("review", &review, "type = 1"),
+        ("review", &review, "commit_id = 'c'"),
+        ("review", &review, "content = 'P1'"),
+        ("review", &review, "dismissed = 1"),
+        ("issue", &pull, "name = 'more work'"),
+        ("issue", &pull, "content = 'more text'"),
+    ] {
+        sql(&format!("UPDATE {table} SET {change} WHERE id = {id};"));
+        let now = facts();
+        assert_ne!(now, last, "{table}: {change}");
+        last = now;
+    }
+}
+
 /// The original push stays in the forge past the recovery fence. Then the
 /// other case: it was accepted and only its answer was lost.
 #[tokio::test]
