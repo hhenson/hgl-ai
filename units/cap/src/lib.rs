@@ -300,6 +300,10 @@ fn scope_probe() -> Option<&'static [&'static str]> {
         if !std::fs::metadata(runtime_dir().join("bus")).is_ok_and(|m| m.file_type().is_socket()) {
             return None;
         }
+        // Inside cap's own sandbox no Unix socket can be made: go straight to the other method.
+        if std::os::unix::net::UnixDatagram::unbound().is_err() {
+            return None;
+        }
         const NO_EXPAND: &[&str] = &["--expand-environment=no"];
         [NO_EXPAND, &[]].into_iter().find(|extra| scope_runs(extra))
     })
@@ -672,6 +676,16 @@ impl CapCommand {
     fn spawn_confined(self, _sandbox: Option<&sandbox::Launch>) -> io::Result<CapChild> {
         let mut report = None;
         let mut own_slice = None;
+        let (program, args) = (self.program, self.args);
+        // The command enters its scope unconfined. This step then confines itself and
+        // becomes the command, which so needs no way to the user's systemd (hgl-ai#3001).
+        #[cfg(target_os = "linux")]
+        let step = _sandbox.map(sandbox::Launch::step).transpose()?;
+        #[cfg(target_os = "linux")]
+        let (program, args) = match &step {
+            Some(step) => step.wrap(program, args),
+            None => (program, args),
+        };
         let mut cmd = match self.method {
             Method::Scope => {
                 let file = tempfile::Builder::new()
@@ -718,16 +732,16 @@ impl CapCommand {
                         INNER,
                     ])
                     .arg(PREFIX)
-                    .arg(&self.program)
-                    .args(&self.args)
+                    .arg(&program)
+                    .args(&args)
                     .env("XDG_RUNTIME_DIR", runtime_dir())
                     .env(REPORT_ENV, file.path());
                 report = Some(file);
                 c
             }
             Method::Rlimit => {
-                let mut c = Command::new(&self.program);
-                c.args(&self.args);
+                let mut c = Command::new(&program);
+                c.args(&args);
                 let limit = self.spec.mem_bytes;
                 if self.spec.address_limit {
                     // SAFETY: the closure only calls getrlimit/setrlimit, which are async-signal-safe.
@@ -781,8 +795,8 @@ impl CapCommand {
             cmd.stderr(s);
         }
         #[cfg(target_os = "linux")]
-        if let Some(launch) = _sandbox {
-            launch.confine(&mut cmd, report.as_ref())?;
+        if let Some(step) = &step {
+            step.inherit(&mut cmd);
         }
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -806,6 +820,8 @@ impl CapCommand {
             slice: own_slice,
             pgid,
             session: self.drain_session,
+            #[cfg(target_os = "linux")]
+            refusal: step.map(|step| step.refusal()),
             #[cfg(target_os = "macos")]
             step_tree: None,
         })
@@ -861,6 +877,9 @@ pub struct CapChild {
     /// It leads a session that is a recorded command's container: what is left in it is
     /// signalled when it exits, before it is reaped.
     session: bool,
+    /// Says why a sandboxed command was not started.
+    #[cfg(target_os = "linux")]
+    refusal: Option<sandbox::Refusal>,
     #[cfg(target_os = "macos")]
     step_tree: Option<procs::macos::StepTree>,
 }
@@ -2062,6 +2081,15 @@ pub fn run_command(
     run_prepared(spec, method, base, soft, sandbox, cfg!(target_os = "linux"))
 }
 
+/// The exit status and the words for a command that could not be started.
+fn exec_error(e: &io::Error) -> (i32, String) {
+    match e.kind() {
+        io::ErrorKind::NotFound => (127, "command not found".to_string()),
+        io::ErrorKind::PermissionDenied => (126, "permission denied".to_string()),
+        _ => (126, e.to_string()),
+    }
+}
+
 fn run_prepared(
     spec: &CapSpec,
     method: Method,
@@ -2087,11 +2115,7 @@ fn run_prepared(
     {
         Ok(c) => c,
         Err(e) => {
-            let (msg, code) = match e.kind() {
-                io::ErrorKind::NotFound => ("command not found".to_string(), 127),
-                io::ErrorKind::PermissionDenied => ("permission denied".to_string(), 126),
-                _ => (e.to_string(), 126),
-            };
+            let (code, msg) = exec_error(&e);
             eprintln!(
                 "{PREFIX}: {}: {msg}",
                 program.to_string_lossy().escape_debug()
@@ -2104,11 +2128,18 @@ fn run_prepared(
     }
     child.subreaper = subreaper;
     child.soft = soft.clone();
+    #[cfg(target_os = "linux")]
+    let refusal = child.refusal.take();
     let outcome = child.wait_with_signals(Some(&RECEIVED))?;
     // A signal may have arrived after the supervisor's last check; any signal
     // received means the user ended the run.
     let interrupted = outcome.forwarded || RECEIVED.load(Ordering::SeqCst) != 0;
     drop(forwarding);
+    #[cfg(target_os = "linux")]
+    if let Some((status, message)) = refusal.and_then(sandbox::Refusal::read) {
+        eprintln!("{PREFIX}: {message}");
+        return Ok(status);
+    }
     // Retry without the scope only when the scope itself failed: a run that was
     // interrupted, stopped or reached a limit must not rerun the command (hgl-ai#1140).
     if !outcome.started

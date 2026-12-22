@@ -1247,3 +1247,351 @@ fi
         }
     }
 }
+
+/// Every way a sandboxed run could reach a daemon of the login (hgl-ai#3001). The same
+/// program first shows, with no sandbox, that the way is open on this host.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_sandboxed_run_cannot_start_a_process_through_the_users_systemd() {
+    // A build step that runs this test is itself in cap's sandbox. The way is then closed
+    // before the test starts, and stays closed.
+    let confined = std::os::unix::net::UnixDatagram::unbound().is_err();
+    let method = method();
+    let want = if confined { "rlimit" } else { "scope" };
+    assert_eq!(method, want, "this test needs the user's systemd");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (work, out) = (root.join("work"), root.join("out"));
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("secret"), "secret").unwrap();
+    let (work, file, secret) = (work.to_str().unwrap(), out.join("bus"), out.join("secret"));
+    // SAFETY: getuid has no preconditions.
+    let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
+    // `by hand`: a run that lost the variables still knows where the bus is.
+    let script = r#"if [ "$4" = by-hand ]; then
+            unset DBUS_SESSION_BUS_ADDRESS
+            export XDG_RUNTIME_DIR="$1"
+        fi
+        systemd-run --user --wait --quiet -- touch "$2"
+        systemd-run --user --wait --quiet --pipe -- cat "$3"
+        exit 0"#;
+    let run = |sandbox: &[&str], env: &str| {
+        let mut args = vec!["512M"];
+        args.extend(sandbox);
+        args.extend(["--", "sh", "-c", script, "sh", &runtime]);
+        args.extend([file.to_str().unwrap(), secret.to_str().unwrap(), env]);
+        let mut cmd = cap(&args);
+        if env == "by-hand" {
+            cmd.env_remove("XDG_RUNTIME_DIR")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS");
+        }
+        cmd.output().unwrap()
+    };
+    if !confined {
+        let open = run(&[], "as-is");
+        assert_eq!(open.stdout, b"secret", "{open:?}");
+        std::fs::remove_file(&file).unwrap();
+    }
+    for profile in ["build", "test", "seat", "fetch"] {
+        for env in ["as-is", "by-hand"] {
+            let out = run(&["--profile", profile, "--writable", work], env);
+            assert!(!file.exists(), "{profile} {env}: {out:?}");
+            assert!(out.stdout.is_empty(), "{profile} {env}: {out:?}");
+            // The run itself still has its scope and the scope's counters.
+            let stderr = err(&out);
+            let result: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+            assert_eq!(result["method"], method, "{result}");
+            if !confined {
+                assert_eq!(result["scope_kills_reported"], true, "{result}");
+                assert!(result["peak_bytes"].as_u64().unwrap() > 0, "{result}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn errno(result: libc::c_long) -> i32 {
+    if result >= 0 {
+        return 0;
+    }
+    std::io::Error::last_os_error().raw_os_error().unwrap()
+}
+
+/// A 32-bit call from this 64-bit process. The kernel's answer, a negative error number.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn call32(nr: i32, args: [i32; 3]) -> i32 {
+    let mut answer = nr;
+    // SAFETY: a system call with no pointer to live memory; rbx is put back.
+    unsafe {
+        std::arch::asm!(
+            "xchg rbx, {first}", "int 0x80", "xchg rbx, {first}",
+            first = inout(reg) i64::from(args[0]) => _,
+            inout("eax") answer, in("ecx") args[1], in("edx") args[2],
+            out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+        );
+    }
+    answer
+}
+
+/// Runs only as the command of the test below.
+#[test]
+#[cfg(target_os = "linux")]
+fn socket_helper() {
+    use std::os::unix::net::UnixStream;
+    if std::env::var_os("CAP_SOCKET_HELPER").is_none() {
+        return;
+    }
+    for kind in [
+        libc::SOCK_STREAM,
+        libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+        libc::SOCK_SEQPACKET,
+    ] {
+        // The kernel reads the low half of the family; so must the filter.
+        for family in [1i64, (1 << 32) | 1] {
+            // SAFETY: socket takes no pointers.
+            let made = unsafe { libc::syscall(libc::SYS_socket, family, kind, 0) };
+            assert_eq!(errno(made), libc::EACCES, "{family:#x} {kind}");
+        }
+    }
+    let mut ends = [0; 2];
+    for (kind, want) in [
+        (libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0),
+        (libc::SOCK_SEQPACKET, 0),
+        // Either end of these could send to any named datagram socket.
+        (libc::SOCK_DGRAM, libc::EACCES),
+        (libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::EACCES),
+        (libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, libc::EACCES),
+        (libc::SOCK_RAW, libc::EACCES),
+    ] {
+        // SAFETY: ends has room for the two descriptors.
+        let made = unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, ends.as_mut_ptr()) };
+        assert_eq!(errno(made.into()), want, "{kind}");
+    }
+    // SAFETY: the kernel gets a null pointer, which it refuses if the filter does not.
+    let ring = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, 0) };
+    assert_eq!(errno(ring), libc::EPERM);
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(call32(102, [1, 0, 0]), -libc::EACCES);
+        assert_eq!(
+            call32(359, [libc::AF_UNIX, libc::SOCK_STREAM, 0]),
+            -libc::EACCES
+        );
+        assert_eq!(
+            call32(360, [libc::AF_UNIX, libc::SOCK_DGRAM, 0]),
+            -libc::EACCES
+        );
+        assert_eq!(call32(425, [1, 0, 0]), -libc::EPERM);
+        // SAFETY: getpid in the x32 form.
+        let x32 = unsafe { libc::syscall(0x4000_0000 | libc::SYS_getpid) };
+        assert_eq!(errno(x32), libc::ENOSYS);
+    }
+    // What stays: connected pairs, and the network's sockets.
+    UnixStream::pair().unwrap();
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn every_profile_refuses_each_way_to_a_named_socket() {
+    let exe = std::env::current_exe().unwrap();
+    for profile in ["seat", "reviewer", "debugger", "build", "test", "fetch"] {
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            exe.to_str().unwrap(),
+            "--exact",
+            "socket_helper",
+        ];
+        let out = cap(&args).env("CAP_SOCKET_HELPER", "1").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{profile}: {out:?}");
+    }
+}
+
+/// The filter refuses making a socket, not using one the caller left open. A sandboxed
+/// command inherits standard input, output and error, and nothing else.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_sandboxed_command_inherits_no_descriptor_its_caller_left_open() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    // Any kind of descriptor stands for a socket, which a sandboxed test cannot make.
+    let left = std::fs::File::open("/dev/null").unwrap();
+    let run = |sandbox: &[&str], scope: bool| {
+        let mut args = vec!["512M"];
+        args.extend(sandbox);
+        args.extend(["--", "sh", "-c", "ls /proc/$$/fd"]);
+        let mut cmd = cap(&args);
+        if !scope {
+            cmd.env("XDG_RUNTIME_DIR", dir.path());
+        }
+        let fd = left.as_raw_fd();
+        // SAFETY: only dup2 in the child, from a descriptor that outlives it.
+        unsafe {
+            cmd.pre_exec(move || match libc::dup2(fd, 40) {
+                40 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for scope in [true, false] {
+        // Without a sandbox the command does get it, so the test can see one.
+        assert!(run(&[], scope).lines().any(|fd| fd == "40"));
+        for profile in ["build", "test", "seat", "fetch"] {
+            let open = run(&["--profile", profile], scope);
+            assert_eq!(open, "0\n1\n2\n", "{profile}");
+        }
+    }
+}
+
+/// A cap inside a sandboxed run has no bus. It takes the other method and does not fail.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cap_inside_a_sandboxed_run_falls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().to_str().unwrap();
+    let binary = binary();
+    let bin = binary.parent().unwrap().to_str().unwrap();
+    let args = [
+        "1G",
+        "--profile",
+        "build",
+        "--writable",
+        work,
+        "--readable",
+        bin,
+        "--",
+        "sh",
+        "-c",
+        r#""$1" cap 512M -- sh -c 'echo ran; exit 5' 2>"$2/log""#,
+        "sh",
+        binary.to_str().unwrap(),
+        work,
+    ];
+    let out = cap(&args).output().unwrap();
+    let record = check(&args, &out);
+    assert_eq!(out.stdout, b"ran\n", "{record}");
+    assert_eq!(record["exit"], 5, "{record}");
+    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    let inner: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(inner["method"], "rlimit", "{log}");
+}
+
+/// Where the filter cannot be installed there is no command, under either method.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_host_without_the_filter_starts_no_sandboxed_command() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let op = |code: u32, k: u32, jf: u8| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    // An outer filter that answers seccomp(2) as a kernel without it does.
+    let outer = [
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            libc::SYS_seccomp as u32,
+            1,
+        ),
+        op(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
+            0,
+        ),
+        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+    ];
+    for scope in [true, false] {
+        let args = ["512M", "--profile", "build", "--", "echo", "ran"];
+        let mut cmd = cap(&args);
+        if !scope {
+            cmd.env("XDG_RUNTIME_DIR", dir.path());
+        }
+        // SAFETY: only prctl in the child, on a filter the closure owns.
+        unsafe {
+            cmd.pre_exec(move || {
+                let program = libc::sock_fprog {
+                    len: outer.len() as u16,
+                    filter: outer.as_ptr().cast_mut(),
+                };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                    || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        let record = check(&args, &out);
+        assert!(out.stdout.is_empty(), "{record}");
+        assert_eq!(record["exit"], 1, "{record}");
+        let error = record["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("hgl-ai cap: cannot apply the sandbox: "),
+            "{error}"
+        );
+    }
+}
+
+/// The step inside the scope only takes rights away. Without a ruleset it starts nothing.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_inner_step_starts_nothing_without_a_ruleset() {
+    let step = hgl_ai_cap::sandbox::STEP;
+    // No descriptor, and one that is no ruleset.
+    for ruleset in ["-1", "77", "0"] {
+        let out = Command::new(binary())
+            .args([step, "--", "echo", "ran"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let out = Command::new(binary())
+            .args([
+                step,
+                "--ruleset",
+                ruleset,
+                "--refused",
+                "2",
+                "--",
+                "echo",
+                "ran",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(err(&out).contains("cannot apply the sandbox"), "{out:?}");
+    }
+}
+
+/// A command that cannot start is an error line with cap's status, in a sandbox too.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_sandboxed_command_that_cannot_start_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script");
+    std::fs::write(&script, format!("#!{}/absent\n", dir.path().display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args = ["512M", "--profile", "build", "--", script.to_str().unwrap()];
+    let record = check(&args, &cap(&args).output().unwrap());
+    let error = record["error"].as_str().expect("an error line");
+    assert!(error.starts_with("hgl-ai cap: "), "{error}");
+    assert!(
+        [126, 127].contains(&record["exit"].as_i64().unwrap()),
+        "{record}"
+    );
+}
