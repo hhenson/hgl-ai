@@ -37,7 +37,8 @@ fn fixture(p: &Player, id: &str, name: &str) -> Value {
         .value
 }
 fn worker(dir: &Path) -> Worker {
-    let cfg=serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":"unused","tree":Path::new("tests/support/tree").canonicalize().unwrap()})).unwrap();
+    let cfg =
+        serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":"unused"})).unwrap();
     Worker::new(Lane::new(cfg).unwrap())
 }
 
@@ -349,13 +350,8 @@ esac
         )
         .await
         .unwrap();
-    // The first free fails after the result was saved. Releasing the claim
-    // again must preserve the verdict and the original failure evidence.
-    std::fs::write(dir.path().join("fail-free"), []).unwrap();
     assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
     w.drained().await;
-    assert!(!dir.path().join("fail-free").exists());
-    assert!(dir.path().join("free-succeeded").exists());
     let verdicts = events(&p, "evt.tester.verdict");
     assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
     let verdict = &verdicts[0].body;

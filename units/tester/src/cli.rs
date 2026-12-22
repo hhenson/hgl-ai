@@ -31,13 +31,13 @@ impl Command for Test {
             .host_file()
             .and_then(|p| Ok(settings::load_from::<Settings>(&p, "tester")?))
         {
-            Ok(cfg) if cfg.root.is_dir() && cfg.tree.is_file() => {
+            Ok(cfg) if cfg.root.is_dir() => {
                 vec![Check::ok("tester", cfg.host)]
             }
             _ => vec![Check::fail(
                 "tester",
-                "missing tester settings or programs",
-                "check tester root and tree",
+                "missing tester settings or root",
+                "check tester root",
             )],
         }
     }

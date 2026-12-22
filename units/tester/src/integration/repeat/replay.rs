@@ -122,8 +122,7 @@ async fn serve_drains_then_releases_lock_and_returns_the_runner_error() {
     let (ov, record) = fresh(&p);
     p.give_raw("override.tester.v2", &ov).unwrap();
     let cfg = serde_json::from_value(json!({
-        "host": "test-a", "root": dir.path(), "contracts": e.roots()[0],
-        "tree": Path::new("tests/support/tree").canonicalize().unwrap()
+        "host": "test-a", "root": dir.path(), "contracts": e.roots()[0]
     }))
     .unwrap();
     let lock = dir.path().join("tester.lock");
