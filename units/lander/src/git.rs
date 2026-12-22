@@ -98,6 +98,10 @@ impl GitEndpoint {
 pub struct GitWorkspace {
     dir: tempfile::TempDir,
     disable_authenticated_redirects: bool,
+    // The played forge assigns a distinct identity to each disposable
+    // repository. Copying its refs and objects does not copy that identity.
+    #[cfg(feature = "integration")]
+    repository_id: String,
 }
 
 impl GitWorkspace {
@@ -108,6 +112,8 @@ impl GitWorkspace {
         let ws = Self {
             dir,
             disable_authenticated_redirects: false,
+            #[cfg(feature = "integration")]
+            repository_id: hgl_ai_kit::hub::new_id(),
         };
         ws.run_checked(&["init", "--bare", "--quiet", "--template="], None, None)
             .await?;
@@ -124,6 +130,11 @@ impl GitWorkspace {
 
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn repository_id(&self) -> &str {
+        &self.repository_id
     }
 
     /// Resolve a rev to a 40-character lowercase commit SHA.

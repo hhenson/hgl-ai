@@ -229,6 +229,16 @@ impl Remotes {
         anyhow::bail!("forge lacks atomic PR head verification")
     }
 
+    /// The authoritative primary's own identity, which a copy of its refs
+    /// does not share. Only the receiver can supply it (#2962).
+    pub(crate) fn primary_id(&self) -> Result<&str> {
+        #[cfg(feature = "integration")]
+        if let Some(sim) = &self.receiver {
+            return Ok(sim.primary.repository_id());
+        }
+        anyhow::bail!("forge lacks atomic PR head verification")
+    }
+
     /// A normal push omits an unchanged PR ref. Until the forge can check
     /// the authoritative head in the acceptance transaction, refuse live
     /// moves. A lost response still requires recovery, never a resend.

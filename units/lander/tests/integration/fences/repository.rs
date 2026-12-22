@@ -177,3 +177,127 @@ async fn a_merge_on_another_primary_cannot_turn_a_miss_into_a_landing() -> Resul
     assert!(h.fetch(&id).await?.is_none());
     Ok(())
 }
+
+// A copy of the refs and objects of A. It holds the same marks,
+// main and PR refs, but it is not the authoritative primary.
+async fn stale_copy(r: &Rig) -> Result<Remotes> {
+    let copy = Arc::new(GitWorkspace::new().await?);
+    let source = r.primary.path().to_str().unwrap();
+    copy.run_checked(
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--",
+            source,
+            "+refs/*:refs/*",
+        ],
+        None,
+        None,
+    )
+    .await?;
+    for name in [
+        MAIN,
+        MARK,
+        "refs/pull/34/head",
+        Remotes::TEST_SOURCE,
+        Remotes::TEST_VISIT,
+    ] {
+        assert_eq!(
+            copy.resolve_commit(name).await?,
+            r.primary.resolve_commit(name).await?
+        );
+    }
+    Remotes::simulated(copy, r.remote.mirror.clone(), 34, r.visit.clone()).await
+}
+
+async fn copy_refs(remote: &Remotes) -> Result<[Option<String>; 2]> {
+    Ok([
+        remote.ws.remote_ref(&remote.forge, MAIN).await?,
+        remote.ws.remote_ref(&remote.forge, MARK).await?,
+    ])
+}
+
+#[tokio::test]
+async fn a_stale_copy_sharing_the_mark_cannot_settle_a_lost_success() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let a = Rig::new().await?;
+    let (mut journal, peers) = ready(&hub, &a).await?;
+    let stale = stale_copy(&a).await?;
+    journal
+        .dispatch(
+            &a.remote,
+            a.staged.clone(),
+            a.mark.clone(),
+            &peers.gate(),
+            async || Ok(peers.events.len() as u64),
+        )
+        .await?;
+    // A accepted and the reply was lost. The copy still shows the saved
+    // mark and the old main, which would otherwise read as a miss.
+    let shown = copy_refs(&stale).await?;
+    assert_eq!(shown, [Some(a.staged.main.clone()), Some(a.mark.clone())]);
+    let id = journal.record().unwrap().landed_id();
+    for _ in 0..2 {
+        refuse_recovery(&mut journal, &hub, &stale).await?;
+        assert_eq!(copy_refs(&stale).await?, shown);
+    }
+    let correct = a.restart().await?;
+    assert!(journal.recover(&correct).await?.is_some());
+    refuse_recovery(&mut journal, &hub, &stale).await?;
+    assert!(journal.finish(&stale).await.is_err());
+    assert_eq!(copy_refs(&stale).await?, shown);
+    journal.finish(&correct).await?;
+    assert!(hub.connect("lander").fetch(&id).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let a = Rig::new().await?;
+    let (mut journal, peers) = ready(&hub, &a).await?;
+    hub.cut(KEY, 2);
+    let gate = peers.gate();
+    let position = async || Ok(peers.events.len() as u64);
+    assert!(
+        journal
+            .dispatch(&a.remote, a.staged.clone(), a.mark.clone(), &gate, position)
+            .await
+            .is_err()
+    );
+    missed(&mut journal, &a).await?;
+    // The copy shares the chain, including the mark recovery advanced.
+    let stale = stale_copy(&a).await?;
+    let shown = copy_refs(&stale).await?;
+    let mark = shown[1].clone().unwrap();
+    let staged = stale
+        .stage(34, &a.staged.main, &a.staged.head, Time::UNIX_EPOCH)
+        .await?;
+    let h = hub.connect("lander");
+    let before = h.doc_get(KEY).await?.unwrap();
+    let record = journal.record().unwrap().clone();
+    for _ in 0..2 {
+        let err = journal
+            .dispatch(&stale, staged.clone(), mark.clone(), &gate, position)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not bound to this primary"),
+            "{err}"
+        );
+        assert_eq!(h.doc_get(KEY).await?.unwrap(), before);
+        assert_eq!(journal.record(), Some(&record));
+        assert_eq!(copy_refs(&stale).await?, shown);
+    }
+    let correct = a.restart().await?;
+    let staged = correct
+        .stage(34, &a.staged.main, &a.staged.head, Time::UNIX_EPOCH)
+        .await?;
+    journal
+        .dispatch(&correct, staged, mark, &gate, position)
+        .await?;
+    assert_eq!(a.primary.resolve_commit(MAIN).await?, a.staged.merge);
+    assert_eq!(copy_refs(&stale).await?, shown);
+    Ok(())
+}

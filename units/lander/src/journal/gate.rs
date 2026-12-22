@@ -104,12 +104,12 @@ impl Decision {
         Ok(rules)
     }
 
-    /// The second collect. Each revision is per document and only rises,
-    /// so if this pass reads every revision [Self::before_acceptance]
-    /// compared, all of them held together at one instant between the
-    /// passes, after every other check. A write during the first pass is
-    /// seen here. A write after this read is after the decision; only the
-    /// receiver could fence it (#2962).
+    /// The second collect, after the lease refresh and the EVT tail read.
+    /// Each revision is per document and only rises, so if this pass reads
+    /// every revision [Self::before_acceptance] compared, all of them held
+    /// at the tail read. A write during any earlier read is seen here. A
+    /// write to a document after its read here follows the decision; only
+    /// an acceptance that checks these revisions could fence it (#2962).
     pub(super) async fn unchanged(&self, hub: &dyn Hub) -> Result<()> {
         self.questions.verify(hub).await?;
         ensure!(

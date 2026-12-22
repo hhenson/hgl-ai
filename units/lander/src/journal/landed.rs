@@ -119,6 +119,7 @@ mod tests {
                 tree: "b".repeat(40),
                 merge: "0a".repeat(20),
             },
+            primary: "primary".into(),
             mark: "c".repeat(40),
             state: State::Landed,
             unit: GateUnit {

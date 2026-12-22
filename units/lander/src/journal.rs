@@ -23,6 +23,8 @@ pub struct GateUnit {
 pub struct Record {
     pub ask: LandAsk,
     pub staged: Staged,
+    /// The authoritative primary's identity. A copy can share its marks.
+    primary: String,
     pub mark: String,
     pub unit: GateUnit,
     pub review: Judgement,
@@ -60,6 +62,14 @@ impl Record {
             })
     }
 
+    fn require_primary(&self, remote: &Remotes) -> Result<()> {
+        ensure!(
+            remote.primary_id()? == self.primary,
+            "attempt is not bound to this primary"
+        );
+        Ok(())
+    }
+
     fn validate(&self, repo: &str) -> Result<()> {
         let a = &self.ask;
         let s = &self.staged;
@@ -68,6 +78,7 @@ impl Record {
                 && a.under_way
                 && a.revision > 0
                 && hub::is_id(&a.request)
+                && hub::is_id(&self.primary)
                 && a.pr > 0
                 && a.issue.is_none_or(|i| i > 0 && i != a.pr)
                 && a.pr == s.pr
@@ -256,8 +267,10 @@ impl Journal {
         gate: &Gate<'_>,
         current_evt: impl AsyncFn() -> Result<u64>,
     ) -> Result<()> {
-        // Later attempts stay on the primary that holds the earlier mark.
+        // Before any write. Later attempts stay on the original primary.
+        let primary = remote.primary_id()?.to_owned();
         if let Some(old) = &self.attempt {
+            old.require_primary(remote)?;
             remote.bound(&old.mark).await?;
         }
         self.refresh().await?;
@@ -284,12 +297,14 @@ impl Journal {
         let record = Record {
             ask: queue.asks()[0].clone(),
             staged,
+            primary,
             mark,
             review: decision.review.clone(),
             unit: decision.unit.clone(),
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
+        record.require_primary(remote)?;
         remote.receiver(record.staged.pr)?;
         self.save(queue, Some(record.clone())).await?;
         self.refresh().await?;
@@ -312,13 +327,14 @@ impl Journal {
                     .await?;
                 self.refresh().await?;
                 crate::tier::require_current(gate.events, current_evt().await?)?;
-                self.require_held()?;
+                // The documents are read last, so a write during the tail
+                // read or any earlier read changes a revision here.
                 current.unchanged(hub.as_ref()).await?;
-                crate::tier::require_current(gate.events, current_evt().await?)?;
-                // The last await. A former holder must stop here even
-                // before a successor advances the mark.
-                self.require_held()?;
-                current.settled(gate.settings, &rules, &record.ask.repo, hub.clock().now())
+                current.settled(gate.settings, &rules, &record.ask.repo, hub.clock().now())?;
+                // After the blocking settings read and immediately before
+                // submission. A former holder stops here even before a
+                // successor advances the mark.
+                self.require_held()
             })
             .await?;
         Ok(())
@@ -337,6 +353,13 @@ impl Journal {
     /// Fence a possibly delayed push before settling the saved attempt.
     /// A landed front remains active until its original decision is published.
     pub async fn recover(&mut self, remote: &Remotes) -> Result<Option<&Record>> {
+        // Another primary, even a copy holding the saved mark and old
+        // main, cannot establish a miss. Leave the journal untouched.
+        if let Some(record) = &self.attempt
+            && matches!(record.state, State::Dispatched | State::Landed)
+        {
+            record.require_primary(remote)?;
+        }
         self.refresh().await?;
         let Some(mut record) = self.attempt.clone() else {
             return Ok(None);

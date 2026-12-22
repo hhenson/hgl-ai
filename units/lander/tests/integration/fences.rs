@@ -156,7 +156,7 @@ async fn change_head_at_acceptance(change: Change) -> Result<()> {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("update-ref failed"), "{err}");
-    assert_eq!(calls.get(), 4);
+    assert_eq!(calls.get(), 3);
     for (name, value) in [pull, source, guard].into_iter().zip(expected) {
         assert_eq!(
             r.remote
@@ -344,14 +344,14 @@ async fn writes_during_the_final_pass_block_acceptance_with_both_refs_unchanged(
     // The post-save check reads the tester record once before the fence.
     // The final lease refresh is the first lease read after that check.
     // The final local checks follow the fourth tail read.
-    for (point, skip, write, reuse, why, tail) in [
-        (tester, 1, Late::Replace("builder", BUILD), false, work, 3),
-        (tester, 1, Late::Replace("builder", BUILD), true, work, 3),
-        (tester, 1, Late::Replace("builder", RESTATED), true, work, 3),
-        (tester, 1, Late::Freeze, false, rules, 3),
-        (LEASE, 0, Late::Settings, false, settings, 4),
-        (LEASE, 0, Late::Freeze, false, rules, 3),
-        (LEASE, 0, Late::Replace("tester", RUN), false, work, 3),
+    for (point, skip, write, reuse, why) in [
+        (tester, 1, Late::Replace("builder", BUILD), false, work),
+        (tester, 1, Late::Replace("builder", BUILD), true, work),
+        (tester, 1, Late::Replace("builder", RESTATED), true, work),
+        (tester, 1, Late::Freeze, false, rules),
+        (LEASE, 0, Late::Settings, false, settings),
+        (LEASE, 0, Late::Freeze, false, rules),
+        (LEASE, 0, Late::Replace("tester", RUN), false, work),
     ] {
         let case = format!("{point} {write:?} {reuse}");
         let (hub, _) = MemoryHub::scripted();
@@ -394,7 +394,7 @@ async fn writes_during_the_final_pass_block_acceptance_with_both_refs_unchanged(
             }
         };
         assert!(err.to_string().contains(why), "{case}: {err}");
-        assert_eq!(calls.get(), tail, "{case}");
+        assert_eq!(calls.get(), 3, "{case}");
         let id = journal.record().unwrap().landed_id();
         missed(&mut journal, &r).await?;
         assert!(hub.connect("lander").fetch(&id).await?.is_none());
@@ -402,22 +402,40 @@ async fn writes_during_the_final_pass_block_acceptance_with_both_refs_unchanged(
     Ok(())
 }
 
-// The third tail read is the first pass's last; the fourth is the last
-// await before submission.
+// The third tail read is the last await but one: the documents follow.
+// Each publisher stops after its document write, before any EVT.
 #[tokio::test]
-async fn a_final_tail_read_that_outlives_the_lease_cannot_submit() -> Result<()> {
-    for late in [3, 4] {
-        let (hub, clock) = MemoryHub::scripted();
+async fn writes_during_the_last_tail_read_block_acceptance_without_an_event() -> Result<()> {
+    const BUILD: &str = "doc.builder.build.20261220-070100-ab0005";
+    const RESTATED: &str = "doc.builder.build.20261220-070100-ab0006";
+    const RUN: &str = "doc.tester.run.20261220-070200-cd0005";
+    const REUSED_RUN: &str = "doc.tester.run.20261220-070200-cd0006";
+    let work = "work changed during gate";
+    for (write, reuse, why) in [
+        (Late::Replace("builder", BUILD), false, work),
+        (Late::Replace("tester", RUN), false, work),
+        (Late::Replace("builder", BUILD), true, work),
+        (Late::Replace("builder", RESTATED), true, work),
+        (Late::Replace("tester", REUSED_RUN), true, work),
+        (Late::Freeze, false, "rules changed during gate"),
+        (Late::Freeze, true, "rules changed during gate"),
+    ] {
+        let case = format!("{write:?} {reuse}");
+        let (hub, _) = MemoryHub::scripted();
         let r = Rig::new().await?;
-        let (mut journal, peers) = ready(&hub, &r).await?;
+        let (mut journal, mut peers) = ready(&hub, &r).await?;
+        if reuse {
+            restate(&hub, &mut peers).await?;
+        }
         let calls = std::cell::Cell::new(0);
+        let tail = peers.events.len() as u64;
         let position = async || {
             calls.set(calls.get() + 1);
-            if calls.get() == late {
+            if calls.get() == 3 {
                 assert!(r.primary.commit_exists(&r.staged.merge).await?);
-                clock.advance(TTL);
+                write_late(&hub, &peers, write).await;
             }
-            Ok(peers.events.len() as u64)
+            Ok(tail)
         };
         let err = journal
             .dispatch(
@@ -429,20 +447,101 @@ async fn a_final_tail_read_that_outlives_the_lease_cannot_submit() -> Result<()>
             )
             .await
             .unwrap_err();
-        assert!(
-            err.to_string().contains("lost dispatch lease"),
-            "{late}: {err}"
-        );
-        assert_eq!(calls.get(), late);
-        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
-        assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+        assert!(err.to_string().contains(why), "{case}: {err}");
+        assert_eq!(calls.get(), 3, "{case}");
         let id = journal.record().unwrap().landed_id();
-        let h = Arc::new(hub.connect("lander"));
-        let mut next = Journal::acquire(h.clone(), "demo", "second", TTL).await?;
-        missed(&mut next, &r).await?;
-        assert!(h.fetch(&id).await?.is_none());
+        missed(&mut journal, &r).await?;
+        assert!(hub.connect("lander").fetch(&id).await?.is_none());
     }
     Ok(())
+}
+
+async fn expire_and_take_over(
+    hub: &MemoryHub,
+    journal: &mut Journal,
+    r: &Rig,
+    err: anyhow::Error,
+) -> Result<()> {
+    assert!(err.to_string().contains("lost dispatch lease"), "{err}");
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    let id = journal.record().unwrap().landed_id();
+    let h = Arc::new(hub.connect("lander"));
+    let mut next = Journal::acquire(h.clone(), "demo", "second", TTL).await?;
+    missed(&mut next, r).await?;
+    assert!(h.fetch(&id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_final_tail_read_that_outlives_the_lease_cannot_submit() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (mut journal, peers) = ready(&hub, &r).await?;
+    let calls = std::cell::Cell::new(0);
+    let position = async || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 3 {
+            assert!(r.primary.commit_exists(&r.staged.merge).await?);
+            clock.advance(TTL);
+        }
+        Ok(peers.events.len() as u64)
+    };
+    let err = journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &peers.gate(),
+            position,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(calls.get(), 3);
+    expire_and_take_over(&hub, &mut journal, &r, err).await
+}
+
+// At the last tail read the settings file becomes a FIFO, so the final
+// comparison is its only reader. The writer lets the lease expire, then
+// supplies the same bytes.
+#[tokio::test]
+async fn unchanged_settings_that_arrive_after_expiry_cannot_submit() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (mut journal, peers) = ready(&hub, &r).await?;
+    let path = peers.settings.path().to_owned();
+    let bytes = std::fs::read(&path)?;
+    let writer = std::cell::RefCell::new(None);
+    let calls = std::cell::Cell::new(0);
+    let position = async || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 3 {
+            std::fs::remove_file(&path)?;
+            let made = std::process::Command::new("mkfifo").arg(&path).status()?;
+            assert!(made.success());
+            let (path, bytes, clock) = (path.clone(), bytes.clone(), clock.clone());
+            *writer.borrow_mut() = Some(std::thread::spawn(move || -> std::io::Result<()> {
+                // Opening blocks until the lander opens the file to read.
+                let mut f = std::fs::OpenOptions::new().write(true).open(&path)?;
+                clock.advance(TTL);
+                std::io::Write::write_all(&mut f, &bytes)
+            }));
+        }
+        Ok(peers.events.len() as u64)
+    };
+    let err = journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &peers.gate(),
+            position,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(calls.get(), 3);
+    writer.take().unwrap().join().unwrap()?;
+    expire_and_take_over(&hub, &mut journal, &r, err).await
 }
 
 async fn scan_race(replace: bool) -> Result<()> {
