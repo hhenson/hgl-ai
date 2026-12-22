@@ -29,6 +29,7 @@
     "steps": [{"name": "probe", "status": "pass"}],
     "tests": {"passed": 2, "failed": 0, "skipped": 0},
     "build": "20261220-050100-ab0003",
+    "for": "20261220-010000-abcdef",
     "builder": "build-a",
     "full": true,
     "kind": "custom",

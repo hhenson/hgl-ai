@@ -26,6 +26,7 @@
     "log_dir": "",
     "status": "pass",
     "unit": "builder",
+    "notify_parts": {"kind": "topic", "name": "designer", "repo": "hgl-ai", "issue": 2420},
     "recipe_rev": 41,
     "reused": {"from": "20261127-083000-3fa9c1", "host": "lab1", "how": "pass"},
     "steps": [

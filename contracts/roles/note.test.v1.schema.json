@@ -9,6 +9,10 @@
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
+    "for": {
+      "$ref": "../builder/doc.builder.build.v2.schema.json#/properties/for",
+      "description": "The tester publishes the artifact selector it used, copied from the top level of the saved run. Before admission compare it as in doc.bridge.seat asks[].ref. For wait-custom-final-review-x use evt.builder.built.v2 and doc.tester.run.v2 custom-final-review-x. The unmodified run omits top-level for despite its frozen asked.event.for. Refuse it even if the reply supplies the missing value. For the passing case set run.for to 20261220-010000-abcdef from the event, as mirrored in reply-custom-final-review-x. Keep body.build as the packing build. A direct test of that build checks the same selector but matches the run id. A missing, unexpected or different selector, or replacement of the artifact build or its source, leaves the wait pending without a claim or roles call."
+    },
     "kind": {
       "enum": [
         "release",

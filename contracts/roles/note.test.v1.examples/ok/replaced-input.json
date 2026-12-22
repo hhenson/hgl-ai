@@ -27,6 +27,9 @@
     "host": "test-a",
     "started_at": "20261218T172200Z",
     "build": "20261218-172000-ab0015",
+    "builder": "lab1",
+    "unit": "builder",
+    "notify_parts": {"kind": "topic", "name": "designer", "repo": "hgl-ai", "issue": 2420},
     "kind": "custom",
     "purpose": "iterate",
     "tests": {"passed": 1, "failed": 0, "skipped": 0}
