@@ -1011,6 +1011,9 @@ impl Worker {
         match ov.way.as_str() {
             "end" => {
                 let ended = retry_unreachable(h.as_ref(), id, || self.end(h.as_ref(), id)).await?;
+                // One that was applied left the run without a result, so
+                // its redelivery never comes here with one.
+                ensure!(!judged(&ended.value), "run already has a result");
                 change.revision = Some(ended.revision.0);
                 change.after = Some(ended.value)
             }
