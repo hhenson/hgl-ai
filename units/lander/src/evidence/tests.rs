@@ -687,7 +687,8 @@ fn writer_family_cannot_fill_either_december_stage_on_replay() {
             assert_eq!((r.seq, r.seat.as_str()), (seq, seat));
             assert_eq!(r.effort, Fact::Known("high".into()));
             assert!(matches!(r.runtime, Fact::Unknown(_)));
-            assert_eq!(matches!(r.proof, ProofFact::Refused(_)), r.family == "gpt");
+            // The facts state the true family and refuse none.
+            assert!(matches!(r.proof, ProofFact::Proven { .. }));
         }
         let j = judge(Ok(&doc), &facts.change, &facts.receipts);
         if let Some(expected) = missing {
@@ -727,7 +728,8 @@ fn writer_conflict_projects_the_full_family_list_only_for_a_missing_review() {
             |_, _| false,
         )
         .unwrap();
-        facts.require_review(judge(Ok(&policy(1, DEC14)), &facts.change, &facts.receipts))
+        let doc = policy(1, DEC14);
+        facts.require_review(Ok(&doc), judge(Ok(&doc), &facts.change, &facts.receipts))
     };
     let error = assess(&events).unwrap_err();
     let conflict = error.downcast_ref::<WriterConflict>().unwrap();
@@ -770,21 +772,18 @@ fn only_the_authenticated_original_proves_its_effort() {
 }
 
 #[test]
-fn a_writer_family_delta_cannot_request_ancestry_or_count_as_a_standard_review() {
+fn a_writer_family_delta_does_not_count_as_a_standard_review() {
     let labels = names(&["complexity:standard", "risk:ordinary"]);
     let mut sol = sol_or_astra(41, false, "gpt");
-    for delta in [false, true] {
-        if delta {
-            sol.body["review_base"] = json!(MAIN);
+    for base in [None, Some(BASE), Some(MAIN)] {
+        if let Some(base) = base {
+            sol.body["review_base"] = json!(base);
         }
         let facts = Checked::check(
             target(),
             &labels,
             &[writer(), sol.clone()],
-            |s| {
-                assert_ne!(s, MAIN, "writer family requested ancestry");
-                s == BASE
-            },
+            |s| s == BASE,
             |_| unreachable!(),
             |_, _| false,
         )
@@ -796,6 +795,58 @@ fn a_writer_family_delta_cannot_request_ancestry_or_count_as_a_standard_review()
         );
         assert!(j.to_string().contains("writer families [gpt]"), "{j}");
     }
+}
+
+/// #3476: the policy alone decides what a review by a family that wrote is worth.
+#[test]
+fn the_policy_says_whether_a_writer_family_review_counts_and_answers_a_finding() {
+    let text = |counts: &str| {
+        format!(
+            "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\nid = \"s\"\n\
+             proof = [\"bridge\"]\nmain = \"current\"\n{counts}"
+        )
+    };
+    let mut finding = sol_or_astra(41, false, "test-first");
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    let events = [writer(), finding, sol_or_astra(53, true, "gpt")];
+    let facts = check(&events, false);
+    assert_eq!(facts.receipts[1].family, "gpt");
+    for (counts, holds) in [
+        ("", false),
+        ("writer_family_counts = false", false),
+        ("writer_family_counts = true", true),
+    ] {
+        let doc = policy(1, &text(counts));
+        let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+        let open = facts.unanswered_finding(judged.counts_writer_family(Ok(&doc)));
+        assert_eq!(open, (!holds).then_some(41), "{judged}");
+        match facts.require_review(Ok(&doc), judged) {
+            Ok(j) => {
+                assert!(holds, "{j}");
+                let Outcome::Holds { stages, .. } = &j.outcome else {
+                    panic!("{j}");
+                };
+                assert_eq!((stages[0].seq, stages[0].family.as_str()), (53, "gpt"));
+            }
+            Err(e) => {
+                assert!(!holds, "{e}");
+                let conflict = e.downcast_ref::<WriterConflict>().unwrap();
+                assert_eq!(json!(conflict), json!({"wrote":["gpt"]}));
+            }
+        }
+    }
+
+    // A miss for another reason asks for no other family where this one counts.
+    let mut stale = sol_or_astra(53, true, "gpt");
+    stale.body["main"] = json!(BASE);
+    stale.body["receipt_checkout"]["main"] = json!(BASE);
+    let facts = check(&[writer(), stale], false);
+    let doc = policy(1, &text("writer_family_counts = true"));
+    let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+    let error = facts.require_review(Ok(&doc), judged).unwrap_err();
+    assert!(error.to_string().contains("needs current"), "{error}");
+    assert!(error.downcast_ref::<WriterConflict>().is_none());
 }
 
 #[tokio::test]

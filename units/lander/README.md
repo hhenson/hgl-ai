@@ -226,9 +226,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   family even when the head stays put (#2658). Match starts with unique
   ends and verify named predecessors separately from the Git chain.
   Carried authors count even after their base reaches main. Exclude writers' own
-  signoffs and writer-family reviews before reading delta bases. This
-  applies to every policy stage. A missing review due to a writer-family
-  receipt carries the writer list for `evt.lander.status.v1` in `review.wrote`.
+  signoffs before reading delta bases. The lander has no family rule of its
+  own: a stage of the review policy refuses a writer-family review unless it
+  sets `writer_family_counts` (#3470). Where no stage does, such a review
+  causes no Git read. Only a review that can count answers a finding. A review missing at a stage that refuses such a receipt carries
+  the writer list for `evt.lander.status.v1` in `review.wrote`.
   A checkout answer keeps its first EVT place across new event IDs.
   For sign-offs and unverified findings with no trusted checkout, an exact
   copy of the fixed envelope (apart from its ID) and body keeps the first

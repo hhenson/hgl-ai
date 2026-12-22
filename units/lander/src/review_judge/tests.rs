@@ -4,8 +4,12 @@
 use super::*;
 use crate::review_policy::{DEC14, DEC19};
 
+/// `text` with the writer's family counted at every stage, as v2 read these documents:
+/// the cases below are about the other conditions.
 fn doc(text: &str, revision: u64) -> PolicyDoc {
-    PolicyDoc::fixture(text, revision)
+    let stage = "[[rule.path.stage]]\n";
+    let counted = format!("{stage}writer_family_counts = true\n");
+    PolicyDoc::fixture(&text.replace(stage, &counted), revision)
 }
 
 fn known(v: &[&str]) -> Fact<Vec<String>> {
@@ -809,4 +813,72 @@ fn glob_diagnostics_are_bounded_redacted_and_one_line() {
     let mut exact = neon(1, "r7");
     exact.model = glob.into();
     assert!(line(&text, 1, &gpt_change(), &[exact, carbon(2, "r8")]).starts_with("holds"));
+}
+
+/// #3470: the document says per stage whether a family that wrote the change counts.
+#[test]
+fn a_stage_counts_the_writers_family_only_where_it_says_so() {
+    let text = |a: &str, b: &str| {
+        format!(
+            "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n\
+             [[rule.path.stage]]\nid = \"a\"\nproof = [\"sender\"]\nmain = \"any\"\n{a}\n\
+             [[rule.path.stage]]\nid = \"b\"\nproof = [\"sender\"]\nmain = \"any\"\nafter = [\"a\"]\n{b}\n"
+        )
+    };
+    let (yes, no) = (
+        "writer_family_counts = true",
+        "writer_family_counts = false",
+    );
+    let receipts = [sol(1, "r3"), sol(2, "r5")];
+    let judged = |a: &str, b: &str, change: &Change| {
+        let doc = PolicyDoc::fixture(&text(a, b), 1);
+        let j = judge(Ok(&doc), change, &receipts);
+        let said = (
+            j.lacks_another_family(Ok(&doc)),
+            j.counts_writer_family(Ok(&doc)),
+        );
+        (j, said)
+    };
+    for (a, b, missing, said) in [
+        ("", "", "a missing", (true, false)),
+        (no, no, "a missing", (true, false)),
+        (yes, "", "b missing", (true, true)),
+        ("", yes, "a missing", (true, true)),
+    ] {
+        let (j, was) = judged(a, b, &gpt_change());
+        let l = j.to_string();
+        assert!(l.contains(missing), "{l}");
+        assert!(
+            l.contains("reviewer family gpt is among writer families [gpt]"),
+            "{l}"
+        );
+        assert_eq!(was, said, "{l}");
+        assert!(judged(a, b, &claude_change()).0.holds());
+    }
+    let (j, said) = judged(yes, yes, &gpt_change());
+    assert_eq!(said, (false, true));
+    let Outcome::Holds { stages, .. } = &j.outcome else {
+        panic!("{j}");
+    };
+    // The record states the true family.
+    assert!(stages.iter().all(|t| t.family == "gpt"), "{j}");
+
+    // What the document excludes besides stays excluded, and the miss is not for
+    // the writer's family alone.
+    let named = format!("{yes}\nfamily_not_in = [\"authors\"]");
+    let (j, said) = judged(&named, yes, &gpt_change());
+    assert!(j.to_string().contains("family gpt is among authors"), "{j}");
+    assert_eq!(said, (false, true));
+
+    // Without known authors no receipt is proved to be of another family.
+    let unread = Change {
+        authors: Fact::Unknown("ledger unread".into()),
+        ..gpt_change()
+    };
+    let (j, _) = judged(no, no, &unread);
+    assert!(
+        j.to_string().contains("authors not known (ledger unread)"),
+        "{j}"
+    );
+    assert!(judged(yes, yes, &unread).0.holds());
 }
