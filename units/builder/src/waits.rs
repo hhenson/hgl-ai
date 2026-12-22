@@ -18,12 +18,19 @@ pub struct Waits {
     /// Between two tries to free a checkout that a command may still write.
     #[serde(with = "text")]
     pub kept_retry: Duration,
+    /// Between two tries to take a queued build after the hub did not answer.
+    #[serde(with = "text")]
+    pub owner_retry: Duration,
     /// The limit of one fetch of main. It holds locks that other builds wait for.
     #[serde(with = "text")]
     pub fetch_main: Duration,
     /// Between TERM and KILL for what a remote command left.
     #[serde(with = "text")]
     pub remote_grace: Duration,
+    /// For the rest of a remote step's output once its session has ended. What still runs
+    /// there can hold the output open.
+    #[serde(with = "text")]
+    pub step_output: Duration,
     /// How long a former builder's cap has after its TERM to end its command.
     #[serde(with = "text")]
     pub cap_grace: Duration,
@@ -45,8 +52,10 @@ impl Default for Waits {
         Self {
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
+            owner_retry: Duration::from_secs(30),
             fetch_main: Duration::from_secs(600),
             remote_grace: Duration::from_secs(10),
+            step_output: Duration::from_secs(5),
             cap_grace: Duration::from_secs(25),
             alive_every: Duration::from_secs(30),
             // Four signs: a slow hub or a short restart does not move work.
@@ -65,8 +74,10 @@ impl Waits {
             let field = match key.as_str() {
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
+                "owner_retry" => &mut waits.owner_retry,
                 "fetch_main" => &mut waits.fetch_main,
                 "remote_grace" => &mut waits.remote_grace,
+                "step_output" => &mut waits.step_output,
                 "cap_grace" => &mut waits.cap_grace,
                 "alive_every" => &mut waits.alive_every,
                 "alive_for" => &mut waits.alive_for,
@@ -91,10 +102,12 @@ impl Waits {
         };
         within("reread", self.reread, 1, 3600)?;
         within("kept_retry", self.kept_retry, 1, 3600)?;
+        within("owner_retry", self.owner_retry, 1, 3600)?;
         within("fetch_main", self.fetch_main, 10, 3600)?;
         // cap gives its own command 5 s after a TERM, and the remote kill as a whole has
         // 30 s to answer.
         within("remote_grace", self.remote_grace, 6, 20)?;
+        within("step_output", self.step_output, 1, 60)?;
         // cap uses its own grace once for the command and once for what that left.
         let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
         within("cap_grace", self.cap_grace, cap + 1, 300)?;
@@ -248,12 +261,13 @@ mod tests {
         assert_eq!(live.shown(), Shown::default());
         file(
             &dir,
-            "[builder.waits]\nkept_retry = '2m'\nremote_grace = '12s'\n",
+            "[builder.waits]\nkept_retry = '2m'\nremote_grace = '12s'\nstep_output = '8s'\n",
         );
         live.reread();
         let good = live.get();
         assert_eq!(good.kept_retry, Duration::from_secs(120));
         assert_eq!(good.remote_grace, Duration::from_secs(12));
+        assert_eq!(good.step_output, Duration::from_secs(8));
         assert_eq!(good.reread, Waits::default().reread);
         for (bad, why) in [
             (
@@ -267,6 +281,10 @@ mod tests {
             (
                 "[builder.waits]\nremote_grace = '5s'\n",
                 "waits.remote_grace is not from 6s",
+            ),
+            (
+                "[builder.waits]\nstep_output = '2m'\n",
+                "waits.step_output is not from 1s to 60s",
             ),
             (
                 "[builder.waits]\ncap_grace = '20s'\n",
