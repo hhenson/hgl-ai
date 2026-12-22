@@ -285,6 +285,14 @@ impl Lane {
         }
     }
 
+    /// Read the step pool's figures again whenever `file`, the configuration this
+    /// builder was started with, changes (hgl-ai#3066).
+    pub fn follow_figures(&self, file: &Path) {
+        if let Some(pool) = &self.step_pool {
+            pool.follow(file);
+        }
+    }
+
     /// Reports run one at a time, each reading the mode under the lock, so the
     /// last report is never older than the last change.
     #[cfg(target_os = "macos")]
@@ -764,7 +772,10 @@ impl Lane {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             takeover_pending: promoting,
-            step_mode: self.conn.is_none().then(|| self.step_mode()),
+            step_mode: self.conn.is_none().then(|| match &self.step_pool {
+                Some(pool) => format!("{}; figures: {}", pool.mode(), pool.figures()),
+                None => self.step_mode(),
+            }),
         }
     }
 }
@@ -1561,6 +1572,20 @@ fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
 }
 
 /// Until the lane's remote is reachable; `false` when cancelled first.
+/// The cause that a local step's loss gave the build. It explains the restart or the
+/// end of the build, never a failure of another step.
+fn take_loss(s: &mut Summary) -> Option<String> {
+    s.reason.take_if(|why| why != hgl_ai_proto::build::HOST_OOM)
+}
+
+/// Why no third attempt follows. `cause` is that of a local step; a remote has none.
+fn lost_twice(cause: Option<&str>) -> String {
+    match cause {
+        Some(why) => format!("a step lost its process count in both attempts: {why}"),
+        None => "remote unreachable: the connection dropped twice".into(),
+    }
+}
+
 async fn wait_reachable(lane: &Lane, cancel: &Cancel) -> bool {
     let Some(conn) = &lane.conn else { return true };
     let mut rx = conn.watch();
@@ -2085,8 +2110,6 @@ async fn execute_job(
         worktree: job.worktree.then(|| job.source.clone()).flatten(),
     };
     let mut retried = false;
-    // A census abort retries with serial steps, even if a probe passes meanwhile.
-    let mut serial_retry = false;
     // The head's record this gate leads (hgl-ai#2354).
     let mut led_head: Option<String> = None;
     // Leave the interrupted steps current until the next checkout starts.
@@ -2307,13 +2330,7 @@ async fn execute_job(
                 url: checkout.url.clone(),
                 active: job.recipe_rev.is_none(),
             }),
-            admission: lane.step_pool.as_ref().map(|pool| {
-                if serial_retry {
-                    pool.retry_build()
-                } else {
-                    pool.build()
-                }
-            }),
+            admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
@@ -2422,6 +2439,9 @@ async fn execute_job(
         // Fail-fast interrupts siblings too. An ordinary shutdown preserves
         // the failure, but a sibling that lost local supervision needs takeover.
         let fenced = driven.unreachable && lane.step_fence().is_some();
+        let lost = (driven.unreachable && !fenced)
+            .then(|| take_loss(&mut driven.summary))
+            .flatten();
         if settle_failed_gate(job.verdict.is_some(), fenced, &mut driven.summary)
             || (cancel.is_cancelled() && !shutdown.is_cancelled())
         {
@@ -2431,7 +2451,8 @@ async fn execute_job(
             return Some(stopped_after_closure(driven.summary));
         }
         if driven.unreachable {
-            // A census abort uses the fresh retry checkout in serial mode.
+            // A census abort uses the fresh retry checkout, with parallel steps
+            // unless the startup probe fails now (hgl-ai#3182).
             // Only a hard fence requires takeover before another attempt.
             // Shutdown can return the job to the inbox during the wait.
             // Redelivery must be able to recover the drive from local disk.
@@ -2445,13 +2466,16 @@ async fn execute_job(
                 return None;
             }
             if retried {
-                return Some(driver::not_run(
-                    driven.summary,
-                    "remote unreachable: the connection dropped twice",
-                ));
+                let why = lost_twice(lost.as_deref());
+                return Some(driver::not_run(driven.summary, why));
             }
             retried = true;
-            serial_retry = true;
+            if let Some(why) = &lost {
+                tracing::warn!(id = %job.id, "starting the build again: {why}");
+            }
+            if let Some(pool) = lane.step_pool.clone() {
+                blocking(move || pool.recheck()).await;
+            }
             if !wait_reachable(lane, cancel).await {
                 return stopped_at_deadline(lane, Some(driven.summary));
             }
@@ -4397,7 +4421,7 @@ where
         .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib)
         .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
-        if let Some(gib) = cfg.builder.step_memory_gib {
+        if cfg.builder.step_memory_gib.is_some() {
             #[cfg(target_os = "macos")]
             let profiles = require_seatbelt && cfg.builder.image_digest.is_none();
             #[cfg(not(target_os = "macos"))]
@@ -4406,7 +4430,6 @@ where
                 profiles,
                 #[cfg(target_os = "macos")]
                 crate::exec::record::Records::new(root.join("records")),
-                gib,
                 &cfg.builder,
                 lane.runs.dir(),
                 &lane.logs,
@@ -4428,6 +4451,7 @@ where
                 }
                 pool
             };
+            tracing::info!(builder = %lane.label, "steps: {}; figures: {}", pool.mode(), pool.figures());
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));
@@ -5438,6 +5462,26 @@ time = "2m"
         assert!(!with(BuildStatus::Running, &[StepStatus::Running]));
     }
 
+    /// r18 on #3198: a local loss was reported as a dropped connection.
+    #[test]
+    fn a_second_loss_names_its_own_cause() {
+        assert_eq!(
+            lost_twice(Some("incomplete step process or RSS census for 60 s ([])")),
+            "a step lost its process count in both attempts: \
+             incomplete step process or RSS census for 60 s ([])"
+        );
+        assert!(lost_twice(None).starts_with("remote unreachable"));
+        // A sibling that failed first still decides the gate, without that cause.
+        let mut run = summary(vec![
+            step("failed", StepStatus::Fail, Some(1)),
+            step("lost", StepStatus::Stopped, None),
+        ]);
+        run.reason = Some("no complete count".into());
+        assert_eq!(take_loss(&mut run).as_deref(), Some("no complete count"));
+        assert!(settle_failed_gate(true, false, &mut run));
+        assert_eq!((run.status, run.reason), (BuildStatus::Fail, None));
+    }
+
     /// r15 F2 on #1173: a slot whose cleanup waited for the remote is released, once the
     /// retry cleans up, as the build left it: a failed build's slot is still kept.
     #[test]
@@ -5517,14 +5561,12 @@ time = "2m"
             assert!(!pending.reachable);
             assert_eq!(pending.reason, lane.step_pause());
             assert!(pending.reason.unwrap().contains("launch records"));
-            pool.fall_back("test");
             drop(permit);
             assert!(lane.record().reachable);
             assert_eq!(rx.try_recv().unwrap(), "distinct step trees verified");
             assert_eq!(
                 rx.try_recv().unwrap(),
-                "serial steps (cannot distinguish process trees: census abort: \
-                 incomplete step process or RSS census ([]); 1 census abort since start)"
+                "distinct step trees verified; 1 census abort since start"
             );
             assert!(rx.try_recv().is_err());
             assert!(lane.step_pause().is_none());

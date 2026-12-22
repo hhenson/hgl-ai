@@ -50,7 +50,13 @@ if [ "$1" = resume ]; then resume=yes; shift; fi
 model=$4
 shift 4
 [ "$1" = -c ] && [ "$2" = 'cli_auth_credentials_store="file"' ] || exit 2
-while [ "$1" = -c ]; do shift 2; done
+while [ "$1" = -c ]; do
+  case "$2" in *permissions*|*sandbox*) exit 2 ;; esac
+  shift 2
+done
+# cap confines the run: an inner sandbox cannot start there (hgl-ai#3018).
+[ "$1" = --dangerously-bypass-approvals-and-sandbox ] || exit 2
+shift
 [ "$1" = --skip-git-repo-check ]
 shift
 prompt=$(cat)

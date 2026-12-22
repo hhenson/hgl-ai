@@ -7,6 +7,8 @@ pub(super) struct Delivery {
     seat: String,
     task: Option<Task>,
     kind: Option<String>,
+    ask: Option<String>,
+    control_sender: Option<String>,
     dropped: bool,
     coordinator: bool,
     pub(super) moved: bool,
@@ -36,6 +38,30 @@ impl Delivery {
             }
             note["kind"] = json!(kind);
         }
+        if let Some(ask) = &self.ask {
+            if !note["ask"].is_null() && note["ask"] != *ask {
+                return None;
+            }
+            note["ask"] = json!(ask);
+        }
+        // The topic can execute a note taken by its control inbox. Only
+        // original deliveries by the service that sends this kind qualify.
+        if !self.moved
+            && e.b["seat"]["kind"] == "topic"
+            && let Some(sender) = self.control_sender.as_deref()
+        {
+            match self.kind.as_deref() {
+                Some("test") if sender == "tester" => note["test_inbox"] = json!(self.seat),
+                Some("report")
+                    if sender
+                        .strip_prefix("bridge.")
+                        .is_some_and(hgl_ai_kit::hub::is_host) =>
+                {
+                    note["report_inbox"] = json!(self.seat);
+                }
+                _ => {}
+            }
+        }
         Some(())
     }
 
@@ -52,7 +78,9 @@ impl Picture {
         let seat = &b["seat"];
         let task = e.task();
         let prior = self.deliveries.get(id);
+        let sender = b["sender"].as_str();
         let kind = b["kind"].as_str().and_then(|k| k.strip_prefix("note."));
+        let ask = e.about["ask"].as_str();
         let end = if b["state"] == "ended" {
             text(&b["end"])
         } else {
@@ -67,8 +95,9 @@ impl Picture {
             .as_ref()
             .and_then(|t| self.work.get(t))
             .and_then(|work| work.evidence.get(id))
+            .or_else(|| self.inbox.get(id).map(|(_, evidence)| evidence))
         {
-            known.complete(&mut json!({"kind":kind}))?;
+            known.complete(&mut json!({"kind":kind,"ask":ask}))?;
             coordinator |= known.coordinator;
         }
         if (moved && coordinator)
@@ -84,7 +113,13 @@ impl Picture {
         if let Some(old) = prior {
             old.check_task(e)?;
             if old.seat != note_address(seat)
+                || old
+                    .control_sender
+                    .as_deref()
+                    .zip(sender)
+                    .is_some_and(|(a, b)| a != b)
                 || old.kind.as_deref().zip(kind).is_some_and(|(a, b)| a != b)
+                || old.ask.as_deref().zip(ask).is_some_and(|(a, b)| a != b)
                 || (old.dropped && end != "drop")
                 || old.turn.as_ref().is_some_and(|t| match end {
                     "turn" => b["turn"] != *t,
@@ -105,6 +140,11 @@ impl Picture {
             seat: note_address(destination),
             task,
             kind: kind.or_else(|| prior?.kind.as_deref()).map(str::to_owned),
+            ask: ask.or_else(|| prior?.ask.as_deref()).map(str::to_owned),
+            control_sender: sender
+                .or_else(|| prior?.control_sender.as_deref())
+                .filter(|_| seat["kind"] == "control")
+                .map(str::to_owned),
             dropped: end == "drop",
             moved,
             coordinator,

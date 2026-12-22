@@ -273,6 +273,10 @@ pub struct Aside {
     /// `{"env": ..., "body": ...}` as the hub held it.
     pub message: Value,
     pub place: Place,
+    /// When the hub took it ([`Message::accepted_at`]), whole: a field that `aside.v1`
+    /// does not name. `None` in one that an earlier kit wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<Time>,
     /// The `skip` that set it aside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip: Option<String>,
@@ -301,9 +305,14 @@ pub struct Taken {
 }
 
 impl Aside {
+    /// The message as the hub first gave it, with its place and the time it was taken.
     pub fn message(&self) -> Result<Message, String> {
         let bytes = serde_json::to_vec(&self.message).map_err(|e| e.to_string())?;
-        Message::decode(&bytes, self.place.clone())
+        let mut place = self.place.clone();
+        if let Some(taken) = self.accepted_at {
+            place = place.with_accepted_at(taken);
+        }
+        Message::decode(&bytes, place)
     }
 }
 
@@ -478,7 +487,7 @@ pub fn any_fail(checks: &[Check]) -> bool {
     checks.iter().any(|c| c.level == Level::Fail)
 }
 
-/// `health.v1`.
+/// `health.v1` of a process that has no `up`: a command's.
 pub fn health(unit: &str, version: &str, checks: &[Check]) -> Value {
     json!({ "unit": unit, "version": version, "checks": checks })
 }
@@ -487,8 +496,12 @@ pub fn health(unit: &str, version: &str, checks: &[Check]) -> Value {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Up {
     pub running_version: String,
-    /// When the host last started, as a compact stamp.
+    /// When the host last started, as a compact stamp: for people to read. It moves when
+    /// the host's clock is set, so it does not say which boot this is.
     pub boot: String,
+    /// Which boot of the host this is ([`boot_id`]): the same until it starts again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -496,6 +509,19 @@ pub struct Up {
     pub started_at: String,
     pub id: String,
     pub pid: u32,
+}
+
+impl Up {
+    /// `health.v1` of this process. It carries the `id` and `running_commit` given here,
+    /// so that a reader can tell which of two running processes answered.
+    pub fn health(&self, unit: &str, checks: &[Check]) -> Value {
+        let mut value = health(unit, &self.running_version, checks);
+        value["id"] = json!(self.id);
+        if let Some(commit) = &self.running_commit {
+            value["running_commit"] = json!(commit);
+        }
+        value
+    }
 }
 
 /// The boot of this host, as v2's `boot_probe` (`crates/build/src/exec/ssh.rs`) reads
@@ -550,6 +576,42 @@ fn host_boot() -> Option<i64> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn host_boot() -> Option<i64> {
+    None
+}
+
+/// Which boot of this host it is: an id that the kernel makes as it starts, and that
+/// setting the clock does not change (hgl-ai#2983). Linux `boot_id`, macOS
+/// `kern.bootsessionuuid`; `None` where the platform has none that the kit reads.
+pub fn boot_id() -> Option<String> {
+    let id = host_boot_id()?.trim().to_owned();
+    (!id.is_empty()).then_some(id)
+}
+
+#[cfg(target_os = "linux")]
+fn host_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()
+}
+
+#[cfg(target_os = "macos")]
+fn host_boot_id() -> Option<String> {
+    let mut id = [0u8; 64];
+    let mut size = id.len();
+    // SAFETY: the name is a C string and the buffer is of `size` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            id.as_mut_ptr().cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let text = std::ffi::CStr::from_bytes_until_nul(&id).ok()?;
+    (rc == 0).then(|| text.to_str().ok().map(str::to_owned))?
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn host_boot_id() -> Option<String> {
     None
 }
 
@@ -673,6 +735,30 @@ mod tests {
         assert_eq!(Changed::default().check(), Ok(()));
     }
 
+    #[test]
+    fn health_names_the_process_that_answers() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let mut up = Up {
+            running_version: "3.0.0".into(),
+            boot: "20261218T080012Z".into(),
+            boot_id: None,
+            host: None,
+            running_commit: Some(commit.into()),
+            started_at: "20261218T080100Z".into(),
+            id: "sample-1".into(),
+            pid: 1,
+        };
+        let checks = [Check::ok("messages", "none stuck")];
+        let value = up.health("sample", &checks);
+        assert_eq!(value["id"], "sample-1");
+        assert_eq!(value["running_commit"], commit);
+        assert_eq!(value["version"], "3.0.0");
+        assert_eq!(value["checks"].as_array().unwrap().len(), 1);
+        // An unstamped build has none, as in its `up`.
+        up.running_commit = None;
+        assert!(up.health("sample", &[]).get("running_commit").is_none());
+    }
+
     /// v2's `doctor::tests::lines`.
     #[test]
     fn lines() {
@@ -695,6 +781,8 @@ mod tests {
     fn the_boot_is_read_on_the_gated_platforms() {
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(boot().is_some_and(|t| t.timestamp() > 0));
+            let id = boot_id().unwrap();
+            assert!(uuid::Uuid::parse_str(&id).is_ok(), "{id}");
         }
     }
 }

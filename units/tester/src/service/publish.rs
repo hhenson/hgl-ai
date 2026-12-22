@@ -80,18 +80,13 @@ pub(super) fn progress(
         .about(change(r))
 }
 pub(super) async fn mark(h: &dyn Hub, id: &str, flag: &str) -> Result<()> {
-    loop {
-        let mut d = get(h, id).await?;
-        if d.value[flag] == true {
-            return Ok(());
-        }
-        d.value[flag] = true.into();
-        match h.doc_update(&d.name, d.value, d.revision).await {
-            Ok(_) => return Ok(()),
-            Err(HubError::Conflict { .. }) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
+    amend(h, id, |r| {
+        let owed = r[flag] != true;
+        r[flag] = true.into();
+        Ok(owed)
+    })
+    .await
+    .map(drop)
 }
 pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
     if r["published"] == true {
@@ -106,6 +101,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "replacement",
         "replaced",
         "taking",
+        "tester_owned",
         "freed",
         "sent_start",
         "starting",
@@ -120,8 +116,14 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
     ] {
         body.as_object_mut().unwrap().remove(k);
     }
+    if !plan::is_replacement(r) {
+        // Readers take a second result that replaces the same run for a
+        // repeat of the first, and would drop this one (hgl-ai#2887).
+        body.as_object_mut().unwrap().remove("replaces");
+    }
     let about = change(r);
-    if (r["sent_start"] == true || judged(r)) && r["sent_end"] != true {
+    // A run that did not run ends in evt.tester.not_run alone.
+    if judged(r) && r["sent_end"] != true {
         let mut ended = run(r, "ended");
         ended["counts"] = json!({
             "passed":r["tests"]["passed"].as_u64().unwrap_or(0),

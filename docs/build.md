@@ -408,9 +408,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   so development builds sharing a version can advertise different readers. For older
   heartbeats the version determines the schema. Unreported versions use the
   2026.12.8 schema. The `flakes` table and step fields `parallel_safe`, `memory_per_job_mib`
-  and `job_budget_mib` first ship in 2026.12.9. Builders parse even default values and
+  and `job_budget_mib` first ship in 2026.12.9. `min_jobs` needs reader schema 9. Builders parse even default values and
   steps for other platforms. Upgrade the named
-  builders first. A refused edit prints the saved draft path for correction or import.
+  builders first. This check covers builders only. The lander, the coordinator and
+  every other `hgl-ai` that reads the recipe parse it strictly too, and a landing
+  parses it before this check. Land a new field's support first, deploy it to the
+  lander and coordinator, then land the first recipe that uses it (hgl-ai#3076). A refused edit prints the saved draft path for correction or import.
   `--allow-old-readers` overrides only this check and prints a warning.
   Activation and import also check every applicable step's `tool:` needs against every live
   builder's probe and name each
@@ -758,24 +761,42 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     (default 24 GiB). On macOS the pool is at most physical memory less
     `step_reserve_gib` (default an eighth of it), so a build-only Mac can set a
     small reserve. Before launch the builder reserves the larger of
-    the job count times `memory_per_job_mib` and the highest of the last ten
-    passing peaks for this repository and step on the lane plus
+    the job count times `memory_per_job_mib` and the highest of the last
+    `step_peak_runs` (default 10) passing peaks for this repository and step on the lane,
+    the runs that completed last, plus
     `step_peak_margin_percent` (default 10%). The history term stops at the
-    enforced step cap. Without either estimate it
+    enforced step cap. On Linux the lane's builder processes on a host share
+    these peaks in `.peaks`, beside the pool's ledger, so a running builder uses
+    what the other measured during a handover (hgl-ai#3149). Without either estimate it
     reserves the step's kill limit, `memcap_gb`. Once it runs, the pool charges
-    a step its live cgroup RSS plus the growth still expected: how far the
-    reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904). A
-    step past its peak holds little more than its RSS in the pool.
-    `MemAvailable` less the reserve stays the safety limit: it still pays each
-    step's regrowth up to its whole reservation, since a step past one peak
-    can reach another while a competing grant runs or a retry relaunches. A
-    step without both RSS reads around the `MemAvailable` sample (no slice
-    yet, or a failed read) gets no RSS credit and no peak discount: both pay
+    a step its live cgroup RSS. The growth it still expects is how far the
+    reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904).
+    `MemAvailable` less the reserve stays the safety limit: it expects regrowth
+    up to the whole reservation, since a step past one peak can reach another
+    while a competing grant runs or a retry relaunches. On Linux the pool and
+    `MemAvailable` each hold back `step_growth_percent` (0 to 100, default 25,
+    rounded up) of that growth summed over the running steps, and at least
+    `step_growth_largest_percent` (default 100) of the largest growth of one
+    step (hgl-ai#3066). An RSS rise seen since the
+    `MemAvailable` sample is already in use and counts whole. Peaks are short and rarely
+    coincide: on a full builder the steps together grew by 8% of the sum at the
+    median and 21% at p90. 100 holds all of it, 0 only the largest. Every figure here is a
+    setting that the running builder reads again
+    ([Admission figures](#admission-figures)). A step without both RSS reads
+    around the `MemAvailable` sample (no slice yet, or a failed read) gets no RSS credit and no peak discount: both pay
     the larger of its reservation, the most it was seen to hold and any read
     that succeeded, which also counts toward that most. Admission
     reads local and peer RSS before and after `MemAvailable`.
     Smaller requests may pass a blocked step until it has waited
-    `step_backfill_seconds` (default 120). If a sibling takes its Cargo
+    `step_backfill_seconds` (default 120). After that only a step asking
+    `step_small_mib` (default 1024) or less may, while the request does not fit
+    and the steps that passed one this way hold at most `step_small_total_mib`
+    (default 4096) together, both builders' counted (hgl-ai#3150). The waiting
+    steps of both builders form one line by the time they joined, each sized for
+    the memory and cores free at that check. An earlier step that could start
+    goes first: any step of the same builder, and the other builder's once past
+    its bound. A step never passes a protected request ahead of one that could
+    start, in either builder and within its bound too. If a sibling takes its Cargo
     group or the build's last worker slot, the step leaves the pool queue.
     It rejoins at the tail when eligible again, retaining time already
     spent waiting toward the backfill bound. Other ready steps keep
@@ -831,6 +852,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     then the supplemental file, then the head pair. Readers wait on a partial
     head. Older builders read only the pair and write it without the marker,
     so a reused path cannot claim a previous writer's supplemental file.
+    `.asks.pool.<pid>.<n>` lists every waiting step with its times and what
+    sizes it (hgl-ai#3150). The writer removes it first and writes it last. When
+    it is missing, partial or of another head, as with an older builder, the size
+    is unknown and a request past its bound pauses the other builder's grants.
     While outgoing steps drain, the ledger wake retries failed queue updates.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
@@ -845,7 +870,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     first checks that two live profiles expose distinct process trees and
     readable RSS. If that probe fails the lane is serial and says why; each
     heartbeat with no profile cleanup pending probes again, after one
-    heartbeat and then a doubling backoff up to 32 (hgl-ai#2364). When it
+    heartbeat and then a doubling backoff up to `step_reprobe_heartbeats`
+    (default 32, hgl-ai#2364). When it
     passes, builds that start afterwards run profiled, parallel steps; a build
     that ran a serial step stays serial to its end. `builder list` shows each
     local lane's step mode and reason from its record, without root. `doctor`
@@ -875,11 +901,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     covers the builder UID. It pins every listed process and lists again
     until a listing holds only processes pinned before it, so a fork in
     another build is pinned in the next round rather than invalidating the
-    census; an exit or PID reuse still can. Eight consecutive incomplete
-    process or RSS samples stop the step and switch the lane to serial
-    dispatch until a probe passes, as after a failed startup probe.
-    The affected build retries in a fresh checkout with serial steps, even
-    if a probe passes meanwhile. Other builds finish
+    census; an exit or PID reuse still can. While the step's leader runs, an
+    incomplete process or RSS count is a lower bound: the memory cap applies
+    to what it saw, and the step goes on. Only `step_census_seconds` since the
+    step's start or its last complete count stops it (hgl-ai#3182). The first
+    `step_census_retries` incomplete counts in a row are repeated after 50 ms,
+    the next ones after the ordinary 500 ms. Once a stop has begun or the
+    leader has exited, eight consecutive incomplete counts are a census abort.
+    The affected build starts again in a fresh checkout after one more startup
+    probe. It keeps parallel steps unless that probe fails, which makes the
+    lane serial until a probe passes. A build that loses the count in both
+    attempts ends `not-run` with that cause. Other builds finish
     their admitted steps under the original watchdogs. Until cleanup
     finishes, the lane reserves the rest of the pool against new grants,
     including from its successor. The step worker keeps signalling and
@@ -898,16 +930,25 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     the leader waited for.
     Local CLI, container and SSH builds also run sequentially.
     At dispatch Linux shares idle cores measured from host CPU counters
-    over at least two seconds among ready groups. On both platforms the
-    scheduler also samples on its one-second ledger wake while steps run.
+    over at least `step_cpu_sample_ms` (default 2 s) among ready groups. On
+    both platforms the scheduler also samples on its ledger wake, each
+    `step_poll_ms` (default 1 s), while steps run.
     The latest idle count caps the longer average so that a slow startup
-    cannot hide a busy host. Dispatches within 250 ms share that reading.
-    Each grant stays fully charged until the latest sample starts at or
-    after launch. If its start is over 1.25 seconds old, all grants count.
-    Each group gets at least two jobs when memory allows. A job estimate
+    cannot hide a busy host. Dispatches within `step_cpu_burst_ms` (default
+    250 ms) share that reading. Each grant stays fully charged until the latest
+    sample starts at or after launch. If its start is older than those last two
+    times together (1.25 s by default), all grants count. Each group gets at
+    least `step_min_jobs` (default 2) jobs when memory allows. A job estimate
     limits `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
     `RUST_TEST_THREADS` to what fits in free memory and the step limit.
     Set `job_budget_mib` below the limit to leave room for linkers and tests.
+    A grant is fixed at launch and does not grow when other steps end. A step's
+    `min_jobs` replaces that floor, so a long step launched on a busy host
+    does not finish alone with two jobs (hgl-ai#3076). The operating system
+    shares the cores while steps compete. Free memory and the job budget still
+    bound the grant, which can then be lower. It needs `memory_per_job_mib` and
+    must fit the job budget. A macOS lane without step profiles keeps its fixed
+    share of the cores. The value is recipe data: change it by recipe revision.
     Smaller explicit environment settings still apply. Unpooled local runs
     honor explicit job budgets. Remote Cargo and libtest keep their defaults,
     with a concrete CMake budget for SDK scripts. The hgl-ai workspace runner
@@ -1125,7 +1166,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     the build id, its label and `r<rev>@<delivery>` before the final `run.<id>`.
     The delivery is the build request’s JetStream sequence. After a handoff, the gate and
     builder check it before accepting a verdict or skipping a build. On `pass` and `fail`, `tree=<40 hex>` follows the recipe and
-    delivery when the builder recorded the prepared checkout’s root tree. The gate and
+    delivery when the builder recorded the prepared checkout’s root tree, and
+    `base-tree=<40 hex>` follows the scopes when it recorded the root tree of `<main>`. The gate and
     `build gate` prefer a final verdict in the new bucket, then a final legacy verdict.
     Otherwise they use the newest matching non-final copy by the hub's write time.
     Provision the new bucket and updated hub permissions before deploying these readers
@@ -1155,6 +1197,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     under the current recipe whose `tree=` matches, before asking a build. The value
     must sit in its own key; a `fail` of that tree refuses reuse. A car built on its
     proposed main so survives the landings ahead of it; a changed tree builds again.
+    - A step that sets `HGL_AI_REQUIRES_BASE` ties a pass to its base commit. With
+      `HGL_AI_BASE_COMPARISON = "tree"` as well, the pass also counts on another base
+      commit of the same root tree (hgl-ai#2932). Every such step that applies to the
+      platform must opt in. It then promises to read the base's content only, never its
+      commit ID, message, date or ancestry; `git merge-base HEAD <base>` is the base
+      itself in a prepared checkout. The builder's `completion.<delivery>` must prove the
+      verdict, its `tree=` and its `base-tree=`; anything absent or different builds again.
+      hgl-ai's `v3` steps read ancestry and do not opt in, so an hgl-ai pass still holds
+      for its base commit only.
+    - A Land citation covers a required verdict only with a pass of the active recipe. On
+      another base it covers one only where the gate would reuse it: this pull request's
+      ordinary verdict, with the same veto. The check confirms each covering pass again
+      at its end, and refuses if the recipe changed.
   - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
     repository, head, main, current recipe revision and platform. Concurrent requests
     attach to one build ID. Recovery resumes an interrupted dispatch with that ID.
@@ -1456,6 +1511,50 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   is one commit and one identity. The builder sweep removes records and results 48 hours
   after their last write, except a record whose leader may still run. BUILD-15's
   limitation on a shared builder credential applies to these records too.
+
+### Admission figures
+
+Every figure of the step pool's admission rules is a setting under `[builder]`, a whole
+number or `"off"`, which is 0 (hgl-ai#3066). All need `step_memory_gib`.
+
+| Setting | Default | Range | What it sets | 0 or `"off"` |
+| --- | --- | --- | --- | --- |
+| `step_memory_gib` | unset: no pool | from 1 | Pool size, at most physical memory less the reserve | refused |
+| `step_reserve_gib` | Linux 24, macOS an eighth of memory | from 0 | Memory kept for the host | no reserve |
+| `step_peak_margin_percent` | 10 | from 0 | Headroom over a step's highest recent peak | none |
+| `step_peak_runs` | 10 | 0-50 | Newest passing runs whose peaks count | peaks unused: a step asks for its jobs' memory, or its cap without a job estimate |
+| `step_backfill_seconds` | 120 | from 0 | Wait before a request blocks later steps | it never blocks one that fits |
+| `step_small_mib` | 1024 | 0-1048576 | Largest request that may still pass it | none may |
+| `step_small_total_mib` | 4096 | 0-1048576 | What the steps that passed hold together | none may |
+| `step_growth_percent` | 25 | 0-100 | Share of the summed expected growth held back | only the next row counts |
+| `step_growth_largest_percent` | 100 | 0-100 | Least held back, as a share of the largest growth of one step | only the row above counts |
+| `step_min_jobs` | 2 | 0-1024 | Fewest jobs of a step whose recipe has no `min_jobs` | one job |
+| `step_sdk_jobs` | 4 | 0-1024 | Most jobs of an SDK preparation | the build's share of the cores |
+| `step_max_parallel` | 8 | 0-1024 | Most steps of one build at a time | no limit |
+| `step_cpu_sample_ms` | Linux 2000, macOS 1000 | 100-60000 | Shortest interval of the average idle-core reading | refused |
+| `step_cpu_burst_ms` | 250 | 10-60000 | Dispatches this close share one idle-core reading | refused |
+| `step_poll_ms` | 1000 | 100-60000 | How often a waiting build looks again | refused |
+| `step_reprobe_heartbeats` | 32 | 0-1024 | macOS: longest wait between probes of a serial pool | no probe |
+| `step_census_seconds` | 60 | 0-86400 | macOS: longest time a running step goes without a complete process count before it is stopped and its build starts again | never stopped for this |
+| `step_census_retries` | 8 | 0-1024 | macOS: incomplete process counts in a row of a running step that are repeated at once | each waits the ordinary interval |
+
+- The running builder checks the configuration file it was started with at each admission
+  check and each heartbeat (30 s). A changed figure applies to waiting steps at once, with
+  no restart or handover. A build with steps running looks each `step_poll_ms`.
+  Running steps keep what they were granted; only `step_census_seconds` and
+  `step_census_retries` apply to them too. A lowered `step_max_parallel` or
+  `step_reprobe_heartbeats` applies to what is already queued or counting down. During a
+  handover each builder reads its own file.
+- A pool made smaller than a waiting step's request ends that step `not-run`, as at start.
+- Only these settings are read again. The rest of the file, and adding or removing the
+  pool, needs a handover.
+- Each changed figure is one log line with the old and the new value.
+- A file that does not load, or a value out of range, changes nothing: the last good
+  figures stay. The log and `builder list` say so until the file is usable.
+- `builder list` and the `figures:` line under a waiting build's `waiting:` line in
+  `build status` show the figures in force and when they last changed.
+- An older `hgl-ai` refuses a file with a setting it does not know. Add a new one only when
+  every `hgl-ai` that reads the file has it.
 
 ## 2a. Proxy builders
 

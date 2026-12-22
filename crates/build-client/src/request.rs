@@ -535,6 +535,7 @@ pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
         head: Some(job.head.clone()),
         base: job.base.clone(),
         base_sha: None,
+        base_tree: None,
         dirty: job.worktree,
         host: b.label.clone(),
         platform: b.platform,

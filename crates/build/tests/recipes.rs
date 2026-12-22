@@ -30,20 +30,20 @@ fn compiler_job_budgets_follow_the_platform() {
         ("fmt", 128, 256, 2),
         ("clippy", 512, 6144, 8),
         ("check-analyser-layers", 512, 3072, 4),
-        ("test", 512, 6144, 8),
+        ("test", 448, 5376, 8),
         ("test-full", 512, 6144, 8),
     ];
     let linux = [
-        ("runtime-plain", 1024, 10240, 36),
+        ("runtime-plain", 1024, 10240, 14),
         ("runtime-plain-test", 128, 1024, 2),
-        ("runtime-sanitize", 1536, 12288, 40),
+        ("runtime-sanitize", 1536, 12288, 14),
         ("runtime-sanitize-test", 256, 1024, 2),
-        ("sdk-plain", 1024, 20480, 36),
-        ("sdk-full", 1024, 20480, 36),
-        ("sdk-sanitize", 1536, 30720, 44),
+        ("sdk-plain", 768, 15360, 18),
+        ("sdk-full", 768, 15360, 20),
+        ("sdk-sanitize", 1024, 20480, 29),
         ("sdk-sanitize-full", 1536, 30720, 44),
         ("build-tool-test", 512, 3072, 4),
-        ("core-cases", 1280, 12288, 16),
+        ("core-cases", 1024, 9216, 11),
         ("core-doc-examples", 1280, 6144, 8),
     ];
     let mac = [
@@ -1588,7 +1588,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             .iter()
             .map(|s| s.name.as_str())
             .collect::<Vec<_>>(),
-        ["compiler"]
+        ["script-tests", "compiler", "core-body-tests"]
     );
     assert!(r.plan(Platform::Windows, None).unwrap().is_empty());
 
@@ -1598,7 +1598,9 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
         [
             "rule-heads",
             "conformance-map",
+            "script-tests",
             "compiler",
+            "core-body-tests",
             "core-bodies",
             "conformance-rejections",
             "core-conformance-rejections",
@@ -1628,13 +1630,13 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "34a5debc69586ae642300130fd155abd20faef88",
+                "211357bce665d80d7b0b0fb4560a7f826412990f",
                 true
             ),
             (
                 "core",
                 "hgl_core",
-                "21892146446e8f4afb234cf0a8dbb897c945d3fa",
+                "9ca7aee956c5f01b2f82aac419956220b2faf2a6",
                 false
             ),
         ]
@@ -1730,8 +1732,20 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
     );
     assert_eq!(
         selected(&r, Platform::Linux, &["scripts/check_core_bodies.py"]),
-        ["compiler", "core-bodies"]
+        ["compiler", "core-body-tests", "core-bodies"]
     );
+    // hgl_core#683: changed Python suites run in the gate, the body checker's
+    // with the pinned compiler.
+    for platform in [Platform::Linux, Platform::Macos] {
+        assert_eq!(
+            selected(&r, platform, &["scripts/test_check_core_bodies.py"]),
+            ["script-tests", "compiler", "core-body-tests"]
+        );
+        assert_eq!(
+            selected(&r, platform, &["scripts/check_case_names.py"]),
+            ["script-tests"]
+        );
+    }
     assert_eq!(
         selected(
             &r,
@@ -1779,7 +1793,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
 
 /// hgl-ai#1940: hgl_core runs the run-output checker and its unit tests on Linux
 /// with the compiler step's environment, gated to Core, native, core_conformance
-/// cases/expectations, the checker scripts and recipes.
+/// cases/expectations, the checker and recipes.
 #[test]
 fn hgl_core_run_output_step_and_selection() {
     use hgl_ai_build::recipe::{Need, ParserKind};
@@ -1823,18 +1837,20 @@ fn hgl_core_run_output_step_and_selection() {
         ),
         ["conformance-map", "compiler", "core-run-output"]
     );
-    for path in [
-        "scripts/check_run_output.py",
-        "scripts/test_check_run_output.py",
-    ] {
+    let checker = "scripts/check_run_output.py";
+    assert_eq!(
+        selected(&r, Platform::Linux, &[checker]),
+        ["compiler", "core-run-output"]
+    );
+    assert!(
+        selected(&r, Platform::Macos, &[checker]).is_empty(),
+        "{checker} does not select macOS compiler"
+    );
+    // The checker's unit tests use a fake compiler (hgl_core#683).
+    for platform in [Platform::Linux, Platform::Macos] {
         assert_eq!(
-            selected(&r, Platform::Linux, &[path]),
-            ["compiler", "core-run-output"],
-            "{path}"
-        );
-        assert!(
-            selected(&r, Platform::Macos, &[path]).is_empty(),
-            "{path} does not select macOS compiler"
+            selected(&r, platform, &["scripts/test_check_run_output.py"]),
+            ["script-tests"]
         );
     }
     assert!(
@@ -1904,7 +1920,10 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
             .map(|s| s.name.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(names(&std, Platform::Linux), ["compiler", "tests-cpp"]);
+    assert_eq!(
+        names(&std, Platform::Linux),
+        ["compiler", "tests-cpp", "native-cpp"]
+    );
     assert!(names(&std, Platform::Macos).is_empty());
     assert!(names(&std, Platform::Windows).is_empty());
 
@@ -1926,10 +1945,33 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
 
     assert!(selected(&std, Platform::Linux, &["README.md"]).is_empty());
     assert!(selected(&std, Platform::Linux, &["spec/modules.md"]).is_empty());
-    // hgl-ai#1742: a path no step and no inert pattern names runs every step.
+    // hgl_std#45: native sources build with the library's HGL tests and run
+    // their own C++ tests, which need only a C++ compiler.
+    let native = step_of(&std, "native-cpp");
+    let run = native.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("find tests/native -name '*_test.cpp' ")
+            && run.contains("g++-15 -std=c++20 ")
+            && run.contains("\"native/${path%_test.cpp}.cpp\" \"$test\"")
+            && run.contains("\n  \"$HGL_AI_BUILD_DIR/native_test\" < /dev/null\n"),
+        "{run}"
+    );
+    assert_eq!(native.needs(), [Need::Tool("g++-15".into())]);
     assert_eq!(
-        selected(&std, Platform::Linux, &["native/std/stream.cpp"]),
-        ["compiler", "tests-cpp"]
+        selected(
+            &std,
+            Platform::Linux,
+            &["native/hgraph/std/line_reader.cpp"]
+        ),
+        ["compiler", "tests-cpp", "native-cpp"]
+    );
+    assert_eq!(
+        selected(
+            &std,
+            Platform::Linux,
+            &["tests/native/hgraph/std/line_reader_test.cpp"]
+        ),
+        ["native-cpp"]
     );
     assert_eq!(
         selected(&std, Platform::Linux, &["tests/stream.hgl"]),
@@ -1939,6 +1981,70 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
         selected(&std, Platform::Linux, &["hgl/std/collection.hgl"]),
         ["compiler", "tests-cpp"]
     );
+}
+
+/// hgl-ai#3077: the step may skip only a tree with no native code at all, so
+/// losing the tests of native sources cannot pass.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hgl_std_native_step_skips_only_a_tree_without_native_code() {
+    use hgl_ai_proto::build::Platform;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl_std.toml")).unwrap();
+    let run = step_of(&recipe, "native-cpp")
+        .run_for(Platform::Linux)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    // A compiler that needs its sources and leaves a passing test program.
+    let compiler = bin.join("g++-15");
+    fs::write(
+        &compiler,
+        r#"#!/bin/sh
+while [ "$1" != -o ]; do
+  case $1 in *.cpp) [ -f "$1" ] || exit 1 ;; esac
+  shift
+done
+printf '#!/bin/sh\necho ran\n' > "$2"
+chmod +x "$2"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    let source = "native/lib/io/reader.cpp";
+    let header = "native/lib/io/reader.hpp";
+    let test = "tests/native/lib/io/reader_test.cpp";
+    let renamed = "tests/native/lib/io/reader_tests.cpp";
+    for (files, passes, ran) in [
+        (&[][..], true, false),
+        (&["native/README.md"], true, false),
+        (&[source], false, false),
+        (&[header], false, false),
+        (&[source, renamed], false, false),
+        (&[test], false, false),
+        (&[source, header, test], true, true),
+    ] {
+        let tree = tempfile::tempdir().unwrap();
+        for file in files {
+            let file = tree.path().join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        let out = Command::new("sh")
+            .args(["-c", run])
+            .current_dir(tree.path())
+            .env("PATH", &path)
+            .env("HGL_AI_BUILD_DIR", tree.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), passes, "{files:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.contains("ran\n"), ran, "{files:?}: {out:?}");
+    }
 }
 
 /// hgl-ai#1289: hgl_core runs the conformance-map regression suite and map check
@@ -1988,7 +2094,6 @@ fn hgl_core_conformance_map_step_and_selection() {
     for path in [
         ".gitmodules",
         "scripts/check_conformance.py",
-        "scripts/test_check_conformance.py",
         "tests/conformance/rule-map.json",
     ] {
         assert_eq!(
@@ -1998,10 +2103,16 @@ fn hgl_core_conformance_map_step_and_selection() {
         );
     }
     assert_eq!(
+        selected(&r, Platform::Linux, &["scripts/test_check_conformance.py"]),
+        ["conformance-map", "script-tests"]
+    );
+    assert_eq!(
         selected(&r, Platform::Linux, &["recipes/hgl_core.toml"]),
         [
             "conformance-map",
+            "script-tests",
             "compiler",
+            "core-body-tests",
             "core-bodies",
             "conformance-rejections",
             "core-conformance-rejections",
@@ -2065,6 +2176,28 @@ fn hgl_core_conformance_execution_selection() {
         ["conformance-map", "compiler"],
         "real-time execution remains opt-in"
     );
+}
+
+/// hgl-ai#2932: a pass may follow the base's tree only where every command the step runs was
+/// read and uses the base's files alone. Audit a step before you add it here.
+#[test]
+fn only_audited_comparisons_follow_the_bases_tree() {
+    let read = |text| Recipe::parse(text).unwrap();
+    let ai = read(include_str!("../../../recipes/hgl-ai.toml"));
+    let compiler = read(include_str!("../../../recipes/hgl-compiler.toml"));
+    let steps = |recipe: &Recipe, opted: bool| -> Vec<String> {
+        recipe
+            .steps
+            .iter()
+            .filter(|s| s.requires_base() && s.compares_base_tree() == opted)
+            .map(|s| s.name.clone())
+            .collect()
+    };
+    assert_eq!(steps(&ai, true), ["test-schedule", "structure"]);
+    // `units/checks change` finds a batch's members by commit ancestry.
+    assert_eq!(steps(&ai, false), ["v3", "v3-hub"]);
+    assert_eq!(steps(&compiler, true), ["check-analyser-layers"]);
+    assert_eq!(steps(&compiler, false), [""; 0]);
 }
 
 #[test]
@@ -2977,7 +3110,9 @@ fn hgl_compiler_and_core_steps_can_overlap() {
     let core_groups = [
         "rule-heads",
         "conformance-map",
+        "script-tests",
         "compiler",
+        "core-body-tests",
         "core-bodies",
         "conformance-rejections",
         "core-conformance-rejections",

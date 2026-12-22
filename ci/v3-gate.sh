@@ -132,6 +132,14 @@ ci() {
   fi
 }
 
+# One command of the units/checks program, run from the repository root: its findings
+# name the rule and the file, and its exit 0 passes.
+checks() {
+  say "units/checks: $1"
+  cargo run --quiet --locked --manifest-path units/checks/Cargo.toml -- "$@" ||
+    fail "units/checks: $1"
+}
+
 contracts=0
 kit=0
 base=
@@ -179,6 +187,9 @@ else
     die "cannot compare HEAD with $base"
   lines_of "$scratch/changed.z" "$scratch/changed"
   if [ ! -s "$scratch/changed" ]; then
+    # The members of a batch may cancel out, and each must still keep the change rule.
+    [ -z "$checked" ] || checks change --base "$base"
+    stop_on_failure
     say "nothing changed against $base"
     exit 0
   fi
@@ -314,14 +325,6 @@ for unit in $gated; do
   verify_recipe "$unit"
 done
 
-# One command of the units/checks program, run from the repository root: its findings
-# name the rule and the file, and its exit 0 passes.
-checks() {
-  say "units/checks: $1"
-  cargo run --quiet --locked --manifest-path units/checks/Cargo.toml -- "$@" ||
-    fail "units/checks: $1"
-}
-
 # Rule 3: a lock file takes third-party packages only at the root lock's versions.
 if [ -n "$checked" ]; then
   # A named target has no base and no change to judge; its units are still checked.
@@ -372,9 +375,13 @@ prepare_runner() {
     link_input ../../units/checks/Cargo.lock "$runner/Cargo.lock" &&
     manifest=$(mktemp "$runner/manifest.XXXXXX") &&
     cat units/checks/Cargo.toml >"$manifest" &&
-    printf '\n[[bin]]\nname = "v3-recipe"\npath = "../../ci/v3-recipe.rs"\n' >>"$manifest" &&
-    mv "$manifest" "$runner/Cargo.toml" ||
+    printf '\n[[bin]]\nname = "v3-recipe"\npath = "../../ci/v3-recipe.rs"\n' >>"$manifest" ||
     die "cannot prepare the recipe runner"
+  if cmp -s "$manifest" "$runner/Cargo.toml"; then
+    rm "$manifest" || die "cannot remove temporary runner manifest"
+  else
+    mv "$manifest" "$runner/Cargo.toml" || die "cannot publish runner manifest"
+  fi
 }
 link_input() {
   [ "$(readlink "$2")" = "$1" ] || ln -sfn "$1" "$2"

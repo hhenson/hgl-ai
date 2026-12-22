@@ -171,6 +171,9 @@ impl Replacement<'_> {
         let Some(tree) = candidates.landing_tree(self.repo, &c.head).await? else {
             return Ok(false);
         };
+        let trees = LandingTrees::local(String::new());
+        let base_tree = candidates.landing_tree(self.repo, main).await;
+        trees.remember_base(main, base_tree.ok().flatten());
         // A release cut passes alone only with the nightly's steps (hgl-ai#2441).
         let cut = candidates
             .cut(self.bus, self.repo, &c.head, self.recipe)
@@ -204,7 +207,7 @@ impl Replacement<'_> {
                 continue;
             }
             // A legacy pass without a tree cannot mask a separate proof.
-            let mut found = tree_verdicts(self.bus, &want, false).await?;
+            let mut found = tree_verdicts(self.bus, &trees, &want, false).await?;
             crate::builds::passes_held(&mut found, &cut);
             if reuse(&found, &tree).is_none() {
                 return Ok(false);

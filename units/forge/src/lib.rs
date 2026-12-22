@@ -19,6 +19,9 @@ pub enum Error {
     Auth(String),
     #[error("rate limited: {0}")]
     RateLimited(String),
+    /// The request failed before transmission.
+    #[error("forge request was not sent")]
+    NotSent,
     #[error("{what}: {msg}")]
     Response { what: String, msg: String },
     #[error("{0} changed during pagination")]

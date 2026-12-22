@@ -1,4 +1,4 @@
-//! A test host takes the task's place, never its source as test input.
+//! Packed runs use tester-owned storage for the lifetime of their task.
 use crate::{
     build::check_build_id,
     cap::Method,
@@ -23,11 +23,14 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) mod cleanup;
+
 #[derive(Deserialize)]
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
-    pub tree: PathBuf,
+    /// Only needed to release claims and locate output from pre-#2869 runs.
+    pub tree: Option<PathBuf>,
     pub contracts: PathBuf,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
@@ -47,11 +50,20 @@ pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 pub fn digest(input: &[u8]) -> u64 {
     u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
 }
+/// The task a run is for, by the issue it names. A pull request's number is no
+/// issue. An artifact, release or nightly run and a rehearsal are for no task,
+/// whatever their build says about its origin.
 pub fn task(r: &Value) -> Option<Value> {
-    r["about"]["issue"]
-        .as_u64()
-        .or_else(|| r["about"]["pr"].as_u64())
-        .map(|issue| json!({"repo":r["repo"],"issue":issue}))
+    let shared = match r["kind"].as_str() {
+        Some("custom") => false,
+        Some("rehearsal") => true,
+        _ => matches!(
+            r["purpose"].as_str(),
+            Some("artifact" | "release" | "nightly")
+        ),
+    };
+    let issue = r["about"]["issue"].as_u64().filter(|_| !shared)?;
+    Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
 pub async fn build(h: &dyn Hub, id: &str) -> Result<Value> {
@@ -185,48 +197,21 @@ impl Lane {
             admission,
         })
     }
-    fn tree_command(
-        &self,
-        cmd: &str,
-        args: &[&str],
-        input: Option<Value>,
-    ) -> Result<(Option<i32>, Value)> {
-        let mut c = Command::new(&self.cfg.tree);
-        c.arg(cmd).args(args).arg("--json");
-        let request = input
-            .map(|v| -> Result<_> {
-                let mut file = tempfile::NamedTempFile::new_in(&self.cfg.root)?;
-                file.write_all(&serde_json::to_vec(&v)?)?;
-                c.arg("--request").arg(file.path());
-                Ok(file)
-            })
-            .transpose()?;
-        let out = c.stdin(Stdio::null()).output()?;
-        drop(request);
-        Ok((
-            out.status.code(),
-            serde_json::from_slice(&out.stdout).context("unreadable tree reply")?,
-        ))
-    }
-    fn place(&self, t: &Value) -> Result<String> {
+    fn task_root(&self, t: &Value) -> Result<PathBuf> {
         let repo = field(t, "repo")?;
         crate::build::check_repo(repo)?;
-        Ok(format!(
-            "{}={repo}={}",
-            self.cfg.host,
-            t["issue"].as_u64().context("missing task")?
-        ))
+        let issue = t["issue"].as_u64().context("missing task")?;
+        // A single component, distinct even on case-insensitive volumes.
+        Ok(self
+            .cfg
+            .root
+            .join(format!("task-{}-{issue}", hex::encode(repo))))
     }
     pub fn take(&self, r: &Value) -> Result<PathBuf> {
         let id = field(r, "id")?;
         check_build_id(id)?;
         let root = if let Some(t) = task(r) {
-            let (exit,v)=self.tree_command("make",&[],Some(json!({"task":t,"user":{"kind":"run","run":id},"create":{"kind":"implement","title":""}})))?;
-            ensure!(
-                exit == Some(0) && v["key"] == self.place(&t)?,
-                "task place unavailable"
-            );
-            PathBuf::from(field(&v, "dir")?).join("runs")
+            self.task_root(&t)?
         } else {
             self.cfg.root.join("logs")
         };
@@ -240,7 +225,7 @@ impl Lane {
         let index = self.cfg.root.join("index");
         fs::create_dir_all(&index)?;
         // A recovering owner must see either a complete directory name or
-        // no index. The claim already exists before this publication.
+        // no index. The run record already identifies the task.
         let mut tmp = tempfile::NamedTempFile::new_in(&index)?;
         serde_json::to_writer(&mut tmp, &dir)?;
         tmp.persist(index.join(id))?;
@@ -288,6 +273,12 @@ impl Lane {
         );
         Ok(Some(s))
     }
+    pub fn has_output(&self, id: &str) -> Result<bool> {
+        Ok(match self.indexed(id)? {
+            Some(dir) => dir.try_exists()?,
+            None => false,
+        })
+    }
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;
         crate::log::saved_redacted(
@@ -299,29 +290,126 @@ impl Lane {
         )
         .map_err(anyhow::Error::msg)
     }
-    pub fn free(&self, t: &Value, id: &str) -> Result<()> {
-        let key = self.place(t)?;
-        let (exit, v) = self.tree_command(
-            "free",
-            &[],
-            Some(json!({"key":key,"user":{"kind":"run","run":id}})),
+    fn legacy_key(&self, t: &Value) -> Result<String> {
+        let repo = field(t, "repo")?;
+        crate::build::check_repo(repo)?;
+        let issue = t["issue"].as_u64().context("missing task")?;
+        Ok(format!("{}={repo}={issue}", self.cfg.host))
+    }
+
+    fn legacy_tree(&self, args: &[&str], request: Option<&Path>) -> Result<(Option<i32>, Value)> {
+        let tree = self.cfg.tree.as_ref().context("legacy run needs tree")?;
+        let invoke = |prefix: &[&str]| {
+            let mut cmd = Command::new(tree);
+            cmd.args(prefix)
+                .args(args)
+                .arg("--json")
+                .stdin(Stdio::null());
+            if let Some(path) = request {
+                cmd.arg("--request").arg(path);
+            }
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            crate::exec::launch::start_child(&mut cmd)?.wait_with_output()
+        };
+        // Legacy wrappers take the verb directly. The standalone v3
+        // program requires the unit name and returns usage before dispatch.
+        let mut out = invoke(&[])?;
+        if out.status.code() == Some(hgl_ai_kit::command::EXIT_USAGE) && out.stdout.is_empty() {
+            out = invoke(&["tree"])?;
+        }
+        let v = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
+        Ok((out.status.code(), v))
+    }
+
+    // An older worker may have died after tree make, before even the
+    // directory index existed. Release only that run's claim.
+    pub fn free_legacy(&self, t: &Value, id: &str) -> Result<()> {
+        let key = self.legacy_key(t)?;
+        let mut request = tempfile::NamedTempFile::new_in(&self.cfg.root)?;
+        serde_json::to_writer(
+            &mut request,
+            &json!({"key":key,"user":{"kind":"run","run":id}}),
         )?;
+        let (exit, v) = self.legacy_tree(&["free"], Some(request.path()))?;
+        // Both the place lock and a conflicting user report in-use.
+        // Only the latter identifies an owner (tree's JSON user and key,
+        // or the human-readable form in the free contract example).
+        let another_owner = exit == Some(1)
+            && v["code"] == "in-use"
+            && v["error"]
+                .as_str()
+                .and_then(|s| s.rsplit_once(" has "))
+                .is_some_and(|(owner, place)| {
+                    // Tree sanitizes the diagnostic, including the key.
+                    // Compare its rendering of this request's key only.
+                    !owner.is_empty()
+                        && (place == key
+                            || place == "the tree"
+                            || place == crate::redact::redact(&key))
+                });
         ensure!(
-            exit == Some(0) || matches!(v["code"].as_str(), Some("gone" | "not-owner")),
+            (exit == Some(0) && v["key"] == key && v["freed"].is_boolean())
+                || another_owner
+                || matches!(v["code"].as_str(), Some("gone" | "not-owner")),
             "could not release task place"
         );
         Ok(())
     }
-    pub fn remove(&self, t: &Value) -> Result<bool> {
-        let (exit, v) = self.tree_command("remove", &[&self.place(t)?], None)?;
-        if exit == Some(1) && v["code"] == "not-on-forge" {
-            return Ok(false);
+
+    fn remove_legacy(&self, t: &Value, legacy: &[String]) -> Result<()> {
+        let key = self.legacy_key(t)?;
+        let (exit, listing) = self.legacy_tree(&["list", "--local"], None)?;
+        ensure!(exit == Some(0), "could not locate legacy run output");
+        let mut rows = listing
+            .as_array()
+            .context("invalid tree listing")?
+            .iter()
+            .filter(|row| row["key"] == key);
+        if let Some(row) = rows.next() {
+            let primary = Path::new(field(row, "path")?);
+            ensure!(
+                rows.next().is_none()
+                    && row["host"] == self.cfg.host
+                    && row["kind"] == "task"
+                    && row["task"] == *t
+                    && primary.is_absolute(),
+                "invalid legacy task tree"
+            );
+            cleanup::legacy(primary, legacy)?;
         }
-        ensure!(
-            exit == Some(0) || v["code"] == "gone",
-            "tree removal refused"
-        );
-        Ok(true)
+        // A missing place normally means another service already removed
+        // it. Refuse to forget evidence still present at an old location.
+        for id in legacy {
+            if let Some(dir) = self.indexed(id)? {
+                ensure!(!dir.try_exists()?, "legacy run output remains");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, t: &Value, ids: &[String], legacy: &[String]) -> Result<()> {
+        // Derive deletion targets from the task and the run records,
+        // never the index. Both layouts can predate index publication.
+        for id in ids.iter().chain(legacy) {
+            check_build_id(id)?;
+        }
+        if !legacy.is_empty() {
+            self.remove_legacy(t, legacy)?;
+        }
+        cleanup::task(&self.task_root(t)?)?;
+        let index = self.cfg.root.join("index");
+        if !index.try_exists()? {
+            return Ok(());
+        }
+        ensure!(index.symlink_metadata()?.is_dir(), "invalid run index");
+        for id in ids {
+            if let Err(e) = fs::remove_file(index.join(id))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
+        Ok(())
     }
 
     pub async fn prepare(
@@ -452,6 +540,7 @@ impl Lane {
             input_root: root,
             inputs,
             sdk: self.cfg.sdk.clone(),
+            states: Default::default(),
         };
         Ok(Prepared {
             exec,
@@ -489,6 +578,63 @@ pub fn prune_logs(root: &Path, keep: usize) {
             continue;
         };
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn only_an_issue_on_task_work_names_a_task() {
+    let of = |kind: &str, purpose: &str, about: Value| {
+        task(&json!({"repo":"demo","kind":kind,"purpose":purpose,"about":about}))
+    };
+    let both = json!({"issue":12,"pr":34});
+    let bound = Some(json!({"repo":"demo","issue":12}));
+    for purpose in ["ready", "gate"] {
+        assert_eq!(of("release", purpose, both.clone()), bound);
+        assert_eq!(of("release", purpose, json!({"pr":12})), None);
+    }
+    for purpose in ["artifact", "release", "nightly"] {
+        assert_eq!(of("release", purpose, both.clone()), None);
+        // A role can ask for its own tests of such a build.
+        assert_eq!(of("custom", purpose, both.clone()), bound);
+    }
+    assert_eq!(of("rehearsal", "custom", both), None);
+}
+
+#[test]
+fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
+    let root = tempfile::tempdir().unwrap();
+    let lane = Lane::with_method(
+        serde_json::from_value(json!({
+            "host":"test-a","root":root.path(),"contracts":"unused"
+        }))
+        .unwrap(),
+        Method::Rlimit,
+    )
+    .unwrap();
+    let run = |id: &str, repo: &str, issue: u64| {
+        json!({
+            "id":id, "repo":repo, "about":{"issue":issue}
+        })
+    };
+    let ids: [String; 2] = [
+        "20261218-172233-9c04ee".into(),
+        "20261218-172234-9c04ee".into(),
+    ];
+    let first = run(&ids[0], "demo", 12);
+    let dir = lane.take(&first).unwrap();
+    let second = lane.take(&run(&ids[1], "demo", 12)).unwrap();
+    let other = lane
+        .take(&run("20261218-172235-9c04ee", "demo", 13))
+        .unwrap();
+    let index = root.path().join("index");
+    fs::remove_file(index.join(&ids[0])).unwrap();
+    fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
+    let task = task(&first).unwrap();
+    for _ in 0..2 {
+        lane.remove(&task, &ids, &[]).unwrap();
+        assert!(!dir.exists() && !second.exists());
+        assert!(other.exists());
+        assert!(index.join(other.file_name().unwrap()).is_file());
     }
 }
 

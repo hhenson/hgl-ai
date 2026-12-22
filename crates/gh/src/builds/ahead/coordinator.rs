@@ -11,6 +11,7 @@ use super::*;
 use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
 use crate::gate::order::Preference;
 use crate::land::check::{Candidate, Candidates, WAITING_TO_JOIN};
+use crate::meter::Spans;
 
 mod manual;
 mod order;
@@ -229,6 +230,8 @@ impl Coordinator {
             Duration::ZERO,
         )
         .await?;
+        // Every few seconds: log only what takes a second or more.
+        let spans = Spans::new("gate builds ahead", Duration::from_secs(1));
         let result = async {
             let (mut old, revision) = load(bus, repo).await?;
             let main = forge.main_head(repo).await?;
@@ -243,10 +246,10 @@ impl Coordinator {
                     "Replacing stale projection. {message}"
                 );
             }
-            let list = self
+            let read = self
                 .candidates
-                .read(forge, s, bus, repo, &main, &preference)
-                .await?;
+                .read(forge, s, bus, repo, &main, &preference);
+            let list = spans.time("candidates", repo, Box::pin(read)).await?;
             let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
             let record = entry
                 .map(|e| serde_json::from_str::<Record>(&e.value))
@@ -305,6 +308,8 @@ impl Coordinator {
                 recorded,
                 queue_revision,
                 interrupted: (drift && record.coordinator).then_some(&record),
+                pins: BTreeMap::new(),
+                spans: &spans,
             };
             let next =
                 Box::pin(request.reconcile(&mut round, main, &mut old, drift, active)).await?;
@@ -331,9 +336,44 @@ struct Round<'a, F> {
     recorded: bool,
     queue_revision: u64,
     interrupted: Option<&'a Record>,
+    /// The pins this look has read for its projections.
+    pins: BTreeMap<Target, String>,
+    spans: &'a Spans,
 }
 
 impl<F: Forge> Round<'_, F> {
+    /// Project `targets` in the checkout the candidates were judged in, which holds main
+    /// and every open head.
+    async fn project(
+        &mut self,
+        request: &Replacement<'_>,
+        main: &str,
+        targets: &[Target],
+    ) -> Result<Report> {
+        let repo = request.repo;
+        let (heads, mut report) = pins(self.forge, repo, targets, &mut self.pins).await?;
+        if heads.is_empty() {
+            return Ok(report);
+        }
+        let patterns = self.s.gate_rules(repo).verdicts_skip_paths;
+        let (dir, walked) = self
+            .candidates
+            .walked(repo)
+            .ok_or_else(|| invalid("no checkout of the queue"))?;
+        let scratch = Scratch {
+            path: dir.path(),
+            bus: request.bus,
+            repo,
+            recipe: request.recipe,
+            patterns: &patterns,
+        };
+        walked
+            .under(request.recipe, &patterns)
+            .walk(&scratch, repo, main, heads, &mut report)
+            .await?;
+        Ok(report)
+    }
+
     async fn confirm_order(&self, bus: &Bus, repo: &str) -> Result<()> {
         if Preference::for_gate(bus, repo, self.s.train_allowed(repo)).await? != self.preference {
             return Err(Error::Locked(format!(
@@ -345,9 +385,12 @@ impl<F: Forge> Round<'_, F> {
 
     /// Holds, receipt changes and loss of sign-off need no head change.
     async fn confirm(&mut self, bus: &Bus, repo: &str, main: &str) -> Result<()> {
-        let fresh = self
+        let read = self
             .candidates
-            .read(self.forge, self.s, bus, repo, main, &self.preference)
+            .read(self.forge, self.s, bus, repo, main, &self.preference);
+        let fresh = self
+            .spans
+            .time("confirmation", repo, Box::pin(read))
             .await?;
         if fresh != self.list
             || self.candidates.stream() != self.stream
@@ -383,6 +426,7 @@ impl Replacement<'_> {
     ) -> Result<Snapshot> {
         let repo = self.repo;
         let forge = round.forge;
+        let spans = round.spans;
         let mut next = Snapshot {
             main,
             order_revision: round.preference.revision,
@@ -451,16 +495,8 @@ impl Replacement<'_> {
                     ..Report::default()
                 }
             } else {
-                project(
-                    forge,
-                    self.bus,
-                    round.s,
-                    repo,
-                    &next.main,
-                    &next.targets,
-                    self.recipe,
-                )
-                .await?
+                let walk = round.project(self, &next.main, &next.targets);
+                spans.time("projection", repo, Box::pin(walk)).await?
             };
             if report.pin_changed {
                 return Err(Error::Locked(report.stopped.unwrap_or_default()));
@@ -503,7 +539,10 @@ impl Replacement<'_> {
             }
             record_bases(&mut next.bases, &report.positions);
             record_bases(&mut next.bases, &next.live_positions);
-            let trees = LandingTrees::for_repo(round.s, repo, forge.git_read_token());
+            let trees = round.candidates.trees(
+                repo,
+                LandingTrees::for_repo(round.s, repo, forge.git_read_token()),
+            );
             // A first or lost snapshot has no main to compare.
             let superseded_main = !old.main.is_empty() && old.main != next.main;
             // A Ready the old projection reused by tree needs its tree even
@@ -699,8 +738,8 @@ impl Replacement<'_> {
                 }
                 round.confirm_order(self.bus, repo).await?;
                 let mut queue = Queue::default();
-                Box::pin(queue.replace(forge, self, &next.targets, &mut report, Some(&refill)))
-                    .await?;
+                let replace = queue.replace(forge, self, &next.targets, &mut report, Some(&refill));
+                spans.time("dispatch", repo, Box::pin(replace)).await?;
                 next.queue_revision = queue.revision.expect("replaced queue");
                 // A free slot can still lose the lease or lack the SDK.
                 // The queue record precedes dispatch, so even after a crash
@@ -770,7 +809,7 @@ impl Replacement<'_> {
         let mut notices = BTreeMap::new();
         for name in &self.names {
             let want = pos.want(self.repo, name, self.recipe);
-            let mut found = tree_verdicts(self.bus, &want, true).await?;
+            let mut found = tree_verdicts(self.bus, &pos.trees(), &want, true).await?;
             // A reduced pass of a release cut is no pass of it (hgl-ai#2441).
             pos.passes_held(&mut found);
             let mut missing = true;

@@ -28,15 +28,57 @@ compiler fingerprint), `tree` and `checks`. The last two are executable
 paths. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `resources`, `rust_default` and `remote` configure the executor.
 
+`[builder.waits]` sets the builder's waits, each a duration such as `30s`
+or `2m`. A running builder reads the table again, so a change needs no
+restart. A bad table is refused as a whole and the last good one stays in
+force, also over a restart. `builder waits [--host HOST]` prints what is
+in force on a builder (`doc.builder.waits.<host>`), the `owner` epoch of
+the start that wrote it, and why its table was refused. A refusal names
+the key and never its value.
+
+| Key | Default | Range | What it is |
+| --- | --- | --- | --- |
+| `reread` | `30s` | 1 s to 1 h | between two reads of this table |
+| `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
+| `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
+
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
 `remote.checks` and `remote.cap` to paths on the executor. The lane checks
 all three commands there before taking ownership. Tree owns the checkout
 and its removal. The proxy stages requested inputs in remote scratch.
+A checkout stays with its build until every remote command that may write
+there is proven gone. The build answers at once, and the builder tries to
+free the checkout again every `waits.kept_retry` and at its next start.
+Not looked for after a normal end: a process that left its command's
+session (#3209).
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional
 `resources.step_pool_gib` caps the pool after the host reserve.
+
+## Grants
+
+Each command runs under cap with the directories it may write and those it
+may only read, named separately. On macOS a step also reads the downloads
+of the dependency fetch.
+
+- A step writes its build directory, its scratch and its Cargo home. It reads
+  its checkout, tree's shared clone, the pinned mirrors, the SDKs, a compiler
+  cache seed, the lane's toolchains and the directories of `checks` and
+  `sccache`. Unlike v2, a step cannot write its checkout.
+- The fetch of main runs in the shared clone and writes only that. It gets no
+  grant of the checkout, but the account's settings for the checkout and its
+  branch apply. A standalone repository is fetched in its checkout.
+- A Git query reads a tree checkout and its clone, and writes neither.
+
+cap grants no home, and Git stops at an account configuration it cannot read.
+Git that the builder runs gets a private copy of the system's and the
+account's configuration, with the includes that hold for the command's
+repository. Only a command that uses the network gets all of it. Any other gets `safe.*`. Keep the forge credential in
+that configuration (`http.<url>.extraHeader`): a credential helper or a key
+file that needs the home does not work. A step gets
+`GIT_CONFIG_GLOBAL=/dev/null` unless its recipe sets another.
 
 ## Placement
 
@@ -144,7 +186,8 @@ the same target kind go under `pack/variants/<index>/`.
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
-checks and tree programs are fixtures. No live JetStream is needed.
+checks and tree programs are fixtures. On Linux two tests build
+`units/cap` from this tree and run under it. No live JetStream is needed.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
 and cleanup. No per-host layout is enabled by these tests.

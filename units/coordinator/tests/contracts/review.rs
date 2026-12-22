@@ -247,6 +247,7 @@ async fn a_push_supersedes_the_step_and_old_evidence_cannot_reopen_it() {
     second.body["family"] = json!("two");
     second.body["model"] = json!("model-b");
     second.body["seat"] = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+    second.body["role"] = json!("designer");
     play(&ctx, &second).await;
     let c = one(&ctx).await.choice.unwrap();
     assert_eq!(c.assessment.tier, 3);
@@ -472,12 +473,13 @@ async fn skipped_comparison_can_complete_a_bound_read_and_replays_keep_the_origi
 #[tokio::test]
 async fn missing_writer_end_and_carried_history_survive_restart_and_task_closure() {
     let (p, _, ctx) = prepared().await;
-    let mut began = event("bridge/evt.bridge.turn.v2.examples/ok/started", 4);
+    let mut began = event("bridge/evt.bridge.turn.v2.examples/ok/started", 5);
     began.body["id"] = json!("20261219T100000Z-carried");
     began.body["start_head"] = json!(HEAD);
     began.body["model"] = json!("model-b");
     began.body["family"] = json!("two");
-    let mut carried = event("bridge/evt.bridge.turn.v2.examples/ok/started", 5);
+    // Deliver the earlier worker start last.
+    let mut carried = event("bridge/evt.bridge.turn.v2.examples/ok/started", 4);
     carried.body["model"] = json!("model-a");
     carried.body["family"] = json!("one");
     carried.body["carried"] = carried.body["start_head"].clone();
@@ -551,3 +553,6 @@ mod reconciliation;
 
 #[path = "review/visits.rs"]
 mod visits;
+
+#[path = "review/routing.rs"]
+mod routing;

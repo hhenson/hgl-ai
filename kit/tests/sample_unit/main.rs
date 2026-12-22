@@ -1,5 +1,7 @@
 //! The sample unit's unit tests and contract tests, on the hub in memory.
 
+#[path = "../../src/testing/data.rs"]
+mod data;
 mod sample;
 
 use std::path::{Path, PathBuf};
@@ -14,15 +16,8 @@ use serde_json::{Value, json};
 
 use sample::Sample;
 
-fn manifest() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn contracts() -> Vec<PathBuf> {
-    vec![
-        contract::common(),
-        manifest().join("tests/fixtures/contracts"),
-    ]
+    data::sample_contracts()
 }
 
 /// A host file in a directory of its own, which goes when the test is done with it.
@@ -142,6 +137,11 @@ async fn reads_its_settings_answers_health_and_publishes_up() {
         (&health["unit"], &health["version"]),
         (&json!("sample"), &up["running_version"])
     );
+    assert!(up["id"].is_string());
+    assert_eq!(
+        (&health["id"], health.get("running_commit")),
+        (&up["id"], up.get("running_commit"))
+    );
     assert_eq!(
         health["checks"][1],
         json!({ "name": "greeting", "level": "ok", "detail": "set" })
@@ -161,6 +161,32 @@ async fn reads_its_settings_answers_health_and_publishes_up() {
             .await
             .is_err()
     );
+}
+
+/// Two processes of one boot, the host's clock set between them: the time of the boot
+/// moves and its id does not. A boot given without an id has none (hgl-ai#2983).
+#[tokio::test]
+async fn its_up_says_which_boot_it_is_whatever_the_clock_says() {
+    struct Idle;
+    impl Unit for Idle {}
+    let mut player = Player::new(&contracts()).unwrap();
+    let id = "7f7c1d5e-2f0b-4a7e-9d0a-3f3f1f0c2b11";
+    for (seconds, id) in [(0, Some(id)), (40, Some(id)), (0, None)] {
+        let boot = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+        let service = Service::new("sample", "v1", player.connect("sample")).boot(boot, None);
+        let service = match id {
+            Some(id) => service.boot_id(id),
+            None => service,
+        };
+        let running = service.start(Idle).await.unwrap();
+        running.stop().await.unwrap();
+        let stored = player.hub.stored();
+        let up = stored.iter().rfind(|s| s.subject == "evt.sample.up");
+        let up = up.unwrap().decode().unwrap();
+        assert_eq!(up.body["boot"], hgl_ai_kit::clock::utc_stamp(boot));
+        assert_eq!(up.body.get("boot_id"), id.map(|id| json!(id)).as_ref());
+        assert!(player.contracts.check("up.v1", &up.to_json()).is_empty());
+    }
 }
 
 #[tokio::test]
@@ -494,7 +520,7 @@ async fn a_bad_override_or_envelope_is_refused_and_kept_nowhere() {
 #[tokio::test]
 async fn contract_tests() {
     let host = host_file(HOST);
-    let unit_toml = manifest().join("tests/sample_unit/unit.toml");
+    let unit_toml = data::kit().join("tests/sample_unit/unit.toml");
     let report = contract::service(&contracts(), &unit_toml, |hub| {
         sample::start(hub, &host, Sample::default())
     })
@@ -667,6 +693,172 @@ async fn a_request_taken_after_its_until_is_refused_and_spent() {
         (&records[0]["outcome"], &records[0]["refusal"]),
         (&json!("refused"), &json!(LATE_REASON))
     );
+}
+
+/// Counts what it is asked, and does it.
+#[derive(Clone, Default)]
+struct Asked(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl Unit for Asked {
+    async fn request(&self, _: &Ctx, _: &Message) -> Reply {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Reply::value(json!("did"))
+    }
+}
+
+/// Two instances of a unit, a request with an hour to go, and the write of its claim.
+struct Raced {
+    player: Player,
+    asked: Asked,
+}
+
+impl Raced {
+    const CLAIM: &str = "create:doc.sample.request-claim.req.sample.work.r1";
+
+    fn new() -> Self {
+        Self {
+            player: Player::new(&contracts()).unwrap(),
+            asked: Asked::default(),
+        }
+    }
+
+    async fn start(&self) -> Running {
+        Service::new("sample", "v1", self.player.connect("sample"))
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
+            .start(self.asked.clone())
+            .await
+            .unwrap()
+    }
+
+    /// Store the request again, under no id that the hub knows a repeat by.
+    fn ask(&self, n: u64) -> hgl_ai_kit::Place {
+        let until = self.player.clock.now() + chrono::Duration::hours(1);
+        let env = json!({ "id": "r1", "kind": "req.sample.work", "v": 1, "sender": "operator",
+            "time": "20261218T000000Z", "until": hgl_ai_kit::clock::utc_stamp(until),
+            "reply": format!("_INBOX.operator.{n}") });
+        let bytes = serde_json::to_vec(&json!({ "env": env, "body": {} })).unwrap();
+        self.player.hub.inject("req.sample.work", bytes)
+    }
+
+    fn late(&self) {
+        self.player.clock.advance(chrono::Duration::hours(2));
+    }
+
+    /// Every reply so far, and how often the unit was asked.
+    fn ended(&self) -> (Vec<Reply>, usize) {
+        let replies = self.player.hub.replies();
+        let replies = replies.iter().map(|(_, m)| reply_of(&m.body)).collect();
+        (replies, self.asked.0.load(Ordering::SeqCst))
+    }
+}
+
+async fn settled(running: &mut Running, place: &hgl_ai_kit::Place) {
+    running.wait(|s| s.settled.contains(place)).await;
+}
+
+/// PC-11: a delivery in time whose claim is held while another refuses the request as
+/// late does not undo the refusal, which the asker may have read.
+#[tokio::test]
+async fn a_refusal_as_late_stops_the_delivery_that_was_in_time() {
+    let r = Raced::new();
+    let mut first = r.start().await;
+    let held = r.player.hub.gate(Raced::CLAIM);
+    let place = r.ask(1);
+    held.reached().await;
+    let mut second = r.start().await;
+    r.late();
+    r.player.hub.redeliver(&place);
+    settled(&mut second, &place).await;
+    let late = Reply::refused(LATE_REASON);
+    assert_eq!(r.ended(), (vec![late.clone()], 0));
+    held.open();
+    settled(&mut first, &place).await;
+    assert_eq!(r.ended(), (vec![late.clone(), late], 0));
+}
+
+/// PC-11: the other order: claimed in time first, the late delivery has the unit asked
+/// again, and refuses nothing.
+#[tokio::test]
+async fn a_claim_in_time_stops_the_refusal_of_a_late_delivery() {
+    let r = Raced::new();
+    let mut first = r.start().await;
+    let in_time = r.player.hub.gate(Raced::CLAIM);
+    let place = r.ask(1);
+    in_time.reached().await;
+    let late = r.player.hub.gate(Raced::CLAIM);
+    let mut second = r.start().await;
+    r.late();
+    r.player.hub.redeliver(&place);
+    late.reached().await;
+    in_time.open();
+    settled(&mut first, &place).await;
+    late.open();
+    settled(&mut second, &place).await;
+    let did = Reply::value(json!("did"));
+    assert_eq!(r.ended(), (vec![did.clone(), did], 2));
+}
+
+/// A request refused as late and asked again is a later record, taken if it is in time;
+/// an earlier record's delivery, held until after the refusal, is not.
+#[tokio::test]
+async fn a_request_refused_as_late_is_taken_when_it_is_asked_again() {
+    let r = Raced::new();
+    let mut first = r.start().await;
+    let held = r.player.hub.gate(Raced::CLAIM);
+    let earlier = r.ask(1);
+    held.reached().await;
+    let refused = r.ask(2);
+    r.late();
+    let mut second = r.start().await;
+    settled(&mut second, &refused).await;
+    held.open();
+    settled(&mut first, &earlier).await;
+    let late = Reply::refused(LATE_REASON);
+    assert_eq!(r.ended(), (vec![late.clone(), late.clone()], 0));
+    // Late once more, then in time.
+    for (n, passes, asked) in [(3, true, 0), (4, false, 1)] {
+        first.stop().await.unwrap();
+        second.stop().await.unwrap();
+        let place = r.ask(n);
+        if passes {
+            r.late();
+        }
+        (first, second) = (r.start().await, r.start().await);
+        tokio::select! {
+            () = settled(&mut first, &place) => {}
+            () = settled(&mut second, &place) => {}
+        }
+        assert_eq!(r.ended().1, asked);
+    }
+    assert_eq!(r.ended().0.last(), Some(&Reply::value(json!("did"))));
+}
+
+/// Asked again under its id with other content, it is refused with why.
+#[tokio::test]
+async fn another_request_under_a_taken_id_is_refused_by_name() {
+    let r = Raced::new();
+    let mut running = r.start().await;
+    settled(&mut running, &r.ask(1)).await;
+    let claim = "doc.sample.request-claim.req.sample.work.r1";
+    let hub = r.player.connect("sample");
+    let doc = hub.doc_get(claim).await.unwrap().unwrap();
+    let mut other = doc.value.clone();
+    other["bound"] = json!("0");
+    let at = hub.doc_update(claim, other, doc.revision).await.unwrap();
+    settled(&mut running, &r.ask(2)).await;
+    // One that the kit cannot read is refused too, and the service goes on.
+    hub.doc_update(claim, json!(1), at).await.unwrap();
+    settled(&mut running, &r.ask(3)).await;
+    let (replies, asked) = r.ended();
+    assert_eq!(asked, 1);
+    assert_eq!(
+        replies[1],
+        Reply::refused("r1 names another req.sample.work")
+    );
+    let why = replies[2].reason.clone().unwrap_or_default();
+    assert!(why.starts_with(&format!("cannot read {claim}")), "{why}");
 }
 
 /// The place of the message `id` that the player gave.

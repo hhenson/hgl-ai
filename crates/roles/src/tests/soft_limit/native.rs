@@ -249,6 +249,7 @@ async fn a_delayed_launch_and_renewal_keep_the_original_cap_deadline() {
     let limits = Limits {
         deadline: hard_at,
         mem_bytes: 256 << 20,
+        cpus: None,
         kill_grace: Duration::from_millis(100),
         max_line: 1024,
         method: Some(CapMethod::Rlimit),

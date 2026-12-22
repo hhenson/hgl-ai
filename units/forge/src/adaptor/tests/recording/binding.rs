@@ -47,6 +47,8 @@ struct Forge {
     activity_unavailable: bool,
     pull_unavailable: bool,
     posts: usize,
+    rejected: Option<crate::Result<Reply>>,
+    after_create: Option<Reply>,
     lose_reply: bool,
     delay_commit: bool,
     in_flight: Option<Value>,
@@ -81,6 +83,8 @@ impl Default for Forge {
             activity_unavailable: false,
             pull_unavailable: false,
             posts: 0,
+            rejected: None,
+            after_create: None,
             lose_reply: false,
             delay_commit: false,
             in_flight: None,
@@ -166,6 +170,10 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             assert_eq!(input["base"], "main");
             assert_eq!(input["title"], "Task #12");
             assert!(!input["body"].as_str().unwrap().contains("#999"));
+            f.posts += 1;
+            if let Some(rejection) = f.rejected.take() {
+                return rejection;
+            }
             let mut made = pull(40, BRANCH);
             for side in ["base", "head"] {
                 made[side]["repo"]["full_name"] = json!(format!("Owner/{name}"));
@@ -174,14 +182,16 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             made["title"] = input["title"].clone();
             made["head"]["sha"] = json!(f.opening);
             f.head = f.opening;
-            f.posts += 1;
             if f.delay_commit {
                 f.in_flight = Some(made);
-                return Err("reply lost before commit".into());
+                return Err(crate::resp("POST", "reply lost before commit"));
             }
             f.pulls.push(made.clone());
             if f.lose_reply {
-                return Err("lost reply".into());
+                return Err(crate::resp("POST", "lost reply"));
+            }
+            if let Some(reply) = f.after_create.take() {
+                return Ok(reply);
             }
             if let Some(field) = f.omit {
                 made.as_object_mut().unwrap().remove(field);

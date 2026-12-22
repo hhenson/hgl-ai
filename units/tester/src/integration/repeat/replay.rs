@@ -122,8 +122,7 @@ async fn serve_drains_then_releases_lock_and_returns_the_runner_error() {
     let (ov, record) = fresh(&p);
     p.give_raw("override.tester.v2", &ov).unwrap();
     let cfg = serde_json::from_value(json!({
-        "host": "test-a", "root": dir.path(), "contracts": e.roots()[0],
-        "tree": Path::new("tests/support/tree").canonicalize().unwrap()
+        "host": "test-a", "root": dir.path(), "contracts": e.roots()[0]
     }))
     .unwrap();
     let lock = dir.path().join("tester.lock");
@@ -146,4 +145,38 @@ async fn serve_drains_then_releases_lock_and_returns_the_runner_error() {
     assert_eq!(run["published"], true, "{run}");
     assert!(FileLock::try_lock(&lock).unwrap().is_some());
     server.abort();
+}
+
+#[tokio::test]
+async fn serve_gives_the_same_host_boot_at_each_start() {
+    use hgl_ai_kit::{clock::utc_stamp, way};
+
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = json!({"host": "test-a", "root": dir.path(), "contracts": e.roots()[0]});
+    let mut ups = p
+        .connect("deploy")
+        .consume("deploy", &["evt.tester.up".into()])
+        .await
+        .unwrap();
+    let host = utc_stamp(way::boot().unwrap());
+    let mut places = Vec::new();
+    for _ in 0..2 {
+        let cfg = serde_json::from_value(cfg.clone()).unwrap();
+        let mut served = tokio::spawn(crate::cli::serve(p.connect("tester"), cfg));
+        let up = tokio::select! {
+            up = ups.next() => up.unwrap().unwrap(),
+            result = &mut served => panic!("serve returned before up: {result:?}"),
+        };
+        // Settled, so that the next start is not judged by this message.
+        up.ack().await.unwrap();
+        let up = up.message.unwrap();
+        assert_eq!(up.body["boot"], host.as_str());
+        assert!(!places.contains(&up.place), "{places:?}");
+        places.push(up.place);
+        served.abort();
+        assert!(served.await.unwrap_err().is_cancelled());
+        p.clock.advance(chrono::Duration::seconds(90));
+    }
 }

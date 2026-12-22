@@ -1,6 +1,7 @@
 //! v2 RoleService::turn at the roles command boundary.
 use super::*;
 use crate::note_send::{ENDPOINT_ENV, Endpoint, Handler, TOKEN_ENV};
+use sha2::{Digest, Sha256};
 use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -19,6 +20,8 @@ pub(super) struct TurnOut {
     pub ending: Option<Value>,
     pub model_ran: bool,
     pub diagnostics: serde_json::Map<String, Value>,
+    /// The command's result, whole. Null where it gave none.
+    pub result: Value,
 }
 
 impl TurnOut {
@@ -28,6 +31,7 @@ impl TurnOut {
             ending: Some(json!({"kind":kind})),
             model_ran: false,
             diagnostics: Default::default(),
+            result: Value::Null,
         }
     }
 }
@@ -48,10 +52,50 @@ pub(super) async fn turn(
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let result = result?;
     let mut out = job.outcome(&handler.bus, &result)?;
-    for message in result["messages"].as_array().context("missing messages")? {
-        if let Err(error) = handler.send(message).await {
+    if let Some(beyond) = handler.beyond(&result).await {
+        // Nothing that it says of its own work is taken, nor sent.
+        let mut failed = TurnOut::failed("crashed");
+        let why = match beyond {
+            prepared::Beyond::Unprepared => {
+                failed.result = json!({});
+                if let Some(paid) = result.get("owed_end") {
+                    failed.result["owed_end"] = paid.clone();
+                }
+                "the turn acted without preparing"
+            }
+            // It gives no result: what the model left in the tree is unknown.
+            prepared::Beyond::Model => {
+                failed.model_ran = true;
+                "the turn ran a model that it had not prepared"
+            }
+        };
+        failed.diagnostics.insert("error".into(), json!(why));
+        return Ok(failed);
+    }
+    // A close may run again: its notes keep their ids, one per place in
+    // its list, so each goes once (roles, close: the layers in order).
+    let closing = job
+        .turn
+        .get("ends_task")
+        .and(job.turn["notes"][0].as_str().or(job.turn["again"].as_str()));
+    let messages = result["messages"].as_array().context("missing messages")?;
+    for (i, message) in messages.iter().enumerate() {
+        let stable = closing.map(|note| {
+            format!(
+                "close-{:x}",
+                Sha256::digest(format!("{note}\0{i}").as_bytes())
+            )
+        });
+        if let Err(error) = handler.send_as(message, stable).await {
             let mut failed = TurnOut::failed("crashed");
             failed.model_ran = out.model_ran;
+            // The round end and the session stand, whatever became of the message.
+            failed.result = std::mem::take(&mut out.result);
+            // A close whose notes did not all go runs again; the task is
+            // not over meanwhile.
+            if closing.is_some() {
+                failed.result["unsent"] = json!(true);
+            }
             if let Some(unknown) = error.downcast_ref::<requests::Unknown>() {
                 failed
                     .diagnostics
@@ -108,6 +152,7 @@ impl Job {
                 .context("missing outcome")?
                 .into(),
             model_ran: result.get("run").is_some(),
+            result: result.clone(),
             ending: result.get("failure").map(|f| f["ending"].clone()),
         };
         ensure!(
@@ -152,12 +197,19 @@ async fn run_command(
     handler: &Handler,
     mut control: mpsc::Receiver<Value>,
 ) -> Result<Value> {
+    // An older roles refuses a flag it does not know, and so cannot run a
+    // bound turn that it would not prepare.
+    let flags: &[&str] = if job.turn["binding"].is_u64() {
+        &["--json", "--prepared-v1"]
+    } else {
+        &["--json"]
+    };
     let file = tempfile::NamedTempFile::new()?;
     serde_json::to_writer(file.as_file(), &job.request)?;
     let mut child = Command::new(program)
         .args(["turn", "--request"])
         .arg(file.path())
-        .arg("--json")
+        .args(flags)
         .env(ENDPOINT_ENV, endpoint.address())
         .env(TOKEN_ENV, endpoint.token())
         .stdin(Stdio::piped())
@@ -191,10 +243,10 @@ async fn run_command(
         "roles turn failed"
     );
     let result = result.context("no result")?;
+    let args = [&["--request", "turn.json"], flags].concat();
     handler.bus.check(
         "cmd.roles.turn.v2",
-        &json!({"args":["--request","turn.json","--json"],
-        "request":job.request,"exit":0,"result":result}),
+        &json!({"args":args,"request":job.request,"exit":0,"result":result}),
     )?;
     Ok(result)
 }
@@ -211,6 +263,7 @@ mod tests {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -227,7 +280,7 @@ mod tests {
             body,
             place: kit::Place::new("notes", 1),
         };
-        let job = Job::new(&cfg, 1, &msg, 1, clock.now());
+        let job = Job::new(&cfg, &Value::Null, 1, &msg, 1, clock.now());
         let mut result = json!({"outcome":"failed","failure":{"turn_id":job.id,
                 "ending":{"kind":"crashed","exit":1},"why":"runtime exited",
                 "progress":"tested","note":{"seq":1,"kind":"assign","from":"controller"}}});

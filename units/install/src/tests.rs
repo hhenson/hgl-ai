@@ -86,7 +86,13 @@ async fn isolated_jetstream() -> Result<()> {
     let (name, js) = plan.keys.admin(hub.url()).await?;
     assert_eq!(name, hub::checked_name(&conf)?);
     hub::provision(&js, &layout, true).await?;
-    assert_eq!(js.query_account().await?.streams, 21);
+    // The streams of the common file, requests and replies, and a bucket for each
+    // unit with an identity. A new contract changes the count, not this test.
+    let buckets = layout.units.iter().filter(|u| u.identity.is_some()).count();
+    assert_eq!(
+        js.query_account().await?.streams,
+        layout.streams.len() + 2 + buckets
+    );
     plan.keys.access(hub.url(), &layout).await?;
     let key = Credential::load(
         "bridge.one",
@@ -753,15 +759,14 @@ async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart(
         .get_consumer::<pull::Config>("req_bridge~two")
         .await
         .map_err(anyhow::Error::from_boxed)?;
+    // The hub acks a publish before the consumer counts it, so a `fetch`, which
+    // never waits, can find nothing. Leave a pull waiting, then publish.
     let pull = || async {
+        let mut batch = consumer.batch().max_messages(1).messages().await?;
         js.publish("_req.bridge.two.ask.health", "health".into())
             .await?
             .await?;
-        consumer
-            .fetch()
-            .max_messages(1)
-            .messages()
-            .await?
+        batch
             .try_next()
             .await
             .map_err(anyhow::Error::from_boxed)?

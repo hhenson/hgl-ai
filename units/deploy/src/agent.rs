@@ -54,6 +54,18 @@ pub struct Journal {
     #[serde(default)]
     refusals: BTreeMap<String, Outcome>,
     pub dirty: BTreeSet<String>,
+    // The newest retired order that has a sequence. Each older one is spent.
+    #[serde(default)]
+    floor: u64,
+    // Short digests of the retired orders without a sequence.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    spent: BTreeSet<String>,
+}
+
+fn short(id: &str) -> String {
+    let mut s = crate::digest(id);
+    s.truncate(32);
+    s
 }
 
 impl Journal {
@@ -63,6 +75,53 @@ impl Journal {
 
     pub fn active(&self) -> impl Iterator<Item = &str> {
         self.change.iter().map(|c| c.id.as_str())
+    }
+
+    /// The newest order sequence that this journal has taken.
+    pub fn newest(&self) -> u64 {
+        self.results
+            .keys()
+            .filter_map(|id| crate::prune::sequence(id))
+            .max()
+            .unwrap_or_default()
+            .max(self.floor)
+    }
+
+    /// Finished orders. Those without a sequence sort first, whatever their age.
+    pub fn finished(&self) -> impl Iterator<Item = (Option<u64>, &str, &Outcome)> {
+        self.results
+            .iter()
+            .filter(|(id, _)| self.active().all(|active| active != *id))
+            .map(|(id, outcome)| (crate::prune::sequence(id), id.as_str(), outcome))
+    }
+
+    /// Replace a finished outcome with a record that refuses its order.
+    /// Retire the oldest first: `floor` also refuses each order before it.
+    pub fn retire(&mut self, id: &str) {
+        self.dirty.remove(id);
+        if self.results.remove(id).is_some_and(|o| o.signer.is_some()) {
+            match crate::prune::sequence(id) {
+                Some(n) => self.floor = self.floor.max(n),
+                None => {
+                    self.spent.insert(short(id));
+                }
+            }
+        }
+    }
+
+    pub fn forget_refusals(&mut self) {
+        for id in std::mem::take(&mut self.refusals).into_keys() {
+            if !self.results.contains_key(&id) {
+                self.dirty.remove(&id);
+            }
+        }
+    }
+
+    /// This order was taken before, whether or not its outcome is kept.
+    pub fn taken(&self, id: &str) -> bool {
+        self.results.get(id).is_some_and(|o| o.signer.is_some())
+            || crate::prune::sequence(id).is_some_and(|n| n <= self.floor)
+            || self.spent.contains(&short(id))
     }
 
     fn set(&mut self, id: &str, state: &str) {
@@ -125,6 +184,9 @@ impl Journal {
         {
             outcome.repeated = true;
             self.dirty.insert(id.clone());
+            return None;
+        }
+        if self.taken(id) {
             return None;
         }
         self.results.insert(

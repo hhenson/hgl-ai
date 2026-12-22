@@ -1,8 +1,8 @@
 pub mod packed;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::cap::{CapSpec, Method};
@@ -51,6 +51,20 @@ impl Method {
     }
 }
 
+/// Read while a child is between its fork and its exec.
+static STARTING: RwLock<()> = RwLock::new(());
+
+/// Start a child of the service. From its fork to its exec a child holds every
+/// file the service has open. A program that the service is writing at that
+/// moment stays open for writing, and running it fails with "text file busy".
+/// `spawn` returns after the exec, so waiting here for the starts in flight
+/// means that no program written before this start is still held.
+pub(crate) fn start_child(cmd: &mut Command) -> io::Result<Child> {
+    drop(STARTING.write().unwrap_or_else(PoisonError::into_inner));
+    let _starting = STARTING.read().unwrap_or_else(PoisonError::into_inner);
+    cmd.spawn()
+}
+
 /// How long a recorded command's leftovers have between TERM and KILL.
 const GRACE: Duration = Duration::from_secs(5);
 
@@ -62,6 +76,9 @@ pub(crate) const PIPED_LOG_BYTES: u64 = 64 << 20;
 pub struct Launcher {
     #[cfg(all(test, feature = "integration"))]
     pub(crate) before_result: Option<ResultProbe>,
+    /// Directories outside the workspace where a test's script marks its attempts.
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) marks: Vec<PathBuf>,
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
 }
@@ -176,6 +193,8 @@ impl Launcher {
         Launcher {
             #[cfg(all(test, feature = "integration"))]
             before_result: None,
+            #[cfg(all(test, feature = "integration"))]
+            marks: Vec::new(),
             fenced: Default::default(),
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
@@ -218,6 +237,9 @@ impl Launcher {
         } else {
             None
         };
+        let writable = roots.iter().map(|p| p.to_path_buf());
+        #[cfg(all(test, feature = "integration"))]
+        let writable = writable.chain(self.marks.iter().cloned());
         Ok(Launch {
             #[cfg(all(test, feature = "integration"))]
             before_result: self.before_result.clone(),
@@ -229,7 +251,7 @@ impl Launcher {
             packed: false,
             fenced: self.fenced.clone(),
             recorded,
-            roots: roots.iter().map(|p| p.to_path_buf()).collect(),
+            roots: writable.collect(),
             diagnostics: None,
             registration: None,
             profile: match what {
@@ -516,7 +538,7 @@ impl Launch {
                 r.stopped = true;
                 return Ok(());
             }
-            let mut child = gated.spawn()?;
+            let mut child = start_child(&mut gated)?;
             drop(gated);
             let Some(leader) = self.permit_gate(&mut child, cancel)? else {
                 r.stopped = true;
@@ -1041,12 +1063,13 @@ mod tests {
             IFS= read -r publish || exit 1
             echo '{"cap":"result","status":0,"command_status":0,"memory_limit":false,"time_limit":false,"stopped":false}' >&2
         "#]);
-        let mut child = gate(&cmd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(proof)
-            .spawn()
-            .unwrap();
+        let mut child = start_child(
+            gate(&cmd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(proof),
+        )
+        .unwrap();
         let leader = launch.permit_gate(&mut child, &cancel).unwrap().unwrap();
         let mut input = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
@@ -1118,11 +1141,7 @@ mod tests {
         proof.lock().unwrap();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo 'cap: setup refused' >&2; exit 1"]);
-        let mut child = gate(&cmd)
-            .stdin(Stdio::piped())
-            .stderr(proof)
-            .spawn()
-            .unwrap();
+        let mut child = start_child(gate(&cmd).stdin(Stdio::piped()).stderr(proof)).unwrap();
         launch
             .permit_gate(&mut child, &Cancel::default())
             .unwrap()
@@ -1147,11 +1166,12 @@ mod tests {
         let (mut held, _) = launch.recorded.take().unwrap();
         let proof = std::fs::File::create_new(held.evidence()).unwrap();
         proof.lock().unwrap();
-        let mut child = gate(&Command::new("/bin/false"))
-            .stdin(Stdio::piped())
-            .stderr(proof)
-            .spawn()
-            .unwrap();
+        let mut child = start_child(
+            gate(&Command::new("/bin/false"))
+                .stdin(Stdio::piped())
+                .stderr(proof),
+        )
+        .unwrap();
         held.set_container(Container::Gate).unwrap();
         drop(held);
         drop(child.stdin.take());
@@ -1224,12 +1244,13 @@ mod tests {
             ]);
         // Verify that cap still forwards TERM while supervising a live child
         // when the production gate supplied SIG_IGN on entry.
-        let mut child = gate(&command)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(proof)
-            .spawn()
-            .unwrap();
+        let mut child = start_child(
+            gate(&command)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(proof),
+        )
+        .unwrap();
         let leader = launch
             .permit_gate(&mut child, &Cancel::default())
             .unwrap()
@@ -1570,7 +1591,7 @@ mod tests {
                 }
             });
         }
-        let mut child = command.spawn().unwrap();
+        let mut child = start_child(&mut command).unwrap();
         let held = &mut launch.recorded.as_mut().unwrap().0;
         held.set_container(Container::Session {
             sid: Some(child.id()),

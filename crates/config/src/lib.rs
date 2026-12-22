@@ -11,7 +11,9 @@ pub mod account_paths;
 pub use account_paths::AccountPaths;
 pub mod artifact;
 pub mod builder;
+pub mod cap;
 pub mod console;
+pub mod figures;
 pub mod fleet;
 pub mod forge;
 pub mod forge_install;
@@ -171,6 +173,8 @@ pub struct Config {
     pub paths: Paths,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "cap::Cap::is_default")]
+    pub cap: cap::Cap,
     #[serde(default, skip_serializing_if = "Power::is_default")]
     pub power: Power,
     #[serde(default, deserialize_with = "deserialize_github")]
@@ -521,6 +525,10 @@ pub struct Limits {
     /// the idle reclaim pass selects it.
     #[serde(default = "default_target_budget_gb")]
     pub target_budget_gb: u64,
+    /// Cores' time one agent turn's command tree may use, builds included (Linux,
+    /// hgl-ai#3051); no limit when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_cpus: Option<u32>,
 }
 
 pub fn default_failover_cooldown() -> String {
@@ -557,6 +565,7 @@ impl Default for Limits {
             disk_alert_every: default_disk_alert_every(),
             reclaim: Reclaim::default(),
             target_budget_gb: default_target_budget_gb(),
+            turn_cpus: None,
         }
     }
 }
@@ -1355,6 +1364,7 @@ impl Config {
             egress: Default::default(),
             paths: Paths::default(),
             limits: Limits::default(),
+            cap: cap::Cap::default(),
             power: Power::default(),
             github: Github::default(),
             forge: None,
@@ -1838,6 +1848,12 @@ impl Config {
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate, &self.github.spec_repos)
             .map_err(ConfigError::Invalid)?;
+        if self.limits.turn_cpus == Some(0) {
+            return Err(ConfigError::Invalid(
+                "limits.turn_cpus must be at least 1; leave it out for no limit".into(),
+            ));
+        }
+        self.cap.validate().map_err(ConfigError::Invalid)?;
         // The reclaim pass runs dry first (hgl-ai#538): `on` is a later change.
         if self.limits.reclaim == Reclaim::On {
             return Err(ConfigError::Invalid(
@@ -2934,6 +2950,24 @@ model = "gpt-6.2-sol"
             let e = c.validate().unwrap_err().to_string();
             assert!(e.contains(bad), "{bad}: {e}");
         }
+    }
+
+    /// hgl-ai#3051: absent, the reserve is the cap's to choose from the host's memory.
+    /// hgl-ai#3051: absent, a turn has no CPU limit; a limit of nothing is refused.
+    #[test]
+    fn the_turn_cpu_limit_is_optional_and_not_zero() {
+        let c = Config::new("h");
+        assert_eq!(c.limits.turn_cpus, None);
+        let text = toml::to_string(&c).unwrap();
+        assert!(!text.contains("turn_cpus"));
+        let set = |n| {
+            let text = text.replace("[limits]\n", &format!("[limits]\nturn_cpus = {n}\n"));
+            toml::from_str::<Config>(&text).unwrap()
+        };
+        set(4).validate().unwrap();
+        assert_eq!(set(4).limits.turn_cpus, Some(4));
+        let e = set(0).validate().unwrap_err().to_string();
+        assert!(e.contains("limits.turn_cpus must be at least 1"), "{e}");
     }
 
     /// hgl-ai#538: the reclaim pass is a dry run by default, and `on` is not accepted yet.

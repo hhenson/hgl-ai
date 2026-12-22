@@ -515,6 +515,9 @@ pub struct Summary {
     /// The commit `base` resolved to when the checkout merged `head` onto it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_sha: Option<String>,
+    /// Root tree of `base_sha`: what a step that compares against the base read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_tree: Option<String>,
     /// The tree had uncommitted changes (a local run).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dirty: bool,
@@ -605,7 +608,8 @@ pub struct Summary {
 pub enum AdmissionBlock {
     /// What the running steps are charged leaves too little of the pool.
     MemoryPool,
-    /// MemAvailable, less the host reserve and the running steps' expected growth.
+    /// MemAvailable, less the host reserve and the share of the running steps'
+    /// expected growth held back (`step_growth_percent`).
     MemAvailable,
     /// An earlier request goes first: it fits, or it has waited past the backfill bound.
     Backfill,
@@ -640,8 +644,8 @@ pub struct AdmissionWait {
     pub ahead_bytes: Option<u64>,
     /// The pool's configured size.
     pub pool_bytes: u64,
-    /// What the running steps are charged: each its residency plus the growth still
-    /// expected of it, or its whole grant without an RSS reading.
+    /// What the running steps are charged: their residency plus the held share of the
+    /// growth still expected, or the whole grant of a step without an RSS reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charged_bytes: Option<u64>,
     /// What the running steps with an RSS reading hold.
@@ -650,11 +654,14 @@ pub struct AdmissionWait {
     /// Running steps without an RSS reading, charged their whole grant.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unread_steps: u32,
-    /// MemAvailable less the host reserve and the expected growth.
+    /// MemAvailable less the host reserve and the share of expected growth held back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_cores: Option<u32>,
+    /// The admission figures in force and when they last changed (hgl-ai#3066).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figures: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -2005,7 +2012,7 @@ impl VerdictWord {
 }
 
 /// A verdict value: `<head> <main> <word> [<build id> <builder> r<recipe-or-dash>[@<delivery>] [until=<UTC>|tree=<id>]
-/// [<reason>]]`. `main` is the commit the head was merged onto, `-` where the build stopped
+/// [scope=full] [scope=release] [base-tree=<id>] [<reason>]]`. `main` is the commit the head was merged onto, `-` where the build stopped
 /// before it knew one. The recipe revision is `-` if unknown. The optional delivery is the
 /// JetStream sequence of the build request. On a `running` verdict, `until` gives the
 /// deadline after which the gate presumes the builder is gone. Only `pass` and `fail` for
@@ -2029,6 +2036,9 @@ pub struct VerdictValue {
     /// `scope=release` on a judged verdict: the builder ran the recipe's `[release]` steps
     /// for this platform and every one passed (hgl-ai#2441). Only the builder writes it.
     pub release: bool,
+    /// Root tree of `main` on a judged verdict, when recorded (hgl-ai#2932). It follows the
+    /// scopes, so a reader that predates it still reads them and takes it for the reason.
+    pub base_tree: Option<String>,
     pub reason: Option<String>,
 }
 
@@ -2108,6 +2118,10 @@ impl VerdictValue {
             },
             full: false,
             release: false,
+            base_tree: match word {
+                VerdictWord::Pass | VerdictWord::Fail => s.base_tree.clone(),
+                _ => None,
+            },
             reason,
         })
     }
@@ -2137,6 +2151,12 @@ impl VerdictValue {
             }
             if self.judged() && self.release {
                 v.push_str(" scope=release");
+            }
+            if self.judged()
+                && let Some(tree) = &self.base_tree
+                && super::check_head(tree).is_ok()
+            {
+                v.push_str(&format!(" base-tree={tree}"));
             }
             if let Some(r) = self.reason.as_deref().and_then(bounded_verdict_reason) {
                 v.push_str(&format!(" {r}"));
@@ -2199,6 +2219,15 @@ impl VerdictValue {
             release = true;
             rest = more;
         }
+        let mut base_tree = None;
+        if matches!(word, VerdictWord::Pass | VerdictWord::Fail)
+            && let Some((tok, more)) = split_word(rest)
+            && let Some(id) = tok.strip_prefix("base-tree=")
+            && super::check_head(id).is_ok()
+        {
+            base_tree = Some(id.to_owned());
+            rest = more;
+        }
         let reason = Some(rest.trim().to_string()).filter(|r| !r.is_empty());
         Some(VerdictValue {
             head,
@@ -2212,6 +2241,7 @@ impl VerdictValue {
             tree,
             full,
             release,
+            base_tree,
             reason,
         })
     }
@@ -2225,6 +2255,7 @@ impl VerdictValue {
         self.tree = None;
         self.full = false;
         self.release = false;
+        self.base_tree = None;
         self.until = None;
         self.reason = None;
     }
@@ -2757,6 +2788,7 @@ mod tests {
             tree: None,
             full: false,
             release: false,
+            base_tree: None,
             reason: Some("head does not\nmerge onto main".into()),
         };
         let text = v.render();
@@ -2833,6 +2865,36 @@ mod tests {
         }
     }
 
+    /// hgl-ai#2932: a judged verdict names its base's tree after the scopes. A malformed one
+    /// is no evidence, and a displaced or unjudged value carries none.
+    #[test]
+    fn judged_verdict_round_trips_the_base_tree_after_the_scopes() {
+        let (h, m) = ("1".repeat(40), "2".repeat(40));
+        let (tree, base) = ("3".repeat(40), "4".repeat(40));
+        for scope in [
+            "",
+            " scope=full",
+            " scope=release",
+            " scope=full scope=release",
+        ] {
+            for word in ["pass", "fail"] {
+                let text = format!(
+                    "{h} {m} {word} b1 lab1 r4@9 tree={tree}{scope} base-tree={base} a reason"
+                );
+                let mut v = VerdictValue::parse(&text).unwrap();
+                assert_eq!(v.base_tree.as_ref(), Some(&base));
+                assert_eq!(v.reason.as_deref(), Some("a reason"));
+                assert_eq!(v.render(), text);
+                v.demote();
+                assert!(v.base_tree.is_none());
+            }
+        }
+        let short = format!("{h} {m} pass b1 lab1 r4 tree={tree} base-tree=short");
+        assert!(VerdictValue::parse(&short).unwrap().base_tree.is_none());
+        let running = format!("{h} {m} running b1 lab1 r4 base-tree={base}");
+        assert!(VerdictValue::parse(&running).unwrap().base_tree.is_none());
+    }
+
     /// hgl-ai#1073: a full verdict sits in a key of its own and says `scope=full`; a
     /// path-chosen one never parses as full.
     #[test]
@@ -2895,6 +2957,7 @@ mod tests {
             head: None,
             base: None,
             base_sha: None,
+            base_tree: None,
             dirty: false,
             host: "lab1".into(),
             platform: Platform::Linux,
@@ -3022,6 +3085,7 @@ mod tests {
             head: None,
             base: None,
             base_sha: None,
+            base_tree: None,
             dirty: false,
             host: "lab1".into(),
             platform: Platform::Linux,

@@ -1,0 +1,295 @@
+//! `[deploy.limits]` of the host file: the figures that keep both documents
+//! small, and those of the health check after a hand-over. The file is read again at each use, so a change needs no restart.
+//! The document that the figures act on holds those in force. They are shown
+//! there, and outlive a restart with a file that is refused.
+use super::*;
+use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+use hgl_ai_kit::settings::{ConfigError, load_from};
+use serde::de::IgnoredAny;
+use std::path::Path;
+
+// The longest entry of each kind: an ID has at most 160 characters.
+const REQUEST_BYTES: f64 = 192.0;
+const SIGNED_BYTES: f64 = 164.0;
+const ROLL_BYTES: f64 = 1024.0;
+
+/// Shares are of the largest document that the hub takes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct Limits {
+    /// Health warns about a document above this share.
+    pub warn: f64,
+    /// Prune the set before the next tick above this share.
+    pub pressure: f64,
+    /// Retire finished orders from a host report above this share, down to
+    /// `rest`. Health warns only if that did not make enough room.
+    pub retire: f64,
+    pub rest: f64,
+    /// Attempts kept beyond those in use: builds at each version and
+    /// platform, passing ones apart, and displaced runs of each build.
+    pub attempts: usize,
+    /// Rolls that can wait, and the places more that an override has.
+    pub asks: usize,
+    pub overrides: usize,
+    /// Unsigned requests remembered by ID. An older request is refused.
+    pub requests: usize,
+    /// Signed orders from elsewhere. Their IDs have no order, so none is dropped.
+    pub signed: usize,
+    /// Finished restarts kept for each host.
+    pub restarts: usize,
+    /// Between two questions to a process that has started, until the one to
+    /// verify answers.
+    pub health_every_seconds: u64,
+    /// The least time to ask a version already put back, for an agent that
+    /// was away. A roll never gets more than its deadline.
+    pub health_restored_seconds: u64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            warn: 0.5,
+            pressure: 0.75,
+            retire: 0.375,
+            rest: 0.25,
+            attempts: 8,
+            asks: 64,
+            overrides: 64,
+            requests: 512,
+            signed: 1024,
+            restarts: 16,
+            health_every_seconds: 2,
+            health_restored_seconds: 30,
+        }
+    }
+}
+impl std::fmt::Display for Limits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let all = json!(self);
+        let all = all.as_object().into_iter().flatten();
+        let all: Vec<_> = all.map(|(key, value)| format!("{key} {value}")).collect();
+        f.write_str(&all.join(", "))
+    }
+}
+impl Limits {
+    pub fn bytes(share: f64) -> usize {
+        (share * MAX_DOC_BYTES as f64) as usize
+    }
+
+    fn check(&self) -> Result<()> {
+        let most = round::ADMIT_LIMIT as f64 / MAX_DOC_BYTES as f64;
+        ensure!(
+            0.0 < self.rest
+                && self.rest < self.retire
+                && self.retire < self.warn
+                && self.warn < self.pressure
+                && self.pressure <= most,
+            "expected 0 < rest {} < retire {} < warn {} < pressure {} <= {most:.3}",
+            self.rest,
+            self.retire,
+            self.warn,
+            self.pressure
+        );
+        for (key, n) in [
+            ("attempts", self.attempts),
+            ("asks", self.asks),
+            ("overrides", self.overrides),
+            ("requests", self.requests),
+            ("signed", self.signed),
+            ("restarts", self.restarts),
+        ] {
+            ensure!(n > 0, "{key} must be at least 1");
+        }
+        let (every, restored) = (self.health_every_seconds, self.health_restored_seconds);
+        let most = round::VERIFY.as_secs();
+        ensure!(
+            0 < every && every <= restored && restored <= most,
+            "expected 0 < health_every_seconds {every} <= health_restored_seconds {restored} <= {most}"
+        );
+        // No prune shortens these, so they must fit when they are full.
+        let full = self.requests as f64 * REQUEST_BYTES
+            + self.signed as f64 * SIGNED_BYTES
+            + (self.asks as f64 + self.overrides as f64) * ROLL_BYTES;
+        ensure!(
+            full <= self.warn * MAX_DOC_BYTES as f64,
+            "requests, signed, asks and overrides can fill {full} bytes, more than warn {}",
+            self.warn
+        );
+        Ok(())
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        // `host` is in every host file, so a file cut short does not count
+        // as one that asks for the defaults.
+        #[derive(Deserialize)]
+        struct Table {
+            #[serde(rename = "host")]
+            _host: IgnoredAny,
+            #[serde(default)]
+            limits: toml::Table,
+        }
+        // The refusal is shown to the fleet. Leave out the path and the
+        // line of the file that a parser quotes.
+        let table: Table = load_from(path, "deploy").map_err(|e| match e {
+            ConfigError::Read { source, .. } => anyhow::anyhow!("cannot read: {}", source.kind()),
+            ConfigError::Parse { source, .. } | ConfigError::Table { source, .. } => {
+                anyhow::anyhow!("cannot parse: {}", source.message())
+            }
+            _ => anyhow::anyhow!("[deploy] is not a table"),
+        })?;
+        let mut all = json!(Self::default());
+        let mut limits = Self::default();
+        for (key, value) in table.limits {
+            let slot = all
+                .get_mut(&key)
+                .with_context(|| format!("unknown limit {key}"))?;
+            *slot = json!(value);
+            limits = serde_json::from_value(all.clone())
+                .ok()
+                .with_context(|| format!("wrong type of value for {key}"))?;
+        }
+        limits.check()?;
+        Ok(limits)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct InForce {
+    #[serde(flatten)]
+    pub values: Limits,
+    /// Why the file's present figures are not the ones in force.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+impl std::ops::Deref for InForce {
+    type Target = Limits;
+    fn deref(&self) -> &Limits {
+        &self.values
+    }
+}
+impl InForce {
+    /// Take the file's figures, or keep the last good ones. True means that
+    /// the document no longer shows what is in force.
+    #[must_use]
+    pub(crate) fn refresh(&mut self, file: Option<&Path>) -> bool {
+        let before = self.clone();
+        match file.map_or_else(|| Ok(Limits::default()), Limits::read) {
+            Ok(values) => {
+                if values != self.values {
+                    tracing::info!(%values, "new limits are in force");
+                }
+                *self = Self {
+                    values,
+                    refused: None,
+                };
+            }
+            Err(e) => {
+                // Another version can have saved figures that do not hold here.
+                if self.values.check().is_err() {
+                    self.values = Limits::default();
+                }
+                let why: String = e.to_string().chars().take(200).collect();
+                if self.refused.as_ref() != Some(&why) {
+                    tracing::warn!(%why, values = %self.values, "kept the last good limits");
+                }
+                self.refused = Some(why);
+            }
+        }
+        *self != before
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(limits: &str) -> Result<Limits> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        std::fs::write(&path, format!("[deploy]\nhost = 'demo'\n{limits}")).unwrap();
+        Limits::read(&path)
+    }
+
+    #[test]
+    fn a_file_changes_only_the_limits_that_it_names() {
+        assert_eq!(read("").unwrap(), Limits::default());
+        let limits = read("[deploy.limits]\nasks = 3\nwarn = 0.6\n").unwrap();
+        let expected = Limits {
+            asks: 3,
+            warn: 0.6,
+            ..Default::default()
+        };
+        assert_eq!(limits, expected);
+        assert!(limits.to_string().contains("asks 3, "), "{limits}");
+    }
+
+    #[test]
+    fn limits_that_do_not_hold_together_are_refused() {
+        for (limits, why) in [
+            ("rest = 0.0", "0 < rest 0 "),
+            ("rest = 0.4", "rest 0.4 < retire 0.375"),
+            ("retire = 0.5", "retire 0.5 < warn 0.5"),
+            ("warn = 0.8", "warn 0.8 < pressure 0.75"),
+            ("pressure = 0.95", "pressure 0.95 <= 0.926"),
+            ("pressure = nan", "pressure"),
+            ("warn = 'half'", "wrong type of value for warn"),
+            ("attempts = 0", "attempts must be at least 1"),
+            ("overrides = 0", "overrides must be at least 1"),
+            ("restarts = -1", "wrong type of value for restarts"),
+            ("signed = 100000", "more than warn 0.5"),
+            ("asks = 9000000000000000000", "more than warn 0.5"),
+            ("ask = 3", "unknown limit ask"),
+            ("health_every_seconds = 0", "0 < health_every_seconds 0"),
+            (
+                "health_every_seconds = 31",
+                "health_every_seconds 31 <= health_restored_seconds 30",
+            ),
+            (
+                "health_restored_seconds = 301",
+                "health_restored_seconds 301 <= 300",
+            ),
+        ] {
+            let error = read(&format!("[deploy.limits]\n{limits}\n")).unwrap_err();
+            assert!(error.to_string().contains(why), "{limits}: {error}");
+        }
+        // Each threshold is out of place alone, and in place together.
+        read("[deploy.limits]\nrest = 0.4\nretire = 0.5\nwarn = 0.6\npressure = 0.9\n").unwrap();
+    }
+
+    #[test]
+    fn a_refused_file_keeps_the_last_good_limits_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        let write = |text: &str| std::fs::write(&path, text).unwrap();
+        let mut limits = InForce::default();
+        write("[deploy]\nhost = 'demo'\nlimits = { asks = 3 }\n");
+        assert!(limits.refresh(Some(&path)) && !limits.refresh(Some(&path)));
+        assert_eq!((limits.asks, &limits.refused), (3, &None));
+        for (text, why) in [
+            ("", "missing field `host`"),
+            (
+                "[deploy]\nhost = 'demo'\ncredential = 'secret",
+                "cannot parse",
+            ),
+            ("[deploy]\nhost = 'demo'\nlimits = { asks = 0 }\n", "asks"),
+        ] {
+            write(text);
+            // As after a restart: only the document is left.
+            limits = serde_json::from_value(json!(limits)).unwrap();
+            assert!(limits.refresh(Some(&path)) && !limits.refresh(Some(&path)));
+            assert_eq!(limits.asks, 3);
+            let refused = limits.refused.as_ref().unwrap();
+            assert!(refused.contains(why), "{refused}");
+            assert!(!refused.contains("secret") && !refused.contains("host.toml"));
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(limits.refresh(Some(&path)));
+        assert!(limits.refused.as_ref().unwrap().contains("cannot read"));
+        limits.values.asks = 0;
+        assert!(limits.refresh(Some(&path)));
+        assert_eq!(limits.values, Limits::default());
+        write("[deploy]\nhost = 'demo'\n");
+        assert!(limits.refresh(Some(&path)));
+        assert_eq!(limits, InForce::default());
+    }
+}

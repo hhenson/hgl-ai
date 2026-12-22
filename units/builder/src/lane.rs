@@ -55,6 +55,9 @@ pub struct Settings {
     pub remote: Option<Remote>,
     #[serde(default)]
     pub resources: crate::config::Builder,
+    // Its own reader refuses a bad `waits` table without the rest.
+    #[serde(skip)]
+    pub waits: crate::waits::Live,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +108,8 @@ pub struct Lane {
     connection: std::sync::Mutex<Option<Connection>>,
     pub arch: String,
     workspaces: std::sync::Mutex<BTreeMap<String, Workspace>>,
+    /// One for each checkout that was given back: see [`Lane::free_at`].
+    releases: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
     admission: Option<Arc<driver::admission::Host>>,
 }
 
@@ -280,7 +285,9 @@ impl Lane {
                 cfg.sdk.clone(),
                 conn.clone(),
             )
-            .with_cap(remote.cap.as_deref().context("missing remote cap")?);
+            .with_cap(remote.cap.as_deref().context("missing remote cap")?)
+            .with_waits(cfg.waits.clone())
+            .with_checks(remote.checks.as_deref().context("missing remote checks")?);
             let lane = if shell {
                 router.connect(&conn).await.map_err(anyhow::Error::msg)?;
                 Arc::new(lane)
@@ -302,6 +309,7 @@ impl Lane {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
                 .rust_default(cfg.rust_default.clone())
+                .programs(std::iter::once(cfg.checks.clone()).chain(cfg.sccache.clone()))
                 .require_seatbelt(cfg!(target_os = "macos"));
             let local = if shell { local } else { local.recorded()? };
             if cfg.resources.concurrency > 0 {
@@ -319,6 +327,7 @@ impl Lane {
         };
         let lane = Self {
             workspaces: Default::default(),
+            releases: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
             cfg,
@@ -340,20 +349,44 @@ impl Lane {
         crate::build::check_build_id(user)?;
         Ok(self.cfg.root.join("shell-users").join(user))
     }
-    pub fn reclaim_shells(&self) -> Result<()> {
+    /// Free the checkouts whose user is no build and has ended: a shell, or a recipe
+    /// activation whose command would not end. With `main`, only the main checkout of that
+    /// repository: a build that needs it waits for no other.
+    pub fn reclaim_shells(&self, main: Option<&str>) -> Result<()> {
         let dir = self.cfg.root.join("shell-users");
         if !dir.exists() {
             return Ok(());
         }
+        let mut users = Vec::new();
         for item in fs::read_dir(dir)? {
-            let item = item?;
-            let user = item
+            let user = item?
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("bad shell user"))?;
+            users.push(user);
+        }
+        if let Some(repo) = main
+            && !users.is_empty()
+        {
+            let key = format!("{}={repo}", self.cfg.host);
+            let rows = self.tree("list", &[], None)?;
+            let rows = rows.as_array().context("invalid tree list")?;
+            users.retain(|user| {
+                rows.iter().any(|row| {
+                    row["host"] == self.cfg.host
+                        && row["key"] == key
+                        && row["user"]["kind"] == "build"
+                        && row["user"]["build"] == *user
+                })
+            });
+        }
+        for user in users {
             let path = self.shell_marker(&user)?;
-            if let Some(_held) = crate::lock::FileLock::try_lock_existing(&path)? {
-                self.free_owned(&user)?;
+            // Another sweep can have removed the file, and its user made it again.
+            if let Some(held) = crate::lock::FileLock::try_lock_existing(&path)?
+                && held.is_at(&path)
+                && self.free_owned(&user)?
+            {
                 fs::remove_file(path)?;
             }
         }
@@ -411,9 +444,44 @@ impl Lane {
             .fetch_main(src, repo)
             .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
     }
-    pub fn free(&self, key: &str, id: &str) -> Result<()> {
-        let workspace = self.workspaces.lock().unwrap().remove(id);
-        let cleanup = workspace.map(|ws| self.exec.cleanup(&ws)).transpose();
+    /// Give the tree back. `false`: a command of this build may still write in it, so it
+    /// stays the build's. The caller tries again later.
+    pub fn free(&self, key: &str, id: &str) -> Result<bool> {
+        self.free_at(key, id, None)
+    }
+
+    // Without a workspace the build failed while it took the tree, or before a restart.
+    // If `dir` is not known either, a command in any checkout counts.
+    fn free_at(&self, key: &str, id: &str, dir: Option<String>) -> Result<bool> {
+        // One at a time from the cleanup to the release. Else a second call for the same
+        // build could still clean when the next build has the checkout.
+        let release = {
+            let mut releases = self.releases.lock().unwrap();
+            releases.entry(key.to_owned()).or_default().clone()
+        };
+        let _one = release.lock().unwrap_or_else(|e| e.into_inner());
+        let workspace = self.workspaces.lock().unwrap().get(id).cloned();
+        let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
+        let settled = || {
+            self.exec
+                .settle(dir.as_deref())
+                .inspect_err(|error| {
+                    tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
+                })
+                .is_ok()
+        };
+        if !settled() {
+            return Ok(false);
+        }
+        let cleanup = workspace
+            .as_ref()
+            .map(|ws| self.exec.cleanup(ws))
+            .transpose();
+        // The cleanup's own commands count too.
+        if !settled() {
+            return Ok(false);
+        }
+        self.workspaces.lock().unwrap().remove(id);
         let (exit, result) = self.tree_command(
             "free",
             &[],
@@ -422,7 +490,7 @@ impl Lane {
         // On replay another user may have taken the tree already.
         // Our build owes no further release in that case.
         if exit == Some(1) && result["code"] == "in-use" {
-            return Ok(());
+            return Ok(true);
         }
         if exit != Some(0) {
             bail!("{}", field(&result, "error")?);
@@ -432,22 +500,24 @@ impl Lane {
             "invalid tree free result"
         );
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
-        Ok(())
+        Ok(true)
     }
 
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
-    pub fn free_owned(&self, id: &str) -> Result<()> {
+    pub fn free_owned(&self, id: &str) -> Result<bool> {
+        let mut freed = true;
         let rows = self.tree("list", &[], None)?;
         for row in rows.as_array().context("invalid tree list")? {
             if row["host"] == self.cfg.host
                 && row["user"]["kind"] == "build"
                 && row["user"]["build"] == id
             {
-                self.free(field(row, "key")?, id)?;
+                let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
+                freed &= self.free_at(field(row, "key")?, id, dir)?;
             }
         }
-        Ok(())
+        Ok(freed)
     }
 
     pub fn take(&self, record: &Value) -> Result<(Workspace, String)> {
@@ -963,7 +1033,11 @@ impl Lane {
     }
     pub fn refresh_recipe(&self, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
+        // No build has this id. The marker keeps it until the checkout is free, also over
+        // a restart.
         let id = crate::build::new_build_id();
+        let marker = self.shell_marker(&id)?;
+        let _held = crate::lock::FileLock::lock_file(&marker)?;
         let build = (|| -> Result<()> {
             let result = self.tree(
                 "make",
@@ -977,7 +1051,9 @@ impl Lane {
             self.landed_recipe(src, unit, &head, true)?;
             Ok(())
         })();
-        self.free_owned(&id)?;
+        if self.free_owned(&id)? {
+            fs::remove_file(marker)?;
+        }
         build
     }
     fn landed_recipe(&self, src: &str, unit: &str, rev: &str, refresh: bool) -> Result<Recipe> {

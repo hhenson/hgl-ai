@@ -52,9 +52,19 @@ pub struct Plan {
     pub up: Map<String, Map<String, Value>>,
     pub drains: Map<String, Map<u64, Value>>,
     pub asks: Map<String, Roll>,
+    // Signed orders from elsewhere. Our own carry a sequence instead.
     pub seen: Set<String>,
+    // Absent only in a set that an older service wrote. See `load`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fences: Option<prune::Fences>,
+    pub limits: limits::InForce,
+    // Sequence of the newest order this service signed.
+    pub orders: u64,
     pub flight: Option<Flight>,
     pub blocked: Option<String>,
+    // Last admission failure for each unit, including while another rolls.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub stalled: Map<String, String>,
     pub seq: u64,
     pub tick: String,
     pub last_round: String,
@@ -72,7 +82,7 @@ pub struct Artifact {
     pub seq: u64,
 }
 impl Artifact {
-    fn from_summary(b: &Value, seq: u64) -> Self {
+    pub(crate) fn from_summary(b: &Value, seq: u64) -> Self {
         Self {
             unit: string(&b["unit"]).into(),
             version: b["version"]
@@ -100,6 +110,10 @@ pub struct Roll {
     pub force: Option<String>,
     #[serde(default)]
     pub builds: Map<String, String>,
+    // The place of a signed order's build that was unknown, and that no
+    // fence refused, when the order was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaits: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Flight {
@@ -109,6 +123,8 @@ pub struct Flight {
     pub without: Vec<String>,
     pub force: Option<String>,
     pub request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
 }
 impl Flight {
     pub fn op(&self) -> &Operation {
@@ -130,8 +146,18 @@ pub fn platform(b: &Value) -> String {
 impl Plan {
     pub async fn load(h: &dyn Hub) -> Result<(Self, Revision)> {
         match h.doc_get(SET).await? {
-            Some(d) => Ok((serde_json::from_value(d.value)?, d.revision)),
-            None => Ok((Self::default(), Revision(0))),
+            Some(d) => {
+                let mut p: Self = serde_json::from_value(d.value)?;
+                p.fence_legacy();
+                Ok((p, d.revision))
+            }
+            None => {
+                let p = Self {
+                    fences: Some(Default::default()),
+                    ..Self::default()
+                };
+                Ok((p, Revision(0)))
+            }
         }
     }
     pub async fn save(&self, h: &dyn Hub, rev: Revision) -> Result<Revision> {
@@ -193,6 +219,7 @@ impl Plan {
                 .is_some_and(|id| self.retries.contains_key(id) && !self.verdicts.contains_key(id))
             {
                 // Keep a known pending attempt eligible for retry.
+                self.displace(&build, &to);
                 self.superseded_runs.insert(to);
             } else {
                 self.select_run(&build, &to);
@@ -224,6 +251,7 @@ impl Plan {
         if let Some(old) = self.runs.insert(build.into(), id.into())
             && old != id
         {
+            self.displace(build, &old);
             if self.retries.get(&old).is_some_and(|kind| kind == "tester") {
                 self.retries.remove(&old);
             }
@@ -280,6 +308,9 @@ impl Plan {
                     && b["purpose"] == "artifact"
                     && (m.env.kind == "evt.builder.not_run" || b["version"] == b["head"]) =>
             {
+                if self.late_build(id, b) {
+                    return;
+                }
                 let missing = m.env.kind == "evt.builder.not_run";
                 if missing {
                     if self.builds.contains_key(id) || self.retried.contains_key(id) {
@@ -301,6 +332,9 @@ impl Plan {
             "evt.tester.verdict"
                 if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
             {
+                if self.late_run(id, string(&b["build"])) {
+                    return;
+                }
                 self.retries.remove(id);
                 if self
                     .verdicts
@@ -324,6 +358,7 @@ impl Plan {
                     && !self.retried.contains_key(id)
                     && !self.waiting.contains_key(id)
                     && !self.superseded_runs.contains(id)
+                    && !self.late_run(id, string(&b["build"]))
                 {
                     self.select_run(string(&b["build"]), id);
                     self.retries.insert(id.into(), "tester".into());
@@ -399,16 +434,19 @@ impl Plan {
     pub(crate) fn wanted_builds(&self) -> Set<String> {
         let mut selected = Set::new();
         for (unit, version) in &self.wanted {
-            let Some(platforms) = self.landed.get(unit).and_then(|v| v.get(version)) else {
-                continue;
-            };
+            self.select_builds(unit, version, &mut selected);
+        }
+        selected
+    }
+
+    pub(crate) fn select_builds(&self, unit: &str, version: &str, selected: &mut Set<String>) {
+        if let Some(platforms) = self.landed.get(unit).and_then(|v| v.get(version)) {
             for platform in platforms {
                 if let Some((id, _)) = self.latest_attempt(unit, version, platform, None) {
                     selected.insert(id.clone());
                 }
             }
         }
-        selected
     }
 
     pub(crate) fn waiting_for(&self, build: &str, tests: bool) -> bool {
@@ -420,7 +458,7 @@ impl Plan {
                     .is_some_and(|id| self.waiting.contains_key(id)))
     }
 
-    fn last_retry<'a>(&'a self, root: &'a str) -> Result<&'a str> {
+    pub(crate) fn last_retry<'a>(&'a self, root: &'a str) -> Result<&'a str> {
         let mut seen = Set::new();
         let mut id = root;
         while let Some(next) = self.retried.get(id) {
@@ -430,64 +468,58 @@ impl Plan {
         Ok(id)
     }
 
-    // An ordinary roll proves each unit's entire gate. An incoming signed
-    // order pins one build, which must still belong to its landing.
-    pub fn candidate(&self, signed: Option<&Operation>) -> Result<Release> {
-        let mut candidate = Release::default();
-        let target = signed.map(|op| Map::from([(op.unit.clone(), op.version.clone())]));
-        for (unit, version) in target.as_ref().unwrap_or(&self.wanted) {
-            let mut e = Entry {
-                version: version.clone(),
-                commit: Some(version.clone()),
-                ..Default::default()
-            };
-            let platforms = self
-                .landed
-                .get(unit)
-                .and_then(|versions| versions.get(version))
-                .filter(|platforms| !platforms.is_empty())
-                .with_context(|| format!("no landed platforms for {unit} {version}"))?;
-            let platforms = if let Some(op) = signed {
-                let platform = &self
-                    .builds
-                    .get(&op.build)
-                    .context("unknown signed build")?
-                    .platform;
-                ensure!(
-                    platforms.contains(platform),
-                    "no landing for {unit} on {platform}"
-                );
-                std::slice::from_ref(platform)
-            } else {
-                // Hold the entire unit, never just a platform or an attempt.
-                // A new build or verdict has its own identity and must prove
-                // itself from scratch, including on the agent.
-                if platforms.iter().any(|key| {
-                    self.latest_attempt(unit, version, key, None)
-                        .is_some_and(|(id, _)| self.waiting_for(id, true))
-                }) {
-                    continue;
-                }
-                platforms.as_slice()
-            };
-            for platform in platforms {
-                ensure!(
-                    !e.builds.contains_key(platform),
-                    "duplicate platform for {unit}"
-                );
-                let explicit = signed.map(|op| &op.build);
-                let (id, _) = self.artifact(unit, version, platform, explicit)?;
-                let run = self
-                    .runs
-                    .get(id)
-                    .filter(|run| self.verdicts.contains_key(*run))
-                    .with_context(|| format!("waiting for release tests of {id}"))?;
-                e.builds.insert(platform.clone(), id.into());
-                e.runs.insert(platform.clone(), run.clone());
-            }
-            candidate.units.insert(unit.clone(), e);
+    // Ordinary orders follow the wanted version and its entire landing gate.
+    // An incoming signed order pins one landed build on a single platform.
+    pub(crate) fn candidate(&self, unit: &str, signed: Option<&Operation>) -> Result<Entry> {
+        let version = match signed {
+            Some(op) => &op.version,
+            None => self.wanted.get(unit).context("target no longer wanted")?,
+        };
+        let mut e = Entry {
+            version: version.clone(),
+            commit: Some(version.clone()),
+            ..Default::default()
+        };
+        let platforms = self
+            .landed
+            .get(unit)
+            .and_then(|versions| versions.get(version))
+            .filter(|platforms| !platforms.is_empty())
+            .with_context(|| format!("no landed platforms for {unit} {version}"))?;
+        let platforms = if let Some(op) = signed {
+            let platform = &self
+                .builds
+                .get(&op.build)
+                .context("unknown signed build")?
+                .platform;
+            ensure!(
+                platforms.contains(platform),
+                "no landing for {unit} on {platform}"
+            );
+            std::slice::from_ref(platform)
+        } else {
+            platforms.as_slice()
+        };
+        for platform in platforms {
+            ensure!(
+                !e.builds.contains_key(platform),
+                "duplicate platform for {unit}"
+            );
+            let explicit = signed.map(|op| &op.build);
+            let (id, _) = self.artifact(unit, version, platform, explicit)?;
+            ensure!(
+                !self.waiting_for(id, true),
+                "waiting for fresh proof of {id}"
+            );
+            let run = self
+                .runs
+                .get(id)
+                .filter(|run| self.verdicts.contains_key(*run))
+                .with_context(|| format!("waiting for release tests of {id}"))?;
+            e.builds.insert(platform.clone(), id.into());
+            e.runs.insert(platform.clone(), run.clone());
         }
-        Ok(candidate)
+        Ok(e)
     }
 }
 
@@ -512,9 +544,16 @@ pub struct Proof<'a> {
     pub manifests: &'a std::path::Path,
 }
 
+pub(crate) struct Checked {
+    pub proof: String,
+    pub records: Map<String, Value>,
+}
+
 pub(crate) struct Work {
     pub record: Value,
     sources: Vec<Value>,
+    inputs: Vec<Work>,
+    chain: String,
 }
 
 impl Work {
@@ -582,6 +621,7 @@ impl Proof<'_> {
         let mut seen = Set::new();
         let mut sources = Vec::new();
         let mut evidence = Ok(());
+        let mut chain = Vec::new();
         loop {
             ensure!(seen.insert(current.clone()), "cyclic reuse at {current}");
             let d = self
@@ -631,6 +671,14 @@ impl Proof<'_> {
             // Still follow a changed restatement to detect replacement
             // underneath it and trigger recovery for the right work.
             evidence = evidence.and_then(|_| plan.check_evidence(kind, &current, &d));
+            // Bind intermediate links too, even when no event survives for
+            // the maker of a restatement.
+            let key = if kind == "builder" {
+                side_key(&d)
+            } else {
+                counted_key(&d, verdict_key(&d, &d["status"]))
+            };
+            chain.push((current.clone(), key));
             let from = d["reused"]["from"].as_str().map(str::to_owned);
             if let Some(initial) = &first {
                 ensure!(
@@ -671,7 +719,48 @@ impl Proof<'_> {
         Ok(Work {
             record: first.unwrap(),
             sources,
+            inputs: Vec::new(),
+            chain: digest((kind, chain)),
         })
+    }
+
+    async fn selected_builds(&self, p: &Plan) -> Set<String> {
+        let mut selected = p.wanted_builds();
+        for roll in p.asks.values() {
+            selected.extend(roll.builds.values().cloned());
+            if let Some(signed) = &roll.signed {
+                selected.insert(signed.order.operation.build.clone());
+            }
+        }
+        let inputs = self.packed_inputs(p, &selected).await;
+        selected.extend(inputs.into_keys());
+        selected
+    }
+
+    // A package may be the only remaining user of an old input's verdict.
+    // Revalidate its exact inputs before extending retry selection. A broken
+    // package is handled by its own retry walk, including replaced inputs.
+    pub(crate) async fn packed_inputs(
+        &self,
+        p: &Plan,
+        selected: &Set<String>,
+    ) -> Map<String, String> {
+        let mut inputs = Map::new();
+        for id in selected {
+            if let Some(a) = p.builds.get(id)
+                && a.unit == "release"
+                && a.passed
+                && let Ok(package) = self.indexed_build(p, id, a).await
+            {
+                for input in package.inputs {
+                    let build = string(&input.record["id"]);
+                    if !selected.contains(build) {
+                        inputs.insert(build.to_owned(), id.clone());
+                    }
+                }
+            }
+        }
+        inputs
     }
 
     // A package or test waiting on a dependency can itself be replaced
@@ -681,13 +770,7 @@ impl Proof<'_> {
         if p.waiting.is_empty() {
             return packages;
         }
-        let mut selected = p.wanted_builds();
-        for roll in p.asks.values() {
-            selected.extend(roll.builds.values().cloned());
-            if let Some(signed) = &roll.signed {
-                selected.insert(signed.order.operation.build.clone());
-            }
-        }
+        let selected = self.selected_builds(p).await;
         for build in selected {
             let run = p.runs.get(&build).cloned();
             for (kind, id) in [("builder", Some(build.clone())), ("tester", run)] {
@@ -727,7 +810,7 @@ impl Proof<'_> {
             "unknown build {}",
             op.build
         );
-        let work = self.work(plan, "builder", &op.build).await?;
+        let mut work = self.work(plan, "builder", &op.build).await?;
         let d = &work.record;
         ensure!(
             artifact_matches(d, &op.unit, &op.version, platform_key)
@@ -739,7 +822,7 @@ impl Proof<'_> {
             op.build
         );
         if op.unit == "release" {
-            self.packed(plan, op, platform_key, d).await?;
+            work.inputs = self.packed(plan, op, platform_key, d).await?;
         }
         Ok(work)
     }
@@ -747,7 +830,7 @@ impl Proof<'_> {
     // Builder packs the maker's ID. For gate or Ready work, recover the
     // landed ask that states that exact work, including for an older version
     // or a signed roll that selects only the package. Retry that ask, too.
-    async fn packed_artifact(&self, plan: &Plan, row: &Value) -> Result<Option<String>> {
+    pub(crate) async fn packed_artifact(&self, plan: &Plan, row: &Value) -> Result<Option<String>> {
         let id = string(&row["build"]);
         if plan.builds.contains_key(id) {
             return Ok(Some(id.into()));
@@ -792,7 +875,13 @@ impl Proof<'_> {
         Ok(None)
     }
 
-    async fn packed(&self, plan: &Plan, op: &Operation, key: &str, build: &Value) -> Result<()> {
+    async fn packed(
+        &self,
+        plan: &Plan,
+        op: &Operation,
+        key: &str,
+        build: &Value,
+    ) -> Result<Vec<Work>> {
         let versions = plan
             .release_inputs
             .get(&op.version)
@@ -824,6 +913,7 @@ impl Proof<'_> {
         }
         let mut ids = Set::from([op.build.as_str()]);
         let mut repack = None;
+        let mut inputs = Vec::new();
         for row in build["packed"]
             .as_array()
             .context("missing packed inputs")?
@@ -894,36 +984,67 @@ impl Proof<'_> {
                     "invalid packed maker {id}"
                 );
             }
+            inputs.push(input);
         }
         ensure!(expected.is_empty(), "missing packed units {expected:?}");
         if let Some(r) = repack {
             return Err(r.into());
         }
-        Ok(())
+        Ok(inputs)
     }
 
-    pub async fn check(&self, p: &Plan) -> Result<()> {
-        // Check the current inputs before their package regardless of unit name.
-        let units = &p.release.units;
-        for (name, entry) in units
-            .iter()
-            .filter(|(name, _)| name.as_str() != "release")
-            .chain(units.get_key_value("release"))
-        {
-            for (key, id) in &entry.builds {
-                let op = Operation {
-                    unit: name.clone(),
-                    host: String::new(),
-                    version: entry.version.clone(),
-                    prior: String::new(),
-                    build: id.clone(),
-                };
-                let work = self.build(p, &op, key, &[]).await?;
-                let run = entry.runs.get(key).context("missing release tests")?;
-                self.verdict(p, run, &work).await?;
+    pub async fn check(&self, p: &Plan, name: &str, entry: &Entry) -> Result<Checked> {
+        let mut proof = Vec::new();
+        let mut records = Map::new();
+        for (key, id) in &entry.builds {
+            let op = Operation {
+                unit: name.into(),
+                host: String::new(),
+                version: entry.version.clone(),
+                prior: String::new(),
+                build: id.clone(),
+            };
+            let work = self.build(p, &op, key, &[]).await?;
+            let run = entry.runs.get(key).context("missing release tests")?;
+            // A package proves its exact inputs on this platform. Neither
+            // another build of this version nor today's wanted version suffices.
+            for input in &work.inputs {
+                let b = &input.record;
+                let artifact = string(&b["id"]);
+                ensure!(
+                    p.landed
+                        .get(string(&b["unit"]))
+                        .and_then(|v| v.get(string(&b["version"])))
+                        .is_some_and(|platforms| platforms.contains(key)),
+                    "no landing for packed artifact {artifact} on {key}"
+                );
+                ensure!(
+                    !p.waiting_for(artifact, true),
+                    "waiting for fresh proof of {artifact}"
+                );
+                let run = p.runs.get(artifact).with_context(|| {
+                    format!("waiting for release tests of packed artifact {artifact}")
+                })?;
+                proof.push(self.verdict(p, run, input).await?);
             }
+            proof.push(self.verdict(p, run, &work).await?);
+            records.insert(key.clone(), work.record);
         }
-        Ok(())
+        Ok(Checked {
+            proof: digest(proof),
+            records,
+        })
+    }
+
+    async fn indexed_build(&self, p: &Plan, build: &str, a: &Artifact) -> Result<Work> {
+        let op = Operation {
+            unit: a.unit.clone(),
+            version: a.version.clone(),
+            host: String::new(),
+            prior: String::new(),
+            build: build.into(),
+        };
+        self.build(p, &op, &a.platform, &a.without).await
     }
 
     // The same proof walk identifies the prerequisite for a queued retry.
@@ -938,14 +1059,7 @@ impl Proof<'_> {
         if !a.passed {
             return Ok(Some(build.into()));
         }
-        let op = Operation {
-            unit: a.unit.clone(),
-            version: a.version.clone(),
-            host: String::new(),
-            prior: String::new(),
-            build: build.into(),
-        };
-        let work = self.build(p, &op, &a.platform, &a.without).await?;
+        let work = self.indexed_build(p, build, a).await?;
         if let Some(id) = run {
             if !p.verdicts.contains_key(id) {
                 return Ok(Some(id.clone()));
@@ -974,7 +1088,7 @@ impl Proof<'_> {
                 .context("superseded test")?
         };
         ensure!(
-            p.wanted_builds().contains(build) || p.pinned_build(build),
+            self.selected_builds(p).await.contains(build),
             "superseded artifact"
         );
         let err = self
@@ -1025,10 +1139,11 @@ impl Proof<'_> {
         }
     }
 
-    async fn verdict(&self, p: &Plan, id: &str, build: &Work) -> Result<()> {
+    async fn verdict(&self, p: &Plan, id: &str, build: &Work) -> Result<String> {
         ensure!(p.verdicts.contains_key(id), "waiting for verdict {id}");
         let run = self.work(p, "tester", id).await?;
         check_tested_build(&run.record, &build.record)?;
+        let mut sides = Vec::new();
         // A gate and its artifact restatement can have different heads and
         // bases. Bind every run to its own build before accepting shared work.
         for source in run.sources {
@@ -1049,9 +1164,10 @@ impl Proof<'_> {
                     original.maker()["id"] == build.maker()["id"],
                     "different artifact tested by {id}"
                 );
+                sides.push(original.chain);
             }
         }
-        Ok(())
+        Ok(digest((&build.chain, run.chain, sides)))
     }
 }
 

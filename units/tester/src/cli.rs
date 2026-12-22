@@ -13,7 +13,7 @@ use hgl_ai_kit::{
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
-    way::{SKIP, UNSKIP},
+    way::{self, SKIP, UNSKIP},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -31,13 +31,13 @@ impl Command for Test {
             .host_file()
             .and_then(|p| Ok(settings::load_from::<Settings>(&p, "tester")?))
         {
-            Ok(cfg) if cfg.root.is_dir() && cfg.tree.is_file() => {
+            Ok(cfg) if cfg.root.is_dir() => {
                 vec![Check::ok("tester", cfg.host)]
             }
             _ => vec![Check::fail(
                 "tester",
-                "missing tester settings or programs",
-                "check tester root and tree",
+                "missing tester settings or root",
+                "check tester root",
             )],
         }
     }
@@ -100,7 +100,7 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
     let served: Result<()> = async {
         worker.start(h.clone()).await?;
         let mut running = Tester::service(h.clone())
-            .boot(h.clock().now(), Some(&host))
+            .boot(way::boot().context("cannot read boot")?, Some(&host))
             .start(Tester::new(contracts, worker.clone()))
             .await?;
         tokio::select! {

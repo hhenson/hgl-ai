@@ -1,10 +1,8 @@
 //! Dispatch uses changes in host CPU counters and a fresh MemAvailable.
 use crate::recipe::Step;
+use hgl_ai_config::figures::Figures;
 use std::io;
 use std::time::Duration;
-
-/// Ignore tiny tick deltas when several builds dispatch together.
-const BURST: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct TickDelta<T> {
@@ -34,6 +32,8 @@ impl<T: Copy> TickDelta<T> {
 pub(super) struct CpuWindow<T = (u64, u64)> {
     average: TickDelta<T>,
     recent: TickDelta<T>,
+    /// The sampling times.
+    pub figures: Figures,
     pub since: Option<Duration>,
 }
 
@@ -47,19 +47,21 @@ impl<T: Copy> CpuWindow<T> {
         cores: usize,
         now: Duration,
         ticks: T,
-        minimum: Duration,
         idle: impl Fn(T, T) -> Option<usize>,
     ) -> usize {
-        self.average.observe(now, ticks, minimum, &idle);
+        let ms = |n: u32| Duration::from_millis(n.into());
+        let average = ms(self.figures.step_cpu_sample_ms);
+        // Ignore tiny tick deltas when several builds dispatch together.
+        let burst = ms(self.figures.step_cpu_burst_ms);
+        self.average.observe(now, ticks, average, &idle);
         // Missing the ledger wake can leave only a long average, even if
         // that average starts at launch. Require a recent observation
         // before releasing any grants. Allow one burst of coalesced reads.
-        self.recent.observe(now, ticks, BURST, idle);
-        self.since = self
-            .recent
-            .idle
-            .map(|(_, since)| since)
-            .filter(|&since| now.saturating_sub(since) <= super::schedule::LEDGER_POLL + BURST);
+        self.recent.observe(now, ticks, burst, idle);
+        self.since =
+            self.recent.idle.map(|(_, since)| since).filter(|&since| {
+                now.saturating_sub(since) <= ms(self.figures.step_poll_ms) + burst
+            });
         let average = self.average.idle.map_or(cores, |(n, _)| n);
         self.recent.idle.map_or(average, |(n, _)| n.min(average))
     }
@@ -92,7 +94,6 @@ impl CpuWindow {
             cores,
             now,
             (total, idle),
-            Duration::from_secs(2),
             |(before, prev_idle), (total, idle)| {
                 let elapsed = total.checked_sub(before)?;
                 let free = idle.checked_sub(prev_idle)?;
@@ -100,6 +101,33 @@ impl CpuWindow {
                     .then(|| (u128::from(free) * cores as u128 / u128::from(elapsed)) as usize)
             },
         ))
+    }
+}
+
+/// What sizes a step's grant besides the host's capacity. A waiting step keeps it, and
+/// publishes it to the lane's other builder process, so that its request can be worked
+/// out again at any later capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Sizing {
+    /// `None` without a job estimate.
+    pub job_bytes: Option<u64>,
+    /// The bytes its jobs may use together.
+    pub budget: u64,
+    pub min_jobs: Option<u32>,
+    /// The groups starting together, which share the idle cores.
+    pub starting: usize,
+}
+
+impl Sizing {
+    pub fn new(step: &Step, starting: usize) -> Self {
+        Self {
+            job_bytes: step.memory_per_job_mib.map(|_| step.job_bytes()),
+            budget: step
+                .job_budget_mib
+                .map_or(step.memcap_bytes(), |mib| u64::from(mib) << 20),
+            min_jobs: step.min_jobs,
+            starting,
+        }
     }
 }
 
@@ -131,46 +159,59 @@ impl Capacity {
         })
     }
 
-    /// The pool pays each step's charge. MemAvailable already excludes its
-    /// residency, so it pays only the growth still expected.
+    /// The pool pays what a step holds, MemAvailable the part its sample may
+    /// have missed. [`Growth`] is paid once for all steps.
     pub fn deduct(&mut self, pool: &mut u64, hold: Hold, jobs: usize) {
         *pool = pool.saturating_sub(hold.charged);
-        self.bytes = self.bytes.saturating_sub(hold.growth);
+        self.bytes = self.bytes.saturating_sub(hold.unsampled);
         self.cores = self.cores.saturating_sub(jobs);
     }
 
-    pub fn jobs(self, step: &Step, starting: usize) -> usize {
-        let cores = (self.cores / starting).max(2);
-        if step.memory_per_job_mib.is_none() {
+    /// The idle cores at dispatch, shared by the groups `starting` together.
+    /// The grant is fixed for the step's life, so `min_jobs` keeps a long step
+    /// from holding the busy moment's share after its siblings end
+    /// (hgl-ai#3076). Memory still bounds it.
+    /// `floor` is `step_min_jobs`, for a step that names none.
+    pub fn jobs(self, step: &Step, starting: usize, floor: usize) -> usize {
+        self.sized(&Sizing::new(step, starting), floor)
+    }
+
+    /// As [`Self::jobs`], for a step known by its sizing.
+    pub fn sized(self, step: &Sizing, floor: usize) -> usize {
+        let floor = step.min_jobs.map_or(floor, |n| n as usize);
+        let cores = (self.cores / step.starting.max(1)).max(floor).max(1);
+        let Some(job_bytes) = step.job_bytes else {
             return cores;
-        }
-        let budget = step
-            .job_budget_mib
-            .map_or(step.memcap_bytes(), |mib| u64::from(mib) << 20);
+        };
         cores
-            .min((self.bytes.min(budget) / step.job_bytes()) as usize)
+            .min((self.bytes.min(step.budget) / job_bytes.max(1)) as usize)
             .max(1)
     }
 }
 
-/// What a running step holds (hgl-ai#2904).
+/// What a running step holds, and the growth it may still need (hgl-ai#2904).
 ///
-/// The pool charges its resident bytes plus the growth still expected: how far
-/// its reservation exceeds the most it has held so far, not its whole
-/// reservation for the whole run. MemAvailable, the safety limit, still pays
-/// regrowth up to the whole grant, since a step past one peak can reach
-/// another while a competing grant runs. Without both reads around the
-/// MemAvailable sample (no slice yet, a relaunch, or a failed read) a step gets
-/// no RSS credit: both pay the larger of its grant and the most it has held.
+/// The pool expects growth as far as the reservation exceeds the most the step
+/// has held so far. MemAvailable, the safety limit, expects regrowth up to the
+/// whole grant, since a step past one peak can reach another while a competing
+/// grant runs. Each pays the part [`Growth::held`] gives. Without both reads
+/// around the MemAvailable sample (no slice yet, a relaunch, or a failed read)
+/// a step gets no RSS credit: both pay the larger of its grant and the most it
+/// has held, whole.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Hold {
-    /// Charged against the pool.
+    /// Charged whole: resident bytes, or all it may use without both reads.
     pub charged: u64,
     /// Resident now: the larger of the reads either side of MemAvailable,
     /// `None` without both.
     pub resident: Option<u64>,
-    /// Charged against MemAvailable, which counted only the smaller read.
+    /// Growth the pool still expects.
     pub growth: u64,
+    /// Growth MemAvailable still expects.
+    pub regrowth: u64,
+    /// Charged whole against MemAvailable, which counted only the smaller read:
+    /// the difference between the reads, or `charged` without both.
+    pub unsampled: u64,
     /// The larger read that succeeded, 0 without one: the most it is known to
     /// hold, kept as its peak even when the other read failed.
     pub seen: u64,
@@ -180,21 +221,50 @@ impl Hold {
     pub fn new(reserved: u64, reached: u64, before: Option<u64>, after: Option<u64>) -> Self {
         let seen = before.max(after).unwrap_or(0);
         let Some((before, after)) = before.zip(after) else {
-            let whole = reserved.max(reached).max(seen);
+            let charged = reserved.max(reached).max(seen);
             return Self {
-                charged: whole,
-                resident: None,
-                growth: whole,
+                charged,
+                unsampled: charged,
                 seen,
+                ..Self::default()
             };
         };
         let resident = before.max(after);
         Self {
-            charged: resident.saturating_add(reserved.saturating_sub(reached.max(resident))),
+            charged: resident,
             resident: Some(resident),
-            growth: reserved.max(resident) - before.min(after),
+            growth: reserved.saturating_sub(reached.max(resident)),
+            regrowth: reserved.saturating_sub(resident),
+            unsampled: resident - before.min(after),
             seen,
         }
+    }
+}
+
+/// The growth all running steps may still need (hgl-ai#3066).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Growth {
+    total: u64,
+    largest: u64,
+}
+
+impl Growth {
+    pub fn add(&mut self, bytes: u64) {
+        self.total = self.total.saturating_add(bytes);
+        self.largest = self.largest.max(bytes);
+    }
+
+    /// What to hold back: `step_growth_percent` of the sum, and at least
+    /// `step_growth_largest_percent` of the largest growth of one step, both
+    /// rounded up. Peaks are short and rarely coincide, so the whole sum idles
+    /// the host; any one step can still reach its reservation. The host reserve
+    /// stays outside this share.
+    pub fn held(self, figures: &Figures) -> u64 {
+        let share = |bytes: u64, percent: u32| {
+            (u128::from(bytes) * u128::from(percent)).div_ceil(100) as u64
+        };
+        share(self.total, figures.step_growth_percent)
+            .max(share(self.largest, figures.step_growth_largest_percent))
     }
 }
 
@@ -240,9 +310,15 @@ mod tests {
     use super::*;
     use crate::driver::compiler_recipe;
 
+    fn window() -> CpuWindow {
+        let mut cpu = CpuWindow::default();
+        cpu.figures.step_cpu_sample_ms = 2000; // the Linux default, on macOS too
+        cpu
+    }
+
     #[test]
     fn cpu_uses_tick_deltas_over_an_interval() {
-        let mut cpu = CpuWindow::default();
+        let mut cpu = window();
         let read = |cpu: &mut CpuWindow, sec, line| {
             cpu.update(128, Duration::from_secs(sec), line).unwrap()
         };
@@ -256,7 +332,7 @@ mod tests {
 
     #[test]
     fn bursts_keep_the_recent_delta_and_its_launch_cutoff() {
-        let mut cpu = CpuWindow::default();
+        let mut cpu = window();
         let mut read = |ms, line| {
             let idle = cpu.update(32, Duration::from_millis(ms), line).unwrap();
             (idle, cpu.since)
@@ -274,7 +350,7 @@ mod tests {
 
     #[test]
     fn idle_cores_are_unmeasured_until_the_first_tick_delta() {
-        let mut cpu = CpuWindow::default();
+        let mut cpu = window();
         let mut read = |ms, line| {
             let n = cpu.update(128, Duration::from_millis(ms), line).unwrap();
             (n, cpu.measured())
@@ -286,14 +362,19 @@ mod tests {
 
     #[test]
     fn live_capacity_counts_rss_once_and_leaves_headroom() {
-        let mut free = Capacity::linux(112, 24 << 30, "MemAvailable:   117440512 kB").unwrap();
-        let mut pool = 160 << 30;
-        let rising = Hold::new(27 << 30, 0, Some(21 << 30), Some(21 << 30));
-        free.deduct(&mut pool, rising, 20);
-        assert_eq!((pool, free.bytes, free.cores), (133 << 30, 82 << 30, 92));
-        let small = Hold::new(2 << 30, 0, Some(4 << 30), Some(4 << 30));
-        free.deduct(&mut pool, small, 8);
-        assert_eq!((pool, free.bytes), (129 << 30, 82 << 30));
+        const G: u64 = 1 << 30;
+        let mut free = Capacity::linux(112, 24 * G, "MemAvailable:   117440512 kB").unwrap();
+        let mut pool = 160 * G;
+        // MemAvailable already excludes the resident bytes.
+        free.deduct(
+            &mut pool,
+            Hold::new(27 * G, 0, Some(21 * G), Some(21 * G)),
+            20,
+        );
+        assert_eq!((pool, free.bytes, free.cores), (139 * G, 88 * G, 92));
+        // Without a reading both pay the whole grant.
+        free.deduct(&mut pool, Hold::new(4 * G, 0, None, None), 8);
+        assert_eq!((pool, free.bytes, free.cores), (135 * G, 84 * G, 84));
         assert_eq!(
             Capacity::linux(8, 4096, "MemAvailable: 1 kB")
                 .unwrap()
@@ -303,33 +384,96 @@ mod tests {
         assert!(Capacity::linux(8, 0, "MemFree: 99 kB").is_err());
     }
 
+    /// hgl-ai#3076: a gate starting eight groups on a busy host gave each two
+    /// jobs, and the longest then ran alone with two.
     #[test]
-    fn a_step_past_its_peak_holds_its_residency_and_the_growth_still_expected() {
-        const G: u64 = 1 << 30;
-        let read = |before: u64, after: u64| (Some(before * G), Some(after * G));
-        let hold = |reserved: u64, reached: u64, (before, after): (Option<u64>, Option<u64>)| {
-            Hold::new(reserved * G, reached * G, before, after)
+    fn a_step_keeps_its_fewest_jobs_on_a_busy_host_while_memory_allows() {
+        let step = |fields: &str| {
+            crate::Recipe::parse(&format!(
+                "repo='demo'\n[[step]]\nname='test'\nrun='true'\nmemcap_gb=8\n{fields}"
+            ))
+            .unwrap()
+            .steps
+            .remove(0)
         };
-        let parts = |h: Hold| (h.charged / G, h.resident.map(|r| r / G), h.growth / G);
-        // Not started, or no slice: the whole reservation, in both pools.
-        assert_eq!(parts(hold(12, 0, (None, None))), (12, None, 12));
-        // Rising: still the reservation; MemAvailable already holds the residency.
-        assert_eq!(parts(hold(12, 3, read(4, 5))), (12, Some(5), 8));
-        // It reached 11 of its 12 and fell back to 3: the pool charges 3 held
-        // plus 1 to come; MemAvailable still covers regrowth to the grant.
-        assert_eq!(parts(hold(12, 11, read(3, 3))), (4, Some(3), 9));
+        let jobs = |step: &Step, cores, gib: u64, starting| {
+            let free = Capacity {
+                bytes: gib << 30,
+                cores,
+                idle_measured: true,
+                since: None,
+            };
+            free.jobs(step, starting, 2)
+        };
+        let plain = step("memory_per_job_mib=512\njob_budget_mib=6144");
+        let long = step("memory_per_job_mib=512\njob_budget_mib=6144\nmin_jobs=8");
+        for (cores, starting, before, after) in [
+            (17, 8, 2, 8),    // the measured mac192 gate
+            (0, 1, 2, 8),     // no idle core at all
+            (80, 8, 10, 10),  // the idle share is already larger
+            (128, 1, 12, 12), // the job budget still bounds it
+        ] {
+            assert_eq!(jobs(&plain, cores, 64, starting), before, "{cores}");
+            assert_eq!(jobs(&long, cores, 64, starting), after, "{cores}");
+        }
+        // Free memory wins over the setting, down to the one job admission needs.
+        for (gib, granted) in [(4, 8), (3, 6), (1, 2), (0, 1)] {
+            assert_eq!(jobs(&long, 0, gib, 8), granted, "{gib} GiB");
+        }
+    }
+
+    #[test]
+    fn a_step_holds_its_residency_and_expects_the_rest_of_its_reservation() {
+        let parts = |reserved, reached, before, after| {
+            let h = Hold::new(reserved, reached, before, after);
+            (h.charged, h.resident, h.growth, h.regrowth, h.unsampled)
+        };
+        // Not started, or no slice: the whole reservation.
+        assert_eq!(parts(12, 0, None, None), (12, None, 0, 0, 12));
+        // Rising: MemAvailable counted only the smaller read, and pays the rest.
+        assert_eq!(parts(12, 3, Some(4), Some(5)), (5, Some(5), 7, 7, 1));
+        // It reached 11 of its 12 and fell back to 3: the pool expects 1 more,
+        // MemAvailable still regrowth to the grant.
+        assert_eq!(parts(12, 11, Some(3), Some(3)), (3, Some(3), 1, 9, 0));
         // Above its reservation: what it holds, and no growth.
-        assert_eq!(parts(hold(12, 13, read(14, 14))), (14, Some(14), 0));
+        assert_eq!(parts(12, 13, Some(14), Some(14)), (14, Some(14), 0, 0, 0));
         // A read that moved across the sample: MemAvailable pays the difference.
-        assert_eq!(parts(hold(12, 12, read(2, 5))), (5, Some(5), 10));
+        assert_eq!(parts(12, 12, Some(2), Some(5)), (5, Some(5), 0, 7, 3));
         // A failed read after a good one: no RSS credit and no peak discount,
         // and at least the most it was seen to hold, the good half included.
-        assert_eq!(parts(hold(12, 11, (Some(3 * G), None))), (12, None, 12));
-        assert_eq!(parts(hold(12, 11, (None, Some(3 * G)))), (12, None, 12));
-        assert_eq!(parts(hold(12, 14, (None, None))), (14, None, 14));
-        assert_eq!(parts(hold(12, 11, (Some(16 * G), None))), (16, None, 16));
-        assert_eq!(parts(hold(12, 11, (None, Some(16 * G)))), (16, None, 16));
-        assert_eq!(hold(12, 11, (None, Some(16 * G))).seen, 16 * G);
+        assert_eq!(parts(12, 11, Some(3), None), (12, None, 0, 0, 12));
+        assert_eq!(parts(12, 11, None, Some(3)), (12, None, 0, 0, 12));
+        assert_eq!(parts(12, 14, None, None), (14, None, 0, 0, 14));
+        assert_eq!(parts(12, 11, Some(16), None), (16, None, 0, 0, 16));
+        assert_eq!(parts(12, 11, None, Some(16)), (16, None, 0, 0, 16));
+        assert_eq!(Hold::new(12, 11, None, Some(16)).seen, 16);
+    }
+
+    #[test]
+    fn running_steps_hold_back_a_share_of_their_growth_and_at_least_the_largest() {
+        let mut figures = Figures::default();
+        let mut held = |steps: &[u64], percent| {
+            figures.step_growth_percent = percent;
+            let mut growth = Growth::default();
+            steps.iter().for_each(|&bytes| growth.add(bytes));
+            growth.held(&figures)
+        };
+        for (percent, bytes) in [(0, 20), (25, 25), (50, 50), (100, 100)] {
+            assert_eq!(held(&[20; 5], percent), bytes, "{percent}");
+        }
+        // One step can always reach its reservation.
+        assert_eq!(held(&[60], 0), 60);
+        assert_eq!(held(&[60, 10, 10], 25), 60);
+        assert_eq!(held(&[], 100), 0);
+        // Rounded up: a quarter of 9 is 3. The largest sum does not overflow.
+        assert_eq!(held(&[1; 9], 25), 3);
+        assert_eq!(held(&[u64::MAX, u64::MAX], 100), u64::MAX);
+        // Both shares at 0: nothing is held back.
+        figures.step_growth_percent = 0;
+        figures.step_growth_largest_percent = 0;
+        let mut growth = Growth::default();
+        growth.add(60);
+        assert_eq!(growth.held(&figures), 0);
     }
 
     #[test]

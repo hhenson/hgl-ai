@@ -1,0 +1,1014 @@
+//! Play the builder and tester contract examples through the projector.
+use super::*;
+
+fn built(name: &str) -> Value {
+    example("evt.builder.built.v2", name)
+}
+
+fn seat(result: &Value) -> Value {
+    let mut v = example("evt.bridge.seat.v1", "idle");
+    let b = &result["body"];
+    if b["notify_parts"]["kind"] == "worker" {
+        v["body"]["binding"] = example("evt.bridge.seat.v1", "bound")["body"]["binding"].clone();
+        v["body"]["binding"]["host"] = json!("host-a");
+        v["body"]["binding"]["number"] = json!(1);
+        if b["notify_parts"]["role"] != "impl" {
+            v["body"]["role"] = json!("reviewer");
+        }
+    } else {
+        v["body"]["role"] = json!("designer");
+    }
+    if b["notify"].is_string() {
+        v["body"]["seat"] = json!({"kind":"control","name":b["notify"]});
+        v["body"].as_object_mut().unwrap().remove("task");
+    } else {
+        v["body"]["seat"] = b["notify_parts"].clone();
+        v["body"]["task"] = json!({"repo": b["repo"],"issue":b["notify_parts"]["issue"]});
+    }
+    v
+}
+
+fn retry(result: &Value) -> Value {
+    let mut v = example("evt.builder.not_run.v1", "ready-worker");
+    v["env"]["about"] = result["env"]["about"].clone();
+    for field in ["repo", "notify", "notify_parts", "purpose", "head"] {
+        if let Some(value) = result["body"].get(field) {
+            v["body"][field] = value.clone();
+        } else {
+            v["body"].as_object_mut().unwrap().remove(field);
+        }
+    }
+    v
+}
+
+#[tokio::test]
+async fn handoff_retry_and_verdict_replay_after_a_gap_and_interrupted_write() {
+    let worker = "seat.worker.impl.demo.7";
+    let task = "task.demo.7";
+    let pass = built("ready-worker");
+    let test = test_retry(&pass);
+    let verdict = example("evt.tester.verdict.v1", "ready-worker");
+    let mut wrong = verdict.clone();
+    wrong["env"]["about"]["ask"] = pass["body"]["id"].clone();
+    let events = [seat(&pass), retry(&pass), pass, test, wrong, verdict];
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut snapshots = Vec::new();
+    for (i, v) in events.iter().enumerate() {
+        apply(&p, &c, v.clone(), i as u64 + 1).await;
+        let wait = get(&c, worker).await["waits"].clone();
+        let state = get(&c, task).await["state"].clone();
+        match i {
+            1 => {
+                assert_eq!(wait["build_id"], events[1]["body"]["id"]);
+                assert_eq!(state["for"], "build");
+            }
+            2 => {
+                assert_eq!(
+                    wait,
+                    json!({"on":"test","result":"running","since":events[2]["env"]["time"],"ask":"ask-ready-worker"})
+                );
+                assert_eq!(state["for"], "test");
+            }
+            3 | 4 => {
+                assert_eq!(wait["result"], "not-run");
+                assert_eq!(wait["run_id"], events[3]["body"]["id"]);
+                assert_eq!(state["for"], "test");
+            }
+            _ => {
+                assert!(wait.is_null());
+                assert_eq!(state["name"], "QUEUED");
+            }
+        }
+        snapshots.push(picture(&c).await);
+    }
+    let (bus, c) = context();
+    for i in [0, 1, 3, 4, 2, 2] {
+        apply(&Projector::default(), &c, events[i].clone(), i as u64 + 1).await;
+    }
+    assert_eq!(picture(&c).await, snapshots[4]);
+    bus.cut("doc.state.task.demo.7", 0);
+    assert!(matches!(
+        Projector::default()
+            .handle(&c, &msg(events[5].clone(), 6))
+            .await,
+        Handled::Stuck(_)
+    ));
+    apply(&Projector::default(), &c, events[5].clone(), 6).await;
+    assert_eq!(picture(&c).await, snapshots[5]);
+}
+
+#[tokio::test]
+async fn same_task_asks_survive_other_seats_late_failures_and_gates() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let worker = "seat.worker.impl.demo.7";
+    let topic = "seat.topic.designer.demo.7";
+    let first = built("ready-failed");
+    let mut next = first.clone();
+    next["env"]["about"]["ask"] = json!("second");
+    let mut other = built("iterate-topic");
+    other["env"]["about"]["ask"] = json!("second");
+    let mut bridge = seat(&other);
+    bridge["body"]["state"] = json!("waiting");
+    // Deliberately reuse the work ID. Only the original ask and seat count.
+    for (i, v) in [
+        seat(&first),
+        retry(&first),
+        retry(&next),
+        retry(&other),
+        bridge,
+        built("gate"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        apply(&p, &c, v, i as u64 + 1).await;
+    }
+    assert_eq!(get(&c, worker).await["waits"]["ask"], "second");
+    apply(&p, &c, next.clone(), 7).await;
+    assert_eq!(get(&c, worker).await["waits"]["ask"], "ask-ready-failed");
+    let mut fresh = retry(&next);
+    fresh["body"]["replaces"] = next["body"]["id"].clone();
+    fresh["body"]["id"] = json!("20261220-110000-ab1111");
+    next["body"]["replaces"] = fresh["body"]["replaces"].clone();
+    next["body"]["id"] = json!("20261220-111000-ab2222");
+    apply(&p, &c, fresh, 8).await;
+    apply(&Projector::default(), &c, first, 9).await;
+    assert_eq!(get(&c, worker).await["waits"]["ask"], "second");
+    apply(&Projector::default(), &c, next, 10).await;
+    assert!(get(&c, worker).await.get("waits").is_none());
+    assert_eq!(get(&c, topic).await["waits"]["on"], "build");
+    assert_eq!(get(&c, "task.demo.7").await["state"]["for"], "build");
+    apply(&Projector::default(), &c, other, 11).await;
+    assert_eq!(get(&c, topic).await["waits"]["on"], "seat");
+    assert_eq!(get(&c, "task.demo.7").await["state"]["for"], "test");
+}
+
+#[tokio::test]
+async fn colliding_written_workers_and_legacy_control_replay_independently() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let a = built("iterate-review-final-x");
+    let mut b = built("custom-final-review-x");
+    let mut control = example("evt.builder.built.v1", "ready-pass-asked");
+    for v in [&mut b, &mut control] {
+        v["env"]["about"]["ask"] = a["env"]["about"]["ask"].clone();
+    }
+    let parts = |v: &Value| {
+        serde_json::from_value::<hgl_ai_kit::hub::Seat>(v["body"]["notify_parts"].clone()).unwrap()
+    };
+    assert_eq!(parts(&a).written(), parts(&b).written());
+    for (i, v) in [
+        seat(&a),
+        seat(&b),
+        seat(&control),
+        retry(&a),
+        retry(&b),
+        retry(&control),
+        a,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        apply(&p, &c, v, i as u64 + 1).await;
+    }
+    let first = "seat.worker.review.final-x.7";
+    let second = "seat.worker.review-final.x.7";
+    let old = "seat.control.seat-a";
+    assert_eq!(get(&c, first).await["waits"]["on"], "test");
+    assert_eq!(get(&c, second).await["waits"]["on"], "build");
+    apply(&Projector::default(), &c, b, 8).await;
+    assert_eq!(get(&c, second).await["waits"]["on"], "test");
+    assert_eq!(get(&c, old).await["waits"]["on"], "build");
+    apply(&Projector::default(), &c, control, 9).await;
+    assert_eq!(get(&c, old).await["waits"]["result"], "running");
+}
+
+#[tokio::test]
+async fn ambiguous_results_are_refused_before_projection() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let pass = built("ready-worker");
+    apply(&p, &c, seat(&pass), 1).await;
+    apply(&p, &c, retry(&pass), 2).await;
+    let before = picture(&c).await;
+    let mut both = retry(&pass);
+    both["body"]["notify"] = json!("seat-a");
+    let mut wrong = pass.clone();
+    wrong["body"]["notify_parts"]["issue"] = json!(8);
+    let mut missing = pass.clone();
+    missing["env"]["about"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ask");
+    let mut spoof = pass;
+    spoof["env"]["sender"] = json!("bridge.host-a");
+    for v in [both, wrong, missing, spoof] {
+        assert!(matches!(
+            p.handle(&c, &msg(v, 3)).await,
+            Handled::Refused(_)
+        ));
+    }
+    assert_eq!(picture(&c).await, before);
+}
+
+#[tokio::test]
+async fn only_the_admitted_custom_test_answer_ends_the_handoff() {
+    for matching in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut build = built("iterate-topic");
+        let [mut taken, start, end] = worker_turn("test", "tester");
+        build["body"]["notify_parts"] = start["body"]["seat"].clone();
+        build["env"]["about"]["issue"] = json!(12);
+        taken["env"]["about"]["ask"] = if matching {
+            build["env"]["about"]["ask"].clone()
+        } else {
+            json!("other")
+        };
+        let key = "seat.worker.impl.demo.12";
+        apply(&p, &c, seat(&build), 1).await;
+        apply(&p, &c, build, 2).await;
+        apply(&p, &c, taken, 3).await;
+        assert_eq!(get(&c, key).await["waits"]["on"], "test");
+        apply(&Projector::default(), &c, start, 4).await;
+        apply(&Projector::default(), &c, end, 5).await;
+        assert_eq!(get(&c, key).await.get("waits").is_none(), matching);
+        assert_eq!(
+            get(&c, "task.demo.12").await.get("waits").is_none(),
+            matching
+        );
+    }
+}
+
+#[tokio::test]
+async fn helper_done_and_another_report_cannot_answer_the_requester() {
+    for matching in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [mut taken, start, end] = worker_turn("report", "seat-d");
+        let mut asked = example("evt.roles.asked.v1", "debug-run");
+        asked["env"].as_object_mut().unwrap().remove("seat");
+        asked["env"]["seat_parts"] = start["body"]["seat"].clone();
+        let mut done = example("evt.roles.done.v2", "debug");
+        done["body"]["ask"] = json!("event-1");
+        done["env"]["about"]["ask"] = json!("event-1");
+        taken["env"]["about"]["ask"] = if matching {
+            json!("event-1")
+        } else {
+            json!("other")
+        };
+        apply(&p, &c, asked, 1).await;
+        apply(&p, &c, done, 2).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["detail"], "report");
+        apply(&p, &c, taken, 3).await;
+        apply(&Projector::default(), &c, start, 4).await;
+        apply(&Projector::default(), &c, end, 5).await;
+        assert_eq!(
+            get(&c, "task.demo.12").await.get("waits").is_none(),
+            matching
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_verdict_cannot_end_a_fresh_handoff() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let old = built("ready-worker");
+    let mut fresh = old.clone();
+    fresh["body"]["replaces"] = old["body"]["id"].clone();
+    fresh["body"]["id"] = json!("20261220-020500-ab0001");
+    let verdict = example("evt.tester.verdict.v1", "ready-worker");
+    let mut latest = verdict.clone();
+    latest["body"]["build"] = fresh["body"]["id"].clone();
+    let key = "seat.worker.impl.demo.7";
+    for (i, v) in [seat(&old), old.clone(), fresh, verdict]
+        .into_iter()
+        .enumerate()
+    {
+        apply(&p, &c, v, i as u64 + 1).await;
+    }
+    assert_eq!(get(&c, key).await["waits"]["result"], "running");
+    apply(&Projector::default(), &c, latest, 5).await;
+    apply(&Projector::default(), &c, old, 6).await;
+    assert!(get(&c, key).await.get("waits").is_none());
+    assert_eq!(get(&c, "task.demo.7").await["state"]["name"], "QUEUED");
+}
+
+#[tokio::test]
+async fn a_control_retry_is_scoped_to_the_task_even_with_identical_ask_and_work_ids() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut failed = built("ready-failed");
+    failed["body"]
+        .as_object_mut()
+        .unwrap()
+        .remove("notify_parts");
+    failed["body"]["notify"] = json!("seat-a");
+    let mut other = failed.clone();
+    other["env"]["about"]["issue"] = json!(8);
+    let key = "seat.control.seat-a";
+    for (i, v) in [seat(&failed), retry(&failed), retry(&other), other]
+        .into_iter()
+        .enumerate()
+    {
+        apply(&p, &c, v, i as u64 + 1).await;
+    }
+    assert_eq!(get(&c, key).await["waits"]["on"], "build");
+    assert_eq!(get(&c, "task.demo.7").await["state"]["for"], "build");
+    assert_eq!(get(&c, "task.demo.8").await["state"]["name"], "QUEUED");
+    apply(&Projector::default(), &c, failed, 5).await;
+    assert!(get(&c, key).await.get("waits").is_none());
+    let timeline = get(&c, "timeline.demo.7").await;
+    assert_eq!(
+        timeline["rows"][1]["summary"],
+        "fail ask-ready-failed control.seat-a"
+    );
+}
+
+#[tokio::test]
+async fn an_old_index_cannot_replay_a_conflicting_target_into_a_retry() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut bad = retry(&built("ready-worker"));
+    apply(&p, &c, seat(&bad), 1).await;
+    let before = picture(&c).await;
+    bad["body"]["issue"] = json!(8);
+    c.hub
+        .doc_create(
+            "doc.state.event.00000000000000000002",
+            json!({"message":msg(bad, 2).to_json()}),
+        )
+        .await
+        .unwrap();
+    apply(&Projector::default(), &c, seat(&built("ready-worker")), 1).await;
+    assert_eq!(picture(&c).await, before);
+}
+
+#[tokio::test]
+async fn gate_summary_issue_identifies_only_the_pr_on_both_result_paths() {
+    let request = example("req.builder.run.v2", "gate-task");
+    for task in [true, false] {
+        for major in [1, 2] {
+            let (_, c) = context();
+            let mut pass = example("evt.builder.built.v1", "gate-task");
+            pass["env"]["v"] = json!(major);
+            pass["env"]["about"] = request["env"]["about"].clone();
+            pass["env"]["about"]["ask"] = request["env"]["id"].clone();
+            pass["body"]["issue"] = request["body"]["issue"].clone();
+            if !task {
+                pass["env"]["about"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("issue");
+            }
+            let mut stopped = example("evt.builder.not_run.v1", "ended");
+            stopped["env"]["about"] = pass["env"]["about"].clone();
+            for k in ["issue", "repo", "head", "base_sha"] {
+                stopped["body"][k] = pass["body"][k].clone();
+            }
+            let p = Projector::default();
+            apply(&p, &c, stopped.clone(), 1).await;
+            let pr = get(&c, "pr.demo.34").await;
+            assert_eq!(pr["waits"]["on"], "gate");
+            assert_eq!(pr.get("task").is_some(), task);
+            if task {
+                assert_eq!(pr["task"]["issue"], 12);
+                assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "build");
+            }
+            apply(&p, &c, pass.clone(), 2).await;
+            assert!(get(&c, "pr.demo.34").await.get("waits").is_none());
+            assert!(
+                c.hub
+                    .doc_get("doc.state.task.demo.34")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let before = picture(&c).await;
+            apply(&Projector::default(), &c, pass, 2).await;
+            assert_eq!(before, picture(&c).await);
+            stopped["body"]["issue"] = json!(12);
+            assert!(matches!(
+                p.handle(&c, &msg(stopped, 3)).await,
+                Handled::Refused(_)
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delayed_not_run_cannot_reopen_a_judged_ask_but_fresh_can() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let failed = built("ready-failed");
+    let mut delayed = retry(&failed);
+    delayed["body"]["id"] = json!("20261220-070100-ab0005");
+    delayed["body"]["started_at"] = json!("20261220T070100Z");
+    let key = "seat.worker.impl.demo.7";
+    apply(&p, &c, seat(&failed), 1).await;
+    apply(&p, &c, failed.clone(), 2).await;
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, delayed.clone(), 3).await;
+        assert!(get(&c, key).await.get("waits").is_none());
+        assert_eq!(get(&c, "task.demo.7").await["state"]["name"], "QUEUED");
+    }
+    let mut fresh = retry(&failed);
+    fresh["body"]["replaces"] = failed["body"]["id"].clone();
+    apply(&Projector::default(), &c, fresh.clone(), 4).await;
+    delayed["body"]["id"] = json!("20261220-070200-ab0006");
+    apply(&Projector::default(), &c, delayed, 5).await;
+    assert_eq!(get(&c, key).await["waits"]["build_id"], fresh["body"]["id"]);
+}
+
+fn test_retry(pass: &Value) -> Value {
+    let mut test = example("evt.tester.not_run.v1", "custom-topic");
+    test["env"]["about"] = pass["env"]["about"].clone();
+    test["body"]["notify_parts"] = pass["body"]["notify_parts"].clone();
+    test["body"]["kind"] = json!("release");
+    test["body"]["build"] = pass["body"]["id"].clone();
+    test
+}
+
+#[tokio::test]
+async fn fresh_replaces_the_source_but_verdict_names_the_handed_off_build() {
+    let key = "seat.worker.impl.demo.7";
+    for retried in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut reused = built("ready-worker");
+        let mut fresh = reused.clone();
+        let source = json!("20261220-010000-ab0001");
+        reused["body"]["reused"] = json!({"from":source,"host":"build-a","how":"pass"});
+        fresh["body"]["replaces"] = source;
+        fresh["body"]["id"] = json!("20261220-030000-ab0002");
+        let mut verdict = example("evt.tester.verdict.v1", "ready-worker");
+        apply(&p, &c, seat(&reused), 1).await;
+        apply(&p, &c, reused.clone(), 2).await;
+        if retried {
+            apply(&p, &c, test_retry(&reused), 3).await;
+            assert_eq!(get(&c, key).await["waits"]["result"], "not-run");
+        }
+        apply(&Projector::default(), &c, fresh.clone(), 4).await;
+        apply(&Projector::default(), &c, verdict.clone(), 5).await;
+        let mut missing = test_retry(&reused);
+        missing["body"].as_object_mut().unwrap().remove("build");
+        apply(&Projector::default(), &c, missing, 6).await;
+        assert_eq!(get(&c, key).await["waits"]["result"], "running");
+        assert!(
+            get(&c, "task.demo.7").await["state"]
+                .get("detail")
+                .is_none()
+        );
+        verdict["body"]["build"] = fresh["body"]["id"].clone();
+        apply(&Projector::default(), &c, verdict, 7).await;
+        apply(&Projector::default(), &c, test_retry(&fresh), 8).await;
+        assert!(get(&c, key).await.get("waits").is_none());
+        assert_eq!(get(&c, "task.demo.7").await["state"]["name"], "QUEUED");
+    }
+}
+
+fn named_tests(ask: &str) -> Value {
+    let mut build = built("iterate-topic");
+    build["body"]["notify_parts"] = json!({"kind":"worker","repo":"demo","issue":12,"role":"impl"});
+    build["env"]["about"]["issue"] = json!(12);
+    build["env"]["about"]["ask"] = json!(ask);
+    build
+}
+
+#[tokio::test]
+async fn one_admission_cannot_settle_a_later_handoff_even_if_first_seen_at_end() {
+    let key = "seat.worker.impl.demo.12";
+    for end_only in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let first = named_tests("named");
+        let fresh = fresh_named(&first);
+        let [mut taken, start, end] = worker_turn("test", "tester");
+        taken["env"]["about"]["ask"] = json!("named");
+        apply(&p, &c, seat(&first), 1).await;
+        apply(&p, &c, first, 2).await;
+        apply(&p, &c, taken, 3).await;
+        apply(&p, &c, if end_only { end.clone() } else { start }, 4).await;
+        assert!(get(&c, key).await.get("waits").is_none());
+        apply(&p, &c, fresh, 5).await;
+        assert_eq!(get(&c, key).await["waits"]["result"], "running");
+        apply(&Projector::default(), &c, end.clone(), 6).await;
+        assert_eq!(get(&c, key).await["waits"]["ask"], "named");
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "test");
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, end, 6).await;
+        assert_eq!(before, picture(&c).await);
+    }
+}
+
+#[tokio::test]
+async fn admission_ask_must_agree_across_turn_and_delivery_evidence() {
+    for notice in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, mut start, mut end] = worker_turn("test", "tester");
+        let first = named_tests("first");
+        let mut second = named_tests("second");
+        second["body"]["id"] = json!("20261220-100100-ab0004");
+        apply(&p, &c, seat(&first), 1).await;
+        apply(&p, &c, first, 2).await;
+        apply(&p, &c, second, 3).await;
+        if notice {
+            apply(&p, &c, taken.clone(), 4).await;
+        }
+        start["env"]["about"]["ask"] = json!("first");
+        apply(&p, &c, start, 5).await;
+        let before = picture(&c).await;
+        let mut conflict = taken;
+        conflict["env"]["about"]["ask"] = json!("second");
+        let mut row = end.clone();
+        row["body"]["notes"][0]["ask"] = json!("second");
+        end["env"]["about"]["ask"] = json!("second");
+        for bad in [end, row, conflict] {
+            assert!(matches!(
+                Projector::default().handle(&c, &msg(bad, 6)).await,
+                Handled::Refused(_)
+            ));
+            assert_eq!(before, picture(&c).await);
+        }
+        assert_eq!(
+            get(&c, "seat.worker.impl.demo.12").await["waits"]["ask"],
+            "second"
+        );
+    }
+}
+
+#[tokio::test]
+async fn release_retry_verdict_can_precede_the_not_run_it_retried() {
+    let pass = built("ready-worker");
+    let original = example("evt.tester.verdict.v1", "ready-worker");
+    let mut delayed = test_retry(&pass);
+    delayed["body"]["replaces"] = original["body"]["id"].clone();
+    // Tester again omits both retry_of and replaces from the verdict.
+    let mut again = original.clone();
+    again["body"]["id"] = json!("20261220-110200-cd0009");
+    let key = "seat.worker.impl.demo.7";
+    for order in [[&again, &delayed], [&delayed, &again]] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, seat(&pass), 1).await;
+        apply(&p, &c, pass.clone(), 2).await;
+        apply(&p, &c, original.clone(), 3).await;
+        apply(&p, &c, order[0].clone(), 4).await;
+        apply(&Projector::default(), &c, order[1].clone(), 5).await;
+        assert!(get(&c, key).await.get("waits").is_none());
+        assert_eq!(get(&c, "task.demo.7").await["state"]["name"], "QUEUED");
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, order[1].clone(), 5).await;
+        assert_eq!(picture(&c).await, before);
+
+        // Neither a restatement of A nor another build's verdict can
+        // displace C. Only fresh work replacing C may reopen the wait.
+        let mut other = original.clone();
+        other["body"]["id"] = json!("20261220-110300-cd0010");
+        other["body"]["build"] = json!("20261220-110300-ab0011");
+        apply(&p, &c, original.clone(), 6).await;
+        apply(&p, &c, other, 7).await;
+        let mut fresh = test_retry(&pass);
+        fresh["body"]["id"] = json!("20261220-110400-cd0012");
+        fresh["body"]["replaces"] = again["body"]["id"].clone();
+        apply(&Projector::default(), &c, fresh.clone(), 8).await;
+        apply(&Projector::default(), &c, delayed.clone(), 9).await;
+        assert_eq!(get(&c, key).await["waits"]["run_id"], fresh["body"]["id"]);
+        assert_eq!(get(&c, "task.demo.7").await["state"]["for"], "test");
+    }
+}
+
+#[tokio::test]
+async fn end_can_supply_the_first_ask_for_an_admitted_test() {
+    for replacement in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let build = named_tests("named");
+        let [_, start, mut end] = worker_turn("test", "tester");
+        end["env"]["about"]["ask"] = json!("named");
+        let key = "seat.worker.impl.demo.12";
+        apply(&p, &c, seat(&build), 1).await;
+        apply(&p, &c, build.clone(), 2).await;
+        apply(&p, &c, start, 3).await;
+        assert_eq!(get(&c, key).await["waits"]["ask"], "named");
+        if replacement {
+            apply(&p, &c, fresh_named(&build), 4).await;
+        }
+        apply(&Projector::default(), &c, end.clone(), 5).await;
+        assert_eq!(get(&c, key).await.get("waits").is_some(), replacement);
+        assert_eq!(
+            get(&c, "task.demo.12").await.get("waits").is_some(),
+            replacement
+        );
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, end, 5).await;
+        assert_eq!(picture(&c).await, before);
+    }
+}
+
+fn fresh_named(build: &Value) -> Value {
+    let mut fresh = build.clone();
+    fresh["body"]["replaces"] = build["body"]["id"].clone();
+    fresh["body"]["id"] = json!("20261220-090100-ab0003");
+    fresh
+}
+
+#[tokio::test]
+async fn delayed_first_admission_needs_the_replacement_build_after_fresh() {
+    let key = "seat.worker.impl.demo.12";
+    for evidence in ["old", "missing", "wrong-ask", "wrong-seat", "fresh"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let old = named_tests("named");
+        let fresh = fresh_named(&old);
+        let mut run = example("evt.tester.run.v1", "custom-started");
+        let mut ended = example("evt.tester.run.v1", "custom-ended");
+        for event in [&mut run, &mut ended] {
+            event["env"]["about"] = old["env"]["about"].clone();
+            event["body"]["task"] = json!({"repo":"demo","issue":12});
+            event["body"]["kind"] = json!("named");
+        }
+        run["body"]["asker"] = old["body"]["notify_parts"].clone();
+        run["body"]["build"] = fresh["body"]["id"].clone();
+        match evidence {
+            "old" => run["body"]["build"] = old["body"]["id"].clone(),
+            "wrong-ask" => run["env"]["about"]["ask"] = json!("other"),
+            "wrong-seat" => run["body"]["asker"]["role"] = json!("debug"),
+            _ => {}
+        }
+        let [_, mut start, mut end] = worker_turn("test", "tester");
+        for turn in [&mut start, &mut end] {
+            turn["body"]["notes"][0]["id"] =
+                json!(format!("test-{}", run["body"]["run"].as_str().unwrap()));
+            turn["env"]["about"]["ask"] = json!("named");
+        }
+        apply(&p, &c, seat(&old), 1).await;
+        apply(&p, &c, old, 2).await;
+        let place = if evidence == "old" { 3 } else { 6 };
+        apply(&p, &c, fresh, 5).await;
+        if evidence != "missing" {
+            apply(&Projector::default(), &c, run, place).await;
+            apply(&Projector::default(), &c, ended, place + 1).await;
+        }
+        apply(&Projector::default(), &c, start, 8).await;
+        apply(&Projector::default(), &c, end.clone(), 9).await;
+        for doc in [key, "task.demo.12"] {
+            assert_eq!(
+                get(&c, doc).await.get("waits").is_none(),
+                evidence == "fresh",
+                "{evidence} {doc}"
+            );
+        }
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, end, 9).await;
+        assert_eq!(before, picture(&c).await);
+    }
+}
+
+#[tokio::test]
+async fn report_can_be_first_admitted_or_correlated_at_turn_end() {
+    for (started, matching) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (_, c) = context();
+        let [_, start, mut end] = worker_turn("report", "seat-d");
+        let mut asked = example("evt.roles.asked.v1", "debug-run");
+        asked["env"].as_object_mut().unwrap().remove("seat");
+        asked["env"]["seat_parts"] = end["body"]["seat"].clone();
+        end["env"]["about"]["ask"] = json!(if matching { "event-1" } else { "other" });
+        apply(&Projector::default(), &c, asked, 1).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["detail"], "report");
+        if started {
+            apply(&Projector::default(), &c, start, 2).await;
+            assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+        }
+        apply(&Projector::default(), &c, end.clone(), 3).await;
+        assert_eq!(
+            get(&c, "task.demo.12").await.get("waits").is_none(),
+            matching
+        );
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, end, 3).await;
+        assert_eq!(before, picture(&c).await);
+    }
+}
+
+#[tokio::test]
+async fn fresh_test_not_run_survives_its_predecessors_late_verdict() {
+    let pass = built("ready-worker");
+    let a = example("evt.tester.verdict.v1", "ready-worker");
+    let mut b = a.clone();
+    b["body"]["id"] = json!("20261220-110000-cd0007");
+    b["body"]["replaces"] = a["body"]["id"].clone();
+    let mut stopped = test_retry(&pass);
+    stopped["body"]["replaces"] = b["body"]["id"].clone();
+    let mut next = b.clone();
+    next["body"]["id"] = json!("20261220-110030-cd0011");
+    next["body"]["replaces"] = b["body"]["id"].clone();
+    let mut after_next = stopped.clone();
+    after_next["body"]["replaces"] = next["body"]["id"].clone();
+    let key = "seat.worker.impl.demo.7";
+    for order in [
+        &[&stopped, &b][..],
+        &[&b, &stopped],
+        &[&after_next, &next, &b],
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, seat(&pass), 1).await;
+        apply(&p, &c, pass.clone(), 2).await;
+        apply(&p, &c, a.clone(), 3).await;
+        // The same predecessor on a different build cannot claim the link.
+        let mut wrong = stopped.clone();
+        wrong["body"]["build"] = json!("20261220-110300-ab0011");
+        wrong["body"]["id"] = json!("20261220-110300-cd0010");
+        apply(&p, &c, wrong, 4).await;
+        for (i, event) in order.iter().enumerate() {
+            assert!(get(&c, key).await.get("waits").is_none());
+            apply(&p, &c, (*event).clone(), 5 + i as u64).await;
+        }
+        let wait = &get(&c, key).await["waits"];
+        assert_eq!(wait["run_id"], stopped["body"]["id"]);
+        assert_eq!(wait["since"], stopped["env"]["time"]);
+        assert_eq!(wait["reason"], stopped["body"]["reason"]);
+        let task = get(&c, "task.demo.7").await;
+        assert_eq!(task["state"]["for"], "test");
+        assert_eq!(task["state"]["detail"], stopped["body"]["reason"]);
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, order[0].clone(), 5).await;
+        assert_eq!(picture(&c).await, before);
+
+        let mut again = a.clone();
+        again["body"]["id"] = json!("20261220-110400-cd0012");
+        apply(&Projector::default(), &c, again, 8).await;
+        apply(&Projector::default(), &c, stopped.clone(), 9).await;
+        assert!(get(&c, key).await.get("waits").is_none());
+        assert_eq!(get(&c, "task.demo.7").await["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn replay_excludes_helper_correlations_refused_live() {
+    let ask = example("evt.roles.asked.v1", "debug-run");
+    let anchor = seat(&named_tests("named"));
+    for mut bad in [ask.clone(), example("evt.roles.done.v2", "debug")] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, anchor.clone(), 1).await;
+        let before = picture(&c).await;
+        bad["env"]["about"]["ask"] = json!("different-ask");
+        let message = msg(bad, 2);
+        assert!(matches!(p.handle(&c, &message).await, Handled::Refused(_)));
+        c.hub
+            .doc_create(
+                "doc.state.event.00000000000000000002",
+                json!({"message":message.to_json()}),
+            )
+            .await
+            .unwrap();
+        apply(&Projector::default(), &c, anchor.clone(), 1).await;
+        assert_eq!(picture(&c).await, before);
+
+        let mut valid = ask.clone();
+        valid["env"]["about"]["ask"] = json!("event-3");
+        apply(&Projector::default(), &c, valid, 3).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["detail"], "report");
+    }
+}
+
+#[tokio::test]
+async fn release_wait_follows_replacements_in_every_publication_order() {
+    let pass = built("ready-worker");
+    let a = example("evt.tester.verdict.v1", "ready-worker");
+    let key = "seat.worker.impl.demo.7";
+    // After A, either fresh B judges and fresh C stops, or B stops
+    // and again C judges or stops without naming B. All three records
+    // can be saved before any of their results reach EVT.
+    for (again, settled) in [(true, false), (true, true), (false, false)] {
+        let mut b = if again { test_retry(&pass) } else { a.clone() };
+        b["body"]["id"] = json!("20261220-110000-cd0007");
+        b["body"]["replaces"] = a["body"]["id"].clone();
+        let mut last = if settled {
+            a.clone()
+        } else {
+            test_retry(&pass)
+        };
+        last["body"]["id"] = json!("20261220-110100-cd0008");
+        if !settled {
+            last["body"]["reason"] = json!("last attempt stopped");
+        }
+        if !again {
+            last["body"]["replaces"] = b["body"]["id"].clone();
+        }
+        let events = [&a, &b, &last];
+        for order in [
+            [2, 0, 1],
+            [2, 1, 0],
+            [1, 2, 0],
+            [1, 0, 2],
+            [0, 2, 1],
+            [0, 1, 2],
+        ] {
+            let (_, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, seat(&pass), 1).await;
+            apply(&p, &c, pass.clone(), 2).await;
+            for (i, index) in order.into_iter().enumerate() {
+                apply(&p, &c, events[index].clone(), 3 + i as u64).await;
+                if !settled && (order == [2, 1, 0] || (!again && order[0] == 2)) {
+                    assert_eq!(
+                        get(&c, key).await["waits"]["run_id"],
+                        last["body"]["id"],
+                        "{order:?} at {i}"
+                    );
+                    assert_eq!(
+                        get(&c, "task.demo.7").await["state"]["detail"],
+                        last["body"]["reason"]
+                    );
+                }
+                if settled && order[0] == 2 {
+                    assert!(
+                        get(&c, key).await.get("waits").is_none(),
+                        "{order:?} at {i}"
+                    );
+                    assert_eq!(get(&c, "task.demo.7").await["state"]["name"], "QUEUED");
+                }
+            }
+            let seat = get(&c, key).await;
+            let task = get(&c, "task.demo.7").await;
+            if settled {
+                assert!(seat.get("waits").is_none(), "{order:?}");
+                assert_eq!(task["state"]["name"], "QUEUED", "{order:?}");
+            } else {
+                assert_eq!(seat["waits"]["run_id"], last["body"]["id"], "{order:?}");
+                assert_eq!(seat["waits"]["reason"], last["body"]["reason"], "{order:?}");
+                assert_eq!(task["state"]["for"], "test", "{order:?}");
+                assert_eq!(task["state"]["detail"], last["body"]["reason"]);
+            }
+            let before = picture(&c).await;
+            apply(&Projector::default(), &c, events[order[2]].clone(), 5).await;
+            assert_eq!(before, picture(&c).await, "{order:?}");
+            if settled {
+                // C still owns the verdict. Fresh against C can reopen it.
+                let mut fresh = test_retry(&pass);
+                fresh["body"]["id"] = json!("20261220-110200-cd0009");
+                fresh["body"]["replaces"] = last["body"]["id"].clone();
+                apply(&Projector::default(), &c, fresh.clone(), 6).await;
+                assert_eq!(get(&c, key).await["waits"]["run_id"], fresh["body"]["id"]);
+            }
+        }
+    }
+}
+
+#[path = "topic_admission.rs"]
+mod topic_admission;
+
+fn release_start(stop: &Value) -> Value {
+    let mut start = example("evt.tester.run.v1", "gate-release-started");
+    start["env"]["about"] = stop["env"]["about"].clone();
+    let b = &mut start["body"];
+    b.as_object_mut().unwrap().remove("by");
+    b["asker"] = stop["body"]["notify_parts"].clone();
+    b["build"] = stop["body"]["build"].clone();
+    b["task"] = json!({"repo":"demo","issue":7});
+    b["run"] = stop["body"]["id"].clone();
+    start
+}
+
+#[tokio::test]
+async fn delayed_unlinked_stop_cannot_displace_a_later_fresh_attempt() {
+    let pass = built("ready-worker");
+    let mut prior = test_retry(&pass);
+    prior["body"]["reason"] = json!("first attempt");
+    let verdict = example("evt.tester.verdict.v1", "ready-worker");
+    let mut fresh = test_retry(&pass);
+    fresh["body"]["id"] = json!("20261220-110400-cd0011");
+    fresh["body"]["replaces"] = verdict["body"]["id"].clone();
+    for starts in [true, false] {
+        let mut events = vec![seat(&pass), pass.clone()];
+        if starts {
+            // Both stamps are identical. The run starts order the attempts.
+            events.push(release_start(&prior));
+        } else {
+            prior["body"]["started_at"] = json!("20261220T110000Z");
+        }
+        events.push(verdict.clone());
+        if starts {
+            events.push(release_start(&fresh));
+        }
+        events.extend([fresh.clone(), prior.clone()]);
+        let (_, c) = context();
+        let p = Projector::default();
+        for (i, e) in events.iter().enumerate() {
+            apply(&p, &c, e.clone(), i as u64 + 1).await;
+        }
+        let seat = get(&c, "seat.worker.impl.demo.7").await;
+        assert_eq!(seat["waits"]["run_id"], fresh["body"]["id"]);
+        assert_eq!(
+            get(&c, "task.demo.7").await["state"]["detail"],
+            fresh["body"]["reason"]
+        );
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, events[0].clone(), 1).await;
+        assert_eq!(picture(&c).await, before);
+    }
+}
+
+async fn check_release_prefix(events: &[Value], retry: Option<&Value>) {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (i, event) in events.iter().enumerate() {
+        apply(&p, &c, event.clone(), i as u64 + 1).await;
+    }
+    let seat = get(&c, "seat.worker.impl.demo.7").await;
+    let task = get(&c, "task.demo.7").await;
+    if let Some(stop) = retry {
+        assert_eq!(seat["waits"]["run_id"], stop["body"]["id"]);
+        assert_eq!(seat["waits"]["reason"], stop["body"]["reason"]);
+        assert_eq!(task["state"]["for"], "test");
+        assert_eq!(task["state"]["detail"], stop["body"]["reason"]);
+    } else {
+        assert!(seat.get("waits").is_none());
+        assert_eq!(task["state"]["name"], "QUEUED");
+    }
+    let before = picture(&c).await;
+    apply(&Projector::default(), &c, events[0].clone(), 1).await;
+    assert_eq!(picture(&c).await, before);
+
+    let (_, repaired) = context();
+    for (i, event) in events.iter().enumerate().rev() {
+        apply(
+            &Projector::default(),
+            &repaired,
+            event.clone(),
+            i as u64 + 1,
+        )
+        .await;
+    }
+    assert_eq!(picture(&repaired).await, before);
+}
+
+#[tokio::test]
+async fn recovered_older_start_cannot_displace_the_stopped_retry() {
+    let pass = built("ready-worker");
+    let a = example("evt.tester.verdict.v1", "ready-worker");
+    let mut b = test_retry(&pass);
+    b["body"]["replaces"] = a["body"]["id"].clone();
+    let mut c = test_retry(&pass);
+    c["body"]["id"] = json!("20261220-110200-cd0009");
+    c["body"]["started_at"] = json!("20261220T110200Z");
+    c["env"]["time"] = json!("20261220T110210Z");
+    b["env"]["time"] = json!("20261220T110220Z");
+    c["body"]["reason"] = json!("retry stopped");
+    // B's start publication failed. Recovery publishes both B events
+    // only after C has already started and stopped on the same tester.
+    let mut events = vec![
+        seat(&pass),
+        pass,
+        release_start(&c),
+        c.clone(),
+        release_start(&b),
+        b,
+    ];
+    check_release_prefix(&events, Some(&c)).await;
+    events.push(a);
+    check_release_prefix(&events, Some(&c)).await;
+}
+
+#[tokio::test]
+async fn newer_verdict_settles_the_stop_while_its_predecessor_is_missing() {
+    let pass = built("ready-worker");
+    let a = example("evt.tester.verdict.v1", "ready-worker");
+    let mut b = test_retry(&pass);
+    b["body"]["replaces"] = a["body"]["id"].clone();
+    let mut c = a.clone();
+    c["body"]["id"] = json!("20261220-110200-cd0009");
+    c["body"]["started_at"] = json!("20261220T110200Z");
+    c["env"]["time"] = json!("20261220T110210Z");
+    let mut events = vec![
+        seat(&pass),
+        pass.clone(),
+        release_start(&b),
+        release_start(&c),
+        b.clone(),
+        c,
+    ];
+    check_release_prefix(&events, None).await;
+    events.push(a.clone());
+    check_release_prefix(&events, None).await;
+
+    // Conversely, if B replaces a missing intermediate verdict, the
+    // original A is older even when its start appears after B's.
+    b["body"]["replaces"] = json!("20261220-110000-cd0007");
+    let older = [
+        seat(&pass),
+        pass,
+        release_start(&b),
+        release_start(&a),
+        b.clone(),
+        a,
+    ];
+    check_release_prefix(&older, Some(&b)).await;
+}

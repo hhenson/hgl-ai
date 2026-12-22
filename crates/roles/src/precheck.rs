@@ -182,6 +182,7 @@ impl Worker<'_> {
                     .limits
                     .memcap_gb
                     .saturating_mul(1 << 30),
+                cpus: self.bridge.config().limits.turn_cpus,
                 kill_grace: self.bridge.options().kill_grace,
                 max_line: 0,
                 method: self.bridge.options().cap_method,

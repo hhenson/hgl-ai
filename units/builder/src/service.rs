@@ -26,6 +26,7 @@ pub use admin::Admin;
 mod inventory;
 mod landing;
 mod owner;
+pub(crate) use owner::waits_doc;
 mod progress;
 mod queue;
 mod routing;
@@ -211,6 +212,7 @@ pub struct Worker {
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
+    kept: Arc<owner::Kept>,
     shutdown: Cancel,
     finished: Arc<tokio::sync::Notify>,
 }
@@ -229,6 +231,7 @@ impl Worker {
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
             cleanup: Default::default(),
+            kept: Default::default(),
             shutdown: Cancel::default(),
         }
     }
@@ -392,7 +395,7 @@ impl Worker {
             || b["host"].as_str().is_some_and(|a| a != self.lane.cfg.host)
         {
             unsupported(h.as_ref(), r);
-            return finish(h.as_ref(), d, None).await;
+            return self.finish(h.as_ref(), d, None).await;
         }
         ensure!(!cancel.is_cancelled(), "ended");
         if let Some(id) = r["for"].as_str() {
@@ -461,11 +464,15 @@ impl Worker {
         // wait for a fresh build queued behind it on a single-slot lane.
         drop(permit);
         let mut released = false;
+        let mut freed = true;
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
         } else {
             admit_while(h.as_ref(), r, &name, cancel, async {
-                self.free(&tree_key, id).await?;
+                ensure!(
+                    self.free(&tree_key, id).await?,
+                    "an earlier command may still run in the checkout"
+                );
                 drop(main_guard.take());
                 released = true;
                 Ok(())
@@ -503,14 +510,16 @@ impl Worker {
                 tree_key = job.tree_key.clone();
             }
             let result = self.execute(h.clone(), r, job, cancel.clone()).await?;
-            self.free(&tree_key, id).await?;
+            freed = self.free(&tree_key, id).await?;
             released = true;
             result
         };
         if !released {
-            self.free(&tree_key, id).await?;
+            freed = self.free(&tree_key, id).await?;
         }
-        r.as_object_mut().unwrap().remove("taking_tree");
+        if freed {
+            r.as_object_mut().unwrap().remove("taking_tree");
+        }
         self.complete(h.as_ref(), d, summary, cancel).await
     }
     async fn complete(
@@ -530,7 +539,7 @@ impl Worker {
             .unwrap()
             .extend(portable.as_object().unwrap().clone());
         if cancel.is_cancelled() {
-            return finish(h, d, Some("ended")).await;
+            return self.finish(h, d, Some("ended")).await;
         }
         if h.host().is_some() && r["status"] == "pass" && r["purpose"] == "artifact" {
             r["package_present"] = self.has_package(work(r)).into();
@@ -546,9 +555,10 @@ impl Worker {
                 .unwrap_or_else(|| "build stopped".into())
                 .into();
         }
-        finish(h, d, None).await
+        self.finish(h, d, None).await
     }
     async fn prepare(&self, h: &dyn Hub, r: &Value) -> Result<Prepared> {
+        self.free_kept(h, Some(&owner::place(r))).await;
         let lane = self.lane.clone();
         let input = r.clone();
         let mut job =
@@ -558,7 +568,7 @@ impl Worker {
         }
         Ok(job)
     }
-    async fn free(&self, key: &str, id: &str) -> Result<()> {
+    async fn free(&self, key: &str, id: &str) -> Result<bool> {
         let lane = self.lane.clone();
         let tree = key.to_owned();
         let user = id.to_owned();
@@ -597,6 +607,7 @@ impl Worker {
                 self.recover(h.as_ref(), id, None).await?;
             }
         }
+        self.free_kept(h.as_ref(), None).await;
         if h.host().is_some() {
             self.resume_artifacts(h.clone(), true).await?;
             // Recovery may have finished a build without waking its peers.
@@ -608,28 +619,42 @@ impl Worker {
         let mut d = get(h, id).await?;
         ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if pending(&d.value) {
-            if d.value
-                .as_object_mut()
-                .unwrap()
-                .remove("taking_tree")
-                .is_some()
-            {
-                let lane = self.lane.clone();
-                let user = id.to_owned();
-                tokio::task::spawn_blocking(move || lane.free_owned(&user)).await??;
+            if !d.value["taking_tree"].is_null() && self.free_owned(id).await? {
+                d.value.as_object_mut().unwrap().remove("taking_tree");
             }
             // Checkout can be the first time we see the requested steps.
             if let Some(error) = error {
                 if error.is::<crate::lane::InvalidSteps>() {
                     d.value["not_run_cause"] = "invalid-request".into();
                 }
-                finish(h, d, Some(&error.to_string())).await
+                self.finish(h, d, Some(&error.to_string())).await
             } else {
-                finish(h, d, Some("builder restarted")).await
+                self.finish(h, d, Some("builder restarted")).await
             }
         } else {
+            self.kept.add(&d.value);
             publish(h, &d.value).await
         }
+    }
+    async fn finish(&self, h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
+        if let Some(reason) = why {
+            let r = &mut d.value;
+            r["status"] = "not-run".into();
+            r["reason"] = crate::redact::single_line(reason, 240).into();
+            r["ended_at"] = utc_stamp(h.clock().now()).into();
+            if matches!(reason, "ended" | "builder restarted") {
+                r["not_run_cause"] = "ended".into();
+            }
+        }
+        if !judged(&d.value)
+            && let Some(test) = asked_body(&d.value["asked"]).get("test").cloned()
+        {
+            d.value["test"] = test;
+        }
+        h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        // The row has ended now, whether or not its result can be published.
+        self.kept.add(&d.value);
+        publish(h, &d.value).await
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let d = self.stop(h, id).await?;
@@ -789,25 +814,6 @@ fn not_run(h: &dyn Hub, r: &mut Value, reason: &str, cause: Option<&str>) {
     r["ended_at"] = utc_stamp(h.clock().now()).into();
 }
 
-async fn finish(h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
-    if let Some(reason) = why {
-        let r = &mut d.value;
-        r["status"] = "not-run".into();
-        r["reason"] = crate::redact::single_line(reason, 240).into();
-        r["ended_at"] = utc_stamp(h.clock().now()).into();
-        if matches!(reason, "ended" | "builder restarted") {
-            r["not_run_cause"] = "ended".into();
-        }
-    }
-    if !judged(&d.value)
-        && let Some(test) = asked_body(&d.value["asked"]).get("test").cloned()
-    {
-        d.value["test"] = test;
-    }
-    h.doc_update(&d.name, d.value.clone(), d.revision).await?;
-    publish(h, &d.value).await
-}
-
 /// v2's publication settlement. An event precedes its note. The immutable
 /// publication ids survive a lost ack between either send and the last CAS.
 fn change(r: &Value) -> About {
@@ -832,6 +838,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
     let mut body = r.clone();
     let about = change(r);
     for k in [
+        "taking_tree",
         "ready_key",
         "work_key",
         "checked_base",

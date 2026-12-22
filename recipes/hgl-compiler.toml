@@ -22,6 +22,17 @@ env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRA
 # Native steps may overlap across Cargo groups. Each SDK mode has its own
 # Cargo target and native cache. Job estimates and working budgets leave
 # room for linkers and test processes alongside native compiles (#2035).
+#
+# Caps marked #2975 are about 1.3 times the highest peak in the hub's records
+# of 117 Linux builds (2026-12-03 to 12-22, GiB; none hit a cap):
+#   sdk-plain 13.2, runtime-sanitize 10.4, runtime-plain 10.3, core-cases 7.9.
+#   sdk-sanitize 21.8: a checkout with no gate list runs the full suite, so
+#   this is sdk-sanitize-full's peak. The gate list alone peaked at 16.0.
+#   sdk-full 12.5: two runs at 12 jobs or fewer, so its cap keeps more room.
+# Linux admission reserves the larger of jobs x memory_per_job_mib and the
+# recent peak plus margin, the latter clamped to the cap. The SDK, core-cases
+# and test estimates drop too, at the same maximum job count. test keeps its
+# cap: macOS reserves it and sizes sibling groups from it.
 
 # A pull request that changes a release note is a release cut (hgl-ai#2441): its gate
 # plans the nightly and its passing builds must hold the full suites the nightly runs,
@@ -96,7 +107,8 @@ parser = "cargo"
 name = "check-analyser-layers"
 on = ["pull-request"]
 paths = ["crates/hgl_analyser/**"]
-env = { HGL_AI_REQUIRES_BASE = "1" }
+# Only the base's layers.toml is read, so a pass follows the base's tree (hgl-ai#2932).
+env = { HGL_AI_REQUIRES_BASE = "1", HGL_AI_BASE_COMPARISON = "tree" }
 run.default = '''
 set -e
 ref=${HGL_AI_BASE_SHA:-}
@@ -145,8 +157,8 @@ on = ["main", "pull-request", "workflow-dispatch"]
 run.default = "cargo test --workspace --locked --message-format=json"
 run.macos = "cargo test --workspace --locked --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
 parallel_safe = true
-memory_per_job_mib = 512
-job_budget_mib = 6144
+memory_per_job_mib = 448
+job_budget_mib = 5376
 memcap_gb = 8
 time = "60m"
 parser = "cargo"
@@ -200,7 +212,7 @@ cargo_group = "cpp-plain"
 parallel_safe = true
 memory_per_job_mib = 1024
 job_budget_mib = 10240
-memcap_gb = 36
+memcap_gb = 14 # #2975
 time = "30m"
 parser = "gcc"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
@@ -247,7 +259,7 @@ cargo_group = "cpp-sanitize"
 parallel_safe = true
 memory_per_job_mib = 1536
 job_budget_mib = 12288
-memcap_gb = 40
+memcap_gb = 14 # #2975
 time = "30m"
 parser = "gcc"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
@@ -296,9 +308,9 @@ platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "" }
 cargo_group = "sdk"
 parallel_safe = true
-memory_per_job_mib = 1024
-job_budget_mib = 20480
-memcap_gb = 36
+memory_per_job_mib = 768
+job_budget_mib = 15360
+memcap_gb = 18 # #2975
 time = "90m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
@@ -322,9 +334,9 @@ platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "" }
 cargo_group = "sdk"
 parallel_safe = true
-memory_per_job_mib = 1024
-job_budget_mib = 20480
-memcap_gb = 36
+memory_per_job_mib = 768
+job_budget_mib = 15360
+memcap_gb = 20 # #2975
 time = "90m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
@@ -388,9 +400,9 @@ platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
 cargo_group = "sdk-sanitize"
 parallel_safe = true
-memory_per_job_mib = 1536
-job_budget_mib = 30720
-memcap_gb = 44
+memory_per_job_mib = 1024
+job_budget_mib = 20480
+memcap_gb = 29 # #2975
 time = "120m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
@@ -445,9 +457,9 @@ platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "core"
 parallel_safe = true
-memory_per_job_mib = 1280
-job_budget_mib = 12288
-memcap_gb = 16
+memory_per_job_mib = 1024
+job_budget_mib = 9216
+memcap_gb = 11 # #2975
 time = "60m"
 parser = "lines"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]

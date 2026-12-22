@@ -4,6 +4,8 @@ use hgl_ai_kit::{Hub, Running};
 use std::sync::Arc;
 
 use crate::cut;
+mod converge;
+mod lineage;
 mod overrides;
 mod replay;
 mod requests;
@@ -196,6 +198,71 @@ async fn deliver_build(p: &mut Player, service: &mut Running, built: &Value) {
         .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
         .await;
     assert_eq!(status.handled.last().unwrap().2, Handled::Done);
+}
+
+#[tokio::test]
+async fn packed_gate_needs_no_tree_and_keeps_logs_until_task_close() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: p.connect("tester"),
+    };
+    // The primary and gate checkouts can both be occupied. No tree
+    // operation is available, even during restart and task cleanup.
+    let start = || async {
+        let cfg = serde_json::from_value(json!({
+            "host":"test-a", "root":dir.path(), "contracts":"unused",
+            "tree":dir.path().join("unavailable")
+        }))
+        .unwrap();
+        let w = Worker::new(Lane::new(cfg).unwrap());
+        w.start(ctx.hub.clone()).await.unwrap();
+        let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone());
+        (w, tester)
+    };
+    let (built, server) = pack(&p).await;
+    let (w, tester) = start().await;
+    assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
+    w.drained().await;
+    let verdicts = events(&p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
+    assert_eq!(verdicts[0].body["status"], "pass");
+    let id = verdicts[0].body["id"].as_str().unwrap();
+    let index = dir.path().join("index").join(id);
+    let run: std::path::PathBuf = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    assert!(run.join("work/artifacts/pack/tests/check").is_file());
+    w.shutdown().await;
+    drop(tester);
+    server.abort();
+
+    crate::lane::prune_logs(&dir.path().join("logs"), 0);
+    let (w, tester) = start().await;
+    let mut log = fixture(&p, "req.tester.log.v1", "step.json");
+    log["body"]["id"] = id.into();
+    log["body"]["step"] = "unit".into();
+    let reply = tester.request(&ctx, &message(&log)).await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    let bytes = STANDARD
+        .decode(reply.value.unwrap()["data"].as_str().unwrap())
+        .unwrap();
+    assert!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .contains("test unit ... ok")
+    );
+    let mut close = fixture(&p, "evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = built["env"]["about"].clone();
+    close["body"]["action"] = "closed".into();
+    assert_eq!(tester.handle(&ctx, &message(&close)).await, Handled::Done);
+    assert!(!run.exists());
+    assert!(!index.exists());
+    assert_eq!(
+        tester.request(&ctx, &message(&log)).await,
+        Reply::value(json!({"gone":"with-task","task":{"repo":"demo","issue":12}}))
+    );
+    w.shutdown().await;
 }
 
 #[tokio::test]

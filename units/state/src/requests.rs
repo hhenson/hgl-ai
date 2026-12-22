@@ -1,0 +1,484 @@
+//! A result answers an envelope, even when a retry changes the work ID.
+//! The publisher is the builder or tester. Only the result names the asker.
+use super::*;
+use hgl_ai_kit::hub::Seat;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Request {
+    pub seat: String,
+    task: Option<Task>,
+    pub ask: String,
+}
+
+impl Request {
+    pub fn for_task(&self, t: &Task) -> bool {
+        self.task.as_ref() == Some(t)
+    }
+
+    pub fn read(e: &Event) -> Result<Option<Self>, ()> {
+        let b = e.b;
+        let env = &e.msg.env;
+        if env.sender.split('.').next() != Some(e.unit) {
+            return Err(());
+        }
+        let parts = b.get("notify_parts");
+        let target = match (b.get("notify"), parts) {
+            (None, None) => None,
+            (Some(Value::String(name)), None) => Some(Seat::Control { name: name.clone() }),
+            (None, Some(parts)) if e.kind != "evt.builder.built" || env.v == 2 => {
+                let seat = serde_json::from_value::<Seat>(parts.clone()).map_err(|_| ())?;
+                if matches!(seat, Seat::Control { .. }) {
+                    return Err(());
+                }
+                Some(seat)
+            }
+            _ => return Err(()),
+        };
+        // A custom test can use a gate build's artifacts. Its purpose is
+        // inherited from the build, while its kind identifies role work.
+        let role = match (e.unit, text(&b["kind"])) {
+            ("tester", "custom") => true,
+            ("tester", "rehearsal") => false,
+            _ => !matches!(
+                text(&b["purpose"]),
+                "gate" | "release" | "artifact" | "nightly"
+            ),
+        };
+        if !role {
+            return if target.is_none() { Ok(None) } else { Err(()) };
+        }
+        let Some(ask) = e.about["ask"].as_str() else {
+            // Some historical control summaries predate ask correlation.
+            return if target.is_none() || (parts.is_none() && env.v == 1) {
+                Ok(None)
+            } else {
+                Err(())
+            };
+        };
+        let seat = target.ok_or(())?.key().map_err(|_| ())?;
+        Ok(Some(Self {
+            seat,
+            task: e.task(),
+            ask: ask.into(),
+        }))
+    }
+}
+
+struct Pending {
+    request: Request,
+    wait: Value,
+    custom: bool,
+    place: u64,
+}
+
+struct Build {
+    // Tester reports the handed-off ID. Fresh replaces the original work.
+    id: String,
+    work: String,
+}
+
+fn retry_wait(e: &Event) -> Value {
+    let b = e.b;
+    let test = e.unit == "tester";
+    let on = if test { "test" } else { "build" };
+    let mut wait = json!({"on":on, "since":e.stamp, "ask":e.about["ask"],
+        "result":"not-run", "reason":b["reason"]});
+    wait[if test { "run_id" } else { "build_id" }] = b["id"].clone();
+    wait[e.unit] = b["host"].clone();
+    if let Some(cause) = b.get("not_run_cause") {
+        wait["cause"] = cause.clone();
+    }
+    wait
+}
+
+// Fresh names the verdict it replaces. Again omits that link, and any
+// result may be published before its predecessors. Preserve every verdict
+// until explicit replacement evidence accounts for it, even if another
+// unlinked verdict arrived later.
+#[derive(Default)]
+struct Release {
+    verdicts: BTreeMap<String, RunStart>,
+    replaced: BTreeSet<String>,
+    starts: BTreeMap<String, u64>,
+    retry: Option<Stopped>,
+}
+
+struct RunStart {
+    tester: String,
+    stamp: String,
+    place: Option<u64>,
+}
+
+impl RunStart {
+    fn later_than(&self, other: &Self) -> Option<bool> {
+        // Recovery can publish a start after its retry has already
+        // finished. Distinct stored stamps on one tester take precedence.
+        if self.tester == other.tester && self.stamp != other.stamp {
+            return Some(self.stamp > other.stamp);
+        }
+        Some(self.place? > other.place?)
+    }
+}
+
+struct Stopped {
+    wait: Value,
+    start: RunStart,
+    fresh: bool,
+}
+
+impl Stopped {
+    fn supersedes(&self, old: &Self) -> bool {
+        if let Some(later) = self.start.later_than(&old.start) {
+            return later;
+        }
+        // Again omits retry_of. At equal precision keep its unlinked
+        // stop over a late fresh stop that only names the old verdict.
+        !self.fresh || old.fresh
+    }
+}
+
+enum Change {
+    Keep,
+    Settle,
+    Wait(Value),
+}
+
+impl Release {
+    fn record(&mut self, e: &Event) -> Change {
+        let parent = e.b["replaces"].as_str();
+        if let Some(id) = parent
+            && !self.replaced.insert(id.into())
+        {
+            return Change::Keep;
+        }
+        let start = RunStart {
+            tester: text(&e.b["host"]).into(),
+            stamp: text(&e.b["started_at"]).into(),
+            place: self.starts.get(text(&e.b["id"])).copied(),
+        };
+        if e.kind == "evt.tester.verdict" {
+            self.verdicts
+                .entry(pipeline::ResultWork::read(e).id)
+                .or_insert(start);
+        } else {
+            let stop = Stopped {
+                wait: retry_wait(e),
+                start,
+                fresh: parent.is_some(),
+            };
+            if self.retry.as_ref().is_none_or(|old| stop.supersedes(old)) {
+                self.retry = Some(stop);
+            }
+        }
+
+        let mut active = self
+            .verdicts
+            .iter()
+            .filter(|(id, _)| !self.replaced.contains(*id))
+            .map(|(_, start)| start)
+            .peekable();
+        if active.peek().is_none() {
+            return self
+                .retry
+                .as_ref()
+                .map_or(Change::Keep, |stop| Change::Wait(stop.wait.clone()));
+        }
+        // An older verdict might still be linked to the stop by a
+        // missing predecessor. A later live verdict settles it already.
+        if let Some(stop) = &self.retry
+            && self
+                .replaced
+                .iter()
+                .any(|id| !self.verdicts.contains_key(id))
+            && !active.any(|start| start.later_than(&stop.start) == Some(true))
+        {
+            return Change::Keep;
+        }
+        // Hide the stop while a verdict stands. Its replacement and
+        // the retry of that replacement may both precede it on EVT.
+        Change::Settle
+    }
+}
+
+// Either producer can publish a not-run after its retry has finished.
+// Keep judged work past settlement so only a fresh replacement can reopen it.
+#[derive(Default)]
+struct Attempts {
+    build: Option<Build>,
+    replaced: BTreeSet<String>,
+    release: Release,
+}
+
+impl Attempts {
+    fn accepts(&self, e: &Event, pending: Option<&Pending>) -> bool {
+        let b = e.b;
+        let work = pipeline::ResultWork::read(e);
+        if self.replaced.iter().any(|id| work.uses(id)) {
+            return false;
+        }
+        if e.unit == "builder" {
+            return match &self.build {
+                Some(build) => b["replaces"] == build.work,
+                None => pending.is_some_and(|p| p.wait["on"] == "build"),
+            };
+        }
+        if self
+            .build
+            .as_ref()
+            .is_some_and(|build| b["build"] != build.id)
+            || b["replaces"]
+                .as_str()
+                .is_some_and(|id| self.replaced.contains(id))
+        {
+            return false;
+        }
+        if let Some(p) = pending {
+            return p.wait["on"] == "test" && p.custom == (b["kind"] == "custom");
+        }
+        b["kind"] == "release" && !self.release.verdicts.is_empty()
+    }
+
+    fn record(&mut self, e: &Event) {
+        let b = e.b;
+        if e.unit == "builder" {
+            if let Some(id) = b["replaces"].as_str() {
+                self.replaced.insert(id.into());
+            }
+            if let Some(old) = &self.build {
+                self.replaced.insert(old.id.clone());
+            }
+            self.release = Release::default();
+            // Again carries the same replaces as a fresh build that did
+            // not run. Keep requiring that link until the retry runs.
+            if e.kind == "evt.builder.built" {
+                self.build = Some(Build {
+                    id: text(&b["id"]).into(),
+                    work: pipeline::ResultWork::read(e).id,
+                });
+            }
+        } else if self.build.is_none()
+            && let Some(id) = b["build"].as_str()
+        {
+            self.build = Some(Build {
+                id: id.into(),
+                work: id.into(),
+            });
+        }
+    }
+}
+
+struct TestRun {
+    seat: Option<String>,
+    task: Option<Task>,
+    ask: Option<String>,
+    build: Option<String>,
+}
+
+struct TestAdmission {
+    seat: String,
+    place: u64,
+    applied: bool,
+}
+
+impl TestRun {
+    fn matches(&self, request: &Request, attempts: &Attempts) -> bool {
+        self.seat.as_ref() == Some(&request.seat)
+            && self.task == request.task
+            && self.ask.as_ref().is_none_or(|ask| ask == &request.ask)
+            && attempts
+                .build
+                .as_ref()
+                .is_none_or(|b| self.build.as_ref() == Some(&b.id))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Requests {
+    by_seat: BTreeMap<String, Vec<Pending>>,
+    attempts: BTreeMap<Request, Attempts>,
+    test_notes: BTreeMap<String, TestRun>,
+    admissions: BTreeMap<String, TestAdmission>,
+}
+
+impl Requests {
+    pub fn get(&self, request: &Request) -> Option<(u64, &Value)> {
+        self.by_seat
+            .get(&request.seat)?
+            .iter()
+            .find(|p| p.request == *request)
+            .map(|p| (p.place, &p.wait))
+    }
+
+    pub fn visible(&self, seat: &str) -> Option<&Value> {
+        // The document exposes one wait. Keep every retry reachable ahead
+        // of handoffs, newest EVT place first within each group.
+        let mut waits = self.by_seat.get(seat)?.iter().rev();
+        waits
+            .clone()
+            .find(|p| p.wait["result"] == "not-run")
+            .or_else(|| waits.next())
+            .map(|p| &p.wait)
+    }
+
+    pub fn clear(&mut self, seat: &str) {
+        self.by_seat.remove(seat);
+    }
+
+    pub fn started(&mut self, e: &Event) {
+        let b = e.b;
+        if e.msg.env.sender.split('.').next() != Some("tester") {
+            return;
+        }
+        let seat = serde_json::from_value::<Seat>(b["asker"].clone())
+            .ok()
+            .and_then(|s| s.key().ok());
+        if b["kind"] == "release" {
+            let (Some(seat), Some(ask)) = (seat, e.about["ask"].as_str()) else {
+                return;
+            };
+            let request = Request {
+                seat,
+                task: e.task(),
+                ask: ask.into(),
+            };
+            if let Some(attempts) = self.attempts.get_mut(&request)
+                && attempts
+                    .build
+                    .as_ref()
+                    .is_some_and(|build| b["build"] == build.id)
+            {
+                attempts
+                    .release
+                    .starts
+                    .entry(text(&b["run"]).into())
+                    .or_insert(e.msg.place.seq);
+            }
+        } else if matches!(text(&b["kind"]), "named" | "custom") {
+            // Tester publishes note.test with this stable envelope ID.
+            // The ended event has counts but no build or asker.
+            self.test_notes.insert(
+                format!("test-{}", text(&b["run"])),
+                TestRun {
+                    seat,
+                    task: e.task(),
+                    ask: e.about["ask"].as_str().map(str::to_owned),
+                    build: b["build"].as_str().map(str::to_owned),
+                },
+            );
+        }
+    }
+
+    pub fn admit(&mut self, seat: &str, e: &Event) {
+        let task = e.task();
+        for note in &e.admitted {
+            if note["kind"] != "test" {
+                continue;
+            }
+            // The end may supply the first ask. It can only answer a
+            // wait that already existed at the first admission.
+            let id = text(&note["id"]);
+            let first = self
+                .admissions
+                .entry(id.into())
+                .or_insert_with(|| TestAdmission {
+                    seat: seat.into(),
+                    place: e.msg.place.seq,
+                    applied: false,
+                });
+            if first.applied || first.seat != seat {
+                continue;
+            }
+            // A control and its topic can have independent asks, even
+            // for the same build. Select one requester before lookup.
+            let run = self.test_notes.get(id);
+            let requester = if let Some(inbox) = note["test_inbox"].as_str() {
+                let Some(run) = run else { continue };
+                match run.seat.as_deref() {
+                    Some(target) if target == seat => seat,
+                    Some(target) if target == inbox && run.ask.is_some() => inbox,
+                    _ => continue,
+                }
+            } else {
+                seat
+            };
+            let Some(waits) = self.by_seat.get_mut(requester) else {
+                continue;
+            };
+            let Some(i) = waits.iter().position(|p| {
+                p.custom
+                    && p.place < first.place
+                    && p.request.task == task
+                    && note["ask"] == p.request.ask
+            }) else {
+                continue;
+            };
+            // After fresh, the same ask covers multiple builds.
+            // A late first admission needs positive build evidence.
+            let request = &waits[i].request;
+            let attempts = &self.attempts[request];
+            if requester != seat && attempts.build.is_none() {
+                continue;
+            }
+            if run.map_or_else(
+                || attempts.replaced.is_empty(),
+                |run| run.matches(request, attempts),
+            ) {
+                waits.remove(i);
+                first.applied = true;
+            }
+        }
+    }
+
+    pub fn result(&mut self, request: Request, e: &Event) -> bool {
+        let b = e.b;
+        let waits = self.by_seat.entry(request.seat.clone()).or_default();
+        let previous = waits.iter().position(|p| p.request == request);
+        if self
+            .attempts
+            .get(&request)
+            .is_some_and(|a| !a.accepts(e, previous.map(|i| &waits[i])))
+        {
+            return false;
+        }
+        let attempts = self.attempts.entry(request.clone()).or_default();
+        attempts.record(e);
+        let test = e.unit == "tester";
+        let handoff = !test && b["status"] == "pass" && b["test"].is_object();
+        let change = if test && b["kind"] == "release" {
+            attempts.release.record(e)
+        } else if handoff {
+            Change::Wait(
+                json!({"on":"test", "since":e.stamp, "ask":request.ask, "result":"running"}),
+            )
+        } else if e.kind.ends_with("not_run") {
+            Change::Wait(retry_wait(e))
+        } else {
+            Change::Settle
+        };
+        if matches!(change, Change::Keep) {
+            return false;
+        }
+        if let Some(i) = previous {
+            // Filling a gap in the verdicts must not move an existing
+            // retry ahead of another ask that stopped more recently.
+            if test && matches!(&change, Change::Wait(wait) if *wait == waits[i].wait) {
+                return false;
+            }
+            waits.remove(i);
+        }
+        let Change::Wait(wait) = change else {
+            return previous.is_some();
+        };
+        waits.push(Pending {
+            request,
+            wait,
+            place: e.msg.place.seq,
+            custom: if test {
+                b["kind"] == "custom"
+            } else {
+                handoff && b["test"]["release"] != true
+            },
+        });
+        true
+    }
+}

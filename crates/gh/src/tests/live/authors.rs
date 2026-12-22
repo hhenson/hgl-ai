@@ -821,7 +821,7 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
     b.tree_del(&trees[0].key()).await.unwrap();
     let mut ready = stamped_ready(&head);
     ready.sender = Seat::new("w2").unwrap();
-    crate::authors::record_ready(&b, &ready).await.unwrap();
+    crate::authors::record_ready(&b, &[], &ready).await.unwrap();
     let signed = format!("[codex] (w3) Ready: alpha#7 at {head} (family gpt, model gpt-6.2-sol)");
     let legacy = format!("[codex] (w4) Ready: alpha#7 at {head}");
     let pr = info(
@@ -908,4 +908,82 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
         }
     })
     .await;
+}
+
+/// hgl-ai#3047: every pass replayed the controller's whole inbox, 2,600 stamped Readys with a
+/// tree listing each.
+#[tokio::test]
+async fn a_controller_ready_is_recorded_once_and_a_new_stream_seat_or_intake_starts_again() {
+    use crate::authors::record_controller_readys;
+    use crate::lock::LandLock;
+    use std::time::Duration;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let lease = LandLock::acquire_named(&b, "lock.coord.routing", "coord", Duration::ZERO)
+        .await
+        .unwrap();
+    let controller = settings().controller;
+    let send = |sender: &'static str, issue: u64| {
+        let mut ready = stamped_ready(HEAD);
+        ready.recipient = controller.clone();
+        ready.sender = Seat::new(sender).unwrap();
+        ready.issue = issue;
+        let b = &b;
+        async move { b.send(&ready).await.unwrap().seq }
+    };
+    let record = |to: &Seat, through: u64| {
+        let (b, lease, to) = (&b, &lease, to.clone());
+        async move {
+            record_controller_readys(b, &to, &[], lease, through)
+                .await
+                .unwrap()
+        }
+    };
+    let seats = |issue: u64| {
+        let b = &b;
+        async move {
+            let ledger = b.state_get(&crate::authors::key("alpha", issue)).await;
+            ledger.unwrap().map(|e| e.value).unwrap_or_default()
+        }
+    };
+
+    send("w1", 7).await;
+    let second = send("w2", 7).await;
+    let later = send("w3", 8).await;
+    // A round decides nothing on a note sent after its forge read began.
+    assert_eq!(record(&controller, second).await, 2);
+    assert!(seats(7).await.contains("w2"));
+    assert!(seats(8).await.is_empty());
+    assert_eq!(record(&controller, later).await, 1);
+    assert!(seats(8).await.contains("w3"));
+    assert_eq!(record(&controller, u64::MAX).await, 0);
+    send("w4", 8).await;
+    assert_eq!(record(&controller, u64::MAX).await, 1);
+    assert!(seats(8).await.contains("w4"));
+
+    // A Ready that cannot be recorded stays due.
+    let ledger = crate::authors::key("alpha", 9);
+    b.state_put(&ledger, "unreadable").await.unwrap();
+    send("w5", 9).await;
+    let failed = record_controller_readys(&b, &controller, &[], &lease, u64::MAX).await;
+    assert!(failed.is_err());
+    b.state_del(&ledger).await.unwrap();
+    assert_eq!(record(&controller, u64::MAX).await, 1);
+    assert!(seats(9).await.contains("w5"));
+
+    // The cursor names its inbox and stream.
+    assert_eq!(record(&Seat::new("other").unwrap(), u64::MAX).await, 0);
+    assert_eq!(record(&controller, u64::MAX).await, 5);
+    // And the intake that chose its notes: a Ready refused before can count now.
+    let router = bus(&h).await.with_coord_seat(Seat::new("router").unwrap());
+    let again = record_controller_readys(&router, &controller, &[], &lease, u64::MAX).await;
+    assert_eq!(again.unwrap(), 5);
+    assert_eq!(record(&controller, u64::MAX).await, 5);
+    let reply = js_api(&h.url, "$JS.API.STREAM.DELETE.HGL_NOTES", "");
+    assert!(reply.contains("\"success\":true"), "{reply}");
+    b.provision().await.unwrap();
+    send("w6", 8).await;
+    assert_eq!(record(&controller, u64::MAX).await, 1);
+    assert!(seats(8).await.contains("w6"));
+    lease.release().await;
 }

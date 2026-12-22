@@ -1327,6 +1327,7 @@ async fn not_run_before_its_summary(
         tree: None,
         full: false,
         release: false,
+        base_tree: None,
         reason: Some(reason.into()),
     };
     let key = hgl_ai_proto::build::verdict_key("demo", 7, r.name, &r.head, &r.m1, rev);

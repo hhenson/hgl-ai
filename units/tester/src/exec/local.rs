@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+mod state;
 type Identities = Vec<(u64, u64, u32)>;
 
 /// The supervisor owns the work directory above the writable pack. Start
@@ -68,6 +69,7 @@ pub struct Local {
     pub input_root: PathBuf,
     pub inputs: BTreeMap<PathBuf, Input>,
     pub sdk: BTreeMap<String, String>,
+    pub states: state::States,
 }
 
 // Run packed entry points with literal arguments. Some packs first unpack a
@@ -207,6 +209,20 @@ impl Executor for Local {
         create().map_err(|e| HostError::Failed(e.to_string()))
     }
 
+    fn attempt(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        cancel: &Cancel,
+    ) -> Result<Workspace, HostError> {
+        self.states
+            .attempt(ws, step, cancel)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+    fn settle(&self, step: &StepSpec, keep: bool) {
+        self.states.settle(&step.name, keep);
+    }
+
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
@@ -217,7 +233,7 @@ impl Executor for Local {
             |_| {
                 let root = Path::new(&ws.src).canonicalize()?;
                 let cwd = root.join(&step.cwd).canonicalize()?;
-                if !cwd.starts_with(root) {
+                if !cwd.starts_with(&root) {
                     return Err(std::io::Error::other("invalid working directory"));
                 }
                 let mut env = BTreeMap::from([(
@@ -225,7 +241,7 @@ impl Executor for Local {
                     std::env::var("PATH").unwrap_or_default(),
                 )]);
                 env.extend(step.env.iter().cloned());
-                super::launch::packed::command(&cwd, &step.script, &env)
+                super::launch::packed::command_in(&root, &cwd, &step.script, &env)
             },
             spec,
             log,
