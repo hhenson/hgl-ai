@@ -12,6 +12,8 @@ use std::process::Command;
 mod agy;
 #[cfg(target_os = "linux")]
 mod linux;
+mod root;
+use root::Root;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Profile {
@@ -66,9 +68,9 @@ pub fn executable(name: &OsStr) -> io::Result<PathBuf> {
 
 struct LaunchOptions {
     role: Role,
-    writable: Vec<PathBuf>,
+    writable: Vec<Root>,
     // The directories the caller named to read. For fetch, the checkouts.
-    readable: Vec<PathBuf>,
+    readable: Vec<Root>,
     read: Vec<PathBuf>,
     credential: Option<PathBuf>,
     agy: Option<agy::Login>,
@@ -145,12 +147,12 @@ impl LaunchOptions {
     // Grants add up, so a wider writable one would cancel a readable one.
     // A step may write a build directory inside its source. A fetch may not
     // write any part of a checkout, the per-run scratch directory included.
-    fn check_readable(&self, scratch: &Path) -> io::Result<()> {
+    fn check_readable(&self, scratch: &Root) -> io::Result<()> {
         let fetch = self.role == Role::Fetch;
         for read in &self.readable {
-            for write in self.writable.iter().map(PathBuf::as_path).chain([scratch]) {
-                let inside = read.starts_with(write);
-                if fetch && (inside || write.starts_with(read)) {
+            for write in self.writable.iter().chain([scratch]) {
+                let inside = read.within(write);
+                if fetch && (inside || write.within(read)) {
                     return Err(io::Error::other("fetch writes overlap the checkout"));
                 }
                 if inside {
@@ -163,12 +165,10 @@ impl LaunchOptions {
         Ok(())
     }
 
-    // As for a writable grant, never follow a link at the directory itself: a
-    // tree could point it at anything the service user can read.
     fn readable(mut self, dirs: &[PathBuf]) -> io::Result<Self> {
         self.readable = dirs
             .iter()
-            .map(|dir| seatbelt::writable_root(&std::path::absolute(dir)?))
+            .map(|dir| Root::open(dir))
             .collect::<io::Result<_>>()?;
         Ok(self)
     }
@@ -206,9 +206,8 @@ impl LaunchOptions {
             .iter()
             .enumerate()
             .map(|(index, dir)| {
-                let path = std::path::absolute(dir)?;
-                let root = seatbelt::writable_root(&path)?;
-                if agy_run && index == session_index && root != path {
+                let root = Root::open(dir)?;
+                if agy_run && index == session_index && root.path != std::path::absolute(dir)? {
                     return Err(io::Error::other("redirected Agy session directory"));
                 }
                 Ok(root)
@@ -228,7 +227,7 @@ impl LaunchOptions {
         {
             let session = writable
                 .get(session_index)
-                .map(PathBuf::as_path)
+                .map(|root| root.path.as_path())
                 .filter(|dir| {
                     dir.parent().and_then(Path::file_name) == Some(OsStr::new("sessions"))
                 });
@@ -367,12 +366,13 @@ impl Launch {
         } else {
             (opts.writable.first(), opts.writable.get(1))
         };
+        let [first, state] = [first, state].map(|root| root.map(|root| root.path.as_path()));
         if first.is_none() {
             std::fs::create_dir(&placeholder)?;
         }
         let work = first.unwrap_or(&placeholder);
-        opts.check_readable(&scratch)?;
-        let cache = if fetch { &scratch } else { work };
+        opts.check_readable(&Root::open(&scratch)?)?;
+        let cache: &Path = if fetch { &scratch } else { work };
         let network = match opts.role {
             Role::Seat => Network::LoopbackSeat(443),
             // net-local excludes SSH and v2's default egress proxy port.
@@ -386,10 +386,11 @@ impl Launch {
             work,
             cache,
             &scratch,
-            state.map(PathBuf::as_path),
+            state,
             &scratch,
             &scratch,
         )?;
+        run.check_roots(work, cache, state)?;
         if opts.role == Role::BuilderStep {
             run = run.builder_step(false);
         }
@@ -409,7 +410,6 @@ impl Launch {
             run.grant_login_file(path);
         }
         if let Some(login) = &opts.agy {
-            run.check_seat_roots(work, opts.writable.get(1).map(PathBuf::as_path))?;
             // Only the adaptor sees the original HOME. HUB_CONFIG and the
             // scratch grants still refer to Seatbelt's private directory.
             run.set_env("HOME", &login.home);
@@ -423,13 +423,15 @@ impl Launch {
             let granted = run.grant(host, false)?;
             run.set_env(hgl_ai_kit::settings::HOST_FILE_ENV, granted);
         }
-        for path in opts.writable.iter().skip(usize::from(!fetch)) {
-            run.grant_prepared_scratch(path)?;
+        for root in opts.writable.iter().skip(usize::from(!fetch)) {
+            run.grant_prepared_scratch(&root.path)?;
         }
-        for path in opts.readable.iter().skip(usize::from(fetch)) {
-            run.grant_readable(path)?;
-            if fetch {
-                run.deny_git(path)?;
+        for root in opts.readable.iter().skip(usize::from(fetch)) {
+            run.grant_readable(&root.path)?;
+        }
+        if fetch {
+            for root in &opts.readable {
+                run.deny_git(&root.path)?;
             }
         }
         run.stdio_file(&marker)?;
@@ -1002,6 +1004,34 @@ fn seatbelt_reads_but_never_writes_a_readable_directory() {
                 assert!(rules.contains(&rule));
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_parent_changed_after_the_check_never_reaches_the_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let program = Path::new("/bin/sh");
+    for profile in [Profile::Build, Profile::Fetch] {
+        for tree in ["checked/tree", "other/tree"] {
+            std::fs::create_dir_all(root.join(tree)).unwrap();
+        }
+        let first = [root.join("checked/tree")];
+        let (writable, readable) = match profile {
+            Profile::Fetch => (&[][..], &first[..]),
+            _ => (&first[..], &[][..]),
+        };
+        let opts = LaunchOptions::new(profile, writable, program, &[])
+            .unwrap()
+            .readable(readable)
+            .unwrap();
+        std::fs::rename(root.join("checked"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(root.join("other"), root.join("checked")).unwrap();
+        let error = Launch::seat(&opts, program).err().unwrap();
+        assert_eq!(error.to_string(), "redirected grant directory");
+        std::fs::remove_file(root.join("checked")).unwrap();
+        std::fs::remove_dir_all(root.join("moved")).unwrap();
     }
 }
 

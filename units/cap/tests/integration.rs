@@ -463,6 +463,34 @@ fn a_readable_directory_is_never_writable_and_can_hold_a_writable_one() {
     }
 }
 
+// From its build directory a step's source is the directory above.
+#[test]
+fn a_parent_directory_can_be_named_by_two_dots() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("build")).unwrap();
+    std::fs::write(src.join("file"), "fixture").unwrap();
+    let script = "cat ../file > out; if (echo no > ../new) 2>/dev/null; then exit 11; fi";
+    let args = [
+        "1G",
+        "--profile",
+        "build",
+        "--readable",
+        "..",
+        "--writable",
+        ".",
+        "--",
+        "sh",
+        "-ec",
+        script,
+    ];
+    let out = cap(&args).current_dir(src.join("build")).output().unwrap();
+    if checked_sandbox_run(&args, &out) {
+        assert_eq!(std::fs::read(src.join("build/out")).unwrap(), b"fixture");
+    }
+    assert!(!src.join("new").exists());
+}
+
 // The caller asked for no writes there: refuse, never run with the wider grant.
 // A link is refused too, or a tree could redirect the grant outside itself.
 #[cfg(target_os = "linux")]

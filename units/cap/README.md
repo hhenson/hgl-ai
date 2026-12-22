@@ -39,6 +39,8 @@ readable directory that is or is inside a writable one is refused. A step may
 write a build directory inside its readable source. For fetch each readable
 directory is a checkout, and no writable grant may overlap it. A writable
 directory is writable wherever it stands. Neither flag accepts a link.
+Directories are compared by identity, not by name. Linux grants the ones it
+compared, even if a parent is replaced meanwhile.
 
 Linux requires Landlock ABI 3 for filesystem grants. It grants read access
 to the resolver file even when the system keeps it outside `/etc`.
@@ -51,7 +53,7 @@ macOS uses Seatbelt and a per-run process marker. The child gets private
 scratch and, except for `seat-agy run`, a temporary home. Seat adaptors receive the granted
 host file through `HGL_AI_HOST_FILE`. Build and test allow loopback except
 outbound TCP to SSH and the default egress proxy port (3128). The Seatbelt
-fetch profile also denies `.git` and uses a private writable cache.
+fetch profile also denies `.git`, after every grant, and uses a private writable cache.
 Seatbelt profiles cannot nest. When already confined, cap refuses a new
 profile or writable grant before starting the command.
 

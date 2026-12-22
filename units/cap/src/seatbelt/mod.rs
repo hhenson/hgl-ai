@@ -122,9 +122,16 @@ fn profile_policy(
 /// to a different tree between launches.
 pub(crate) fn writable_root(path: &Path) -> io::Result<PathBuf> {
     let invalid = || io::Error::other("expected a real Seatbelt grant directory");
-    let parent = path.parent().ok_or_else(invalid)?.canonicalize()?;
-    let pinned = parent.join(path.file_name().ok_or_else(invalid)?);
-    if !fs::symlink_metadata(&pinned)?.is_dir() {
+    let pinned = match path.file_name() {
+        Some(name) => path
+            .parent()
+            .ok_or_else(invalid)?
+            .canonicalize()?
+            .join(name),
+        // A final `..` names a real directory, never a link.
+        None => path.canonicalize()?,
+    };
+    if pinned.parent().is_none() || !fs::symlink_metadata(&pinned)?.is_dir() {
         return Err(invalid());
     }
     Ok(pinned)
@@ -435,18 +442,18 @@ impl Launch {
         self.env.push((key.into(), val.as_ref().to_owned()));
     }
 
-    // prepare resolves writable roots again. A changed parent must not
-    // replace the session selected when checking the login links.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn check_seat_roots(&self, work: &Path, state: Option<&Path>) -> io::Result<()> {
+    /// prepare resolves its roots again. A changed parent must not replace the
+    /// directories checked for overlap, or the session whose login was checked.
+    pub fn check_roots(&self, work: &Path, cache: &Path, state: Option<&Path>) -> io::Result<()> {
         for (key, value) in &self.params {
             let expected = match key.as_str() {
-                "WORK" | "CACHE" => Some(work),
+                "WORK" => Some(work),
+                "CACHE" => Some(cache),
                 "CLI_STATE" => state,
                 _ => None,
             };
             if expected.is_some_and(|path| path.as_os_str() != value) {
-                return Err(io::Error::other("redirected seat directory"));
+                return Err(io::Error::other("redirected grant directory"));
             }
         }
         Ok(())
@@ -460,18 +467,17 @@ impl Launch {
     }
 
     /// A directory the caller named to read, resolved when it was checked.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn grant_readable(&mut self, path: &Path) -> io::Result<()> {
+    pub fn grant_readable(&mut self, path: &Path) -> io::Result<()> {
         self.grant_resolved(path)
     }
 
-    /// Hide a further checkout's .git from a fetch, as role-fetch does WORK's.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn deny_git(&mut self, checkout: &Path) -> io::Result<()> {
+    /// Hide a checkout's .git from a fetch after every grant. role-fetch denies
+    /// WORK's before them, and one checkout can stand inside another's .git.
+    pub fn deny_git(&mut self, checkout: &Path) -> io::Result<()> {
         let key = format!("GIT_RE{}", self.params.len());
         self.params.push((key.clone(), git_entries(checkout)?));
-        self.profile.push_str(&format!(
-            "(deny file-read* file-write*\n  (regex (string-append \"^\" (param \"{key}\") \"(/|$)\")))\n"
+        self.final_rules.push_str(&format!(
+            "\n(deny file-read* file-write*\n  (regex (string-append \"^\" (param \"{key}\") \"(/|$)\")))\n"
         ));
         Ok(())
     }
@@ -741,6 +747,37 @@ mod tests {
                 .final_rules
                 .contains("(deny network-outbound (remote ip \"localhost:*\"))")
         );
+    }
+
+    // The last matching rule wins, so every .git denial follows every grant.
+    #[test]
+    fn a_fetch_hides_git_wherever_one_checkout_stands_in_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().canonicalize().unwrap();
+        let inner = outer.join(".git/modules/inner");
+        fs::create_dir_all(&inner).unwrap();
+        for checkouts in [[&outer, &inner], [&inner, &outer]] {
+            let mut run = fixture(checkouts[0], Role::Fetch, Mode::MultiUser);
+            for checkout in checkouts {
+                run.grant_readable(checkout).unwrap();
+                run.deny_git(checkout).unwrap();
+            }
+            let cmd = run.with_launcher(Path::new("/bin/sh"), OsStr::new("sh"));
+            let cmd = cmd.unwrap();
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            let rules = args[args.len() - 2];
+            let last_grant = rules.rfind("(allow file-read*").unwrap();
+            for checkout in checkouts {
+                let git = git_entries(checkout).unwrap();
+                assert!(
+                    run.params.iter().any(|(key, value)| *value == git
+                        && rules
+                            .rfind(&format!("(param \"{key}\") \"(/|$)\""))
+                            .is_some_and(|denial| denial > last_grant)),
+                    "{checkout:?} of {checkouts:?}"
+                );
+            }
+        }
     }
 
     #[test]
