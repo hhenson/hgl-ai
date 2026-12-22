@@ -815,6 +815,7 @@ impl Launch {
             r.launched = Some(started);
             // Sweep the session before reaping its leader.
             let exited = wait_for_exit(&child);
+            r.ended = exited.is_ok().then(chrono::Utc::now);
             *pid.lock().unwrap() = None;
             self.finish(exited.is_ok().then_some(&child));
             let status = reap(&child);
@@ -1648,6 +1649,49 @@ mod tests {
         );
     }
 
+    /// hgl-ai#3165: a process that the first command left holds up the cleanup after it,
+    /// until a second command has run.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_command_ended_before_the_cleanup_after_it() {
+        use std::io::{BufRead as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let ((up, _up), (told, held), (go, mut release), (never, _never)) = (
+            fifo(dir.path(), "up"),
+            fifo(dir.path(), "told"),
+            fifo(dir.path(), "go"),
+            fifo(dir.path(), "never"),
+        );
+        // It waits for a child that takes no TERM, so only its own TERM wakes it.
+        let left = dir.path().join("left");
+        let script = format!(
+            "trap '' TERM\nread -r _ < '{never}' & kid=$!\n\
+             trap \"echo told > '{told}'; read -r _ < '{go}'; kill -9 $kid; exit\" TERM\n\
+             echo up > '{up}'\nwait\n"
+        );
+        std::fs::write(&left, script).unwrap();
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let run = |name: &str, script: String| {
+            let launch = launcher.start("step", &[dir.path()], &[]).unwrap();
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", &script]);
+            let log = dir.path().join(name);
+            let run = launch.run(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
+            assert_eq!((run.exit, &run.error), (Some(0), &None));
+            run.ended.unwrap()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let step = format!("/bin/sh '{}' & read -r _ < '{up}'", left.display());
+            let first = scope.spawn(|| run("first", step));
+            let mut line = String::new();
+            io::BufReader::new(held).read_line(&mut line).unwrap();
+            let second = run("second", "true".into());
+            release.write_all(b"go\n").unwrap();
+            (first.join().unwrap(), second)
+        });
+        assert!(first < second, "{first} is not before {second}");
+    }
+
     #[cfg(feature = "integration")]
     #[test]
     fn dropping_a_launch_sweeps_its_recorded_session() {
@@ -2032,7 +2076,7 @@ mod tests {
 
     /// A FIFO, and this process's hold on it: a reader waits until the hold is gone, also
     /// if the test fails.
-    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[cfg(feature = "integration")]
     fn fifo(dir: &Path, name: &str) -> (String, std::fs::File) {
         let path = dir.join(name);
         let made = Command::new("mkfifo").arg(&path).status().unwrap();

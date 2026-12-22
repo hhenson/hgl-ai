@@ -103,7 +103,8 @@ the three times in milliseconds, which are never off.
 | `step_growth_percent` | 25 | Linux: the pool and `MemAvailable` each hold back this share of the growth still expected of all running steps. |
 | `step_growth_largest_percent` | 100 | The least held back, as a share of the largest growth of one step. |
 | `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it asks for. |
-| `step_peak_runs` | 10 | The passing runs that count as recent, at most 50. 0: a step asks for its cap. |
+| `step_peak_runs` | 10 | The passing runs that count as recent, at most 1000. 0: a step asks for its cap. |
+| `step_peaks_kept` | 50 | The passing runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
 | `step_min_jobs` | 2 | The least jobs of a step whose recipe sets no `min_jobs`. |
 | `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |

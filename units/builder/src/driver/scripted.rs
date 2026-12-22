@@ -85,16 +85,11 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         &self,
         _: &Workspace,
         _: &str,
-        patterns: &[String],
+        _: &[String],
         _: &[(String, String)],
         _: crate::exec::ArtifactTarget<'_>,
         _: &Cancel,
     ) -> Vec<PathBuf> {
-        if patterns == ["held-while-collecting"] {
-            let (reached, release) = &*HELD_COLLECT;
-            reached.open();
-            release.wait();
-        }
         Vec::new()
     }
     fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
@@ -1323,39 +1318,20 @@ fn only_dispatchable_waiters_can_hold_up_other_builds() {
     }
 }
 
-/// The step reaches the first gate and waits at the second. For one test only.
-static HELD_COLLECT: std::sync::LazyLock<(Gate, Gate)> =
-    std::sync::LazyLock::new(|| (Gate::new(), Gate::new()));
-
-/// hgl-ai#3165: a peak has the time at which its step ended, however long its artifacts
-/// take and whatever the build takes up before.
+/// hgl-ai#3165: the peak has the time at which the executor saw its command end. Here the
+/// step that the build takes up first ended last.
 #[test]
-fn a_peak_has_the_time_at_which_its_step_ended() {
+fn a_peak_has_the_time_at_which_its_command_ended() {
     let host = super::admission::Host::new(12 << 30, 32, true);
-    let mut build = pooled_build(&host, &[("first", 1, None), ("second", 1, Some("lint"))]);
-    build.recipe.steps[0].artifacts = vec!["held-while-collecting".into()];
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
-        if step.name == "second" {
-            HELD_COLLECT.0.wait();
-        }
-        StepRun {
-            peak: Some(1 << 20),
-            ..pass()
-        }
+    let build = pooled_build(&host, &[("first", 1, None), ("second", 1, None)]);
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| StepRun {
+        peak: Some(1 << 20),
+        ended: chrono::DateTime::from_timestamp_micros(if step.name == "first" { 2 } else { 1 }),
+        ..pass()
     });
-    let mut released = false;
-    let summary = build
-        .run::<2>(&exec, &Cancel::default(), |s| {
-            let second = s.steps.iter().find(|s| s.name == "second");
-            if !released && second.is_some_and(|s| s.status == StepStatus::Pass) {
-                HELD_COLLECT.1.open();
-                released = true;
-            }
-        })
-        .summary;
-    assert_eq!(statuses(&summary), [StepStatus::Pass; 2]);
-    let at = |i: usize| summary.steps[i].peak_at_us.unwrap();
-    assert!(at(0) <= at(1), "{} is later than {}", at(0), at(1));
+    let run = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    let ended: Vec<_> = run.summary.steps.iter().map(|s| s.peak_at_us).collect();
+    assert_eq!(ended, [Some(2), Some(1)]);
 }
 
 /// hgl-ai#2904: a build waiting at the step pool shows what holds its step and

@@ -18,6 +18,7 @@ pub struct Builder {
     pub step_growth_largest_percent: Option<u32>,
     pub step_peak_margin_percent: Option<u32>,
     pub step_peak_runs: Option<u32>,
+    pub step_peaks_kept: Option<u32>,
     pub step_min_jobs: Option<u32>,
     pub step_sdk_jobs: Option<u32>,
     pub step_max_parallel: Option<u32>,

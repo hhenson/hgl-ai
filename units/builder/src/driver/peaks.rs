@@ -6,9 +6,6 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Passing runs kept for each step: the most that `step_peak_runs` can use.
-pub(super) const KEPT: usize = 50;
-
 /// A run's peak, and when it was measured, in microseconds of UTC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Measured {
@@ -24,9 +21,11 @@ struct Measured {
 /// ones. The completion says which runs are the newest.
 type Saved = BTreeMap<String, BTreeMap<String, BTreeMap<String, Measured>>>;
 
-#[derive(Default)]
 pub(super) struct Peaks {
     saved: Saved,
+    /// `step_peaks_kept` in force. It only counts where this history changes or is written:
+    /// what is read stays whole until then, as a start reads before the figures are known.
+    pub kept: usize,
     shared: Option<PathBuf>,
     /// The version of the shared file last read: each write is a new inode.
     seen: Option<(u64, i64, i64)>,
@@ -34,6 +33,19 @@ pub(super) struct Peaks {
     failed: Option<String>,
     /// A measured pass is not in the shared file yet.
     pub unshared: bool,
+}
+
+impl Default for Peaks {
+    fn default() -> Self {
+        Self {
+            saved: Saved::default(),
+            kept: super::figures::Rules::of(0).peaks_kept,
+            shared: None,
+            seen: None,
+            failed: None,
+            unshared: false,
+        }
+    }
 }
 
 pub(super) fn namespace(repo: &str, unit: Option<&str>) -> String {
@@ -114,10 +126,22 @@ impl Peaks {
         let known = recent.entry(id.into()).or_insert(run);
         (known.own, known.at) = (known.own, known.at).max((run.own, run.at));
         known.peak = known.peak.max(run.peak);
-        if recent.len() > KEPT {
-            let oldest = recent.iter().min_by_key(|(id, run)| (run.at, *id));
-            let oldest = oldest.map(|(id, _)| id.clone()).expect("not empty");
-            recent.remove(&oldest);
+    }
+
+    /// Keep the newest `kept` runs of each step.
+    fn trim(&mut self) {
+        for recent in self.saved.values_mut().flat_map(BTreeMap::values_mut) {
+            let excess = recent.len().saturating_sub(self.kept);
+            if excess > 0 {
+                let mut oldest: Vec<_> = recent.iter().map(|(id, run)| (run.at, id)).collect();
+                oldest.sort_unstable();
+                let oldest: Vec<_> = oldest
+                    .iter()
+                    .take(excess)
+                    .map(|(_, id)| (*id).clone())
+                    .collect();
+                recent.retain(|id, _| !oldest.contains(id));
+            }
         }
     }
 
@@ -189,6 +213,7 @@ impl Peaks {
         };
         let own = true;
         self.add(repo, &step.name, id, Measured { own, at, peak });
+        self.trim();
         self.unshared = true;
         true
     }
@@ -198,6 +223,7 @@ impl Peaks {
     /// read is left as it is, and the next try writes both histories.
     pub fn publish(&mut self) -> std::io::Result<()> {
         self.merge()?;
+        self.trim();
         if let Some(file) = &self.shared {
             crate::store::write_atomic(file, &serde_json::to_vec(&self.saved)?)?;
         }
@@ -333,7 +359,37 @@ mod tests {
             next(i, i, 2);
         }
         assert_eq!(next(0, 71, 30), Some(30));
-        assert_eq!(peaks.saved["demo"]["test"].len(), KEPT);
+        assert_eq!(peaks.saved["demo"]["test"].len(), 50);
+    }
+
+    /// A start reads the history before it knows the figures in force, and a longer one
+    /// must outlast that.
+    #[test]
+    fn the_history_is_as_long_as_the_figure_in_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut peaks = open(&dir);
+        peaks.kept = 60;
+        for i in 1..=70 {
+            // The first run that is kept has the highest peak.
+            let bytes = if i == 11 { 22 } else { 2 };
+            pass(&mut peaks, &format!("run-{i:02}"), "test", i, bytes);
+        }
+        peaks.publish().unwrap();
+        let asks = |p: &Peaks| p.expected("demo", "test", 60, 0);
+        let mut next = open(&dir);
+        assert!(next.kept < 60);
+        assert_eq!(asks(&next), Some(22));
+        next.kept = 61;
+        pass(&mut next, "run-71", "test", 71, 2);
+        next.publish().unwrap();
+        assert_eq!(open(&dir).saved["demo"]["test"].len(), 61);
+        // A lower one counts from the next run on.
+        next.kept = 5;
+        pass(&mut next, "run-72", "test", 72, 3);
+        next.publish().unwrap();
+        let last = open(&dir);
+        let runs: Vec<_> = last.saved["demo"]["test"].keys().collect();
+        assert_eq!(runs, ["run-68", "run-69", "run-70", "run-71", "run-72"]);
     }
 
     /// As in v2's #3152: the end of a build, which is all that an older builder saved, can

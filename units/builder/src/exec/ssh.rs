@@ -2779,6 +2779,7 @@ impl Executor for Ssh {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        r.ended = Some(chrono::Utc::now());
         if ack.is_none() && killing.is_some() && !remote_killed {
             // The pid came with the last output, after the session ended.
             let p = pid.load(Ordering::SeqCst);

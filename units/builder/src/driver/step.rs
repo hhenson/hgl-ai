@@ -466,10 +466,8 @@ impl StepContext<'_> {
         st.wall_ms = r.wall.as_millis() as u64;
         st.cpu_ms = r.cpu.map(|d| d.as_millis() as u64);
         st.peak_bytes = r.peak;
-        // Here and not where the build takes the result: artifacts, the parse and other
-        // steps come between, and the peaks go by the order in which the steps ended.
         if self.opts.admission.is_some() {
-            st.peak_at_us = r.peak.map(|_| chrono::Utc::now().timestamp_micros());
+            st.peak_at_us = r.peak.and(r.ended).map(|at| at.timestamp_micros());
         }
         st.cap_bytes = r.cap;
         st.limit = r.limit.map(String::from);

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 16] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 17] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
@@ -15,7 +15,8 @@ pub(crate) const FIGURES: [(&str, u32, u32); 16] = [
     ("step_growth_percent", 0, 100),
     ("step_growth_largest_percent", 0, 100),
     ("step_peak_margin_percent", 0, u32::MAX),
-    ("step_peak_runs", 0, super::peaks::KEPT as u32),
+    ("step_peak_runs", 0, 1000),
+    ("step_peaks_kept", 0, 1000),
     ("step_min_jobs", 0, 1024),
     ("step_sdk_jobs", 0, 1024),
     ("step_max_parallel", 0, 1024),
@@ -72,6 +73,9 @@ pub(super) struct Rules {
     /// Added to the highest of a step's last `peak_runs` passing peaks.
     pub margin: u32,
     pub peak_runs: usize,
+    /// The passing runs kept for each step, so that a higher `peak_runs` finds them. Never
+    /// fewer than that.
+    pub peaks_kept: usize,
     /// The least jobs of a step without `min_jobs`.
     pub min_jobs: usize,
     /// The most jobs of an SDK installation, within its build's share of the cores.
@@ -98,6 +102,7 @@ impl Rules {
             largest_percent: 100,
             margin: 10,
             peak_runs: 10,
+            peaks_kept: 50,
             min_jobs: 2,
             sdk_jobs: 4,
             parallel: 8,
@@ -127,6 +132,8 @@ impl Rules {
             Some(0) => usize::MAX,
             set => set.map_or(was, |n| n as usize),
         };
+        let runs = |set: Option<u32>, was| set.map_or(was, |n| n as usize);
+        let peak_runs = runs(cfg.step_peak_runs, was.peak_runs);
         Ok(Self {
             total,
             pool_gib,
@@ -140,7 +147,8 @@ impl Rules {
             growth_percent: cfg.step_growth_percent.unwrap_or(was.growth_percent),
             largest_percent: (cfg.step_growth_largest_percent).unwrap_or(was.largest_percent),
             margin: cfg.step_peak_margin_percent.unwrap_or(was.margin),
-            peak_runs: cfg.step_peak_runs.map_or(was.peak_runs, |n| n as usize),
+            peak_runs,
+            peaks_kept: runs(cfg.step_peaks_kept, was.peaks_kept).max(peak_runs),
             min_jobs: cfg.step_min_jobs.map_or(was.min_jobs, |n| n as usize),
             sdk_jobs: most(cfg.step_sdk_jobs, was.sdk_jobs),
             parallel: most(cfg.step_max_parallel, was.parallel),
@@ -174,6 +182,7 @@ impl Rules {
             "step_growth_largest_percent": self.largest_percent,
             "step_peak_margin_percent": self.margin,
             "step_peak_runs": self.peak_runs,
+            "step_peaks_kept": self.peaks_kept,
             "step_min_jobs": self.min_jobs,
             "step_sdk_jobs": off(self.sdk_jobs),
             "step_max_parallel": off(self.parallel),
@@ -299,7 +308,7 @@ mod tests {
             json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,
                 "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
                 "step_growth_largest_percent":100,"step_reprobe_heartbeats":32,
-                "step_peak_margin_percent":10,"step_peak_runs":10,"step_min_jobs":2,
+                "step_peak_margin_percent":10,"step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
                 "step_sdk_jobs":4,"step_max_parallel":8,"step_cpu_sample_ms":average,
                 "step_cpu_burst_ms":250,"step_poll_ms":1000})
         );
@@ -312,6 +321,11 @@ mod tests {
                 let section = json!({name:{"host-a":value,"host-b":"other"}});
                 let (cfg, unknown) = live(&Builder::default(), &section, "host-a").unwrap();
                 assert!(unknown.is_empty());
+                // As many runs are kept as are used.
+                let value = match name {
+                    "step_peaks_kept" => value.max(10),
+                    _ => value,
+                };
                 // A reserve of the highest value leaves nothing, which is refused.
                 match Rules::new(&cfg, RAM) {
                     Ok(rules) => assert_eq!(rules.report()[name], value, "{name}"),
@@ -327,6 +341,11 @@ mod tests {
         assert_eq!(rules.backfill, Duration::MAX);
         assert_eq!((rules.small, rules.passed, rules.margin), (0, 0, 0));
         assert_eq!((rules.sdk_jobs, rules.parallel), (usize::MAX, usize::MAX));
+        let more = Builder {
+            step_peak_runs: Some(80),
+            ..Default::default()
+        };
+        assert_eq!(Rules::new(&more, RAM).unwrap().peaks_kept, 80);
     }
 
     #[test]

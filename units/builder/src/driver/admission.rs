@@ -639,11 +639,12 @@ impl Host {
         host.session_jobs = session;
         (host.ram, host.share) = (ram, share);
         host.check = Some(crate::lane::largest_check());
+        let peaks = &mut host.state.get_mut().unwrap().peaks;
         if session.is_none() {
-            let mut peaks = Peaks::load(logs);
+            *peaks = Peaks::load(logs);
             peaks.share(ledger.join(PEAKS));
-            host.state.get_mut().unwrap().peaks = peaks;
         }
+        peaks.kept = rules.peaks_kept;
         Ok(pool)
     }
 
@@ -798,6 +799,7 @@ impl Host {
             return Ok(());
         }
         self.largest.fetch_max(rules.total, Ordering::SeqCst);
+        state.peaks.kept = rules.peaks_kept;
         if old.reprobe != rules.reprobe && rules.reprobe > 0 {
             // A countdown begun under the former bound ends within the new one. While
             // probing is off it stands still.
@@ -3431,6 +3433,33 @@ mod tests {
             state.peaks.refresh();
             assert_eq!(state.peaks.expected("demo", "compile", 1, 0), Some(20));
         }
+    }
+
+    #[test]
+    fn a_running_pool_keeps_as_many_peaks_as_the_figure_says() {
+        let host = Host::new(100, 4, true);
+        let longest = |kept: Option<u32>, runs: std::ops::Range<i64>| {
+            let cfg = crate::config::Builder {
+                step_pool_gib: Some(1),
+                step_reserve_gib: Some(0),
+                step_peaks_kept: kept,
+                ..Default::default()
+            };
+            host.adjust(&cfg).unwrap();
+            for i in runs {
+                let mut run =
+                    crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+                // The older, the higher.
+                (run.peak_bytes, run.peak_at_us) = (Some(1000 - i as u64), Some(i));
+                host.record("demo", &format!("run-{i:03}"), &run);
+            }
+            let state = host.state.lock().unwrap();
+            state.peaks.expected("demo", "compile", 1000, 0)
+        };
+        assert_eq!(longest(None, 1..101), Some(1000 - 51));
+        assert_eq!(longest(Some(70), 101..121), Some(1000 - 51));
+        assert_eq!(longest(Some(70), 121..122), Some(1000 - 52));
+        assert_eq!(longest(Some(12), 122..123), Some(1000 - 111));
     }
 
     /// The total counts both builder processes, and each may pass the other's
