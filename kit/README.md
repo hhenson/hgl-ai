@@ -40,6 +40,13 @@ one `Passed` by the filters, or a `Gap` that names the places whose events the s
 longer holds, as past its 14 days. A read that met a gap does not cover its range. Each
 step is one call to the hub.
 
+`Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
+its name, `of` as that stream stores it, when the hub made it and its last sequence. `of`
+is an event filter, a document or a filter over one unit's documents, so no unit builds a
+NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>`. A
+stream that was deleted and made again has another `created`, whatever its sequence. In a
+test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
+
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
 Serialized places still contain only `stream` and `seq`. A bare place has no
