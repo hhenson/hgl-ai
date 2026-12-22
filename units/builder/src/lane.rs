@@ -463,6 +463,11 @@ impl Lane {
         Ok(true)
     }
 
+    /// Whether build `id` took a checkout here and has not freed it.
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        self.workspaces.lock().unwrap().contains_key(id)
+    }
+
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
     pub fn free_owned(&self, id: &str) -> Result<bool> {

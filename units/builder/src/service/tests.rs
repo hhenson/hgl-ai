@@ -139,13 +139,121 @@ async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
 
 struct Activation;
 impl Admin for Activation {
-    fn remove_place(&self, _: &str) -> Result<Value> {
-        unreachable!()
+    fn remove_place(&self, key: &str) -> Result<Value> {
+        Ok(json!({"key":key,"marked":true}))
     }
     fn refresh(&self, unit: &str) -> Result<()> {
         assert_eq!(unit, "demo");
         Ok(())
     }
+}
+
+fn message(body: &Value) -> Message {
+    let m = json!({"env":{"id":"ask","v":2,"kind":"req.builder.override",
+        "time":"20261218T172001Z","sender":"operator"},"body":body});
+    Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap()
+}
+
+/// hgl-ai#3028, item 1
+#[tokio::test(start_paused = true)]
+async fn a_tree_removal_leaves_a_waiting_build_its_record() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await.with_admin(Arc::new(Activation));
+    for (id, status) in [(FIRST, "pass"), (SECOND, "running"), (THIRD, "queued")] {
+        let mut r = record(id, status);
+        r["issue"] = 13.into();
+        h.doc_create(&key(id), r).await.unwrap();
+    }
+    // SECOND freed its tree and waits for another task's build.
+    let waiting = get(h.as_ref(), SECOND).await.unwrap();
+    let place = "host-a=demo=13";
+    let body =
+        json!({"way":"tree-remove","item":{"id":place,"host":"host-a"},"reason":"stale place"});
+    let ov = serde_json::from_value(body.clone()).unwrap();
+    worker.way(h.clone(), &message(&body), &ov).await.unwrap();
+    for (id, gone) in [(FIRST, true), (SECOND, false), (THIRD, false)] {
+        let row = get(h.as_ref(), id).await.unwrap().value;
+        assert_eq!(row["gone"] == true, gone, "{row}");
+    }
+    let leader: Summary = serde_json::from_value(record(FIRST, "pass")).unwrap();
+    let own: Summary = serde_json::from_value(waiting.value.clone()).unwrap();
+    let answer = admit::answer(own, &leader, ReuseKind::Attached, h.clock().now());
+    worker
+        .complete(h.as_ref(), waiting, answer, &Cancel::default())
+        .await
+        .unwrap();
+    let row = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(
+        (&row["status"], &row["reused"]["from"]),
+        (&"pass".into(), &FIRST.into())
+    );
+}
+
+/// hgl-ai#3028, item 2: `builder.lock` does not cover another machine or root.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_lost_its_lane_leaves_queued_builds_to_the_successor() {
+    let (memory, h) = hub();
+    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (first, second) = (worker(roots[0].path()).await, worker(roots[1].path()).await);
+    let _busy = first.slots.acquire().await.unwrap();
+    let _slot = second.slots.acquire().await.unwrap();
+    let ownership = first.start(h.clone()).await.unwrap();
+    let mut r = record(FIRST, "queued");
+    r["head"] = "1".repeat(40).into();
+    first.submit(h.clone(), r.clone()).await.unwrap();
+    let next = second.start(h.clone()).await.unwrap();
+    let error = ownership.await.unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "successor took over");
+    first.drained().await;
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+    assert!(memory.stored().is_empty());
+    // What the first is still asked, it leaves in the queue too.
+    r["id"] = SECOND.into();
+    first.submit(h.clone(), r).await.unwrap();
+    first.drained().await;
+    let row = get(h.as_ref(), SECOND).await.unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+    next.abort();
+}
+
+/// hgl-ai#3028, item 3
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_failed_listing_of_the_landings_is_tried_again() {
+    let (memory, clock) = MemoryHub::scripted();
+    // An identity whose reads of the builder's documents the test can refuse.
+    memory.grant("lane", "doc.builder.>");
+    let h: Bus = Arc::new(memory.connect("lane"));
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let mut ownership = worker.start(h.clone()).await.unwrap();
+    let name = "doc.builder.landing.demo.12";
+    let row = json!({"repo":"demo","issue":12,"builds":[],"ended":true,"salvaged":true});
+    h.doc_create(name, row).await.unwrap();
+    memory.reads("lane", &["doc.builder.owner.>".into()]);
+    worker.retry_landing.notify_one();
+    for _ in 0..2 {
+        // Paused time passes only once the lane is idle.
+        let hour = std::time::Duration::from_secs(3600);
+        let ended = tokio::time::timeout(hour, &mut ownership).await;
+        assert!(ended.is_err(), "the lane ended: {ended:?}");
+        clock.advance(chrono::Duration::seconds(31));
+    }
+    let refused = memory.refused_reads();
+    assert_eq!(refused, [("lane".into(), "doc.builder.landing.>".into())]);
+    memory.reads("lane", &["doc.builder.>".into()]);
+    let mut landing = h.doc_watch(name).await.unwrap();
+    let hour = std::time::Duration::from_secs(3600);
+    let done = async {
+        while landing.next().await.unwrap().unwrap().value["done"] != true {
+            clock.advance(chrono::Duration::seconds(31));
+        }
+    };
+    tokio::time::timeout(hour, done).await.expect("no retry");
+    ownership.abort();
 }
 
 /// hgl-ai#3023
@@ -156,10 +264,7 @@ async fn an_activation_during_a_main_build_leaves_its_end_answerable() {
     let worker = worker(root.path()).await.with_admin(Arc::new(Activation));
     let way = |body: Value| {
         let ov: Override = serde_json::from_value(body.clone()).unwrap();
-        let m = json!({"env":{"id":"ask","v":2,"kind":"req.builder.override",
-            "time":"20261218T172001Z","sender":"operator"},"body":body});
-        let m =
-            Message::decode(m.to_string().as_bytes(), hgl_ai_kit::Place::new("REQ", 1)).unwrap();
+        let m = message(&body);
         let (worker, h) = (worker.clone(), h.clone());
         async move { worker.way(h, &m, &ov).await }
     };

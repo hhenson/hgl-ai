@@ -200,6 +200,9 @@ impl Worker {
             let fence = async {
                 while let Some(changed) = ownership.next().await {
                     if changed?.revision.0 != generation {
+                        // Before the cancels: a cancelled build must find that its
+                        // record now belongs to the successor.
+                        worker.fenced.cancel();
                         for c in worker.active.lock().unwrap().values() {
                             c.cancel();
                         }
@@ -219,7 +222,10 @@ impl Worker {
                     if h.host().is_some() {
                         worker.resume_artifacts(h.clone(), false).await?;
                     }
-                    worker.resume_landings(h.as_ref()).await?;
+                    if let Err(error) = worker.resume_landings(h.as_ref()).await {
+                        tracing::warn!(%error, "listing the landings needs retry");
+                        worker.retry_landing.notify_one();
+                    }
                 }
             };
             let kept = async {

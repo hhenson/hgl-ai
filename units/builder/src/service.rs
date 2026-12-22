@@ -220,6 +220,8 @@ pub struct Worker {
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
     shutdown: Cancel,
+    /// A successor owns the lane: its records are no longer this worker's to write.
+    fenced: Cancel,
     finished: Arc<tokio::sync::Notify>,
 }
 impl Worker {
@@ -239,6 +241,7 @@ impl Worker {
             cleanup: Default::default(),
             kept: Default::default(),
             shutdown: Cancel::default(),
+            fenced: Cancel::default(),
         }
     }
     pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
@@ -297,25 +300,48 @@ impl Worker {
     fn dispatch(&self, h: Bus, id: String) {
         let cancel = Cancel::default();
         let mut active = self.active.lock().unwrap();
-        if active.contains_key(&id) {
+        // The fence cancels what is active under this lock. Start nothing after it.
+        if active.contains_key(&id) || self.fenced.is_cancelled() {
             return;
         }
         active.insert(id.clone(), cancel.clone());
         let worker = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = worker.run_job(h.clone(), &id, &cancel).await {
-                tracing::warn!(%id,%error,"builder could not finish");
-                if let Err(e) = worker.recover(h.as_ref(), &id, Some(error)).await {
-                    tracing::error!(%id,%e,"publication needs recovery");
+            let result = worker.run_job(h.clone(), &id, &cancel).await;
+            if worker.fenced.is_cancelled() {
+                tracing::warn!(%id, "build left to the successor");
+                worker.leave(&id).await;
+            } else {
+                if let Err(error) = result {
+                    tracing::warn!(%id,%error,"builder could not finish");
+                    if let Err(e) = worker.recover(h.as_ref(), &id, Some(error)).await {
+                        tracing::error!(%id,%e,"publication needs recovery");
+                    }
                 }
-            }
-
-            if let Err(e) = worker.artifact_ended(h.as_ref(), &id).await {
-                tracing::error!(%id,%e,"landing needs recovery");
+                if let Err(e) = worker.artifact_ended(h.as_ref(), &id).await {
+                    tracing::error!(%id,%e,"landing needs recovery");
+                }
             }
             worker.active.lock().unwrap().remove(&id);
             worker.finished.notify_one();
         });
+    }
+    /// Give back a tree that a fenced build still has. Its record is the successor's.
+    async fn leave(&self, id: &str) {
+        if !self.lane.holds(id) {
+            return;
+        }
+        let (lane, user) = (self.lane.clone(), id.to_owned());
+        let freed = tokio::task::spawn_blocking(move || lane.free_owned(&user)).await;
+        if let Err(e) = freed.map_err(anyhow::Error::from).and_then(|r| r) {
+            tracing::error!(%id,%e,"tree needs recovery");
+        }
+    }
+    /// Save the record of a build that this worker still owns.
+    async fn save(&self, h: &dyn Hub, d: &mut Doc) -> Result<()> {
+        ensure!(!self.fenced.is_cancelled(), "successor took over");
+        d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        Ok(())
     }
     // Only reuse successful stronger checks across purposes. A failed
     // change check must never stand in for an artifact build on main.
@@ -443,7 +469,8 @@ impl Worker {
         // Persist intent before tree make. If its reply or the process is
         // lost, recovery looks up this build's user with tree list.
         r["taking_tree"] = true.into();
-        d.revision = h.doc_update(&d.name, r.clone(), d.revision).await?;
+        self.save(h.as_ref(), &mut d).await?;
+        let r = &mut d.value;
         let mut job = self.prepare(h.as_ref(), r).await?;
         let mut tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
@@ -467,7 +494,8 @@ impl Worker {
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();
         r["fingerprint"] = name.clone().into();
-        d.revision = h.doc_update(&d.name, r.clone(), d.revision).await?;
+        self.save(h.as_ref(), &mut d).await?;
+        let r = &mut d.value;
         // A follower holds no execution permit. In particular, it can
         // wait for a fresh build queued behind it on a single-slot lane.
         drop(permit);
@@ -493,8 +521,8 @@ impl Worker {
                     // The tree is free. Queue the build as it was claimed.
                     waiting["status"] = "queued".into();
                     waiting["gate_place"] = r["gate_place"].clone();
-                    h.doc_update(&d.name, waiting, d.revision).await?;
-                    return Ok(());
+                    d.value = waiting;
+                    return self.save(h.as_ref(), &mut d).await;
                 }
             }
         };
@@ -552,6 +580,7 @@ impl Worker {
         summary: Summary,
         cancel: &Cancel,
     ) -> Result<()> {
+        ensure!(!self.fenced.is_cancelled(), "successor took over");
         let r = &mut d.value;
         let mut portable = crate::summary::bounded(&summary);
         portable.started_at = field(r, "started_at")?.to_owned();
@@ -685,13 +714,15 @@ impl Worker {
             return Ok(d);
         }
         cancel.context("builder unavailable")?.cancel();
-        while let Some(doc) = updates.next().await {
-            let d = doc?;
-            if !pending(&d.value) {
-                return Ok(d);
+        loop {
+            let doc = tokio::select! {
+                doc = updates.next() => doc.context("builder unavailable")??,
+                _ = cancelled(&self.fenced) => bail!("successor took over"),
+            };
+            if !pending(&doc.value) {
+                return Ok(doc);
             }
         }
-        bail!("builder unavailable")
     }
 }
 
@@ -1359,7 +1390,9 @@ impl Worker {
                             && task_issue(r) == Some(issue)
                             && r["host"] == self.lane.cfg.host
                             && r["gone"] != true
-                            && r["status"] != "queued"
+                            // A build that waits for another's result has freed its
+                            // tree. It still writes its answer at the revision it read.
+                            && !pending(r)
                     }) {
                         self.mark_gone(h.as_ref(), field(row, "id")?, true).await?;
                     }
