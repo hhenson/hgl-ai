@@ -102,6 +102,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "replaced",
         "taking",
         "tester_owned",
+        "apart",
         "freed",
         "sent_start",
         "starting",

@@ -1056,6 +1056,7 @@ impl Worker {
                 let lock = self.intake.lock().await;
                 let mut ids = Vec::new();
                 let mut keep = Vec::new();
+                let was_closed = h.doc_get(&closed(&t)).await?.is_some();
                 for r in records(h).await? {
                     if r["host"] != self.lane.cfg.host || r["gone"] == true {
                         continue;
@@ -1064,15 +1065,30 @@ impl Worker {
                     if task(&r).as_ref() == Some(&t) {
                         ids.push(id);
                     } else if former_task(&r).as_ref() == Some(&t) {
-                        // An older tester put its output with the task's. If
-                        // its log is gone, that tester's closure of the task
-                        // was cut short, and is finished here. An index that
-                        // cannot be read proves nothing, so the output stays.
-                        if r["freed"] == true && !self.lane.has_log(&id).unwrap_or(true) {
+                        // An older tester put its output with the task's. It
+                        // stays, unless that tester's closure of the task was
+                        // cut short: then this one finishes it. The mark is
+                        // written before the tombstone, so a closure given
+                        // again decides the same.
+                        let cut_short = was_closed
+                            && r["freed"] == true
+                            && r["apart"] != true
+                            && self.lane.output_lost_with(&t, &r).unwrap_or_else(|e| {
+                                tracing::warn!(%id, %e, "kept test output cannot be checked");
+                                false
+                            });
+                        if cut_short {
                             ids.push(id);
-                        } else {
-                            keep.push(id);
+                            continue;
                         }
+                        if r["apart"] != true {
+                            amend(h, &id, |r| {
+                                r["apart"] = true.into();
+                                Ok(true)
+                            })
+                            .await?;
+                        }
+                        keep.push(id);
                     }
                 }
                 // Fence every launch before publishing closure. Do not wait
