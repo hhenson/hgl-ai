@@ -2,8 +2,9 @@
 use super::*;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Clock, Delivery, Draft, ScriptedClock,
+    Clock, Delivery, Draft, Lease, LeaseError, ScriptedClock, fenced_write,
     hub::nats::NatsHub,
+    lock_acquire,
     testing::layout::{LaidOut, Layout},
 };
 
@@ -64,8 +65,8 @@ pub(super) async fn deliver(live: &LaidOut, h: &dyn Hub, ask: Draft) -> Result<D
     }
 }
 
-// Only the test harness has stream administration. This independently
-// measures the EVT tail even when the lander hasn't read its last event.
+// The lander has stream info rights. Until #2649 exposes them on Hub,
+// measure the tail independently through the test harness.
 async fn tail(live: &LaidOut) -> Result<u64> {
     Ok(live
         .admin()
@@ -186,6 +187,40 @@ async fn published_work_and_decision_survive_interruption_after_push() -> Result
     Ok(())
 }
 
+// A bounded fixture for service catch-up (#2649). The lander checkpoints
+// each original and its coverage together before acknowledging delivery.
+const PREFIX: &str = "doc.lander.fixture.prefix";
+
+async fn save_prefix(h: Arc<NatsHub>) -> Result<Lease> {
+    let mut lease = lock_acquire(h.clone(), PREFIX, "first", TTL).await?;
+    let mut history = h.consume("prefix", &["evt.>".into()]).await?;
+    let mut rows = Vec::new();
+    for seq in 1..=9 {
+        let delivery = history.next().await.unwrap()?;
+        assert_eq!(delivery.place(), &Place::new("EVT", seq));
+        let event = delivery.message.as_ref().unwrap();
+        rows.push(json!({"place":event.place, "message":event.to_json()}));
+        let token = lease.revision();
+        fenced_write(&mut lease, token, json!({"through":seq,"rows":rows})).await?;
+        delivery.ack().await?;
+    }
+    Ok(lease)
+}
+
+fn reload_prefix(lease: &Lease) -> Vec<Message> {
+    let rows = lease.value()["rows"].as_array().unwrap();
+    assert_eq!(lease.value()["through"], rows.len());
+    assert_eq!(rows.len(), 9);
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let place = serde_json::from_value(row["place"].clone()).unwrap();
+            assert_eq!(place, Place::new("EVT", i as u64 + 1));
+            Message::decode(&serde_json::to_vec(&row["message"]).unwrap(), place).unwrap()
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Result<()> {
     let mut run = Run::new().await?;
@@ -218,8 +253,9 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
 
-    // A later snapshot omits risk-high. Remove the first place to simulate
-    // expiry, keeping the original sequence numbers of the surviving events.
+    // Retain the risk change before a later snapshot omits it. Expire
+    // everything up to and including the only evidence of the higher risk.
+    let mut old = save_prefix(run.h.clone()).await?;
     assert_eq!(
         forge
             .publish(draft(&original).id("latest-labels"))
@@ -229,8 +265,18 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
         10
     );
     let stream = run.live.admin().get_stream("EVT").await?;
-    assert!(stream.delete_message(1).await?);
+    for seq in 1..=9 {
+        assert!(stream.delete_message(seq).await?);
+    }
+    run.peers.events.clear();
     run.takeover("after-expiry").await?;
+    let lease = lock_acquire(run.h.clone(), PREFIX, "after-expiry", TTL).await?;
+    let stale = old.revision();
+    assert!(matches!(
+        fenced_write(&mut old, stale, json!({})).await,
+        Err(LeaseError::LeaseLost { .. })
+    ));
+    let saved = reload_prefix(&lease);
     let r = &run.rig;
     assert!(run.journal.recover(&r.remote).await?.is_none());
     let mark = r.primary.resolve_commit(MARK).await?;
@@ -240,22 +286,17 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
         .stage(34, &r.staged.main, &r.staged.head, run.clock.now())
         .await?;
     let mut history = run.h.consume("restart", &["evt.>".into()]).await?;
-    run.peers.events.clear();
-    for seq in 2..=10 {
-        let event = history.next().await.unwrap()?;
-        let m = event.message.as_ref().unwrap();
-        assert_eq!(m.place.seq, seq);
-        run.peers.events.push(m.clone());
-        event.ack().await?;
-    }
-    for (restore, expected) in [
-        (false, "incomplete EVT history"),
-        (true, "PR tier 2 below minimum 3"),
+    let latest = history.next().await.unwrap()?;
+    assert_eq!(latest.place(), &Place::new("EVT", 10));
+    let suffix = std::slice::from_ref(latest.message.as_ref().unwrap());
+    for (prefix, rest, expected) in [
+        (&saved[..0], suffix, "incomplete EVT history"),
+        (&saved[1..], suffix, "incomplete EVT history"),
+        (&saved[..8], suffix, "incomplete EVT history"),
+        (&saved[..8], &[][..], "evidence is not current"),
+        (&saved[..9], suffix, "PR tier 2 below minimum 3"),
     ] {
-        if restore {
-            // The test supplies the retained original at its actual place.
-            run.peers.events.insert(0, original.clone());
-        }
+        run.peers.events = [prefix, rest].concat();
         let err = run
             .journal
             .dispatch(
@@ -272,6 +313,7 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
         assert_eq!(r.primary.resolve_commit(MARK).await?, mark);
         assert!(run.h.fetch(&id).await?.is_none());
     }
+    latest.ack().await?;
     // Complete history and a tier meeting the retained floor allow a retry.
     let mut higher = draft(&run.peers.events[1]).id("higher-tier");
     higher.body["names"] = json!(["tier-3"]);

@@ -70,9 +70,10 @@ Played peers publish the request, gate events, work documents and rules.
 After a push, the test replaces the lease holder and Git workspace twice,
 changes the policy and checks for one landed event with the saved judgement.
 A second case publishes a late risk change after the fenced save and checks
-that neither Git ref moves. It deletes the first event to simulate expiry.
-The missing prefix blocks retry. Restoring the original event in the test
-leaves the higher tier in force even after a later label omission.
+that neither Git ref moves. The fixture checkpoints nine events with their
+original places under a private lander lease before deleting them from EVT.
+After takeover, a gap or stale prefix blocks retry. Reloading the checkpoint
+keeps the higher tier in force even though the surviving snapshot omits it.
 
 ## Limits before live use
 
@@ -91,9 +92,9 @@ leaves the higher tier in force even after a later label omission.
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.
 - The reader retains `risk-high` independently on the bound task and PR.
   Other closing issues and owner removal need forge evidence (#2392, #2930).
-- Tests supply task scope and the current EVT position. The JetStream test
-  reads the stream tail through its test administrator. The service has no
-  such access. The check requires every place from 1 through that position
-  after the Git recheck. The hub retains events for 14 days, so the first
-  expired place blocks this replay. Live use needs authoritative scope,
-  retained evidence and proof of catch-up under the lease (#2930).
+- Tests supply task scope and the current EVT position. The lander has
+  stream info rights. Until the kit exposes bounded reads (#2649), the
+  test administrator supplies the tail. Dispatch requires every place
+  from 1 through that position after the Git recheck. EVT retains 14 days.
+  Live use needs authoritative scope, bounded durable evidence and proof
+  of catch-up under the lease. The nine-event checkpoint is test-only.
