@@ -303,9 +303,10 @@ struct Landing<'a> {
 /// protected verdict and bind the pass, tree and build ID to that evidence.
 /// The job can originate on another PR or a projected base.
 ///
-/// A pass on another base covers a required verdict only as the gate itself would reuse
-/// it: this pull request's ordinary verdict under the active recipe, with no failure of
-/// the tree (hgl-ai#2932). Where the recipe compares against the base, nothing else
+/// A pass covers a required verdict only under the recipe the check holds; one of an older
+/// recipe on this very `main` is evidence, no more. A pass on another base covers one only
+/// as the gate itself would reuse it: this pull request's ordinary verdict, with no failure
+/// of the tree (hgl-ai#2932). Where the recipe compares against the base, nothing else
 /// confirms such a run either.
 ///
 /// A release cut is gated on the nightly's steps (hgl-ai#2441): only a pass with the
@@ -364,7 +365,11 @@ async fn confirmed_verdicts(
         }
     }
     for name in names() {
-        let covers = !projected || reusable.contains(name);
+        let covers = if projected {
+            reusable.contains(name)
+        } else {
+            landing.recipe == Some(recipe)
+        };
         if compares && !covers {
             continue;
         }
@@ -874,9 +879,9 @@ struct Pinned<'a> {
 
 /// Verify the citations `ids` for `head` on one `main`, tree and active recipe revision:
 /// those `pinned`, else the ones read here. That revision alone classifies a release cut,
-/// finds failures and decides what a projected pass covers, and must still be active at
-/// the end, so no two projected passes count under different recipes (hgl-ai#2932). A pass
-/// on this very `main` is read under its own run's recipe.
+/// finds failures and decides what a pass covers, and must still be active at the end, so
+/// no two passes count under different recipes (hgl-ai#2932). Each pass that covers a
+/// verdict is confirmed again at the end: a failure of the tree recorded meanwhile vetoes it.
 #[allow(clippy::too_many_arguments)]
 async fn verify_inner(
     forge: &impl Forge,
@@ -947,6 +952,16 @@ async fn verify_inner(
             keys.push(key);
         }
     }
+    let landing = Landing {
+        pr,
+        head,
+        main: &main,
+        tree: &tree,
+        recipe,
+        cut: &cut,
+    };
+    // The runs whose passes cover verdicts, and which.
+    let mut covering = Vec::new();
     let mut history = Vec::new();
     let mut superseded = BTreeSet::new();
     for raw_id in ids {
@@ -1008,23 +1023,12 @@ async fn verify_inner(
             if clean_pass && !verified {
                 // A comparison may be valid in its own scope. Only a verified
                 // replacement can supply coverage for a failed gate.
-                let landing = Landing {
-                    pr,
-                    head,
-                    main: &main,
-                    tree: &tree,
-                    recipe,
-                    cut: &cut,
-                };
-                let found = Box::pin(confirmed_verdicts(bus, &trees, run, &landing)).await?;
+                let mut found = Box::pin(confirmed_verdicts(bus, &trees, run, &landing)).await?;
                 verified = found.verified;
-                if on_builds {
-                    confirmed.extend(
-                        found
-                            .covers
-                            .into_iter()
-                            .filter(|name| !failed.contains_key(name)),
-                    );
+                found.covers.retain(|name| !failed.contains_key(name));
+                if on_builds && !found.covers.is_empty() {
+                    confirmed.extend(found.covers.iter().cloned());
+                    covering.push((run.clone(), found.covers));
                 }
             }
             if verified {
@@ -1098,8 +1102,18 @@ async fn verify_inner(
             "refused: main moved during build verification from {main}"
         )));
     }
-    // Last, after every other read: a recipe activated at any point refuses.
+    // The uncited check reads the gate again itself, and then the recipe.
     if pinned.is_none() {
+        for (run, covers) in &covering {
+            let again = Box::pin(confirmed_verdicts(bus, &trees, run, &landing)).await?;
+            if !covers.is_subset(&again.covers) {
+                return Err(invalid(format!(
+                    "refused: {repo}#{pr} tree {tree} on main {main}: build {} no longer covers its gate verdict",
+                    run.id
+                )));
+            }
+        }
+        // Last, after every other read: a recipe activated at any point refuses.
         recipe_unmoved(bus, repo, recipe).await?;
     }
     Ok(Verified { main, tree, builds })

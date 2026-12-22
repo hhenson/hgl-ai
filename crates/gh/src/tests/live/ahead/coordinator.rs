@@ -3877,6 +3877,87 @@ async fn a_recipe_activated_during_a_citation_check_refuses_it() {
     }
 }
 
+/// hgl-ai#2932: a pass on this very main under an older recipe is a true citation, but the
+/// gate asks the active recipe, so it covers no required platform.
+#[tokio::test]
+async fn an_exact_pass_of_an_older_recipe_covers_no_land_ask() {
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let job = t.jobs().await.remove(0);
+    assert_eq!(job.base.as_ref(), Some(&t.main));
+    t.finish(&job, &json!(report.positions[0].tree), BuildStatus::Pass)
+        .await;
+    let fx = t.queue_forge(false);
+    let ids = [job.id.clone()].into_iter().collect();
+    let ask = format!(
+        "Land: demo#7 head {}\nBuilds: {} {}\n",
+        t.r.head, t.r.name, job.id
+    );
+    verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap();
+    let next = format!("{GATE_RECIPE}[[step]]\nname = 'more'\nrun = 'true'\n");
+    runs::recipe_put(bus, &next, None).await.unwrap();
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing gate verdict citations"), "{err}");
+    verify(&fx, bus, 7, &t.r.head, &ids).await.unwrap();
+    let gate = t.ask("7").await;
+    let state = &gate.positions[0].states[0].1;
+    assert!(!matches!(state, VerdictState::Pass(_)), "{state:?}");
+    t.r.stop().await;
+}
+
+/// hgl-ai#2932: a failure of the tree recorded after a projected pass was counted vetoes it
+/// before the check accepts, as it does at the gate.
+#[tokio::test]
+async fn a_failure_recorded_during_a_citation_check_vetoes_a_projected_pass() {
+    for asked in [true, false] {
+        let mut t = Rig::manual(false).await;
+        let bus = &t.r.b;
+        let report = t.ask("7 8").await;
+        let jobs = t.jobs().await;
+        let (pos, job) = (&report.positions[1], &jobs[1]);
+        t.finish(job, &json!(pos.tree), BuildStatus::Pass).await;
+        t.main = t.land(&t.main, &t.r.head);
+        let check = async |fx: &Fixture| {
+            if asked {
+                let ask = format!(
+                    "Land: demo#8 head {}\nBuilds: {} {}\n",
+                    t.b, t.r.name, job.id
+                );
+                return verify_ask(fx, bus, 8, &t.b, ask).await.map(|_| ());
+            }
+            let ids = [job.id.clone()].into_iter().collect();
+            verify(fx, bus, 8, &t.b, &ids).await.map(|_| ())
+        };
+        check(&t.queue_forge(true)).await.unwrap();
+        // At the last forge read, after the citation was counted.
+        let (rev, base) = (t.r.rev().await, "f".repeat(40));
+        let key = hgl_ai_proto::build::verdict_key("demo", 8, t.r.name, &t.b, &base, rev);
+        let raw = format!(
+            "{} {base} fail 20261212-100000-bba001 parked r{rev} tree={}",
+            t.b, pos.tree
+        );
+        let other = Bus::connect_url(&t.r.h.url, None).await.unwrap();
+        let fx = t.queue_forge(true);
+        fx.api.on(
+            Method::Get,
+            "branches/main",
+            2,
+            Hook::BeforeAsync(Box::pin(async move {
+                other.verdict_put(&key, &raw).await.unwrap();
+            })),
+        );
+        let err = check(&fx).await.unwrap_err().to_string();
+        assert!(err.contains("no longer covers"), "asked={asked}: {err}");
+        t.r.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base() {
     let mut t = Rig::manual(false).await;

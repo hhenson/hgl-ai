@@ -1170,9 +1170,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
       commit ID, message, date or ancestry; `git merge-base HEAD <base>` is the base
       itself in a prepared checkout. The builder's `completion.<delivery>` must prove the
       verdict, its `tree=` and its `base-tree=`; anything absent or different builds again.
-    - A Land citation of a pass on another base covers a required verdict only where the
-      gate would reuse it: this pull request's ordinary verdict under the active recipe,
-      with the same veto.
+    - A Land citation covers a required verdict only with a pass of the active recipe. On
+      another base it covers one only where the gate would reuse it: this pull request's
+      ordinary verdict, with the same veto. The check confirms each covering pass again
+      at its end, and refuses if the recipe changed.
   - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
     repository, head, main, current recipe revision and platform. Concurrent requests
     attach to one build ID. Recovery resumes an interrupted dispatch with that ID.
