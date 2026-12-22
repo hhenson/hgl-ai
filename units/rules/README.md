@@ -41,6 +41,8 @@ beyond the bucket history. Login reports are ordered by event position.
 
 Set `review` as JSON or edit `review.reviewers.NAME`. Every edit and
 revert checks the whole resulting policy. Older documents may omit it.
+A stage's `writer_family_counts` lets a reviewer of a family that wrote the
+change count there (#3470). Its default is false.
 
 For #2410 and #2658, compare `doc.rules.rules` at positive revision N
 with `hgl-ai rules show --json` under the reader's identity. Require
