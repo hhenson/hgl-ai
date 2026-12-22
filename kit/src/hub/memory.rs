@@ -35,9 +35,9 @@ use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
-    Seat, SendReceipt, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
-    check_message_stream, check_name, covers, event_step, first_after, gap_before, is_host,
-    matches, reply_kind, unit_of,
+    Seat, SendReceipt, StreamState, check_durable, check_event_filters, check_inbox_filters,
+    check_kv_key, check_message_stream, check_name, covers, event_step, first_after, gap_before,
+    is_host, matches, reply_kind, stream_and_subject, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -146,6 +146,8 @@ struct State {
     reply_seq: u64,
     /// Bucket (unit) → its last revision.
     buckets: HashMap<String, u64>,
+    /// Each stream made again, and when.
+    remade: HashMap<String, Time>,
     /// Positions in writes of each live value and each key's most recent purge.
     docs: BTreeMap<String, usize>,
     purged: HashMap<String, usize>,
@@ -306,11 +308,14 @@ pub struct MemoryHub {
     state: Arc<Mutex<State>>,
     changed: Arc<watch::Sender<u64>>,
     clock: Arc<dyn Clock>,
+    /// When each stream was made that [`MemoryHub::remake_stream`] did not make again.
+    since: Time,
 }
 
 impl MemoryHub {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
+            since: clock.now(),
             state: Arc::default(),
             changed: Arc::new(watch::Sender::new(0)),
             clock,
@@ -379,6 +384,7 @@ impl MemoryHub {
     /// The write of the document, subject, reply kind or `ack:<place>` after `after`
     /// more of them fails, as
     /// the hub's going away would: where a test stops a unit between two of its writes.
+    /// `stream:<stream>` is a read of [`Hub::stream_state`], as `stream:KV_doc_rules`.
     pub fn cut(&self, name: &str, after: usize) {
         self.lock().cuts.push((name.to_owned(), after));
     }
@@ -501,6 +507,50 @@ impl MemoryHub {
     /// administrator who purges it: its place is given to no other.
     pub fn remove(&self, place: &Place) {
         self.lock().messages.retain(|m| m.place != *place);
+        self.bump();
+    }
+
+    /// Delete `stream` with all that it holds and make it again, as an administrator may:
+    /// [`EVENTS`], or a unit's bucket, `KV_doc_<unit>`. Its sequence starts again after
+    /// zero, and its time in [`Hub::stream_state`] is always another, also where the
+    /// clock stood still. A watch sees each document deleted. Other streams have no
+    /// state to read, and panic.
+    pub fn remake_stream(&self, stream: &str) {
+        {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let now = self.clock.now();
+            if stream == EVENTS {
+                state.messages.retain(|m| m.place.stream != EVENTS);
+                state.orders.retain(|(s, _), _| *s != EVENTS);
+                state.ids.retain(|(s, _), _| *s != EVENTS);
+                state.places.remove(EVENTS);
+            } else {
+                let unit = stream
+                    .strip_prefix("KV_doc_")
+                    .expect("EVT or KV_doc_<unit>");
+                let prefix = format!("doc.{unit}.");
+                let mut names = BTreeMap::new();
+                for w in state.writes.iter().filter(|w| w.name.starts_with(&prefix)) {
+                    names.insert(w.name.clone(), w.revision);
+                }
+                for (name, _) in names.into_iter().filter(|(_, r)| *r != Revision(0)) {
+                    state.docs.remove(&name);
+                    state.purged.insert(name.clone(), state.writes.len());
+                    state.writes.push(Write {
+                        name,
+                        value: Value::Null,
+                        revision: Revision(0),
+                        created: now,
+                        writer: String::new(),
+                    });
+                }
+                state.buckets.insert(unit.to_owned(), 0);
+            }
+            let made = state.remade.get(stream).copied().unwrap_or(self.since);
+            let next = now.max(made + chrono::Duration::nanoseconds(1));
+            state.remade.insert(stream.to_owned(), next);
+        }
         self.bump();
     }
 
@@ -1355,6 +1405,33 @@ impl Hub for MemoryClient {
         Ok(Place::new(EVENTS, seq.unwrap_or_default()))
     }
 
+    /// Where units are declared, a bucket that is of none of them and was never written
+    /// is a stream that the hub does not have, as the layout makes none.
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        let (stream, subject) = stream_and_subject(of)?;
+        self.check_read(of)?;
+        self.hub.take_cut(&format!("stream:{stream}"))?;
+        let state = self.hub.lock();
+        let last = match stream.strip_prefix("KV_doc_") {
+            None => state.places.get(EVENTS).copied(),
+            Some(unit) => {
+                let last = state.buckets.get(unit).copied();
+                let declared = state.units.iter().any(|(u, ..)| u == unit);
+                if last.is_none() && !declared && !state.units.is_empty() {
+                    return Err(HubError::Invalid(format!("stream {stream} not found")));
+                }
+                last
+            }
+        };
+        let created = state.remade.get(&stream).copied();
+        Ok(StreamState {
+            created: created.unwrap_or(self.hub.since),
+            last: last.unwrap_or_default(),
+            stream,
+            subject,
+        })
+    }
+
     async fn event_next(
         &self,
         filters: &[String],
@@ -1582,6 +1659,66 @@ mod tests {
         assert_eq!(step("evt.a.said").await, Ok(EventStep::Passed(place)));
         assert!(matches!(step("evt.>").await, Err(HubError::Denied { .. })));
         assert_eq!(hub.refused_reads(), [("reader".into(), "evt.>".into())]);
+    }
+
+    #[tokio::test]
+    async fn the_state_of_a_stream_is_limited_missing_or_cut() {
+        let (hub, _) = MemoryHub::scripted();
+        let reader = hub.connect("reader");
+        // No unit is declared, so each bucket exists.
+        assert_eq!(reader.stream_state("doc.feed.x").await.unwrap().last, 0);
+        hub.unit("rules", "rules", false);
+        assert_eq!(reader.stream_state("doc.rules.x").await.unwrap().last, 0);
+        let missing = reader.stream_state("doc.feed.x").await;
+        assert!(matches!(missing, Err(HubError::Invalid(_))), "{missing:?}");
+
+        hub.cut("stream:KV_doc_rules", 0);
+        let away = reader.stream_state("doc.rules.x").await;
+        assert!(
+            matches!(away, Err(HubError::Unreachable { .. })),
+            "{away:?}"
+        );
+        assert!(reader.stream_state("doc.rules.x").await.is_ok());
+
+        hub.reads("reader", &["doc.rules.fleet.>".into(), "evt.feed.x".into()]);
+        for open in ["doc.rules.fleet.>", "doc.rules.fleet.a", "evt.feed.x"] {
+            assert!(reader.stream_state(open).await.is_ok(), "{open}");
+        }
+        for closed in ["doc.rules.>", "evt.>"] {
+            let refused = reader.stream_state(closed).await;
+            assert!(
+                matches!(refused, Err(HubError::Denied { .. })),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bucket_made_again_holds_nothing_of_the_old() {
+        let (hub, _) = MemoryHub::scripted();
+        let docs = hub.connect("docs");
+        let other = hub.connect("other");
+        other.doc_create("doc.other.a", 1.into()).await.unwrap();
+        let first = docs.doc_create("doc.docs.a", 1.into()).await.unwrap();
+        docs.doc_create("doc.docs.b", 1.into()).await.unwrap();
+        let mut watch = docs.doc_watch("doc.docs.a").await.unwrap();
+        assert_eq!(watch.next().await.unwrap().unwrap().revision, first);
+
+        hub.remake_stream("KV_doc_docs");
+        assert!(watch.next().await.unwrap().unwrap().is_deleted());
+        assert_eq!(docs.doc_get("doc.docs.a").await.unwrap(), None);
+        assert_eq!(docs.doc_get_at("doc.docs.a", first).await.unwrap(), None);
+        assert_eq!(
+            docs.doc_keys("doc.docs.").await.unwrap(),
+            Vec::<String>::new()
+        );
+        // The same revision, of the new bucket.
+        let again = docs.doc_create("doc.docs.a", 2.into()).await.unwrap();
+        assert_eq!(again, first);
+        let doc = docs.doc_get_at("doc.docs.a", again).await.unwrap().unwrap();
+        assert_eq!(doc.value, 2);
+        assert_eq!(watch.next().await.unwrap().unwrap().value, 2);
+        assert!(other.doc_get("doc.other.a").await.unwrap().is_some());
     }
 
     #[tokio::test]
