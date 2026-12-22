@@ -24,7 +24,7 @@
           "start"
         ]
       },
-      "description": "Why it was made: the task was bound to the pull request, a forge event, a request in `asks`, a reconciliation, the adaptor's start."
+      "description": "Why it was made: the task was bound to the pull request, a forge event, a request in `asks`, a reconciliation, the adaptor's start. Each at most once."
     },
     "asks": {
       "type": "array",
@@ -32,7 +32,7 @@
         "type": "string",
         "pattern": "^[A-Za-z0-9_-]{1,160}$"
       },
-      "description": "The envelope ids of the requests that this attempt answers, such as the way `read` of override.forge. Only a request taken before the first forge read of the attempt is named. One taken later waits for the next attempt. Absent or empty: none."
+      "description": "The envelope ids of the requests that this attempt answers, such as the way `read` of override.forge. Only a request taken before the first forge read of the attempt is named. One taken later waits for the next attempt, and so does one taken when 64 are named: never more than 64, so that a refresh has a largest size and a document can keep room for it. The schema cannot count them, so the writer's tests do. Absent or empty: none."
     },
     "at": {
       "type": "string",
