@@ -199,8 +199,8 @@ parser = "lines"
 needs = ["tool:cargo", "tool:git"]
 
 # The gate of a v3 change (hgl-ai#2382): `contracts/`, `kit/` and `units/<unit>/` are
-# packages beside the workspace, and no v2 step builds them. Pull requests only, so a
-# build of main, a nightly and a release run no v3. Skip only on proof that the checkout,
+# packages beside the workspace, and no v2 step builds them. Pull requests only; a nightly
+# and a release run v3's integration tier, by the steps after these two. Skip only on proof that the checkout,
 # its own recipe and its merge base all predate the script: deleting the script, or a
 # read that fails, fails the step.
 [[step]]
@@ -270,7 +270,7 @@ else
 fi
 """
 platforms = ["linux"]
-paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*", "integration/landing/**"]
 # Its own Cargo outputs, so that it overlaps `v3`.
 cargo_group = "v3-hub"
 parallel_safe = true
@@ -279,6 +279,62 @@ memcap_gb = 20
 time = "60m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:node", "tool:npm"]
+
+# v3's integration tier (hgl-ai#3362): tests that start programs or join units. The steps
+# above run format, clippy and the unit tier only. By hand for one head:
+# `hgl-ai build run --platform linux --steps v3-integration --head SHA`.
+# The gate names each failed test on a line of its own, and the nightly's issue takes the
+# unit and the test from these lines.
+[[step]]
+name = "v3-integration"
+# The kit and every unit that ci/v3-hub-units.txt does not list.
+# HGL_AI_V3_AT_ONCE and HGL_AI_V3_TEST_SHARE are as in `v3`.
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50" }
+on = ["nightly", "release"]
+run = "sh ci/v3-gate.sh --integration"
+platforms = ["linux", "macos"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
+cargo_group = "v3"
+parallel_safe = true
+# As `v3`, which ran this tier too.
+memcap_gb = 24
+time = "60m"
+parser = "lines"
+patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "v3-hub-integration"
+# The units of ci/v3-hub-units.txt, which run on the hub host only.
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50" }
+on = ["nightly", "release"]
+run = "sh ci/v3-gate.sh --integration --hub"
+platforms = ["linux"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
+cargo_group = "v3-hub"
+parallel_safe = true
+# As `v3-hub`, which ran this tier too.
+memcap_gb = 20
+time = "60m"
+parser = "lines"
+patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
+needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:node", "tool:npm"]
+
+[[step]]
+name = "v3-landing-integration"
+# The real lander with the real receiver, on a live Forgejo and hub (hgl-ai#3358). It
+# must have passed before the first live landing.
+on = ["nightly", "release"]
+run = "sh ci/v3-gate.sh --integration --hub landing"
+platforms = ["linux"]
+paths = ["contracts/**", "kit/**", "units/**", "integration/landing/**", "ci/v3-*"]
+cargo_group = "v3-hub"
+parallel_safe = true
+memcap_gb = 16
+time = "30m"
+parser = "lines"
+patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
+needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:sqlite3"]
 
 [[step]]
 name = "test-time"

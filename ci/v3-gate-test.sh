@@ -67,8 +67,8 @@ recipe=units/first/recipe.toml
 gate first
 diff - "$LOG" <<'EXPECTED'
 first
+first: cargo clippy --all-targets --all-features --locked -- -D warnings
 first: cargo test --locked
-first: cargo test --locked --features integration
 EXPECTED
 # An identical manifest keeps its inode. A stale one must be replaced.
 runner=target/v3-gate
@@ -109,16 +109,23 @@ diff - "$LOG" <<'EXPECTED'
 first
 unique
 after
+first: cargo clippy --all-targets --all-features --locked -- -D warnings
 first: cargo test --locked
-first: cargo test --locked --features integration
+EXPECTED
+# The integration tier runs no recipe and judges no change (#3362).
+(HGL_AI_V3_AT_ONCE=1 && export HGL_AI_V3_AT_ONCE && gate --integration)
+diff - "$LOG" <<'EXPECTED'
+kit: cargo test --locked --no-fail-fast --features integration
+first: cargo test --locked --no-fail-fast --features integration
+other: cargo test --locked --no-fail-fast --features integration
 EXPECTED
 gate --hub
 test ! -s "$LOG"
 gate --hub rules
 diff - "$LOG" <<'EXPECTED'
 rules
+rules: cargo clippy --all-targets --all-features --locked -- -D warnings
 rules: cargo test --locked
-rules: cargo test --locked --features integration
 EXPECTED
 
 # A CI change selects both non-hub units. Neither may see the other's marker.
