@@ -283,6 +283,11 @@ Relative database paths start at the work directory. Use a plain file path.
 After INI interpolation, a percent sign or a leading `//` in the database
 path requires manual review. Use literal spaces in filenames.
 
+The service must be able to read each secret file that it uses, and to
+write each explicit directory in the settings below that is inside
+`data_dir`. The check compares these paths with the unit's mount rules and
+names the setting that fails. Relative directories start at `data_dir`.
+
 The install lock, sign-in and closed registration including OpenID are
 required. Supply each required secret once, either as a nonempty value or
 as a local absolute `file:/path` or `file:///path` reference in its

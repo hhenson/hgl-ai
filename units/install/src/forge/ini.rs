@@ -164,6 +164,30 @@ impl<'a> Ini<'a> {
         }
     }
 
+    /// The file that a valid `{key}_URI` names, with its percent escapes decoded. A mount that
+    /// hides the undecoded spelling also hides this one: an escape cannot be part of a literal
+    /// mount path. `None` without a URI. An error when the decoded path is not a plain one.
+    pub(super) fn secret_file(&self, section: &str, key: &str) -> Option<Result<String>> {
+        let uri = self
+            .get(section, &format!("{key}_URI"))
+            .filter(|uri| !uri.is_empty())?;
+        let decode = || {
+            let (_, rest) = uri.split_once(':')?;
+            let mut parts = rest.strip_prefix("//").unwrap_or(rest).split('%');
+            let mut bytes = parts.next()?.as_bytes().to_vec();
+            for part in parts {
+                bytes.push(u8::from_str_radix(part.get(..2)?, 16).ok()?);
+                bytes.extend_from_slice(part.get(2..)?.as_bytes());
+            }
+            String::from_utf8(bytes).ok().filter(|path| {
+                path.starts_with('/')
+                    && !path.contains('\0')
+                    && !path.split('/').any(|part| matches!(part, "." | ".."))
+            })
+        };
+        Some(decode().ok_or_else(|| anyhow::anyhow!("unsupported secret file reference")))
+    }
+
     pub(super) fn valid_secret_source(&self, section: &str, key: &str) -> bool {
         let literal = self.get(section, key).unwrap_or_default();
         let uri = self.get(section, &format!("{key}_URI")).unwrap_or_default();

@@ -1,7 +1,7 @@
 //! Read-only checks from v2 forge/adopt.rs, render.rs and config/forge_install.rs.
 //! Check a frozen pair of reviewed files. Never resolve a path from either.
 
-use super::ini::Ini;
+use super::{ini::Ini, service::Sandbox};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -153,6 +153,12 @@ pub fn check(root: &Path, f: ForgeInstall) -> Result<()> {
             "cannot confirm SQLite writes for [database] PATH and journals, review mount settings manually"
         );
     }
+    let blocked = blocked(&ini, &f.server, &sandbox);
+    ensure!(
+        blocked.is_empty(),
+        "cannot confirm service access for {}, review mount settings manually",
+        blocked.join(", ")
+    );
     report!(
         "offline Forgejo settings and ExecStart config path match, distinct external directories in explicit absolute v2 and storage PATH settings to review: {}",
         external_paths(&ini, &f.server).len()
@@ -217,6 +223,42 @@ fn external_paths(ini: &Ini, s: &ForgeServer) -> Vec<(String, String)> {
     out
 }
 
+/// The settings whose secret file the service cannot read, or whose explicit directory below
+/// `data_dir` it cannot write. Only names of settings, as in `problems`.
+fn blocked(ini: &Ini, s: &ForgeServer, sandbox: &Sandbox) -> Vec<String> {
+    let mut out = Vec::new();
+    for (section, key, used) in secrets(ini) {
+        if used
+            && let Some(path) = ini.secret_file(section, key)
+            && !path.is_ok_and(|path| sandbox.file_readable(&path))
+        {
+            out.push(format!("[{section}] {key}_URI"));
+        }
+    }
+    for (section, key, file, value) in paths(ini) {
+        // `sqlite_writable` checks the database file.
+        if !file
+            && !value.is_empty()
+            && Path::new(&s.data_dir).join(value).starts_with(&s.data_dir)
+            && !sandbox.directory_writable(&s.data_dir, value)
+        {
+            out.push(format!("[{section}] {key}"));
+        }
+    }
+    out
+}
+
+/// Each secret, and whether Forgejo uses it with these settings.
+fn secrets(ini: &Ini) -> [(&'static str, &'static str, bool); 4] {
+    let lfs = ini.boolean("server", "LFS_START_SERVER") == Some(true);
+    [
+        ("security", "SECRET_KEY", true),
+        ("security", "INTERNAL_TOKEN", true),
+        ("oauth2", "JWT_SECRET", true),
+        ("server", "LFS_JWT_SECRET", lfs),
+    ]
+}
+
 /// A path the unit can list in `ReadWritePaths`, which separates by whitespace.
 fn listable(p: &str) -> bool {
     !p.trim_end_matches('/').is_empty()
@@ -272,13 +314,7 @@ fn problems(ini: &Ini, f: &ForgeInstall) -> Vec<String> {
             p.push(format!("{what} cannot be listed in ReadWritePaths"));
         }
     }
-    let lfs = ini.boolean("server", "LFS_START_SERVER") == Some(true);
-    for (section, key, required) in [
-        ("security", "SECRET_KEY", true),
-        ("security", "INTERNAL_TOKEN", true),
-        ("oauth2", "JWT_SECRET", true),
-        ("server", "LFS_JWT_SECRET", lfs),
-    ] {
+    for (section, key, required) in secrets(ini) {
         if required && !ini.valid_secret_source(section, key) {
             p.push(format!(
                 "[{section}] expected {key} or a valid {key}_URI, exactly one"
@@ -522,6 +558,109 @@ data_dir = "/var/lib/forgejo"
                 assert!(report[0].contains(key) && !report[0].contains(bad));
             }
         }
+    }
+
+    /// What `blocked` reports for `ini` under a hardened unit with `extra` settings.
+    fn denied(ini: &str, extra: &str) -> Vec<String> {
+        let f = forge();
+        assert!(drift(ini, &f).is_empty());
+        let unit = format!(
+            "[Service]\nUser=forgejo\nWorkingDirectory=/var/lib/forgejo\nExecStart=/x web -c={}\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nReadWritePaths=/var/lib/forgejo\n{extra}",
+            ini_path(&f.server)
+        );
+        let sandbox = super::super::service::reviewed_sandbox(
+            &unit,
+            &f.binary,
+            &f.server.run_user,
+            &f.server.data_dir,
+            &ini_path(&f.server),
+        )
+        .unwrap();
+        blocked(&Ini::parse(ini).unwrap(), &f.server, &sandbox)
+    }
+
+    #[test]
+    fn the_service_must_be_able_to_read_each_secret_file() {
+        let text = rendered().replace("LFS_START_SERVER = false", "LFS_START_SERVER = true");
+        for (section, key, literal) in [
+            ("security", "SECRET_KEY", "a"),
+            ("security", "INTERNAL_TOKEN", "b"),
+            ("oauth2", "JWT_SECRET", "c"),
+            ("server", "LFS_JWT_SECRET", "d"),
+        ] {
+            let with = |uri: &str| {
+                text.replace(&format!("{key} = {literal}"), &format!("{key}_URI = {uri}"))
+            };
+            let named = [format!("[{section}] {key}_URI")];
+            for uri in ["file:/etc/keys/one%20two", "FILE:///etc/keys/one%20two"] {
+                let ini = with(uri);
+                assert!(denied(&ini, "InaccessiblePaths=/etc/keys/one /etc/key").is_empty());
+                for mount in ["/etc", "/etc/keys/", "\"/etc/keys/one two\""] {
+                    assert_eq!(denied(&ini, &format!("InaccessiblePaths={mount}")), named);
+                }
+            }
+            assert_eq!(denied(&with("file:/home/svc/key"), ""), named);
+            assert_eq!(denied(&with("file:/tmp/key"), ""), named);
+            assert!(denied(&with("file:/home/svc/key"), "ProtectHome=read-only").is_empty());
+            // An escape can hide a path that the reference check refuses.
+            for hidden in ["/etc/%2e%2e/key", "/etc/%2E/key", "/etc/k%00", "/etc/%ff"] {
+                assert_eq!(
+                    denied(&with(&format!("file:{hidden}")), ""),
+                    named,
+                    "{hidden}"
+                );
+            }
+        }
+        // Forgejo does not read the LFS secret while LFS is off.
+        let off = rendered().replace("LFS_JWT_SECRET = d", "LFS_JWT_SECRET_URI = file:/tmp/key");
+        assert!(denied(&off, "").is_empty());
+    }
+
+    #[test]
+    fn explicit_directories_below_the_data_directory_must_be_writable() {
+        let root = "/var/lib/forgejo";
+        for (section, key) in [
+            ("repository", "ROOT"),
+            ("server", "APP_DATA_PATH"),
+            ("log", "ROOT_PATH"),
+            ("lfs", "PATH"),
+            ("attachment", "PATH"),
+            ("indexer", "ISSUE_INDEXER_PATH"),
+            ("indexer", "REPO_INDEXER_PATH"),
+            ("picture", "AVATAR_UPLOAD_PATH"),
+            ("picture", "REPOSITORY_AVATAR_UPLOAD_PATH"),
+            ("storage.private-marker", "PATH"),
+        ] {
+            let name = section.split('.').next().unwrap();
+            let named = [format!("[{name}] {key}")];
+            for value in [
+                format!("{root}/area/one"),
+                "area/one".into(),
+                "./area//one/".into(),
+            ] {
+                let ini = format!("{}\n[{section}]\n{key} = {value}", rendered());
+                assert!(denied(&ini, &format!("ReadOnlyPaths={root}/area/on")).is_empty());
+                for (deny, path) in [
+                    ("ReadOnlyPaths", "area"),
+                    ("ReadOnlyPaths", "area/one"),
+                    ("InaccessiblePaths", "area/one"),
+                ] {
+                    let deny = format!("{deny}={root}/{path}");
+                    assert_eq!(denied(&ini, &deny), named, "{value} {deny}");
+                }
+                let reopened = format!("ReadOnlyPaths={root}/area\nReadWritePaths={root}/area/one");
+                assert!(denied(&ini, &reopened).is_empty());
+            }
+            // The report counts a directory elsewhere for a manual review.
+            let elsewhere = format!("{}\n[{section}]\n{key} = /srv/one", rendered());
+            assert!(denied(&elsewhere, "").is_empty());
+        }
+        let legacy = rendered().replace(
+            "LFS_START_SERVER = false",
+            "LFS_START_SERVER = true\nLFS_CONTENT_PATH = area",
+        );
+        let deny = format!("ReadOnlyPaths={root}/area");
+        assert_eq!(denied(&legacy, &deny), ["[server] LFS_CONTENT_PATH"]);
     }
 
     #[test]

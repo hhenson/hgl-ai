@@ -203,6 +203,18 @@ impl Sandbox {
         self.directories.iter().any(|dir| dir.starts_with(path)) || self.blocks(path, access)
     }
 
+    pub(super) fn file_readable(&self, path: &str) -> bool {
+        !self.blocks_file(path, Access::Read)
+    }
+
+    /// `path` is relative to the work directory, or absolute.
+    pub(super) fn directory_writable(&self, work: &str, path: &str) -> bool {
+        Path::new(work)
+            .join(path)
+            .to_str()
+            .is_some_and(|path| !self.blocks(path, Access::Write))
+    }
+
     pub(super) fn sqlite_writable(&self, work: &str, value: &str) -> bool {
         // Forgejo builds a file URI from the interpolated PATH. Check the
         // original spelling for an authority or escapes before comparing
