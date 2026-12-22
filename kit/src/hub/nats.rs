@@ -1414,15 +1414,16 @@ impl Hub for NatsHub {
                 "{stream:?} is not a message stream"
             )));
         }
-        match self.conn.stream(stream).await?.get_raw_message(seq).await {
-            Ok(raw) => {
-                Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place.clone()).ok())
-            }
+        let raw = match self.conn.stream(stream).await?.get_raw_message(seq).await {
+            Ok(raw) => raw,
             Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
-                Ok(None)
+                return Ok(None);
             }
-            Err(e) => Err(self.conn.failed(&format!("reading {stream}/{seq}"), e)),
-        }
+            Err(e) => return Err(self.conn.failed(&format!("reading {stream}/{seq}"), e)),
+        };
+        // The caller's place names the record. Its time is the stored one.
+        let place = stored_place(stream, seq, raw.time)?;
+        Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
     }
 
     /// Settled only at or below the consumer's acknowledgement floor: JetStream says no

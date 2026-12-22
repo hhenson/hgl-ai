@@ -1016,6 +1016,15 @@ pub async fn reads_a_message_at_its_place(f: &dyn Fixture) {
     for (p, n) in [(&one.place, 8), (&two.place, 9)] {
         let got = hub.read_at(p).await.unwrap().unwrap();
         assert_eq!((&got.place, got.body["n"].as_u64()), (p, Some(n)));
+        // The record's own time, whatever time the caller's place carries.
+        let stored = hub.fetch(&got.env.id).await.unwrap().unwrap();
+        assert!(stored.accepted_at().is_some());
+        let bare = Place::new(&p.stream, p.seq);
+        let stale = bare.clone().with_accepted_at(crate::Time::UNIX_EPOCH);
+        for place in [bare, stale] {
+            let got = hub.read_at(&place).await.unwrap().unwrap();
+            assert_eq!(got.accepted_at(), stored.accepted_at());
+        }
     }
     let mut missing = two.place.clone();
     missing.seq += 1000;
