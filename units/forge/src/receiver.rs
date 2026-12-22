@@ -12,7 +12,8 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 
 mod facts;
@@ -110,6 +111,31 @@ fn replace(path: &Path, text: &str) -> Result<()> {
     Ok(File::open(path.parent().context("no directory")?)?.sync_all()?)
 }
 
+/// Run `work` until `end` at the latest. What still runs then ends with this
+/// process.
+fn within<T: Send + 'static>(
+    end: Instant,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tell.send(work());
+    });
+    match told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => bail!("refused: the check took too long"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => bail!("refused: the check broke off"),
+    }
+}
+
+/// Git's own rule for a branch name.
+fn branch(name: &str) -> Result<()> {
+    output(Command::new("git").args(["check-ref-format", name]))
+        .map(drop)
+        .with_context(|| format!("{name:?} is not a branch"))
+}
+
+#[derive(Clone)]
 pub struct Place {
     file: PathBuf,
     state: PathBuf,
@@ -120,6 +146,37 @@ pub struct Place {
 impl Place {
     fn good(&self) -> PathBuf {
         self.state.join("receiver.good.toml")
+    }
+
+    /// The guarded branch of the last good settings, in a file of its own: it
+    /// stays guarded when both settings files are gone.
+    fn target(&self) -> PathBuf {
+        self.state.join("receiver.main")
+    }
+
+    fn known(&self) -> Option<String> {
+        std::fs::read_to_string(self.target()).ok()
+    }
+
+    /// The settings as they are, for a wait. It takes no lock and keeps nothing.
+    fn glance(&self) -> Option<Config> {
+        [&self.file, &self.good()]
+            .into_iter()
+            .find_map(|path| Config::parse(&std::fs::read_to_string(path).ok()?, path).ok())
+    }
+
+    /// `figure` of the settings, or its default without any.
+    fn limit(&self, figure: fn(&Config) -> &str, default: fn() -> String) -> Result<Duration> {
+        self.glance()
+            .map_or_else(|| wait(&default()), |cfg| wait(figure(&cfg)))
+    }
+
+    /// The settings, if the file is the last good one already.
+    fn unchanged(&self) -> Option<Config> {
+        let text = std::fs::read_to_string(&self.file).ok()?;
+        let same = std::fs::read_to_string(self.good()).ok()? == text;
+        let cfg = Config::parse(&text, &self.file).ok()?;
+        (same && self.known()? == cfg.main()).then_some(cfg)
     }
 
     /// Alone among this receiver's processes until the file is dropped.
@@ -134,6 +191,13 @@ impl Place {
     }
 
     fn config(&self) -> Result<Config> {
+        self.config_if(branch)
+    }
+
+    fn config_if(&self, valid: impl Fn(&str) -> Result<()>) -> Result<Config> {
+        if let Some(cfg) = self.unchanged() {
+            return Ok(cfg);
+        }
         // One at a time, or an older text could become the last good one.
         let _one = self.lock("receiver.lock")?;
         let good = self.good();
@@ -143,16 +207,19 @@ impl Place {
             .and_then(|text| {
                 let cfg = Config::parse(&text, &self.file)?;
                 if kept.as_ref() != Some(&text) {
-                    output(Command::new("git").args(["check-ref-format", &cfg.main()]))
-                        .with_context(|| format!("{:?} is not a branch", cfg.main))?;
+                    valid(&cfg.main())?;
                     replace(&good, &text)?;
                 }
                 Ok(cfg)
             });
-        read.or_else(|err| {
+        let cfg = read.or_else(|err| {
             eprintln!("receiver settings refused, the last good ones stay: {err:#}");
             Config::parse(&kept.context("no last good settings")?, &good)
-        })
+        })?;
+        if self.known().as_ref() != Some(&cfg.main()) {
+            replace(&self.target(), &cfg.main())?;
+        }
+        Ok(cfg)
     }
 }
 
@@ -208,6 +275,7 @@ pub struct Source {
     pub facts: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Update {
     old: String,
     new: String,
@@ -349,6 +417,7 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         dir,
         repo,
         land,
+        all: all.to_vec(),
     }))
 }
 
@@ -357,11 +426,11 @@ fn branches(all: &[Update]) -> bool {
 }
 
 /// The settings, if a guarded ref is in `all`. Every other push goes on even if
-/// they cannot be read. `known` names the refs to guard then.
+/// they cannot be read. `known` names the branch to guard then.
 fn concerns(
     all: &[Update],
     read: impl FnOnce() -> Result<Config>,
-    known: impl FnOnce() -> Vec<String>,
+    known: impl FnOnce() -> Option<String>,
 ) -> Result<Option<Config>> {
     let has = |name: &str| all.iter().any(|u| u.name == name);
     if !has(MARK) && !branches(all) {
@@ -370,9 +439,8 @@ fn concerns(
     match read() {
         Ok(cfg) => Ok((has(MARK) || has(&cfg.main())).then_some(cfg)),
         Err(err) => {
-            let known = known();
             // Without a name every branch could be main.
-            if has(MARK) || known.is_empty() || known.iter().any(|n| has(n)) {
+            if has(MARK) || known().is_none_or(|name| has(&name)) {
                 return Err(err);
             }
             Ok(None)
@@ -380,40 +448,45 @@ fn concerns(
     }
 }
 
-/// Refs that were guarded before, and the repository's own main branch.
-fn known(place: &Place) -> Vec<String> {
-    let mut names = here()
-        .and_then(|(_, repo)| Ok(record::Record::open(place, repo)?.names()))
-        .unwrap_or_default();
-    if let Ok(head) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        names.push(head.trim().to_owned());
-    }
-    names
-}
-
-fn prepared(place: &Place, all: &[Update]) -> Result<()> {
-    let Some(cfg) = concerns(all, || place.config(), || known(place))? else {
+/// Git holds its locks on the pushed refs from before `from` until this ends,
+/// so `check_limit` counts from there.
+fn prepared(place: &Place, all: Vec<Update>, from: Instant) -> Result<()> {
+    if !all.iter().any(|u| u.name == MARK) && !branches(&all) {
         return Ok(());
-    };
-    let ask = admit(place, &cfg, all)?;
-    match here() {
-        Ok((_, repo)) => record::Record::open(place, repo)?.prepare(&cfg.main(), all)?,
-        // Someone at the host's own shell. The next landing refuses the change.
-        Err(err) => eprintln!("a guarded ref moves outside the forge: {err:#}"),
     }
-    ask.map_or(Ok(()), |ask| hold::start(place, &ask))
+    let end = from + place.limit(|cfg| &cfg.check_limit, ten_seconds)?;
+    let at = place.clone();
+    let ask = within(end, move || {
+        let Some(cfg) = concerns(&all, || at.config(), || at.known())? else {
+            return Ok(None);
+        };
+        let ask = admit(&at, &cfg, &all)?;
+        if ask.is_none() {
+            match here() {
+                Ok((_, repo)) => record::Record::open(&at, repo)?.prepare(&cfg.main(), &all)?,
+                // Someone at the host's own shell. The next landing refuses it.
+                Err(err) => eprintln!("a guarded ref moves outside the forge: {err:#}"),
+            }
+        }
+        Ok(ask)
+    })?;
+    // A landing's holder writes the record itself.
+    ask.map_or(Ok(()), |ask| hold::start(place, &ask, end))
 }
 
-fn ended(place: &Place, all: &[Update], committed: bool) -> Result<()> {
-    let mark = all.iter().find(|u| u.name == MARK);
+fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
+    let mark = all.iter().find(|u| u.name == MARK).cloned();
     // Only a landing has a holder, and another transaction must not end it.
-    let kept = mark.is_some() && {
-        let limit = place.config().and_then(|cfg| wait(&cfg.answer_wait));
-        hold::release(place, limit.or_else(|_| wait(&two_seconds()))?)
-    };
+    let kept =
+        mark.is_some() && hold::release(place, place.limit(|cfg| &cfg.answer_wait, two_seconds)?);
     let settled = match here() {
-        Ok((_, repo)) if mark.is_some() || branches(all) => {
-            record::Record::open(place, repo).and_then(|mut r| r.settle(all, committed))
+        Ok((_, repo)) if mark.is_some() || branches(&all) => {
+            let end = Instant::now() + place.limit(|cfg| &cfg.check_limit, ten_seconds)?;
+            let at = place.clone();
+            within(end, move || {
+                record::Record::open(&at, repo)?.settle(&all, committed)
+            })
+            .context("the end of this push is not recorded")
         }
         _ => Ok(()),
     };
@@ -461,7 +534,7 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
         // The question is never stored.
         bail!("answered");
     }
-    if let Some(cfg) = concerns(all, || place.config(), || known(place))? {
+    if let Some(cfg) = concerns(all, || place.config(), || place.known())? {
         // The same check as in the transaction, without its locks. Only here
         // can the reason reach the lander.
         let ask = admit(place, &cfg, all)?;
@@ -482,9 +555,11 @@ fn option(key: &str) -> Option<String> {
     })
 }
 
-/// Create the seed of repository `repo`'s identity, once.
+/// Create the seed of repository `repo`'s identity, once. From here on the
+/// receiver knows which branch it guards, even if the settings are lost.
 fn init(place: &Place, repo: u64) -> Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    place.config()?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -508,6 +583,7 @@ fn renew(place: &Place, repo: u64) -> Result<()> {
 /// `receive --config FILE --state DIR --push PID PHASE`, where PID is the Git
 /// process that runs the hook, the hook's own parent.
 pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
+    let from = Instant::now();
     let args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
     let [a, file, b, state, c, push, phase, rest @ ..] = args.as_slice() else {
         bail!("usage: receive --config FILE --state DIR --push PID PHASE");
@@ -535,9 +611,9 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
         }
         (Some("hold"), []) => hold::serve(&place, &stdin()?),
         (Some("pre-receive"), []) => pre_receive(&place, &updates(&stdin()?)),
-        (Some("prepared"), []) => prepared(&place, &updates(&stdin()?)),
+        (Some("prepared"), []) => prepared(&place, updates(&stdin()?), from),
         (Some(end @ ("committed" | "aborted")), []) => {
-            ended(&place, &updates(&stdin()?), end == "committed")
+            ended(&place, updates(&stdin()?), end == "committed")
         }
         // Later versions of Git add phases. None of them decides.
         _ => stdin().map(drop),

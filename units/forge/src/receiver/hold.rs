@@ -6,7 +6,7 @@
 //! push is gone: Git can then commit nothing more. Nothing else makes it let go,
 //! not even a restart of the forge. It never ends a push itself, because Git
 //! moves main and the mark one after the other.
-use super::{Config, Land, Place, facts, wait};
+use super::{Config, Land, Place, Update, facts, record::Record, wait};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,7 +21,7 @@ use std::{
     },
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -31,6 +31,7 @@ pub(super) struct Request {
     pub dir: PathBuf,
     pub repo: u64,
     pub land: Land,
+    pub all: Vec<Update>,
 }
 
 const HELD: &str = "held";
@@ -45,8 +46,9 @@ fn socket(place: &Place) -> Result<(File, PathBuf)> {
     Ok((dir, path.into()))
 }
 
-/// Run by the `prepared` hook. Returns once everything is held and checked.
-pub(super) fn start(place: &Place, ask: &Request) -> Result<()> {
+/// Run by the `prepared` hook. Returns once everything is held and checked, at
+/// the latest at `end`.
+pub(super) fn start(place: &Place, ask: &Request, end: Instant) -> Result<()> {
     let mut child = Command::new(std::env::current_exe()?)
         .args(["receive", "--config"])
         .arg(&place.file)
@@ -63,7 +65,7 @@ pub(super) fn start(place: &Place, ask: &Request) -> Result<()> {
     stdin.write_all(serde_json::to_string(ask)?.as_bytes())?;
     drop(stdin);
     let mut out = child.stdout.take().context("no pipe")?;
-    let limit = wait(&ask.cfg.check_limit)?;
+    let limit = end.saturating_duration_since(Instant::now());
     if ready([out.as_raw_fd()], Some(limit))?.is_none() {
         // Its own processes let go when their input ends with it.
         child.kill()?;
@@ -251,13 +253,21 @@ fn held(place: &Place, text: &str) -> Result<()> {
     // Left by a holder that was killed. The number is free, so its push ended.
     let _ = std::fs::remove_file(&path);
     let line = UnixListener::bind(&path)?;
+    let record = || Record::open(place, ask.repo);
+    record()?.prepare(&cfg.main(), &ask.all)?;
     // Git goes on only if its hook reads this. An error here still refuses.
     let mut out = std::io::stdout();
-    writeln!(out, "{HELD}")?;
-    out.flush()?;
+    if let Err(err) = writeln!(out, "{HELD}").and_then(|()| out.flush()) {
+        record()?.settle(&ask.all, false)?;
+        return Err(err.into());
+    }
     let hook = ended(&line, &push);
     let kept = [source.release(limit), db.release(limit)] == [true; 2];
     let _ = std::fs::remove_file(&path);
+    if hook.is_none() {
+        // Killed, so no hook can record how it ended.
+        record()?.resolve()?;
+    }
     // The hook reads until the connection closes.
     if let Some(mut hook) = hook
         && kept

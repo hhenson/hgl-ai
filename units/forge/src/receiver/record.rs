@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
 
 /// Without `next` the ref is at `last`. With it a push has prepared the move,
-/// and only that push may say how it ended.
+/// and only that push or its holder may say how it ended. Until then a ref at
+/// `last` proves nothing: the push may have committed and a backup come back.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Move {
     last: String,
@@ -54,10 +55,6 @@ impl Record {
         })
     }
 
-    pub fn names(&self) -> Vec<String> {
-        self.moves.keys().cloned().collect()
-    }
-
     fn save(&self) -> Result<()> {
         super::replace(&self.file, &serde_json::to_string(&self.moves)?)
     }
@@ -71,12 +68,17 @@ impl Record {
     }
 
     fn allows(&self, name: &str, now: &str) -> Result<()> {
-        let known = self
-            .moves
-            .get(name)
-            .is_none_or(|m| m.last == now || m.next.as_ref().is_some_and(|(next, _)| next == now));
+        let Some(m) = self.moves.get(name) else {
+            return Ok(());
+        };
+        let next = m.next.as_ref().map(|(next, _)| next.as_str());
         ensure!(
-            known,
+            next.is_none() || next == Some(now) || m.last != now,
+            "the end of a push to {name} is not recorded. Try again. If no push is running, \
+             check that {name} was not restored, then `renew` the repository's identity"
+        );
+        ensure!(
+            next == Some(now) || m.last == now,
             "{name} is not where this receiver left it: the repository was restored, or \
              changed outside the forge. After a check, `renew` its identity"
         );
@@ -88,7 +90,10 @@ impl Record {
         self.check(main)?;
         for name in [main, MARK] {
             let moved = all.iter().find(|u| u.name == name);
-            if moved.is_some() || !self.moves.contains_key(name) {
+            // An earlier push that never said it committed has: `check` found
+            // the ref where that push put it.
+            let open = self.moves.get(name).is_none_or(|m| m.next.is_some());
+            if moved.is_some() || open {
                 let next = moved.map(|u| (value(&u.new), self.push));
                 let last = at(name)?;
                 self.moves.insert(name.to_owned(), Move { last, next });
@@ -114,6 +119,34 @@ impl Record {
             }
         }
         if changed { self.save() } else { Ok(()) }
+    }
+
+    /// This push is dead and no hook said how it ended, but its refs do. If
+    /// only some of them moved, the record stays open and refuses the rest.
+    pub fn resolve(&mut self) -> Result<()> {
+        let mut ends = Vec::new();
+        for (name, m) in &self.moves {
+            if let Some((next, push)) = &m.next
+                && *push == self.push
+            {
+                let now = at(name)?;
+                ends.push((name.clone(), now == *next, now == m.last));
+            }
+        }
+        let committed = ends.iter().all(|(_, new, _)| *new);
+        if !committed && !ends.iter().all(|(_, _, old)| *old) {
+            return Ok(());
+        }
+        for (name, ..) in &ends {
+            let Some(m) = self.moves.get_mut(name) else {
+                continue;
+            };
+            let next = m.next.take();
+            if committed && let Some((next, _)) = next {
+                m.last = next;
+            }
+        }
+        self.save()
     }
 
     /// The next moves start a new record.
@@ -152,9 +185,9 @@ mod tests {
             },
         );
         r.save().unwrap();
-        for at in [&a, &b] {
-            assert!(r.allows(MARK, at).is_ok());
-        }
+        assert!(r.allows(MARK, &b).is_ok());
+        // Not committed yet, or committed and restored since.
+        assert!(r.allows(MARK, &a).is_err());
         assert!(r.allows(MARK, &c).is_err());
         drop(r);
         // The same move by a second push is not ended by the first one.
