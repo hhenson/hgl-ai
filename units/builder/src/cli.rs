@@ -157,7 +157,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         .boot(h.clock().now(), Some(&host))
         .start(Builder::new(contracts, worker.clone()))
         .await?;
-    worker.admit(true);
+    worker.admit();
     let served: Result<()> = async {
         use futures::StreamExt;
         let mut control = h.doc_watch(&key).await?;
@@ -176,7 +176,9 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         Ok(())
     }
     .await;
-    worker.admit(false);
+    if let Err(error) = worker.withdraw(h.as_ref()).await {
+        tracing::warn!(%error, "the last sign of life stays until it is too old");
+    }
     let stopped = running.stop().await;
     worker.quiesce();
     worker.drained().await;

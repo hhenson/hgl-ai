@@ -9,11 +9,23 @@ fn name(host: &str) -> String {
     format!("doc.builder.alive.{host}")
 }
 
+/// Held while a sign is written, so that none follows the one that withdraws them.
+#[derive(Default)]
+pub(super) struct Signs {
+    /// The epoch of this start. An earlier start writes no sign over a later one's.
+    pub owner: i64,
+}
+
 /// `runs`: whether it can run a build now. One that cannot still answers for its own.
-pub(super) async fn beat(h: &dyn Hub, host: &str, holds: Duration, runs: bool) -> Result<()> {
-    let sign = json!({"host":host,"holds_secs":holds.as_secs(),"runs":runs});
-    owner::replace(h, &name(host), sign).await?;
-    Ok(())
+pub(super) async fn beat(
+    h: &dyn Hub,
+    host: &str,
+    owner: i64,
+    holds: Duration,
+    runs: bool,
+) -> Result<()> {
+    let sign = json!({"host":host,"owner":owner,"holds_secs":holds.as_secs(),"runs":runs});
+    owner::post_own(h, &name(host), owner, sign).await
 }
 
 /// The hub's time now, from a write by the builder of `here`.
@@ -66,17 +78,27 @@ pub(super) async fn seen(h: &dyn Hub, host: &str, now: Time) -> Result<Seen> {
 }
 
 impl Worker {
-    /// Whether this builder's requests are taken: from the start of their consumer until
-    /// just before its stop. Only then does it give signs of life.
-    pub fn admit(&self, open: bool) {
-        self.admits.send_replace(open);
+    /// The consumer of this builder's requests has started: give signs of life.
+    pub fn admit(&self) {
+        self.admits.send_replace(true);
     }
 
-    async fn beat(&self, h: &dyn Hub) -> Result<()> {
-        let cfg = &self.lane.cfg;
+    /// Before that consumer stops: no more signs of life, and the last one holds no longer.
+    pub async fn withdraw(&self, h: &dyn Hub) -> Result<()> {
+        self.admits.send_replace(false);
+        let signs = self.signs.lock().await;
         if h.host().is_some() {
+            beat(h, &self.lane.cfg.host, signs.owner, Duration::ZERO, false).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn beat(&self, h: &dyn Hub) -> Result<()> {
+        let cfg = &self.lane.cfg;
+        let signs = self.signs.lock().await;
+        if h.host().is_some() && *self.admits.borrow() {
             let holds = cfg.waits.get().alive_for;
-            beat(h, &cfg.host, holds, self.lane.available()).await?;
+            beat(h, &cfg.host, signs.owner, holds, self.lane.available()).await?;
         }
         Ok(())
     }

@@ -9,6 +9,68 @@ pub fn valid_nonce(nonce: &str) -> bool {
 }
 use crate::procs::{self, Process};
 use std::time::{Duration, Instant};
+use std::{io, path::Path};
+/// Names the slice that a cap, and each cap that its command starts, puts its scope in.
+pub const SLICE_ENV: &str = "HGL_AI_SLICE";
+
+/// Where the kernel shows its cgroups (version 2).
+pub(crate) const CGROUPS: &str = "/sys/fs/cgroup";
+
+/// The cgroups below `root` whose name `pick` takes. A name of ours is there once at most.
+/// Not one directory is left out: an error says that the look was not complete.
+fn cgroups(root: &Path, pick: impl Fn(&str) -> bool) -> io::Result<Vec<std::path::PathBuf>> {
+    // Another hierarchy shows no processes of ours, which would prove nothing.
+    root.join("cgroup.controllers").metadata()?;
+    let mut found = Vec::new();
+    let mut open = vec![root.to_owned()];
+    while let Some(dir) = open.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            // Only an empty cgroup can be removed.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && dir != root => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            match entry.file_name().to_str() {
+                Some(name) if pick(name) => found.push(entry.path()),
+                _ => open.push(entry.path()),
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the kernel says that no process is in this cgroup nor below it.
+fn unpopulated(cgroup: &Path) -> io::Result<bool> {
+    match std::fs::read_to_string(cgroup.join("cgroup.events")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(!cgroup.try_exists()?),
+        events => Ok(events?.lines().any(|line| line == "populated 0")),
+    }
+}
+
+/// Whether no process is left in `slice`. A slice that is not there has none.
+pub(crate) fn slice_is_empty(root: &Path, slice: &str) -> io::Result<bool> {
+    for cgroup in cgroups(root, |name| name == slice)? {
+        if !unpopulated(&cgroup)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The slices named `prefix...` that have no process.
+pub(crate) fn empty_slices(root: &Path, prefix: &str) -> io::Result<Vec<String>> {
+    let mut found = cgroups(root, |name| {
+        name.starts_with(prefix) && name.ends_with(".slice")
+    })?;
+    found.retain(|cgroup| unpopulated(cgroup).unwrap_or(false));
+    let name = |cgroup: &std::path::PathBuf| Some(cgroup.file_name()?.to_str()?.to_owned());
+    Ok(found.iter().filter_map(name).collect())
+}
+
 /// The processes that carry the recorded command's nonce in their environment: its,
 /// wherever they are (the nonce is random and only its descendants have it). None on
 /// macOS, which shows no other process's environment. That none is found proves nothing:

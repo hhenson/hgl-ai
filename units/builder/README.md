@@ -58,11 +58,22 @@ session (#3209).
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
 command. A checkout is free again once cap has reported its result
-(`records/<nonce>.out`), which it does after its command and all that this
-started have ended. A cap that was killed reports none. Its checkout is
-then refused, and the error names the record. A restart of the host clears
-it. Otherwise make sure that the command is gone, remove the record's
-`.json` file and restart the builder.
+(`records/<nonce>.out`). On macOS cap does this only after it has seen that
+nothing is left. On Linux the kernel must also show that the slice of that
+builder start (`app-hgl_ai_builder_<records>_<start>.slice`, or inside the slice that the
+builder itself is in, `HGL_AI_SLICE`) is empty: cap
+puts its scope there, and so does each cap that the command starts. A cap
+that was killed, or on Linux one that ran without a systemd scope, gives no
+proof. Not seen: a process that the user's service manager started for the
+command outside that slice. Without proof tree is not asked to make, copy
+or remove a checkout where the command may write, nor to make a new one if
+the command may write outside the listed checkouts. The error names the
+record. A restart of the host clears it, and no process gets a signal for
+it. A record that does not say in which start of the host it ran (from an
+older builder, or unreadable) counts from the builder start that first
+finds it (`records/<nonce>.boot`): restart the builder, then the host.
+Otherwise make sure that the command is gone, remove the record's `.json`
+file and restart the builder.
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional
@@ -104,7 +115,8 @@ builders take no new work.
 
 While it takes requests, a builder writes `doc.builder.alive.<host>` every
 `waits.alive_every`, and at once when its waits or its remote executor
-change. The sign says how long it holds (`waits.alive_for`) and whether the
+change. Before it stops taking requests it withdraws the sign, so its peers take it
+as away at once. The sign says how long it holds (`waits.alive_for`) and whether the
 builder can run a build now (`runs`). Its age is by the hub's times alone: a
 reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
 the sign is too old, or while it does not run builds, the peers take the
@@ -124,7 +136,7 @@ destination of a request, so one passed on just before its builder goes down
 gets no answer: ask again under a new envelope id. Update all builders
 together, as one from before this rule gives no sign of life.
 
-Keep each service root outside checkouts. On every per-host instance
+Keep each service root outside checkouts, and checkouts outside it. On every per-host instance
 install each unit's landed recipe as `<root>/placement/<unit>`.
 Run `recipe activate UNIT --host HOST` on behalf of each instance to
 refresh that copy and keep a snapshot under `<root>/placement/<sha>/`.

@@ -103,7 +103,7 @@ async fn up(memory: &MemoryHub, host: &str) {
 
 async fn sign(h: &dyn Hub, host: &str) {
     let holds = crate::waits::Waits::default().alive_for;
-    alive::beat(h, host, holds, true).await.unwrap();
+    alive::beat(h, host, 0, holds, true).await.unwrap();
 }
 
 fn ready(id: &str) -> Draft {

@@ -220,6 +220,7 @@ pub struct Worker {
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
+    signs: Arc<tokio::sync::Mutex<alive::Signs>>,
     shutdown: Cancel,
     finished: Arc<tokio::sync::Notify>,
 }
@@ -240,6 +241,7 @@ impl Worker {
             cleanup: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
+            signs: Default::default(),
             shutdown: Cancel::default(),
         }
     }

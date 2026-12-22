@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cap::{CapSpec, Method};
-use crate::container::{self, NONCE_ENV};
+use crate::container::{self, NONCE_ENV, SLICE_ENV};
 
 use super::record::{Container, Dead, Held, Record, Records};
 use super::{Cancel, StepRun};
@@ -69,9 +69,11 @@ pub struct Launcher {
 struct Recorder {
     records: Records,
     method: Method,
-    /// Whether another process's environment can be read, so that the nonce finds
-    /// processes of a command: not on macOS.
-    sees_nonce: bool,
+    /// Where the cgroups are; `None` on macOS. There no other process's environment can
+    /// be read either, so the nonce finds nothing.
+    cgroups: Option<PathBuf>,
+    /// The slice of this start's commands, where cap runs them in scopes.
+    slice: Option<String>,
     /// Former holders' records whose command is not proven gone. Their locks stay held.
     kept: std::sync::Mutex<Vec<Arc<Dead>>>,
 }
@@ -111,11 +113,15 @@ impl Launcher {
     /// Record each command in `dir`, its container a slice where `method` is
     /// [`Method::Scope`], else a session.
     pub fn recorded(dir: PathBuf, method: Method) -> Launcher {
+        let own = new_nonce().ok().filter(|_| method == Method::Scope);
+        let slice =
+            own.map(|id| format!("{}{id}.slice", slice_prefix(&dir, outer_slice().as_deref())));
         Launcher {
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
                 method,
-                sees_nonce: cfg!(not(target_os = "macos")),
+                cgroups: cfg!(not(target_os = "macos")).then(|| container::CGROUPS.into()),
+                slice,
                 kept: Default::default(),
             })),
             waits: Default::default(),
@@ -127,12 +133,12 @@ impl Launcher {
         self
     }
 
-    /// A launcher that cannot find a command by its nonce, as on macOS.
+    /// A launcher that looks for its cgroups there, or has none, as on macOS.
     #[cfg(test)]
-    pub(crate) fn without_nonces(dir: PathBuf) -> Launcher {
+    pub(crate) fn with_cgroups(dir: PathBuf, cgroups: Option<PathBuf>) -> Launcher {
         let mut launcher = Self::recorded(dir, Method::Rlimit);
         let recorder = launcher.recorder.as_mut().and_then(Arc::get_mut);
-        recorder.expect("a new launcher").sees_nonce = false;
+        recorder.expect("a new launcher").cgroups = cgroups;
         launcher
     }
 
@@ -161,6 +167,7 @@ impl Launcher {
                 },
                 roots: roots.iter().map(|p| p.display().to_string()).collect(),
                 boot: crate::procs::boot_id(),
+                slice: r.slice.clone(),
             })?;
             Some((held, r.method))
         } else {
@@ -181,9 +188,9 @@ impl Launcher {
         })
     }
     /// Take over the commands of former holders, before anything is cleaned: end what can
-    /// be found of each, then remove the records of those proven gone ([`Dead::ended`]).
-    /// Any other is kept: [`Launcher::settle`] answers for its roots. Records live
-    /// processes hold are left alone.
+    /// be found of each, then remove the records of those proven gone ([`Dead::past`],
+    /// [`Dead::finished`]). Any other is kept: [`Launcher::settle`] answers for its roots.
+    /// Records live processes hold are left alone.
     pub fn take_over(&self) -> io::Result<Survey> {
         let Some(r) = &self.recorder else {
             return Ok(Survey::default());
@@ -197,14 +204,20 @@ impl Launcher {
             kept.extend(dead.into_iter().map(Arc::new));
             kept.clone()
         };
+        // Nothing gets a signal for a record of an earlier start of the host.
+        let running: Vec<_> = found.iter().filter(|dead| !dead.past()).collect();
         // Each cap gets its TERM first, so that they end their commands side by side. Each
         // one's grace counts from its own TERM.
-        let stopping: Vec<_> = found
-            .iter()
-            .map(|dead| dead.stop_cap().then(|| Instant::now() + grace))
-            .collect();
-        for (dead, stopping) in found.iter().zip(stopping) {
-            s.dead += 1;
+        let mut stopping = Vec::new();
+        for dead in &running {
+            let session = dead.session();
+            let end = session
+                .as_ref()
+                .is_some_and(container::stop_leader)
+                .then(|| Instant::now() + grace);
+            stopping.push((session, end));
+        }
+        for (dead, (session, end)) in running.into_iter().zip(stopping) {
             #[cfg(target_os = "macos")]
             if let Some(Record {
                 container: Container::Profile { sid, leader, .. },
@@ -217,31 +230,31 @@ impl Launcher {
                 r.remove(dead)?;
                 continue;
             }
-            if let Some(Record {
-                nonce,
-                container:
-                    Container::Session {
-                        sid: Some(sid),
-                        leader,
-                    },
-                ..
-            }) = &dead.record
-            {
-                let session = container::Session {
-                    sid: *sid,
-                    leader: *leader,
-                    nonce,
-                };
-                if let Some(end) = stopping {
+            if let Some(session) = &session {
+                if let Some(end) = end {
                     s.killed += 1;
-                    container::await_leader(&session, end);
+                    container::await_leader(session, end);
                 }
-                s.killed += container::empty_session(&session, GRACE);
+                s.killed += container::empty_session(session, GRACE);
             }
             // cap runs its command in another session. Where cap did not end it, only the
             // nonce finds it.
-            if r.sees_nonce {
+            if r.cgroups.is_some() {
                 s.killed += container::kill_carriers(dead.nonce());
+            }
+        }
+        // They share the slice of their start, so it is empty only after all have ended.
+        for dead in &found {
+            s.dead += 1;
+            // Its profile has shown it empty above.
+            #[cfg(target_os = "macos")]
+            if !dead.past()
+                && dead
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.container.is_profile())
+            {
+                continue;
             }
             s.unproven
                 .push(dead.record.as_ref().map(|r| r.roots.clone()));
@@ -249,6 +262,9 @@ impl Launcher {
         }
         // The kept ones are locked by this process.
         s.live = r.records.live()?.saturating_sub(r.kept().len());
+        if s.live == 0 {
+            r.drop_slices();
+        }
         Ok(s)
     }
 
@@ -263,12 +279,27 @@ impl Launcher {
         let Some(r) = &self.recorder else {
             return Ok(());
         };
+        r.settle(|dead| dead.touches(dir))
+    }
+
+    /// The same for every command that may write outside each of `others`.
+    pub fn settle_outside(&self, others: &[String]) -> io::Result<()> {
+        let Some(r) = &self.recorder else {
+            return Ok(());
+        };
+        r.settle(|dead| dead.leaves(others))
+    }
+}
+
+impl Recorder {
+    fn settle(&self, pick: impl Fn(&Dead) -> bool) -> io::Result<()> {
+        let r = self;
         // They stay listed meanwhile: a second caller must not read an empty list.
         let mut found = r.kept().clone();
-        found.retain(|dead| dead.touches(dir));
+        found.retain(|dead| pick(dead));
         let mut unproven = None;
         for dead in &found {
-            if r.sees_nonce {
+            if r.cgroups.is_some() && !dead.past() {
                 container::kill_carriers(dead.nonce());
             }
             if !r.settled(dead)? {
@@ -283,9 +314,7 @@ impl Launcher {
             ))),
         }
     }
-}
 
-impl Recorder {
     fn kept(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Dead>>> {
         self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -293,8 +322,16 @@ impl Recorder {
     /// Remove the record of a command proven gone, or keep it. Whether it is gone. A
     /// process that has the nonce outweighs the proof.
     fn settled(&self, dead: &Dead) -> io::Result<bool> {
-        let gone = dead.ended()
-            && (!self.sees_nonce || container::nonce_carriers(dead.nonce()).is_empty());
+        let finished = || {
+            dead.finished(self.cgroups.as_deref())
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot see whether a former command has ended");
+                    false
+                })
+        };
+        let carried =
+            || self.cgroups.is_some() && !container::nonce_carriers(dead.nonce()).is_empty();
+        let gone = dead.past() || finished() && !carried();
         if gone {
             self.remove(dead)?;
         } else {
@@ -303,12 +340,64 @@ impl Recorder {
         Ok(gone)
     }
 
+    /// Have the user manager forget the slices of former starts that are empty. Each start
+    /// has its own, and an empty one stays until it is stopped.
+    fn drop_slices(&self) {
+        let (Some(root), Some(own)) = (&self.cgroups, &self.slice) else {
+            return;
+        };
+        let names = container::empty_slices(
+            root,
+            &slice_prefix(self.records.dir(), outer_slice().as_deref()),
+        );
+        let mut names = names.unwrap_or_default();
+        names.retain(|name| name != own);
+        if names.is_empty() {
+            return;
+        }
+        let stopped = Command::new("systemctl")
+            .args(["--user", "--no-block", "stop"])
+            .args(names)
+            .env("XDG_RUNTIME_DIR", runtime_dir())
+            .stdin(Stdio::null())
+            .output();
+        if !stopped.as_ref().is_ok_and(|out| out.status.success()) {
+            tracing::warn!(?stopped, "cannot drop the slices of former starts");
+        }
+    }
+
     /// It stays kept if its files cannot be removed.
     fn remove(&self, dead: &Dead) -> io::Result<()> {
         dead.remove()?;
         self.kept().retain(|k| k.nonce() != dead.nonce());
         Ok(())
     }
+}
+
+/// Where the user manager's socket is, found as cap does.
+fn runtime_dir() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => dir.into(),
+        // SAFETY: getuid has no preconditions.
+        _ => format!("/run/user/{}", unsafe { libc::getuid() }).into(),
+    }
+}
+
+/// The slice that this process has its limits from: an agent's turn, where it is in one.
+fn outer_slice() -> Option<String> {
+    std::env::var(SLICE_ENV).ok()
+}
+
+/// How the slices of the starts that record in `dir` begin. They are inside `outer`, so
+/// its limits hold for them too: systemd puts `a-b.slice` in `a.slice`.
+fn slice_prefix(dir: &Path, outer: Option<&str>) -> String {
+    use sha2::{Digest as _, Sha256};
+    let tag = hex::encode(&Sha256::digest(dir.as_os_str().as_encoded_bytes())[..8]);
+    let outer = outer
+        .and_then(|name| name.strip_suffix(".slice"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or("app");
+    format!("{outer}-hgl_ai_builder_{tag}_")
 }
 
 pub(crate) fn new_nonce() -> io::Result<String> {
@@ -450,7 +539,11 @@ impl Launch {
             .map(|(h, _)| h.record().nonce.as_str())
     }
 
-    /// `cmd` carrying the nonce: in its environment, and as the first assignment of an
+    fn slice(&self) -> Option<&str> {
+        self.recorded.as_ref()?.0.record().slice.as_deref()
+    }
+
+    /// `cmd` carrying the nonce, and the slice for a cap: in its environment, and as the first assignment of an
     /// `env -i` command, whose own environment does not reach what it starts. A wrapper
     /// that does not carry the environment (a Seatbelt launch) wraps the tagged command.
     pub fn tag(&self, cmd: &Command) -> Command {
@@ -463,6 +556,7 @@ impl Launch {
             let mut c = Command::new(cmd.get_program());
             c.arg("-i")
                 .arg(format!("{NONCE_ENV}={nonce}"))
+                .args(self.slice().map(|slice| format!("{SLICE_ENV}={slice}")))
                 .args(cmd.get_args().skip(1));
             for (k, v) in cmd.get_envs() {
                 match v {
@@ -478,6 +572,9 @@ impl Launch {
             copy(cmd)
         };
         c.env(NONCE_ENV, nonce);
+        if let Some(slice) = self.slice() {
+            c.env(SLICE_ENV, slice);
+        }
         c
     }
 
@@ -991,13 +1088,12 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
     Ok(())
 }
 
-/// Whether cap's messages end with its result, which it gives once its command and all
-/// that this started have ended.
-pub(super) fn cap_finished(report: impl io::Read) -> bool {
-    matches!(
-        cap_output(report, Box::new(io::sink())),
-        Ok(CapReply::Result(_))
-    )
+/// If cap's messages end with its result: whether it ran the command in a scope.
+pub(super) fn cap_result(report: impl io::Read) -> Option<bool> {
+    match cap_output(report, Box::new(io::sink())) {
+        Ok(CapReply::Result(outcome)) => Some(outcome.method.as_deref() == Some("scope")),
+        _ => None,
+    }
 }
 
 fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Result<CapReply> {
@@ -1541,6 +1637,8 @@ mod tests {
         );
     }
 
+    const SLICE: &str = "app-hgl_ai_builder_test_1.slice";
+
     /// A record that a dead builder left for a session that `leader` led.
     fn left(dir: &Path, nonce: &str, sid: u32, leader: Option<u64>) -> PathBuf {
         left_in(dir, nonce, sid, leader, "place", crate::procs::boot_id())
@@ -1566,22 +1664,31 @@ mod tests {
             container,
             roots: vec![dir.join(place).join("build").display().to_string()],
             boot,
+            slice: Some(SLICE.into()),
         };
         drop(records.create(record).unwrap());
         dir.join(format!("records/{nonce}.json"))
     }
 
-    /// Both kinds of host: one that finds a command by its nonce, and macOS.
+    /// The kernel's view, in which the slice has processes (`1`) or none (`0`).
+    fn populated(dir: &Path, processes: &str) {
+        let root = dir.join("cgroup");
+        let slice = root.join("user.slice").join(SLICE);
+        std::fs::create_dir_all(slice.join("run-1.scope")).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "").unwrap();
+        let events = format!("populated {processes}\nfrozen 0\n");
+        std::fs::write(slice.join("cgroup.events"), events).unwrap();
+    }
+
+    /// Both kinds of host: Linux, with an empty slice at first, and macOS.
     fn launchers(dir: &Path) -> [Launcher; 2] {
-        let dir = dir.join("records");
-        [
-            Launcher::recorded(dir.clone(), Method::Rlimit),
-            Launcher::without_nonces(dir),
-        ]
+        populated(dir, "0");
+        [Some(dir.join("cgroup")), None]
+            .map(|cgroups| Launcher::with_cgroups(dir.join("records"), cgroups))
     }
 
     const RESULT: &str = "{\"cap\":\"result\",\"status\":143,\"command_status\":143,\
-        \"memory_limit\":false,\"time_limit\":false,\"stopped\":true}\n";
+        \"method\":\"scope\",\"memory_limit\":false,\"time_limit\":false,\"stopped\":true}\n";
 
     /// hgl-ai#3007: that cap is gone, or that the nonce finds nothing, is no proof.
     #[test]
@@ -1601,6 +1708,9 @@ mod tests {
             assert!(why.to_string().contains(record.to_str().unwrap()), "{why}");
             assert!(launcher.settle(None).is_err());
             launcher.settle(Some(&place("other"))).unwrap();
+            // A new checkout can be anywhere but in the ones that are known.
+            launcher.settle_outside(&[place("place")]).unwrap();
+            assert!(launcher.settle_outside(&[place("other")]).is_err());
             // The next start finds it again.
             let next = &launchers(dir.path())[kind];
             assert_eq!(next.take_over().unwrap().dead, 0, "one builder holds it");
@@ -1617,25 +1727,160 @@ mod tests {
         }
     }
 
+    /// hgl-ai#3007: on Linux cap can give its result while something still runs, so the
+    /// kernel must show that the slice is empty.
+    #[test]
+    fn a_result_of_cap_frees_a_checkout_only_with_an_empty_slice() {
+        let rlimit = RESULT.replace("scope", "rlimit");
+        type Change = fn(&Path);
+        let cases: [(&str, &str, Change, bool); 7] = [
+            ("empty", RESULT, |_| {}, true),
+            ("a survivor", RESULT, |dir| populated(dir, "1"), false),
+            (
+                "no slice",
+                RESULT,
+                |dir| std::fs::remove_dir_all(dir.join("cgroup/user.slice")).unwrap(),
+                true,
+            ),
+            ("no scope", &rlimit, |_| {}, false),
+            (
+                "no cgroups",
+                RESULT,
+                |dir| std::fs::remove_file(dir.join("cgroup/cgroup.controllers")).unwrap(),
+                false,
+            ),
+            (
+                "events not readable",
+                RESULT,
+                |dir| {
+                    let events = dir.join("cgroup/user.slice").join(SLICE);
+                    let events = events.join("cgroup.events");
+                    std::fs::remove_file(&events).unwrap();
+                    std::fs::create_dir(&events).unwrap();
+                },
+                false,
+            ),
+            (
+                "no events",
+                RESULT,
+                |dir| {
+                    let slice = dir.join("cgroup/user.slice").join(SLICE);
+                    std::fs::remove_file(slice.join("cgroup.events")).unwrap();
+                },
+                false,
+            ),
+        ];
+        for (name, result, change, freed) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let nonce = new_nonce().unwrap();
+            let record = left(dir.path(), &nonce, std::process::id(), Some(1));
+            std::fs::write(record.with_extension("out"), result).unwrap();
+            let [linux, _] = launchers(dir.path());
+            change(dir.path());
+            linux.take_over().unwrap();
+            assert_eq!(linux.settle(None).is_ok(), freed, "{name}");
+            assert_eq!(record.exists(), !freed, "{name}");
+            if name == "a survivor" {
+                populated(dir.path(), "0");
+                linux.settle(None).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_empty_slices_of_one_builders_former_starts_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cgroup");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "").unwrap();
+        for (name, processes) in [("a_1", 0), ("a_2", 1), ("b_1", 0)] {
+            let slice = root.join(format!("app.slice/{name}.slice"));
+            std::fs::create_dir_all(&slice).unwrap();
+            let events = format!("populated {processes}\n");
+            std::fs::write(slice.join("cgroup.events"), events).unwrap();
+        }
+        let empty = container::empty_slices(&root, "a_").unwrap();
+        assert_eq!(empty, ["a_1.slice"]);
+        let prefix = |dir: &str, outer| slice_prefix(Path::new(dir), outer);
+        assert_ne!(prefix("/a", None), prefix("/b", None));
+        assert!(prefix("/a", None).starts_with("app-hgl_ai_builder_"));
+        // The limits of a turn hold for a builder in it.
+        let turn = prefix("/a", Some("app-hgl_ai_turn_1.slice"));
+        assert!(turn.starts_with("app-hgl_ai_turn_1-hgl_ai_builder_"));
+    }
+
+    /// A cap that the command starts must put its own scope in the same slice.
+    #[test]
+    fn a_command_in_a_scope_gets_its_slice_with_the_nonce() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |method| {
+            let launcher = Launcher::recorded(dir.path().into(), method);
+            launcher.start("step", &[], &[]).unwrap()
+        };
+        let (scope, rlimit) = (start(Method::Scope), start(Method::Rlimit));
+        let slice = scope.slice().unwrap();
+        assert!(
+            slice.starts_with(&slice_prefix(dir.path(), outer_slice().as_deref())),
+            "{slice}"
+        );
+        let pair = format!("{SLICE_ENV}={slice}");
+        let mut cleared = Command::new("/usr/bin/env");
+        cleared.args(["-i", "true"]);
+        let tagged = scope.tag(&cleared);
+        let args: Vec<_> = tagged.get_args().map(|a| a.to_str().unwrap()).collect();
+        let nonce = format!("{NONCE_ENV}={}", scope.nonce().unwrap());
+        assert_eq!(args, ["-i", &nonce, &pair, "true"]);
+        let has = |cmd: &Command| cmd.get_envs().any(|(k, _)| k == SLICE_ENV);
+        assert!(has(&tagged) && has(&scope.tag(&Command::new("true"))));
+        assert!(rlimit.slice().is_none() && !has(&rlimit.tag(&cleared)));
+    }
+
     #[test]
     fn a_restart_of_the_host_clears_a_former_command() {
         // The token may be lower or higher than this process's: it proves nothing.
-        for (leader, boot, cleared) in [
-            (1, Some("before"), true),
-            (u64::MAX, Some("before"), true),
-            (u64::MAX, None, false),
-        ] {
+        for leader in [1, u64::MAX] {
             let dir = tempfile::tempdir().unwrap();
             let (nonce, sid) = (new_nonce().unwrap(), std::process::id());
-            let boot = boot.map(str::to_owned);
+            let boot = Some("before".into());
             let record = left_in(dir.path(), &nonce, sid, Some(leader), "place", boot);
             let [launcher, _] = launchers(dir.path());
             launcher.take_over().unwrap();
-            assert_eq!(launcher.settle(None).is_ok(), cleared, "{leader}");
-            assert_eq!(record.exists(), !cleared);
+            launcher.settle(None).unwrap();
+            assert!(!record.exists());
         }
         assert_eq!(crate::procs::boot_id(), crate::procs::boot_id());
         assert!(crate::procs::boot_id().is_some());
+    }
+
+    /// A record from before the boot id was written, or one that cannot be read, does not
+    /// say when it ran. Its first successor notes the start of the host.
+    #[test]
+    fn a_restart_of_the_host_clears_a_record_that_names_no_start() {
+        for readable in [true, false] {
+            for kind in 0..2 {
+                let dir = tempfile::tempdir().unwrap();
+                let (nonce, sid) = (new_nonce().unwrap(), std::process::id());
+                let record = left_in(dir.path(), &nonce, sid, Some(1), "place", None);
+                if !readable {
+                    std::fs::write(&record, "torn").unwrap();
+                }
+                let seen = record.with_extension("boot");
+                // Another builder start is no restart of the host.
+                for _ in 0..2 {
+                    let launcher = &launchers(dir.path())[kind];
+                    launcher.take_over().unwrap();
+                    assert!(launcher.settle(None).is_err());
+                    let noted = std::fs::read_to_string(&seen).unwrap();
+                    assert_eq!(Some(noted), crate::procs::boot_id());
+                }
+                std::fs::write(&seen, "before").unwrap();
+                let launcher = &launchers(dir.path())[kind];
+                launcher.take_over().unwrap();
+                launcher.settle(None).unwrap();
+                let left = std::fs::read_dir(dir.path().join("records")).unwrap();
+                assert_eq!(left.count(), 0);
+            }
+        }
     }
 
     /// Its roots are unknown, so it keeps every checkout. A process that dies leaves no
@@ -1652,6 +1897,7 @@ mod tests {
                 assert_eq!(launcher.take_over().unwrap().unproven, [None]);
                 let any = launcher.settle(Some("/any/place"));
                 assert_eq!(any.is_ok(), cleared, "{text:?}");
+                assert_eq!(launcher.settle_outside(&["/".into()]).is_ok(), cleared);
                 assert_eq!(record.exists(), !cleared);
             }
         }
@@ -1686,67 +1932,201 @@ mod tests {
         assert!(launcher.settle(Some(&place("a"))).is_err());
     }
 
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    fn in_own_session(cmd: &mut Command) -> &mut Command {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: setsid is async-signal-safe and has no arguments.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+        }
+    }
+
+    /// A FIFO, and this process's hold on it: a reader waits until the hold is gone, also
+    /// if the test fails.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    fn fifo(dir: &Path, name: &str) -> (String, std::fs::File) {
+        let path = dir.join(name);
+        let made = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        let held = std::fs::File::options().read(true).write(true).open(&path);
+        (path.display().to_string(), held.unwrap())
+    }
+
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    fn says_up(child: &mut std::process::Child) {
+        let mut text = [0; 3];
+        let stdout = child.stdout.as_mut().unwrap();
+        io::Read::read_exact(stdout, &mut text).unwrap();
+        assert_eq!(&text, b"up\n");
+    }
+
+    /// hgl-ai#3007: another process can have both the pid and the start token of a cap
+    /// that ran before the host started again.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn a_takeover_signals_no_process_that_may_not_be_the_recorded_one() {
+        for boot in [Some("before".to_owned()), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut other = in_own_session(Command::new("cat").stdin(Stdio::piped()))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Its answer shows that it is in its own session.
+            io::Write::write_all(other.stdin.as_mut().unwrap(), b"up\n").unwrap();
+            says_up(&mut other);
+            let token = leader_token(other.id()).unwrap();
+            let nonce = new_nonce().unwrap();
+            let known = boot.is_some();
+            let record = left_in(dir.path(), &nonce, other.id(), Some(token), "p", boot);
+            let [launcher, _] = launchers(dir.path());
+            assert_eq!(launcher.take_over().unwrap().killed, 0);
+            assert_eq!(record.exists(), !known);
+            drop(other.stdin.take());
+            assert!(other.wait().unwrap().success());
+        }
+    }
+
     /// hgl-ai#3007: cap starts its step in another session, and the step ignores TERM.
-    /// What the nonce finds ends. The checkout is free only if cap said that all ended.
+    /// What the nonce finds ends. That alone does not free the checkout.
     #[cfg(all(feature = "integration", target_os = "linux"))]
     #[test]
     fn a_takeover_ends_a_step_that_outlives_its_cap() {
-        use std::os::unix::process::CommandExt as _;
-        for (cap_lives, finishes) in [(true, true), (true, false), (false, false)] {
+        for cap_lives in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             // Of this run alone: the kill looks at every process of the host.
             let nonce = new_nonce().unwrap();
-            let fifo = |name: &str| {
-                let path = dir.path().join(name);
-                assert!(
-                    Command::new("mkfifo")
-                        .arg(&path)
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-                path.display().to_string()
-            };
-            let (started, never) = (fifo("started"), fifo("never"));
-            let step = format!("trap '' TERM; echo > {started}; read -r _ < {never}");
+            let (never, _hold) = fifo(dir.path(), "never");
+            let step = format!("trap '' TERM; echo up; read -r _ < {never}");
             let mut cap = Command::new("/bin/sh");
             // It exits on TERM and leaves the step.
             cap.args([
                 "-c",
-                r#"trap 'printf %s "$2" >&2; exit 143' TERM; setsid sh -c "$1" 2>&- & wait"#,
+                r#"trap 'exit 143' TERM; setsid sh -c "$1" 2>&- & wait"#,
             ])
-            .args(["cap", &step, if finishes { RESULT } else { "" }])
-            .env(NONCE_ENV, &nonce);
-            // SAFETY: setsid is async-signal-safe and has no arguments.
-            unsafe {
-                cap.pre_exec(|| {
-                    libc::setsid();
-                    Ok(())
-                });
-            }
-            let out = dir.path().join("out");
-            cap.stderr(std::fs::File::create(&out).unwrap());
-            let mut cap = cap.spawn().unwrap();
+            .args(["cap", &step])
+            .env(NONCE_ENV, &nonce)
+            .stdout(Stdio::piped());
+            let mut cap = in_own_session(&mut cap).spawn().unwrap();
             let leader = leader_token(cap.id()).unwrap();
-            std::fs::read(&started).unwrap();
+            says_up(&mut cap);
             if !cap_lives {
                 cap.kill().unwrap();
                 cap.wait().unwrap();
             }
             let record = left(dir.path(), &nonce, cap.id(), Some(leader));
-            std::fs::rename(&out, record.with_extension("out")).unwrap();
             assert!(!container::nonce_carriers(&nonce).is_empty());
-            let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+            let [launcher, _] = launchers(dir.path());
             let survey = launcher.take_over().unwrap();
             let left = container::nonce_carriers(&nonce).len();
             container::kill_carriers(&nonce);
-            assert_eq!(
-                (left, record.exists()),
-                (0, !finishes),
-                "cap lives: {cap_lives}, {survey:?}"
-            );
-            assert_eq!(launcher.settle(None).is_ok(), finishes);
+            assert_eq!(left, 0, "cap lives: {cap_lives}, {survey:?}");
+            assert!(record.exists() && launcher.settle(None).is_err());
             let _ = cap.wait();
+        }
+    }
+
+    /// hgl-ai#3007: with this tree's cap and the kernel's cgroups. The builder is gone and
+    /// the step has left a process with neither its session nor its environment.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn real_cap_frees_a_checkout_only_when_its_slice_is_empty() {
+        let usable = Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+            .env("XDG_RUNTIME_DIR", runtime_dir())
+            .output();
+        if !usable.is_ok_and(|out| out.status.success()) {
+            eprintln!("skipped: systemd-run --user --scope is not available here");
+            return;
+        }
+        let program = crate::integration::real_cap();
+        #[derive(Debug, PartialEq)]
+        enum Case {
+            Ended,
+            /// Something else is in the slice, which cap does not end.
+            Survivor,
+            CapKilled,
+        }
+        for case in [Case::Ended, Case::Survivor, Case::CapKilled] {
+            let dir = tempfile::tempdir().unwrap();
+            let place = dir.path().join("place");
+            std::fs::create_dir(&place).unwrap();
+            let records = dir.path().join("records");
+            let (never, hold) = fifo(&place, "never");
+            let mut launch = Launcher::recorded(records.clone(), Method::Scope)
+                .start("step", &[&place], &[])
+                .unwrap();
+            let slice = launch.slice().unwrap().to_owned();
+            let wait = format!("echo up; read -r _ < {never}");
+            let mut cap = Command::new(&program);
+            cap.args(["cap", "1G", "--profile", "build", "--writable"])
+                .arg(&place)
+                .args(["--", "/bin/sh", "-c"])
+                .arg(r#"trap '' TERM; env -i /usr/bin/setsid /bin/sh -c "$1" & wait"#)
+                .args(["step", &wait]);
+            let mut cap = launch.tag(&cap);
+            let (mut held, _) = launch.recorded.take().unwrap();
+            cap.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(held.cap_report().unwrap());
+            let mut cap = in_own_session(&mut cap).spawn().unwrap();
+            held.set_container(Container::Session {
+                sid: Some(cap.id()),
+                leader: Some(leader_token(cap.id()).unwrap()),
+            })
+            .unwrap();
+            let record = records.join(format!("{}.json", held.record().nonce));
+            // The builder is gone.
+            drop((held, launch));
+            says_up(&mut cap);
+            let survivor = (case == Case::Survivor).then(|| {
+                let mut other = Command::new("systemd-run")
+                    .args(["--user", "--scope", "--quiet", "--collect"])
+                    .arg(format!("--slice={slice}"))
+                    .args(["--", "/bin/sh", "-c", &wait])
+                    .env("XDG_RUNTIME_DIR", runtime_dir())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                says_up(&mut other);
+                other
+            });
+            if case == Case::CapKilled {
+                cap.kill().unwrap();
+                cap.wait().unwrap();
+            }
+            let empty = || container::slice_is_empty(Path::new(container::CGROUPS), &slice);
+            assert!(!empty().unwrap());
+            let next = Launcher::recorded(records, Method::Scope);
+            next.take_over().unwrap();
+            let _ = cap.wait();
+            let report = std::fs::File::open(record.with_extension("out"));
+            let result = report.ok().and_then(cap_result);
+            let finished = case != Case::CapKilled;
+            let freed = case == Case::Ended;
+            assert_eq!(
+                result,
+                finished.then_some(true).filter(|_| !freed),
+                "{case:?}"
+            );
+            assert_eq!(empty().unwrap(), freed, "{case:?}");
+            assert_eq!(next.settle(None).is_ok(), freed, "{case:?}");
+            assert_eq!(record.exists(), !freed, "{case:?}");
+            // What is left reads the end of the FIFO, and ends.
+            drop(hold);
+            if let Some(mut survivor) = survivor {
+                assert!(!survivor.wait().unwrap().success());
+                assert!(empty().unwrap());
+                next.settle(None).unwrap();
+            }
+            // The slice is this test's own, with all that is still in it.
+            let stopped = Command::new("systemctl")
+                .args(["--user", "stop", &slice])
+                .env("XDG_RUNTIME_DIR", runtime_dir())
+                .status();
+            assert!(stopped.unwrap().success());
         }
     }
 }

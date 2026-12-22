@@ -423,7 +423,7 @@ async fn a_started_builder_gives_its_sign_of_life_again() {
     let mut beats = h.doc_watch("doc.builder.alive.host-a").await.unwrap();
     let old = beats.next().await.unwrap().unwrap();
     assert!(!seen(h, LINUX).await.answers, "nothing takes its requests");
-    site.worker.admit(true);
+    site.worker.admit();
     let first = beats.next().await.unwrap().unwrap();
     assert!(first.created > old.created && seen(h, LINUX).await.runs);
     // The service's own task runs to its first wait.
@@ -443,7 +443,7 @@ async fn a_sign_of_life_holds_as_long_as_it_says() {
     let peer = memory.connect("builder.host-b");
     for secs in [600, 10] {
         let holds = std::time::Duration::from_secs(secs);
-        alive::beat(&h, LINUX, holds, true).await.unwrap();
+        alive::beat(&h, LINUX, 0, holds, true).await.unwrap();
         clock.advance(chrono::Duration::seconds(secs as i64 - 1));
         assert!(seen(&peer, LINUX).await.runs);
         clock.advance(chrono::Duration::seconds(1));
@@ -472,11 +472,11 @@ async fn signs_of_life_go_with_admission_and_a_changed_wait_gives_one_at_once() 
     tokio::pin!(beats);
     assert!(beats.as_mut().now_or_never().is_none());
     assert!(signs.next().now_or_never().is_none());
-    worker.admit(true);
+    worker.admit();
     assert!(beats.as_mut().now_or_never().is_none());
     assert_eq!(
         signs.next().await.unwrap().unwrap().value,
-        json!({"host":LINUX,"holds_secs":120,"runs":true})
+        json!({"host":LINUX,"owner":0,"holds_secs":120,"runs":true})
     );
     fs::write(
         &file,
@@ -488,11 +488,88 @@ async fn signs_of_life_go_with_admission_and_a_changed_wait_gives_one_at_once() 
     let sign = signs.next().await.unwrap().unwrap();
     assert_eq!(sign.value["holds_secs"], 1800);
     assert_eq!(sign.created, clock.now());
-    worker.admit(false);
+    worker.withdraw(site.h.as_ref()).await.unwrap();
+    assert_eq!(
+        signs.next().await.unwrap().unwrap().value,
+        json!({"host":LINUX,"owner":0,"holds_secs":0,"runs":false})
+    );
     assert!(beats.as_mut().now_or_never().is_none());
     clock.advance(chrono::Duration::hours(1));
     assert!(beats.as_mut().now_or_never().is_none());
     assert!(signs.next().now_or_never().is_none());
+}
+
+/// hgl-ai#3122: the peers send nothing more to a builder from just before its consumer
+/// stops. A sign that is being written then does not follow the withdrawal.
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_stops_is_away_at_once() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    let worker = &linux.worker;
+    let h = linux.h.as_ref();
+    worker.admit();
+    let write = memory.gate("put:doc.builder.alive.host-a");
+    let beats = worker.beats(h);
+    tokio::pin!(beats);
+    assert!(beats.as_mut().now_or_never().is_none());
+    write.reached().await;
+    let withdrawal = worker.withdraw(h);
+    tokio::pin!(withdrawal);
+    assert!(withdrawal.as_mut().now_or_never().is_none());
+    write.open();
+    tokio::select! {
+        done = &mut withdrawal => done.unwrap(),
+        () = &mut beats => unreachable!(),
+    }
+    assert!(beats.as_mut().now_or_never().is_none());
+    let peer = mac.h.as_ref();
+    let last = seen(peer, LINUX).await;
+    assert!(!last.answers && !last.runs);
+    let mut ended = record(FIRST, "not-run");
+    ended["host"] = LINUX.into();
+    h.doc_create(&key(FIRST), ended).await.unwrap();
+    let mut ask = again(FIRST);
+    ask.env.kind = "req.builder.log".into();
+    let why = mac.worker.owner_here(peer, &ask).await.unwrap_err();
+    assert!(
+        why.to_string().starts_with("builder host-a is away"),
+        "{why}"
+    );
+}
+
+/// Nor does one that was due while the sign was being withdrawn.
+#[tokio::test(start_paused = true)]
+async fn a_sign_that_waits_for_the_withdrawal_is_not_given() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let (worker, h) = (&linux.worker, linux.h.as_ref());
+    worker.admit();
+    let write = memory.gate("put:doc.builder.alive.host-a");
+    let withdrawal = worker.withdraw(h);
+    tokio::pin!(withdrawal);
+    assert!(withdrawal.as_mut().now_or_never().is_none());
+    let late = worker.beat(h);
+    tokio::pin!(late);
+    assert!(late.as_mut().now_or_never().is_none());
+    write.open();
+    withdrawal.await.unwrap();
+    late.await.unwrap();
+    assert!(!seen(h, LINUX).await.answers);
+}
+
+/// A start that was replaced neither withdraws nor renews its successor's sign.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_start_leaves_its_successors_sign() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let h = linux.h.as_ref();
+    let holds = Waits::default().alive_for;
+    alive::beat(h, LINUX, 1, holds, true).await.unwrap();
+    // This one's epoch is older.
+    assert!(linux.worker.withdraw(h).await.is_err());
+    assert!(alive::beat(h, LINUX, 0, holds, false).await.is_err());
+    assert!(seen(h, LINUX).await.runs);
 }
 
 /// A proxy whose executor is lost takes no work, but it still has its logs.
@@ -502,7 +579,7 @@ async fn a_builder_without_its_executor_still_answers_for_its_own() {
     let linux = Site::new(&memory, LINUX).await;
     let mac = Site::new(&memory, MAC).await;
     let holds = Waits::default().alive_for;
-    alive::beat(linux.h.as_ref(), LINUX, holds, false)
+    alive::beat(linux.h.as_ref(), LINUX, 0, holds, false)
         .await
         .unwrap();
     let mut ended = record(FIRST, "pass");

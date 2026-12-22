@@ -587,6 +587,10 @@ pub trait Executor: Send + Sync {
     fn settle(&self, _dir: Option<&str>) -> Result<(), HostError> {
         Ok(())
     }
+    /// The same for every command that may write outside each of the directories `others`.
+    fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Whether some command is not proven gone, before another try to end it.
     fn unsettled(&self) -> bool {
         false
