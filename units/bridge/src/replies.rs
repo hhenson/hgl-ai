@@ -320,14 +320,16 @@ async fn record(bus: &Bus, of: &str, id: &str) -> Result<Option<Value>> {
 }
 
 /// A tester's record of either major, told apart by its shape and checked
-/// against that one alone. A record with two targets, or a gate with any, is of
-/// neither, also where v1 would take it.
+/// against that one alone. A record with two targets, or an automatic gate run
+/// with any, is of neither, also where v1 would take it. A run that a request
+/// asked for is its asker's, whatever its purpose: where the request names
+/// none, that is its build's (#3346).
 fn run_taken(bus: &Bus, run: &Value) -> bool {
     let event = &run["asked"]["event"];
     let named = |v: &Value| ["notify", "notify_parts"].map(|key| v.get(key).is_some());
     let both = |v: &Value| named(v) == [true, true];
     let any = |v: &Value| named(v) != [false, false];
-    let gate = run["purpose"] == "gate" || event["purpose"] == "gate";
+    let gate = !event.is_null() && (run["purpose"] == "gate" || event["purpose"] == "gate");
     if both(run) || both(event) || (gate && (any(run) || any(event))) {
         return false;
     }
@@ -614,7 +616,9 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     if build.get("for") != selector {
         return Ok(None);
     }
-    if let Some(named) = build["for"].as_str() {
+    // A test ran the artifacts that `for` names. A build's own failure stands
+    // whatever became of them, and no other reply follows it.
+    if test && let Some(named) = build["for"].as_str() {
         let Some(artifact) = record(bus, BUILDS, named).await? else {
             return Ok(None);
         };
@@ -1019,6 +1023,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         // The bridge reads none of the builder's records.
         memory.reads("bridge", &["evt.roles.>".to_owned()]);

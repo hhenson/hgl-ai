@@ -145,7 +145,7 @@ impl Bridge {
         } else {
             Reply::refused("invalid run request")
         };
-        respond(&self.bus, &doc, json!(answer)).await
+        respond(&self.bus.waiting(), &doc, json!(answer)).await
     }
 }
 
@@ -174,6 +174,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let (b, c) = (client("second"), client("third"));
         let owner = p.connect("bridge.first");
@@ -204,6 +205,8 @@ mod tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now())

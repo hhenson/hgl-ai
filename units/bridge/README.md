@@ -2,14 +2,84 @@
 
 Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`, including #2376.
 
+## The program
+
+`hgl-ai-bridge [serve]` serves this host's seats (`src/program.rs`). It takes no
+other words. It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
+and of it `[bridge]` alone, which install writes (#2412):
+
+- `host`, `roles`, `data_dir` and `contracts`, as below;
+- `[bridge.hub]`: `url`, and `credential`, the path of the key file of
+  `bridge.<host>`;
+- `[bridge.logins.<account>]`: `runtime`, `user` and `login_dir`, for the
+  account report below.
+
+An unknown key is refused. The staged files are the program, that file, the key,
+the `contracts` directory, the `roles` program, and a `seat-<runtime>` on `PATH`
+for each login's runtime. `roles` and the adaptors get the program's environment.
+
+One bridge serves from a data directory: it holds `bridge.lock` there, and a
+second one ends at once. The boot that it states is the machine's, so a restart
+of the program is not a new boot, and a stopped drain stays stopped.
+
+SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
+crash, and the next start recovers them. It ends with an error, for its service
+manager to start it again, when the seat loop or the request service stops or
+the hub cannot be reached (exit 10).
+
+`hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
+`credential`, `contracts` and `programs`. A running bridge answers
+`req.bridge.health` with `seats`, `settings`, `programs` and one check for each
+login. A missing `roles`
+fails; a missing adaptor is a warning, since only its runtime is out.
+
+`tests/integration.rs` runs the built program on a live hub with the contracts'
+rights, with scripts for `roles` and the seat adaptor. `pack.sh` packs the
+program, and the tests with the files that they read.
+
+## The account report
+
+`src/accounts.rs` publishes `evt.bridge.account` for each login of
+`[bridge.logins]`, from its adaptor's `describe` and `usage --account NAME`. It
+does so at the start, before any row of the rules names the login, and then
+every `usage_every_s`, or half of the least `max_age_s` that a guard of the
+rules has for it where that is less. A turn that ended under the login asks for
+a reading too. None starts within `usage_min_s` of the one before. Each login
+has a task of its own, so a slow one holds up nothing else. A login that
+install adds or removes is taken at the next beat.
+
+- The figures and their times are the adaptor's, whole. `no-login` and
+  `not-signed-in` give `signed_in: false` with no figures.
+- Any other failure publishes nothing, so older figures only get older. So does
+  an answer for another host, runtime or login, one that the contract refuses,
+  and a command that takes more than `usage_limit_s`. Health warns with the
+  reason and what was last reported. Logs and health never show an adaptor's
+  output, only its code where that is a short word.
+- `describe` says whether a login can have a directory of its own; the
+  `login_dir` that install stored does not count. Where it cannot, two names of
+  one user and runtime are one native login: neither is read or reported, and
+  health fails and names both.
+- A report that the hub did not confirm goes again under its id.
+- A login of the bridge's own user is read with `[bridge.adaptors]` or
+  `seat-<runtime>`. Another user's is read through install's helper:
+  `sudo -n -H -u USER -- /usr/local/libexec/hgl-v3-seat RUNTIME`.
+
+v2's source is `UsageCollector` of `crates/seats/src/usage.rs` and
+`crates/bridge/src/seat_usage.rs`, at `9266812bb`. Not carried: `FallbackAccounts`
+and the refusal worker (#2407).
+
+## The library
+
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
-`Options`. The kit reads the `[bridge]` table with `Options::load`.
+`Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
 It names `host`, the `roles` program, `data_dir` for the local seat lock
 and activity, and the `contracts` directory for schema checks. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
-`[bridge.tuning]` sets the slice 2 figures, none of them 0:
-`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10) and
-`late_note_s` (30). The file is read again at each beat of 30 s, so a change
+`[bridge.tuning]` sets these figures, none of them 0:
+`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
+`late_note_s` (30), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`usage_min_s` (60) and `usage_limit_s` (300). The file is read again at each
+beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
 and why the file's are not taken.
@@ -23,6 +93,22 @@ Only the envelope is inspected. The bridge publishes `taken` as it
 queues a local note. Its id hashes the control seat and note id so a
 restart during a hold preserves the event without exceeding the hub
 id limit.
+
+## A hub that goes away
+
+`outage.rs`: a call that the hub does not answer for a control seat is made
+again every `hub_retry_s`, up to the lease deadline, 90 s after the last beat
+that refreshed the seats. The step waits as a whole, so a finished turn, a
+delivery and an admission are kept. A write whose answer was lost counts as
+done where the document has its value. A lost lease still ends the loop at
+once. A worker's seat, a turn's relay, a chore and a replay do not wait: each
+fails alone and is tried again as before.
+
+When the seat loop ends, for whatever reason, the service ends in its error,
+so `Bridge::start(..).await?.join().await?` returns it. `Bridge::serve`, and so
+the program, ends at once in that error, for its manager to start it again: exit
+10 where the hub was away for longer than the lease. An outage
+while the bridge still starts ends it in the same way.
 
 ## Workers and topics
 
@@ -154,7 +240,7 @@ published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is
 published, and `cleared_by.drained`.
 
-Not here yet: `full` and `replay`, `evt.bridge.account`, `bridge status`.
+Not here yet: `full` and `replay`, `bridge status`.
 
 ## Source and changes
 
@@ -247,7 +333,7 @@ bridges with a scripted `roles` and seat adaptor. Live delivery order and seat h
 tracked in #2538 and #2539.
 
 The `integration` feature adds the contract tests that start the player's program, a
-shell or a scripted adaptor (hgl-ai#3362). A later live hub tier goes there too.
+shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
 
 ## Replies to asks
 
