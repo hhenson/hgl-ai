@@ -1,8 +1,9 @@
 # The rights on the hub of the forge's receiver (contracts/README.md, "Rights follow the
 # names"), read as file.hub.v1. The receiver is part of units/forge and has a key of its
 # own: Git runs it in each landing push, and the forge adaptor's key could publish the
-# forge's facts. It only reads. No unit may consume evt.receiver.* or doc.receiver.*,
-# and it answers no request.
+# forge's facts. It reads the rows below, and writes one event, evt.receiver.report: what
+# a person has to look at after a push that landed or was killed (hgl-ai#3316). It
+# answers no request. No unit may consume evt.receiver.* or doc.receiver.*.
 unit = "receiver"
 identity = "receiver"
 
