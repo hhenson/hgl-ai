@@ -120,6 +120,9 @@ fn reproduces_the_adaptors_examples() {
     ] {
         let host = Host::new();
         private_dir(&host.root.join(super::NATIVE)).unwrap();
+        if verb == "where" {
+            host.signed_in("agy-a");
+        }
         let id = format!("cmd.seat.{verb}.v1");
         let mut expected = contracts
             .examples(&id)

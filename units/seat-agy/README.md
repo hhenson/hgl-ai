@@ -13,24 +13,32 @@ adaptor refuses the login. Separate login directories are unavailable (#2453).
 on both platforms. `usage` checks `models` before the structured `/usage` call.
 
 Optional settings are `program` (default `agy` on PATH), `host` (hostname),
-`max_line` (16 MiB), `usage_timeout` (2m), `home` (the user’s absolute
-home, default `$HOME`) and `logins` (the binding root, the home’s
-`.config/hgl-ai/seat-agy/logins`). The native login stays under the home’s
-`.gemini/antigravity-cli`. `~/`, Cargo’s path and the default `RUSTUP_HOME`
-(an inherited one wins) follow the home. `login`, `usage` and the version
-check run with it as `HOME`; a turn and its `models` preflight use the
-binding’s directory, and the turn’s version probe an empty one. Set `home`
-where a confined launch replaces `HOME` with a scratch directory, as macOS
-Seatbelt does (#2793), so `where` and a confined command agree on the login.
-Cap already restores the service `HOME` for `run` only. Write `home` as
-cap’s service `HOME` is spelled: the adaptor refuses `.`, `..` and repeated
-or trailing `/`, and cap compares login link targets byte for byte, so a
-symlinked alias grants no token read. The adaptor checks ownership, file type and
-write permissions. Even with a single file, the CLI version selects the legacy
-token before 1.6 and unified from 1.6 onward. Only the #2458 migration link
-from the legacy name to the same directory’s checked unified file is allowed.
-A missing or blank active token leaves the binding signed out even if the other file
-still holds an old token.
+`max_line` (16 MiB), `usage_timeout` (2m), `cleanup_timeout` (5s, for the CLI’s
+killed process group to go), `drain_timeout` (2s, for output still open after the
+CLI’s exit), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
+binding root, the home’s `.config/hgl-ai/seat-agy/logins`). The native login
+stays under the home’s `.gemini/antigravity-cli`. `~/`, Cargo’s path and the
+default `RUSTUP_HOME` follow the home (an inherited absolute `CARGO_HOME` or
+`RUSTUP_HOME` wins). `login`, `usage` and the version check run with it as
+`HOME`; a turn and its `models` preflight use the binding’s directory, and the
+turn’s version probe an empty one. Set `home` where a confined launch replaces
+`HOME` with a scratch directory, as macOS Seatbelt does (#2793), so `where` and a
+confined command agree on the login. Cap already restores the service `HOME` for
+`run` only. Write `home` as cap’s service `HOME` is spelled: the adaptor refuses
+`.`, `..` and repeated or trailing `/`, and cap compares login link targets byte
+for byte, so a symlinked alias grants no token read. The adaptor checks
+ownership, file type and write permissions. Even with a single file, the CLI
+version selects the legacy token before 1.6 and unified from 1.6 onward. Only the
+#2458 migration link from the legacy name to the same directory’s checked unified
+file is allowed. A missing or blank active token leaves the binding signed out
+even if the other file still holds an old token. `where` then unlinks the
+binding’s login and refuses with `no-login` (#2806). The exit of the CLI ends
+`login`, `usage` and the version check, with whatever is left of its process
+group (#2804). `health` shows the times in force. A bad `cleanup_timeout` or
+`drain_timeout` stops no command: the last good one stays in force, kept in
+`.hgl-settings.json` in the binding root, and `health` warns. A command that
+updates that file reads the host file again under a lock, so an older value never
+replaces a newer one. `where` copies it into the binding for a confined run.
 
 `where` prepares `<logins>/<account>/sessions/<binding>`. Keys with uppercase
 letters use `case-` plus the key’s lowercase SHA-256 digest so case-insensitive
@@ -39,7 +47,8 @@ becomes HOME for a turn, including its `models` preflight. It links the
 selected native token and its optional unified session file. Cap needs the
 checked file reads in #2730 before confined deployment. A denied read stops
 the turn. Under Seatbelt the turn validates the prepared links and reads
-only their pinned native files. A regular file the CLI writes at a token or
+only the pinned native token. The optional session file may be gone, large or
+unreadable (#2806). A regular file the CLI writes at a token or
 session name in the binding, as a refresh does, is never a login: `where` and an
 unconfined turn unlink it and relink the native file, and a Seatbelt turn asks
 for `where` (#2794). A directory or other link there is refused. Each name is
@@ -69,10 +78,32 @@ Replay takes only user and assistant text from the stand-in’s message list
 and refuses opaque data. Real CLI layout, refresh and transfer remain for
 #2450. Both `describe` and `accepts` advertise no transfer beyond task-only.
 
+One command at a time holds a binding: a turn to its end, `where`, `export`,
+`import` and `forget`. Another is refused at once (#2801). It locks
+`sessions/.locks/<binding>`, which stays when the directory is moved or removed,
+and the directory itself. Cap opens only the directory to a confined turn, which
+has that lock alone and cannot move it. A turn writes its tag and capture through
+the held directory, so one whose directory was replaced fails and writes nothing
+to the successor.
+
 An import keeps the previous conversation and tag in `.hgl-import` under the
 binding until it commits. If rollback fails, export and turns stay blocked.
-Retrying import restores the previous files before installing the new bundle.
-Forget also recovers the previous files before recording the forgotten session.
+Retrying import restores the previous files before installing the new bundle, and
+keeps them if that fails. A turn can write there too: a record that import would
+not have written is dropped, one that only lost its permissions is restored,
+whatever has the tag’s or conversation’s name is replaced, and permissions the
+owner lost on the directories are given back. Forget removes the directory in any
+state. A redirected or blocked conversation directory still refuses an import.
+
+A turn that saves its session clears it from the forgotten record. A confined one
+cannot reach the record and notes each saved name and id in `.hgl-saved` in the
+binding, where the next `where`, `export` or `forget` that can clears them all
+(#2803); a turn that can do neither fails. `where` copies the record to
+`.hgl-forgotten` in the binding, so that a confined `run --resume` can tell a
+forgotten session from an unknown one.
+
+The `limit` line of a run comes at its end, just before the result: the CLI can
+recover from an error event and from an error result (#2805).
 
 Run `sh ci/v3-gate.sh seat-agy` from the repository root. The integration
 target embeds the stand-in, manifest and contract examples for relocated

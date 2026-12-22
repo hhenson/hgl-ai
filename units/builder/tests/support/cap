@@ -3,6 +3,11 @@ if [ "$1" = health ]; then
   printf '%s\n' '{"unit":"cap","version":"1","checks":[]}'
   exit 0
 fi
+# A disposable clone can name the real cap (hgl-ai#2999). Its own runs start in
+# the clone, and a checkout's runs in a worktree of it.
+for dir in . "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
+  if [ -f "$dir/real-cap" ]; then exec "$(cat "$dir/real-cap")" cap "$@"; fi
+done
 # Exercise actual children in the integration tier. The cap boundary supplies
 # the command result as cmd.cap.run would.
 common=
@@ -13,6 +18,9 @@ optional=on
 if [ -f .git ]; then
   common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
   gitdir=$(git rev-parse --absolute-git-dir) || exit 1
+fi
+if [ -n "$common" ] || [ -f protect-objects ]; then
+  : "${common:=$(pwd -P)}"
   for arg do
     case "$arg" in
       +refs/heads/main:refs/remotes/origin/main) op=fetch ;;
@@ -29,6 +37,7 @@ scratch=
 while [ "$1" != -- ]; do
   case "$1" in
     --profile) profile=$2 ;;
+    --readable) if [ -f "$0.grants" ]; then printf '%s\n' "$2" >> "$0.grants"; fi ;;
     --writable)
       if [ -n "$common" ]; then
         if [ "$op" != fetch ]; then
@@ -44,9 +53,8 @@ while [ "$1" != -- ]; do
 done
 shift
 if [ "$op" = fetch ]; then
-  # The worktree registration and the shared refs must both be writable.
+  # The shared refs must be writable, and the checkout needs no grant.
   [ "$profile" = fetch ] && [ "$grant" = "$common" ] || exit 1
-  case "$gitdir" in "$grant"/worktrees/*) ;; *) exit 1 ;; esac
   mkdir "$common/fetch-active" || exit 1
   trap 'rmdir "$common/fetch-active"' EXIT
   pwd -P >> "$common/fetches"

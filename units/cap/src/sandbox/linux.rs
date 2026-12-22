@@ -1,6 +1,6 @@
 //! Linux filesystem policy. Build and pin every grant in the supervisor.
 //! Require Landlock ABI 3 (including truncate), or fail before starting the command.
-use super::{LaunchOptions, Role};
+use super::{LaunchOptions, Role, Root};
 use linux_raw_sys::landlock::*;
 use std::fs::File;
 use std::io;
@@ -59,14 +59,15 @@ impl Rules {
         let scratch = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(std::env::temp_dir().canonicalize()?)?;
-        opts.check_fetch_writes(scratch.path())?;
+        let private = Root::open(scratch.path())?;
+        opts.check_readable(&private)?;
         let host_file = opts.host.clone().filter(|_| opts.host_flag);
         let rules = Self {
             fd,
             scratch,
             host_file,
         };
-        rules.grant_dir(rules.scratch.path(), ALL)?;
+        rules.grant_fd(&private.dir, ALL)?;
         for dir in [
             "/usr",
             "/bin",
@@ -119,30 +120,21 @@ impl Rules {
                 rules.grant_fd(file, LANDLOCK_ACCESS_FS_READ_FILE)?;
             }
         }
-        for (index, path) in opts.writable.iter().enumerate() {
-            if opts.agy.is_some() {
-                // A swapped parent must not redirect the session write grant.
-                rules.grant_fd(&super::agy::directory(path)?, ALL)?;
-                continue;
-            }
-            let checkout = opts.role == Role::Fetch && index == 0;
-            rules.grant_dir(path, if checkout { READ } else { ALL })?;
+        // Grant the directories that were checked. A swapped parent must not
+        // redirect either kind.
+        for root in &opts.writable {
+            rules.grant_fd(&root.dir, ALL)?;
+        }
+        for root in &opts.readable {
+            rules.grant_fd(&root.dir, READ)?;
         }
         Ok(rules)
     }
 
-    fn grant_dir(&self, path: &Path, access: u32) -> io::Result<()> {
-        self.grant_path(path, access, libc::O_DIRECTORY | libc::O_NOFOLLOW)
-    }
-
     fn grant(&self, path: &Path, access: u32) -> io::Result<()> {
-        self.grant_path(path, access, 0)
-    }
-
-    fn grant_path(&self, path: &Path, access: u32, flags: i32) -> io::Result<()> {
         let file = File::options()
             .read(true)
-            .custom_flags(libc::O_PATH | flags)
+            .custom_flags(libc::O_PATH)
             .open(path)?;
         let rights = if file.metadata()?.is_dir() {
             access
@@ -206,4 +198,41 @@ impl Rules {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn a_parent_changed_after_the_check_does_not_redirect_a_grant() {
+    use super::Profile;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for tree in ["checked", "other"] {
+        for name in ["read", "write"] {
+            fs::create_dir_all(root.join(tree).join(name)).unwrap();
+            fs::write(root.join(tree).join(name).join("file"), tree).unwrap();
+        }
+    }
+    let program = Path::new("/bin/sh");
+    let writable = [root.join("checked/write")];
+    let opts = LaunchOptions::new(Profile::Build, &writable, program, &[])
+        .unwrap()
+        .readable(&[root.join("checked/read")])
+        .unwrap();
+    fs::rename(root.join("checked"), root.join("moved")).unwrap();
+    fs::rename(root.join("other"), root.join("checked")).unwrap();
+    let rules = Rules::new(&opts).unwrap();
+    let mut cmd = Command::new(program);
+    cmd.current_dir("/").arg("-ec").arg(
+        r#"cd "$1"
+        cat moved/read/file moved/write/file
+        echo ok > moved/write/new
+        if cat checked/read/file 2>/dev/null; then exit 11; fi
+        if (echo no > checked/write/new) 2>/dev/null; then exit 12; fi"#,
+    );
+    cmd.arg("sh").arg(&root);
+    rules.apply(&mut cmd, None).unwrap();
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"checkedchecked");
 }

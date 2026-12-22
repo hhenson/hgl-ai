@@ -13,3 +13,10 @@ run = "tests/contracts --format=json"
 parser = "cargo"
 needs = ["step:unit"]
 time = "10m"
+
+[[step]]
+name = "integration"
+run = "tests/integration --format=json"
+parser = "cargo"
+needs = ["step:contracts", "tool:nats-server"]
+time = "10m"

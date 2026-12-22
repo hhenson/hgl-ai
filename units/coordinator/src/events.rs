@@ -11,11 +11,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) enum Fact {
+    Rules,
+    Main,
+    Receipt(Task, Box<crate::proof::Seen>),
+    Seat(Worker),
     Ready(Task),
     Pull(crate::pull::Observation),
     Labelled(Task, Option<Complexity>),
     Closed(Task),
     Turn(Task),
+    WriterConflict(Task),
+    // Whether either copy is an architect signoff, and each copy's PR and head.
+    ReceiptConflict(Task, bool, Vec<(u64, String)>),
+    // The task timeline caught up with a parked row (wake.rs).
+    Wake(Task),
     Done(Worker, String),
     Other,
 }
@@ -23,9 +32,16 @@ pub(crate) enum Fact {
 impl Fact {
     pub(crate) fn task(&self) -> Option<&Task> {
         match self {
-            Self::Ready(t) | Self::Labelled(t, _) | Self::Closed(t) | Self::Turn(t) => Some(t),
-            Self::Done(w, _) => Some(&w.task),
-            Self::Other | Self::Pull(_) => None,
+            Self::Ready(t)
+            | Self::Labelled(t, _)
+            | Self::Closed(t)
+            | Self::Turn(t)
+            | Self::WriterConflict(t)
+            | Self::ReceiptConflict(t, _, _)
+            | Self::Wake(t) => Some(t),
+            Self::Receipt(t, _) => Some(t),
+            Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
+            Self::Rules | Self::Main | Self::Other | Self::Pull(_) => None,
         }
     }
 }
@@ -187,6 +203,73 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
     };
     let bridge = m.env.sender.strip_prefix("bridge.").is_some_and(is_host);
     match (m.env.kind.as_str(), m.env.v) {
+        ("evt.rules.changed", 1) => {
+            ensure!(
+                crate::schema::accepts("evt.rules.changed.v1", b)
+                    && m.env.sender == "rules"
+                    && b["revision"].as_u64().is_some_and(|r| r > 0),
+                "invalid rules event"
+            );
+            Ok(Fact::Rules)
+        }
+        ("evt.lander.status", 1) => {
+            let a = about()?;
+            ensure!(
+                crate::schema::accepts("evt.lander.status.v1", b)
+                    && m.env.sender == "lander"
+                    && a.repo.as_deref() == b["repo"].as_str()
+                    && a.repo.is_some()
+                    && a.pr == b["pr"].as_u64()
+                    && a.pr.is_some()
+                    && a.head.as_deref() == b["head"].as_str(),
+                "invalid lander status"
+            );
+            ensure!(
+                b["main"].is_null() || b["main"].as_str().is_some_and(commit),
+                "invalid main"
+            );
+            Ok(Fact::Main)
+        }
+        ("evt.roles.receipt" | "evt.roles.signoff", 2) => {
+            let schema = if m.env.kind == "evt.roles.receipt" {
+                "evt.roles.receipt.v2"
+            } else {
+                "evt.roles.signoff.v2"
+            };
+            ensure!(
+                bridge && crate::schema::accepts(schema, b),
+                "invalid bridge review event"
+            );
+            // A targeted bridge finding can set the cutoff even when
+            // its reviewer stamp cannot prove a checkout or a round.
+            let finding = m.env.kind == "evt.roles.receipt" && b["verdict"] == "findings";
+            if about()?.issue.is_none()
+                || b.get("batch").is_some()
+                || (!finding && (!b["reviewer"].is_object() || m.env.from_seat().is_none()))
+            {
+                return Ok(Fact::Other);
+            }
+            let t = task(about()?.issue)?;
+            let proof = crate::proof::Seen::read(m, &t)?;
+            Ok(Fact::Receipt(t, Box::new(proof)))
+        }
+        ("evt.bridge.seat", 1) => {
+            ensure!(
+                bridge
+                    && b["host"].as_str() == m.env.sender.strip_prefix("bridge.")
+                    && crate::schema::accepts("evt.bridge.seat.v1", b),
+                "invalid seat event"
+            );
+            if b["seat"]["kind"] != "worker" || b["role"] != "reviewer" {
+                return Ok(Fact::Other);
+            }
+            let w: Worker = serde_json::from_value(b["seat"].clone())?;
+            ensure!(
+                b.get("task").is_none_or(|t| *t == json!(w.task)),
+                "wrong seat task"
+            );
+            Ok(Fact::Seat(w))
+        }
         ("evt.forge.pr", 1) => Ok(Fact::Pull(crate::pull::Observation::read(m)?)),
         ("evt.roles.ready", 1) => {
             let a = about()?;
@@ -243,6 +326,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
         }
         ("evt.lander.landed", 1) => {
             let about = about()?;
+            ensure!(m.env.sender == "lander", "invalid landing sender");
             landed(b, about)?;
             match about.issue {
                 Some(issue) => Ok(Fact::Closed(task(Some(issue))?)),
@@ -328,6 +412,17 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             };
             Ok(Fact::Done(task(about.issue)?.worker(role), ask.into()))
         }
+        ("evt.coordinator.decision", 2) if m.env.sender == "coordinator" => {
+            ensure!(
+                crate::schema::accepts("evt.coordinator.decision.v2", b),
+                "invalid decision"
+            );
+            if b["rule"] == crate::wake::RULE && b["state"] == "not-acted" {
+                Ok(Fact::Wake(task(about()?.issue)?))
+            } else {
+                Ok(Fact::Other)
+            }
+        }
         _ => bail!("unsupported event"),
     }
 }
@@ -363,35 +458,20 @@ impl Step {
             ..About::default()
         }
     }
-    fn binding(&self) -> Value {
-        let mut binding = json!(self.choice.as_ref().unwrap().binding);
-        binding["worker"] = self.worker.parts();
-        binding
-    }
-    pub fn bind(&self) -> Draft {
-        let mut body = self.binding();
-        body["step"] = json!(self.id());
-        Draft::new("req.bridge.bind", body)
-            .id(new_id())
-            .about(About {
-                step: Some(self.id()),
-                ..self.about()
-            })
-    }
-    pub fn void(&self) -> Draft {
-        let mut request = self.bind();
-        let body = request.body.as_object_mut().expect("binding object");
-        body.remove("account");
-        body.remove("model");
-        body.insert("void".into(), json!(true));
-        request
+    pub fn request(&self) -> Bind<'_> {
+        Bind {
+            id: self.id(),
+            trigger: self.trigger,
+            worker: &self.worker,
+            binding: &self.choice.as_ref().unwrap().binding,
+        }
     }
     pub fn decision_event(&self) -> Draft {
         let mut event = json!({"trigger":self.trigger,"rule":"queue-assign","state":"applied","to":null,"candidates":[]});
         match &self.choice {
             Ok(pick) => {
                 event["action"] = json!("assign");
-                event["binding"] = self.binding();
+                event["binding"] = self.request().parts();
                 event["reason"] = json!(pick.reason);
             }
             Err(why) => {
@@ -414,5 +494,45 @@ impl Step {
         Draft::new("note.assign", json!({"text":text,"class":self.class}))
             .id(format!("assign-{}", self.trigger))
             .about(about)
+    }
+}
+
+pub(crate) struct Bind<'a> {
+    pub id: String,
+    pub trigger: u64,
+    pub worker: &'a Worker,
+    pub binding: &'a crate::Binding,
+}
+
+impl Bind<'_> {
+    pub fn parts(&self) -> Value {
+        let mut body = json!(self.binding);
+        body["worker"] = self.worker.parts();
+        body
+    }
+    pub fn bind(&self) -> Draft {
+        let mut body = self.parts();
+        body["step"] = json!(self.id);
+        let request = Draft::new("req.bridge.bind", body)
+            .id(new_id())
+            .about(About {
+                step: Some(self.id.clone()),
+                repo: Some(self.worker.task.repo.clone()),
+                issue: Some(self.worker.task.issue),
+                ..Default::default()
+            });
+        if self.worker.role == "impl" {
+            request
+        } else {
+            request.host(&self.binding.host)
+        }
+    }
+    pub fn void(&self) -> Draft {
+        let mut request = self.bind();
+        let body = request.body.as_object_mut().expect("binding object");
+        body.remove("account");
+        body.remove("model");
+        body.insert("void".into(), json!(true));
+        request
     }
 }

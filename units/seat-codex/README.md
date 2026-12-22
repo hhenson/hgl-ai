@@ -21,6 +21,15 @@ Only a successful challenge with a new valid file replaces the account's
 is the binding directory returned by `where`, under that login's `sessions/`.
 Its `auth.json` links to the selected login's regular file. Confined runs
 need cap's checked read of that file (#2724). No wider grant or fallback.
+
+cap alone confines a run, on Linux and macOS. The adaptor passes
+`--dangerously-bypass-approvals-and-sandbox`, fresh and resumed, because Codex's own
+sandbox cannot start inside cap's: bubblewrap fails under Landlock and Seatbelt
+profiles cannot nest. Every command would then fail while the turn still ends well
+(#3018). Name what a run may write with cap's `--writable`. The adaptor accepts its own
+`--writable`, as the contract has it, but it grants nothing. **Without cap,
+`seat-codex run` is unconfined**, as `seat-claude run` is.
+
 Each binding keeps its own dated rollouts, session tag and captures.
 Usage takes the newest applicable rate limits across this login's rollouts.
 
@@ -30,8 +39,8 @@ Copied from `3ad794f3b9aeb4e8bd601d1fae9444c0cd456b8e` with the Codex tests and 
 
 - `crates/seats/src/adapter.rs` and `adapter/capture.rs` supply the command,
   event parser and capture. The run contract adds token lines and refusal status.
-- `crates/config/src/{lib,login}.rs` supply model arguments, the named permission
-  profile, login variable, excluded keys and remote sign-in command.
+- `crates/config/src/{lib,login}.rs` supply model arguments, login variable,
+  excluded keys and remote sign-in command.
 - `crates/usage/src/{lib,auth,parse,tests}.rs` supply credential checks, rollout
   selection, limits and tests. The contract adds the login name.
 - `units/seat-claude` supplies the command frame and test layout. The kit's
@@ -44,10 +53,11 @@ is advertised pending real CLI proof (#2450).
 
 ### v2 test coverage
 
-- `codex_arguments` covers fresh and resumed commands. v3 deliberately
-  drops the v2 outer-policy bypass branch because cap owns confinement.
-  Both paths always select the named profile. `codex_profile_live` needs
-  the real CLI and remains with #2450.
+- `codex_arguments` covers fresh and resumed commands. v3 keeps only v2's branch
+  for an outer sandbox, because cap owns confinement. The named permission
+  profile and its tests (`codex_profile_quotes_paths`, `codex_profile_live`) are
+  v2's alone. The stand-in refuses a run without the bypass. It cannot show that
+  a command runs under cap: that needs the real CLI (#2636).
 - `a_codex_api_key_alone_is_a_native_login` and
   `native_codex_seat_keeps_a_key_only_login` cover native environment
   fallback, which v3 lacks. The saved-file test covers a key in the
