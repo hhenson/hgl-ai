@@ -474,36 +474,55 @@ mod tests {
 
     #[test]
     fn exclusion_branches_of_a_new_one_of_need_no_example() {
-        let base = contract(&schema(""));
-        let head = |exclusions: Value, example: &str| {
+        use hgl_ai_kit::testing::schema::Schemas;
+        let optional = r#","m":{"type":"string"}"#;
+        let base = contract(&schema(optional));
+        let head = |example: &str| {
             let mut new: Value =
-                serde_json::from_str(&schema(r#","b":{"type":"string"}"#)).unwrap();
-            let mut branches = vec![json!({})];
-            branches.extend(exclusions.as_array().unwrap().iter().cloned());
-            new["oneOf"] = Value::Array(branches);
+                serde_json::from_str(&schema(&format!(r#"{optional},"b":{{"type":"string"}}"#)))
+                    .unwrap();
+            // Each exclusion needs the old optional field too, so that an example
+            // without it matches only the unconditional branch.
+            new["oneOf"] = json!([
+                {},
+                // (a) mentions the old optional `n`: b with n >= 10 is refused.
+                {"required": ["b", "n"], "properties": {"n": {"minimum": 10}}},
+                // (b) forbids the combination of b and m.
+                {"required": ["b", "m"], "properties": {"m": {}}},
+            ]);
             let mut files = with(base.clone(), &format!("{ID}.schema.json"), &new.to_string());
             files.push((format!("{ID}.examples/ok/two.json"), example.into()));
-            files
+            (new, files)
         };
-        // (a) An exclusion branch that mentions an old optional property, and
-        // (b) one that forbids a value of an old property: neither needs an example
-        // that carries it, and (b) could not have one.
-        let exclusions = json!([
-            {"required": ["b"], "properties": {"n": {"minimum": 10}}},
-            {"required": ["b"], "properties": {"id": {"const": "forbidden"}}},
-        ]);
-        assert!(
-            rules(
-                head(exclusions.clone(), r#"{"id":"a","b":"y"}"#),
-                Some(base.clone())
-            )
-            .is_empty()
-        );
+        let ok = r#"{"id":"a","b":"y"}"#;
+        let (new, files) = head(ok);
+        // The example is valid under the kit, and the exclusions do exclude.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("contracts/demo/s.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, new.to_string()).unwrap();
+        let mut kit = Schemas::new(&[dir.path().join("contracts")]);
+        let valid = |kit: &mut Schemas, text: &str| {
+            kit.validate(&file, &serde_json::from_str(text).unwrap())
+                .is_empty()
+        };
+        assert!(valid(&mut kit, ok));
+        assert!(!valid(&mut kit, r#"{"id":"a","b":"y","n":10}"#));
+        assert!(!valid(&mut kit, r#"{"id":"a","b":"y","m":"z"}"#));
+        // Neither exclusion needs an example that carries what it mentions.
+        assert!(rules(files, Some(base.clone())).is_empty());
+        // Were an exclusion's path required, this valid example would lack it.
+        let example: Value = serde_json::from_str(ok).unwrap();
+        assert!(!crate::schema::carries_at(
+            &example,
+            "oneOf[1].properties.n"
+        ));
+        assert!(!crate::schema::carries_at(
+            &example,
+            "oneOf[2].properties.m"
+        ));
         // The new top-level property still needs an example that carries it.
-        assert_eq!(
-            rules(head(exclusions, r#"{"id":"a"}"#), Some(base)),
-            ["no-example"]
-        );
+        assert_eq!(rules(head(r#"{"id":"a"}"#).1, Some(base)), ["no-example"]);
     }
 
     #[test]

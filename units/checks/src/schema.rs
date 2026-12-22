@@ -707,8 +707,8 @@ mod tests {
         let mut new = props(json!({"a": {}, "opt": {}, "b": {}}));
         new["oneOf"] = json!([
             {},
-            {"required": ["b"], "properties": {"opt": {"minimum": 1}}},
-            {"required": ["b"], "properties": {"a": {"enum": []}}},
+            {"required": ["b", "opt"], "properties": {"opt": {"minimum": 1}}},
+            {"required": ["b", "a"], "properties": {"a": {}}},
         ]);
         let found = compare(&old, &new);
         assert!(found.refused.is_empty(), "{found:?}");
