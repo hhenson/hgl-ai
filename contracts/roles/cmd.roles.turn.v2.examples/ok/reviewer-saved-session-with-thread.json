@@ -29,27 +29,38 @@
     "target": {
       "kind": "tree",
       "repo": "demo",
-      "issue": 7
+      "issue": 7,
+      "head": "c5fd961c9f737a955a308050062e7a2c34ee67c3"
     },
     "notes": [
       {
-        "seq": 116410,
+        "seq": 116702,
         "delivery": 1,
         "note": {
           "env": {
-            "id": "note-1410-7c1e",
-            "kind": "note.said",
-            "v": 1,
-            "time": "20261219T120900Z",
-            "sender": "owner",
+            "id": "note-0702-7c1e",
+            "kind": "note.review",
+            "v": 2,
+            "time": "20261220T095900Z",
+            "sender": "coordinator",
             "about": {
               "repo": "demo",
-              "issue": 7
+              "issue": 7,
+              "pr": 40,
+              "head": "c5fd961c9f737a955a308050062e7a2c34ee67c3"
             },
-            "to": "seat-a"
+            "to_parts": {
+              "kind": "worker",
+              "role": "review",
+              "repo": "demo",
+              "issue": 7
+            }
           },
           "body": {
-            "text": "Keep the old flag working.\n"
+            "text": "[coord] Review demo#40.\n",
+            "review": {
+              "round": 1
+            }
           }
         }
       }
@@ -109,7 +120,32 @@
   },
   "result": {
     "outcome": "clean",
-    "messages": [],
+    "messages": [
+      {
+        "kind": "evt.roles.receipt",
+        "body": {
+          "repo": "demo",
+          "pr": 40,
+          "head": "c5fd961c9f737a955a308050062e7a2c34ee67c3",
+          "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+          "reviewer": {
+            "kind": "worker",
+            "role": "review",
+            "repo": "demo",
+            "issue": 7
+          },
+          "family": "gpt",
+          "model": "gpt-5",
+          "verdict": "clean",
+          "evidence": "Checked drain."
+        },
+        "about": {
+          "repo": "demo",
+          "pr": 40,
+          "head": "c5fd961c9f737a955a308050062e7a2c34ee67c3"
+        }
+      }
+    ],
     "handoff": {
       "model": {
         "turn": "20261220T100000Z-host-a-review-demo-7-1-2",

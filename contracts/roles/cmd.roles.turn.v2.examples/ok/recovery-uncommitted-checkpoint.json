@@ -33,11 +33,11 @@
     },
     "notes": [
       {
-        "seq": 117020,
+        "seq": 117032,
         "delivery": 1,
         "note": {
           "env": {
-            "id": "note-1920-7c1e",
+            "id": "note-3201-7c1e",
             "kind": "note.said",
             "v": 1,
             "time": "20261219T132900Z",
@@ -68,10 +68,8 @@
       "record": {
         "role": {
           "turn": "20261221T083000Z-host-a-impl-demo-32-7-1",
-          "head": "1b9645e71bb4d1ce9c48520b78a3d94f3f9a6a62",
-          "commits": [
-            "1b9645e71bb4d1ce9c48520b78a3d94f3f9a6a62"
-          ],
+          "head": "ff5b21548e0b94d5225049c9b4e42036f0bf6f9d",
+          "commits": [],
           "asked": [],
           "owed": true
         }
