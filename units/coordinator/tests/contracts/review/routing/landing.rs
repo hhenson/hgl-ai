@@ -346,8 +346,8 @@ async fn a_restart_between_any_two_writes_finishes_one_step() {
             assert!(answering.findings().is_empty());
         }
     }
-    // Before and after the step, its decision, the request and its answer.
-    assert!(cuts >= 6, "{cuts}");
+    // The step, its decision, the request and its answer.
+    assert!(cuts >= 5, "{cuts}");
 }
 
 /// Leave the first ask without an answer.
@@ -533,41 +533,139 @@ async fn an_ask_known_before_the_first_read_of_its_head_can_still_fail() {
 
 #[tokio::test]
 async fn a_renewal_with_a_lost_reply_asks_for_one_request() {
-    for replaced in [true, false] {
-        let (p, _, ctx, a) = queued(carries).await;
-        let first = asked(&p)[0].clone();
-        drop(a);
-        if replaced {
-            let ended = refusal(42, "build_not_run", "BLOCKED", false);
-            give(&ctx, &re(&p, ended)).await;
-            queue(&p, None).await;
-        }
-        let (d, again) = (lands(), stall(46));
-        let (outcome, ()) = tokio::join!(d.handle(&ctx, &again), async {
-            p.hub.until(|_| asked(&p).len() == 2).await;
-            p.clock.set(asked(&p)[1].env.until.unwrap());
-        });
-        assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
-        let second = asked(&p)[1].clone();
-        assert_ne!(second.env.id, first.env.id);
-        // The lander keeps the entry's first request, or lists the new one.
-        queue(&p, Some(if replaced { &second } else { &first })).await;
-        p.connect("lander")
-            .answer(&second, Reply::done().body(&second.env.id))
-            .await
-            .unwrap();
-        give(&ctx, &again).await;
-        give(&ctx, &changed(47)).await;
-        assert!(asked(&p)[1..].iter().all(|r| r.env.id == second.env.id));
-        assert_eq!(decisions(&p, "land").len(), 2);
-        // Either name ends the renewed ask.
-        let by = if replaced { &second } else { &first };
-        give(&ctx, &names(dropped(48), &by.env.id)).await;
-        assert_eq!(
-            standing(&ctx).await["routing"]["land"]["state"],
-            json!("Dropped")
-        );
+    let (p, _, ctx, a) = queued(carries).await;
+    let first = asked(&p)[0].clone();
+    drop(a);
+    give(
+        &ctx,
+        &re(&p, refusal(42, "build_not_run", "BLOCKED", false)),
+    )
+    .await;
+    // The ended ask has yet to leave the queue: do not stand in it again.
+    let again = stall(46);
+    let early = lands().handle(&ctx, &again).await;
+    assert!(matches!(early, Handled::Stuck(_)), "{early:?}");
+    assert_eq!(asked(&p).len(), 1);
+    queue(&p, None).await;
+    let d = lands();
+    let (outcome, ()) = tokio::join!(d.handle(&ctx, &again), async {
+        p.hub.until(|_| asked(&p).len() == 2).await;
+        p.clock.set(asked(&p)[1].env.until.unwrap());
+    });
+    assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+    let second = asked(&p)[1].clone();
+    assert_ne!(second.env.id, first.env.id);
+    queue(&p, Some(&second)).await;
+    p.connect("lander")
+        .answer(&second, Reply::done().body(&second.env.id))
+        .await
+        .unwrap();
+    give(&ctx, &again).await;
+    give(&ctx, &changed(47)).await;
+    assert!(asked(&p)[1..].iter().all(|r| r.env.id == second.env.id));
+    assert_eq!(decisions(&p, "land").len(), 2);
+    give(&ctx, &names(dropped(48), &second.env.id)).await;
+    assert_eq!(
+        standing(&ctx).await["routing"]["land"]["state"],
+        json!("Dropped")
+    );
+}
+
+#[tokio::test]
+async fn a_drop_while_a_gate_waits_to_run_is_never_undone() {
+    let (p, _, ctx, _a) = queued(carries).await;
+    // The watcher reports the gate before the lander has ended the ask.
+    give(&ctx, &stall(42)).await;
+    give(&ctx, &changed(43)).await;
+    assert_eq!(asked(&p).len(), 1);
+    // The drop leaves the queue first. Its event comes later.
+    queue(&p, None).await;
+    give(&ctx, &changed(44)).await;
+    give(&ctx, &stall(45)).await;
+    give(&ctx, &re(&p, dropped(46))).await;
+    give(&ctx, &changed(47)).await;
+    assert_eq!((asked(&p).len(), decisions(&p, "land").len()), (1, 1));
+    let land = standing(&ctx).await["routing"]["land"].clone();
+    assert_eq!(land["state"], "Dropped");
+}
+
+#[tokio::test]
+async fn a_late_refusal_by_the_lander_itself_goes_to_the_controller() {
+    let (mut p, unit, ctx, m) = unanswered().await;
+    let first = asked(&p)[0].clone();
+    // It can follow an ask that the lander took, so no new id is asked.
+    p.connect("lander")
+        .answer(
+            &first,
+            Reply::refused("settle the push first").body(&first.env.id),
+        )
+        .await
+        .unwrap();
+    give(&ctx, &m).await;
+    give(&ctx, &m).await;
+    let said = decisions(&p, "escalate");
+    assert_eq!(said.len(), 1);
+    let why = said[0].body["reason"].as_str().unwrap();
+    assert!(why.contains("settle the push first"), "{why}");
+    assert!(asked(&p).iter().all(|r| r.env.id == first.env.id));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_entry_that_replaced_ours_is_not_ended_by_the_old_ones_refusal() {
+    let (p, _, ctx, _a) = queued(carries).await;
+    let first = asked(&p)[0].clone();
+    // A console asks again before the first one's refusal is out.
+    let mut theirs = first.clone();
+    theirs.env.id = "console-ask".into();
+    queue(&p, Some(&theirs)).await;
+    give(&ctx, &changed(42)).await;
+    for late in [
+        refusal(43, "unresolved", "BLOCKED", false),
+        stands(44, LATER, "missing"),
+        dropped(45),
+    ] {
+        give(&ctx, &names(late, &first.env.id)).await;
     }
+    let land = standing(&ctx).await["routing"]["land"].clone();
+    assert_eq!(
+        (&land["state"], &land["denied_at"]),
+        (&json!("Queued"), &json!(0))
+    );
+    assert!(decisions(&p, "escalate").is_empty());
+    give(&ctx, &names(stands(46, LATER, "missing"), "console-ask")).await;
+    assert_eq!(standing(&ctx).await["routing"]["land"]["denied_at"], 46);
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+}
+
+#[tokio::test]
+async fn a_status_older_than_the_entrys_adoption_counts_at_once() {
+    let (mut p, unit, ctx, m) = setup_route(14, true, true).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        for model in [SOL, CARBON, ASTRA] {
+            r["models"][model]["family"] = json!("other");
+        }
+    })
+    .await;
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    // A console asked. The lander says that the reviewer's family wrote it.
+    let mut theirs = m.clone();
+    theirs.env.id = "console-ask".into();
+    theirs.env.about = status(42, MAIN).env.about;
+    theirs.env.about.as_mut().unwrap().issue = Some(12);
+    queue(&p, Some(&theirs)).await;
+    let mut no = names(stands(42, MAIN, "missing"), "console-ask");
+    no.body["review"] = json!({"wrote":["independent"]});
+    give(&ctx, &no).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (0, 1));
+    // The signoff lets the step stand in that entry, and nothing follows it.
+    give(&ctx, &arch(43, HEAD)).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (0, 2));
+    let next = decisions(&p, "review").pop().unwrap();
+    assert_ne!(next.body["binding"]["model"], NEON, "{}", next.body);
+    keeps_contracts(&mut p, &unit);
 }
 
 #[tokio::test]
@@ -639,6 +737,15 @@ async fn the_landers_account_of_who_wrote_the_change_picks_the_next_reviewer() {
 
 #[tokio::test]
 async fn a_broken_chain_of_turns_goes_to_the_controller_not_to_a_reviewer() {
+    // The receipt is of an earlier `main`, which the policy does not take.
+    let (p, _, ctx, _a) = queued(|_| ()).await;
+    let mut no = re(&p, stands(42, LATER, "missing"));
+    no.body["review"] = json!({"breaks_at":NEXT});
+    give(&ctx, &no).await;
+    let said = decisions(&p, "escalate");
+    assert_eq!((asks(&p).len(), said.len()), (1, 1));
+    assert!(said[0].body["reason"].as_str().unwrap().contains(NEXT));
+
     let (mut p, unit, ctx, _a) = queued(carries).await;
     let mut no = re(&p, stands(42, MAIN, "missing"));
     no.body["review"] = json!({"breaks_at":NEXT});
@@ -731,27 +838,26 @@ async fn a_finding_nobody_asked_for_holds_the_ask_and_is_told() {
 
 #[tokio::test]
 async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
-    // The rules were judged before the queue is read and the attempt saved.
+    // The rules were judged before the queue is read and the step saved.
     let queue_read = |name: &str, _: &Value| name == "doc.lander.queue.demo";
-    let attempt_saved = |_: &str, v: &Value| {
-        let land = &v["row"]["routing"]["land"];
-        land["state"] == "Asking" && land["until"].as_i64().is_some_and(|at| at > 0)
-    };
+    let step_saved = |_: &str, v: &Value| v["row"]["routing"]["land"]["state"] == "Asking";
     for (point, call) in [
         ("read", queue_read as fn(&str, &Value) -> bool),
-        ("save", attempt_saved),
+        ("save", step_saved),
     ] {
         for decided in [false, true] {
-            let (p, unit, ctx, m) = issue_12().await;
-            let answering = p.answer_requests(&unit).await;
-            if decided {
-                // The decision is out, and its request not yet.
-                p.hub.cut("doc.coordinator.pool", 2);
-                let cut = lands().handle(&ctx, &m).await;
-                assert!(matches!(cut, Handled::Stuck(_)));
-                assert_eq!(decisions(&p, "land").len(), 1);
-                assert!(asked(&p).is_empty());
+            if decided && point == "save" {
+                // A saved step is not saved again before its request.
+                continue;
             }
+            // The decision is out, and its request has had no answer yet.
+            let (p, unit, ctx, m) = if decided {
+                unanswered().await
+            } else {
+                issue_12().await
+            };
+            let answering = p.answer_requests(&unit).await;
+            assert_eq!(decisions(&p, "land").len(), usize::from(decided));
             let before = asked(&p).len();
             let rules = p.connect("rules");
             let raced = during(
@@ -888,9 +994,9 @@ async fn an_earlier_finding_never_carries_and_never_holds_a_reviewed_head() {
 async fn a_gate_not_run_is_asked_again_only_on_the_watchers_report() {
     for refused in [true, false] {
         let (mut p, unit, ctx, _a) = queued(carries).await;
+        let no = re(&p, refusal(42, "build_not_run", "BLOCKED", false));
         if refused {
-            let no = refusal(42, "build_not_run", "BLOCKED", false);
-            give(&ctx, &re(&p, no)).await;
+            give(&ctx, &no).await;
             queue(&p, None).await;
         }
         give(&ctx, &status(43, LATER)).await;
@@ -904,6 +1010,12 @@ async fn a_gate_not_run_is_asked_again_only_on_the_watchers_report() {
         assert_eq!(asked(&p).len(), 1);
         give(&ctx, &stall(46)).await;
         give(&ctx, &stall(46)).await;
+        if !refused {
+            // The lander has yet to end the ask.
+            assert_eq!(asked(&p).len(), 1);
+            queue(&p, None).await;
+            give(&ctx, &no).await;
+        }
         assert_eq!(asked(&p).len(), 2);
         let steps = decisions(&p, "land");
         assert_eq!(steps[1].body["supersedes"], json!(steps[0].env.id));
@@ -980,9 +1092,11 @@ async fn a_refusal_no_step_can_renew_goes_to_the_controller_once() {
         let why = escalations[0].body["reason"].as_str().unwrap();
         assert!(why.contains(failure) && why.contains(kind), "{why}");
         assert_eq!(all(&p, "note.escalate").len(), 1);
-        // The author's new Ready at this head asks again.
+        // The author's new Ready at this head asks again, but ends no wait.
         give(&ctx, &ready(44, HEAD, Some(40))).await;
-        assert_eq!(asked(&p).len(), 2, "{failure}");
+        let again = usize::from(failure != "stacked");
+        assert_eq!(asked(&p).len(), 1 + again, "{failure}");
+        assert_eq!(decisions(&p, "escalate").len(), 1);
         keeps_contracts(&mut p, &unit);
     }
 }
