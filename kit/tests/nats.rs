@@ -571,6 +571,71 @@ async fn the_sample_unit_runs_under_its_own_identity() {
     running.stop().await.unwrap();
 }
 
+/// Fails its own check, or not: which of two processes it is.
+struct Checked(bool);
+
+#[async_trait::async_trait]
+impl hgl_ai_kit::Unit for Checked {
+    async fn checks(&self, _: &hgl_ai_kit::Ctx) -> Vec<hgl_ai_kit::Check> {
+        match self.0 {
+            true => vec![hgl_ai_kit::Check::ok("own", "fine")],
+            false => vec![hgl_ai_kit::Check::fail("own", "broken", "roll back")],
+        }
+    }
+}
+
+/// While an old and a new process of one unit run, either can take a health request.
+/// The answer names the one that gave it, by the `id` of its `up`.
+#[tokio::test]
+async fn health_names_which_of_two_live_processes_answered() {
+    let hub = LaidOut::start(&layout(&[unit("sample", "")]), &["sample", "operator"]).await;
+    let clock = ScriptedClock::at_epoch();
+    let as_ = async |id: &str| -> Arc<dyn Hub> {
+        let c: Arc<dyn Clock> = Arc::new(clock.clone());
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
+        hub
+    };
+    let operator = as_("operator").await;
+    let mut ups = operator
+        .consume("ups", &["evt.sample.up".into()])
+        .await
+        .unwrap();
+    let mut running = vec![];
+    let mut ids = vec![];
+    for good in [true, false] {
+        running.push(
+            hgl_ai_kit::Service::new("sample", "0.1.0", as_("sample").await)
+                .boot(clock.now(), None)
+                .start(Checked(good))
+                .await
+                .unwrap(),
+        );
+        let up = ups.next().await.unwrap().unwrap();
+        ids.push(up.message.as_ref().unwrap().body["id"].clone());
+        up.ack().await.unwrap();
+    }
+    assert_ne!(ids[0], ids[1]);
+    let ask = async || {
+        let until = clock.now() + chrono::Duration::seconds(30);
+        let answer = operator
+            .request(Draft::new("req.sample.health", json!({})), until)
+            .await
+            .unwrap();
+        let Answer::Reply(reply) = answer else {
+            panic!("no reply")
+        };
+        Reply::of(&reply.body).unwrap().1.value.unwrap()
+    };
+    for _ in 0..6 {
+        let health = ask().await;
+        let good = health["checks"][1]["level"] == "ok";
+        assert_eq!(health["id"], ids[usize::from(!good)]);
+    }
+    running.remove(0).stop().await.unwrap();
+    assert_eq!(ask().await["id"], ids[1]);
+    running.remove(0).stop().await.unwrap();
+}
+
 /// A reader goes on when the hub drops its consumer, as it drops an idle reader's or
 /// loses one on a restart: a watch gives the revision written after it, and a durable,
 /// made again, gives what its new consumer has not acknowledged.

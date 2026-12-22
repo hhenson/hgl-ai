@@ -142,6 +142,11 @@ async fn reads_its_settings_answers_health_and_publishes_up() {
         (&health["unit"], &health["version"]),
         (&json!("sample"), &up["running_version"])
     );
+    assert!(up["id"].is_string());
+    assert_eq!(
+        (&health["id"], health.get("running_commit")),
+        (&up["id"], up.get("running_commit"))
+    );
     assert_eq!(
         health["checks"][1],
         json!({ "name": "greeting", "level": "ok", "detail": "set" })

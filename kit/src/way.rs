@@ -478,7 +478,7 @@ pub fn any_fail(checks: &[Check]) -> bool {
     checks.iter().any(|c| c.level == Level::Fail)
 }
 
-/// `health.v1`.
+/// `health.v1` of a process that has no `up`: a command's.
 pub fn health(unit: &str, version: &str, checks: &[Check]) -> Value {
     json!({ "unit": unit, "version": version, "checks": checks })
 }
@@ -496,6 +496,19 @@ pub struct Up {
     pub started_at: String,
     pub id: String,
     pub pid: u32,
+}
+
+impl Up {
+    /// `health.v1` of this process. It carries the `id` and `running_commit` given here,
+    /// so that a reader can tell which of two running processes answered.
+    pub fn health(&self, unit: &str, checks: &[Check]) -> Value {
+        let mut value = health(unit, &self.running_version, checks);
+        value["id"] = json!(self.id);
+        if let Some(commit) = &self.running_commit {
+            value["running_commit"] = json!(commit);
+        }
+        value
+    }
 }
 
 /// The boot of this host, as v2's `boot_probe` (`crates/build/src/exec/ssh.rs`) reads
@@ -674,6 +687,29 @@ mod tests {
     }
 
     /// v2's `doctor::tests::lines`.
+    #[test]
+    fn health_names_the_process_that_answers() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let mut up = Up {
+            running_version: "3.0.0".into(),
+            boot: "20261218T080012Z".into(),
+            host: None,
+            running_commit: Some(commit.into()),
+            started_at: "20261218T080100Z".into(),
+            id: "sample-1".into(),
+            pid: 1,
+        };
+        let checks = [Check::ok("messages", "none stuck")];
+        let value = up.health("sample", &checks);
+        assert_eq!(value["id"], "sample-1");
+        assert_eq!(value["running_commit"], commit);
+        assert_eq!(value["version"], "3.0.0");
+        assert_eq!(value["checks"].as_array().unwrap().len(), 1);
+        // An unstamped build has none, as in its `up`.
+        up.running_commit = None;
+        assert!(up.health("sample", &[]).get("running_commit").is_none());
+    }
+
     #[test]
     fn lines() {
         assert_eq!(
