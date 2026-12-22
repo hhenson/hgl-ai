@@ -2289,6 +2289,12 @@
                     "description": "An account, by its row in `accounts`."
                   },
                   "description": "The accounts that offer the model at this position, each a row of `accounts`. They rank equally regardless of their written order."
+                },
+                "effort": {
+                  "type": "string",
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                  "maxLength": 128,
+                  "description": "Added (hgl-ai#2948): the one effort at which a worker bound from this offer runs the model, such as `high`. It is a value of its own and never part of the model's name. Absent: the offer states none, as in an old row, and the runtime's default applies. A review stage whose policy selects by effort is met only by an offer that states a value in its set; the set itself never says what a worker will run. Offers of one model at two efforts are two offers. The bounds are the policy selectors' own; v2 has no offer (its effort is Binding.effort, crates/config/src/lib.rs, which Resolved carries to the run)."
                 }
               },
               "required": [

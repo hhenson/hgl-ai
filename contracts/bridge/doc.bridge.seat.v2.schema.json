@@ -205,6 +205,12 @@
             "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
             "description": "The model. None for the pin updater's worker."
           },
+          "effort": {
+            "type": "string",
+            "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+            "maxLength": 128,
+            "description": "Added (hgl-ai#2948): the effort at which this binding runs its model, from req.bridge.bind `effort`, written with the binding and never changed. Absent where the bind stated none, as on every older binding, and for the pin updater's worker. A handover does not carry it: the next binding has the effort of its own bind, or none. A turn runs at the effort of the binding that it names (turn `binding`), so a rebind never changes what an earlier turn ran; that turn's evt.bridge.turn `effort` is the record. Reader checks across messages: evt.bridge.seat `effort` of the `bound` event and cmd.roles.turn `binding.effort` equal this value for the same worker, number, host, account and model, or are absent with it. A coordinator sends the note of a review stage that selects by effort only after the acknowledged binding agrees with the offer it chose. evt.roles.receipt `receipt_effort` is the effort of the turn that wrote the receipt, stamped by the bridge that ran it, and never one read later from the worker, the offer or the rules. An effort that is missing or in conflict anywhere on this path does not satisfy a selector; a stage with no effort selector works without one."
+          },
           "session": {
             "type": "string",
             "minLength": 1,

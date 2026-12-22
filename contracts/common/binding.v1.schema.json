@@ -22,6 +22,12 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
       "description": "The model. None for the pin updater's worker."
+    },
+    "effort": {
+      "type": "string",
+      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+      "maxLength": 128,
+      "description": "Added (hgl-ai#2948): the effort at which this binding runs its model, from the offer it was bound by (req.bridge.bind `effort`). Absent: none was stated, and nothing may be inferred for it. None for the pin updater's worker. A later binding has its own and never changes this one's."
     }
   },
   "required": [
@@ -44,6 +50,10 @@
           "description": "Absent: no value passes an empty enum."
         },
         "model": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "effort": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
         }

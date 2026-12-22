@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "req-0482-7c1e",
+    "kind": "req.bridge.bind",
+    "v": 1,
+    "time": "20261219T113400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "step": "route-121300"
+    }
+  },
+  "body": {
+    "worker": {
+      "kind": "worker",
+      "role": "review-final",
+      "repo": "demo",
+      "issue": 12
+    },
+    "number": 2,
+    "host": "host-b",
+    "step": "route-121300",
+    "void": true,
+    "effort": "xhigh"
+  }
+}
