@@ -20,6 +20,7 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "lander" / "doc.lander.queue.v1",
         "watcher" / "evt.watcher.stall.v1",
         "common" / "override-record.v1",
+        "lander" / "evt.lander.landed.v1",
         "roles" / "evt.roles.receipt.v2",
         "roles" / "evt.roles.signoff.v2",
         "bridge" / "seat-ref.v1",

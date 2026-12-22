@@ -1686,6 +1686,8 @@ async fn replay_after_a_task_switch_cannot_reserve_an_ended_ask() {
     }
 }
 
+#[path = "contracts/landing.rs"]
+mod landing;
 #[path = "contracts/review.rs"]
 mod review;
 
