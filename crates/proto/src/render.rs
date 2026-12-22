@@ -463,8 +463,8 @@ mod tests {
             serde_json::json!({"step": "fmt", "reason": "paused",
                 "request_bytes": G / 8, "pool_bytes": 159 * G})
         );
-        s.admission.as_mut().unwrap().figures = Some("step_poll_ms=500 (changed T)".into());
-        assert!(super::render(&s).contains("  figures: step_poll_ms=500 (changed T)\n"));
+        s.admission.as_mut().unwrap().figures = Some("step_small_mib=0 (changed T)".into());
+        assert!(super::render(&s).contains("  figures: step_small_mib=0 (changed T)\n"));
         s.status = BuildStatus::Pass;
         assert!(!super::render(&s).contains("waiting:"));
     }

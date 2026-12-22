@@ -788,7 +788,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     that succeeded, which also counts toward that most. Admission
     reads local and peer RSS before and after `MemAvailable`.
     Smaller requests may pass a blocked step until it has waited
-    `step_backfill_seconds` (default 120). If a sibling takes its Cargo
+    `step_backfill_seconds` (default 120). After that only a step asking
+    `step_small_mib` (default 1024) or less may, while the request does not fit
+    and the steps that passed one this way hold at most `step_small_total_mib`
+    (default 4096) together, both builders' counted (hgl-ai#3150). The waiting
+    steps of both builders form one line by the time they joined, each sized for
+    the memory and cores free at that check. An earlier step that could start
+    goes first: any step of the same builder, and the other builder's once past
+    its bound. A step never passes a protected request ahead of one that could
+    start, in either builder and within its bound too. If a sibling takes its Cargo
     group or the build's last worker slot, the step leaves the pool queue.
     It rejoins at the tail when eligible again, retaining time already
     spent waiting toward the backfill bound. Other ready steps keep
@@ -844,6 +852,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     then the supplemental file, then the head pair. Readers wait on a partial
     head. Older builders read only the pair and write it without the marker,
     so a reused path cannot claim a previous writer's supplemental file.
+    `.asks.pool.<pid>.<n>` lists every waiting step with its times and what
+    sizes it (hgl-ai#3150). The writer removes it first and writes it last. When
+    it is missing, partial or of another head, as with an older builder, the size
+    is unknown and a request past its bound pauses the other builder's grants.
     While outgoing steps drain, the ledger wake retries failed queue updates.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
@@ -1498,6 +1510,8 @@ number or `"off"`, which is 0 (hgl-ai#3066). All need `step_memory_gib`.
 | `step_peak_margin_percent` | 10 | from 0 | Headroom over a step's highest recent peak | none |
 | `step_peak_runs` | 10 | 0-50 | Newest passing runs whose peaks count | peaks unused: a step asks for its jobs' memory, or its cap without a job estimate |
 | `step_backfill_seconds` | 120 | from 0 | Wait before a request blocks later steps | it never blocks one that fits |
+| `step_small_mib` | 1024 | 0-1048576 | Largest request that may still pass it | none may |
+| `step_small_total_mib` | 4096 | 0-1048576 | What the steps that passed hold together | none may |
 | `step_growth_percent` | 25 | 0-100 | Share of the summed expected growth held back | only the next row counts |
 | `step_growth_largest_percent` | 100 | 0-100 | Least held back, as a share of the largest growth of one step | only the row above counts |
 | `step_min_jobs` | 2 | 0-1024 | Fewest jobs of a step whose recipe has no `min_jobs` | one job |

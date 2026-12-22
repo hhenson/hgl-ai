@@ -104,6 +104,33 @@ impl CpuWindow {
     }
 }
 
+/// What sizes a step's grant besides the host's capacity. A waiting step keeps it, and
+/// publishes it to the lane's other builder process, so that its request can be worked
+/// out again at any later capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Sizing {
+    /// `None` without a job estimate.
+    pub job_bytes: Option<u64>,
+    /// The bytes its jobs may use together.
+    pub budget: u64,
+    pub min_jobs: Option<u32>,
+    /// The groups starting together, which share the idle cores.
+    pub starting: usize,
+}
+
+impl Sizing {
+    pub fn new(step: &Step, starting: usize) -> Self {
+        Self {
+            job_bytes: step.memory_per_job_mib.map(|_| step.job_bytes()),
+            budget: step
+                .job_budget_mib
+                .map_or(step.memcap_bytes(), |mib| u64::from(mib) << 20),
+            min_jobs: step.min_jobs,
+            starting,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Capacity {
     pub bytes: u64,
@@ -146,16 +173,18 @@ impl Capacity {
     /// (hgl-ai#3076). Memory still bounds it.
     /// `floor` is `step_min_jobs`, for a step that names none.
     pub fn jobs(self, step: &Step, starting: usize, floor: usize) -> usize {
+        self.sized(&Sizing::new(step, starting), floor)
+    }
+
+    /// As [`Self::jobs`], for a step known by its sizing.
+    pub fn sized(self, step: &Sizing, floor: usize) -> usize {
         let floor = step.min_jobs.map_or(floor, |n| n as usize);
-        let cores = (self.cores / starting).max(floor).max(1);
-        if step.memory_per_job_mib.is_none() {
+        let cores = (self.cores / step.starting.max(1)).max(floor).max(1);
+        let Some(job_bytes) = step.job_bytes else {
             return cores;
-        }
-        let budget = step
-            .job_budget_mib
-            .map_or(step.memcap_bytes(), |mib| u64::from(mib) << 20);
+        };
         cores
-            .min((self.bytes.min(budget) / step.job_bytes()) as usize)
+            .min((self.bytes.min(step.budget) / job_bytes.max(1)) as usize)
             .max(1)
     }
 }

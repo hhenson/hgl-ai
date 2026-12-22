@@ -1786,18 +1786,20 @@ fn a_build_full_at_a_lowered_width_withdraws_its_request() {
         }
         pass()
     });
+    // Over step_small_mib, so it may not pass the waiting step.
+    let ask = || peer.take(2 << 30, false);
     let mut held = None;
     let result = build.run::<1>(&exec, &Cancel::default(), |s| {
         let waits = s.admission.as_ref().is_some_and(|w| w.step == "large");
         match held {
             None if waits => {
                 time(120);
-                held = Some(peer.take(1 << 30, false).is_none());
+                held = Some(ask().is_none());
                 write_width(&file, 2);
                 host.retry_waiter();
             }
             Some(true) if !waits => {
-                assert!(peer.take(1 << 30, false).is_some());
+                assert!(ask().is_some());
                 held = Some(false);
                 release.open();
                 release.open();

@@ -28,6 +28,10 @@ pub(super) struct Rules {
     pub reserve: u64,
     /// `Duration::MAX` with the rule off: no request holds back a later one that fits.
     pub backfill: Duration,
+    /// A step asking at most `small` may pass a request that does not fit after its
+    /// backfill bound, while such steps hold at most `small_total` (hgl-ai#3150).
+    pub small: u64,
+    pub small_total: u64,
     pub figures: Figures,
 }
 
@@ -48,17 +52,21 @@ impl Rules {
                 0 => Duration::MAX,
                 n => Duration::from_secs(n.into()),
             },
+            small: u64::from(figures.step_small_mib) << 20,
+            small_total: u64::from(figures.step_small_total_mib) << 20,
             figures,
             ..Self::scripted(total)
         })
     }
 
-    /// The default figures over a pool of any size.
+    /// The default figures over a pool of any size, where no step passes another.
     pub fn scripted(total: u64) -> Self {
         Self {
             total,
             reserve: 0,
             backfill: Duration::from_secs(120),
+            small: 0,
+            small_total: 0,
             figures: Figures::default(),
         }
     }
