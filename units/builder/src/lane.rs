@@ -490,6 +490,28 @@ impl Lane {
         Ok(freed)
     }
 
+    /// Have tree move the checkout `key`, unless a former command may still write there.
+    fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
+        if self.exec.unsettled() {
+            let rows = self.tree("list", &[], None)?;
+            for row in rows.as_array().context("invalid tree list")? {
+                if row["host"] == self.cfg.host
+                    && row["key"] == key
+                    && let Ok(dir) = self.checkout_dir(&json!({"dir":row["path"]}))
+                {
+                    self.settle(&dir)?;
+                }
+            }
+        }
+        self.tree(cmd, &[], Some(request))
+    }
+
+    fn settle(&self, dir: &str) -> Result<()> {
+        self.exec
+            .settle(Some(dir))
+            .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))
+    }
+
     pub fn take(&self, record: &Value) -> Result<(Workspace, String)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
@@ -499,10 +521,10 @@ impl Lane {
         let mut expected = format!("{}={repo}", self.cfg.host);
         let mut base_sha = None;
         let result = if main {
-            self.tree(
+            self.change_tree(
                 "make",
-                &[],
-                Some(json!({"user":user,"kind":"main","repo":repo,"at":head})),
+                &expected,
+                json!({"user":user,"kind":"main","repo":repo,"at":head}),
             )?
         } else {
             let issue = task_issue(record).context("no task")?;
@@ -514,10 +536,10 @@ impl Lane {
                     .context("wrong task tree")?;
                 ensure!(matches!(purpose, "test" | "debug"), "invalid role tree");
                 expected = key.to_owned();
-                self.tree(
+                self.change_tree(
                     "copy",
-                    &[],
-                    Some(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"purpose":purpose,"at":head}),
                 )?
             } else if record["purpose"] == "custom"
                 && record["asked"]["request"]["env"]["about"]["head"]
@@ -525,10 +547,10 @@ impl Lane {
                     .is_some_and(|p| p != head)
             {
                 expected.push_str("=test");
-                self.tree(
+                self.change_tree(
                     "copy",
-                    &[],
-                    Some(json!({"task":task,"user":user,"purpose":"test","at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"purpose":"test","at":head}),
                 )?
             } else if let Some(base) = record["base"].as_str() {
                 crate::check_head(base)?;
@@ -548,27 +570,30 @@ impl Lane {
                     });
                 if worked {
                     expected.push_str("=gate");
-                    self.tree(
+                    self.change_tree(
                         "copy",
-                        &[],
-                        Some(json!({"task":task,"user":user,"purpose":"gate","merge":merge})),
+                        &expected,
+                        json!({"task":task,"user":user,"purpose":"gate","merge":merge}),
                     )?
                 } else {
-                    self.tree("make",&[],Some(json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge})))?
+                    self.change_tree(
+                        "make",
+                        &expected,
+                        json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge}),
+                    )?
                 }
             } else {
-                self.tree(
+                self.change_tree(
                     "make",
-                    &[],
-                    Some(json!({"task":task,"user":user,"at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"at":head}),
                 )?
             }
         };
         ensure!(result["key"] == expected, "tree gave another checkout");
         let dir = self.checkout_dir(&result)?;
-        self.exec
-            .settle(Some(&dir))
-            .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))?;
+        // tree may have named a place that was not in its list.
+        self.settle(&dir)?;
         let src = format!("{dir}/src");
         self.fetch_main(&src, repo)?;
         if main {

@@ -44,6 +44,14 @@ async fn answered(bridge: &dyn Hub, service: &mut Running, draft: Draft) -> Box<
     }
 }
 
+async fn seen(h: &dyn Hub, host: &str) -> alive::Seen {
+    let now = alive::hub_now(h, h.host().unwrap()).await.unwrap();
+    // The hub's time, not the reader's.
+    let mark = format!("doc.builder.mark.{}", h.host().unwrap());
+    assert_eq!(h.doc_get(&mark).await.unwrap().unwrap().created, now);
+    alive::seen(h, host, now).await.unwrap()
+}
+
 async fn doc(h: &dyn Hub, name: &str) -> Value {
     h.doc_get(name).await.unwrap().unwrap().value
 }
@@ -249,10 +257,12 @@ async fn a_landed_artifact_with_no_live_builder_is_not_run_until_asked_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_restart_publishes_a_landed_artifact_that_ended_as_away() {
-    // A crash after the claim was settled, and one after the build was written.
-    for written in [false, true] {
+async fn a_landed_artifact_that_ended_as_away_is_published_by_whoever_is_left() {
+    // A crash after the claim was settled, and one after the build was written. The
+    // reporter starts again, or it is gone and a peer finishes.
+    for (written, back) in [(false, true), (true, true), (false, false), (true, false)] {
         let (memory, _) = fleet();
+        let linux = Site::new(&memory, LINUX).await;
         let mac = Site::new(&memory, MAC).await;
         let h = mac.h.as_ref();
         let (event, id, claim) = landing();
@@ -270,16 +280,18 @@ async fn a_restart_publishes_a_landed_artifact_that_ended_as_away() {
         if written {
             h.doc_create(&key(&id), row).await.unwrap();
         }
-        let worker = &mac.worker;
-        worker.resume_artifacts(mac.h.clone(), true).await.unwrap();
+        let left = if back { &mac } else { &linux };
+        let worker = &left.worker;
+        worker.resume_artifacts(left.h.clone(), true).await.unwrap();
         ended_away(&memory, h, &id, "builder host-a is away").await;
+        assert_eq!(get(h, &id).await.unwrap().value["host"], MAC);
     }
 }
 
 // The removal runs the tree command.
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
-async fn a_landed_task_keeps_its_place_until_the_away_builder_is_retired() {
+async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
     let (memory, _) = fleet();
     let mut mac = Site::new(&memory, MAC).await;
     let mut cfg = mac.worker.lane.cfg.clone();
@@ -288,6 +300,8 @@ async fn a_landed_task_keeps_its_place_until_the_away_builder_is_retired() {
     std::os::unix::fs::symlink(stub, &tree).unwrap();
     let removed = cfg.root.join("removed");
     cfg.tree = tree;
+    let peer = cfg.peers[LINUX].clone();
+    cfg.peers.insert("host-c".into(), peer);
     let mut lane = Lane::for_shell(cfg).await.unwrap();
     lane.exec = mac.worker.lane.exec.clone();
     lane.arch = mac.worker.lane.arch.clone();
@@ -302,14 +316,22 @@ async fn a_landed_task_keeps_its_place_until_the_away_builder_is_retired() {
         .await
         .unwrap();
     let place = format!("doc.builder.retire.{MAC}.demo.{issue}");
-    assert!(doc(h, &place).await["done"].is_null());
-    assert!(!removed.exists());
-    // As `builder retire --host host-a` on host-b does.
-    let control = format!("doc.builder.control.{LINUX}");
-    owner::replace(h, &control, json!({"state":"retired"}))
-        .await
-        .unwrap();
-    mac.worker.resume_landings(h).await.unwrap();
+    // As `builder retire --host HOST` on host-b does. A handover ends, so it is no
+    // retirement.
+    for (host, state) in [
+        (LINUX, "active"),
+        (LINUX, "retired"),
+        ("host-c", "handover"),
+        ("host-c", "retired"),
+    ] {
+        assert!(doc(h, &place).await["done"].is_null());
+        assert!(!removed.exists());
+        let control = format!("doc.builder.control.{host}");
+        owner::replace(h, &control, json!({"state":state}))
+            .await
+            .unwrap();
+        mac.worker.resume_landings(h).await.unwrap();
+    }
     let row = doc(h, &place).await;
     assert_eq!(row["done"], true, "{row}");
     let gone = fs::read_to_string(removed).unwrap();
@@ -344,9 +366,9 @@ async fn a_release_whose_inputs_are_on_a_dead_builder_is_not_run_until_asked_aga
     event.body["units"] = json!([{"unit":"release","platforms":["linux-x86_64"]}]);
     let id = next_id(&event, "release-linux-x86_64");
     let claim = format!("doc.builder.artifact-owner.{id}");
-    let last = utc_stamp(alive::seen(h, LINUX).await.unwrap().0.unwrap());
     peer.handle(b.h.clone(), &event).await.unwrap();
-    let why = format!("builder host-a is away: last seen {last}");
+    let why = seen(h, LINUX).await.reason(LINUX);
+    assert!(why.starts_with("builder host-a is away: last seen "));
     ended_away(&memory, h, &id, &why).await;
     assert_eq!(doc(h, &claim).await["host"], MAC);
     sign(a.h.as_ref(), LINUX).await;
@@ -397,11 +419,13 @@ async fn a_started_builder_gives_its_sign_of_life_again() {
     let site = Site::new(&memory, LINUX).await;
     clock.advance(holds());
     let h = site.h.as_ref();
-    assert!(!alive::seen(h, LINUX).await.unwrap().1);
     let running = site.worker.start(site.h.clone()).await.unwrap();
-    assert!(alive::seen(h, LINUX).await.unwrap().1);
     let mut beats = h.doc_watch("doc.builder.alive.host-a").await.unwrap();
+    let old = beats.next().await.unwrap().unwrap();
+    assert!(!seen(h, LINUX).await.answers, "nothing takes its requests");
+    site.worker.admit(true);
     let first = beats.next().await.unwrap().unwrap();
+    assert!(first.created > old.created && seen(h, LINUX).await.runs);
     // The service's own task runs to its first wait.
     tokio::task::yield_now().await;
     let every = chrono::Duration::from_std(Waits::default().alive_every).unwrap();
@@ -419,17 +443,18 @@ async fn a_sign_of_life_holds_as_long_as_it_says() {
     let peer = memory.connect("builder.host-b");
     for secs in [600, 10] {
         let holds = std::time::Duration::from_secs(secs);
-        alive::beat(&h, LINUX, holds).await.unwrap();
+        alive::beat(&h, LINUX, holds, true).await.unwrap();
         clock.advance(chrono::Duration::seconds(secs as i64 - 1));
-        assert!(alive::seen(&peer, LINUX).await.unwrap().1);
+        assert!(seen(&peer, LINUX).await.runs);
         clock.advance(chrono::Duration::seconds(1));
-        assert!(!alive::seen(&peer, LINUX).await.unwrap().1);
+        assert!(!seen(&peer, LINUX).await.answers);
     }
 }
 
-/// A longer time between signs outlasts the last sign, so the change gives a new one.
+/// It gives signs only while its requests are taken. A longer time between signs outlasts
+/// the last sign, so the change gives a new one.
 #[tokio::test(start_paused = true)]
-async fn a_changed_wait_gives_a_sign_of_life_at_once() {
+async fn signs_of_life_go_with_admission_and_a_changed_wait_gives_one_at_once() {
     let (memory, clock) = fleet();
     let site = Site::new(&memory, LINUX).await;
     let file = site.root.path().join("host.toml");
@@ -446,6 +471,13 @@ async fn a_changed_wait_gives_a_sign_of_life_at_once() {
     let beats = worker.beats(site.h.as_ref());
     tokio::pin!(beats);
     assert!(beats.as_mut().now_or_never().is_none());
+    assert!(signs.next().now_or_never().is_none());
+    worker.admit(true);
+    assert!(beats.as_mut().now_or_never().is_none());
+    assert_eq!(
+        signs.next().await.unwrap().unwrap().value,
+        json!({"host":LINUX,"holds_secs":120,"runs":true})
+    );
     fs::write(
         &file,
         "[builder.waits]\nalive_every = '10m'\nalive_for = '30m'\n",
@@ -456,4 +488,75 @@ async fn a_changed_wait_gives_a_sign_of_life_at_once() {
     let sign = signs.next().await.unwrap().unwrap();
     assert_eq!(sign.value["holds_secs"], 1800);
     assert_eq!(sign.created, clock.now());
+    worker.admit(false);
+    assert!(beats.as_mut().now_or_never().is_none());
+    clock.advance(chrono::Duration::hours(1));
+    assert!(beats.as_mut().now_or_never().is_none());
+    assert!(signs.next().now_or_never().is_none());
+}
+
+/// A proxy whose executor is lost takes no work, but it still has its logs.
+#[tokio::test(start_paused = true)]
+async fn a_builder_without_its_executor_still_answers_for_its_own() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    let holds = Waits::default().alive_for;
+    alive::beat(linux.h.as_ref(), LINUX, holds, false)
+        .await
+        .unwrap();
+    let mut ended = record(FIRST, "pass");
+    ended["host"] = LINUX.into();
+    linux.h.doc_create(&key(FIRST), ended).await.unwrap();
+    let h = mac.h.as_ref();
+    for kind in ["log", "artifact"] {
+        let mut ask = again(FIRST);
+        ask.env.kind = format!("req.builder.{kind}");
+        let host = mac.worker.route(h, &ask).await.unwrap();
+        assert_eq!(host.as_deref(), Some(LINUX), "{kind}");
+        mac.worker.owner_here(h, &ask).await.unwrap();
+    }
+    let mut service = mac.serve().await;
+    let bridge = memory.connect("bridge.host-b");
+    let answer = answered(&bridge, &mut service, ready(SECOND)).await;
+    assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+    let row = get(h, SECOND).await.unwrap().value;
+    assert_eq!(
+        row["reason"],
+        "builder host-a is away: its executor is not connected"
+    );
+    service.stop().await.unwrap();
+}
+
+/// A builder that is away and could not run it either is no builder for it.
+#[tokio::test(start_paused = true)]
+async fn what_an_away_builder_cannot_run_is_not_blamed_on_its_absence() {
+    let absent = format!("{RECIPE}needs=['sdk:absent']\n");
+    for (recipe, steps, cause) in [
+        (absent.as_str(), None, "no-builder"),
+        (RECIPE, Some("unknown"), "invalid-request"),
+    ] {
+        let (memory, _) = fleet();
+        let mac = Site::new(&memory, MAC).await;
+        let placement = mac.worker.lane.cfg.root.join("placement");
+        fs::write(placement.join("demo"), recipe).unwrap();
+        // An iterate build reads the recipe of its own commit.
+        let exact = placement.join("a".repeat(40));
+        fs::create_dir(&exact).unwrap();
+        fs::write(exact.join("demo"), recipe).unwrap();
+        let mut service = mac.serve().await;
+        let bridge = memory.connect("bridge.host-b");
+        let mut draft = ready(FIRST);
+        if let Some(step) = steps {
+            draft.body["purpose"] = "iterate".into();
+            draft.body["steps"] = json!([step]);
+        }
+        let answer = answered(&bridge, &mut service, draft).await;
+        assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+        let row = get(mac.h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["status"], "not-run");
+        assert_eq!(row["not_run_cause"], cause, "{row}");
+        assert!(row["away"].is_null());
+        service.stop().await.unwrap();
+    }
 }

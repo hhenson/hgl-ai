@@ -259,7 +259,6 @@ impl Worker {
         } else {
             futures::stream::pending().boxed()
         };
-        self.beat(h.as_ref()).await?;
         self.reconcile_runs(h.clone()).await?;
         let worker = self.clone();
         Ok(tokio::spawn(async move {

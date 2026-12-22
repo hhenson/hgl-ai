@@ -2929,6 +2929,10 @@ impl Executor for Ssh {
         unproven.map_or(Ok(()), Err)
     }
 
+    fn unsettled(&self) -> bool {
+        !self.orphans().is_empty()
+    }
+
     fn set_owner(&self, locks: i128, generation: u64) -> Result<(), HostError> {
         let Some(rec) = &self.recorded else {
             return Ok(());

@@ -2,9 +2,10 @@
 //! each command that can change the executor, written before the command starts and
 //! removed once it has ended and its container is empty.
 //!
-//! A record is two files: `<nonce>.lock`, which the process that started the command
-//! holds with `flock` until then, and `<nonce>.json`, the record itself, only ever
-//! replaced whole (written beside it and renamed), so a reader never sees a torn one. A
+//! A record is three files: `<nonce>.lock`, which the process that started the command
+//! holds with `flock` until then, `<nonce>.json`, the record itself, only ever
+//! replaced whole (written beside it and renamed), so a reader never sees a torn one,
+//! and `<nonce>.out`, where the command's cap reports. A
 //! lock nobody holds is a former holder's: its owner is gone and its command may live
 //! on. A lock with no record is a command that never started.
 
@@ -67,6 +68,9 @@ pub struct Record {
     pub container: Container,
     /// Everything the command may write.
     pub roots: Vec<String>,
+    /// The start of the host it ran in ([`crate::procs::boot_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
 }
 
 /// The records of one lane.
@@ -97,6 +101,9 @@ pub struct Dead {
     nonce: String,
     /// `None` when it could not be read: its command and roots are unknown.
     pub record: Option<Record>,
+    /// The file is there and has no data. A process that dies cannot leave that, as the
+    /// file is renamed into place whole: only a host that went down can.
+    blank: bool,
 }
 
 /// Bound on a record's size.
@@ -164,7 +171,7 @@ impl Records {
         for entry in entries {
             let path = entry?.path();
             let ext = path.extension().and_then(|e| e.to_str());
-            if let (Some("lock" | "json" | "part"), Some(stem)) =
+            if let (Some("lock" | "json" | "part" | "out"), Some(stem)) =
                 (ext, path.file_stem().and_then(|s| s.to_str()))
                 && crate::container::valid_nonce(stem)
             {
@@ -182,16 +189,19 @@ impl Records {
             let _ = std::fs::remove_file(file(&self.dir, &nonce, "part"));
             let json = file(&self.dir, &nonce, "json");
             if !json.exists() {
-                // Its command never started.
-                std::fs::remove_file(&lock_path)?;
+                // Its command never started, or was proven gone.
+                remove(&self.dir, &nonce, &lock)?;
                 continue;
             }
             let record = read(&json).ok().filter(|r: &Record| r.nonce == nonce);
+            let blank = record.is_none()
+                && std::fs::read(&json).is_ok_and(|data| data.iter().all(|b| *b == 0));
             dead.push(Dead {
                 lock,
                 dir: self.dir.clone(),
                 nonce,
                 record,
+                blank,
             });
         }
         Ok(dead)
@@ -287,21 +297,31 @@ fn read(path: &Path) -> io::Result<Record> {
 
 /// Remove a record, its lock last: a reader never takes a lock whose record is going.
 fn remove(dir: &Path, nonce: &str, _lock: &FileLock) -> io::Result<()> {
-    match std::fs::remove_file(file(dir, nonce, "json")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    for ext in ["json", "out", "lock"] {
+        match std::fs::remove_file(file(dir, nonce, ext)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
     }
-    match std::fs::remove_file(file(dir, nonce, "lock")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
+    Ok(())
 }
 
 impl Held {
     /// Keep the lock across retries, including when JSON unlink fails.
     pub(crate) fn try_remove(&self) -> io::Result<()> {
         remove(&self.dir, &self.record.nonce, &self.lock)
+    }
+
+    /// Where the command's cap writes its messages, its result last. A successor can read
+    /// there that cap finished, which a pipe to this process would not tell it.
+    pub(crate) fn cap_report(&self) -> io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::File::options()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(file(&self.dir, &self.record.nonce, "out"))
     }
 
     #[cfg(target_os = "macos")]
@@ -363,8 +383,37 @@ impl Dead {
         })
     }
 
+    /// Whether the command and all that it started are proven gone. cap gives its result
+    /// only after it has ended all of them, wherever they are; that cap itself is gone,
+    /// or that no process carries the nonce, proves nothing about them.
+    pub(crate) fn ended(&self) -> bool {
+        let here = crate::procs::boot_id();
+        let before = |boot: &Option<String>| boot.is_some() && here.is_some() && *boot != here;
+        let over = match &self.record {
+            // Without a session id the command never got its permit.
+            Some(r) => {
+                matches!(r.container, Container::Session { sid: None, .. }) || before(&r.boot)
+            }
+            None => self.blank,
+        };
+        over || std::fs::File::open(file(&self.dir, &self.nonce, "out"))
+            .is_ok_and(super::launch::cap_finished)
+    }
+
+    /// Whether the command may write in `dir`, or in something that holds it (anywhere,
+    /// for `None`). One whose roots are unknown may write everywhere.
+    pub(crate) fn touches(&self, dir: Option<&str>) -> bool {
+        let (Some(record), Some(dir)) = (&self.record, dir) else {
+            return true;
+        };
+        record
+            .roots
+            .iter()
+            .any(|root| Path::new(root).starts_with(dir) || Path::new(dir).starts_with(root))
+    }
+
     /// Its command has ended and its container is empty, or its roots are replaced.
-    pub fn remove(self) -> io::Result<()> {
+    pub fn remove(&self) -> io::Result<()> {
         remove(&self.dir, &self.nonce, &self.lock)
     }
 }
@@ -383,6 +432,7 @@ mod tests {
                 leader: None,
             },
             roots: vec!["/w/jobs.1".into()],
+            boot: None,
         }
     }
 
@@ -406,6 +456,7 @@ mod tests {
         b.remove().unwrap();
         assert_eq!(records.live().unwrap(), 1);
         // The owner stops without removing it: the record is a former holder's.
+        a.cap_report().unwrap();
         drop(a);
         assert_eq!(records.live().unwrap(), 0);
         let dead = records.dead().unwrap();

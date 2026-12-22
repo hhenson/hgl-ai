@@ -2352,6 +2352,7 @@ mod tests {
                 what: "step".into(),
                 owner: std::process::id(),
                 roots: vec![],
+                boot: None,
                 container: Container::Profile {
                     sid: 123,
                     leader: 456,
@@ -2466,6 +2467,7 @@ mod tests {
                 what: "step".into(),
                 owner: std::process::id(),
                 roots: vec![],
+                boot: None,
                 container: Container::Profile {
                     sid: 123,
                     leader: 456,
@@ -2538,6 +2540,7 @@ mod tests {
                 what: "step".into(),
                 owner: std::process::id(),
                 roots: vec![],
+                boot: None,
                 container: Container::Profile {
                     sid: 123,
                     leader: 456,

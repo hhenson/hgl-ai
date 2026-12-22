@@ -11,7 +11,8 @@ use crate::procs::{self, Process};
 use std::time::{Duration, Instant};
 /// The processes that carry the recorded command's nonce in their environment: its,
 /// wherever they are (the nonce is random and only its descendants have it). None on
-/// macOS, which shows no other process's environment.
+/// macOS, which shows no other process's environment. That none is found proves nothing:
+/// a descendant can start with another environment, and one may not be readable.
 pub fn nonce_carriers(nonce: &str) -> Vec<Process> {
     if !valid_nonce(nonce) {
         return Vec::new();
@@ -108,19 +109,20 @@ pub fn session_members(session: &Session) -> Vec<Process> {
 
 /// TERM to the session's recorded leader. Whether it ran and got it.
 pub(crate) fn stop_leader(session: &Session) -> bool {
-    leads(session) && Process::open(session.sid).is_ok_and(|p| p.signal(libc::SIGTERM).is_ok())
+    // The token is read through the handle that gets the signal, so another process that
+    // took the pid meanwhile does not.
+    leads(session)
+        && Process::open(session.sid).is_ok_and(|p| {
+            p.start_token().is_ok_and(|t| session.leader == Some(t))
+                && p.signal(libc::SIGTERM).is_ok()
+        })
 }
 
-/// Whether the recorded leader exits within `grace`.
-pub(crate) fn leader_exits(session: &Session, grace: Duration) -> bool {
-    let end = Instant::now() + grace;
-    while leads(session) {
-        if Instant::now() >= end {
-            return false;
-        }
+/// Wait until the recorded leader exits, or until `end`.
+pub(crate) fn await_leader(session: &Session, end: Instant) {
+    while leads(session) && Instant::now() < end {
         std::thread::sleep(crate::POLL);
     }
-    true
 }
 
 /// A zombie has exited: nobody has reaped it yet.
@@ -167,7 +169,8 @@ fn drain_session(session: &Session, grace: Duration, ours: bool) -> usize {
     signalled.len()
 }
 
-#[cfg(test)]
+// A real process gets the signal.
+#[cfg(all(test, feature = "integration"))]
 mod tests {
     use super::*;
 

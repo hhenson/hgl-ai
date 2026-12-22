@@ -1845,6 +1845,10 @@ cargo fetch --offline --locked --target "$host""#;
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
+    fn unsettled(&self) -> bool {
+        self.launcher.unsettled()
+    }
+
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
         self.source_holds
             .lock()
@@ -2360,6 +2364,7 @@ mod tests {
                 leader: None,
             },
             roots: roots.iter().map(|r| r.display().to_string()).collect(),
+            boot: None,
         }
     }
 

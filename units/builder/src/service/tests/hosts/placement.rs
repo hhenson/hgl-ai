@@ -450,13 +450,19 @@ async fn stale_package_evidence_is_corrected_only_at_the_owner_after_routing() {
     ask.body = json!({"repo":"demo","unit":"release","id":THIRD,"head":"a".repeat(40),
         "purpose":"release","platform":"linux","arch":"x86_64"});
     fs::remove_dir(owner.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
-    let before = memory.writes().len();
+    // But for the marks that give the hub's time.
+    let writes = || {
+        let writes = memory.writes();
+        let marks = |name: &str| name.starts_with("doc.builder.mark.");
+        writes.iter().filter(|w| !marks(&w.name)).count()
+    };
+    let before = writes();
     assert_eq!(other.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
     assert_eq!(
         owner.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
         Some(MAC)
     );
-    assert_eq!(memory.writes().len(), before);
+    assert_eq!(writes(), before);
     ask.env.host = Some(LINUX.into());
     assert!(owner.request(a.h.clone(), &ask).await.is_err());
     assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], false);

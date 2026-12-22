@@ -219,6 +219,7 @@ pub struct Worker {
     retry_landing: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
+    admits: Arc<tokio::sync::watch::Sender<bool>>,
     shutdown: Cancel,
     finished: Arc<tokio::sync::Notify>,
 }
@@ -238,6 +239,7 @@ impl Worker {
             retry_landing: Default::default(),
             cleanup: Default::default(),
             kept: Default::default(),
+            admits: Default::default(),
             shutdown: Cancel::default(),
         }
     }
