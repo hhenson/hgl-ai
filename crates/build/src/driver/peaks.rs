@@ -14,6 +14,7 @@ const HISTORY: usize = 50;
 /// When a run's measurement completed, and its peak. The time is a UTC stamp that sorts
 /// by time: to the nanosecond for a pass seen by a running builder, to the second for
 /// one loaded from its build's saved summary, which sorts after that second's passes.
+/// The latter is the end of the whole build, so a pass's own time always replaces it.
 type Measured = (String, u64);
 
 /// Peaks by repository, step and build id. The id only recognises a run already
@@ -71,12 +72,16 @@ impl Peaks {
     }
 
     /// An interrupted build runs again under its id: the run keeps its later
-    /// completion and its higher peak, so the order of merges never matters.
+    /// completion, by its own time where one is known, and its higher peak, so the
+    /// order of merges never matters.
     fn add(&mut self, repo: &str, step: &str, id: &str, (ended, peak): Measured) {
         let steps = self.saved.entry(repo.into()).or_default();
         let recent = steps.entry(step.into()).or_default();
         let known = recent.entry(id.into()).or_default();
-        known.0 = std::mem::take(&mut known.0).max(ended);
+        let own = |stamp: &str| stamp.contains('.');
+        if (own(&ended), &ended) > (own(&known.0), &known.0) {
+            known.0 = ended;
+        }
         known.1 = known.1.max(peak);
         if recent.len() > HISTORY {
             let oldest = recent.iter().min_by_key(|(id, (ended, _))| (ended, *id));
@@ -307,6 +312,61 @@ mod tests {
         }
         pass(&mut peer, 11, 11_000, 2);
         assert_eq!(peer.expected("demo", "test", &margin(0)), Some(2));
+    }
+
+    /// r18 on #3152: the incoming builder loads the saved summaries first, and the
+    /// build's end in one replaced the time its step had passed, so that a small pass
+    /// overtook a later large one whose build was still running.
+    #[test]
+    fn a_saved_summary_never_replaces_the_time_a_step_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (logs, file) = (dir.path().join("logs"), dir.path().join(".peaks"));
+        let start = || {
+            let mut peaks = Peaks::load(&logs);
+            peaks.share(file.clone());
+            peaks
+        };
+        let id = |n: usize| format!("20261201-0900{n:02}-aaaaaa");
+        let pass = |peaks: &mut Peaks, n: usize, at, bytes| {
+            let mut step = StepSummary::new("test", StepStatus::Pass);
+            step.peak_bytes = Some(bytes);
+            assert!(peaks.record("demo", &id(n), millis(at), &step));
+            peaks.publish().unwrap();
+        };
+        let mut live = start();
+        pass(&mut live, 1, 100, 2);
+        pass(&mut live, 0, 900, 22);
+        // The small pass's build ends within the same second, or a while after both.
+        for ended in ["20261201T100000Z", "20261201T100030Z"] {
+            let run: hgl_ai_proto::build::Summary = serde_json::from_value(serde_json::json!({
+                "v":1, "id":id(1), "host":"h", "repo":"demo", "platform":"linux",
+                "executor":"local", "status":"pass", "started_at":"20261201T090001Z",
+                "ended_at":ended, "log_dir":"", "builder_job":true,
+                "steps":[{"name":"test","status":"pass","selection":"full","peak_bytes":2}]
+            }))
+            .unwrap();
+            crate::store::write_builder_final(&logs.join(&run.id), &run, 1).unwrap();
+            let loaded = Peaks::load(&logs);
+            assert_eq!(loaded.saved["demo"]["test"][&run.id].0, ended);
+            assert_eq!(
+                start().saved["demo"]["test"][&run.id].0,
+                completed(millis(100))
+            );
+        }
+        let mut incoming = start();
+        for n in 2..=10 {
+            // Its first pass publishes the history it loaded.
+            pass(&mut incoming, n, n * 1000, 2);
+            live.refresh();
+            for peaks in [&live, &incoming, &start()] {
+                assert_eq!(peaks.expected("demo", "test", &margin(0)), Some(22), "{n}");
+            }
+        }
+        pass(&mut incoming, 11, 11_000, 2);
+        live.refresh();
+        for peaks in [&live, &incoming, &start()] {
+            assert_eq!(peaks.expected("demo", "test", &margin(0)), Some(2));
+        }
     }
 
     /// r5 on #3152: an interrupted build ran again under its id, and the first
