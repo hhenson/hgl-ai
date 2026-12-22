@@ -1,0 +1,242 @@
+//! `[lander]` of the host file. Each figure has a default. The file is read
+//! again at each use: a change needs no restart, and an invalid file keeps the
+//! last good one. Health shows what is in force. The hub connection alone is
+//! made once.
+use crate::git::{GitAuth, GitEndpoint};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::settings::{HubSettings, expand, load_from};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// A Git host. `{repo}` in the URL is the repository's name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    pub url: String,
+    /// A private file with the HTTP `Authorization` value.
+    pub credential: Option<String>,
+}
+
+impl Remote {
+    pub fn endpoint(&self, repo: &str) -> Result<GitEndpoint> {
+        ensure!(self.url.contains("{repo}"), "a Git URL lacks {{repo}}");
+        let mut endpoint = GitEndpoint::unauthenticated(self.url.replace("{repo}", repo));
+        if let Some(file) = &self.credential {
+            endpoint.auth = GitAuth::HttpAuthHeader(secret(&expand(file)?)?);
+        }
+        Ok(endpoint)
+    }
+}
+
+/// Never name the value or the file's content in an error.
+fn secret(path: &Path) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .context("cannot read a Git credential")?
+        .permissions()
+        .mode();
+    ensure!(mode & 0o077 == 0, "a Git credential is not private");
+    let text = std::fs::read_to_string(path).context("cannot read a Git credential")?;
+    let value = text.trim_end_matches(['\r', '\n']);
+    ensure!(
+        !value.is_empty() && value.bytes().all(|b| b == b' ' || b.is_ascii_graphic()),
+        "invalid Git credential"
+    );
+    Ok(value.into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Figures {
+    /// How long the dispatch lease outlives a lander that stops.
+    pub lease_seconds: u32,
+    /// How often an idle lander refreshes the lease within that time.
+    pub lease_refreshes: u32,
+    /// How often an ask is tried again under a new lease.
+    pub lease_retries: u32,
+    /// The wait after a failed read or push.
+    pub retry_seconds: u32,
+    /// The longest wait between two looks at an open ask.
+    pub recheck_seconds: u32,
+    /// How long a builder has to answer a gate request.
+    pub ask_seconds: u32,
+    /// How long one Git command has, a push included.
+    pub git_seconds: u32,
+    /// The size at which an evidence page is full.
+    pub page_bytes: usize,
+}
+
+impl Default for Figures {
+    fn default() -> Self {
+        Self {
+            lease_seconds: 120,
+            lease_refreshes: 3,
+            lease_retries: 1,
+            retry_seconds: 30,
+            recheck_seconds: 60,
+            ask_seconds: 30,
+            git_seconds: 60,
+            page_bytes: 128 << 10,
+        }
+    }
+}
+
+impl Figures {
+    fn check(&self) -> Result<()> {
+        for (name, value) in [
+            ("lease_seconds", self.lease_seconds),
+            ("retry_seconds", self.retry_seconds),
+            ("recheck_seconds", self.recheck_seconds),
+            ("ask_seconds", self.ask_seconds),
+            ("git_seconds", self.git_seconds),
+        ] {
+            ensure!(value > 0, "{name} is zero");
+        }
+        ensure!(
+            (2..=self.lease_seconds.max(2)).contains(&self.lease_refreshes),
+            "lease_refreshes is below 2 or above lease_seconds"
+        );
+        // The hub's own limit, not a choice of this unit.
+        ensure!(
+            (1..=hgl_ai_kit::hub::nats::MAX_DOC_BYTES).contains(&self.page_bytes),
+            "page_bytes is zero or above a hub document"
+        );
+        Ok(())
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
+             recheck_seconds {}, ask_seconds {}, git_seconds {}, page_bytes {}",
+            self.lease_seconds,
+            self.lease_refreshes,
+            self.lease_retries,
+            self.retry_seconds,
+            self.recheck_seconds,
+            self.ask_seconds,
+            self.git_seconds,
+            self.page_bytes
+        )
+    }
+}
+
+pub fn seconds(n: u32) -> chrono::Duration {
+    chrono::Duration::seconds(n.into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub hub: HubSettings,
+    /// The root-owned landing settings, `file.lander.landing.v1` as TOML.
+    pub landing: PathBuf,
+    pub forge: Remote,
+    /// The second host, which holds the staged merge.
+    pub mirror: Remote,
+    #[serde(default)]
+    pub figures: Figures,
+}
+
+impl Settings {
+    fn read(path: &Path) -> Result<Self> {
+        let settings: Self = load_from(path, "lander")?;
+        settings.figures.check()?;
+        Ok(settings)
+    }
+}
+
+pub struct Live {
+    path: PathBuf,
+    state: Mutex<(Settings, Option<String>)>,
+}
+
+impl Live {
+    /// The first read has no last good value to keep.
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.into(),
+            state: Mutex::new((Settings::read(path)?, None)),
+        })
+    }
+
+    pub fn current(&self) -> Settings {
+        let mut state = self.state.lock().expect("settings");
+        match Settings::read(&self.path) {
+            Ok(settings) => *state = (settings, None),
+            Err(e) => {
+                let why = crate::redact::redact(&format!("{e:#}"));
+                if state.1.as_ref() != Some(&why) {
+                    tracing::warn!(%why, "invalid settings, the last good ones stay in force");
+                }
+                state.1 = Some(why);
+            }
+        }
+        state.0.clone()
+    }
+
+    /// What is in force, and why the file is not where it differs.
+    pub fn shown(&self) -> (String, Option<String>) {
+        let line = self.current().figures.line();
+        (line, self.state.lock().expect("settings").1.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = "[lander]\nlanding='landing.toml'\n\
+        hub={url='nats://hub',credential='seed'}\n\
+        forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n";
+
+    #[test]
+    fn a_change_is_live_and_a_bad_value_keeps_the_last_good_one() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |tail: &str| std::fs::write(file.path(), format!("{FILE}{tail}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().figures, Figures::default());
+        write("[lander.figures]\nretry_seconds=7\n")?;
+        assert_eq!(live.current().figures.retry_seconds, 7);
+        assert!(live.shown().1.is_none());
+        for bad in [
+            "retry_seconds=0",
+            "retry_seconds='x'",
+            "retry=5",
+            "page_bytes=0",
+            "page_bytes=100000000",
+            "lease_refreshes=1",
+        ] {
+            write(&format!("[lander.figures]\n{bad}\n"))?;
+            assert_eq!(live.current().figures.retry_seconds, 7, "{bad}");
+            let (line, why) = live.shown();
+            assert!(line.contains("retry_seconds 7"), "{line}");
+            assert!(why.is_some(), "{bad}");
+        }
+        write("[lander.figures]\nretry_seconds=9\n")?;
+        assert_eq!(live.current().figures.retry_seconds, 9);
+        assert!(live.shown().1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_credential_that_others_can_read_is_refused_without_its_value() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), "token example\n")?;
+        let remote = Remote {
+            url: "https://forge/{repo}.git".into(),
+            credential: Some(file.path().to_str().unwrap().into()),
+        };
+        let open = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(file.path(), open)?;
+        let err = remote.endpoint("demo").err().unwrap().to_string();
+        assert_eq!(err, "a Git credential is not private");
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600))?;
+        let endpoint = remote.endpoint("demo")?;
+        assert_eq!(endpoint.url, "https://forge/demo.git");
+        assert!(endpoint.auth == GitAuth::HttpAuthHeader("token example".into()));
+        Ok(())
+    }
+}

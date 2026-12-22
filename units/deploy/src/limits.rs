@@ -26,7 +26,9 @@ pub struct Limits {
     pub retire: f64,
     pub rest: f64,
     /// Attempts kept beyond those in use: builds at each version and
-    /// platform, passing ones apart, and displaced runs of each build.
+    /// platform, passing ones apart, displaced runs of each build, and builds
+    /// of each unit with no known landing. So many landings of a unit stay
+    /// known.
     pub attempts: usize,
     /// Rolls that can wait, and the places more that an override has.
     pub asks: usize,

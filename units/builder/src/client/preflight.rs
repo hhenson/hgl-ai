@@ -179,6 +179,24 @@ mod tests {
         .unwrap()
     }
 
+    /// hgl-ai#3076: every live builder must know `min_jobs` before a recipe uses it.
+    #[test]
+    fn min_jobs_needs_a_reader_of_its_schema() {
+        let text =
+            "repo='demo'\n[[step]]\nname='test'\nrun='true'\nmemory_per_job_mib=512\nmin_jobs=8\n";
+        Recipe::parse(text).unwrap();
+        let mut reader = builder("old", Platform::Linux, &[]);
+        reader.running_version = "2026.12.10".into();
+        for schema in [None, Some(7), Some(8)] {
+            reader.recipe_schema = schema;
+            let gaps =
+                check_readers("demo", text, std::slice::from_ref(&reader), now(), true).unwrap();
+            assert_eq!(gaps[0].fields, ["step.min_jobs"], "{schema:?}");
+        }
+        reader.recipe_schema = Some(RECIPE_SCHEMA);
+        assert!(check_readers("demo", text, &[reader], now(), false).is_ok());
+    }
+
     #[test]
     fn readers_check_wire_fields_before_platform_selection() {
         let mut mac = builder("mac-a", Platform::Macos, &[]);

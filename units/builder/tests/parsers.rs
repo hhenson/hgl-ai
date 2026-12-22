@@ -149,6 +149,68 @@ fn cargo_tests_with_thread_ids() {
     );
 }
 
+/// hgl-ai#3028: libtest marks the result line of a `#[should_panic]` test, not the
+/// heading of its details. Captured from Rust 1.98.1.
+#[test]
+fn a_should_panic_failure_keeps_its_message() {
+    let (p, log) = run(ParserKind::Cargo, "cargo-test-should-panic.txt");
+    let failed: Vec<_> = p
+        .tests
+        .iter()
+        .filter(|t| t.outcome == Outcome::Fail)
+        .map(|t| (t.name.as_str(), t.message.lines().next().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            (
+                "no_panic - should panic",
+                "note: test did not panic as expected at t.rs:3:4"
+            ),
+            ("wrong_text - should panic", "division by zero"),
+        ]
+    );
+    let wrong = p
+        .tests
+        .iter()
+        .find(|t| t.name.starts_with("wrong"))
+        .unwrap();
+    assert!(wrong.message.ends_with("at t.rs:9:5"), "{}", wrong.message);
+    assert!(at(&log, wrong.start, wrong.end).starts_with("---- wrong_text stdout ----"));
+}
+
+/// hgl-ai#3028: one log holds the reports of two Catch2 programs.
+#[test]
+fn catch2_programs_keep_their_own_test_of_one_name() {
+    let report = |program: &str, result: &str| {
+        format!(
+            "<?xml version=\"1.0\"?>\n<testsuites><testsuite name=\"{program}\">\
+             <testcase classname=\"{program}.global\" name=\"basic\" status=\"run\">{result}</testcase>\
+             </testsuite></testsuites>\n"
+        )
+    };
+    let failure = "<failure message=\"1 == 2\" type=\"REQUIRE\"/>";
+    let log = report("first_tests", failure) + &report("second_tests", "");
+    let p = parse(
+        ParserKind::Catch2,
+        log.as_bytes(),
+        None,
+        &Reports { files: vec![] },
+    );
+    let tests: Vec<_> = p
+        .tests
+        .iter()
+        .map(|t| (t.name.as_str(), t.group.as_deref(), t.outcome))
+        .collect();
+    assert_eq!(
+        tests,
+        [
+            ("basic", Some("first_tests"), Outcome::Fail),
+            ("basic", Some("second_tests"), Outcome::Pass),
+        ]
+    );
+}
+
 /// A test case with two failures keeps the first one's message.
 #[test]
 fn junit_two_failures_in_one_case() {
@@ -632,6 +694,41 @@ fn hgl_test() {
         &Reports { files: vec![] },
     );
     assert_eq!(q.unnamed, (8, 1, 2));
+}
+
+/// hgl-ai#3071
+#[test]
+fn hgl_progress_is_no_error() {
+    let none = Reports { files: vec![] };
+    let progress = "hgl: reading: 6 files, 6 modules (0.09s)
+hgl: checking (0.23s)
+hgl: checking... (10.00s)
+hgl: preparing the runtime library... (10.61s)
+hgl: compiling... 4 of 9 units, 2 running (1m05s)
+hgl: compiling: 9 of 9 units (3m05s)
+hgl: running...
+hgl: testing: 1 of 1 case (3.20s)
+hgl: done: 3 files, 2 modules, 0 diagnostics; reading 0.10s, checking 3m05s; 12.34s in all
+passed   executable  demo.calc::adds
+";
+    let p = parse(ParserKind::HglTest, progress.as_bytes(), None, &none);
+    assert_eq!(p.errors, []);
+    assert_eq!(p.tests.len(), 1);
+    // The summary keeps the first 20 errors: progress must not take their place.
+    let failures = [
+        "no test is named `missing` (TST-14)",
+        "cannot read core/lib.hgl: permission denied",
+        "reading core/lib.hgl failed",
+        "running demo.app failed: 2",
+        "done with errors",
+    ];
+    let mut log = progress.repeat(3);
+    for failure in failures {
+        log.push_str(&format!("hgl: {failure}\n"));
+    }
+    let p = parse(ParserKind::HglTest, log.as_bytes(), None, &none);
+    let messages: Vec<_> = p.errors.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(messages, failures);
 }
 
 #[test]

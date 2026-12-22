@@ -160,7 +160,7 @@ impl Worker {
                         && row["platform"] == body["platform"]
                         && row["arch"] == body["arch"]
                         && if claim.value["unsupported"] == true {
-                            row["status"] == "not-run" && row["not_run_cause"] == "no-builder"
+                            unplaced(row)
                         } else {
                             row["status"] == "queued"
                         },
@@ -185,18 +185,17 @@ impl Worker {
                 );
                 if owner == here && d.value["status"] == "queued" {
                     // The create may have succeeded just before a lost reply.
-                    self.dispatch(h, id.into());
-                } else if owner == here
-                    && d.value["not_run_cause"] == "no-builder"
-                    && d.value["published"] != true
-                {
+                    self.start_claimed(h, id, name).await?;
+                } else if unplaced(&d.value) && d.value["published"] != true {
+                    // Whoever finds it finishes it: its reporter may be gone.
                     publish(h.as_ref(), &d.value).await?;
                     self.artifact_ended(h.as_ref(), id).await?;
                 }
                 return Ok(());
             }
             if let Some(submission) = claim.value.get("submission") {
-                if owner != here {
+                // Queued work is its owner's. An end without any builder is not work.
+                if owner != here && !unplaced(submission) {
                     return Ok(());
                 }
                 match h.doc_create(&key(id), submission.clone()).await {
@@ -205,11 +204,11 @@ impl Worker {
                         self.retry_claim(name);
                         return Err(e.into());
                     }
-                    Ok(_) if submission["not_run_cause"] == "no-builder" => {
+                    Ok(_) if unplaced(submission) => {
                         publish(h.as_ref(), submission).await?;
                         self.artifact_ended(h.as_ref(), id).await?;
                     }
-                    Ok(_) => self.dispatch(h, id.into()),
+                    Ok(_) => self.start_claimed(h, id, name).await?,
                 }
                 return Ok(());
             }
@@ -232,6 +231,20 @@ impl Worker {
                 if matches!(placement, routing::Placement::AwaitingPackages(_)) {
                     self.retry_claim(name);
                     return Ok(());
+                }
+                // Settle it in one write. A builder that comes back finds the
+                // claim taken, and only `again` places the build anew.
+                if let routing::Placement::Away(builder, reason) = &placement {
+                    let mut r = self.initial(h.as_ref(), id, asked.clone());
+                    r["landing"] = issue.into();
+                    routing::away(h.as_ref(), &mut r, builder, reason);
+                    claim.value["host"] = here.clone().into();
+                    claim.value["unsupported"] = true.into();
+                    claim.value["submission"] = r;
+                    match h.doc_update(name, claim.value, claim.revision).await {
+                        Ok(_) | Err(HubError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 let selected = placement.host();
                 let next = selected.as_ref().unwrap_or(here);
@@ -264,6 +277,14 @@ impl Worker {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    async fn start_claimed(&self, h: Bus, id: &str, name: &str) -> Result<()> {
+        let started = self.start_queued(h, id).await;
+        if started.is_err() {
+            self.retry_claim(name);
+        }
+        started
     }
 
     fn retry_claim(&self, name: &str) {
@@ -414,8 +435,12 @@ impl Worker {
                     "wrong landing artifact"
                 );
             }
+            // It ended while its builders were away. Once all that could still run it are
+            // retired, no retry can use the place.
+            let over = build.value["away"].is_string() && !self.can_retry(h, &build.value).await?;
             if !judged(&build.value)
                 && build.value["not_run_cause"] != "no-builder"
+                && !over
                 && !records(h).await?.iter().any(|r| {
                     r["retry_of"] == *id && r["landing"] == build.value["landing"] && judged(r)
                 })

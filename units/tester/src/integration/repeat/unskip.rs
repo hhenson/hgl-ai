@@ -65,7 +65,9 @@ fn assert_one_pass(p: &Player, key: &str, suite: &str) {
     assert_eq!(pass["id"], key.strip_prefix("doc.tester.run.").unwrap());
     assert_eq!(pass["status"], "pass");
     assert_eq!(pass["steps"][0]["name"], suite);
-    assert_eq!(events(p, "req.builder.artifact").len(), 2);
+    // The pack's two files, after the recipe alone where a night was planned.
+    let reads = if suite == "night" { 3 } else { 2 };
+    assert_eq!(events(p, "req.builder.artifact").len(), reads);
     assert!(events(p, "evt.tester.not_run").is_empty());
 }
 

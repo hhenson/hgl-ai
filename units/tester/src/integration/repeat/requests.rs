@@ -59,7 +59,7 @@ async fn held_recovery(watch: RunWatch) {
     let next = request("later", later);
     let new = request("new", fresh);
     for req in [&original, &next] {
-        let run = crate::plan::request(h.as_ref(), "test-a", &message(req))
+        let run = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(req))
             .await
             .unwrap();
         let name = format!("doc.tester.request.{}", req["env"]["id"].as_str().unwrap());
@@ -211,7 +211,7 @@ async fn held_historical_binding_allows_kit_replies_and_later_recovery() {
     for (name, id) in [("first", first), ("later", later)] {
         req["env"]["id"] = name.into();
         req["body"]["id"] = id.into();
-        let mut run = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+        let mut run = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(&req))
             .await
             .unwrap();
         h.doc_create(
@@ -299,7 +299,7 @@ async fn startup_retries_one_unreadable_binding_without_blocking_other_runs() {
         let cut = cut::Cut::new(h.clone());
         let (built, server) = pack(&p).await;
         let mut req = custom(&p, &built);
-        let run = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+        let run = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(&req))
             .await
             .unwrap();
         let id = run["id"].as_str().unwrap();
@@ -317,7 +317,7 @@ async fn startup_retries_one_unreadable_binding_without_blocking_other_runs() {
         req["env"]["id"] = "another-run".into();
         let other = "20261218-181501-123456";
         req["body"]["id"] = other.into();
-        let queued = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+        let queued = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(&req))
             .await
             .unwrap();
         h.doc_create(&format!("doc.tester.run.{other}"), queued)
@@ -486,7 +486,7 @@ async fn restart_bound(contract: &str, fault: RestartCut) {
     w.finish_discovery().await;
     let mut req = custom(&p, &built);
     let prefix = if contract == AGAIN {
-        let mut old = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+        let mut old = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(&req))
             .await
             .unwrap();
         old["status"] = "not-run".into();
@@ -577,7 +577,7 @@ async fn restart_recovers_a_renewal_of_an_expired_binding() {
     let req = custom(&p, &built);
     let name = format!("doc.tester.request.{}", req["env"]["id"].as_str().unwrap());
     let rev = h.doc_create(&name, json!({"expired":true})).await.unwrap();
-    let run = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+    let run = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(&req))
         .await
         .unwrap();
     let key = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
@@ -667,7 +667,7 @@ async fn uncertain_binding(committed: bool) {
     let name = format!("doc.tester.request.{}", req["env"]["id"].as_str().unwrap());
     let until = message(&req).env.until.unwrap();
     p.clock.set(until - Duration::seconds(1));
-    let run = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+    let run = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(&req))
         .await
         .unwrap();
     let id = &run["id"];
