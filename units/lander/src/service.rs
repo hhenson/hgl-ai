@@ -5,13 +5,13 @@ use crate::{
     count::Counted,
     evidence::{Target, complete_originals},
     git::full_head,
-    history::{History, View, concerns, is_fact},
+    history::{History, View, is_fact},
     journal::{Asked, Gate, GateUnit, Journal, Work, platforms},
     landing::{MAIN, Remotes, Staged, pull_ref},
     plan::{self, State},
     queue::{LandAsk, Withdrawal, public_key},
     redact::redact,
-    schema,
+    risk, schema,
     settings::{Figures, Live, Settings, seconds},
     standing::{End, Standing, Unmet, blocked, refused},
     visits::{self, Visits},
@@ -631,9 +631,9 @@ impl Lander {
         };
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         // Its labels were read. The pull request itself is always covered.
-        let issues: Vec<_> = ask.issue.into_iter().collect();
+        let named: Vec<_> = ask.issue.into_iter().collect();
         let asked = match self
-            .asked(&mut lane.visits, &lane.repo, remotes, (ask.pr, &issues), 0)
+            .asked(&mut lane.visits, &lane.repo, remotes, (ask.pr, &named), 0)
             .await
         {
             Ok((head, asked)) if head == ask.head => Ok(asked),
@@ -641,9 +641,11 @@ impl Lander {
             Err(e) => Err(format!("{e:#}")),
         };
         let asked = asked.as_ref().map_err(String::as_str);
+        let issues = risk::issues(self.hub.as_ref(), &ask.repo, ask.pr).await?;
         let (mut view, task) = {
             let history = self.history.lock().await;
-            (history.view(target), history.task_of(&ask.repo, ask.pr))
+            let view = history.view(target, issues);
+            (view, history.task_of(&ask.repo, ask.pr))
         };
         let judged = self.judge(lane, s, ask, asked, &view, task).await?;
         let main = judged.main.as_deref();
@@ -806,6 +808,9 @@ impl Lander {
             passed: &view.passed,
             settings: &s.landing,
             scope: &[&j.scope],
+            full_repo: &s.full(&ask.repo),
+            issues: &view.issues,
+            risk_wait: seconds(s.figures.risk_seconds),
             unit: &unit,
             work: &j.work,
             revoked: &|_, _| false,
@@ -953,6 +958,9 @@ impl Lander {
             passed: &view.passed,
             settings: &s.landing,
             scope: &[&judged.scope],
+            full_repo: &s.full(&ask.repo),
+            issues: &view.issues,
+            risk_wait: seconds(s.figures.risk_seconds),
             unit: &unit,
             work: &judged.work,
             revoked: &|_, _| false,
@@ -974,7 +982,7 @@ impl Lander {
             let place = self.tell(ask, body).await?;
             for seq in last.get() + 1..place {
                 let m = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
-                if m.is_none_or(|m| concerns(&m, &ask.repo, ask.task(), ask.pr)) {
+                if m.is_none_or(|m| view.concerns(&m)) {
                     return Ok(place);
                 }
             }

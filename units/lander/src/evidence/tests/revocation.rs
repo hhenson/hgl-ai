@@ -15,6 +15,7 @@ fn signoff(seq: u64) -> Message {
 fn assess(events: &[Message], cutoff: Option<u64>) -> Checked<'static> {
     Checked::check(
         target(),
+        &[],
         events,
         |s| s == BASE,
         |_| unreachable!(),

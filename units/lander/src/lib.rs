@@ -14,6 +14,7 @@ mod redact;
 pub mod review_facts;
 pub mod review_judge;
 pub mod review_policy;
+pub mod risk;
 mod schema;
 pub mod service;
 pub mod settings;

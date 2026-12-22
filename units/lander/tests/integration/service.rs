@@ -16,14 +16,14 @@ use std::sync::Mutex;
 
 mod attempt;
 
-const LANDED: &str = "evt.lander.landed";
-const REFUSED: &str = "evt.lander.refused";
-const STATUS: &str = "evt.lander.status";
+pub(super) const LANDED: &str = "evt.lander.landed";
+pub(super) const REFUSED: &str = "evt.lander.refused";
+pub(super) const STATUS: &str = "evt.lander.status";
 const GATE: &str = "req.builder.run";
 const VISITS: &str = "doc.lander.visits.demo";
 const QUEUE: &str = "doc.lander.queue.demo";
 /// No other wait of the service has this length.
-const RETRY: u32 = 31;
+pub(super) const RETRY: u32 = 31;
 
 /// A commit of `units/demo/` with these files.
 async fn unit_commit(
@@ -95,7 +95,7 @@ impl Site for Played {
 
 /// How the played builder and tester answer.
 #[derive(Clone, Copy, PartialEq)]
-enum Work {
+pub(super) enum Work {
     Pass,
     BuildFails,
     TestsFail,
@@ -105,15 +105,17 @@ enum Work {
     Silent,
 }
 
-type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
+pub(super) type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
 
-struct Fleet {
-    connect: Connect,
-    clock: ScriptedClock,
-    rig: Rig,
-    dir: tempfile::TempDir,
+pub(super) struct Fleet {
+    pub connect: Connect,
+    pub clock: ScriptedClock,
+    pub rig: Rig,
+    pub dir: tempfile::TempDir,
     gates: Arc<Mutex<Vec<Message>>>,
     builder: tokio::task::JoinHandle<()>,
+    pub adaptor: adaptor::Adaptor,
+    _playing: adaptor::Playing,
 }
 
 impl Drop for Fleet {
@@ -141,7 +143,7 @@ fn memory(clock: impl Clock + 'static) -> MemoryHub {
 }
 
 impl Fleet {
-    async fn on_memory(work: Work) -> Result<(Self, MemoryHub)> {
+    pub async fn on_memory(work: Work) -> Result<(Self, MemoryHub)> {
         let clock = ScriptedClock::at_epoch();
         let hub = memory(clock.clone());
         let of = hub.clone();
@@ -150,7 +152,7 @@ impl Fleet {
     }
 
     /// Its clock tells when a loop waits to try again after an error.
-    async fn watched(work: Work) -> Result<(Self, MemoryHub, Arc<tokio::sync::Notify>)> {
+    pub async fn watched(work: Work) -> Result<(Self, MemoryHub, Arc<tokio::sync::Notify>)> {
         let clock = ScriptedClock::at_epoch();
         let idle = Arc::new(tokio::sync::Notify::new());
         let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
@@ -161,7 +163,7 @@ impl Fleet {
         Ok((fleet, hub, idle))
     }
 
-    fn figures(&self, figures: &str) -> Result<()> {
+    pub fn figures(&self, figures: &str) -> Result<()> {
         let file = self.dir.path().join("host.toml");
         let text = std::fs::read_to_string(&file)?;
         let text = text.split("[lander.figures]").next().unwrap();
@@ -180,7 +182,7 @@ impl Fleet {
         std::fs::write(
             dir.path().join("host.toml"),
             format!(
-                "[lander]\nlanding='{}'\nhub={{url='nats://hub',credential='seed'}}\n\
+                "[lander]\nlanding='{}'\nfull_name='acme/{{repo}}'\nhub={{url='nats://hub',credential='seed'}}\n\
                  forge={{url='https://forge/{{repo}}'}}\nmirror={{url='https://second/{{repo}}'}}\n",
                 dir.path().join("landing.toml").display()
             ),
@@ -205,7 +207,10 @@ impl Fleet {
             rig.staged.tree.clone(),
         );
         let builder = tokio::spawn(async move { play.await.expect("played gate") });
+        let (adaptor, _playing) = adaptor::Adaptor::play(connect("forge"), adaptor::Events::Hub);
         Ok(Self {
+            adaptor,
+            _playing,
             connect,
             clock,
             rig,
@@ -215,12 +220,12 @@ impl Fleet {
         })
     }
 
-    fn hub(&self, who: &str) -> Arc<dyn Hub> {
+    pub fn hub(&self, who: &str) -> Arc<dyn Hub> {
         (self.connect)(who)
     }
 
     /// The forge, bridge and review events of a change ready to land.
-    async fn facts(&self) -> Result<Vec<Message>> {
+    pub async fn facts(&self) -> Result<Vec<Message>> {
         let (spare, _) = MemoryHub::scripted();
         let (_, _, peers) = dispatch_inputs(&self.rig, &spare).await?;
         let mut facts = peers.events;
@@ -228,15 +233,28 @@ impl Fleet {
         Ok(facts)
     }
 
-    async fn publish(&self, facts: &[Message]) -> Result<()> {
+    pub async fn publish(&self, facts: &[Message]) -> Result<()> {
         for m in facts {
             let hub = self.hub(&m.env.sender);
             hub.publish(jetstream::draft(m)).await?;
         }
+        // The adaptor reads the forge again after what it published.
+        let mut heads = std::collections::BTreeMap::new();
+        for m in facts
+            .iter()
+            .filter(|m| m.env.kind.starts_with("evt.forge."))
+        {
+            if let Some((pr, head)) = m.env.about.as_ref().and_then(|a| a.pr.zip(a.head.as_ref())) {
+                heads.insert(pr, head);
+            }
+        }
+        for (pr, head) in heads {
+            self.adaptor.refresh(pr, head, None).await?;
+        }
         Ok(())
     }
 
-    fn landing(&self) -> Draft {
+    pub fn landing(&self) -> Draft {
         self.landing_of("land-34", 34, &self.rig.staged.head)
     }
 
@@ -252,7 +270,7 @@ impl Fleet {
             })
     }
 
-    async fn ask(&self, who: &str, request: Draft) -> Result<Reply> {
+    pub async fn ask(&self, who: &str, request: Draft) -> Result<Reply> {
         let until = self.clock.now() + seconds(300);
         match self.hub(who).request(request, until).await? {
             Answer::Reply(m) => Ok(Reply::of(&m.body).unwrap().1),
@@ -260,12 +278,12 @@ impl Fleet {
         }
     }
 
-    fn site(&self) -> Box<dyn Site> {
+    pub fn site(&self) -> Box<dyn Site> {
         let r = &self.rig.remote;
         Box::new(Played(r.forge.clone(), r.mirror.clone()))
     }
 
-    async fn start(&self, site: Box<dyn Site>) -> Result<(Arc<Lander>, Running)> {
+    pub async fn start(&self, site: Box<dyn Site>) -> Result<(Arc<Lander>, Running)> {
         let hub = self.hub("lander");
         let live = Live::open(&self.dir.path().join("host.toml"))?;
         let lander = Lander::open(hub.clone(), site, live).await?;
@@ -275,7 +293,7 @@ impl Fleet {
         Ok((lander, running))
     }
 
-    async fn on(&self, name: &str) -> Result<String> {
+    pub async fn on(&self, name: &str) -> Result<String> {
         self.rig.primary.resolve_commit(name).await
     }
 
@@ -288,7 +306,7 @@ impl Fleet {
     }
 }
 
-fn stated(hub: &MemoryHub, kind: &str) -> Vec<Message> {
+pub(super) fn stated(hub: &MemoryHub, kind: &str) -> Vec<Message> {
     hub.stored()
         .iter()
         .filter_map(|s| s.decode().ok())
@@ -296,21 +314,21 @@ fn stated(hub: &MemoryHub, kind: &str) -> Vec<Message> {
         .collect()
 }
 
-fn row(m: &Message, item: usize) -> (&str, &str) {
+pub(super) fn row(m: &Message, item: usize) -> (&str, &str) {
     let line = &m.body["lines"][item - 1];
     let text = |k: &str| line[k].as_str().unwrap();
     (text("status"), text("record"))
 }
 
 /// The attempt is saved, before its second check and the push.
-fn saved(hub: &MemoryHub) -> bool {
+pub(super) fn saved(hub: &MemoryHub) -> bool {
     hub.writes()
         .iter()
         .any(|w| w.name == KEY && w.value["attempt"].is_object())
 }
 
 /// Run the landing loops until `done`, then drop them as a crash would.
-async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&MemoryHub) -> bool) {
+pub(super) async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&MemoryHub) -> bool) {
     tokio::select! {
         biased;
         () = hub.until(done) => {}
@@ -459,8 +477,11 @@ async fn an_ask_lands_through_its_gate_on_jetstream() -> Result<()> {
     }
     let connect: Connect = Box::new(move |who| hubs[who].clone());
     let fleet = Fleet::new(connect, clock, Work::Pass).await?;
-    fleet.publish(&fleet.facts().await?).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    // The first status is judged by what was read before the ask.
+    running.wait(|s| s.handled.len() >= facts.len()).await;
     let mut events = fleet
         .hub("coordinator")
         .consume("landings", &["evt.lander.>".into()])
@@ -508,7 +529,7 @@ async fn an_ask_lands_through_its_gate_on_jetstream() -> Result<()> {
     Ok(())
 }
 
-fn landed(hub: &MemoryHub) -> bool {
+pub(super) fn landed(hub: &MemoryHub) -> bool {
     !stated(hub, LANDED).is_empty() && emptied(hub)
 }
 
@@ -630,6 +651,8 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
     assert_eq!(landed.len(), 1);
     assert_eq!(landed[0].body["merge"]["merge_commit"], merge);
     assert_eq!(fleet.on(MAIN).await?, merge);
+    // Recovery publishes the decision it was made on, without a new proof.
+    assert_eq!(fleet.adaptor.asked(), 1);
     running.stop().await?;
     Ok(())
 }

@@ -119,20 +119,14 @@ pub(crate) fn family(s: &str) -> bool {
 
 // Match coordinator::class::one. A wildcard, unrecognized value or
 // disagreement is unknown, even when only the label scope changes case.
-fn label(issue: Option<&Message>, scope: &str, allowed: &[&str]) -> Fact<String> {
+fn label(names: &[String], scope: &str, allowed: &[&str]) -> Fact<String> {
     let unknown = || {
         Fact::Unknown(format!(
             "missing, invalid or conflicting {scope} label on bound task"
         ))
     };
-    let Some(names) = issue.and_then(|m| m.body["names"].as_array()) else {
-        return unknown();
-    };
     let mut found = None;
     for name in names {
-        let Some(name) = name.as_str() else {
-            return unknown();
-        };
         let Some((prefix, value)) = name.split_once(':') else {
             continue;
         };
@@ -448,8 +442,10 @@ impl<'a> Checked<'a> {
 
     /// A missing writer link prevents judgement even if a policy does not
     /// name authors. Each proof belongs to its own original, never its seat's latest.
+    /// `names`: the labels of the bound task.
     pub fn check(
         t: Target<'a>,
+        names: &[String],
         events: &[Message],
         on_main: impl Fn(&str) -> bool,
         main_fact: impl Fn(&str) -> MainFact,
@@ -476,31 +472,19 @@ impl<'a> Checked<'a> {
         };
         let reviews = reviews(t, &events, &writers, after, revoked)?;
         Ok(Self::from_originals(
-            t, &events, writers, reviews, on_main, main_fact,
+            t, names, writers, reviews, on_main, main_fact,
         ))
     }
 
+    /// `names`: the task's labels by the forge's document. No event gives them.
     pub(crate) fn from_originals(
         t: Target<'a>,
-        events: &[&Message],
+        names: &[String],
         writers: Writers,
         reviews: Reviews<'_>,
         on_main: impl Fn(&str) -> bool,
         main_fact: impl Fn(&str) -> MainFact,
     ) -> Self {
-        let issue = events
-            .iter()
-            .copied()
-            .filter(|m| {
-                m.env.sender == "forge"
-                    && m.env.kind == "evt.forge.issue"
-                    && m.env.v == 1
-                    && m.place.stream == hub::EVENTS
-                    && m.body["kind"] == "issue-labelled"
-                    && m.body["number"] == t.issue
-                    && m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(t.repo)
-            })
-            .max_by_key(|m| m.place.seq);
         let authors: Vec<_> = writers.families.into_iter().collect();
         // A finding at the head sets the cutoff independently of whether
         // the reviewer can supply proof for a clean stage.
@@ -576,8 +560,8 @@ impl<'a> Checked<'a> {
             authors: Fact::Known(authors),
             contributors: Fact::Known(writers.seats.into_iter().collect()),
             signers: Fact::Known(signers.into_iter().collect()),
-            class: label(issue, "complexity", &["simple", "standard", "complex"]),
-            risk: label(issue, "risk", &["low", "ordinary", "sensitive"]),
+            class: label(names, "complexity", &["simple", "standard", "complex"]),
+            risk: label(names, "risk", &["low", "ordinary", "sensitive"]),
             last_finding: Fact::Known(last_finding),
         };
         Self {
