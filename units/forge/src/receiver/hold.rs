@@ -6,7 +6,7 @@
 //! push is gone: Git can then commit nothing more. Nothing else makes it let go,
 //! not even a restart of the forge. It never ends a push itself, because Git
 //! moves main and the mark one after the other.
-use super::{Config, Land, Place, Update, facts, record::Record, wait};
+use super::{Config, Land, Place, Update, facts, record::Record, wait, within};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -46,6 +46,11 @@ fn socket(place: &Place) -> Result<(File, PathBuf)> {
     Ok((dir, path.into()))
 }
 
+/// The `answer_wait` that the push's holder works with.
+fn answer_wait(place: &Place) -> PathBuf {
+    place.state.join(format!("{}.wait", place.push))
+}
+
 /// Run by the `prepared` hook. Returns once everything is held and checked, at
 /// the latest at `end`.
 pub(super) fn start(place: &Place, ask: &Request, end: Instant) -> Result<()> {
@@ -62,18 +67,21 @@ pub(super) fn start(place: &Place, ask: &Request, end: Instant) -> Result<()> {
         .process_group(0)
         .spawn()?;
     let mut stdin = child.stdin.take().context("no pipe")?;
-    stdin.write_all(serde_json::to_string(ask)?.as_bytes())?;
-    drop(stdin);
-    let mut out = child.stdout.take().context("no pipe")?;
-    let limit = end.saturating_duration_since(Instant::now());
-    if ready([out.as_raw_fd()], Some(limit))?.is_none() {
+    let out = child.stdout.take().context("no pipe")?;
+    let text = serde_json::to_string(ask)?;
+    let said = within(end, move || {
+        stdin.write_all(text.as_bytes())?;
+        drop(stdin);
+        let mut said = String::new();
+        BufReader::new(out).read_line(&mut said)?;
+        Ok(said)
+    });
+    if said.is_err() {
         // Its own processes let go when their input ends with it.
         child.kill()?;
         child.wait()?;
-        bail!("refused: the check took too long");
     }
-    let mut said = String::new();
-    BufReader::new(&mut out).read_line(&mut said)?;
+    let said = said?;
     ensure!(!said.is_empty(), "refused: the check ended with no answer");
     ensure!(said.trim() == HELD, "refused: {}", said.trim());
     Ok(())
@@ -81,9 +89,15 @@ pub(super) fn start(place: &Place, ask: &Request, end: Instant) -> Result<()> {
 
 /// Run by the `committed` or `aborted` hook. Returns once the locks are gone,
 /// so that the forge's own work after the push does not wait for them. True if
-/// the holder says within `limit` that both were kept until now.
-pub(super) fn release(place: &Place, limit: Duration) -> bool {
+/// the holder says in time that both were kept until now. It asks them one after
+/// the other, so its answer may take `answer_wait` for each, and once more for
+/// itself. The figure is the holder's own: an edit now is for the next push.
+pub(super) fn release(place: &Place) -> bool {
     let kept = || -> Result<String> {
+        let file = answer_wait(place);
+        // Without the file there is no holder.
+        let limit = wait(&std::fs::read_to_string(&file)?)? * 3;
+        std::fs::remove_file(&file)?;
         let (_dir, path) = socket(place)?;
         let mut text = String::new();
         let mut holder = UnixStream::connect(path)?;
@@ -253,6 +267,7 @@ fn held(place: &Place, text: &str) -> Result<()> {
     // Left by a holder that was killed. The number is free, so its push ended.
     let _ = std::fs::remove_file(&path);
     let line = UnixListener::bind(&path)?;
+    std::fs::write(answer_wait(place), &cfg.answer_wait)?;
     let record = || Record::open(place, ask.repo);
     record()?.prepare(&cfg.main(), &ask.all)?;
     // Git goes on only if its hook reads this. An error here still refuses.
@@ -265,6 +280,7 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let kept = [source.release(limit), db.release(limit)] == [true; 2];
     let _ = std::fs::remove_file(&path);
     if hook.is_none() {
+        let _ = std::fs::remove_file(answer_wait(place));
         // Killed, so no hook can record how it ended.
         record()?.resolve()?;
     }

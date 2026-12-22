@@ -384,7 +384,9 @@ impl<'a> Repo<'a> {
                 "#!/bin/sh\nPATH={s}/bin:$PATH\nin=$(cat)\n\
                  stop() {{ [ -p {s}/$1 ] || return 0; echo $PPID $$ > {s}/$1.at; read x < {s}/$1; }}\n\
                  case \"$1 $in\" in prepared*{MAIN}*) stop before;; committed*{MAIN}*) stop after;; esac\n\
-                 printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals || exit 1\n\
+                 printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals; rc=$?\n\
+                 case \"$1 $in\" in committed*{MAIN}*) stop done;; esac\n\
+                 [ $rc = 0 ] || exit 1\n\
                  case \"$1 $in\" in prepared*{MAIN}*) stop held;; esac\n\
                  [ $1 != committed ] || printf '%s\\n' \"$in\" >> {s}/committed\n\
                  exit 0\n",
@@ -1239,7 +1241,7 @@ async fn a_landing_that_lost_a_lock_is_reported() {
 async fn a_lock_that_gives_no_answer_is_reported_and_released() {
     let forge = Forge::start().await;
     let r = Repo::new(&forge, "silent", false).await;
-    r.settings("answer_wait = \"100ms\"\n");
+    r.settings("answer_wait = \"1s\"\n");
     let mark = r.mark_after(&r.mark, Some(r.land()));
     r.arm("held");
     let mut push = Repo::spawn(&mut r.landing(&mark));
@@ -1255,6 +1257,52 @@ async fn a_lock_that_gives_no_answer_is_reported_and_released() {
     ended(&holder);
     let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+}
+
+/// The hook waits as long as the holder may take for both locks, by the figure
+/// that the push was admitted with.
+#[tokio::test]
+async fn the_hook_and_the_holder_wait_by_the_same_figure() {
+    let forge = Forge::start().await;
+    for (name, later) in [("both", "1s"), ("holder", "1h")] {
+        let r = Repo::new(&forge, name, false).await;
+        r.settings("answer_wait = \"1s\"\n");
+        let mark = r.mark_after(&r.mark, Some(r.land()));
+        r.arm("held");
+        let mut push = Repo::spawn(&mut r.landing(&mark));
+        let server = r.past_the_hook(&mut push);
+        let [holder, database, source] = lockers(server);
+        let gone = pidfd(holder).unwrap();
+        r.settings(&format!("answer_wait = \"{later}\"\n"));
+        let stopped = if name == "both" {
+            vec![database, source]
+        } else {
+            vec![holder]
+        };
+        for pid in &stopped {
+            signal(*pid, libc::SIGSTOP);
+        }
+        // The forge's own work after the push needs the database again.
+        r.arm("done");
+        signal(server, libc::SIGCONT);
+        r.reached("done", &mut push);
+        r.assert_landed(&mark);
+        let said = r.refusals();
+        assert!(said.contains("gave no answer"), "{said}");
+        assert!(!said.contains("settings refused"), "{said}");
+        let socket = r.state().join(format!("{server}.sock"));
+        if name == "both" {
+            // The hook did not go before the holder was done with both.
+            assert!(!socket.exists());
+        } else {
+            signal(holder, libc::SIGCONT);
+        }
+        ended(&gone);
+        assert!(!socket.exists() && !socket.with_extension("wait").exists());
+        r.open("done");
+        let out = push.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
 }
 
 /// The hook has no answer yet, so Git can still abort both refs.

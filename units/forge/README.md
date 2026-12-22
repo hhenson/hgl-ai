@@ -252,7 +252,8 @@ schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
 check_limit = "10s"                 # for the whole `prepared` hook, from its start
-answer_wait = "2s"                  # for each lock to say that it was kept
+answer_wait = "2s"                  # for each lock to say that it was kept; the
+                                    # hook waits three times that for both
 ```
 
 ```sh

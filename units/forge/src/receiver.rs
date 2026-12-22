@@ -70,7 +70,7 @@ fn wait(text: &str) -> Result<Duration> {
     hgl_ai_kit::settings::parse_duration(text)
         // `poll`, SQLite and Git all count in milliseconds of this size.
         .filter(|d| !d.is_zero() && i32::try_from(d.as_millis()).is_ok())
-        .with_context(|| format!("{text:?} is not a wait of up to 24 days"))
+        .with_context(|| format!("{text:?} is not a wait from 1s to 24 days"))
 }
 
 impl Config {
@@ -165,10 +165,13 @@ impl Place {
             .find_map(|path| Config::parse(&std::fs::read_to_string(path).ok()?, path).ok())
     }
 
-    /// `figure` of the settings, or its default without any.
-    fn limit(&self, figure: fn(&Config) -> &str, default: fn() -> String) -> Result<Duration> {
-        self.glance()
-            .map_or_else(|| wait(&default()), |cfg| wait(figure(&cfg)))
+    /// `check_limit` of the settings, or its default without any.
+    fn check_limit(&self) -> Result<Duration> {
+        wait(
+            &self
+                .glance()
+                .map_or_else(ten_seconds, |cfg| cfg.check_limit),
+        )
     }
 
     /// The settings, if the file is the last good one already.
@@ -454,7 +457,7 @@ fn prepared(place: &Place, all: Vec<Update>, from: Instant) -> Result<()> {
     if !all.iter().any(|u| u.name == MARK) && !branches(&all) {
         return Ok(());
     }
-    let end = from + place.limit(|cfg| &cfg.check_limit, ten_seconds)?;
+    let end = from + place.check_limit()?;
     let at = place.clone();
     let ask = within(end, move || {
         let Some(cfg) = concerns(&all, || at.config(), || at.known())? else {
@@ -477,11 +480,10 @@ fn prepared(place: &Place, all: Vec<Update>, from: Instant) -> Result<()> {
 fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
     let mark = all.iter().find(|u| u.name == MARK).cloned();
     // Only a landing has a holder, and another transaction must not end it.
-    let kept =
-        mark.is_some() && hold::release(place, place.limit(|cfg| &cfg.answer_wait, two_seconds)?);
+    let kept = mark.is_some() && hold::release(place);
     let settled = match here() {
         Ok((_, repo)) if mark.is_some() || branches(&all) => {
-            let end = Instant::now() + place.limit(|cfg| &cfg.check_limit, ten_seconds)?;
+            let end = Instant::now() + place.check_limit()?;
             let at = place.clone();
             within(end, move || {
                 record::Record::open(&at, repo)?.settle(&all, committed)
