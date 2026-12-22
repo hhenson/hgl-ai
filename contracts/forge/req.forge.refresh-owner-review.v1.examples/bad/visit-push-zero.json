@@ -1,7 +1,7 @@
 {
   "env": {
-    "id": "ask-land-40-6",
-    "kind": "req.forge.refresh",
+    "id": "ask-land-40-2",
+    "kind": "req.forge.refresh-owner-review",
     "v": 1,
     "time": "20261222T081500Z",
     "sender": "lander",
@@ -12,15 +12,12 @@
       "head": "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60"
     },
     "until": "20261222T082000Z",
-    "reply": "_INBOX.lander.ask-land-40-6"
+    "reply": "_INBOX.lander.ask-land-40-2"
   },
   "body": {
-    "what": {
-      "owner-review": true
-    },
     "visit": {
       "by": "push",
-      "push": 87
+      "push": 0
     }
   }
 }
