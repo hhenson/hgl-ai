@@ -1,7 +1,7 @@
 use super::*;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
 use nkeys::KeyPair;
-use proof::{Flight, Proof, Replaced, Roll};
+use proof::{Flight, Proof, Replaced, Roll, Unprovided};
 
 #[derive(Deserialize)]
 pub struct Options {
@@ -286,6 +286,7 @@ impl Deploy {
             p.flight = None;
         }
         p.close_requests(&hosts, h.clock().now());
+        p.unprovided.clear();
         let mut selected = proof.refresh_waits(p).await;
         let mut stalled = None;
         let mut proofs = Map::new();
@@ -490,6 +491,7 @@ impl Deploy {
                     .get(&host.platform)
                     .with_context(|| format!("no build named for {}", host.platform))?;
                 let (build, a) = p.artifact(&unit, &version, &host.platform, Some(target))?;
+                let (build, without) = (build.to_owned(), a.without.clone());
                 if r.build == build && r.installed.as_ref() == Some(&version) {
                     continue;
                 }
@@ -499,18 +501,27 @@ impl Deploy {
                     version: version.clone(),
                     host: name.clone(),
                     prior: r.installed.clone().context("unknown installed version")?,
-                    build: build.into(),
+                    build,
                 };
-                if !forced
-                    && let Err(e) = allowed(&op, r, &rules, &stamp(h))
-                        .and_then(|_| proof.compatible(&op, &hosts, p))
-                {
-                    p.stalled.insert(unit.clone(), e.to_string());
-                    if started {
-                        return Err(e);
+                if !forced {
+                    let judged = allowed(&op, r, &rules, &stamp(h))
+                        .and_then(|_| proof.compatible(&op, &hosts, p));
+                    match judged {
+                        Ok(contracts) if contracts.is_empty() => {}
+                        Ok(contracts) => {
+                            let version = version.clone();
+                            p.unprovided
+                                .insert(unit.clone(), Unprovided { version, contracts });
+                        }
+                        Err(e) => {
+                            p.stalled.insert(unit.clone(), e.to_string());
+                            if started {
+                                return Err(e);
+                            }
+                            stalled.get_or_insert(e);
+                            break;
+                        }
                     }
-                    stalled.get_or_insert(e);
-                    break;
                 }
                 ensure!(
                     r.state == State::Idle && host.blocked.is_none(),
@@ -520,7 +531,7 @@ impl Deploy {
                     build_id(&r.build),
                     "unknown prior build for {unit} on {name}"
                 );
-                proof.build(p, &op, &host.platform, &a.without).await?;
+                proof.build(p, &op, &host.platform, &without).await?;
                 let fingerprint = if forced {
                     None
                 } else {
@@ -541,7 +552,7 @@ impl Deploy {
                     signed,
                     platform: host.platform.clone(),
                     prior_build: r.build.clone(),
-                    without: a.without.clone(),
+                    without,
                     force: roll.and_then(|r| r.force.clone()),
                     request: req.map(|(id, _)| id.clone()),
                     proof: fingerprint,
@@ -773,7 +784,14 @@ impl Proof<'_> {
         Ok(manifest)
     }
 
-    fn compatible(&self, op: &Operation, hosts: &Map<String, Host>, plan: &Plan) -> Result<()> {
+    /// The contracts that the target consumes and no other unit is known to
+    /// provide. An error holds the roll.
+    fn compatible(
+        &self,
+        op: &Operation,
+        hosts: &Map<String, Host>,
+        plan: &Plan,
+    ) -> Result<Set<String>> {
         let new = self.target_manifest(plan, &op.unit, &op.version, &hosts[&op.host].platform)?;
         let old = self.manifest(&op.unit, &op.prior)?;
         // No external requirement and no withdrawn contract means there
@@ -784,17 +802,27 @@ impl Proof<'_> {
             .chain(&old.provides)
             .all(|c| new.provides.contains(c))
         {
-            return Ok(());
+            return Ok(Set::new());
         }
-        // A contract can have alternative providers. Require one to be
-        // installed and check every installed instance for readiness.
-        let mut providers = Map::<_, Set<_>>::new();
-        let needs = |provides: &[String]| {
-            new.consumes
+        // Start from what the target needs of other units. A contract can
+        // have alternative providers. Require one to be installed and check
+        // every installed instance for readiness.
+        let needs: Set<_> = new
+            .consumes
+            .iter()
+            .filter(|c| !new.provides.contains(c) && !self.schemas.shared(c))
+            .collect();
+        let offered = |provides: &[String]| {
+            needs
                 .iter()
-                .filter(|c| !new.provides.contains(c) && provides.contains(c))
+                .copied()
+                .filter(|c| provides.contains(c))
                 .collect::<Set<_>>()
         };
+        let mut providers = Map::<_, Set<_>>::new();
+        // A contract that a wanted, installed or kept version of another
+        // unit provides must be installed.
+        let mut known = Set::new();
         // A signed order narrows the proof, but does not waive readiness
         // of providers elsewhere in the fleet.
         for (name, version) in &plan.wanted {
@@ -802,7 +830,7 @@ impl Proof<'_> {
                 continue;
             }
             let target = self.manifest(name, version)?;
-            providers.insert(name, needs(&target.provides));
+            providers.insert(name, offered(&target.provides));
         }
         let mut instances = Vec::new();
         for host in hosts.values() {
@@ -816,19 +844,21 @@ impl Proof<'_> {
                         .as_deref()
                         .context("unknown installed version")?,
                 )?;
-                // An untouched provider can satisfy the same contract.
-                // Discover all its installed versions before checking any.
-                if !plan.wanted.contains_key(name) {
-                    providers
-                        .entry(name)
-                        .or_default()
-                        .extend(needs(&installed.provides));
-                }
+                // An untouched provider can satisfy the same contract, and
+                // a wanted downgrade can hide one that is installed.
+                // Discover all installed versions before checking any.
+                providers
+                    .entry(name)
+                    .or_default()
+                    .extend(offered(&installed.provides));
                 let prior = r
                     .prior
                     .as_ref()
                     .map(|v| self.manifest(name, v))
                     .transpose()?;
+                if let Some(prior) = &prior {
+                    known.extend(offered(&prior.provides));
+                }
                 for other in std::iter::once(&installed).chain(prior.as_ref()) {
                     for c in &other.consumes {
                         ensure!(
@@ -840,17 +870,20 @@ impl Proof<'_> {
                 instances.push((name, installed.provides));
             }
         }
-        let mut missing: Set<_> = providers.values().flatten().copied().collect();
+        known.extend(providers.values().flatten().copied());
+        let mut missing = known.clone();
         for (name, provides) in instances {
             for c in &providers[name] {
                 ensure!(provides.contains(c), "{name} does not yet provide {c}");
-                missing.remove(*c);
+                missing.remove(c);
             }
         }
         if let Some(contract) = missing.first() {
             bail!("missing provider for {contract}");
         }
-        Ok(())
+        // A reader can land before its provider. Notes and files that a
+        // person writes never have one.
+        Ok(needs.difference(&known).map(|c| (*c).clone()).collect())
     }
 }
 

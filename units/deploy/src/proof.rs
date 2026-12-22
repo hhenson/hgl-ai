@@ -76,6 +76,10 @@ pub struct Plan {
     // Last admission failure for each unit, including while another rolls.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub stalled: Map<String, String>,
+    // What each unit that rolls consumes and no version in use provides. It
+    // holds no roll: its provider can still be to come.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub unprovided: Map<String, Unprovided>,
     // The newest event taken. An older one can still come: `unskip` gives it
     // at its first place. `places` decides what such an event may change.
     pub seq: u64,
@@ -1503,6 +1507,12 @@ impl Proof<'_> {
         }
         Ok(digest((&build.chain, run.chain, sides)))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unprovided {
+    pub version: String,
+    pub contracts: Set<String>,
 }
 
 // The builder's words for a step its landed recipe leaves out on a target.

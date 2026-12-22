@@ -28,6 +28,8 @@ mod inputs;
 mod limits;
 #[path = "roll/platforms.rs"]
 mod platforms;
+#[path = "roll/providers.rs"]
+mod providers;
 #[path = "roll/replay.rs"]
 mod replay;
 #[path = "roll/requests.rs"]

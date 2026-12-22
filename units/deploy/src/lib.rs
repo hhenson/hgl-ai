@@ -88,12 +88,23 @@ async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
     Ok(value)
 }
 
-pub struct Schemas(std::sync::Mutex<Contracts>);
+// The contracts, and the IDs in `common` that every unit shares.
+pub struct Schemas(std::sync::Mutex<Contracts>, Set<String>);
 impl Schemas {
     pub fn open(path: PathBuf) -> Result<Self> {
-        Ok(Self(std::sync::Mutex::new(
-            Contracts::open(&[path]).map_err(anyhow::Error::msg)?,
-        )))
+        let mut common = Set::new();
+        for entry in std::fs::read_dir(path.join("common")).context("no common contracts")? {
+            let name = entry?.file_name();
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".schema.json")) {
+                common.insert(id.to_owned());
+            }
+        }
+        let contracts = Contracts::open(&[path]).map_err(anyhow::Error::msg)?;
+        Ok(Self(std::sync::Mutex::new(contracts), common))
+    }
+    /// No unit's manifest provides a contract that every unit shares.
+    fn shared(&self, id: &str) -> bool {
+        self.1.contains(id)
     }
     pub fn check(&self, id: &str, v: &Value) -> Result<()> {
         let errors = self.0.lock().unwrap().check_value(id, v);

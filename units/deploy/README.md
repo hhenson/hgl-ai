@@ -72,6 +72,15 @@ the producer's prior result, including other uses of that work. Deploy
 cannot invoke this override under its service identity. An accepted retry
 never changes a signed order's build. A replacement needs its own proof.
 
+A roll waits until another unit installed in the fleet provides each contract
+that the new version consumes. Alternative providers are fine, but every
+installed one that offers the contract on some host must offer it on each.
+This holds also where another version of the provider is wanted. A contract
+that no wanted, installed or kept version of another unit provides does not
+hold a roll, as a reader can land before its provider. Deploy status names it
+in `unprovided`, with the unit and version that consume it, while that unit
+rolls.
+
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
