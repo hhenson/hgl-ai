@@ -121,14 +121,22 @@ async fn history_shows_what_the_durable_passed_by() {
     assert_eq!(read(skipped, last).await, (None, all[2..].to_vec()));
 }
 
-/// The built program. It is one level above this test in Cargo's directory
-/// and in the pack, so neither can start the other's.
+/// The built program: the pack's, one level above this test, else the one that
+/// Cargo names when it runs the test. Cargo can keep the two in different
+/// directories, and a packed test may hold no path of the build (pack.sh).
 struct Program(Child);
 
 impl Program {
     fn start(settings: &Path) -> Self {
         let test = std::env::current_exe().unwrap();
-        let program = test.ancestors().nth(2).unwrap().join("hgl-ai-coordinator");
+        let packed = test.ancestors().nth(2).unwrap().join("hgl-ai-coordinator");
+        let program = if packed.exists() {
+            packed
+        } else {
+            std::env::var_os("CARGO_BIN_EXE_hgl-ai-coordinator")
+                .expect("no program beside this test, and none named by Cargo")
+                .into()
+        };
         let mut c = Command::new(&program);
         c.env("HGL_AI_HOST_FILE", settings);
         Self(

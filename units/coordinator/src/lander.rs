@@ -29,8 +29,9 @@ pub(crate) struct Answer {
 pub(crate) enum What {
     /// Where the ask stands. It never ends the ask.
     Status(Review),
-    /// The operator took the ask out of the queue.
-    Dropped,
+    /// The operator took the ask out of the queue: the entry's issue, or its
+    /// PR where that is its own task. `None` if the record does not say.
+    Dropped(Option<u64>),
     /// The watcher reports a gate that waits as not run (workflow 4).
     NotRun,
 }
@@ -114,7 +115,11 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
                 item["id"].as_str().is_some_and(is_id) && item["head"].is_string(),
                 "missing dropped ask"
             );
-            (target(item)?, text(&item["id"]), What::Dropped)
+            let t = target(item)?;
+            // The lander leaves the task out where the PR is its own.
+            let entry = b["before"].as_object();
+            let task = entry.map(|e| e.get("issue").and_then(Value::as_u64).unwrap_or(t.1));
+            (t, text(&item["id"]), What::Dropped(task))
         }
         ("evt.watcher.stall", 1) => {
             ensure!(
@@ -190,8 +195,14 @@ mod tests {
         drop["body"]["item"] =
             json!({"repo":"demo","pr":34,"head":"a".repeat(40),"at":1,"id":"ask-1"});
         let a = answer(&drop).unwrap().unwrap();
-        assert_eq!((a.pr, a.what), (34, What::Dropped));
+        assert_eq!((a.pr, a.what), (34, What::Dropped(Some(34))));
         assert_eq!(a.request.as_deref(), Some("ask-1"));
+        drop["body"]["before"]["issue"] = json!(12);
+        let a = answer(&drop).unwrap().unwrap();
+        assert_eq!(a.what, What::Dropped(Some(12)));
+        drop["body"].as_object_mut().unwrap().remove("before");
+        let a = answer(&drop).unwrap().unwrap();
+        assert_eq!(a.what, What::Dropped(None));
         drop["body"]["outcome"] = json!("refused");
         drop["body"]["refusal"] = json!("entry changed");
         assert_eq!(answer(&drop).unwrap(), None);

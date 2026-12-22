@@ -1,6 +1,7 @@
 //! One land ask per change, from candidates.rs and routing.rs. The lander's
 //! queue holds the asks and only its typed answers end one. Save the step
-//! and its request before asking. A retry asks again under the same id.
+//! and its request before asking. A retry asks again under the same id,
+//! whatever the reply to an earlier try was.
 use super::routing::published;
 use super::*;
 use crate::{
@@ -27,8 +28,8 @@ pub(super) struct Land {
     revision: Revision,
     reason: String,
     supersedes: Option<String>,
-    // The step's one request. The hub delivers an id once and keeps its
-    // reply, so a lost reply is asked for again under the same id.
+    // The step's one request, which never changes: any try of it can still
+    // reach the lander, and a second id beside it could undo a drop.
     request: String,
     // The request that made the lander's entry, once that is seen. An ask
     // for a listed head changes the entry and keeps its first request.
@@ -108,7 +109,7 @@ impl Land {
                     self.status = (a.seq, breaks);
                 }
             }
-            What::Dropped
+            What::Dropped(_)
                 if own && !matches!(self.state, Standing::Landed(_) | Standing::Closed(_)) =>
             {
                 self.state = Standing::Dropped;
@@ -183,9 +184,14 @@ impl Land {
         self.covers(now) && !self.renewed(ask.evidence, ask.main)
     }
 
-    /// An ask that no evidence, watcher or author will move on.
-    fn attention(&self) -> Option<String> {
+    /// An ask that no evidence, watcher or author will move on. A `dropped`
+    /// head has an operator's drop of any of its entries.
+    fn attention(&self, dropped: bool) -> Option<String> {
         match &self.state {
+            Standing::Queued if dropped && self.listed_ours() => Some(format!(
+                "an operator dropped this head, but our land ask {} went out before that was known and is in the lander's queue: drop it too",
+                self.request
+            )),
             Standing::Queued => self.broken(),
             Standing::Denied { reason, .. } => Some(format!("land ask not taken: {reason}")),
             Standing::Refused(r)
@@ -200,6 +206,11 @@ impl Land {
             }
             _ => None,
         }
+    }
+
+    /// Whether the entry that the step stands in is of its own request.
+    fn listed_ours(&self) -> bool {
+        self.entry.as_ref() == Some(&self.request)
     }
 
     /// Why no review can help, by the newest status of the listed ask.
@@ -324,10 +335,15 @@ impl routing::Routing {
     }
 
     /// Why the change waits for the controller, when no step can renew it.
-    pub(super) fn attention(&self, ask: &Ask<'_>, now: Option<&Visit>) -> Option<String> {
+    pub(super) fn attention(
+        &self,
+        ask: &Ask<'_>,
+        now: Option<&Visit>,
+        dropped: bool,
+    ) -> Option<String> {
         self.step(now)
             .filter(|l| !l.renewed(ask.evidence, ask.main))?
-            .attention()
+            .attention(dropped)
     }
 
     /// The land step of this visit.
@@ -407,6 +423,16 @@ impl Dispatch {
                 }
             }
         };
+        // The operator's word can come before the step, or before the step
+        // knows its entry. Then it is the step's end, and nothing is asked.
+        let drops = j.row.refusals.drops(&now, task.issue);
+        if land.dropped_by(&drops, entry.as_ref()) {
+            land.state = Standing::Dropped;
+            land.again = false;
+            put(hub, j, &land, rev).await?;
+            self.show_drop(hub, &j.row).await?;
+            return Ok(false);
+        }
         // Save what the queue shows with the step, before anything is sent.
         // A drop can empty the queue before a replay reads it again.
         let met = match &entry {
@@ -416,7 +442,8 @@ impl Dispatch {
         if fresh || met.is_some() {
             rev = put(hub, j, &land, rev).await?;
         }
-        let changed = met == Some(true);
+        // Our own entry cannot be meant to follow a drop. Say so at once.
+        let changed = met.is_some_and(|new| new || (!drops.is_empty() && land.listed_ours()));
         if !land.open() {
             return Ok(changed);
         }
@@ -439,9 +466,14 @@ impl Dispatch {
         );
         let tuning = self.tuning.get();
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
-        let until = hub.clock().now() + wait;
         unchanged(hub, ask.rules, rev).await?;
-        let Answer::Reply(answer) = hub.request(land.ask(&task), until).await? else {
+        let (clock, sent) = (hub.clock(), hub.clock().now());
+        let answer = tokio::select! {
+            biased;
+            answer = hub.request(land.ask(&task), sent + ASK_LASTS) => answer?,
+            () = clock.until(sent + wait) => bail!("land ask unanswered"),
+        };
+        let Answer::Reply(answer) = answer else {
             bail!("land ask unanswered")
         };
         let (reply_id, reply) = Reply::of(&answer.body).context("invalid lander reply")?;
@@ -460,11 +492,9 @@ impl Dispatch {
                 put(hub, j, &land, rev).await?;
                 Ok(changed)
             }
-            // The lander was never asked, and this reply stays with the id.
-            State::Refused if never_asked(&reply) => {
-                land.request = new_id();
-                put(hub, j, &land, rev).await?;
-                bail!("land ask came late")
+            // It answers an earlier try. The one just sent can still be taken.
+            State::Refused if late(&reply) => {
+                bail!("an earlier try of the land ask came late: waiting for this one")
             }
             State::Refused => {
                 let reason = reply.reason.unwrap_or_default();
@@ -478,6 +508,19 @@ impl Dispatch {
 }
 
 impl Land {
+    /// Whether one of these drops of the head's entries ends the step. An
+    /// entry that was made after the drop stands, and so does the step in it.
+    fn dropped_by(&self, drops: &BTreeSet<String>, listed: Option<&Entry>) -> bool {
+        if drops.is_empty() || !self.open() {
+            return false;
+        }
+        match listed {
+            Some(e) if drops.contains(&e.request) => true,
+            Some(e) if e.task.is_none() && self.prior.as_ref() != Some(&e.request) => false,
+            _ => self.entry.is_none(),
+        }
+    }
+
     /// Take in the entry that the lander's queue shows for this head. `None`
     /// if it is known, or is the ended one that has yet to leave. True if it
     /// can change the route.
@@ -516,12 +559,18 @@ impl Land {
     }
 }
 
-/// The kit refuses a late request with this reason, and only one that it has
-/// not given to the unit before: it records which it did first (#3036). Any
-/// other refusal is the lander's own and can follow an ask that it took.
+/// How long the lander can take an ask. It is longer than the day in which the
+/// hub takes an id sent again for a repeat: a retry is then either a repeat of
+/// an ask that is still good or a good one itself (#3310). The lander judges
+/// the change when it takes the ask, so an old one lands nothing unproved.
+const ASK_LASTS: chrono::Duration = chrono::Duration::days(14);
+
+/// The kit refuses a late try with this reason and keeps the reply for a day.
+/// It still gives the lander a later try of the same id (#3036), so the reply
+/// is no proof that the ask is dead.
 const LATE: &str = "late: received after its until";
 
-fn never_asked(reply: &Reply) -> bool {
+fn late(reply: &Reply) -> bool {
     reply.reason.as_deref() == Some(LATE)
 }
 

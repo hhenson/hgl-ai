@@ -76,7 +76,7 @@ service one level above the test program, never from a build-time path.
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
-| `land_ask_seconds` | 30 | 1 to 3600 | Seconds that one land request waits for the lander's reply. After them the lander's queue settles it |
+| `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request. The request itself stays good for 14 days |
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -287,11 +287,14 @@ until the landing or the closure. An accepted ask, a status and a passing
 gate do not release it.
 
 Save the step with its one request id, publish its decision, then ask. Check
-the rules and the row again before every request. A lost reply is asked for
-again under the same id: the hub delivers an id once and keeps its reply, and
-the lander takes an id once. Only the kit's own refusal of a late request
-gives a new id: the kit records that it never gave that one to the lander
-(#3036). Any other refusal goes to the controller.
+the rules and the row again before every request. Wait `land_ask_seconds` for
+the reply, but let the lander take the ask for 14 days. A lost reply is asked
+for again under the same id, which the lander takes once. The step never
+changes that id (#3310). The hub takes a repeat for sent already only for a
+day, so a later try is a new message, and it can meet the kept refusal of an
+earlier try that came late. That refusal does not end the ask: the lander can
+still take the later try, and a second id beside it could undo a drop. Any
+other refusal goes to the controller.
 
 If `doc.lander.queue.<repo>` already lists the change for this task, adopt
 that request in the step's first save, before anything is sent: a drop can
@@ -303,6 +306,16 @@ A status, a refusal or a drop counts only if it names the step's request or
 its entry. Once the entry is known only its request counts, so late events of
 an ended ask say nothing of the entry that replaced it. A listed entry is
 never renewed: a drop could come first, and the renewal would undo it.
+
+Keep an operator's drop as a fact of its head, even if no step knows the
+entry yet or the PR's task is not proved. It counts for the task that the
+record's `before` names, or for the PR's task if that is missing. It ends
+with a new head, or with a push that returns to this one. Until then no
+request goes out. A step without an entry ends there, with its decision once
+the review and the signoff hold. An entry made after the drop is the
+operator's own: the step stands in it, but asks nothing when it ends. If the
+entry is of the step's own request, that went out before the drop was known.
+Only an operator can take it out, so one `escalate` asks for that.
 
 Ask the lander before reviewing again when only `main` moved, or when a
 merge may carry the earlier head's receipt and the policy stage allows it
