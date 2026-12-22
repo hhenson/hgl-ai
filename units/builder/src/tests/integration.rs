@@ -686,9 +686,14 @@ impl LinkedFixture {
         .unwrap();
         fs::write(root.join("list.json"), "[]").unwrap();
         let checks = Path::new("tests/support/checks").canonicalize().unwrap();
-        let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
-        "contracts":"unused","tree":tree,"checks":checks,"toolchain":"fixture"}))
+        let mut cfg: crate::lane::Settings = serde_json::from_value(
+            json!({"host":"host-a","root":root.join("service"),"contracts":"unused",
+            "tree":tree,"checks":checks,"toolchain":"fixture"}),
+        )
         .unwrap();
+        let file = root.join("host.toml");
+        fs::write(&file, "[builder]\n").unwrap();
+        cfg.waits = crate::waits::Live::of(file);
         let lane = Lane::new(cfg).await.unwrap();
         Self {
             _temp: temp,

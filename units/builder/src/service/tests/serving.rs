@@ -282,6 +282,25 @@ async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
     assert_eq!(fetches.lines().count(), 1);
 }
 
+/// hgl-ai#3017: `waits.fetch_main`, as it is when the fetch starts.
+#[tokio::test]
+async fn a_fetch_of_main_has_the_limit_in_force() {
+    let fixture = LinkedFixture::with_recipe("repo='hgl-ai'\nunit='demo'\n").await;
+    let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
+    let fetch = || {
+        let exec = &fixture.lane.exec;
+        exec.fetch_main(src.to_str().unwrap(), "hgl-ai", &Cancel::default())
+            .unwrap();
+    };
+    fetch();
+    let file = fixture.root.join("host.toml");
+    fs::write(file, "[builder.waits]\nfetch_main = '2m'\n").unwrap();
+    fixture.lane.cfg.waits.reread();
+    fetch();
+    let limits = fs::read_to_string(fixture.common.join("fetch-limits")).unwrap();
+    assert_eq!(limits, "600s\n120s\n");
+}
+
 /// hgl-ai#3017: tree's own Git commands take the second lock.
 #[tokio::test]
 async fn a_cancel_ends_the_wait_for_the_lock_of_the_shared_clone() {

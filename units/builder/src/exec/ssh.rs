@@ -2445,7 +2445,8 @@ impl Executor for Ssh {
     fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
         let roots = [src.to_owned()];
         let script = self.dialect.git(src, super::FETCH_MAIN);
-        let fetched = self.exec_until("git", &roots, &script, super::FETCH_LIMIT, cancel);
+        let limit = self.waits.get().fetch_main;
+        let fetched = self.exec_until("git", &roots, &script, limit, cancel);
         if cancel.is_cancelled() {
             // The caller holds the lock of the fetch until this returns.
             self.settle(Some(src))?;

@@ -437,8 +437,6 @@ fn program_dirs(program: &Path) -> impl Iterator<Item = PathBuf> {
         .filter_map(|p| p.parent()?.canonicalize().ok())
 }
 
-/// The limit of one fetch of main. It holds locks that other builds wait for.
-const FETCH_LIMIT: Duration = Duration::from_secs(10 * 60);
 const FETCH_MAIN: &[&str] = &[
     "fetch",
     "--no-auto-maintenance",

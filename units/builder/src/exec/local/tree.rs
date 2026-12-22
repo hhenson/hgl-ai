@@ -194,7 +194,7 @@ impl Local {
             .launcher
             .start("fetch", &[dir], &[])?
             .git_config_from(src)
-            .capture_within(&cmd, super::super::FETCH_LIMIT, cancel)?;
+            .capture_within(&cmd, self.waits.get().fetch_main, cancel)?;
         ensure!(result.status.success(), "cannot fetch origin/main");
         Ok(())
     }
