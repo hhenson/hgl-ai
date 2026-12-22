@@ -1,7 +1,8 @@
 //! `hgl-test`: `hgl test`'s case lines (`passed|FAILED|not run  rejection|executable  id`)
 //! with their indented details, its totals when no case line is printed, and the
 //! compiler's diagnostics (`error[code]: message` then `┌─ file:line:col` or
-//! `--> file:line:col`; `file:line:col: message`; `hgl: message`).
+//! `--> file:line:col`; `file:line:col: message`; `hgl: message`). `hgl` prints its
+//! progress with the same prefix, and a progress line is no error.
 
 use std::sync::LazyLock;
 
@@ -30,6 +31,18 @@ static AT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PROBLEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?P<file>[^\s:][^:]*\.hgl):(?P<line>\d+):(?P<col>\d+): (?P<msg>.+)$").unwrap()
+});
+/// The progress lines of `hgl` (`crates/hgl_cli/src/progress.rs` in hgl-compiler): a
+/// phase that began, goes on or ended, and the summary. Each phase is named here, so a
+/// line of any other shape is still an error.
+static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
+    let time = r"(?:\d+m\d{2}|\d+\.\d{2})s";
+    let phase = "reading|checking|lowering|preparing the runtime library|generating|compiling\
+                 |linking|running|testing";
+    Regex::new(&format!(
+        r"^hgl: (?:(?:{phase})(?:\.\.\.|(?:(?::|\.\.\.) .+|\.\.\.)? \({time}\))|done: .+; {time} in all)$"
+    ))
+    .unwrap()
 });
 
 pub fn parse(log: &[u8]) -> Parsed {
@@ -101,7 +114,9 @@ pub fn parse(log: &[u8]) -> Parsed {
             f.line = c["line"].parse().ok();
             f.col = c["col"].parse().ok();
             p.push(f);
-        } else if let Some(m) = t.strip_prefix("hgl: ") {
+        } else if let Some(m) = t.strip_prefix("hgl: ")
+            && !PROGRESS.is_match(t)
+        {
             p.push(Found::new(Severity::Error, m, l.start, l.end));
         }
         i += 1;

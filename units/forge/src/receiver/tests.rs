@@ -67,6 +67,12 @@ fn a_bad_file_keeps_the_last_good_settings() {
     });
     write("never");
     assert_eq!(config().unwrap().check_limit, "9s");
+    // Every hook of every push reads that file. The log says it once.
+    let said = || std::fs::read_to_string(report::file(&place)).unwrap_or_default();
+    let before = said();
+    assert!(before.contains("settings refused"), "{before}");
+    assert_eq!(config().unwrap().check_limit, "9s");
+    assert_eq!(said(), before);
     // Another branch is guarded from the first good file that names it.
     write("9s");
     let text = std::fs::read_to_string(&place.file).unwrap() + "main = \"release\"\n";

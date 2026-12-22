@@ -2,16 +2,16 @@
 use super::*;
 use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
 
-pub(super) async fn joined() -> (Player, Ctx) {
-    let (p, _, ctx) = prepared().await;
-    play(&ctx, &ready(4, HEAD, None)).await;
+pub(super) async fn joined() -> (Player, Ctx, Answering) {
+    let (p, _, ctx, answering) = answered().await;
     play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
     play(&ctx, &pr(6, "read", HEAD, None)).await;
+    play(&ctx, &ready(4, HEAD, None)).await;
     assert!(one(&ctx).await.choice.is_ok());
-    (p, ctx)
+    (p, ctx, answering)
 }
 
-// joined() has already published three decisions. Put the joining facts
+// joined() has already published three decisions, the land step last. Put the joining facts
 // and subsequent inputs on EVT so fetch can find each original by ID.
 pub(super) fn index(p: &Player, events: &mut [Message]) {
     for mut m in [
@@ -43,7 +43,7 @@ fn next_writer(seq: u64) -> Message {
 
 #[tokio::test]
 async fn newer_push_back_to_a_retires_b_and_requires_fresh_a_proof() {
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     let mut b = pr(7, "synchronized-with-files", NEXT, None);
     b.body["whole"] = json!(true);
     play(&ctx, &b).await;
@@ -86,7 +86,7 @@ async fn newer_push_back_to_a_retires_b_and_requires_fresh_a_proof() {
 
 #[tokio::test]
 async fn absent_comparison_preserves_files_but_explicit_partial_parks() {
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     let expected = one(&ctx).await;
     // The push retains the whole comparison, but needs a fresh read.
     play(&ctx, &pr(7, "synchronized", HEAD, None)).await;
@@ -107,12 +107,12 @@ async fn absent_comparison_preserves_files_but_explicit_partial_parks() {
 
 #[tokio::test]
 async fn conflicting_label_head_and_base_edit_need_fresh_evidence() {
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     let mut labels = pr(7, "labelled", NEXT, None);
     labels.body["names"] = json!(["tier-3"]);
     play(&ctx, &labels).await;
     assert!(one(&ctx).await.choice.is_err());
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     let mut edit = pr(8, "opened", HEAD, None);
     edit.body = json!({"kind":"pull-request-edited","revision":{"updated_at":"2026-12-20T09:00:00Z","fingerprint":"a".repeat(64)}});
     play(&ctx, &edit).await;
@@ -127,7 +127,7 @@ async fn conflicting_label_head_and_base_edit_need_fresh_evidence() {
 
 #[tokio::test]
 async fn only_a_current_read_proves_non_draft() {
-    let (_p, _, ctx) = prepared().await;
+    let (_p, _, ctx, _a) = answered().await;
     play(&ctx, &ready(4, HEAD, None)).await;
     play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("draft"));
@@ -145,7 +145,7 @@ async fn only_a_current_read_proves_non_draft() {
 #[tokio::test]
 async fn latest_matching_claim_survives_a_conflicting_claim_before_binding() {
     for valid in [None, Some(40)] {
-        let (_p, _, ctx) = prepared().await;
+        let (_p, _, ctx, _a) = answered().await;
         play(&ctx, &ready(4, HEAD, None)).await;
         play(&ctx, &ready(5, HEAD, valid)).await;
         play(&ctx, &ready(6, HEAD, Some(41))).await;
@@ -157,7 +157,7 @@ async fn latest_matching_claim_survives_a_conflicting_claim_before_binding() {
 
 #[tokio::test]
 async fn replayed_ids_preserve_ready_and_both_label_orders_after_rotation() {
-    let (p, ctx) = joined().await;
+    let (p, ctx, _a) = joined().await;
     play(&ctx, &ready(7, HEAD, None)).await;
     let mut raised = pr(8, "labelled", HEAD, None);
     raised.body["names"] = json!(["tier-3"]);
@@ -179,7 +179,7 @@ async fn replayed_ids_preserve_ready_and_both_label_orders_after_rotation() {
 
 #[tokio::test]
 async fn skipped_publication_precedes_its_replacement() {
-    let (p, _, ctx) = prepared().await;
+    let (p, _, ctx, _a) = answered().await;
     play(&ctx, &ready(4, HEAD, None)).await;
     play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
     let mut read = pr(6, "read", HEAD, None);
@@ -211,7 +211,7 @@ async fn a_start_and_end_must_agree_and_prove_any_prior_link() {
         ("host", "elsewhere"),
         ("model", "other-model"),
     ] {
-        let (_p, ctx) = joined().await;
+        let (_p, ctx, _a) = joined().await;
         let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
         start.body["family"] = json!("one");
         start.body["model"] = json!("model-a");
@@ -220,7 +220,7 @@ async fn a_start_and_end_must_agree_and_prove_any_prior_link() {
         assert!(one(&ctx).await.choice.is_err(), "{key}");
     }
     for prior in [None, Some("event-3"), Some("other")] {
-        let (_p, ctx) = joined().await;
+        let (_p, ctx, _a) = joined().await;
         let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
         let mut end = writer(8);
         for m in [&mut start, &mut end] {
@@ -256,7 +256,7 @@ fn topic(seq: u64, role: &str) -> Message {
 
 #[tokio::test]
 async fn a_topic_ready_requires_the_control_author_on_this_task() {
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     assert!(matches!(
         service().handle(&ctx, &topic(7, "reviewer")).await,
         Handled::Refused(_)
@@ -276,7 +276,7 @@ async fn a_topic_ready_requires_the_control_author_on_this_task() {
 
 #[tokio::test]
 async fn missing_tier_three_defaults_are_not_empty_prefixes() {
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     let mut d = service();
     // The owner supplies the effective prefixes. Use the relevant entry
     // from default_tier3_paths on a neutral repository, in either path order.
@@ -329,7 +329,7 @@ async fn missing_tier_three_defaults_are_not_empty_prefixes() {
 #[tokio::test]
 async fn risk_high_survives_removal_without_owner_evidence() {
     for issue in [false, true] {
-        let (p, ctx) = joined().await;
+        let (p, ctx, _a) = joined().await;
         let baseline = one(&ctx).await.choice.unwrap().assessment;
         assert_eq!((baseline.tier, baseline.review_receipt), (2, false));
         let cleared = if issue {
@@ -375,7 +375,7 @@ async fn risk_high_survives_removal_without_owner_evidence() {
 
 #[tokio::test]
 async fn large_comparison_and_writer_history_fit_each_document() {
-    let (p, _, ctx) = prepared().await;
+    let (p, _, ctx, _a) = answered().await;
     for n in 4..=204 {
         let mut end = writer(n);
         end.body["id"] = json!(format!("20261220T090000Z-writer-{n}"));
@@ -428,7 +428,7 @@ pub(super) fn sync(seq: u64, head: &str, push: u64) -> Message {
 // which occurrence of A a Ready and its independent proofs belong to.
 #[tokio::test]
 async fn recovery_of_intervening_push_invalidates_the_first_ready() {
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     play(&ctx, &sync(8, HEAD, 78)).await;
     play(&ctx, &sync(7, NEXT, 77)).await;
     let step = one(&ctx).await;
@@ -456,7 +456,7 @@ async fn recovery_of_returning_push_joins_pending_proofs_by_place() {
         [7, 9, 8, 10, 11, 12],
         [8, 12, 10, 11, 9, 7],
     ] {
-        let (p, ctx) = joined().await;
+        let (p, ctx, _a) = joined().await;
         index(&p, &mut events);
         for seq in order {
             play(&ctx, &events[seq - 7]).await;
@@ -474,7 +474,7 @@ async fn recovery_keeps_the_latest_draft_read_in_both_directions() {
             [7, 8, 9, 10, 11, 12],
             [10, 9, 7, 11, 12, 8],
         ] {
-            let (p, ctx) = joined().await;
+            let (p, ctx, _a) = joined().await;
             let mut events = [
                 sync(7, NEXT, 77),
                 sync(8, HEAD, 78),
@@ -511,7 +511,8 @@ async fn recovery_checks_both_carried_stamps_and_requires_a_writer() {
         (json!(["previous"]), json!(["two"]), true, false),
         (json!(["previous"]), json!(["previous"]), true, true),
     ] {
-        let (p, _, ctx, _) = setup().await;
+        let (p, unit, ctx, _) = setup().await;
+        let _a = p.answer_requests(&unit).await;
         revise(&p, "rules", "doc.rules.rules", |r| {
             r["models"]["model-a"] = json!({"family":"one"});
         })
@@ -548,7 +549,7 @@ async fn recovery_checks_both_carried_stamps_and_requires_a_writer() {
 
 #[tokio::test]
 async fn recovery_rejects_cycles_between_no_change_turns() {
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     for (seq, prior) in [(7, "event-8"), (8, "event-7")] {
         let mut end = writer(seq);
         end.body["id"] = json!(format!("20261220T090000Z-no-change-{seq}"));
@@ -561,7 +562,7 @@ async fn recovery_rejects_cycles_between_no_change_turns() {
 
 #[tokio::test]
 async fn recovery_bounds_storage_as_writers_follow_a_large_comparison() {
-    let (p, ctx) = joined().await;
+    let (p, ctx, _a) = joined().await;
     let mut open = pr(7, "opened-with-files", HEAD, Some(12));
     open.body["files"] = json!([""]);
     open.body["files"] = json!(["x".repeat(1_047_279 - open.encode().len())]);
@@ -589,7 +590,7 @@ async fn recovery_bounds_storage_as_writers_follow_a_large_comparison() {
 
 #[tokio::test]
 async fn recovery_collects_abandoned_parts_without_deleting_a_newer_revision() {
-    let (p, ctx) = joined().await;
+    let (p, ctx, _a) = joined().await;
     let large = |seq, prefix: &str| {
         let mut m = pr(seq, "opened-with-files", HEAD, Some(12));
         m.body["files"] = json!([prefix.to_owned() + &"x".repeat(600_000)]);

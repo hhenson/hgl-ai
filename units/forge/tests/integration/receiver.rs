@@ -9,7 +9,7 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -46,11 +46,18 @@ fn ok(cmd: &mut Command) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+fn ok_both(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{cmd:?}: {}", text(&out));
+    text(&out)
+}
+
 fn write(path: &Path, text: &str, mode: u32) {
     std::fs::write(path, text).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+const README: &str = include_str!("../../README.md");
 const RULES: &str = "doc.rules.rules";
 const BUILD: &str = "doc.builder.build.20261222-120000-ab0001";
 /// The receiver's own identity, for a tree without its contract file.
@@ -181,12 +188,17 @@ impl Forge {
         let mut cmd = Command::new("forgejo");
         cmd.arg("--config").arg(dir.join("app.ini")).args(args);
         cmd.env("HOME", dir).env("GIT_CONFIG_NOSYSTEM", "1");
+        let path = std::env::var("PATH").unwrap();
+        cmd.env("PATH", format!("{}/bin:{path}", dir.display()));
         cmd
     }
 
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        std::fs::create_dir(root.join("bin")).unwrap();
+        let program = env!("CARGO_BIN_EXE_hgl-ai-forge");
+        std::os::unix::fs::symlink(program, root.join("bin/hgl-ai-forge")).unwrap();
         let at = address();
         let user = ok(Command::new("id").arg("-un"));
         let secret = |kind: &str| ok(Command::new("forgejo").args(["generate", "secret", kind]));
@@ -443,6 +455,16 @@ impl<'a> Repo<'a> {
         cmd
     }
 
+    /// `show`, which takes no repository.
+    fn show(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-forge"));
+        cmd.args(["receive", "--config"]);
+        cmd.arg(self.state().join("receiver.toml"));
+        cmd.arg("--state").arg(self.state());
+        cmd.args(["--push", "1", "show"]);
+        cmd
+    }
+
     fn install(&self) {
         let state = self.state();
         std::fs::create_dir(&state).unwrap();
@@ -479,17 +501,31 @@ impl<'a> Repo<'a> {
             &format!(
                 "#!/bin/sh\nPATH={s}/bin:$PATH\nin=$(cat)\n\
                  stop() {{ [ -p {s}/$1 ] || return 0; echo $PPID $$ > {s}/$1.at; read x < {s}/$1; }}\n\
-                 case \"$1 $in\" in prepared*{MAIN}*) stop before;; committed*{MAIN}*) stop after;; esac\n\
+                 case \"$1 $in\" in prepared*{MARK}*) stop before;; committed*{MAIN}*) stop after;; esac\n\
                  printf '%s\\n' \"$in\" | {run} --push $PPID $1 2>> {s}/refusals; rc=$?\n\
                  case \"$1 $in\" in committed*{MAIN}*) stop done;; esac\n\
                  [ $rc = 0 ] || exit 1\n\
-                 case \"$1 $in\" in prepared*{MAIN}*) stop held;; esac\n\
+                 case \"$1 $in\" in prepared*{MARK}*) stop held;; esac\n\
                  [ $1 != committed ] || printf '%s\\n' \"$in\" >> {s}/committed\n\
                  exit 0\n",
                 s = state.display()
             ),
             0o700,
         );
+    }
+
+    /// The two hooks as the README gives them, with its two names filled in.
+    fn install_as_documented(&self) {
+        let state = self.state().display().to_string();
+        for name in ["reference-transaction", "pre-receive.d/receiver"] {
+            let (_, after) = README
+                .split_once(&format!("`hooks/{name}`:\n\n```sh\n"))
+                .unwrap();
+            let (hook, _) = after.split_once("```").unwrap();
+            let hook = hook.replace("FILE", &format!("{state}/receiver.toml"));
+            let hook = hook.replace("STATE", &state);
+            write(&self.bare("owner").join("hooks").join(name), &hook, 0o755);
+        }
     }
 
     /// Change one setting. The hook reads the file on its next run.
@@ -566,6 +602,15 @@ impl<'a> Repo<'a> {
         self.push_many("lander", "owner", &[&main, &format!("{mark}:{MARK}")])
     }
 
+    fn fence(&self, mark: &str) -> Command {
+        self.push_many("lander", "owner", &[&format!("{mark}:{MARK}")])
+    }
+
+    /// What `renew` replaces.
+    fn seed(&self) -> PathBuf {
+        self.state().join(format!("{}.id", self.id))
+    }
+
     fn at(&self, name: &str) -> String {
         let out = self.local("owner", &["rev-parse", "--verify", "-q", name]);
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
@@ -574,6 +619,30 @@ impl<'a> Repo<'a> {
     fn assert_unmoved(&self, why: &str) {
         assert_eq!(self.at(MAIN), self.base, "{why}");
         assert_eq!(self.at(MARK), self.mark, "{why}");
+    }
+
+    /// Nothing says how a push ended, so a question, a fence and a landing are
+    /// all refused, and the reason names the operator's way out.
+    fn assert_unrecorded(&self, landing: &str) {
+        let object = self.commit("lander", &[]);
+        let fence = self.mark_after(&self.mark, None);
+        for mut push in [
+            self.push_many(
+                "lander",
+                "owner",
+                &[&format!("{object}:refs/lander/probe/x")],
+            ),
+            self.fence(&fence),
+            self.landing(landing),
+        ] {
+            let out = push.output().unwrap();
+            assert!(!out.status.success(), "{push:?}");
+            let said = text(&out);
+            assert!(said.contains("is not recorded"), "{said}");
+            assert!(said.contains(&format!("`renew {}`", self.id)), "{said}");
+            assert!(!said.contains("hgl-receiver "), "{said}");
+            self.assert_unmoved("not recorded");
+        }
     }
 
     fn assert_landed(&self, mark: &str) {
@@ -666,6 +735,11 @@ impl<'a> Repo<'a> {
             .process_group(0)
             .spawn()
             .unwrap()
+    }
+
+    /// The receiver's own log.
+    fn reports(&self) -> String {
+        std::fs::read_to_string(self.state().join("receiver.log")).unwrap_or_default()
     }
 
     fn refusals(&self) -> String {
@@ -1138,9 +1212,9 @@ fn ended(process: &OwnedFd) {
 
 /// The holder ends with the push it serves. An unfinished push leaves no lock.
 #[tokio::test]
-async fn a_killed_push_lets_go_without_landing() {
+async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     let forge = Forge::start().await;
-    let r = Repo::new(&forge, "killed", false).await;
+    let mut r = Repo::new(&forge, "killed", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
     r.arm("held");
     let mut push = Repo::spawn(&mut r.landing(&mark));
@@ -1150,11 +1224,22 @@ async fn a_killed_push_lets_go_without_landing() {
     r.open("held");
     assert!(!push.wait_with_output().unwrap().status.success());
     r.assert_unmoved("killed");
-    // No hook said how that push ended, but its holder did.
     ended(&holder);
+    let said = r.reports();
+    let line = format!(
+        "the push that lands pull request 1 at {} was killed",
+        r.head
+    );
+    assert!(said.contains(&line) && said.contains("`renew "), "{said}");
+    // Both refs are where they were. A backup put back looks the same.
+    r.assert_unrecorded(&mark);
+    let next = r.commit("writer", &[&r.head]);
+    ok(r.push("writer", "owner", &format!("{next}:refs/heads/other")));
+    ok(&mut r.receive("renew"));
+    r.receiver = r.probe(None).receiver;
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
     ok(&mut r.landing(&mark));
     r.assert_landed(&mark);
-    let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
     assert_eq!(r.at(TASK), next);
 }
@@ -1314,8 +1399,7 @@ async fn a_restart_of_the_forge_keeps_both_locks_until_git_commits() {
     assert_eq!(r.at(TASK), next);
     let out = dismisser.wait_with_output().unwrap();
     assert_eq!(text(&out).trim(), "1");
-    let said = r.refusals();
-    assert!(!said.contains("landed at"), "{said}");
+    assert_eq!(r.reports(), "");
 }
 
 /// Git commits without asking again, so the loss can only be reported.
@@ -1334,7 +1418,7 @@ async fn a_landing_that_lost_a_lock_is_reported() {
         let out = push.wait_with_output().unwrap();
         assert!(out.status.success(), "{name}: {}", text(&out));
         r.assert_landed(&mark);
-        let said = r.refusals();
+        let said = r.reports();
         let line = format!(
             "pull request 1 landed at {}, but its locks were lost",
             r.head
@@ -1343,6 +1427,59 @@ async fn a_landing_that_lost_a_lock_is_reported() {
         if name == "source" {
             // As the README says: a killed Git leaves its lock behind.
             assert!(r.bare("owner").join(format!("{TASK}.lock")).exists());
+        }
+    }
+}
+
+/// With the README's hooks and nothing else, on a push that succeeds: Git and
+/// the forge drop what such a hook prints. The holder is killed when it has been
+/// asked and has not answered, by the `sqlite3` that it started.
+#[tokio::test]
+async fn a_report_arrives_with_the_documented_hooks() {
+    let forge = Forge::start().await;
+    let real = ok(Command::new("sh").args(["-c", "command -v sqlite3"]));
+    let kill = format!(
+        "#!/bin/sh\nwhile IFS= read -r line; do\n\
+         case $line in ROLLBACK*) kill -9 $PPID;; esac\n\
+         printf '%s\\n' \"$line\"\ndone | {real} \"$@\"\n"
+    );
+    write(&forge.path("bin/sqlite3"), &kill, 0o755);
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    for hub in [true, false] {
+        let r = Repo::new(&forge, if hub { "heard" } else { "alone" }, false).await;
+        r.install_as_documented();
+        // An override needs no hub, so it also lands without one.
+        let mut land = r.land().await;
+        land.rules = None;
+        if !hub {
+            let file = r.state().join("receiver.toml");
+            let text = std::fs::read_to_string(&file).unwrap();
+            let gone = format!("nats://127.0.0.1:{port}");
+            write(&file, &text.replace(forge.hub.url(), &gone), 0o600);
+        }
+        let mark = r.mark_after(&r.mark, Some(land));
+        ok(&mut r.landing(&mark));
+        r.assert_landed(&mark);
+        let said = r.reports();
+        let line = format!("pull request 1 landed at {}, but its locks", r.head);
+        assert_eq!(said.matches(&line).count(), 1, "{said}");
+        assert_eq!(said.contains("the hub did not take"), !hub, "{said}");
+        let shown = ok_both(&mut r.show());
+        assert!(shown.contains(&line), "{shown}");
+        let events = forge.hub.admin().get_stream("EVT").await.unwrap();
+        let sent = events
+            .get_last_raw_message_by_subject("evt.receiver.report")
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&sent.payload).unwrap();
+        // The second landing could not send its own.
+        assert_eq!(sent["env"]["about"]["repo"], "heard");
+        assert_eq!(sent["env"]["about"]["pr"], 1);
+        if hub {
+            assert_eq!(sent["env"]["about"]["head"], r.head);
+            assert!(sent["body"]["text"].as_str().unwrap().contains(&line));
         }
     }
 }
@@ -1364,7 +1501,7 @@ async fn a_lock_that_gives_no_answer_is_reported_and_released() {
     let out = push.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
-    assert!(r.refusals().contains("gave no answer"), "{}", r.refusals());
+    assert!(r.reports().contains("gave no answer"), "{}", r.reports());
     ended(&holder);
     let next = r.commit("writer", &[&r.head]);
     ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
@@ -1398,7 +1535,7 @@ async fn the_hook_and_the_holder_wait_by_the_same_figure() {
         signal(server, libc::SIGCONT);
         r.reached("done", &mut push);
         r.assert_landed(&mark);
-        let said = r.refusals();
+        let said = r.reports();
         assert!(said.contains("gave no answer"), "{said}");
         assert!(!said.contains("settings refused"), "{said}");
         let socket = r.state().join(format!("{server}.sock"));
@@ -1501,16 +1638,113 @@ async fn a_backup_put_back_in_place_is_refused_until_renewed() {
     r.assert_landed(&mark);
 }
 
+/// The hook's answer cannot be taken back, so `renew` lets that push end first.
+/// It comes here when the hook has ended and Git has not written a ref yet.
+#[tokio::test]
+async fn a_renewal_waits_for_an_accepted_push() {
+    let forge = Forge::start().await;
+    for lands in [true, false] {
+        let mut r = Repo::new(&forge, if lands { "landing" } else { "fence" }, false).await;
+        let land = r.land().await;
+        let mark = r.mark_after(&r.mark, lands.then_some(land));
+        let mut push = if lands {
+            r.landing(&mark)
+        } else {
+            r.fence(&mark)
+        };
+        r.arm("held");
+        let mut push = Repo::spawn(&mut push);
+        let server = r.past_the_hook(&mut push);
+        let old = std::fs::read(r.seed()).unwrap();
+        let mut renew = Repo::spawn(&mut r.receive("renew"));
+        let mut said = String::new();
+        let mut err = BufReader::new(renew.stderr.take().unwrap());
+        err.read_line(&mut said).unwrap();
+        // Without a wait it has ended by now, and the old attempt still commits.
+        let waits = said.contains(&format!("waiting for push {server}"));
+        let kept = std::fs::read(r.seed()).unwrap() == old;
+        r.assert_unmoved("not committed yet");
+        signal(server, libc::SIGCONT);
+        let out = push.wait_with_output().unwrap();
+        assert!(waits && kept, "renewed under an accepted push: {said}");
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(r.at(MARK), mark);
+        assert_eq!(r.at(MAIN), if lands { &*r.merge } else { &*r.base });
+        assert!(renew.wait().unwrap().success());
+        assert_ne!(std::fs::read(r.seed()).unwrap(), old);
+        // Nothing that names the old identity commits from here on.
+        let late = r.fence(&r.mark_after(&mark, None)).output().unwrap();
+        assert!(text(&late).contains("names another receiver"));
+        assert_eq!(r.at(MARK), mark);
+        r.receiver = r.probe(None).receiver;
+        ok(&mut r.fence(&r.mark_after(&mark, None)));
+    }
+}
+
+/// The hook has checked the identity, and the holder has not taken its locks.
+#[tokio::test]
+async fn a_landing_renewed_before_its_locks_moves_nothing() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "between", false).await;
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
+    r.arm("before");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    r.reached("before", &mut push);
+    // The next `sqlite3` is the holder's.
+    r.arm("database");
+    r.open("before");
+    r.reached("database", &mut push);
+    ok(&mut r.receive("renew"));
+    r.open("database");
+    assert!(!push.wait_with_output().unwrap().status.success());
+    r.assert_unmoved("renewed");
+    let said = r.refusals();
+    assert!(said.contains("names another receiver"), "{said}");
+}
+
+/// A fence has no holder. Its hook comes to the record's lock while a renewal
+/// has it, here played by the test.
+#[tokio::test]
+async fn a_fence_that_waits_for_a_renewal_moves_nothing() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "turn", false).await;
+    r.arm("before");
+    let mut push = Repo::spawn(&mut r.fence(&r.mark_after(&r.mark, None)));
+    r.reached("before", &mut push);
+    let path = r.state().join(format!("{}.lock", r.id));
+    let lock = std::fs::File::open(&path).unwrap();
+    lock.lock().unwrap();
+    let opened = opening(&path);
+    r.open("before");
+    assert!(readable(&opened, push.id()), "{}", r.refusals());
+    write(&r.seed(), &hgl_ai_kit::hub::new_id(), 0o600);
+    drop(lock);
+    assert!(!push.wait_with_output().unwrap().status.success());
+    r.assert_unmoved("renewed");
+    let said = r.refusals();
+    assert!(said.contains("names another receiver"), "{said}");
+}
+
+/// Can be read once a process has opened `path`.
+fn opening(path: &Path) -> OwnedFd {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `path` ends in NUL. The new descriptor is ours alone.
+    unsafe {
+        let fd = libc::inotify_init1(libc::IN_CLOEXEC);
+        assert!(fd >= 0);
+        assert!(libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN) >= 0);
+        OwnedFd::from_raw_fd(fd)
+    }
+}
+
 /// Both refs are committed, and the forge dies before its hook records that.
 /// A backup from before the landing then looks like a push that never landed.
+/// The holder may look before the backup is back, after it, or never.
 #[tokio::test]
 async fn a_backup_from_before_an_unrecorded_landing_is_refused() {
     let forge = Forge::start().await;
-    for (name, holder_dies, why) in [
-        ("told", false, "not where this receiver left it"),
-        ("untold", true, "is not recorded"),
-    ] {
-        let mut r = Repo::new(&forge, name, false).await;
+    for holder_looks in ["first", "last", "never"] {
+        let mut r = Repo::new(&forge, holder_looks, false).await;
         r.back_up();
         let mark = r.mark_after(&r.mark, Some(r.land().await));
         r.arm("after");
@@ -1520,26 +1754,31 @@ async fn a_backup_from_before_an_unrecorded_landing_is_refused() {
         end(hook, libc::SIGKILL);
         let holder = lockers(server)[0];
         let gone = pidfd(holder).unwrap();
-        if holder_dies {
-            end(holder, libc::SIGKILL);
+        match holder_looks {
+            "last" => signal(holder, libc::SIGSTOP),
+            "never" => end(holder, libc::SIGKILL),
+            _ => {}
         }
         end(server, libc::SIGKILL);
-        ended(&gone);
         push.wait_with_output().unwrap();
         r.disarm("after");
-        // Where the push put them the refs prove the landing.
-        assert_eq!(r.probe(None).receiver, r.receiver);
-        r.restore();
-        let object = r.commit("lander", &[]);
-        let fence = r.mark_after(&r.mark, None);
-        for spec in [
-            format!("{object}:refs/lander/probe/x"),
-            format!("{fence}:{MARK}"),
-        ] {
-            let out = r.push("lander", "owner", &spec).output().unwrap();
-            assert!(!out.status.success(), "{name}: {spec}");
-            assert!(text(&out).contains(why), "{name}: {}", text(&out));
-            r.assert_unmoved(name);
+        if holder_looks == "last" {
+            r.restore();
+            signal(holder, libc::SIGCONT);
+            ended(&gone);
+        } else {
+            ended(&gone);
+            // Where the push put them the refs prove the landing.
+            assert_eq!(r.probe(None).receiver, r.receiver);
+            r.restore();
+        }
+        if holder_looks == "first" {
+            let fence = r.mark_after(&r.mark, None);
+            let out = r.fence(&fence).output().unwrap();
+            assert!(text(&out).contains("not where this receiver left it"));
+            r.assert_unmoved("restored");
+        } else {
+            r.assert_unrecorded(&mark);
         }
         ok(&mut r.receive("renew"));
         r.receiver = r.probe(None).receiver;

@@ -2269,3 +2269,96 @@ async fn landing_recovers_only_the_expected_retained_precheck_delivery() {
         );
     }
 }
+
+/// hgl-ai#3233: a tree records one branch at a time; the task's `ready` for its other
+/// pull request is still routed to a reviewer.
+#[tokio::test]
+async fn ready_is_routed_while_the_tasks_tree_is_on_another_branch() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let mut tree = f.bus.trees().await.unwrap().remove(0);
+    tree.branch = Some("codex/980-next-slice".into());
+    f.bus.tree_put(&tree).await.unwrap();
+    let seq = f.ready("unit tests").await;
+    f.run(&f.fixture(), &()).await.unwrap();
+    let outputs = f.outputs(seq).await;
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert_eq!(outputs[0].kind, Kind::Review);
+    assert_eq!(outputs[0].recipient.as_str(), "r1");
+}
+
+/// hgl-ai#3233: a pre-check that cannot be made parks its own `ready` and fails no
+/// pass, and its fetch presents the configured forge token.
+#[tokio::test]
+async fn an_unmakeable_precheck_parks_its_ready_without_failing_the_pass() {
+    use crate::testutil::forgejo::git::Repos;
+
+    let Some(mut f) = Flow::new(&[("PC-3", "mechanical", "active")]).await else {
+        return;
+    };
+    // The head is not in the remote, so the fetch fails after it has authenticated.
+    let repos = Repos::new();
+    let http = super::git_http::GitHttp::start(repos.forge.clone()).await;
+    let seq = f.ready("unit tests").await;
+    let mut fx = f.fixture();
+    fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url = http.url.clone();
+    f.run(&fx, &()).await.unwrap();
+    assert!(f.outputs(seq).await.is_empty());
+    let checkpoint = f.bus.state_get("coord.routing").await.unwrap().unwrap();
+    let state: Value = serde_json::from_str(&checkpoint.value).unwrap();
+    assert_eq!(state["waiting"][seq.to_string()], 7);
+    let header = crate::forge::git_read_header(&fx.s, "alpha").unwrap();
+    assert_eq!(http.authorization(), Some(header));
+}
+
+/// hgl-ai#3233: `doctor`'s question has the answer the pre-check's fetch would get.
+#[tokio::test]
+async fn fetch_check_names_the_git_step_and_never_gits_text() {
+    use crate::testutil::forgejo::git::Repos;
+
+    let Some(f) = Flow::new(&[]).await else {
+        return;
+    };
+    let repos = Repos::new();
+    let mut fx = f.fixture();
+    let url = &mut fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url;
+    *url = repos.forge.display().to_string();
+    crate::precheck::check_fetch(&fx.s, "alpha", None)
+        .await
+        .unwrap();
+    fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url = "/no/such/repository".into();
+    let e = crate::precheck::check_fetch(&fx.s, "alpha", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.ends_with("fetch check failed: git ls-remote: repository not found"),
+        "{e}"
+    );
+    assert!(!e.contains("/no/such"), "{e}");
+}
+
+/// hgl-ai#3233: a comment alone starts the watchdog's clock but routes nothing, and
+/// the alert says that.
+#[tokio::test]
+async fn watchdog_says_a_comment_only_ready_has_no_note() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    f.ready_note(HEAD, "test Ready");
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(60)).to_rfc3339();
+    f.comments.last_mut().unwrap()["created_at"] = json!(at);
+    f.infos[0].note = Some(crate::bot::NoteState::Ready);
+    f.infos[0].ready_at = Some(at);
+    f.run(&f.fixture(), &Pending).await.unwrap();
+    let outputs = f.outputs(1).await;
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert!(
+        outputs[0]
+            .body
+            .contains("no Ready note for this head on the hub"),
+        "{}",
+        outputs[0].body
+    );
+}

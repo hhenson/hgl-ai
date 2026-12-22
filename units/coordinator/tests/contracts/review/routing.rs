@@ -121,6 +121,23 @@ async fn setup_candidate(
     main: Option<&str>,
     initial: Option<Message>,
 ) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx) = setup_unopened(day, neon, main, initial).await;
+    let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
+    if architect {
+        opened.body["files"] = json!(["design/card"])
+    }
+    play(&ctx, &opened).await;
+    play(&ctx, &pr(6, "read", HEAD, Some(12))).await;
+    (p, unit, ctx, ready(7, HEAD, Some(40)))
+}
+
+/// The same candidate before anything proves which task owns its PR.
+async fn setup_unopened(
+    day: u8,
+    neon: bool,
+    main: Option<&str>,
+    initial: Option<Message>,
+) -> (Player, UnitToml, Ctx) {
     let (p, unit, ctx, _) = setup().await;
     revise(&p,"rules","doc.rules.rules",|r|{
         r["tasks_in_hand"]=json!(0);
@@ -147,18 +164,26 @@ async fn setup_candidate(
     labels(&p, &ctx, 1, "demo", 12, "sensitive").await;
     play(&ctx, &pr(2, "unlabelled", HEAD, None)).await;
     if let Some(w) = initial {
+        implementor(&p, 12).await;
         play(&ctx, &w).await;
     }
     if let Some(main) = main {
         play(&ctx, &status(4, main)).await;
     }
-    let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
-    if architect {
-        opened.body["files"] = json!(["design/card"])
-    }
-    play(&ctx, &opened).await;
-    play(&ctx, &pr(6, "read", HEAD, Some(12))).await;
-    (p, unit, ctx, ready(7, HEAD, Some(40)))
+    (p, unit, ctx)
+}
+
+// The bridge's document for the worker that wrote the change.
+async fn implementor(p: &Player, issue: u64) {
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":issue});
+    p.connect("bridge.host-a")
+        .doc_create(
+            &format!("doc.bridge.seat.worker.impl.demo.{issue}"),
+            json!({"seat":worker,"repo":"demo","issue":issue,"bindings":[
+                {"number":1,"host":"host-a","account":"claude-a","model":"model-a"}]}),
+        )
+        .await
+        .unwrap();
 }
 
 fn receipt(note: &Message, seq: u64, model: &str, verdict: &str) -> Message {
@@ -197,7 +222,10 @@ async fn final_history(p: &Player, bindings: Value) {
     let worker: Seat = serde_json::from_value(seat.clone()).unwrap();
     let key = format!("doc.bridge.seat.{}", worker.key().unwrap());
     p.connect("bridge.host-b")
-        .doc_create(&key, json!({"seat":seat, "bindings":bindings}))
+        .doc_create(
+            &key,
+            json!({"seat":seat,"repo":seat["repo"],"issue":seat["issue"],"bindings":bindings}),
+        )
         .await
         .unwrap();
 }
@@ -804,7 +832,7 @@ async fn bridge_wrote(p: &Player, request: &Message) {
     let seat: Seat = serde_json::from_value(worker.clone()).unwrap();
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
     p.connect("bridge.host-b")
-        .doc_create(&key, json!({"seat":worker,"bindings":[binding]}))
+        .doc_create(&key, json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],"bindings":[binding]}))
         .await
         .unwrap();
 }
@@ -833,6 +861,8 @@ async fn next_round(verified: bool) {
     play(&ctx, &finding).await;
     play(&ctx, &arch(11, HEAD)).await;
     assert_eq!(asks(&p).len(), 1);
+    // Only a proven finding goes back to the author.
+    assert_eq!(all(&p, "note.sendback").len(), usize::from(verified));
     let mut push = pr(12, "synchronized-with-files", NEXT, Some(12));
     push.body["files"] = json!(["design/card"]);
     push.body["whole"] = json!(true);
@@ -1067,7 +1097,7 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
 
 #[path = "routing/altered.rs"]
 mod altered;
-use altered::{Altered, expire};
+use altered::{Altered, during, expire, keeping};
 
 #[path = "routing/recovery.rs"]
 mod recovery;
@@ -1080,3 +1110,12 @@ mod writers;
 
 #[path = "routing/tuning.rs"]
 mod tuning;
+
+#[path = "routing/sendbacks.rs"]
+mod sendbacks;
+
+#[path = "routing/landing.rs"]
+mod landing;
+
+#[path = "routing/closing.rs"]
+mod closing;

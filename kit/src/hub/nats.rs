@@ -52,9 +52,9 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
-    Seat, SendReceipt, binding, check_durable, check_event_filters, check_inbox_filters,
-    check_kv_key, check_message_stream, check_name, event_step, first_after, gap_before, is_host,
-    is_sender, is_token, reply_kind, unit_of,
+    Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable, check_event_filters,
+    check_inbox_filters, check_kv_key, check_message_stream, check_name, event_step, first_after,
+    gap_before, is_host, is_sender, is_token, reply_kind, stream_and_subject, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -279,6 +279,17 @@ impl Conn {
         stream.map_err(|e| self.failed(&format!("opening stream {name}"), e))
     }
 
+    /// What the hub says of stream `name` now: a request at each call.
+    async fn stream_info(&self, name: &str) -> Result<jetstream::stream::Info> {
+        let subject = format!("{API_PREFIX}.STREAM.INFO.{name}");
+        self.guarded(&subject, async {
+            let stream = self.js.get_stream(name).await;
+            let stream = stream.map_err(|e| self.failed(&format!("reading stream {name}"), e))?;
+            Ok(stream.cached_info().clone())
+        })
+        .await
+    }
+
     async fn consumer_info(
         &self,
         stream: &str,
@@ -482,6 +493,7 @@ impl NatsHub {
             config,
             consumer,
             last: None,
+            watched: None,
         })
     }
 
@@ -772,6 +784,35 @@ struct Reader {
     /// The stream sequence of the last message given, after which an ephemeral reader
     /// made again starts.
     last: Option<u64>,
+    /// Of a watch: the document, and when its bucket was made. In another one, `last` is
+    /// the place of nothing that it has read.
+    watched: Option<(String, time::OffsetDateTime)>,
+}
+
+impl Reader {
+    /// The bucket of a watch is still the one that it began in. Asked after a consumer is
+    /// made, it holds of that consumer too: a creation time never comes back.
+    async fn check_bucket(&self) -> Result<()> {
+        let Some((name, made)) = &self.watched else {
+            return Ok(());
+        };
+        let info = self.conn.stream_info(&self.stream).await?;
+        if goes_on(*made, self.last, info.created, info.state.last_sequence) {
+            return Ok(());
+        }
+        Err(bucket_made_again(name))
+    }
+}
+
+/// A stream made at `created` and now at `end` is the one made at `made` that has given
+/// `last`. One put back from an older copy keeps its time and ends before it.
+fn goes_on(
+    made: time::OffsetDateTime,
+    last: Option<u64>,
+    created: time::OffsetDateTime,
+    end: u64,
+) -> bool {
+    created == made && last.is_none_or(|last| last <= end)
 }
 
 #[async_trait]
@@ -811,7 +852,7 @@ impl Pull for Reader {
             config.deliver_policy = DeliverPolicy::ByStartSequence { start_sequence };
         }
         self.consumer = self.conn.open(&self.stream, config).await?;
-        Ok(())
+        self.check_bucket().await
     }
 
     fn connected(&self) -> bool {
@@ -863,9 +904,14 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
 }
 
 fn stored_place(stream: &str, seq: u64, published: time::OffsetDateTime) -> Result<Place> {
-    let accepted_at = Time::from_timestamp(published.unix_timestamp(), published.nanosecond())
+    let accepted_at = hub_time(published)
         .ok_or_else(|| HubError::Invalid(format!("invalid publish time at {stream}/{seq}")))?;
     Ok(Place::new(stream, seq).with_accepted_at(accepted_at))
+}
+
+/// A time that the hub gave, with its nanoseconds. `None`: it cannot be held.
+fn hub_time(t: time::OffsetDateTime) -> Option<Time> {
+    Time::from_timestamp(t.unix_timestamp(), t.nanosecond())
 }
 
 /// Where and when the hub put `msg`, and how many times it is given: from its JetStream metadata,
@@ -1439,14 +1485,25 @@ impl Hub for NatsHub {
     }
 
     async fn events_tail(&self) -> Result<Place> {
-        let subject = format!("{API_PREFIX}.STREAM.INFO.{EVENTS}");
-        let conn = &self.conn;
-        let stream = conn.guarded(&subject, async {
-            let stream = conn.js.get_stream(EVENTS).await;
-            stream.map_err(|e| conn.failed(&format!("reading stream {EVENTS}"), e))
-        });
-        let last = stream.await?.cached_info().state.last_sequence;
+        let last = self.conn.stream_info(EVENTS).await?.state.last_sequence;
         Ok(Place::new(EVENTS, last))
+    }
+
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        let (stream, subject) = stream_and_subject(of)?;
+        let info = self.conn.stream_info(&stream).await?;
+        let created = hub_time(info.created).ok_or_else(|| {
+            HubError::Invalid(format!(
+                "invalid creation time of {stream}: {}",
+                info.created
+            ))
+        })?;
+        Ok(StreamState {
+            stream,
+            subject,
+            created,
+            last: info.state.last_sequence,
+        })
     }
 
     async fn event_next(
@@ -1556,25 +1613,25 @@ impl Hub for NatsHub {
         let bucket = bucket(unit);
         // From a sequence, not the last revision: a reader made again before its first pull
         // starts where this one did, so no revision written meanwhile is passed over.
-        let store = self.store(&bucket).await?;
-        let current = store.entry(key).await;
+        // The bucket is asked first, and not its kept handle, which says what it was once.
+        let stream = format!("KV_{bucket}");
+        let info = self.conn.stream_info(&stream).await?;
+        let current = self.store(&bucket).await?.entry(key).await;
         let current = current.map_err(|e| self.conn.failed(&format!("reading {name}"), e))?;
         let start_sequence = match current {
             Some(e) if e.operation == kv::Operation::Put => e.revision,
             Some(e) => e.revision + 1,
-            None => {
-                let status = store.status().await;
-                let status =
-                    status.map_err(|e| self.conn.failed(&format!("reading {bucket}"), e))?;
-                status.info.state.last_sequence + 1
-            }
+            None => info.state.last_sequence + 1,
         };
         let config = pull::Config {
             deliver_policy: DeliverPolicy::ByStartSequence { start_sequence },
             filter_subject: format!("$KV.{bucket}.{key}"),
             ..Default::default()
         };
-        let reader = self.reader(&format!("KV_{bucket}"), config).await?;
+        let mut reader = self.reader(&stream, config).await?;
+        reader.watched = Some((name.to_owned(), info.created));
+        reader.last = Some(start_sequence - 1);
+        reader.check_bucket().await?;
         let name = name.to_owned();
         Ok(pulled(reader)
             // doc_delete publishes PURGE. Keep skipping raw DEL and server
@@ -1636,8 +1693,7 @@ mod tests {
     #[tokio::test]
     async fn a_watch_skips_a_raw_kv_delete_but_reports_a_document_purge() {
         use crate::testing::layout::{LaidOut, Layout};
-        let layout =
-            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["state"]).await;
         let hub = server
             .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
@@ -1659,8 +1715,7 @@ mod tests {
     #[tokio::test]
     async fn inbox_handles_disappearance_and_replacement_after_inspection() {
         use crate::testing::layout::{LaidOut, Layout};
-        let layout =
-            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["bridge.host-a"]).await;
         let hub = server
             .connect("bridge.host-a", Arc::new(crate::ScriptedClock::at_epoch()))
@@ -1715,8 +1770,7 @@ mod tests {
     #[tokio::test]
     async fn inbox_reopen_rechecks_the_current_durable() {
         use crate::testing::layout::{LaidOut, Layout};
-        let layout =
-            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
         let server = LaidOut::start(&layout, &["bridge.host-a"]).await;
         let hub = server
             .connect("bridge.host-a", Arc::new(crate::ScriptedClock::at_epoch()))
@@ -1744,6 +1798,21 @@ mod tests {
         let after = stream.consumer_info(&name).await.unwrap();
         assert_eq!(after.config.filter_subjects, other);
         assert_eq!(after.config.max_ack_pending, 1);
+    }
+
+    #[test]
+    fn a_reader_goes_on_only_in_the_stream_it_began_in() {
+        let made = time::OffsetDateTime::UNIX_EPOCH;
+        let later = made + Duration::from_nanos(1);
+        for (last, created, end, on) in [
+            (None, made, 0, true),
+            (Some(20), made, 20, true),
+            (Some(20), made, 19, false),
+            (Some(20), later, 30, false),
+            (None, later, 0, false),
+        ] {
+            assert_eq!(goes_on(made, last, created, end), on, "{last:?} {end}");
+        }
     }
 
     fn refusal(code: u64) -> ConsumerError {

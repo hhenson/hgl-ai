@@ -361,10 +361,15 @@ impl Handler {
                 } else {
                     ensure!(body["kind"] == "custom", "invalid role test");
                 }
+                ensure!(body.get("notify_parts").is_none(), "foreign notify");
                 if bound {
                     // The answer finds the asker by the envelope's seat parts.
                     ensure!(body.get("notify").is_none(), "foreign notify");
                 } else {
+                    ensure!(
+                        body.get("notify").is_none_or(|n| *n == self.cfg.name),
+                        "foreign notify"
+                    );
                     body["notify"] = json!(self.cfg.name);
                 }
                 Some(if kind == "req.builder.run" {
@@ -409,6 +414,7 @@ impl Handler {
             if let Some(reference) = body.get("id") {
                 row["ref"] = reference.clone();
             }
+            replies::plan(&mut row, ask, &body);
             about.ask = Some(key.to_owned());
             if kind.starts_with("req.") {
                 row["request"] = json!({"sender":self.bus.hub.identity(),"role":self.cfg.role,"body":body,"about":about});
@@ -666,6 +672,7 @@ mod relay_tests {
             contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -699,6 +706,7 @@ mod relay_tests {
             contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let host = kit::testing::player::PLAYED_HOST;
         let name = "worker.debug.demo.12";
@@ -1243,6 +1251,7 @@ mod relay_tests {
             contracts: handler.bus.contracts.clone(),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         fill_legacy_seat(&handler).await;
         let mut doc = handler.doc.lock().await;
@@ -1316,6 +1325,7 @@ mod relay_tests {
             contracts: handler.bus.contracts.clone(),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let sender = &handler.bus;
         let mailbox = format!("doc.bridge.replay.{}", sender.hub.host().unwrap());
@@ -1724,6 +1734,7 @@ mod relay_tests {
             contracts: bus.contracts.clone(),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let mut cfg = handler.cfg.clone();
         cfg.binding["host"] = json!(opts.host);
@@ -2037,7 +2048,8 @@ mod relay_tests {
             };
             let mut doc = handler.doc.lock().await;
             let mut next = doc.value.clone();
-            dispatch::clear_answers(&mut next, &msg);
+            let ids = dispatch::closed(&next, &msg);
+            dispatch::clear(&mut next, &ids);
             doc.save(&owner, next).await.unwrap();
             snapshot.open();
         };
@@ -2103,10 +2115,10 @@ mod relay_tests {
         let mut next = doc.value.clone();
         let pending = events::pending(&next).unwrap();
         // Recovering admission of the sending turn cannot cancel its own asks.
-        dispatch::clear_answers(&mut next, &close);
+        dispatch::clear(&mut next, &dispatch::closed(&doc.value, &close));
         assert_eq!(next, doc.value);
         next.as_object_mut().unwrap().remove("turn");
-        dispatch::clear_answers(&mut next, &close);
+        dispatch::clear(&mut next, &dispatch::closed(&doc.value, &close));
         assert_eq!(next["asks"], json!([doc.value["asks"][1]]));
         assert_eq!(next["events"], json!([doc.value["events"][1]]));
         doc.save(&handler.bus, next).await.unwrap();

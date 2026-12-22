@@ -1143,7 +1143,16 @@
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 50
+            "maximum": 1000
+          }
+        },
+        "step_peaks_kept": {
+          "type": "object",
+          "description": "The passing runs whose peaks are kept for each step, never fewer than `step_peak_runs`.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
           }
         },
         "step_min_jobs": {

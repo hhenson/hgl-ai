@@ -36,6 +36,11 @@
     "parallel_safe": {"type": "boolean"},
     "memory_per_job_mib": {"type": "integer", "minimum": 1},
     "job_budget_mib": {"type": "integer", "minimum": 1},
+    "min_jobs": {
+      "description": "v2 `min_jobs`: the least jobs the step is given on a busy host, while memory allows; the reader's own setting where absent. As v2's check, the reader refuses it without `memory_per_job_mib`, or where that many jobs do not fit `job_budget_mib` (`memcap_gb` where there is none). It is held in 32 bits: a reader also refuses more than 4294967295, which v1 cannot say as a `maximum` (a contract only grows).",
+      "type": "integer",
+      "minimum": 1
+    },
     "cargo_group": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
     "cxx_cache": {
       "type": "object",

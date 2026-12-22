@@ -86,10 +86,12 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     }
 
     let (old, new, newer) = (HEAD.to_string(), "b".repeat(40), "c".repeat(40));
+    // The other pull request has its own head: a `ready` at a present head is never old.
+    let other = "9".repeat(40);
     let read_pr = |pr: u64, head: &str| {
         let pulls = serde_json::json!({"pullRequests": {"nodes": [
             {"number": pr, "headRefOid": head, "headRefName": "codex/q980-fix", "baseRefName": "main"},
-            {"number": 8, "headRefOid": HEAD, "headRefName": "codex/q981-other", "baseRefName": "main"}
+            {"number": 8, "headRefOid": other, "headRefName": "codex/q981-other", "baseRefName": "main"}
         ]}});
         let response = serde_json::json!({"data": {
             "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
@@ -167,7 +169,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
 
     // r1 now has more queued work than r2, but the review still out at the old head
     // follows the new head to r1.
-    let queued = note(Kind::Review, &s.controller, "alpha", 8, HEAD, "Queued");
+    let queued = note(Kind::Review, &s.controller, "alpha", 8, &other, "Queued");
     let queued = Note {
         sender: s.controller.clone(),
         recipient: r1.clone(),

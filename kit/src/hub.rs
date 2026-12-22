@@ -1088,6 +1088,15 @@ pub trait Hub: Send + Sync {
         Err(HubError::Invalid("bounded reads are unsupported".into()))
     }
 
+    /// The stream that holds what `of` names, asked of the hub at each call, in one
+    /// answer. `of` is one event filter (`evt.forge.pr`, `evt.builder.>`), or a document
+    /// or a filter over the documents of one unit (`doc.rules.fleet`,
+    /// `doc.owner.thread.>`). A stream that the hub does not have is an error, as is a
+    /// hub that does not answer.
+    async fn stream_state(&self, _of: &str) -> Result<StreamState> {
+        Err(HubError::Invalid("stream states are unsupported".into()))
+    }
+
     /// One step of a read of the events after `after` up to and including `through`, a
     /// place that [`Self::events_tail`] gave: the event at the next place, or the gap
     /// there. Begin after sequence zero, and go on after [`EventStep::place`]. Each place
@@ -1134,12 +1143,30 @@ pub trait Hub: Send + Sync {
 
     /// The current value, if any, then subsequent writes and deletions. A deletion
     /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
-    /// A purge may discard unread revisions.
+    /// A purge may discard unread revisions. A bucket that is deleted and made again
+    /// counts its revisions anew, so the watch then ends with an error, whatever they are:
+    /// watch and read the document again.
     async fn doc_watch(&self, name: &str) -> Result<Revisions>;
 
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
     /// (`state_keys`).
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>>;
+}
+
+/// A stream as the hub has it now, and what was asked for as that stream names it
+/// ([`Hub::stream_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamState {
+    /// [`EVENTS`], or a unit's bucket as its stream, `KV_doc_<unit>`.
+    pub stream: String,
+    /// The subject or filter in the stream: `evt.forge.pr`, `$KV.doc_owner.thread.>`.
+    pub subject: String,
+    /// When the hub made the stream, to the nanosecond. A stream that was deleted and
+    /// made again has another time.
+    pub created: Time,
+    /// The last sequence that the stream gave, of any subject and also of a record that
+    /// it no longer holds; zero before the first.
+    pub last: u64,
 }
 
 /// One step of a bounded read of the events ([`Hub::event_next`]).
@@ -1182,6 +1209,40 @@ fn event_step(subject: &str, bytes: &[u8], place: Place) -> EventStep {
             reason,
         }),
     }
+}
+
+/// The stream that holds what `of` names, and `of` as a subject of that stream
+/// ([`Hub::stream_state`]).
+fn stream_and_subject(of: &str) -> Result<(String, String)> {
+    if of.starts_with("evt.") {
+        check_event_filters(&[of.to_owned()])?;
+        return Ok((EVENTS.to_owned(), of.to_owned()));
+    }
+    let parts = of
+        .strip_prefix("doc.")
+        .and_then(|rest| rest.split_once('.'));
+    let good = |keys: &str| {
+        let last = keys.split('.').count() - 1;
+        let token =
+            |(i, t): (usize, &str)| t == "*" || (t == ">" && i == last) || check_kv_key(t).is_ok();
+        keys.split('.').enumerate().all(token)
+    };
+    match parts {
+        Some((unit, keys)) if is_token(unit) && good(keys) => {
+            let bucket = nats::bucket(unit);
+            Ok((format!("KV_{bucket}"), format!("$KV.{bucket}.{keys}")))
+        }
+        _ => Err(HubError::Invalid(format!(
+            "{of:?} is not a filter of evt. or of doc.<unit>."
+        ))),
+    }
+}
+
+/// Why a watch of the document `name` ended with its bucket ([`Hub::doc_watch`]).
+fn bucket_made_again(name: &str) -> HubError {
+    HubError::Invalid(format!(
+        "the watch of {name} ended: its bucket was made again"
+    ))
 }
 
 /// Filters of events only, `evt.` and tokens, `*` for one and `>` for the rest.
@@ -1317,6 +1378,49 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_a_subject_of_one_stream() {
+        for (of, stream, subject) in [
+            ("evt.forge.pr", "EVT", "evt.forge.pr"),
+            ("evt.*.up", "EVT", "evt.*.up"),
+            ("evt.>", "EVT", "evt.>"),
+            ("doc.rules.fleet", "KV_doc_rules", "$KV.doc_rules.fleet"),
+            ("doc.a-b.k/1=x.y", "KV_doc_a-b", "$KV.doc_a-b.k/1=x.y"),
+            (
+                "doc.owner.thread.>",
+                "KV_doc_owner",
+                "$KV.doc_owner.thread.>",
+            ),
+            ("doc.owner.*.open", "KV_doc_owner", "$KV.doc_owner.*.open"),
+        ] {
+            let got = stream_and_subject(of).unwrap();
+            assert_eq!(got, (stream.to_owned(), subject.to_owned()), "{of}");
+        }
+        for of in [
+            "",
+            "evt",
+            "evt.",
+            "evt.>.x",
+            "evt.a b",
+            "note.w1",
+            "req.rules.x",
+            "doc",
+            "doc.rules",
+            "doc.rules.",
+            "doc..x",
+            "doc.*.x",
+            "doc.>",
+            "doc.rules.a..b",
+            "doc.rules.>.x",
+            "doc.rules.a*",
+            "doc.rules.a b",
+            "$KV.doc_rules.fleet",
+        ] {
+            let got = stream_and_subject(of);
+            assert!(matches!(got, Err(HubError::Invalid(_))), "{of:?}: {got:?}");
+        }
+    }
+
+    #[test]
     fn only_a_request_can_name_a_fleet_host() {
         let env = |kind: &str, host: &str| {
             Draft::new(kind, Value::Null)
@@ -1444,13 +1548,10 @@ mod tests {
     /// `envelope.v1`'s examples: each `ok` one is read, and no `bad` one.
     #[test]
     fn an_envelope_that_envelope_v1_refuses_is_not_read() {
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../contracts/common/envelope.v1.examples"
-        );
+        let dir = crate::testing::data::contracts().join("common/envelope.v1.examples");
         let mut seen = 0;
         for (kind, good) in [("ok", true), ("bad", false)] {
-            for entry in std::fs::read_dir(format!("{dir}/{kind}")).unwrap() {
+            for entry in std::fs::read_dir(dir.join(kind)).unwrap() {
                 let path = entry.unwrap().path();
                 let env: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                 let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));

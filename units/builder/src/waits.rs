@@ -1,0 +1,363 @@
+//! The builder's waits, `[builder.waits]` of the host file. A running builder reads the
+//! table again, so a change needs no restart. A bad table changes nothing: the last good
+//! one stays in force, and the hub shows it with why the new one was refused.
+use hgl_ai_kit::{Clock, settings};
+use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::watch;
+
+/// The longest that a sign of life may hold.
+pub(crate) const MOST_ALIVE_FOR: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Waits {
+    /// Between two reads of this table.
+    #[serde(with = "text")]
+    pub reread: Duration,
+    /// Between two tries to free a checkout that a command may still write.
+    #[serde(with = "text")]
+    pub kept_retry: Duration,
+    /// Between two tries to take a queued build after the hub did not answer.
+    #[serde(with = "text")]
+    pub owner_retry: Duration,
+    /// The limit of one fetch of main. It holds locks that other builds wait for.
+    #[serde(with = "text")]
+    pub fetch_main: Duration,
+    /// Between TERM and KILL for what a remote command left.
+    #[serde(with = "text")]
+    pub remote_grace: Duration,
+    /// For the rest of a remote step's output once its session has ended. What still runs
+    /// there can hold the output open.
+    #[serde(with = "text")]
+    pub step_output: Duration,
+    /// How long a former builder's cap has after its TERM to end its command.
+    #[serde(with = "text")]
+    pub cap_grace: Duration,
+    /// Between two signs of life.
+    #[serde(with = "text")]
+    pub alive_every: Duration,
+    /// How long a sign of life holds. It goes with the sign, so the peers use this
+    /// builder's value and not their own.
+    #[serde(with = "text")]
+    pub alive_for: Duration,
+    /// Before the rules document is watched again after its watch ended, and between two
+    /// tries to show the step figures in force.
+    #[serde(with = "text")]
+    pub rules_retry: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            reread: Duration::from_secs(30),
+            kept_retry: Duration::from_secs(30),
+            owner_retry: Duration::from_secs(30),
+            fetch_main: Duration::from_secs(600),
+            remote_grace: Duration::from_secs(10),
+            step_output: Duration::from_secs(5),
+            cap_grace: Duration::from_secs(25),
+            alive_every: Duration::from_secs(30),
+            // Four signs: a slow hub or a short restart does not move work.
+            alive_for: Duration::from_secs(120),
+            rules_retry: Duration::from_secs(30),
+        }
+    }
+}
+
+impl Waits {
+    /// Its refusals name a field and never a value: whatever was pasted there by mistake
+    /// must not reach a log or the hub.
+    fn of(table: &toml::Table) -> Result<Self, String> {
+        let mut waits = Self::default();
+        for (key, value) in table {
+            let field = match key.as_str() {
+                "reread" => &mut waits.reread,
+                "kept_retry" => &mut waits.kept_retry,
+                "owner_retry" => &mut waits.owner_retry,
+                "fetch_main" => &mut waits.fetch_main,
+                "remote_grace" => &mut waits.remote_grace,
+                "step_output" => &mut waits.step_output,
+                "cap_grace" => &mut waits.cap_grace,
+                "alive_every" => &mut waits.alive_every,
+                "alive_for" => &mut waits.alive_for,
+                "rules_retry" => &mut waits.rules_retry,
+                _ => return Err("waits has a key that is not known".into()),
+            };
+            *field = value
+                .as_str()
+                .and_then(settings::parse_duration)
+                .ok_or_else(|| format!("waits.{key} is not a duration such as 30s or 2m"))?;
+        }
+        waits.check().map(|()| waits)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let within = |name: &str, value: Duration, least: u64, most: u64| {
+            if (least..=most).contains(&value.as_secs()) {
+                Ok(())
+            } else {
+                Err(format!("waits.{name} is not from {least}s to {most}s"))
+            }
+        };
+        within("reread", self.reread, 1, 3600)?;
+        within("kept_retry", self.kept_retry, 1, 3600)?;
+        within("owner_retry", self.owner_retry, 1, 3600)?;
+        within("fetch_main", self.fetch_main, 10, 3600)?;
+        // cap gives its own command 5 s after a TERM, and the remote kill as a whole has
+        // 30 s to answer.
+        within("remote_grace", self.remote_grace, 6, 20)?;
+        within("step_output", self.step_output, 1, 60)?;
+        // cap uses its own grace once for the command and once for what that left.
+        let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
+        within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        within("rules_retry", self.rules_retry, 1, 3600)?;
+        within("alive_every", self.alive_every, 1, 1800)?;
+        // One sign may be late or lost.
+        let two = 2 * self.alive_every.as_secs();
+        within("alive_for", self.alive_for, two, MOST_ALIVE_FOR.as_secs())
+    }
+}
+
+/// `30s`, `2m`, as the kit reads a duration.
+mod text {
+    use super::*;
+    use serde::{Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{}s", d.as_secs()))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let s = String::deserialize(d)?;
+        settings::parse_duration(&s)
+            .ok_or_else(|| D::Error::custom("not a duration such as 30s or 2m"))
+    }
+}
+
+/// What the hub shows of the waits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub in_force: Waits,
+    /// Why the host file's table is not in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// The waits in force, shared by everything that waits. Without a file, the defaults.
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    file: Option<PathBuf>,
+    shown: Arc<watch::Sender<Shown>>,
+}
+
+impl Live {
+    /// The waits of the host file `file`, read at once.
+    pub fn of(file: PathBuf) -> Self {
+        let live = Self {
+            file: Some(file),
+            shown: Default::default(),
+        };
+        live.reread();
+        live
+    }
+
+    pub fn get(&self) -> Waits {
+        self.shown.borrow().in_force.clone()
+    }
+
+    pub fn shown(&self) -> Shown {
+        self.shown.borrow().clone()
+    }
+
+    /// After a restart with a bad table: `last`, which this builder had in force before.
+    pub fn restore(&self, last: Waits) {
+        self.shown.send_if_modified(|shown| {
+            let bad = shown.refused.is_some() && shown.in_force != last && last.check().is_ok();
+            if bad {
+                shown.in_force = last;
+            }
+            bad
+        });
+    }
+
+    /// Read the table again. A bad one is refused as a whole.
+    pub fn reread(&self) {
+        #[derive(Deserialize)]
+        struct Table {
+            #[serde(default)]
+            waits: toml::Table,
+        }
+        let Some(file) = &self.file else { return };
+        let read = settings::load_from::<Table>(file, "builder")
+            // The errors' own texts quote the file.
+            .map_err(|e| match e {
+                settings::ConfigError::Read { source, .. } => {
+                    format!("the host file cannot be read: {}", source.kind())
+                }
+                settings::ConfigError::Parse { .. } => "the host file is not TOML".into(),
+                _ => "builder or its waits is not a table".into(),
+            })
+            .and_then(|table| Waits::of(&table.waits));
+        self.shown.send_if_modified(|shown| {
+            let new = match read {
+                Ok(in_force) => Shown {
+                    in_force,
+                    refused: None,
+                },
+                Err(why) => Shown {
+                    in_force: shown.in_force.clone(),
+                    refused: Some(why),
+                },
+            };
+            let changed = *shown != new;
+            if changed {
+                match &new.refused {
+                    None => tracing::info!(waits = ?new.in_force, "waits changed"),
+                    Some(why) => tracing::warn!(%why, in_force = ?new.in_force, "waits refused"),
+                }
+                *shown = new;
+            }
+            changed
+        });
+    }
+
+    /// Its `changed` returns at the next change of the waits.
+    pub fn changes(&self) -> watch::Receiver<Shown> {
+        self.shown.subscribe()
+    }
+
+    /// Wait for the time that `pick` takes from the waits in force. A change counts from
+    /// the start of the wait.
+    pub async fn pause(&self, clock: &dyn Clock, pick: impl Fn(&Waits) -> Duration) {
+        let mut shown = self.shown.subscribe();
+        let start = clock.now();
+        loop {
+            let wait = pick(&shown.borrow_and_update().in_force);
+            tokio::select! {
+                () = clock.until(start + wait) => return,
+                changed = shown.changed() => changed.expect("the sender lives in self"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt as _;
+    use hgl_ai_kit::clock::ScriptedClock;
+
+    fn file(dir: &tempfile::TempDir, waits: &str) -> PathBuf {
+        let path = dir.path().join("host.toml");
+        let text = format!("[builder]\nhost = 'host-a'\n{waits}");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_bad_table_keeps_the_last_good_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::of(file(&dir, ""));
+        assert_eq!(live.shown(), Shown::default());
+        file(
+            &dir,
+            "[builder.waits]\nkept_retry = '2m'\nremote_grace = '12s'\nstep_output = '8s'\n",
+        );
+        live.reread();
+        let good = live.get();
+        assert_eq!(good.kept_retry, Duration::from_secs(120));
+        assert_eq!(good.remote_grace, Duration::from_secs(12));
+        assert_eq!(good.step_output, Duration::from_secs(8));
+        assert_eq!(good.reread, Waits::default().reread);
+        for (bad, why) in [
+            (
+                "[builder.waits]\nkept_retry = '0s'\n",
+                "waits.kept_retry is not from 1s to 3600s",
+            ),
+            (
+                "[builder.waits]\nfetch_main = '9s'\n",
+                "waits.fetch_main is not from 10s to 3600s",
+            ),
+            (
+                "[builder.waits]\nremote_grace = '5s'\n",
+                "waits.remote_grace is not from 6s",
+            ),
+            (
+                "[builder.waits]\nstep_output = '2m'\n",
+                "waits.step_output is not from 1s to 60s",
+            ),
+            (
+                "[builder.waits]\ncap_grace = '20s'\n",
+                "waits.cap_grace is not from 21s to 300s",
+            ),
+            (
+                "[builder.waits]\nalive_every = '70s'\n",
+                "waits.alive_for is not from 140s to 3600s",
+            ),
+            (
+                "[builder.waits]\nkept_retry = 'credential'\n",
+                "waits.kept_retry is not a duration such as 30s or 2m",
+            ),
+            (
+                "[builder.waits]\nkept_retry = ['credential']\n",
+                "waits.kept_retry is not a duration such as 30s or 2m",
+            ),
+            (
+                "[builder.waits]\ncredential = '1s'\n",
+                "waits has a key that is not known",
+            ),
+            (
+                "waits = 'credential'\n",
+                "builder or its waits is not a table",
+            ),
+            ("credential = 'x\n", "the host file is not TOML"),
+            (
+                "credential = 1\ncredential = 2\n",
+                "the host file is not TOML",
+            ),
+        ] {
+            file(&dir, bad);
+            live.reread();
+            let shown = live.shown();
+            assert_eq!(shown.in_force, good, "{bad}");
+            let refused = shown.refused.unwrap();
+            assert!(refused.contains(why), "{refused}");
+            assert!(!refused.contains("credential"), "{refused}");
+        }
+        file(&dir, "");
+        live.reread();
+        assert_eq!(live.shown(), Shown::default());
+    }
+
+    #[test]
+    fn a_restart_with_a_bad_table_takes_up_the_last_good_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = Waits {
+            kept_retry: Duration::from_secs(90),
+            ..Default::default()
+        };
+        let live = Live::of(file(&dir, ""));
+        live.restore(last.clone());
+        assert_eq!(live.get(), Waits::default());
+        let live = Live::of(file(&dir, "[builder.waits]\nreread = '0s'\n"));
+        live.restore(last.clone());
+        assert_eq!(live.get(), last);
+        assert!(live.shown().refused.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_counts_from_the_start_of_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ScriptedClock::at_epoch();
+        let live = Live::of(file(&dir, "[builder.waits]\nkept_retry = '1h'\n"));
+        let mut wait = std::pin::pin!(live.pause(&clock, |w| w.kept_retry));
+        assert!(wait.as_mut().now_or_never().is_none());
+        clock.advance(chrono::Duration::seconds(40));
+        assert!(wait.as_mut().now_or_never().is_none());
+        file(&dir, "[builder.waits]\nkept_retry = '50s'\n");
+        live.reread();
+        assert!(wait.as_mut().now_or_never().is_none());
+        clock.advance(chrono::Duration::seconds(10));
+        wait.await;
+    }
+}

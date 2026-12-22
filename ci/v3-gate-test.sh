@@ -23,6 +23,8 @@ STUB
 chmod +x "$work/bin/cargo"
 for tool in nats-server forgejo node npm; do ln -s cargo "$work/bin/$tool"; done
 export PATH="$work/bin:$PATH"
+# Only the attempt cases below are a build.
+unset HGL_AI_BUILD_ID HGL_AI_BUILD_DIR
 cd "$work/repo"
 git init -q
 echo /target/ >.gitignore
@@ -255,6 +257,62 @@ reject 'unsupported envelope reference'
 grep -F 'FAIL units/other: recipe.toml' "$work/out"
 reject 'unsupported envelope reference' --hub
 grep -F 'FAIL units/rules: recipe.toml' "$work/out"
+
+# A second attempt of a build runs only what has not passed, at the same tree and base.
+git restore --source="$good" --staged --worktree .
+echo '# fixture' >>ci/v3-hub-units.txt
+cat >>units/other/recipe.toml <<'TOML'
+[[step]]
+name = "flaky"
+run = 'test -f "$LOG.fixed"'
+TOML
+commit
+mkdir "$work/build"
+attempt() {
+  # A subshell: some shells keep an assignment made on a function call.
+  (HGL_AI_BUILD_ID=$1 HGL_AI_BUILD_DIR="$work/build" HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^)
+  export HGL_AI_BUILD_ID HGL_AI_BUILD_DIR HGL_AI_STRUCTURE_BASE
+  shift
+  "$@")
+}
+ran() { grep -qx "$1" "$LOG"; }
+skipped() { grep -F "$1: passed in an earlier attempt" "$work/out"; }
+attempt b1 reject 'FAIL units/other: recipe.toml'
+ran first && ran other
+touch "$LOG.fixed"
+attempt b1 gate >"$work/out"
+skipped units/first
+! ran first && ran other
+# The verdict still names every target.
+grep -E '^v3-gate: pass:.* units/first units/other$' "$work/out"
+attempt b1 gate >"$work/out"
+skipped units/other
+test ! -s "$LOG"
+# Another build, an untracked file, a named target and another tree each run it again.
+attempt b2 gate >"$work/out"
+ran first && ran other
+echo stray >stray
+attempt b2 gate >"$work/out"
+ran first && ran other
+rm stray
+attempt b2 gate first >"$work/out"
+ran first
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+attempt b2 gate >"$work/out"
+ran first && ran other
+# No pass is kept of a target that left the checkout changed.
+rm "$LOG.fixed"
+sed 's/^run = .test -f.*/run = "echo stray >stray"/' units/other/recipe.toml >"$work/stray"
+cp "$work/stray" units/other/recipe.toml
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+attempt b3 gate >"$work/out"
+rm units/other/stray
+attempt b3 gate >"$work/out"
+skipped units/first
+ran other
+rm units/other/stray
 
 # Repeated invocations share one Cargo manifest path.
 sort -u "$LOG.runner" >"$work/manifests"

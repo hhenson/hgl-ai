@@ -26,6 +26,7 @@ pub mod request;
 pub mod selection;
 pub mod store;
 pub mod summary;
+pub mod waits;
 pub use build::ProtoError;
 pub use hgl_ai_kit::clock::parse_stamp;
 pub use recipe::{Need, ParserKind, Recipe, RecipeError, Step, StepTrigger};

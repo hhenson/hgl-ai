@@ -210,6 +210,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             size(w.request_bytes),
             w.reason.as_str(),
         );
+        if let Some(figures) = &w.figures {
+            let _ = writeln!(o, "  figures: {}", cut(figures, 900));
+        }
     }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
@@ -460,6 +463,8 @@ mod tests {
             serde_json::json!({"step": "fmt", "reason": "paused",
                 "request_bytes": G / 8, "pool_bytes": 159 * G})
         );
+        s.admission.as_mut().unwrap().figures = Some("step_small_mib=0 (changed T)".into());
+        assert!(super::render(&s).contains("  figures: step_small_mib=0 (changed T)\n"));
         s.status = BuildStatus::Pass;
         assert!(!super::render(&s).contains("waiting:"));
     }

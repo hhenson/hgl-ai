@@ -1630,13 +1630,13 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "211357bce665d80d7b0b0fb4560a7f826412990f",
+                "f9e0a70c990d8349a32fb9983ccd935799255640",
                 true
             ),
             (
                 "core",
                 "hgl_core",
-                "9ca7aee956c5f01b2f82aac419956220b2faf2a6",
+                "430dc5c79c143451b3dd2216fa28a41beb422776",
                 false
             ),
         ]
@@ -1876,7 +1876,7 @@ fn hgl_core_run_output_step_and_selection() {
     );
 }
 
-/// hgl-ai#1771: hgl_std runs `hgl test hgl tests --target hgraph` on Linux with
+/// hgl-ai#1771: hgl_std runs `hgl test --target hgraph` on Linux with
 /// Core's compiler pin and Core's compiler step (so one cached release build
 /// serves both recipes), and takes the SDK and deps from the builder's sdk
 /// table.
@@ -1929,8 +1929,10 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
 
     let tests = step_of(&std, "tests-cpp");
     let run = tests.run_for(Platform::Linux).unwrap();
+    // hgl-ai#3313: roots given as arguments hide hgl.toml, and with it the
+    // library's native provider.
     assert!(
-        run.contains("\"$hgl\" test hgl tests --target hgraph\n")
+        run.contains("\"$hgl\" test --target hgraph\n")
             && run.contains("sed -n 's/^HGL_HGRAPH_SDK=//p'")
             && run.contains("export HGL_HGRAPH_SDK=\"$sdk\""),
         "{run}"
@@ -2176,6 +2178,28 @@ fn hgl_core_conformance_execution_selection() {
         ["conformance-map", "compiler"],
         "real-time execution remains opt-in"
     );
+}
+
+/// hgl-ai#2932: a pass may follow the base's tree only where every command the step runs was
+/// read and uses the base's files alone. Audit a step before you add it here.
+#[test]
+fn only_audited_comparisons_follow_the_bases_tree() {
+    let read = |text| Recipe::parse(text).unwrap();
+    let ai = read(include_str!("../../../recipes/hgl-ai.toml"));
+    let compiler = read(include_str!("../../../recipes/hgl-compiler.toml"));
+    let steps = |recipe: &Recipe, opted: bool| -> Vec<String> {
+        recipe
+            .steps
+            .iter()
+            .filter(|s| s.requires_base() && s.compares_base_tree() == opted)
+            .map(|s| s.name.clone())
+            .collect()
+    };
+    assert_eq!(steps(&ai, true), ["test-schedule", "structure"]);
+    // `units/checks change` finds a batch's members by commit ancestry.
+    assert_eq!(steps(&ai, false), ["v3", "v3-hub"]);
+    assert_eq!(steps(&compiler, true), ["check-analyser-layers"]);
+    assert_eq!(steps(&compiler, false), [""; 0]);
 }
 
 #[test]

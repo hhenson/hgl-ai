@@ -32,7 +32,7 @@ fn sol_then(
 
 async fn dispatch(journal: &mut Journal, r: &Rig, peers: &Peers, through: u64) -> Result<()> {
     journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),

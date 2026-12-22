@@ -828,7 +828,7 @@ mod tests {
     use super::*;
 
     fn contracts() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")
+        crate::testing::data::contracts()
     }
 
     fn layout(units: &[&str]) -> Layout {

@@ -1,7 +1,156 @@
 # Lander
 
-Port in progress for #2410. The executable supports read-only `pending [REPO]`
-and the operator client for `override`. There is no runnable landing service yet.
+The landing service of #2410. `hgl-ai-lander` runs it, `pending [REPO]` lists
+the open asks and `override` sends an operator's request. A forge without the
+receiver of #2962 gets no gate and no push. See the limits below before live use.
+
+## Service
+
+One loop for each repository of the landing settings, beside the kit's service:
+
+1. **Ask.** `req.lander.land` names repository, PR, head and task. It is saved
+   under the repository's lease before the reply. A repeat changes nothing.
+   An ask that names another task than Forge does is refused, or ended if
+   Forge names the task later.
+2. **Stage.** Read `main` and the PR head from the forge and commit the merge
+   on the second host. A moved head, a conflict, a closed PR or a head already
+   on `main` ends the ask.
+   Then ask the forge's receiver about the PR and its task, before any
+   evidence is read. The answer names the receiver, the source branch's visit
+   and a digest of the forge's own facts.
+3. **Judge.** One judge gives the nine lines of `evt.lander.status`, published
+   when they change, and the decision to land. An ask that waits for
+   evidence holds up no other.
+4. **Gate.** The first ask that lacks only its gate, and whose gate can be
+   planned, gets a `req.builder.run` for each platform of its unit. The
+   request ID follows from the ask, head, visit to that head, `main`, unit,
+   platform and any replaced build, so a restart repeats the request instead
+   of adding one. Work is replaced when its own record or that of the work it
+   reuses says so. The entry and the lease are checked again before a request. A standing pass at the same head and `main`
+   is used again. A failed or refused gate ends the ask.
+5. **Land.** Have the forge read the risk again (below), check the evidence,
+   save the attempt, check again, push `main`
+   and the mark together, mirror, publish `evt.lander.landed`, clear the entry.
+   The mark commit states the attempt (`landing-attempt.v1`), and the receiver
+   refuses both refs if any of it has changed.
+6. **Restart.** Settle the saved attempt from Git before anything else. A push
+   is never repeated and its outcome is stated under one event ID. Only `main`
+   says whether an attempt landed, never the exit status or a refusal line.
+
+`evt.lander.refused` ends an ask, once for each request. The refusal is saved
+before it is stated. After an interruption that same refusal is stated, even
+if its reason has gone, and the ask cannot land. What can still change
+(a missing review, a freeze, a hold label, an open question) is a status and the
+ask waits.
+
+`doc.lander.evidence` and its pages keep every fact the judge can use, saved
+at its EVT place before the event is acknowledged. A place that was never
+delivered stops every landing and fails the health check until `unskip`
+delivers it. The copy also keeps the time when the hub made `EVT`, saved before
+the first event is taken. It is compared at each start, before each judgement
+and at each reading of the tail. If `EVT` was made again, nothing lands and
+`evidence` fails until the way out of #3257 exists: do not reset the copy by
+hand. A page or fact lost after it was saved stops the lander's start.
+The health check `evidence` is ok only when the next place is empty and an own
+event of this run is within what was read; otherwise it says what is unproven.
+The place of the lander's own status event stands for the EVT tail
+until the kit reads it (#2649).
+
+### Risk
+
+The labels, the task and the closing issues come from `doc.forge.risk` alone
+(#2930). Events only add: a `risk-high` that one ever showed counts until the
+document shows its removal by the owner of the pull request's repository.
+
+- A moved issue counts under every name that the document gives it: for a
+  `risk-high` once seen, for owner questions and for its events.
+- Before each attempt the lander sends one `req.forge.refresh-risk` under
+  its lease, with a new ID. Both checks of the attempt need the document of that
+  answer, at that revision, for this head and this stay at it. Its revision is
+  the last thing read from the hub before the push. A retry or a restart
+  before the push asks again. Recovery after a push does not.
+- An event about the change that is delivered after the last read of the EVT
+  tail stops the push too, though the document does not show it yet.
+- No status says `ready` before both checks of the attempt hold. Until then
+  line 1 is `missing`, with the reason if the forge gave none or refused.
+- No document, one being refreshed, an old one, an unknown closing set or
+  unknown labels leave line 1 `missing`, and the ask waits. So does an event
+  after the document's `through` that makes the forge read again. A comment or
+  a review on the pull request is one: its text can name a closing issue.
+- An unknown history keeps the floor at tier 3. It holds up nothing else.
+- A label in the document's own memory (`seen`) is not cleared, also not by
+  the owner's removal, which can be older than the sighting. Where the memory
+  is not whole, any label may have been seen: only a removal by the owner with
+  at least the id `seen.from` clears one, and none does without that id.
+- A pull request with a label of `hold_labels`, in whatever case, does not land:
+  line 7 `fails` and names the label. The ask waits, asks for no gate, and goes on
+  once the label is off. Both checks of an attempt read the labels from this
+  document, and its revision is the last read before the push. `owner_question_labels`
+  does not change this. Unknown labels leave line 7 `missing`. As in v2, the labels
+  of the task do not count here.
+- Every closing issue counts for `risk-high` and for owner questions, in any
+  repository. The task alone gives the `risk:` label and a named tier, and
+  the class and risk for the review rules. The pull request is never its own
+  task.
+- Without a usable document the review is not judged: labels that were not
+  read are not `unknown`, which a rule can accept. A finding is then shown and
+  ends nothing.
+- Between attempts the status shows the document as it stands. The lander
+  asks for no refresh then: a document left old waits for the adaptor's next
+  read.
+
+`override drop` needs a sender that `landing.overriders` names. Its answer waits
+until the journal shows what was saved. `override merge` is
+refused until #2962.
+
+### Attempt
+
+- **Places.** The attempt binds every event kind that the judge reads, the rules,
+  each work document, the risk document and the set of owner threads. The hub is asked when each
+  stream was made before the reads that count. `after` is a document's revision,
+  the set's last sequence from that answer, or how far EVT was read.
+- **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
+  tail read after the receiver first named it, with the time that EVT was made: in
+  an EVT made again the place is taken anew. Evidence counts only after that place. So a branch that left a head and came back needs its evidence again, also
+  if no event told of it.
+- **Issues.** The question names the task and each closing issue in the PR's own
+  repository, by the risk document. If the refreshed document names one more,
+  there is no attempt and the next look asks again.
+- **Count.** The first attempts of each repository are kept by outcome: landed,
+  refused by the hub (with the place), refused for another reason, or unknown. An
+  unknown one counts as a hub refusal, since a refusal under the receiver's locks
+  may not reach the lander. The forge's log has its reason under the nonce. The
+  health check `attempts` shows the count and warns above the share. Then ask
+  the architect (#2410).
+
+### Settings
+
+`[lander]` in the host's settings file:
+
+| Key | Default | |
+| --- | --- | --- |
+| `hub` | | URL and credential |
+| `landing` | | path of the landing file, read again at each use |
+| `full_name` | | `OWNER/{repo}`: the full name on the forge, which the risk evidence must match |
+| `forge`, `mirror` | | URL with `{repo}`; `credential`: a 0600 file with the Authorization value |
+| `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
+| `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
+| `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
+| `figures.lease_retries` | 1 | new leases tried for one ask after a lost one |
+| `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
+| `figures.retry_seconds` | 30 | wait after an error |
+| `figures.ask_seconds` | 30 | wait for the builder's reply |
+| `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
+| `figures.git_seconds` | 60 | limit of one Git command |
+| `figures.attempts_counted` | 20 | how many first attempts of a repository are counted, at most 200 |
+| `figures.attempts_hub_percent` | 10 | more hub refusals than this share of them is a warning |
+| `figures.page_bytes` | 131072 | size of an evidence page, up to the hub's limit for a document |
+
+A change acts on the running service. A bad value keeps the last good one. The
+health check `settings` shows the figures and hold labels in force and the length of each held
+lease. `hub` needs a restart.
+
+## Operator commands
 
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
@@ -9,8 +158,9 @@ from `pending`. The kit also supports `skip ID` and `unskip ID`. Each request
 takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
 whole body with `override --request FILE`. If the outcome is unknown, repeat
 the same request with `--id ID` using the override ID in the diagnostic.
-The service checks authority and applies the request. The JetStream test
-plays that peer for a drop.
+The service checks authority and applies the request.
+
+## Sources
 
 Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 
@@ -82,9 +232,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   After object transfer, recheck owner thread revisions and keys, retained
   rules, every work revision and the landing file. Then refresh the lease,
   read the EVT tail, and read every one of those revisions once more.
-  The last EVT read is the fixture's evidence snapshot: a replacement
-  or freeze written before it, or while it runs, rejects acceptance even
-  without its event. The freeze time, the landing file and then the lease
+  A replacement or freeze written before the last EVT read, or while it
+  runs, stops the push even without its event. The receiver refuses what is
+  written later. The freeze time, the landing file and then the lease
   deadline are checked, with no further await, before submission.
   Recovery and retry first require the saved primary identity.
   Recovery publishes the original review and task (#2607) with v2's
@@ -103,7 +253,17 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   check. The label default is `needs-owner`. An empty replacement leaves
   the thread check in force.
 
-## JetStream integration
+## Integration tests
+
+`tests/integration/service.rs` runs the service against a played coordinator,
+builder, tester, bridge and a bare Git forge: one landing on JetStream, the
+rest on the memory hub. `receiver.sh`, a hook of the bare forge, plays the
+receiver: it answers questions and checks the identity, base, head, visit and facts
+of each attempt. It does not read the hub, so the tests check the bound places
+against the hub themselves. The lander is stopped at each write of a landing in
+turn: the dispatch journal, the public queue, the status, the landed event
+and the gate request. Each write of a refusal fails in turn. Interrupted
+evidence writes are unit tests of `history.rs`.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
@@ -120,25 +280,23 @@ both refs before the next holder reconciles the missed push.
 
 ## Limits before live use
 
-- Both rules-based and override landings stay closed in production pending
-  protected Forgejo proof under #2962. Dispatch refuses an unsupported
-  endpoint before saving an attempt. A normal Git push can omit an unchanged
-  PR ref. The forge must verify the author's current head in the same
-  transaction that moves main and the mark, or serialize all three.
-  The bare Git fixture supplies one PR's source binding and the visit
-  that earned its evidence. The receiver checks source, pull ref and
-  visit together with both updates using `git update-ref --stdin`. A stale
-  pull ref cannot conceal a source move or deletion. Returning to the
-  original SHA still changes the visit. The fixture supplies these changes
-  explicitly. Live tracking, cross-repository enforcement and any shared
-  binding or visit contract with #2392 remain open. Hub reads and the Git
-  transaction remain separate, so a write after the evidence snapshot can
-  still precede the commit. Live use requires the receiver to serialize
-  invalidations of work, original producers, rules and freezes, owner
-  thread membership and revisions, protected settings and EVT coverage
-  with the conditional main and mark commit (#2962). It must also supply a
-  primary identity that survives reconnect and restart and that a copy
-  cannot inherit. The fixture assigns one to each disposable repository.
+- The forge must run the receiver (#3248, #3255) with `landing-attempt.v1` and with
+  hub reads of every bound stream (`contracts/receiver/hub.toml`). `override merge`
+  stays closed.
+- Each refresh writes the risk document again, also when nothing changed. One
+  between the last read and the push gives a hub refusal, which counts. The count
+  keeps the refused subject.
+- The receiver does not cover the labels of a closing issue in another
+  repository. Only its events and the risk document do.
+- The receiver refuses a question that names an issue which is gone. If the risk
+  document still names it, the ask waits with that reason until the forge reads
+  the risk again: after an event, at a reconciliation or for another asker.
+- A change on the forge that is neither published to the hub nor among the
+  receiver's facts, and that came before the question, is not seen.
+- A PR that was open before the lander first ran needs its evidence again: nothing
+  shows how long its branch has been at this visit.
+- A push that failed before a restart is counted as unknown, though its reason may
+  have been shown.
 - Accepted IDs accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot
@@ -149,21 +307,34 @@ both refs before the next holder reconciles the missed push.
 - Dispatch tests use one unit, explicit verdicts and a required review.
   All platform omissions are refused pending checks of protected settings,
   recipes on main and the staged merge, the release list and builder capability.
-  Simulated peers supply recipe revisions, work selection and revocations
-  pending the protected file change (#2645). Service intake, land check,
-  status publication, the remaining prerequisites, server overrides and
-  end-to-end landing and recovery on Forgejo and JetStream are outstanding.
+  The builder's own statement supplies the build recipe revision. The
+  test recipe revision is the digest of the staged merge's `tests.toml`.
+- A change must lie in one `units/<unit>/`. One that also touches `contracts/`,
+  `kit/` or another path waits: its gate is not chosen yet.
+- Revocations come from `landing.revoked`. A revoked signoff's effect on a
+  landing already judged is #2972.
+- Not done: `land check`, `evt.lander.landed` for a merge made by hand
+  and repositories that follow another (#3111).
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.
-- The reader retains `risk-high` independently on the bound task and PR.
-  Owner questions cover these same two subjects. A qualified question
-  with the same repository name and number blocks even if the namespace
-  differs. Full identities, closing issues and owner removal need forge
-  evidence (#2392, #2930).
-- Tests supply task scope and the current EVT position. The lander has
-  stream info rights. Until the kit exposes bounded reads (#2649), the
-  test administrator supplies the tail. Dispatch requires every place
-  from 1 through that position after the Git recheck. EVT retains 14 days.
-  Live use needs authoritative scope, bounded durable evidence and proof
-  of catch-up under the lease. The ten-event checkpoint is test-only.
+- A question names its issue by a short or a qualified name. One with the same
+  repository name and number blocks even if the owner differs.
+- The refresh proves what the forge showed when the adaptor read it. A change
+  after that read is missed where its webhook is late or never comes (#2962).
+- The coordinator reads label events until #2409. For a task labelled before
+  the hub existed, its view of the class and the lander's can differ.
+- An issue's events carry no owner. A `risk-high` event of another owner's
+  repository with the same name and number counts too, which can only raise
+  the tier. The document's subjects stay apart by full name.
+- EVT retains 14 days and the judge needs it from place 1. There is no
+  starting place to set: nothing can show what an unread place held.
+  1. Start the lander within 14 days of the hub's first event.
+  2. Before the first landing, its `evidence` health check must be ok: read
+     through the newest place, with none missing.
+  3. If place 1 is gone by then, nothing lands. Ask the architect. Do not
+     set a place by hand.
+
+  A range lost later stops every landing (#3257). Evidence pages accumulate.
+- Nothing writes the risk document yet (#3275). Until then every ask waits at
+  line 1.

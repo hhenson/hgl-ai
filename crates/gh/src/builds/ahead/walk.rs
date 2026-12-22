@@ -7,6 +7,8 @@ use crate::land::history::Step;
 
 /// What one place needs of Git and the recipe.
 pub(super) trait Merges {
+    /// The root tree of the commit `main` (hgl-ai#2932); `None`: not read.
+    async fn root(&self, main: &str) -> Option<String>;
     /// The tree of `head` merged onto `base`; `None`: a conflict.
     async fn landing_tree(&self, base: &str, head: &str) -> Result<Option<String>>;
     async fn cut(&self, base: &str, head: &str) -> Result<Cut>;
@@ -34,6 +36,11 @@ impl Scratch<'_> {
 }
 
 impl Merges for Scratch<'_> {
+    async fn root(&self, main: &str) -> Option<String> {
+        // What a commit merges onto itself.
+        self.landing_tree(main, main).await.ok().flatten()
+    }
+
     async fn landing_tree(&self, base: &str, head: &str) -> Result<Option<String>> {
         Ok(match history::merge_tree(self.path, base, head).await? {
             Prediction::Clean(tree) => Some(tree),
@@ -76,6 +83,8 @@ struct Place {
 pub(crate) struct Walked {
     /// The recipe revision and skip paths the classifications were read under.
     policy: (u64, Vec<String>),
+    /// The root tree of each main walked from.
+    roots: BTreeMap<String, String>,
     places: BTreeMap<(String, String), Place>,
 }
 
@@ -87,6 +96,7 @@ impl Walked {
         let policy = (recipe, patterns.iter().map(ToString::to_string).collect());
         if self.policy != policy || self.places.len() > Self::MOST {
             self.places.clear();
+            self.roots.clear();
             self.policy = policy;
         }
         self
@@ -101,6 +111,16 @@ impl Walked {
         heads: Vec<(u64, String)>,
         report: &mut Report,
     ) -> Result<()> {
+        if heads.is_empty() {
+            return Ok(());
+        }
+        // Only a proof for reuse: unread, the ordinary gate still judges the positions.
+        if !self.roots.contains_key(main)
+            && let Some(root) = merges.root(main).await
+        {
+            self.roots.insert(main.to_owned(), root);
+        }
+        let mut base_tree = self.roots.get(main).cloned();
         let mut base = main.to_owned();
         let mut parts: Vec<String> = Vec::new();
         let mut ahead: Vec<Part> = Vec::new();
@@ -148,6 +168,7 @@ impl Walked {
                 head,
                 base: base.clone(),
                 tree,
+                base_tree: base_tree.clone(),
                 parts: parts.clone(),
                 base_main: (!ahead.is_empty()).then(|| main.to_owned()),
                 ahead: ahead.clone(),
@@ -176,6 +197,8 @@ impl Walked {
                     break;
                 }
                 step.apply(&pos.head, &mut base, &mut parts);
+                // They agree: the next base's root is the tree this place lands.
+                base_tree = Some(pos.tree.clone());
             }
             ahead.push(Part {
                 pr,
@@ -213,14 +236,19 @@ mod tests {
             advance(Duration::from_secs(1)).await;
         }
 
-        /// Trees, cuts, skips and steps since the last look at them.
-        fn made(&self) -> [usize; 4] {
+        /// Roots, trees, cuts, skips and steps since the last look at them.
+        fn made(&self) -> [usize; 5] {
             let made = self.0.take();
-            ["tree", "cut", "skip", "step"].map(|call| made.get(call).copied().unwrap_or_default())
+            ["root", "tree", "cut", "skip", "step"]
+                .map(|call| made.get(call).copied().unwrap_or_default())
         }
     }
 
     impl Merges for Scripted {
+        async fn root(&self, main: &str) -> Option<String> {
+            self.work("root").await;
+            Some(id(&["root", main]))
+        }
         async fn landing_tree(&self, base: &str, head: &str) -> Result<Option<String>> {
             self.work("tree").await;
             Ok(Some(id(&["tree", base, head])))
@@ -257,12 +285,12 @@ mod tests {
         let mut read = BTreeMap::new();
         // #20 joins behind the rest, then a hold takes #15 out.
         for (queue, made) in [
-            ((1..=19).collect::<Vec<u64>>(), [19, 19, 19, 18]),
-            ((1..=20).collect(), [1, 1, 1, 1]),
-            ((1..=20).filter(|pr| *pr != 15).collect(), [5, 5, 5, 4]),
+            ((1..=19).collect::<Vec<u64>>(), [1, 19, 19, 19, 18]),
+            ((1..=20).collect(), [0, 1, 1, 1, 1]),
+            ((1..=20).filter(|pr| *pr != 15).collect(), [0, 5, 5, 5, 4]),
             // Unchanged, and back to an order walked before.
-            ((1..=20).filter(|pr| *pr != 15).collect(), [0; 4]),
-            ((1..=20).collect(), [0; 4]),
+            ((1..=20).filter(|pr| *pr != 15).collect(), [0; 5]),
+            ((1..=20).collect(), [0; 5]),
         ] {
             let targets: Vec<Target> = queue
                 .iter()
@@ -295,6 +323,12 @@ mod tests {
                 .unwrap();
             assert_eq!(report.positions, fresh.positions);
             assert_eq!(report.positions.len(), queue.len());
+            // Each base's root is what the place before it lands (hgl-ai#2932).
+            let mut root = id(&["root", &main]);
+            for pos in &report.positions {
+                assert_eq!(pos.base_tree.as_ref(), Some(&root), "#{}", pos.pr);
+                root.clone_from(&pos.tree);
+            }
         }
         let reads = fx.api.calls();
         for pr in 1..=20 {
@@ -305,7 +339,10 @@ mod tests {
 
         // Another recipe or main is other work.
         let queue = || (1..=3).map(|pr| (pr, head(pr))).collect::<Vec<_>>();
-        for (recipe, main, made) in [(2, &main, [3, 3, 3, 2]), (2, &id(&["moved"]), [3, 3, 3, 2])] {
+        for (recipe, main, made) in [
+            (2, &main, [1, 3, 3, 3, 2]),
+            (2, &id(&["moved"]), [1, 3, 3, 3, 2]),
+        ] {
             walked
                 .under(recipe, &[])
                 .walk(&git, "demo", main, queue(), &mut Report::default())
@@ -319,6 +356,9 @@ mod tests {
     async fn a_failed_or_unclassified_read_is_asked_again() {
         struct Failing(RefCell<Vec<Result<Cut>>>);
         impl Merges for Failing {
+            async fn root(&self, _: &str) -> Option<String> {
+                None
+            }
             async fn landing_tree(&self, _: &str, _: &str) -> Result<Option<String>> {
                 Ok(Some("tree".into()))
             }
@@ -363,6 +403,9 @@ mod tests {
     async fn an_unread_path_comparison_is_asked_again() {
         struct Diffs(RefCell<Vec<Option<bool>>>);
         impl Merges for Diffs {
+            async fn root(&self, _: &str) -> Option<String> {
+                None
+            }
             async fn landing_tree(&self, _: &str, _: &str) -> Result<Option<String>> {
                 Ok(Some("tree".into()))
             }

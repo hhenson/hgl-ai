@@ -3,7 +3,8 @@
 use crate::{
     build::{Summary, check_build_id, new_build_id},
     lane::{Lane, Settings},
-    service::{Builder, Worker, records, saved_host},
+    service::{Builder, Worker, records, resources::IN_FORCE, saved_host, waits_doc},
+    waits::Live,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -13,6 +14,7 @@ use hgl_ai_kit::{
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
+    way,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -61,8 +63,8 @@ impl Command for Build {
         }
         if cmd == "health" {
             let checks = self.checks(ctx);
-            let value = hgl_ai_kit::way::health(self.unit(), self.version(), &checks);
-            if hgl_ai_kit::way::any_fail(&checks) {
+            let value = way::health(self.unit(), self.version(), &checks);
+            if way::any_fail(&checks) {
                 return Err(hgl_ai_kit::command::WithValue::new(
                     anyhow::anyhow!("a check failed"),
                     value,
@@ -80,12 +82,16 @@ impl Command for Build {
             );
             match cmd.as_str() {
                 "drain" | "resume" | "handover" | "retire" => {
-                    ensure!(args.is_empty(), "unexpected arguments");
                     let cfg: Settings = settings::load_from(&path, "builder")?;
-                    control(hub.as_ref(), &cfg.host, cmd).await
+                    control(hub.as_ref(), control_host(&cfg, cmd, args)?, cmd).await
+                }
+                "waits" => {
+                    let cfg: Settings = settings::load_from(&path, "builder")?;
+                    waits(hub.as_ref(), &cfg.host, args).await
                 }
                 "serve" | "shell" => {
-                    let cfg: Settings = settings::load_from(&path, "builder")?;
+                    let mut cfg: Settings = settings::load_from(&path, "builder")?;
+                    cfg.waits = Live::of(path);
                     administer(hub, cfg, cmd, args).await
                 }
                 _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
@@ -115,15 +121,17 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         // crashed shell without releasing a still-live one.
         let user = new_build_id();
         let marker = lane.shell_marker(&user)?;
-        let _held = crate::lock::FileLock::lock(&marker)?;
+        let _held = crate::lock::FileLock::lock_file(&marker)?;
         let mut record = d.value;
         record["id"] = user.clone().into();
         let result = (|| -> Result<_> {
-            let (ws, _) = lane.take(&record)?;
+            let (ws, _) = lane.take(&record, &Default::default())?;
             Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
         })();
-        lane.free_owned(&user)?;
-        std::fs::remove_file(marker)?;
+        // The builder frees what the marker still names.
+        if lane.free_owned(&user)? {
+            std::fs::remove_file(marker)?;
+        }
         let status = result?;
         ensure!(status == 0, "shell exited {status}");
         return display(Value::Null);
@@ -145,11 +153,17 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             .await?;
     }
     let worker = Worker::new(lane);
+    // First, so that no recovered build starts under the host file's figures alone. To
+    // the end of the process, so that a change reaches the steps of a handover too.
+    let resources = worker.follow_resources(h.clone()).await;
     let mut ownership = worker.start(h.clone()).await?;
-    let running = Builder::service(h.clone())
-        .boot(h.clock().now(), Some(&host))
+    // Deploy takes a new version only from an `up` with the boot that its agent read.
+    let boot = way::boot().context("cannot read boot")?;
+    let mut running = Builder::service(h.clone())
+        .boot(boot, Some(&host))
         .start(Builder::new(contracts, worker.clone()))
         .await?;
+    worker.admit();
     let served: Result<()> = async {
         use futures::StreamExt;
         let mut control = h.doc_watch(&key).await?;
@@ -157,6 +171,8 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             tokio::select! {
                 result = &mut ownership => { result??; break }
                 signal = tokio::signal::ctrl_c() => { signal?; break }
+                // Closing the runner's status channel wakes this wait.
+                _ = running.wait(|_| false) => bail!("the request service ended"),
                 update = control.next() => {
                     let d = update.context("control stream ended")??;
                     if d.value["state"] == "handover" || d.value["state"] == "retired" {
@@ -168,14 +184,53 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         Ok(())
     }
     .await;
+    if let Err(error) = worker.withdraw(h.as_ref()).await {
+        tracing::warn!(%error, "the last sign of life stays until it is too old");
+    }
     let stopped = running.stop().await;
+    // Say so now: the exit waits for the running builds.
+    if let Err(error) = &stopped {
+        tracing::error!(%error, "the request service failed; exiting after the running builds");
+    }
     worker.quiesce();
     worker.drained().await;
+    worker.share_peaks(h.as_ref()).await;
     ownership.abort();
+    resources.abort();
     worker.shutdown_remote().await;
-    served?;
+    // Why the request service ended says more than that it did.
     stopped?;
+    served?;
     display(json!({"stopped":true}))
+}
+// A builder that is down cannot be reached on its own host, so its peers can set its state.
+// A handover is for the successor on the same host only.
+fn control_host<'a>(cfg: &'a Settings, cmd: &str, args: &'a [String]) -> Result<&'a str> {
+    match args {
+        [] => Ok(&cfg.host),
+        [flag, host] if flag == "--host" && cmd != "handover" => {
+            ensure!(
+                *host == cfg.host || cfg.peers.contains_key(host),
+                "{host} is no builder of this host file"
+            );
+            Ok(host)
+        }
+        _ => bail!("unexpected arguments"),
+    }
+}
+/// The waits in force on a builder, as it shows them on the hub.
+async fn waits(h: &dyn Hub, here: &str, args: &[String]) -> Result<Done> {
+    let host = match args {
+        [] => here,
+        [flag, host] if flag == "--host" => host,
+        _ => bail!("waits [--host HOST]"),
+    };
+    ensure!(hgl_ai_kit::hub::is_host(host), "invalid host");
+    let doc = h.doc_get(&waits_doc(host)).await?;
+    display(
+        doc.with_context(|| format!("the builder of {host} has shown no waits"))?
+            .value,
+    )
 }
 // These host commands use the same settings and credentials as serve.
 async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
@@ -193,8 +248,7 @@ async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
         Ok(None) => h.doc_create(&key, value.clone()).await,
         Err(e) => Err(e),
     };
-    result
-        .with_context(|| format!("run {cmd} on the builder's host as the builder service user"))?;
+    result.with_context(|| format!("run {cmd} on a builder's host as the builder service user"))?;
     display(value)
 }
 fn override_body(args: &[String]) -> Result<Value> {
@@ -297,6 +351,20 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 .map(|(k, rows)| (k, summarize(&rows.iter().collect::<Vec<_>>())))
                 .collect();
             display(serde_json::to_value(report)?)
+        }
+        // The step figures in force, by host: each builder writes its own.
+        "resources" => {
+            let names = match args {
+                [] => h.doc_keys(IN_FORCE).await?,
+                [host] if hgl_ai_kit::hub::is_host(host) => vec![format!("{IN_FORCE}{host}")],
+                _ => bail!("builder resources [HOST]"),
+            };
+            let mut rows = Vec::new();
+            for name in names {
+                let doc = h.doc_get(&name).await?;
+                rows.push(doc.with_context(|| format!("no {name}"))?.value);
+            }
+            display(rows.into())
         }
         "status" => {
             let id = args.first().context("status BUILD")?;
@@ -418,6 +486,108 @@ fn summarize(runs: &[&Summary]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "integration")]
+    fn hub() -> (
+        hgl_ai_kit::hub::memory::MemoryHub,
+        hgl_ai_kit::clock::ScriptedClock,
+    ) {
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let mut layout: Value =
+            toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
+        layout["per_host"] = true.into();
+        hub.rights(&layout);
+        (hub, clock)
+    }
+    #[cfg(feature = "integration")]
+    fn host_a(
+        root: &std::path::Path,
+        contracts: &crate::integration::examples::Examples,
+    ) -> Settings {
+        assert!(contracts.manifest().is_file());
+        serde_json::from_value(json!({"host":"host-a","root":root,
+            "contracts":contracts.roots()[0],"tree":"unused","checks":"unused",
+            "toolchain":"example"}))
+        .unwrap()
+    }
+    /// hgl-ai#3132
+    #[cfg(feature = "integration")]
+    #[tokio::test(start_paused = true)]
+    async fn each_start_gives_the_boot_of_the_host() {
+        let (hub, clock) = hub();
+        let root = tempfile::tempdir().unwrap();
+        let contracts = crate::integration::examples::Examples::new();
+        let builder = Arc::new(hub.connect("builder.host-a"));
+        let ups = |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
+            let mut stored = hub.stored();
+            stored.retain(|s| s.subject == "evt.builder.up");
+            stored
+        };
+        // The system can correct the time of its boot between two reads.
+        let mut boots = vec![way::boot().unwrap()];
+        for start in 1..=2 {
+            let service = administer(
+                builder.clone(),
+                host_a(root.path(), &contracts),
+                "serve",
+                &[],
+            );
+            let stop = async {
+                hub.until(|h| ups(h).len() == start).await;
+                control(builder.as_ref(), "host-a", "handover")
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(service, stop).0.unwrap();
+            boots.push(way::boot().unwrap());
+            clock.advance(chrono::Duration::hours(1));
+        }
+        for up in ups(&hub) {
+            let body = up.decode().unwrap().body;
+            let boot = hgl_ai_kit::clock::parse_stamp(body["boot"].as_str().unwrap()).unwrap();
+            assert!(boots.contains(&boot), "{boot} is not of {boots:?}");
+        }
+    }
+    /// hgl-ai#3027
+    #[cfg(feature = "integration")]
+    #[tokio::test(start_paused = true)]
+    async fn serve_ends_with_the_hub_error_that_ended_its_requests() {
+        for control in [None, Some("handover"), Some("retired")] {
+            let (hub, _) = hub();
+            hub.unit("bridge", "bridge", true);
+            let root = tempfile::tempdir().unwrap();
+            let contracts = crate::integration::examples::Examples::new();
+            let cfg = host_a(root.path(), &contracts);
+            let builder = Arc::new(hub.connect("builder.host-a"));
+            let service = administer(builder.clone(), cfg, "serve", &[]);
+            let ask = async {
+                hub.until(|h| h.stored().iter().any(|s| s.subject == "evt.builder.up"))
+                    .await;
+                if let Some(state) = control {
+                    builder
+                        .doc_create("doc.builder.control.host-a", json!({"state":state}))
+                        .await
+                        .unwrap();
+                    return;
+                }
+                hub.cut("ack:REQ/1", 0);
+                let bridge = hub.connect("bridge.host-a");
+                let draft = Draft::new(
+                    "req.builder.log",
+                    json!({"id":"20261218-163500-4c2a19","step":null}),
+                );
+                let until = bridge.clock().now() + chrono::Duration::seconds(30);
+                bridge.request(draft, until).await.unwrap();
+            };
+            let ended = tokio::join!(service, ask).0;
+            match control {
+                None => {
+                    let error = ended.err().unwrap().to_string();
+                    assert!(error.contains("ack:REQ/1"), "{error}");
+                }
+                Some(_) => drop(ended.unwrap()),
+            }
+        }
+    }
     #[tokio::test(start_paused = true)]
     async fn only_the_service_user_can_write_local_controls() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -504,6 +674,31 @@ mod tests {
             let request = hub.stored().last().unwrap().decode().unwrap();
             assert_eq!(request.env.host.as_deref(), Some(host));
         }
+    }
+
+    #[tokio::test]
+    async fn a_builder_that_is_down_is_retired_from_another_host() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let mut layout: Value =
+            toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
+        layout["per_host"] = true.into();
+        hub.rights(&layout);
+        let cfg: Settings = serde_json::from_value(json!({"host":"host-b","root":"r","tree":"t",
+            "checks":"c","toolchain":"x","contracts":"c",
+            "peers":{"host-a":{"platform":"linux","arch":"x86_64"}}}))
+        .unwrap();
+        let host = |cmd: &str, args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+            control_host(&cfg, cmd, &args).map(str::to_owned)
+        };
+        assert_eq!(host("retire", &[]).unwrap(), "host-b");
+        assert!(host("retire", &["--host", "host-c"]).is_err());
+        assert!(host("handover", &["--host", "host-a"]).is_err());
+        let down = host("retire", &["--host", "host-a"]).unwrap();
+        let h = hub.connect("builder.host-b");
+        control(&h, &down, "retire").await.unwrap();
+        let d = h.doc_get("doc.builder.control.host-a").await.unwrap();
+        assert_eq!(d.unwrap().value["state"], "retired");
     }
 
     #[test]

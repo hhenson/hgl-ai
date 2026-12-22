@@ -30,8 +30,9 @@ pub const OWNER_EXISTS_MARK: &str = "hgl-ai-owner-exists:";
 pub const JOB_OBJECT_PREFIX: &str = r"Local\hgl-ai-";
 /// Environment variable carrying the recorded command's nonce on the remote.
 pub const NONCE_ENV: &str = crate::container::NONCE_ENV;
-/// Seconds given between TERM and KILL (or waiting for a terminated Job Object to empty).
-pub const GRACE_SECS: u64 = 5;
+/// A recorded command's exit when something it started would not end: its record stays.
+/// It is ssh's own code for a lost session, which proves no end either.
+pub const UNPROVEN_EXIT: i32 = 255;
 
 /// A remote owner marker: `owner/<locks>.<generation>`, ordered numerically by
 /// `(locks, generation)`.
@@ -100,6 +101,14 @@ pub struct RemoteRecord {
 pub struct RemoteCmd {
     pub cmdline: String,
     pub stdin: Option<Vec<u8>>,
+}
+
+/// Whether a fenced command names a higher owner than `own`. Without one the marker could
+/// not be read, which says nothing about a takeover.
+pub fn superseded(own: OwnerMarker, code: Option<i32>, stderr: &str) -> bool {
+    parse_fenced(code, stderr)
+        .and_then(|why| OwnerMarker::parse(why.strip_prefix("owner ")?.split_once(" != ")?.0))
+        .is_some_and(|highest| highest > own)
 }
 
 /// If a command exited because the remote owner marker moved past ours, return the reason.
@@ -511,6 +520,7 @@ pub fn recorded_command(
     what: &str,
     roots: &[String],
     payload: &str,
+    grace_secs: u64,
 ) -> Result<RemoteCmd, String> {
     if !crate::container::valid_nonce(nonce) {
         return Err("a remote record's nonce is 32 hexadecimal digits".into());
@@ -525,28 +535,31 @@ pub fn recorded_command(
             let helper = posix_helper(helper)?;
             let inner = format!(
                 "{POSIX_HIGHEST_FN}\
-export {NONCE_ENV}=\"$4\"\n\
 odir=\"$2/owner\"\n\
 rdir=\"$2/records/$3\"\n\
 rec=\"$rdir/$4.json\"\n\
 part=\"$rdir/$4.part\"\n\
 mkdir -p \"$rdir\" || exit 1\n\
 ldr=$(\"$7\" {ARG} token \"$$\" 2>/dev/null)\n\
-printf '{{\"nonce\":\"%s\",\"what\":\"%s\",\"owner\":\"%s\",\"container\":{{\"kind\":\"session\",\"sid\":%s,\"leader\":\"%s\"}},\"roots\":%s}}\\n' \"$4\" \"$5\" \"$3\" \"$$\" \"$ldr\" \"$6\" > \"$part\" && mv \"$part\" \"$rec\" || {{ rm -f \"$part\"; exit 1; }}\n\
+printf '{{\"nonce\":\"%s\",\"what\":\"%s\",\"owner\":\"%s\",\"container\":{{\"kind\":\"session\",\"sid\":%s,\"leader\":\"%s\"}},\"roots\":%s}}\\n' \"$4\" \"$5\" \"$3\" \"$$\" \"$ldr\" \"$6\" > \"$part\" && \"$7\" {ARG} sync \"$part\" && mv \"$part\" \"$rec\" || {{ rm -f \"$part\"; exit 1; }}\n\
 hi=$(hgl_hi \"$odir\")\n\
 if [ \"$hi\" != \"$3\" ]; then\n\
   rm -f \"$rec\"\n\
   printf '{FENCED_MARK} owner %s != %s\\n' \"$hi\" \"$3\" >&2\n\
   exit {FENCED_EXIT}\n\
 fi\n\
+if [ -e \"$rec.cancel.part\" ]; then\n\
+  rm -f \"$rec\" \"$rec.cancel.part\"\n\
+  exit 1\n\
+fi\n\
 /bin/sh -c \"$1\"\n\
 rc=$?\n\
-\"$7\" {ARG} drain \"$$\" {GRACE_SECS} >/dev/null 2>&1 || true\n\
+\"$7\" {ARG} drain \"$$\" {grace_secs} >/dev/null 2>&1 || exit {UNPROVEN_EXIT}\n\
 rm -f \"$rec\"\n\
 exit $rc\n"
             );
             let cmdline = format!(
-                "{} {ARG} session /bin/sh -c {} hgl {} {} {} {} {} {} {}",
+                "{} {ARG} session {nonce} /bin/sh -c {} hgl {} {} {} {} {} {} {}",
                 dialect.quote(helper),
                 dialect.quote(&inner),
                 dialect.quote(payload),
@@ -572,7 +585,7 @@ exit $rc\n"
             };
             let record_json =
                 serde_json::to_string(&record).map_err(|e| format!("encoding record: {e}"))?;
-            let grace_ms = GRACE_SECS * 1000;
+            let grace_ms = grace_secs * 1000;
             // This PowerShell process is in the job. Keep its kill-on-close handle
             // until process exit so the host can flush output and return the status.
             let script = format!(
@@ -680,7 +693,7 @@ if ($hi -ne {own_q}) {{\n\
 
 /// Guarded kill of a POSIX session recorded by a former holder (or our own cancelled step)
 /// through the staged remote helper `helper` (`kill`, [`super::remote_helper`]). Prints
-/// `killed=<n>`.
+/// `killed=<n> left=<n>`.
 pub fn guarded_kill_session(
     work_dir: &str,
     owner: OwnerMarker,
@@ -717,6 +730,25 @@ exec \"$1\" {ARG} kill \"$4\" \"$5\" \"$6\" \"$7\"\n"
     posix_checked(cmdline)
 }
 
+/// Guarded kill of every process that carries `nonce`, for a former holder's POSIX record
+/// that is empty or cut off (`kill-nonce`, [`super::remote_helper`]). Prints
+/// `killed=<n> left=<n>`.
+pub fn guarded_kill_nonce(
+    work_dir: &str,
+    owner: OwnerMarker,
+    helper: &str,
+    nonce: &str,
+) -> Result<RemoteCmd, String> {
+    let d = Dialect::Posix;
+    let helper = posix_helper(Some(helper))?;
+    let body = format!(
+        "exec {} {ARG} kill-nonce {}",
+        d.quote(helper),
+        d.quote(nonce)
+    );
+    guarded_script(d, work_dir, owner, &body)
+}
+
 /// Guarded kill of a Windows named Job Object recorded by a former holder (or our own
 /// cancelled step). Prints `empty=<1|0> killed=<n>`.
 pub fn guarded_kill_job_object(
@@ -738,9 +770,10 @@ exit 0",
 
 /// Guarded kill of our own recorded command identified by `nonce` (used on step cancel,
 /// timeout, or orphan cleanup): checks the owner marker FIRST, reads
-/// `records/<owner>/<nonce>.json` (printing `missing=1` if not yet written), kills its
+/// `records/<owner>/<nonce>.json` (printing `missing=1` if there is none), kills its
 /// container on proof (on POSIX through the staged remote helper `helper`), and removes
-/// the record when empty (or session drained).
+/// the record when empty (`empty=1`). On POSIX it first leaves a cancellation file, which
+/// a command that records later obeys: `missing=1` proves that it ended or never runs.
 pub fn guarded_kill_own_record(
     dialect: Dialect,
     work_dir: &str,
@@ -762,13 +795,15 @@ if [ \"$hi\" != \"$3\" ]; then\n\
   printf '{FENCED_MARK} owner %s != %s\\n' \"$hi\" \"$3\" >&2\n\
   exit {FENCED_EXIT}\n\
 fi\n\
+mkdir -p \"${{4%/*}}\" && : > \"$4.cancel.part\" || exit 1\n\
 if [ ! -f \"$4\" ]; then\n\
   echo 'missing=1 empty=0 killed=0'\n\
   exit 0\n\
 fi\n\
 out=$(\"$1\" {ARG} kill-record \"$4\" \"$5\") || exit 1\n\
-rm -f \"$4\"\n\
-printf 'missing=0 empty=1 %s\\n' \"$out\"\n"
+empty=0\n\
+case \" $out \" in *' left=0 '*) empty=1; rm -f \"$4\" \"$4.cancel.part\" ;; esac\n\
+printf 'missing=0 empty=%s %s\\n' \"$empty\" \"$out\"\n"
             );
             let cmdline = format!(
                 "sh -c {} hgl {} {} {} {} {}",
@@ -781,7 +816,7 @@ printf 'missing=0 empty=1 %s\\n' \"$out\"\n"
             );
             posix_checked(cmdline)
         }
-        Dialect::PowerShell => kill_windows_record(work_dir, owner, nonce, grace_secs, false),
+        Dialect::PowerShell => kill_windows_record(work_dir, owner, nonce, grace_secs, true),
     }
 }
 
@@ -791,8 +826,9 @@ pub(super) fn cancel_windows_start(
     work_dir: &str,
     owner: OwnerMarker,
     nonce: &str,
+    grace_secs: u64,
 ) -> Result<RemoteCmd, String> {
-    kill_windows_record(work_dir, owner, nonce, GRACE_SECS, true)
+    kill_windows_record(work_dir, owner, nonce, grace_secs, true)
 }
 
 fn kill_windows_record(
@@ -943,6 +979,8 @@ exit 0",
 mod tests {
     use super::*;
 
+    const GRACE_SECS: u64 = 12;
+
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
@@ -1018,6 +1056,7 @@ mod tests {
             "git",
             &["/remote/work/clone.2".into()],
             "git -C '/remote/work/clone.2/demo' 'fetch' 'origin'",
+            GRACE_SECS,
         )
         .unwrap();
         assert!(cmd.stdin.is_none());
@@ -1028,8 +1067,9 @@ mod tests {
         );
         // The staged helper leads the session that runs the wrapper.
         assert!(
-            cmd.cmdline
-                .starts_with(&format!("'{HELPER}' __remote-helper session /bin/sh -c ")),
+            cmd.cmdline.starts_with(&format!(
+                "'{HELPER}' __remote-helper session {NONCE} /bin/sh -c "
+            )),
             "{}",
             cmd.cmdline
         );
@@ -1037,7 +1077,7 @@ mod tests {
         let rec_write = cmd.cmdline.find("mv \"$part\" \"$rec\"").unwrap();
         let owner_check = cmd.cmdline.find("hi=$(hgl_hi \"$odir\")").unwrap();
         let payload_run = cmd.cmdline.find("/bin/sh -c \"$1\"").unwrap();
-        let drain = cmd.cmdline.find("__remote-helper drain \"$$\" 5").unwrap();
+        let drain = cmd.cmdline.find("__remote-helper drain \"$$\" 12").unwrap();
         let rec_rm = cmd.cmdline.rfind("rm -f \"$rec\"").unwrap();
         assert!(
             token < rec_write
@@ -1047,7 +1087,6 @@ mod tests {
                 && drain < rec_rm,
             "order: token -> record -> check -> payload -> drain -> remove"
         );
-        assert!(cmd.cmdline.contains("HGL_AI_RECORD"));
         assert!(cmd.cmdline.ends_with(&format!(" '{HELPER}'")));
     }
 
@@ -1071,6 +1110,7 @@ mod tests {
                 "step",
                 &roots,
                 "x",
+                GRACE_SECS,
             ),
             guarded_kill_session(w, own, HELPER, 4242, Some("p:1"), NONCE, GRACE_SECS),
             guarded_kill_own_record(Dialect::Posix, w, own, Some(HELPER), NONCE, GRACE_SECS),
@@ -1094,14 +1134,35 @@ mod tests {
         assert!(check < kr.find("__remote-helper kill-record \"$4\"").unwrap());
 
         for helper in [None, Some("")] {
-            let err = recorded_command(Dialect::Posix, w, own, helper, NONCE, "s", &roots, "x");
+            let err = recorded_command(
+                Dialect::Posix,
+                w,
+                own,
+                helper,
+                NONCE,
+                "s",
+                &roots,
+                "x",
+                GRACE_SECS,
+            );
             assert_eq!(err.unwrap_err(), "the remote helper is not staged");
             assert!(guarded_kill_own_record(Dialect::Posix, w, own, helper, NONCE, 5).is_err());
         }
         assert!(guarded_kill_session(w, own, "", 4242, None, NONCE, 5).is_err());
         // PowerShell needs no helper.
         assert!(
-            recorded_command(Dialect::PowerShell, w, own, None, NONCE, "s", &roots, "x").is_ok()
+            recorded_command(
+                Dialect::PowerShell,
+                w,
+                own,
+                None,
+                NONCE,
+                "s",
+                &roots,
+                "x",
+                GRACE_SECS
+            )
+            .is_ok()
         );
         assert!(guarded_kill_own_record(Dialect::PowerShell, w, own, None, NONCE, 5).is_ok());
     }
@@ -1149,6 +1210,7 @@ mod tests {
             "step",
             &["C:/w/jobs.1/a".into()],
             "cargo test --workspace",
+            GRACE_SECS,
         )
         .unwrap();
         assert!(rec.cmdline.len() <= MAX_COMMAND);
@@ -1168,6 +1230,7 @@ mod tests {
                 && cancel_check < payload_run
                 && payload_run < drain
         );
+        assert!(s.contains("[uint32]$PID, 12000)"));
         // Named Job Object sets KILL_ON_JOB_CLOSE and never allows breakaway.
         assert!(s.contains("JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000"));
         assert!(!s.contains("BREAKAWAY"));
@@ -1176,7 +1239,8 @@ mod tests {
         assert!(s.contains("(New-Object Text.UTF8Encoding $false)"));
         assert!(s.contains(r"Local\\hgl-ai-0123456789abcdef0123456789abcdef"));
 
-        let cancel = decode_ps_stdin(&cancel_windows_start("C:/w", own, NONCE).unwrap());
+        let cancel =
+            decode_ps_stdin(&cancel_windows_start("C:/w", own, NONCE, GRACE_SECS).unwrap());
         let owner_check = cancel
             .find("$hi = Get-HglHighestOwner 'C:/w/owner'")
             .unwrap();
@@ -1222,6 +1286,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_higher_owner_supersedes() {
+        let own = OwnerMarker {
+            locks: 100,
+            generation: 2,
+        };
+        let says = |highest: &str| {
+            let line = format!("{FENCED_MARK} owner {highest} != 100.2\n");
+            superseded(own, Some(FENCED_EXIT), &line)
+        };
+        assert!(says("100.3") && says("101.1"));
+        // An owner directory that is empty or cannot be read, and a lower marker.
+        assert!(!says("") && !says("100.1") && !says("other"));
+        assert!(!superseded(
+            own,
+            Some(1),
+            "hgl-ai-fenced: owner 101.1 != 100.2\n"
+        ));
+    }
+
+    #[test]
     fn every_helper_command_fits_max_command_for_both_dialects() {
         let own = OwnerMarker {
             locks: 1796652487123456789,
@@ -1240,6 +1324,7 @@ mod tests {
                     "step",
                     &[work.into()],
                     "echo hi",
+                    GRACE_SECS,
                 )
                 .unwrap(),
                 guarded_script(d, work, own, "exit 0").unwrap(),

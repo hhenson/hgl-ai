@@ -51,8 +51,13 @@ again. Tests exercise the reservation methods directly until ask routing
 is wired.
 
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
-memory with kit seat parts for worker messages. Live delivery tests follow
-in the last slice.
+memory with kit seat parts for worker messages. The integration tier runs
+the built program on a live hub, with contract examples for its peers.
+
+`pack.sh` puts the service, every test program, `unit.toml` and the
+contracts in one tar in the checkout's layout. `tests.toml` runs from that
+tar alone. Tests find their files from the working directory and the
+service one level above the test program, never from a build-time path.
 
 ## Live figures
 
@@ -63,11 +68,15 @@ in the last slice.
 | `history_reads` | 64 | 1 to 1024 | EVT places asked for at once while history is read |
 | `review_search_limit` | 100000 | 1 to 10000000 | Stage assignments the judge tries on one path. Past it the review is escalated, and the reason names the limit |
 | `round_evidence_bytes` | 1200 | 64 to 1200 | Evidence of one finding kept for a later round's note. `note.review.v2` allows no more |
-| `escalation_bytes` | 1024 | 64 to 16384 | Reason in an escalation's decision and note |
+| `escalation_bytes` | 1024 | 64 to 16384 | Reason in an escalation's decision and note, or in the wait of a pin update's send-back |
 | `review_value_bytes` | 128 | 16 to 16384 | A seat, model or other value, or a list of them, in the judge's text |
 | `review_reason_bytes` | 256 | 16 to 16384 | One reason in the judge's text, such as a refused proof or a path's miss |
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
+| `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
+| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
+| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
+| `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request. The request itself stays good for 14 days |
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -194,8 +203,224 @@ requires a bound seat event corroborated by bridge history. A fresh binding
 cannot satisfy an effort constraint until #2948. Runtime selectors wait
 for runtime evidence that receipt readers can authenticate.
 
+A landing closes its task only when its body holds against
+`evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
+alone and names each original receipt's EVT place.
+
 Lander status and landing events supply the observed main. The first
 request can precede this evidence. Current and disjoint proofs wait for
 a baseline. Only the lander proves Git carry. A configured architect
 outside the contributors can sign the current visit independently.
-Findings delivery and landing requests follow in later slices.
+
+## Send-backs
+
+Slice 4 adapts the findings branch, `plan_item`, `execute` and supersession
+of `crates/gh/src/routing.rs`, with `author_seats` and `current_seats` of
+`state.rs` and the first lines of `verdict.rs`, at
+`564092aba6cbcb1e934fbae7079941e4eb86914e`. `routing/class.rs` came with
+slice 1. Bridge writers and lander events replace forge reads and comments.
+
+Work goes back for findings in a receipt that answers a request of the
+current visit, for a `BLOCKED` with failure `checks_failed` or
+`build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
+with any other failure is refused as contradictory. Only the typed fields of
+`evt.lander.refused` count, and only with `retry` false at the current head.
+The request it answers must first be seen in this visit, in a status or a
+refusal, and no later lander event may have named another main. It must
+also be of the entry that the land step stands in. An event that
+could not read `main` hides no earlier one, and one whose `main` is no commit
+is refused. Any other refusal, a lander status,
+evidence for another visit and contradictory answers send nothing back.
+Contradictory answers still go to the controller. A refusal that comes
+before its PR's task is known is kept with the PR until then.
+
+The author is the task's bound implementor, else the control seat whose
+topic the task is. Both get the note first, then the decision that names
+it. A control seat's topic never starts an implementor. A pin worker is
+never told. Its failure starts an implementor through the usual admission,
+where only the pin update's own PR and slot are left out. A review bind that
+is still open is settled first, so that its reviewer counts. The order is
+bind, decision, note, and the pin's binding stays. With no room one `park`
+decision gives the reason, and each later event that routes the task tries
+again. A bind that came too late, or whose number was made void, is picked
+again at the next delivery. If the bridge refuses it for any other reason and
+no turn runs, one `escalate` says so, and the same pick is not asked for
+again under the same rules. An author that cannot be named goes to the controller.
+
+A send-back is made once for each visit. It stays as decided once its note,
+decision or bind is out, and until then it is decided again from what is
+known. While it stands, no review goes out for that head. Each Ready that
+arrives there after the note records one wait. A new head, or a push that
+returns to this one, starts a new visit and its review carries the earlier
+findings. An order belongs to the visit in which its Ready stands, by EVT
+place, so an earlier event that comes late sends nothing again. A note that is out gets its
+decision even if the head has moved. A bind that has not won is made void.
+
+The note quotes the receipt from its EVT place, or the line saved in the
+task row once EVT has dropped it. Text is redacted and bounded, first each
+part and then the whole note. What is cut keeps its EVT place. `branch`
+and `class` are left out, since no event here names them.
+
+These v2 tests are not ported:
+
+- `manual_sendback_carries_the_split_pr_branch_and_refuses_an_intervening_push`,
+  `split_pr_verdicts_use_the_pr_tree_even_when_the_parent_has_the_exact_ref`
+  and `a_verdict_follows_the_newest_handoff_into_a_reused_tree` choose a
+  seat by branch and tree. A v3 task has one implementor.
+- `approve_and_sendback_comment_on_the_forge_and_refuse_a_moved_head` and
+  the `verdict.rs` tests cover forge comments and manual commands.
+- `coordinator_drops_superseded_heads_and_retargets_reviews` and
+  `retarget_picks_the_review_still_out_at_the_previous_head` came with
+  slice 3's visits.
+- The pre-check send-backs and the tests of `routing/checks.rs` belong to
+  the screen's rules.
+
+## Landing requests
+
+Slice 5 moves candidate order from `crates/gh/src/candidates.rs` and the
+merge review and decision from `crates/gh/src/routing.rs` and
+`routing/{cap,events}.rs` at `564092aba6cbcb1e934fbae7079941e4eb86914e`.
+
+A change has one land step per head. It starts once the review and the
+signoff hold and no finding is open. Changes that one event makes eligible
+ask in owner priority, then Ready order. The lander's queue holds the asks:
+the coordinator keeps none of its own. It asks for every repository of the
+landing settings. `lander_serves`, `train` and `coordinator_lands` choose
+among v2's ways to land and do not count here. The task keeps its place
+until the landing or the closure. An accepted ask, a status and a passing
+gate do not release it.
+
+Save the step with its one request id, publish its decision, then ask. Check
+the rules and the row again before every request. Wait `land_ask_seconds` for
+the reply, but let the lander take the ask for 14 days. A lost reply is asked
+for again under the same id, which the lander takes once. The step never
+changes that id (#3310). The hub takes a repeat for sent already only for a
+day, so a later try is a new message, and it can meet the kept refusal of an
+earlier try that came late. That refusal does not end the ask: the lander can
+still take the later try, and a second id beside it could undo a drop. Any
+other refusal goes to the controller.
+
+If `doc.lander.queue.<repo>` already lists the change for this task, adopt
+that request in the step's first save, before anything is sent: a drop can
+empty the queue before a replay reads it. Its newest status counts, whatever
+other asks for the head have said since. An entry for another task is a conflict and goes to the
+controller. An ask that the lander took and no longer lists waits for the
+event that says why, since a drop leaves the queue before its event is out.
+A status, a refusal or a drop counts only if it names the step's request or
+its entry. Once the entry is known only its request counts, so late events of
+an ended ask say nothing of the entry that replaced it, and its failed gate
+goes back to nobody. A listed entry is never renewed: a drop could come
+first, and the renewal would undo it.
+
+Read the queue before anything rests on the step (#3314). The step moves to
+an entry that somebody else made since. The lander keeps the first request of
+an entry and tells a later one only its place, so our ask can join an entry
+that has gone when the queue is read again. If the queue lists nothing, a
+newer answer that ended an ask for this head ends the step. The queue
+corrects that if it lists our own request later. An answer that came before
+any step, such as before the signoff, counts when the step starts.
+
+Keep an operator's drop as a fact of its head, even if no step knows the
+entry yet or the PR's task is not proved. It counts for the task that the
+record's `before` names, or for the PR's task if that is missing. It ends
+with a new head, or with a push that returns to this one. Until then no
+request goes out. A step without an entry ends there, with its decision once
+the review and the signoff hold. An entry made after the drop is the
+operator's own: the step stands in it, but asks nothing when it ends. If the
+entry is of the step's own request, that went out before the drop was known.
+Only an operator can take it out, so one `escalate` asks for that.
+
+Ask the lander before reviewing again when only `main` moved, or when a
+merge may carry the earlier head's receipt and the policy stage allows it
+(#2409). Contradictory answers at the earlier head carry nothing. If the
+lander then names the review as missing, evidence through that place carries
+no more and slice 3 requests the review. Only the newest status of the entry
+counts, in whatever order they come, and one that did not come to judge the
+review says nothing of it. If the lander misses a review that holds here on
+older evidence, one `escalate` says so, since the two then read different
+settings. A family that the lander names as a
+writer reviews no more at this head. A broken chain of turns goes to the
+controller, whether or not the review and the signoff here still hold, since
+neither mends it.
+
+| Answer | Next |
+| --- | --- |
+| status, or a refusal with `retry` | hold: the lander keeps the ask |
+| `review` refused | review, then a new step on newer evidence |
+| `build_not_run` | a new step once this refusal and the watcher's `not_run_wait` gate report are both in. The report names the same `main` and work that no earlier ask has used. If `doc.state.pr` holds no such work, no report can come: one `escalate` |
+| failed gate or conflict | slice 4 sends it back; a new head asks again. If `main` moved first, nothing goes back and a new step gets a fresh gate |
+| `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
+| any other refusal | one `escalate`, then a new step on newer evidence or Ready |
+| the request itself refused | one `escalate` at once, then as for any other refusal or when `main` moves |
+| operator drop | one `land-dropped` decision, then nothing more at this head |
+
+Read typed fields only. The refusal line is shown, never judged.
+The end of the task marks the step landed or closed.
+
+A policy whose stages need current `main` cannot use an unknown one. It
+waits or escalates until a lander event names `main`. A finding from a
+reviewer that was not asked holds the ask and goes to the controller, unless
+the policy asks for another review after it. That holds at a tier that waives
+the review too, as do contradictory answers. Only a clean review of the same
+head, by a family that did not write it, answers a finding at this head.
+
+Not moved from v2: the tests of the forge poll, Git merge proof, train and
+Land note text. The lander owns the proof and the queue (#2410), and the
+request replaces the note.
+
+## The end of a task
+
+Slice 6 adapts `author_seats`, `current_seats` and `landed_body` of
+`crates/gh/src/state.rs`, `send_landed` of `land.rs` and the task half of
+`coord/superseded.rs` from `564092aba6cbcb1e934fbae7079941e4eb86914e`.
+Recipients by seat parts and their durable delivery are new. V2's tests of
+state keys, `landed.log`, pins and GitHub closing words stay behind: other
+units own those effects.
+
+A task ends once, by the first of these:
+
+- `evt.lander.landed.v1` for its issue. A record that names the PR alone,
+  as for a merge by the owner's hand, ends the task that the PR was proved
+  to belong to. One that names another task, another PR or another head than
+  the forge's merge is refused. One for a head that the forge has not yet
+  stated waits for it, and so does one that names no PR and has the head of
+  a PR that gave way to another.
+- Its issue is closed and no landing can follow: each of its PRs, if it has
+  any, closed without a merge and is not open again. While one is open or
+  merged the task waits, and its `park` decision says for what. Only the
+  lander's record ends the task of a merged PR.
+
+The later EVT place says whether the issue, or a PR, is open or closed,
+whatever comes first.
+
+A closed PR alone ends nothing. The task's next PR takes its place. While two
+are open the second one's events are refused, so that it is seen, but kept
+for when the first closes. A Ready that names no PR counts only for the PR
+followed at its place: after the close at which the earlier one gave way,
+whatever becomes of that one later. A cut can leave a proved PR out of the
+task's row, so the proofs are read again before a closure ends the task.
+
+`pull-request-closed` confirms that a PR did not land: `units/forge` states a
+merge onto main only as `pull-request-merged`. A closed PR can still be opened
+again and land after the end. The lander's record, at the head that merged,
+then corrects it: a second `task-end` decision supersedes the first. A seat
+that has its `note.closed.v1` gets no second note, since the first has started
+its closing turn. The others get `note.landed.v1`.
+
+The end is one pool revision. It frees the place in N and every limit,
+drops pending work and saves the recipients: each worker and topic of the
+task that the bridge documents show bound and not cleared. Delivery to a
+held seat cannot delay it. One `task-end` decision follows, even with nobody
+to tell, then one `note.landed.v1` or `note.closed.v1` for each seat. The row
+records each once sent. A restart checks its ID first, so none is repeated.
+A seat document whose key, `repo` or `issue` is not its seat's is passed over,
+also as proof of a bind.
+
+What went out before the end is recorded, and no more work is sent: a
+send-back whose note is out gets its decision. A bind with no known outcome
+is voided. If the bridge wrote it all the same, its decision follows and that
+worker gets the note too, as does any seat bound after the end.
+An issue opened again starts a new lifetime once the old notes are out. A
+worker that the bridge has yet to clear takes no place in it.
+Events of the earlier one, and its PRs, then change nothing. Reopening a
+closed PR is not followed: the task needs a new PR.

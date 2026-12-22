@@ -357,12 +357,46 @@ async fn read_only_probes_reject_extra_owner_in_either_allowlist_and_unreadable_
                 path => panic!("unexpected {path}"),
             }
         });
-        let rule = protection(&http, "fleet", "one", "admin", "landing").await;
+        let rule = protection(&http, "fleet", "one", "admin", "landing", &[]).await;
         assert_eq!(any_fail(&[rule]), !field.is_empty());
         let probe = |read| profile(&http, "fleet", "one", read, "landing");
         assert!(!any_fail(&[probe(Some("reader")).await]));
         assert!(any_fail(&[probe(None).await]));
     }
+}
+
+/// hgl-ai#3294: the extra push user counts on the repository that names it, and only there.
+#[tokio::test]
+async fn protection_expects_the_configured_push_users_of_that_repository_only() {
+    let mut cfg = config();
+    let mut forge = hgl_ai_config::Forge::default();
+    for repo in ["one", "two"] {
+        forge.repositories.entry(repo.into()).or_default();
+    }
+    let one = forge.repositories.get_mut("one").unwrap();
+    one.protection.push_users = vec!["extra".into()];
+    cfg.forge = Some(forge);
+    for (field, names, one, two) in [
+        ("push", json!(["landing", "extra"]), true, false),
+        ("push", json!(["extra", "landing"]), true, false),
+        ("push", json!(["landing"]), false, true),
+        ("push", json!(["landing", "other"]), false, false),
+        ("push", json!(["landing", "extra", "other"]), false, false),
+        ("merge", json!(["landing", "extra"]), false, false),
+    ] {
+        let mut rule = crate::forge::provision::protection_body("main", "landing");
+        if field == "merge" {
+            rule["push_whitelist_usernames"] = json!(["landing", "extra"]);
+        }
+        rule[format!("{field}_whitelist_usernames")] = names.clone();
+        let (http, _) = scripted(move |_| reply(200, &rule.to_string()));
+        for (repo, passes) in [("one", one), ("two", two)] {
+            let extra = push_users(&cfg, repo);
+            let check = protection(&http, "fleet", repo, "admin", "landing", extra).await;
+            assert_eq!(!any_fail(&[check]), passes, "{repo} {field} {names}");
+        }
+    }
+    assert!(push_users(&config(), "one").is_empty());
 }
 
 /// hgl-ai#2371: before its switch, a listed repository is checked as the switch

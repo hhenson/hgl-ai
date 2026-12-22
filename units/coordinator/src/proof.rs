@@ -3,7 +3,7 @@
 use crate::{
     Binding, Candidate, LandingSettings, Task, Worker,
     events::commit,
-    redact::{bound, line},
+    redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
     worker::valid_family as family,
 };
@@ -76,6 +76,8 @@ struct SeatEffort {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Request {
     head: String,
+    /// The Ready that it rests on. #2946 kept the place its visit started
+    /// after, which `Visit::holds` reads the same way.
     visit: u64,
     worker: Worker,
     binding: Binding,
@@ -158,7 +160,28 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
     })
 }
 
+/// What a send-back tells its author about one review.
+pub(crate) struct Objection {
+    pub seq: u64,
+    pub reviewer: String,
+    pub model: String,
+    pub summary: String,
+}
+
 impl Seen {
+    pub fn objection(&self, model_bytes: usize) -> Objection {
+        Objection {
+            seq: self.seq,
+            reviewer: self
+                .reviewer
+                .as_ref()
+                .map(Seat::written)
+                .unwrap_or_default(),
+            model: single_line(&self.model, model_bytes),
+            summary: self.evidence.clone(),
+        }
+    }
+
     pub(crate) fn target(&self) -> (u64, String) {
         (self.pr, self.head.clone())
     }
@@ -296,8 +319,13 @@ pub(crate) struct Checked<'a> {
     pub change: Change,
     pub receipts: Vec<Receipt>,
     pub signed: bool,
-    pub findings: bool,
+    /// This visit's findings from the reviewers that were asked, oldest first.
+    pub objections: Vec<&'a Seen>,
     pub conflict: bool,
+    /// The newest finding has no later clean receipt.
+    pub open_finding: bool,
+    /// The newest place of a credited receipt or signoff at this head.
+    pub evidence: u64,
     past: Vec<&'a Seen>,
     requests: &'a BTreeMap<u64, Request>,
 }
@@ -524,6 +552,10 @@ impl Proofs {
         }
     }
 
+    /// With `carry`, also judge what the lander may count (#2409): receipts
+    /// after that place whatever `main` they saw, and those of the head
+    /// reviewed before this one as if a merge carried them.
+    #[allow(clippy::too_many_arguments)]
     pub fn check<'a>(
         &'a self,
         task: &Task,
@@ -532,6 +564,7 @@ impl Proofs {
         pool: &crate::Pool<'_>,
         settings: &LandingSettings,
         main: Option<&str>,
+        carry: Option<u64>,
     ) -> Result<Checked<'a>, String> {
         if self.conflict {
             return Err("conflicting review evidence".into());
@@ -539,14 +572,49 @@ impl Proofs {
         let rules = pool.rules;
         let contributors = history.writers.contributors()?;
         let after = history.ready_after();
+        let visit = history.visit();
         let mut past = Vec::new();
         let mut receipts = Vec::new();
+        let mut objections = Vec::new();
         let mut signers = BTreeSet::new();
         let mut answered = BTreeMap::new();
         let mut revoked = BTreeSet::new();
         let mut unrequested = BTreeSet::new();
         let mut last_finding = None;
+        let mut earlier_finding = None;
+        let mut signed_at = 0;
         let mut conflict = false;
+        let mut split = BTreeSet::new();
+        let receipt = |s: &Seen, seat: String, how: Carry| Receipt {
+            seq: s.seq,
+            seat,
+            family: s.family.clone(),
+            model: s.model.clone(),
+            effort: s
+                .effort
+                .clone()
+                .map_or_else(|| Fact::Unknown("not recorded".into()), Fact::Known),
+            runtime: Fact::Unknown("not recorded by receipt".into()),
+            verdict: s.verdict.clone(),
+            // A later writing turn revokes stage credit, while the
+            // original finding still sets the cutoff and round history.
+            proof: if c.writers.contains(&s.family) {
+                ProofFact::Refused("reviewer's family wrote the change".into())
+            } else {
+                ProofFact::Proven {
+                    kind: Proof::Bridge,
+                    note: None,
+                }
+            },
+            main: match (main, carry) {
+                (Some(main), _) if s.main == main => MainFact::Current,
+                // Possible, not proved. A stage that needs current `main`
+                // takes no receipt while `main` is unknown.
+                (_, Some(after)) if s.seq > after => MainFact::Disjoint,
+                _ => MainFact::NotCarried("requires current main".into()),
+            },
+            carry: how,
+        };
         let mut proofs: Vec<_> = self.seen.iter().collect();
         proofs.sort_by_key(|(_, s)| s.seq);
         for (id, s) in proofs {
@@ -582,13 +650,20 @@ impl Proofs {
             {
                 // A return push needs fresh credit, but cannot repair two
                 // contradictory answers for this PR and head.
-                conflict |= s.head == c.head && (previous.is_empty() || previous != &s.original);
+                if previous.is_empty() || previous != &s.original {
+                    conflict |= s.head == c.head;
+                    split.insert(&s.head);
+                }
                 continue;
             }
             // The target and bridge authenticate the finding independently
             // of any stage credit. A copied answer retains its first place.
-            if s.verdict == "findings" && here {
-                last_finding = Some(s.seq);
+            if s.verdict == "findings" {
+                if here {
+                    last_finding = Some(s.seq);
+                } else if s.head != c.head {
+                    earlier_finding = Some(s.seq);
+                }
             }
             let Some(reviewer) = s.reviewer.as_ref().filter(|_| !unproved) else {
                 continue;
@@ -600,6 +675,7 @@ impl Proofs {
             if let Seat::Control { name } = reviewer {
                 if here && s.base.is_none() && s.architect(rules, name) {
                     signers.insert(s.family.clone());
+                    signed_at = s.seq;
                 }
                 continue;
             }
@@ -623,39 +699,30 @@ impl Proofs {
                 continue;
             }
             past.push(s);
-            if !here || request.visit < after {
+            if !here || !visit.as_ref().is_some_and(|v| v.holds(request.visit)) {
                 continue;
             }
-            receipts.push(Receipt {
-                seq: s.seq,
-                seat: key,
-                family: s.family.clone(),
-                model: s.model.clone(),
-                effort: s
-                    .effort
-                    .clone()
-                    .map_or_else(|| Fact::Unknown("not recorded".into()), Fact::Known),
-                runtime: Fact::Unknown("not recorded by receipt".into()),
-                verdict: s.verdict.clone(),
-                // A later writing turn revokes stage credit, while the
-                // original finding still sets the cutoff and round history.
-                proof: if c.writers.contains(&s.family) {
-                    ProofFact::Refused("reviewer's family wrote the change".into())
-                } else {
-                    ProofFact::Proven {
-                        kind: Proof::Bridge,
-                        note: None,
-                    }
-                },
-                main: if Some(s.main.as_str()) == main {
-                    MainFact::Current
-                } else {
-                    MainFact::NotCarried("requires current main".into())
-                },
-                carry: Carry::Exact,
-            });
+            if s.verdict == "findings" {
+                objections.push(s);
+            }
+            receipts.push(receipt(s, key, Carry::Exact));
         }
-        let findings = receipts.last().is_some_and(|r| r.verdict == "findings");
+        let evidence = receipts.iter().map(|r| r.seq).max().unwrap_or(0);
+        let found_here = last_finding;
+        let mut found_before = None;
+        if let Some(after) = carry
+            && let Some(old) = past.iter().rev().find(|s| s.head != c.head)
+            && !split.contains(&old.head)
+            && !self.review_conflicts.contains(&(c.pr, old.head.clone()))
+        {
+            found_before = earlier_finding;
+            last_finding = last_finding.max(earlier_finding);
+            for s in past.iter().filter(|s| s.head == old.head && s.seq > after) {
+                let key = s.reviewer.as_ref().ok_or("missing reviewer")?.key()?;
+                receipts.push(receipt(s, key, Carry::Merge));
+            }
+            receipts.sort_by_key(|r| r.seq);
+        }
         let signed = !signers.is_empty();
         let change = Change {
             repo: Fact::Known(task.repo.clone()),
@@ -666,11 +733,25 @@ impl Proofs {
             risk: Fact::Known(format!("{:?}", c.class.risk).to_ascii_lowercase()),
             last_finding: Fact::Known(last_finding),
         };
+        // Only a review that can earn credit answers a finding, and one of
+        // the earlier head says nothing of a finding at this one (#3314).
+        let open = |found: Option<u64>, exact: bool| {
+            let answers = |r: &Receipt, at| {
+                r.seq > at
+                    && r.verdict == "clean"
+                    && matches!(r.proof, ProofFact::Proven { .. })
+                    && (!exact || r.carry == Carry::Exact)
+            };
+            found.is_some_and(|at| !receipts.iter().any(|r| answers(r, at)))
+        };
+        let open_finding = open(found_here, true) || open(found_before, false);
         Ok(Checked {
             change,
             receipts,
             signed,
-            findings,
+            objections,
+            open_finding,
+            evidence: evidence.max(signed_at),
             conflict: conflict || self.review_conflicts.contains(&(c.pr, c.head.clone())),
             past,
             requests: &self.requests,
@@ -679,6 +760,13 @@ impl Proofs {
 }
 
 impl Checked<'_> {
+    pub fn last_finding(&self) -> Option<u64> {
+        match self.change.last_finding {
+            Fact::Known(at) => at,
+            _ => None,
+        }
+    }
+
     pub fn latest(&self, seat: &Seat, head: &str, binding: &Binding) -> Option<u64> {
         self.past
             .iter()

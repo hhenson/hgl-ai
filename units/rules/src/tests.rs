@@ -323,6 +323,19 @@ async fn the_controller_neither_sets_a_builder_figure_nor_reverts_past_one() {
     ok(&ctx, &controller(set("two", "tasks_in_hand", json!(2)))).await;
 }
 
+/// hgl-ai#3311: the edit of one host needs the figure's own words in the schema.
+#[tokio::test]
+async fn the_step_peaks_kept_are_set_by_host_up_to_their_bound() {
+    let (_, ctx) = fixture();
+    let kept = |id: &str, n: u32| set(id, "builder.step_peaks_kept.build-1", json!(n));
+    ok(&ctx, &kept("most", 1000)).await;
+    refuse(&ctx, &kept("past", 1001)).await;
+    assert_eq!(
+        current(&ctx).await["builder"],
+        json!({"step_peaks_kept":{"build-1":1000}})
+    );
+}
+
 #[tokio::test]
 async fn a_controller_revert_keeps_the_owner_fields_or_is_refused() {
     let (_, ctx) = fixture();

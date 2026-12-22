@@ -55,13 +55,15 @@ fn main() {
         .flat_map(|k| unit[*k].as_array().unwrap())
         .map(|v| v.as_str().unwrap())
     {
-        let owner = id.split('.').nth(1).unwrap();
-        include_schema(
-            &Path::new("../../contracts")
-                .join(owner)
-                .join(format!("{id}.schema.json")),
-            &mut schemas,
-        );
+        // The id of a part, as `landing-attempt.v1`, does not name its directory.
+        let name = format!("{id}.schema.json");
+        let mut found = fs::read_dir("../../contracts")
+            .unwrap()
+            .map(|dir| dir.unwrap().path().join(&name))
+            .filter(|path| path.is_file());
+        let path = found.next().unwrap_or_else(|| panic!("no contract {id}"));
+        assert!(found.next().is_none(), "two contracts {id}");
+        include_schema(&path, &mut schemas);
     }
     fs::write(
         Path::new(&env::var_os("OUT_DIR").unwrap()).join("schemas.json"),
