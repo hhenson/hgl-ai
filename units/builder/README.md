@@ -84,6 +84,21 @@ record on restart. Each host waits for all platforms before removing
 its own task place. Completion wakes pending cleanups. A pending join
 also retries after 30 seconds if a wake fails or tree removal is busy.
 
+## Comparison base
+
+A step with `HGL_AI_REQUIRES_BASE` in its env receives the job's
+prepared base as `HGL_AI_BASE_SHA`, or `none` without one. The recipe
+and caller cannot set that variable. An implicit iteration with no base
+skips a strict step (any other value). Placement ignores that step's
+SDKs and tools, and does not pick a host where nothing else would run.
+Such a build has not run in full. A `fallback` step still runs its own
+comparison. Ready, gates, reruns and explicit or full steps run both. A
+marked recipe adds the base to the work and admission identity. Without
+a base, a fallback may read a ref that moves while it runs, so the job
+shares and replays no result. Its Ready result answers a gate only when
+the Ready job had a prepared base, and only for that exact base. Ready
+keys carry a policy version, so older passes answer no gate (#2913).
+
 ## Compiler cache
 
 Set `sccache` to the local wrapper executable and run a server outside

@@ -5,12 +5,14 @@ use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     About, Draft, Message,
     clock::parse_stamp,
-    hub::{is_head, is_id, is_repo, is_seat, is_sender, new_id},
+    hub::{is_head, is_host, is_id, is_repo, is_seat, is_sender, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) enum Fact {
+    Ready(Task),
+    Pull(crate::pull::Observation),
     Labelled(Task, Option<Complexity>),
     Closed(Task),
     Turn(Task),
@@ -21,16 +23,29 @@ pub(crate) enum Fact {
 impl Fact {
     pub(crate) fn task(&self) -> Option<&Task> {
         match self {
-            Self::Labelled(t, _) | Self::Closed(t) | Self::Turn(t) => Some(t),
+            Self::Ready(t) | Self::Labelled(t, _) | Self::Closed(t) | Self::Turn(t) => Some(t),
             Self::Done(w, _) => Some(&w.task),
-            Self::Other => None,
+            Self::Other | Self::Pull(_) => None,
         }
     }
 }
 
-fn timestamp(v: &Value) -> bool {
+pub(crate) fn timestamp(v: &Value) -> bool {
     v.as_str()
         .is_some_and(|s| s.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(s).is_ok())
+}
+
+pub(crate) fn revision(v: &Value) -> bool {
+    timestamp(&v["updated_at"])
+        && v["fingerprint"].as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        })
+}
+
+pub(crate) fn commit(s: &str) -> bool {
+    is_head(s) && s.bytes().any(|c| c != b'0')
 }
 
 fn seat(v: &Value) -> bool {
@@ -108,7 +123,6 @@ fn turn(b: &Value) -> Result<()> {
 // As in v2 check_merge_sha, the all-zero head is not a landing. This
 // evidence can free a place even while state's picture is behind.
 fn landed(b: &Value, about: &About) -> Result<()> {
-    let commit = |s: &str| is_head(s) && s.bytes().any(|c| c != b'0');
     let merge = &b["merge"];
     ensure!(
         about.head.as_deref().is_some_and(commit)
@@ -163,11 +177,70 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
     let about = || m.env.about.as_ref().context("missing about");
     let task = |n: Option<u64>| -> Result<Task> {
         Ok(Task {
-            repo: about()?.repo.clone().context("missing repository")?,
+            repo: about()?
+                .repo
+                .clone()
+                .filter(|r| is_repo(r))
+                .context("missing repository")?,
             issue: n.filter(|n| *n > 0).context("missing issue")?,
         })
     };
+    let bridge = m.env.sender.strip_prefix("bridge.").is_some_and(is_host);
     match (m.env.kind.as_str(), m.env.v) {
+        ("evt.forge.pr", 1) => Ok(Fact::Pull(crate::pull::Observation::read(m)?)),
+        ("evt.roles.ready", 1) => {
+            let a = about()?;
+            let t = task(a.issue)?;
+            ensure!(
+                bridge
+                    && a.head.as_deref().is_some_and(commit)
+                    && a.pr != Some(0)
+                    && a.pr != a.issue
+                    && b["text"].as_str().is_some_and(|s| !s.is_empty())
+                    && b.get("override")
+                        .is_none_or(|id| id.as_str().is_some_and(is_id)),
+                "invalid Ready"
+            );
+            if let Some(parts) = &m.env.seat_parts {
+                use hgl_ai_kit::Seat;
+                let (repo, issue) = match &parts.seat {
+                    Seat::Worker { repo, issue, role }
+                        if role == "impl" && m.env.role.as_deref() == Some("implementor") =>
+                    {
+                        (repo, issue)
+                    }
+                    Seat::Topic { repo, issue, .. }
+                        if matches!(
+                            m.env.role.as_deref(),
+                            Some("designer" | "controller" | "architect" | "triage")
+                        ) =>
+                    {
+                        (repo, issue)
+                    }
+                    _ => bail!("not a writer"),
+                };
+                ensure!(
+                    repo == &t.repo && *issue == t.issue,
+                    "Ready for another task"
+                );
+            } else {
+                ensure!(
+                    m.env.role.as_deref() == Some("implementor"),
+                    "not an implementor"
+                );
+            }
+            // Validate legacy stamps for v1 compatibility. Never use their families.
+            if let Some(old) = b.get("ready_authors") {
+                ensure!(
+                    serde_json::from_value::<Task>(old["task"].clone())? == t
+                        && old["families"].as_array().is_some_and(|a| a
+                            .iter()
+                            .all(|v| v.as_str().is_some_and(crate::worker::valid_family))),
+                    "invalid legacy authors"
+                );
+            }
+            Ok(Fact::Ready(t))
+        }
         ("evt.lander.landed", 1) => {
             let about = about()?;
             landed(b, about)?;
@@ -177,6 +250,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             }
         }
         ("evt.forge.issue", 1) => {
+            ensure!(m.env.sender == "forge", "invalid issue sender");
             let t = task(b["number"].as_u64())?;
             match b["kind"].as_str() {
                 Some("issue-labelled") => {
@@ -204,23 +278,32 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     }
                     Ok(Fact::Other)
                 }
-                Some("issue-edited")
-                    if timestamp(&b["revision"]["updated_at"])
-                        && b["revision"]["fingerprint"].as_str().is_some_and(|s| {
-                            s.len() == 64
-                                && s.bytes()
-                                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                        }) =>
-                {
-                    Ok(Fact::Other)
-                }
+                Some("issue-edited") if revision(&b["revision"]) => Ok(Fact::Other),
                 _ => bail!("invalid issue event"),
             }
         }
         ("evt.bridge.turn", 2) => {
+            ensure!(bridge, "invalid turn sender");
             turn(b)?;
             match crate::cap::turn_task(b) {
-                Ok(task) => Ok(Fact::Turn(task)),
+                Ok(task) => {
+                    if b["can_write"] == true || b["phase"] == "round-end-done" {
+                        if let Some(a) = &m.env.about {
+                            ensure!(
+                                a.repo.as_ref().is_none_or(|r| r == &task.repo)
+                                    && a.issue.is_none_or(|n| n == task.issue),
+                                "turn task mismatch"
+                            );
+                        }
+                        if matches!(b["seat"]["kind"].as_str(), Some("worker" | "topic")) {
+                            ensure!(
+                                b["seat"]["repo"] == task.repo && b["seat"]["issue"] == task.issue,
+                                "foreign turn seat"
+                            );
+                        }
+                    }
+                    Ok(Fact::Turn(task))
+                }
                 Err(_) if b["can_write"] != true => Ok(Fact::Other),
                 Err(e) => Err(e.into()),
             }

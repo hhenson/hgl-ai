@@ -1,0 +1,18 @@
+# A strict and a fallback comparison beside an ordinary step (hgl-ai#2913).
+# A strict step is skipped on an unbased iteration; a fallback step runs
+# its own comparison there. Both read the job's base from HGL_AI_BASE_SHA.
+repo = "fixture"
+
+[[step]]
+name = "compare"
+run = "compare"
+env = { HGL_AI_REQUIRES_BASE = "1" }
+
+[[step]]
+name = "fallback"
+run = "fallback"
+env = { HGL_AI_REQUIRES_BASE = "fallback" }
+
+[[step]]
+name = "ordinary"
+run = "ordinary"

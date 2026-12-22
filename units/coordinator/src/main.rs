@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
     .await?;
     let service = Service::new("coordinator", env!("CARGO_PKG_VERSION"), Arc::new(hub));
     let dispatch = Dispatch {
-        families: config.families,
+        landing: toml::from_str(&std::fs::read_to_string(config.landing)?)?,
         bind_seconds: config.bind_seconds,
         notes: Arc::new(WorkerNotes),
     };

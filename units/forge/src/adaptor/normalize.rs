@@ -138,6 +138,7 @@ impl Delivery {
         main_branch: &str,
         review_bot: &str,
         payload: &Value,
+        empty_opening: Option<&str>,
     ) -> Result<Normalized, StatusCode> {
         let mut pr = None;
         let mut commit = None;
@@ -201,7 +202,7 @@ impl Delivery {
             }
             Self::Sync => {
                 let number = number(pull, payload)?;
-                return sync::observe(repo, number, payload)
+                return sync::observe(repo, number, payload, empty_opening)
                     .await?
                     .into_iter()
                     .map(|(push, head)| {

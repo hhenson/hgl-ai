@@ -19,7 +19,7 @@ macro_rules! labels {
 labels!(Complexity, Simple, Standard, Complex, Any);
 labels!(Risk, Low, Ordinary, Sensitive, Any);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requirement {
     pub complexity: Complexity,
     pub risk: Risk,
