@@ -100,7 +100,12 @@ document shows its removal by the owner of the pull request's repository.
   read.
 
 `override drop` needs a sender that `landing.overriders` names. Its answer waits
-until the journal shows what was saved. `override merge` is
+until the journal shows what was saved. The drop is kept for its pull request, task
+and head (#3384). A request that the coordinator sent before it knew of the drop
+can come days later, so its asks for that head are refused. An ask from the
+console, Slack or the operator admits the head again, and only for that ask. A push
+that leaves the head and a later one that returns to it end this, as they start
+another visit for the coordinator. A landing of the pull request ends it too. `override merge` is
 refused until #2962.
 
 ### Attempt
