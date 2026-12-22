@@ -346,6 +346,8 @@ impl Lane {
         crate::build::check_build_id(user)?;
         Ok(self.cfg.root.join("shell-users").join(user))
     }
+    /// Free the checkouts whose user is no build and has ended: a shell, or a recipe
+    /// activation whose command would not end.
     pub fn reclaim_shells(&self) -> Result<()> {
         let dir = self.cfg.root.join("shell-users");
         if !dir.exists() {
@@ -421,22 +423,34 @@ impl Lane {
     /// Give the tree back. `false`: a command of this build may still write in it, so it
     /// stays the build's. The caller tries again later.
     pub fn free(&self, key: &str, id: &str) -> Result<bool> {
-        // Without a workspace the build failed while it took the tree. Its directory
-        // is not known here, so a command in any checkout counts.
-        let workspace = self.workspaces.lock().unwrap().remove(id);
-        let dir = workspace.as_ref().and_then(|ws| ws.job.clone());
+        self.free_at(key, id, None)
+    }
+
+    // Without a workspace the build failed while it took the tree, or before a restart.
+    // If `dir` is not known either, a command in any checkout counts.
+    fn free_at(&self, key: &str, id: &str, dir: Option<String>) -> Result<bool> {
+        let workspace = self.workspaces.lock().unwrap().get(id).cloned();
+        let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
+        let settled = || {
+            self.exec
+                .settle(dir.as_deref())
+                .inspect_err(|error| {
+                    tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
+                })
+                .is_ok()
+        };
+        if !settled() {
+            return Ok(false);
+        }
         let cleanup = workspace
             .as_ref()
             .map(|ws| self.exec.cleanup(ws))
             .transpose();
         // The cleanup's own commands count too.
-        if let Err(error) = self.exec.settle(dir.as_deref()) {
-            tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
-            if let Some(ws) = workspace {
-                self.workspaces.lock().unwrap().insert(id.into(), ws);
-            }
+        if !settled() {
             return Ok(false);
         }
+        self.workspaces.lock().unwrap().remove(id);
         let (exit, result) = self.tree_command(
             "free",
             &[],
@@ -468,7 +482,8 @@ impl Lane {
                 && row["user"]["kind"] == "build"
                 && row["user"]["build"] == id
             {
-                freed &= self.free(field(row, "key")?, id)?;
+                let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
+                freed &= self.free_at(field(row, "key")?, id, dir)?;
             }
         }
         Ok(freed)
@@ -987,7 +1002,11 @@ impl Lane {
     }
     pub fn refresh_recipe(&self, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
+        // No build has this id. The marker keeps it until the checkout is free, also over
+        // a restart.
         let id = crate::build::new_build_id();
+        let marker = self.shell_marker(&id)?;
+        let _held = crate::lock::FileLock::lock(&marker)?;
         let build = (|| -> Result<()> {
             let result = self.tree(
                 "make",
@@ -1001,7 +1020,9 @@ impl Lane {
             self.landed_recipe(src, unit, &head, true)?;
             Ok(())
         })();
-        self.free_owned(&id)?;
+        if self.free_owned(&id)? {
+            fs::remove_file(marker)?;
+        }
         build
     }
     fn landed_recipe(&self, src: &str, unit: &str, rev: &str, refresh: bool) -> Result<Recipe> {

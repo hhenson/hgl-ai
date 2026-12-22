@@ -6,9 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
-/// The most of a refusal that is shown.
-const REFUSAL_BYTES: usize = 300;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Waits {
@@ -34,6 +31,25 @@ impl Default for Waits {
 }
 
 impl Waits {
+    /// Its refusals name a field and never a value: whatever was pasted there by mistake
+    /// must not reach a log or the hub.
+    fn of(table: &toml::Table) -> Result<Self, String> {
+        let mut waits = Self::default();
+        for (key, value) in table {
+            let field = match key.as_str() {
+                "reread" => &mut waits.reread,
+                "kept_retry" => &mut waits.kept_retry,
+                "remote_grace" => &mut waits.remote_grace,
+                _ => return Err("waits has a key that is not known".into()),
+            };
+            *field = value
+                .as_str()
+                .and_then(settings::parse_duration)
+                .ok_or_else(|| format!("waits.{key} is not a duration such as 30s or 2m"))?;
+        }
+        waits.check().map(|()| waits)
+    }
+
     fn check(&self) -> Result<(), String> {
         let within = |name: &str, value: Duration, least: u64, most: u64| {
             if (least..=most).contains(&value.as_secs()) {
@@ -61,7 +77,7 @@ mod text {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
         let s = String::deserialize(d)?;
         settings::parse_duration(&s)
-            .ok_or_else(|| D::Error::custom(format!("not a duration such as 30s or 2m: {s}")))
+            .ok_or_else(|| D::Error::custom("not a duration such as 30s or 2m"))
     }
 }
 
@@ -116,17 +132,19 @@ impl Live {
         #[derive(Deserialize)]
         struct Table {
             #[serde(default)]
-            waits: Waits,
+            waits: toml::Table,
         }
         let Some(file) = &self.file else { return };
         let read = settings::load_from::<Table>(file, "builder")
+            // The errors' own texts quote the file.
             .map_err(|e| match e {
-                // Its text would quote the file.
-                settings::ConfigError::Parse { source, .. } => source.message().to_owned(),
-                settings::ConfigError::Table { source, .. } => source.to_string(),
-                e => e.to_string(),
+                settings::ConfigError::Read { source, .. } => {
+                    format!("the host file cannot be read: {}", source.kind())
+                }
+                settings::ConfigError::Parse { .. } => "the host file is not TOML".into(),
+                _ => "builder or its waits is not a table".into(),
             })
-            .and_then(|table| table.waits.check().map(|()| table.waits));
+            .and_then(|table| Waits::of(&table.waits));
         self.shown.send_if_modified(|shown| {
             let new = match read {
                 Ok(in_force) => Shown {
@@ -135,10 +153,7 @@ impl Live {
                 },
                 Err(why) => Shown {
                     in_force: shown.in_force.clone(),
-                    refused: Some(crate::redact::single_line(
-                        &why.trim().replace('\n', " "),
-                        REFUSAL_BYTES,
-                    )),
+                    refused: Some(why),
                 },
             };
             let changed = *shown != new;
@@ -205,11 +220,26 @@ mod tests {
                 "waits.remote_grace is not from 6s",
             ),
             (
-                "[builder.waits]\nkept_retry = 'soon'\n",
-                "not a duration such as 30s or 2m: soon in `waits.kept_retry`",
+                "[builder.waits]\nkept_retry = 'credential'\n",
+                "waits.kept_retry is not a duration such as 30s or 2m",
             ),
-            ("[builder.waits]\nretry = '1s'\n", "unknown field"),
-            ("credential = 'x\n", "invalid"),
+            (
+                "[builder.waits]\nkept_retry = ['credential']\n",
+                "waits.kept_retry is not a duration such as 30s or 2m",
+            ),
+            (
+                "[builder.waits]\ncredential = '1s'\n",
+                "waits has a key that is not known",
+            ),
+            (
+                "waits = 'credential'\n",
+                "builder or its waits is not a table",
+            ),
+            ("credential = 'x\n", "the host file is not TOML"),
+            (
+                "credential = 1\ncredential = 2\n",
+                "the host file is not TOML",
+            ),
         ] {
             file(&dir, bad);
             live.reread();

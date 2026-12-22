@@ -111,7 +111,8 @@ impl Remote {
         write("free.json", json!({"key":KEY,"freed":true}));
         write(
             "list.json",
-            json!([{"key":KEY,"host":"host-a","user":{"kind":"build","build":ID}}]),
+            json!([{"key":KEY,"host":"host-a","path":self.place,
+                "user":{"kind":"build","build":ID}}]),
         );
         lane
     }
@@ -136,6 +137,16 @@ impl Remote {
             self.path("started"),
             self.path("never")
         )
+    }
+
+    /// Each fetch of `src` waits for ever.
+    fn block_fetch(&self, src: &Path) {
+        let block = self.root.join("upload-pack");
+        fs::write(&block, format!("#!/bin/sh\n{}\n", self.blocked())).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(&block, mode).unwrap();
+        let block = block.to_str().unwrap();
+        git(src, &["config", "remote.origin.uploadpack", block]);
     }
 
     /// The nonce and pid of the next command that starts.
@@ -199,6 +210,13 @@ impl Remote {
     }
     fn unset(&self, name: &str) {
         fs::remove_file(self.root.join(name)).unwrap();
+    }
+    /// How often a kill was asked for since the last look.
+    fn kills(&self) -> usize {
+        let path = self.root.join("kills");
+        let count = fs::read_to_string(&path).map_or(0, |text| text.lines().count());
+        let _ = fs::remove_file(path);
+        count
     }
     fn freed(&self) -> bool {
         self.root.join("freed").exists()
@@ -283,8 +301,10 @@ fn a_step_whose_kill_fails_stays_tracked() {
     assert!(run.stopped && runs(&nonce), "{run:?}");
     assert!(matches!(settled(), Err(HostError::Failed(_))));
     assert!(ssh.cleanup(&remote.workspace()).is_err() && runs(&nonce));
-    // Another checkout does not wait for it.
+    // Another checkout does not wait for it, not even for one try.
+    assert_ne!(remote.kills(), 0);
     ssh.settle(Some("/another/place")).unwrap();
+    assert_eq!(remote.kills(), 0);
     remote.unset("kill-fails");
     settled().unwrap();
     assert!(!runs(&nonce));
@@ -296,11 +316,11 @@ fn a_step_whose_kill_does_not_answer_stays_tracked() {
     let ssh = remote.ssh(1);
     remote.set("kill-hangs", "");
     let (nonce, _) = remote.step(&ssh, |_, _, cancel| {
-        ssh.limit_commands(Some(Duration::from_millis(100)));
+        ssh.expire_commands(true);
         cancel.cancel();
     });
     assert!(runs(&nonce) && ssh.settle(None).is_err());
-    ssh.limit_commands(None);
+    ssh.expire_commands(false);
     remote.unset("kill-hangs");
     ssh.settle(None).unwrap();
     assert!(!runs(&nonce));
@@ -335,14 +355,18 @@ fn a_recorded_command_over_its_time_limit_is_ended() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);
     let alias = format!("alias.wait=!{}", remote.blocked());
-    ssh.limit_commands(Some(Duration::from_millis(500)));
     let nonce = std::thread::scope(|s| {
-        let git = s.spawn(|| ssh.git(remote.place.to_str().unwrap(), &["-c", &alias, "wait"]));
+        let git = s.spawn(|| {
+            let out = ssh.git(remote.place.to_str().unwrap(), &["-c", &alias, "wait"]);
+            remote.not_started(&format!("{out:?}"));
+            out
+        });
         let (nonce, _) = remote.started();
+        ssh.expire_commands(true);
         assert!(matches!(git.join().unwrap(), Err(HostError::Failed(_))));
         nonce
     });
-    ssh.limit_commands(None);
+    ssh.expire_commands(false);
     assert!(runs(&nonce));
     ssh.clean_all(&Default::default()).unwrap();
     assert!(!runs(&nonce));
@@ -359,6 +383,88 @@ fn a_newer_owner_ends_the_tracking_and_the_command() {
     let _new = remote.ssh(2);
     assert!(!runs(&nonce));
     old.settle(None).unwrap();
+}
+
+#[test]
+fn an_owner_that_cannot_be_read_does_not_end_the_tracking() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let (nonce, _) = remote.step(&ssh, |_, pid, _| kill_waiting_helper(pid));
+    let owner = remote.root.join("owner");
+    let away = remote.root.join("owner-away");
+    fs::rename(&owner, &away).unwrap();
+    assert!(ssh.settle(None).is_err() && runs(&nonce));
+    fs::rename(&away, &owner).unwrap();
+    assert!(runs(&nonce));
+    ssh.settle(None).unwrap();
+    assert!(!runs(&nonce));
+}
+
+/// Its checkout has no build that a restart or a retry could find.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recipe_activation_that_does_not_end_gives_its_checkout_back_later() {
+    let remote = Remote::new();
+    let src = remote.place.join("src");
+    git(&src, &["init", "--quiet", "-b", "main"]);
+    git(&src, &["commit", "--quiet", "--allow-empty", "-m", "base"]);
+    git(&src, &["remote", "add", "origin", "."]);
+    remote.block_fetch(&src);
+    let lane = remote.lane().await;
+    lane.exec.set_owner(1, 1).unwrap();
+    lane.exec.take_over(&Cancel::default()).unwrap();
+    remote.set("kill-fails", "all\n");
+    let nonce = std::thread::scope(|s| {
+        let refresh = s.spawn(|| {
+            let done = lane.refresh_recipe("demo");
+            remote.not_started(&format!("{done:?}"));
+            done
+        });
+        let (nonce, pid) = remote.started();
+        let made = fs::read_to_string(remote.root.join("make.json")).unwrap();
+        let made: Value = serde_json::from_str(&made).unwrap();
+        let row = json!([{"key":"host-a=hgl-ai","host":"host-a","path":remote.place,
+            "user":made["user"]}]);
+        remote.set("list.json", &row.to_string());
+        kill_waiting_helper(pid);
+        refresh.join().unwrap().unwrap_err();
+        nonce
+    });
+    assert!(runs(&nonce) && !remote.freed());
+
+    let examples = examples::Examples::new();
+    let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
+    let hub = player.connect("builder");
+    let worker = Worker::new(lane);
+    worker.reconcile_runs(hub.clone()).await.unwrap();
+    assert!(runs(&nonce) && !remote.freed());
+    remote.unset("kill-fails");
+    remote.set(
+        "free.json",
+        &json!({"key":"host-a=hgl-ai","freed":true}).to_string(),
+    );
+    worker.reconcile_runs(hub.clone()).await.unwrap();
+    assert!(!runs(&nonce) && remote.freed());
+    remote.unset("freed");
+    worker.reconcile_runs(hub.clone()).await.unwrap();
+    assert!(!remote.freed());
+    worker.shutdown_remote().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_does_not_take_over_shows_no_waits() {
+    let remote = Remote::new();
+    drop(remote.ssh(i128::from(i64::MAX)));
+    let examples = examples::Examples::new();
+    let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
+    let hub = player.connect("builder");
+    let worker = Worker::new(remote.lane().await);
+    let Err(error) = worker.start(hub.clone()).await else {
+        panic!("took over")
+    };
+    assert!(error.to_string().contains("ownership lost"), "{error}");
+    let shown = hub.doc_get("doc.builder.waits.host-a").await.unwrap();
+    assert!(shown.is_none());
+    worker.shutdown_remote().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -379,22 +485,23 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
         "env":{"about":{"repo":"demo","issue":31}}}}});
 
     // The fetch of main outlives a failed `take`, before a workspace exists.
-    let block = remote.root.join("upload-pack");
-    fs::write(&block, format!("#!/bin/sh\n{}\n", remote.blocked())).unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    fs::set_permissions(&block, mode).unwrap();
-    let block = block.to_str().unwrap();
-    git(&src, &["config", "remote.origin.uploadpack", block]);
+    remote.block_fetch(&src);
     let nonce = std::thread::scope(|s| {
-        let take = s.spawn(|| lane.take(&record).map(|_| ()));
+        let take = s.spawn(|| {
+            let taken = lane.take(&record).map(|_| ());
+            remote.not_started(&format!("{taken:?}"));
+            taken
+        });
         let (nonce, pid) = remote.started();
         kill_waiting_helper(pid);
         take.join().unwrap().unwrap_err();
         nonce
     });
     remote.set("kill-fails", "all\n");
+    remote.kills();
     assert!(!lane.free_owned(ID).unwrap());
     assert!(runs(&nonce) && !remote.freed());
+    assert_eq!(remote.kills(), 1);
     remote.unset("kill-fails");
     assert!(lane.free_owned(ID).unwrap());
     assert!(!runs(&nonce) && remote.freed());
@@ -407,6 +514,9 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     let exec = lane.exec.clone();
     remote.set("kill-fails", "all\n");
     let (nonce, _) = remote.step(&*exec, |_, _, cancel| cancel.cancel());
+    remote.kills();
+    assert!(!lane.free(KEY, ID).unwrap());
+    assert_eq!(remote.kills(), 1);
     let examples = examples::Examples::new();
     let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
     let hub = player.connect("builder");
@@ -499,16 +609,22 @@ fn a_start_drains_a_record_that_is_empty_or_cut_off() {
 }
 
 #[test]
-fn an_own_record_that_was_cut_off_does_not_keep_its_checkout() {
+fn an_own_record_that_names_no_session_does_not_keep_its_checkout() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);
-    let (nonce, _) = remote.step(&ssh, |nonce, pid, _| {
-        let record = remote.root.join(format!("records/1.1/{nonce}.json"));
-        assert!(record.is_file());
-        fs::write(record, "").unwrap();
-        kill_waiting_helper(pid);
-    });
-    assert!(runs(&nonce));
-    ssh.settle(None).unwrap();
-    assert!(!runs(&nonce));
+    for text in ["", "{\"nonce\":", "{}", "null"] {
+        let mut leads = false;
+        let (nonce, _) = remote.step(&ssh, |nonce, pid, _| {
+            let record = remote.root.join(format!("records/1.1/{nonce}.json"));
+            assert!(record.is_file());
+            fs::write(record, text).unwrap();
+            // The wrapper can be found before it has started its command.
+            let leader = stat(pid, 3);
+            leads = nonce_carriers(nonce).iter().any(|p| p.pid() == leader);
+            kill_waiting_helper(pid);
+        });
+        assert!(leads && runs(&nonce), "{text}");
+        ssh.settle(None).unwrap();
+        assert!(!runs(&nonce), "{text}");
+    }
 }

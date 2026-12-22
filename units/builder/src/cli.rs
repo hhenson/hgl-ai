@@ -128,8 +128,10 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             let (ws, _) = lane.take(&record)?;
             Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
         })();
-        lane.free_owned(&user)?;
-        std::fs::remove_file(marker)?;
+        // The builder frees what the marker still names.
+        if lane.free_owned(&user)? {
+            std::fs::remove_file(marker)?;
+        }
         let status = result?;
         ensure!(status == 0, "shell exited {status}");
         return display(Value::Null);

@@ -103,6 +103,14 @@ pub struct RemoteCmd {
     pub stdin: Option<Vec<u8>>,
 }
 
+/// Whether a fenced command names a higher owner than `own`. Without one the marker could
+/// not be read, which says nothing about a takeover.
+pub fn superseded(own: OwnerMarker, code: Option<i32>, stderr: &str) -> bool {
+    parse_fenced(code, stderr)
+        .and_then(|why| OwnerMarker::parse(why.strip_prefix("owner ")?.split_once(" != ")?.0))
+        .is_some_and(|highest| highest > own)
+}
+
 /// If a command exited because the remote owner marker moved past ours, return the reason.
 pub fn parse_fenced(code: Option<i32>, stderr: &str) -> Option<String> {
     if code != Some(FENCED_EXIT) {
@@ -527,7 +535,6 @@ pub fn recorded_command(
             let helper = posix_helper(helper)?;
             let inner = format!(
                 "{POSIX_HIGHEST_FN}\
-export {NONCE_ENV}=\"$4\"\n\
 odir=\"$2/owner\"\n\
 rdir=\"$2/records/$3\"\n\
 rec=\"$rdir/$4.json\"\n\
@@ -552,7 +559,7 @@ rm -f \"$rec\"\n\
 exit $rc\n"
             );
             let cmdline = format!(
-                "{} {ARG} session /bin/sh -c {} hgl {} {} {} {} {} {} {}",
+                "{} {ARG} session {nonce} /bin/sh -c {} hgl {} {} {} {} {} {} {}",
                 dialect.quote(helper),
                 dialect.quote(&inner),
                 dialect.quote(payload),
@@ -1060,8 +1067,9 @@ mod tests {
         );
         // The staged helper leads the session that runs the wrapper.
         assert!(
-            cmd.cmdline
-                .starts_with(&format!("'{HELPER}' __remote-helper session /bin/sh -c ")),
+            cmd.cmdline.starts_with(&format!(
+                "'{HELPER}' __remote-helper session {NONCE} /bin/sh -c "
+            )),
             "{}",
             cmd.cmdline
         );
@@ -1079,7 +1087,6 @@ mod tests {
                 && drain < rec_rm,
             "order: token -> record -> check -> payload -> drain -> remove"
         );
-        assert!(cmd.cmdline.contains("HGL_AI_RECORD"));
         assert!(cmd.cmdline.ends_with(&format!(" '{HELPER}'")));
     }
 
@@ -1276,6 +1283,26 @@ mod tests {
             parse_fenced(Some(1), "hgl-ai-fenced: owner 100.2 != 100.1\n"),
             None
         );
+    }
+
+    #[test]
+    fn only_a_higher_owner_supersedes() {
+        let own = OwnerMarker {
+            locks: 100,
+            generation: 2,
+        };
+        let says = |highest: &str| {
+            let line = format!("{FENCED_MARK} owner {highest} != 100.2\n");
+            superseded(own, Some(FENCED_EXIT), &line)
+        };
+        assert!(says("100.3") && says("101.1"));
+        // An owner directory that is empty or cannot be read, and a lower marker.
+        assert!(!says("") && !says("100.1") && !says("other"));
+        assert!(!superseded(
+            own,
+            Some(1),
+            "hgl-ai-fenced: owner 101.1 != 100.2\n"
+        ));
     }
 
     #[test]
