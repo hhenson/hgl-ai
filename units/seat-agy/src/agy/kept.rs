@@ -2,7 +2,7 @@
 //! (owner, 2026-12-22). Every command is a process of its own, so a file beside
 //! the logins keeps them. A confined run cannot read that: `where` copies them
 //! into its binding.
-use super::session;
+use super::session::{self, Lock};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -13,6 +13,7 @@ use std::{
 
 /// No account's name begins with a dot.
 pub const FILE: &str = ".hgl-settings.json";
+const LOCK: &str = ".hgl-settings.lock";
 
 /// Good durations by their setting's name.
 pub type Good = BTreeMap<String, Duration>;
@@ -72,28 +73,49 @@ impl Kept {
         }
     }
 
-    /// Fall back on the values kept in `dir`, and keep there what is good now.
-    /// `defaults` needs no file: a bad value without a last one gives those.
-    pub fn keep(&mut self, dir: &Path, defaults: &Good) {
-        let file = dir.join(FILE);
-        let last = match read(&file) {
+    /// Fall back on the values kept in `dir`. Whether a value that is good now
+    /// is still to be kept there: `defaults` need no file, since a bad value
+    /// without a last good one gives those.
+    pub fn recall(&mut self, dir: &Path, defaults: &Good) -> bool {
+        let last = match read(&dir.join(FILE)) {
             Ok(last) => {
                 self.fall_back(last.clone());
                 last
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => defaults.clone(),
             // Unread values may still be good: do not lose them for a bad one.
-            Err(_) if !self.bad.is_empty() => return,
+            Err(_) if !self.bad.is_empty() => return false,
             Err(_) => Good::new(),
         };
-        if self.good.iter().all(|(name, d)| last.get(name) == Some(d)) {
-            return;
+        self.good.iter().any(|(name, d)| last.get(name) != Some(d))
+    }
+
+    /// Keep in `dir` what is good now, read under its `lock`.
+    pub fn keep(&self, dir: &Path, _lock: &Lock) {
+        let kept = tempfile::NamedTempFile::new_in(dir).and_then(|mut tmp| {
+            tmp.write_all(&serde_json::to_vec(&self.good)?)?;
+            Ok(tmp.persist(dir.join(FILE))?)
+        });
+        if let Err(e) = kept {
+            tracing::warn!("keeping the settings in {}: {e}", dir.display());
         }
-        // A confined run reads the host file only, and has nothing to keep.
-        if let Err(e) = write(dir, &self.good)
-            && e.kind() != io::ErrorKind::PermissionDenied
-        {
-            tracing::warn!("keeping the settings in {}: {e}", file.display());
+    }
+}
+
+/// Wait for the lock on the values kept in `dir`. Its holders only read the
+/// host file and write the values. `None`: they cannot be kept, as in a
+/// confined run, which reads the host file only.
+pub fn lock(dir: &Path) -> Option<Lock> {
+    let locked = hgl_ai_kit::adaptor::login::private_dir(dir)
+        .and_then(|()| session::open_lock(&dir.join(LOCK)))
+        .and_then(Lock::wait);
+    match locked {
+        Ok(lock) => Some(lock),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::PermissionDenied {
+                tracing::warn!("locking the settings in {}: {e}", dir.display());
+            }
+            None
         }
     }
 }
@@ -103,12 +125,4 @@ pub fn read(file: &Path) -> io::Result<Good> {
         file,
         session::MAX_TAG,
     )?)?)
-}
-
-fn write(dir: &Path, good: &Good) -> io::Result<()> {
-    hgl_ai_kit::adaptor::login::private_dir(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&serde_json::to_vec(good)?)?;
-    tmp.persist(dir.join(FILE))?;
-    Ok(())
 }

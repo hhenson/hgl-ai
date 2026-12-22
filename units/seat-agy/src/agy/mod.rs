@@ -266,15 +266,39 @@ impl Config {
 
     /// `[seat-agy]` of `path`; a host file that is not there is an empty table.
     pub fn load(path: &std::path::Path, ctx: &Ctx) -> anyhow::Result<Self> {
-        let settings = match std::fs::read_to_string(path) {
-            Ok(text) => hgl_ai_kit::settings::parse_at(&text, path, UNIT)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Self::load_with(ctx, || match std::fs::read_to_string(path) {
+            Ok(text) => Ok(hgl_ai_kit::settings::parse_at(&text, path, UNIT)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
-        };
-        let mut cfg = Self::resolve(&settings, ctx)?;
+        })
+    }
+
+    /// `load`, from settings that can change between two calls of `read`.
+    fn load_with(
+        ctx: &Ctx,
+        mut read: impl FnMut() -> anyhow::Result<Settings>,
+    ) -> anyhow::Result<Self> {
         let defaults = Self::resolve_kept(&Settings::default());
-        cfg.kept.keep(&cfg.logins.root, defaults.good());
-        Ok(cfg)
+        loop {
+            let mut seen = Self::resolve(&read()?, ctx)?;
+            let root = seen.logins.root.clone();
+            if !seen.kept.recall(&root, defaults.good()) {
+                return Ok(seen);
+            }
+            let Some(lock) = kept::lock(&root) else {
+                return Ok(seen);
+            };
+            // What was read before the lock may be older than what another
+            // command has kept meanwhile. Only a read under it is in order.
+            let mut now = Self::resolve(&read()?, ctx)?;
+            if now.logins.root != root {
+                continue;
+            }
+            if now.kept.recall(&root, defaults.good()) {
+                now.kept.keep(&root, &lock);
+            }
+            return Ok(now);
+        }
     }
 }
 
@@ -476,6 +500,61 @@ mod tests {
         assert_eq!(load(&both("\"late\"")), (5, 2, 2));
         assert_eq!(load("drain_timeout = \"4s\""), (5, 4, 0));
         assert_eq!(load("drain_timeout = \"late\""), (5, 4, 1));
+    }
+
+    /// A command that read the host file before another kept a newer value
+    /// does not put the older one back.
+    #[test]
+    fn a_slow_command_keeps_no_older_setting_over_a_newer_one() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), d.path().into());
+        let logins = |name: &str| d.path().join(name);
+        let at = |root: &str, wait: &str| Settings {
+            logins: Some(logins(root).to_str().unwrap().into()),
+            cleanup_timeout: Some(wait.into()),
+            ..Settings::default()
+        };
+        let load = |s: &Settings| Config::load_with(&ctx, || Ok(s.clone())).unwrap();
+        let gone = |c: &Config| c.cleanup().gone.as_secs();
+        let mut reads = 0;
+        let slow = Config::load_with(&ctx, || {
+            reads += 1;
+            if reads == 1 {
+                // Between this read and its lock the file changes, and another
+                // command runs whole.
+                assert_eq!(gone(&load(&at("a", "10s"))), 10);
+                return Ok(at("a", "9s"));
+            }
+            Ok(at("a", "10s"))
+        })
+        .unwrap();
+        assert_eq!((gone(&slow), reads), (10, 2));
+        assert_eq!(gone(&load(&at("a", "soon"))), 10);
+
+        // The read that counts is under the lock, of the root it names.
+        let locked = |root: &str| {
+            let file = session::open_lock(&logins(root).join(".hgl-settings.lock"));
+            matches!(
+                file.unwrap().try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        };
+        let mut reads = 0;
+        let moved = Config::load_with(&ctx, || {
+            reads += 1;
+            match reads {
+                1 => return Ok(at("a", "11s")),
+                2 => assert!(locked("a")),
+                3 => assert!(!locked("a")),
+                _ => assert!(locked("b")),
+            }
+            Ok(at("b", "12s"))
+        })
+        .unwrap();
+        assert_eq!((gone(&moved), reads), (12, 4));
+        assert_eq!(gone(&load(&at("a", "soon"))), 10);
+        assert_eq!(gone(&load(&at("b", "soon"))), 12);
     }
 
     /// #2802: the host's Cargo binaries, but not its Cargo state.

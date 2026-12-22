@@ -679,8 +679,15 @@ async fn a_bad_wait_leaves_the_last_good_one_in_force_also_in_a_confined_run() {
         health.stdout
     );
     assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    // The copy is of what is kept.
+    let copy = h
+        .root
+        .join("logins/agy-a/sessions/worker.impl.demo.12.1")
+        .join(kept::FILE);
+    let kept_file = h.root.join("logins").join(kept::FILE);
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(&kept_file).unwrap());
     // Out of reach, the kept file gives nothing; the binding's copy does.
-    fs::remove_file(h.root.join("logins").join(kept::FILE)).unwrap();
+    fs::remove_file(kept_file).unwrap();
     let (cfg, ready) = turn(&h).await;
     assert_eq!(cfg.cleanup().gone.as_secs(), 5);
     let kept = ready.kept;

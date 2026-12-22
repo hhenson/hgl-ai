@@ -36,8 +36,9 @@ binding’s login and refuses with `no-login` (#2806). The exit of the CLI ends
 `login`, `usage` and the version check, with whatever is left of its process
 group (#2804). `health` shows the times in force. A bad `cleanup_timeout` or
 `drain_timeout` stops no command: the last good one stays in force, kept in
-`.hgl-settings.json` in the binding root, and `health` warns. `where` copies it
-into the binding for a confined run.
+`.hgl-settings.json` in the binding root, and `health` warns. A command that
+updates that file reads the host file again under a lock, so an older value never
+replaces a newer one. `where` copies it into the binding for a confined run.
 
 `where` prepares `<logins>/<account>/sessions/<binding>`. Keys with uppercase
 letters use `case-` plus the key’s lowercase SHA-256 digest so case-insensitive

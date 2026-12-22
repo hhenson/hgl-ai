@@ -588,7 +588,7 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
         .map_err(|e| refuse(None, format!("binding login: {e}")))?;
     session::settle(&login, &b, &dir);
     session::carry_forgotten(&login, &b, &dir);
-    session::carry_settings(&dir, cfg.kept.good());
+    session::carry_settings(&dir, &cfg.logins.root);
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 

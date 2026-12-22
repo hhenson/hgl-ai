@@ -274,7 +274,7 @@ fn write_at(at: impl AsFd, name: &str, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-struct Lock(fs::File);
+pub struct Lock(fs::File);
 
 impl Lock {
     fn new(file: fs::File) -> io::Result<Self> {
@@ -286,6 +286,21 @@ impl Lock {
         })?;
         Ok(Lock(file))
     }
+
+    pub(super) fn wait(file: fs::File) -> io::Result<Self> {
+        file.lock()?;
+        Ok(Lock(file))
+    }
+}
+
+pub(super) fn open_lock(file: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(file)
 }
 
 // A process forked meanwhile can still share the descriptor: closing ours
@@ -299,15 +314,7 @@ impl Drop for Lock {
 /// The lock beside the bindings. `None`: cap keeps this turn from it.
 fn lock_beside(login: &Path, b: &Binding) -> io::Result<Option<Lock>> {
     let file = binding_path(login, login.join("sessions/.locks").join(b.key()))?;
-    let opened = private_dir(file.parent().unwrap()).and_then(|()| {
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&file)
-    });
+    let opened = private_dir(file.parent().unwrap()).and_then(|()| open_lock(&file));
     match opened {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
         file => Lock::new(file?).map(Some),
@@ -744,11 +751,15 @@ pub fn carry_forgotten(login: &Path, b: &Binding, dir: &Held) {
     }
 }
 
-/// Carry the good settings into the held binding, for the same turn.
-pub fn carry_settings(dir: &Held, good: &kept::Good) {
-    let carried = serde_json::to_vec(good)
-        .map_err(io::Error::from)
-        .and_then(|bytes| dir.write_over(kept::FILE, &bytes));
+/// Carry the last good settings under `root` into the held binding, for the
+/// same turn. They are read here, not when the command began: another command
+/// may have kept and carried newer ones since.
+pub fn carry_settings(dir: &Held, root: &Path) {
+    let carried = match read(&root.join(kept::FILE), MAX_TAG) {
+        Ok(bytes) => dir.write_over(kept::FILE, &bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => transaction::remove(&dir.join(kept::FILE)),
+        Err(e) => Err(e),
+    };
     if let Err(e) = carried {
         tracing::warn!("carrying the settings: {e}");
     }
