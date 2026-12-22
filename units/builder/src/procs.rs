@@ -46,10 +46,7 @@ pub fn is_gone(e: &io::Error) -> bool {
 /// The cgroup of a process, from the root of the unified hierarchy, with a `/` at its end.
 /// Linux only.
 pub fn cgroup(pid: u32) -> io::Result<String> {
-    let text = crate::read_limited(format!("/proc/{pid}/cgroup"), crate::SMALL_READ)?;
-    let path = text.lines().find_map(|line| line.strip_prefix("0::"));
-    let path = path.ok_or(io::ErrorKind::InvalidData)?;
-    Ok(format!("{}/", path.trim_end_matches('/')))
+    imp::cgroup(pid)
 }
 
 /// One process, if it exists and is visible here (a zombie included). Every field comes
@@ -170,6 +167,13 @@ mod imp {
         let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
         let stat = crate::read_limited(format!("/proc/{pid}/stat"), crate::SMALL_READ)?;
         parse_stat(pid, &stat, page).ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    pub fn cgroup(pid: u32) -> io::Result<String> {
+        let text = crate::read_limited(format!("/proc/{pid}/cgroup"), crate::SMALL_READ)?;
+        let path = text.lines().find_map(|line| line.strip_prefix("0::"));
+        let path = path.ok_or(io::ErrorKind::InvalidData)?;
+        Ok(format!("{}/", path.trim_end_matches('/')))
     }
 
     pub fn table() -> io::Result<Vec<Proc>> {
@@ -304,6 +308,10 @@ mod imp {
     const MAX_ARGS: usize = 4 << 20;
 
     pub fn table() -> io::Result<Vec<Proc>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn cgroup(_pid: u32) -> io::Result<String> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
@@ -560,6 +568,9 @@ mod imp {
         io::Error::from(io::ErrorKind::Unsupported)
     }
     pub fn table() -> io::Result<Vec<Proc>> {
+        Err(none())
+    }
+    pub fn cgroup(_pid: u32) -> io::Result<String> {
         Err(none())
     }
     pub fn pids() -> Vec<u32> {
