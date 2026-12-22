@@ -121,6 +121,8 @@ impl Land {
                 if own && !matches!(self.state, Standing::Landed(_) | Standing::Closed(_)) =>
             {
                 self.state = Standing::Dropped;
+                // The queue can list it a while longer. It is no new entry.
+                self.entry = a.request.clone();
             }
             _ => (),
         }
@@ -421,15 +423,13 @@ impl Dispatch {
     /// Follow the lander's queue to the entry that the step stands in,
     /// before anything rests on it. An entry that somebody else made can
     /// replace the step's, and one that has ended unseen is told by its
-    /// answer alone. True if the row changed.
+    /// answer alone. A dropped step is followed too: a request of ours that
+    /// was on its way at the drop can still make an entry (#3384), and so can
+    /// the operator. True if the row changed.
     pub(super) async fn follow(&self, hub: &dyn Hub, row: &mut Row, now: &Visit) -> Result<bool> {
         let issue = row.task.issue;
         let Some(land) = row.routing.land.as_mut().filter(|l| {
-            l.covers(now)
-                && !matches!(
-                    l.state,
-                    Standing::Dropped | Standing::Landed(_) | Standing::Closed(_)
-                )
+            l.covers(now) && !matches!(l.state, Standing::Landed(_) | Standing::Closed(_))
         }) else {
             return Ok(false);
         };
@@ -662,8 +662,10 @@ impl Dispatch {
 impl Land {
     /// Whether one of these drops of the head's entries ends the step. An
     /// entry that was made after the drop stands, and so does the step in it.
+    /// The lander can refuse our request for a drop that comes here later.
     fn dropped_by(&self, drops: &BTreeSet<String>, listed: Option<&Entry>) -> bool {
-        if drops.is_empty() || !self.open() {
+        let denied = matches!(self.state, Standing::Denied { .. });
+        if drops.is_empty() || !(self.open() || denied) {
             return false;
         }
         match listed {

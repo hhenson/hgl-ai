@@ -326,8 +326,9 @@ record's `before` names, or for the PR's task if that is missing. It ends
 with a new head, or with a push that returns to this one. Until then no
 request goes out. A step without an entry ends there, with its decision once
 the review and the signoff hold. An entry made after the drop is the
-operator's own: the step stands in it, but asks nothing when it ends. If the
-entry is of the step's own request, that went out before the drop was known.
+operator's own: the step stands in it, but asks nothing when it ends. That
+includes a step which the drop had already ended (#3384). If the entry is of
+the step's own request, that went out before the drop was known.
 Only an operator can take it out, so one `escalate` asks for that.
 
 Ask the lander before reviewing again when only `main` moved, or when a
