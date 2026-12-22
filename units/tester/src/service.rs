@@ -575,7 +575,7 @@ impl Worker {
     async fn submit(&self, h: &dyn Hub, r: Value) -> Result<Reply> {
         // Startup recovery and committed replacements have their own
         // retry loops. A delivery must reconcile a lost reply in place.
-        let delivery = r["replaces"].is_null();
+        let delivery = !plan::is_replacement(&r);
         self.queue(h, r, delivery).await
     }
 
@@ -607,7 +607,7 @@ impl Worker {
             }
         };
         ensure!(
-            !self.intake.lock().await.contains(id) || r["replaces"].is_string(),
+            !self.intake.lock().await.contains(id) || plan::is_replacement(&r),
             "replacement id reserved"
         );
         let queued = match h.doc_create(&key(id), r.clone()).await {
