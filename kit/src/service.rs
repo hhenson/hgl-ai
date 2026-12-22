@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
 use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
-    Revisions, Seat, SendReceipt, is_host, is_id, new_id,
+    Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
 };
 use crate::way::{
     self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
@@ -139,7 +139,9 @@ pub trait Unit: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// One request of the unit's own, `req.<unit>.<name>`. It may come twice.
+    /// One request of the unit's own, `req.<unit>.<name>`. It may come twice, and again
+    /// after its `until` where it was first given in time: key the work by its id, and
+    /// answer what was done.
     /// [`Message::accepted_at`] gives the REQ record's original hub time.
     /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
@@ -504,6 +506,18 @@ struct Route {
 
 const LATE: &str = "late: received after its until";
 
+/// `doc.<unit>.request-claim.<kind>.<id>`: what was first decided of a request of the
+/// unit's own. The kit's own document.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Intake {
+    /// Refused as late, and the unit never asked; else taken in time.
+    late: bool,
+    /// What its sender fixed ([`binding`]).
+    bound: String,
+    /// The record that it was decided for.
+    place: Place,
+}
+
 /// The major version of the kit's own requests and events.
 const V: u32 = 1;
 
@@ -859,12 +873,15 @@ impl<U: Unit> Runner<U> {
                     return d.nak(wait).await;
                 }
             },
-            _ if late => Reply::refused(LATE),
+            "health" if late => Reply::refused(LATE),
             "health" => {
                 let checks = self.checks().await;
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
-            _ => self.unit.request(&self.ctx, &m).await,
+            _ => match self.refusal(&m, late).await? {
+                Some(why) => Reply::refused(why),
+                None => self.unit.request(&self.ctx, &m).await,
+            },
         }
         .with_reason();
         let mut answered = true;
@@ -889,6 +906,58 @@ impl<U: Unit> Runner<U> {
             s.settled.push(m.place.clone());
         });
         d.ack().await
+    }
+
+    /// Why the unit is not asked this request of its own; `None`, it is. Taken in time and
+    /// refused as late are one conditional write, so of two deliveries of a request the
+    /// first to write decides for both. One taken in time may have done the work and
+    /// stopped before the hub had its answer, so the unit finishes it or repeats what it
+    /// did, however late it comes again; another request under its id is refused. One
+    /// refused as late was never asked of the unit: asked again, which is a later record,
+    /// it is decided anew.
+    async fn refusal(&self, m: &Message, late: bool) -> Result<Option<String>> {
+        // One with no `until` is never late, so nothing asks for its claim.
+        if m.env.until.is_none() {
+            return Ok(None);
+        }
+        let name = format!(
+            "doc.{}.request-claim.{}.{}",
+            self.ctx.unit, m.env.kind, m.env.id
+        );
+        let own = Intake {
+            late,
+            bound: binding(m),
+            place: m.place.clone(),
+        };
+        let decided = late.then(|| LATE.to_owned());
+        loop {
+            match self.ctx.hub.doc_create(&name, to_value(&own)).await {
+                Ok(_) => return Ok(decided),
+                Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+            let (first, revision) = match self.read_at::<Intake>(&name).await {
+                Ok(Some(first)) => first,
+                Ok(None) => continue,
+                // The kit's own, which it cannot read: refused, and stops nothing.
+                Err(HubError::Invalid(why)) => return Ok(Some(format!("cannot read {why}"))),
+                Err(e) => return Err(e),
+            };
+            if !first.late {
+                return Ok(match first.bound == own.bound {
+                    true => None,
+                    false if late => decided,
+                    false => Some(format!("{} names another {}", m.env.id, m.env.kind)),
+                });
+            }
+            // An earlier record's delivery, held until now, does not undo the refusal.
+            if first.place >= own.place {
+                return Ok(Some(LATE.to_owned()));
+            }
+            if self.put_at(&name, &own, revision).await?.is_some() {
+                return Ok(decided);
+            }
+        }
     }
 
     async fn checks(&self) -> Vec<Check> {
@@ -1602,6 +1671,19 @@ impl Hub for Fence {
 
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
         self.hub.read_at(place).await
+    }
+
+    async fn events_tail(&self) -> Result<Place> {
+        self.hub.events_tail().await
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<crate::EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {

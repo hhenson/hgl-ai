@@ -9,10 +9,12 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::json;
 
+use crate::clock::utc_stamp;
 use crate::hub::memory::MemoryHub;
 use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision, SendReceipt};
 use crate::{
-    Clock, Ctx, Message, Place, Reply, Running, ScriptedClock, Seat, SeatKind, Service, Unit,
+    Clock, Ctx, EventStep, Message, Place, Reply, Running, ScriptedClock, Seat, SeatKind, Service,
+    Unit,
 };
 
 /// A hub to run the suite on. Its identities have the rights that follow the names, and
@@ -27,6 +29,8 @@ pub trait Fixture: Send + Sync {
     async fn inject_note(&self, subject: &str, note: &Message);
     /// Store `bytes` as they are, under no id that the hub knows a repeat by.
     async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place;
+    /// Drop the record at `place`, as its age or a purge does.
+    async fn remove(&self, place: &Place);
     /// Check the first delivery against the hub before advancing the clock.
     async fn check_request_time(&self, message: &Message);
     /// The clock that the hub's connections wait on.
@@ -71,6 +75,10 @@ impl Fixture for Memory {
         self.hub.inject(subject, bytes)
     }
 
+    async fn remove(&self, place: &Place) {
+        self.hub.remove(place);
+    }
+
     async fn check_request_time(&self, message: &Message) {
         assert_eq!(message.accepted_at(), Some(self.clock.now()));
     }
@@ -82,6 +90,8 @@ impl Fixture for Memory {
 
 /// Every check, in order, each on names of its own.
 pub async fn run(f: &dyn Fixture) {
+    // First, while the stream has no event.
+    Box::pin(reads_events_to_a_fixed_place(f)).await;
     stamps_the_envelope(f).await;
     publishes_once_for_an_id(f).await;
     gives_each_message_its_place(f).await;
@@ -96,6 +106,7 @@ pub async fn run(f: &dyn Fixture) {
     answers_a_request(f).await;
     Box::pin(keeps_request_intake(f)).await;
     Box::pin(requests_by_host(f)).await;
+    Box::pin(answers_what_it_did_when_given_again_late(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
     fetches_a_message_by_id(f).await;
     reads_a_message_at_its_place(f).await;
@@ -732,6 +743,118 @@ pub async fn keeps_request_intake(f: &dyn Fixture) {
     service.stop().await.unwrap();
 }
 
+/// Sets a document once for a request's id, and repeats what it did. The first time, it
+/// stops where the request says, its work done, and says that it has. It counts what it
+/// is asked.
+struct Setter {
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    stopped: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+const BEFORE_ITS_ANSWER: &str = "before";
+const AFTER_ITS_ANSWER: &str = "after";
+
+#[async_trait]
+impl Unit for Setter {
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let name = format!("doc.answerer.set.{}", m.env.id);
+        let reply = Reply::value(json!("set"));
+        match ctx.hub.doc_create(&name, json!(1)).await {
+            Ok(_) => {}
+            Err(HubError::Conflict { .. }) => return reply.repeated(),
+            Err(e) => panic!("{e}"),
+        }
+        if m.body["stop"] == AFTER_ITS_ANSWER {
+            ctx.hub.answer(m, reply.body(&m.env.id)).await.unwrap();
+        }
+        self.stopped.send(()).unwrap();
+        std::future::pending().await
+    }
+}
+
+/// A unit that did a request and stopped before the hub had its answer, or had it
+/// acknowledged, is given it again after its `until`: it is asked, and repeats what it
+/// did. One first taken after its `until` is refused, and the unit is not asked.
+///
+/// Each service but the last stops with a request in hand, so that none leaves a pull at
+/// the hub that the next request could go to.
+pub async fn answers_what_it_did_when_given_again_late(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let clock = f.clock();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let start = async || {
+        Service::new("answerer", "v1", f.connect("answerer").await)
+            .boot(clock.now(), None)
+            .started(clock.now())
+            .start(Setter {
+                asked: asked.clone(),
+                stopped: tx.clone(),
+            })
+            .await
+            .unwrap()
+    };
+    let count = || asked.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let late = chrono::Duration::seconds(31);
+    let until = || clock.now() + chrono::Duration::seconds(30);
+    let mut service = start().await;
+    for stop in [BEFORE_ITS_ANSWER, AFTER_ITS_ANSWER] {
+        let id = format!("stopped-{stop}");
+        let set = || Draft::new("req.answerer.add", json!({ "stop": stop })).id(&id);
+        let (first, ()) = tokio::join!(asker.request(set(), until()), async {
+            stopped.recv().await.unwrap();
+            if stop == BEFORE_ITS_ANSWER {
+                clock.advance(late);
+            }
+        });
+        match stop {
+            AFTER_ITS_ANSWER => assert_eq!(reply(first).body["value"], "set"),
+            _ => assert_eq!(first.unwrap(), Answer::NoAnswer { id: id.clone() }),
+        }
+        // Another, whose time passes before the unit has it.
+        let other = format!("late-{stop}");
+        let ask = Draft::new("req.answerer.add", json!({})).id(&other);
+        let (none, ()) = tokio::join!(asker.request(ask, until()), async { clock.advance(late) });
+        assert_eq!(none.unwrap(), Answer::NoAnswer { id: other.clone() });
+        // Its delivery is dropped, unacknowledged, and comes again.
+        assert!(service.stop_unless(async {}).await.is_none());
+        let name = format!("doc.answerer.set.{id}");
+        let before = asker.doc_get(&name).await.unwrap().unwrap();
+        service = start().await;
+        let mut answered = service.wait(|s| s.settled.len() == 2).await.answered;
+        answered.sort();
+        assert_eq!((answered, count()), (vec![other, id.clone()], 2));
+        // The operator asks again under the id, and reads what was done.
+        let answer = reply(asker.request(set(), until()).await);
+        assert_eq!(
+            answer.body,
+            json!({ "id": id, "state": "done", "value": "set", "repeated": true })
+        );
+        assert_eq!(asker.doc_get(&name).await.unwrap().unwrap(), before);
+        count();
+    }
+    // Another request under its id, which the hub no longer knows as a repeat, is refused
+    // in time and late; the first is still asked.
+    let again = |stop: &str| {
+        let env = json!({ "id": "stopped-after", "kind": "req.answerer.add", "v": 1,
+            "time": utc_stamp(clock.now()), "sender": "asker", "until": utc_stamp(until()) });
+        serde_json::to_vec(&json!({ "env": env, "body": { "stop": stop } })).unwrap()
+    };
+    for (stop, wait, asked) in [
+        ("changed", chrono::Duration::zero(), 0),
+        ("changed", late, 0),
+        (AFTER_ITS_ANSWER, late, 1),
+    ] {
+        let bytes = again(stop);
+        clock.advance(wait);
+        let place = f.inject("req.answerer.add", bytes).await;
+        service.wait(|s| s.settled.contains(&place)).await;
+        assert_eq!(count(), asked, "{stop} after {wait}");
+    }
+    service.stop().await.unwrap();
+}
+
 struct Worker;
 
 #[async_trait]
@@ -1062,6 +1185,124 @@ pub async fn reads_a_message_at_its_place(f: &dyn Fixture) {
     let other = Place::new("OTHER", 1);
     let refused = hub.read_at(&other).await;
     assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+}
+
+/// Every step from `after` to `through`, and that each goes on from the one before it.
+async fn steps(hub: &dyn Hub, filter: &str, after: &Place, through: &Place) -> Vec<EventStep> {
+    let filters = [filter.to_owned()];
+    let (mut at, mut out) = (after.clone(), Vec::new());
+    loop {
+        let step = hub.event_next(&filters, &at, through).await.unwrap();
+        let Some(place) = step.place() else {
+            assert_eq!(step, EventStep::End);
+            return out;
+        };
+        assert!(at < *place && place <= through, "{at} {step:?}");
+        at = place.clone();
+        out.push(step);
+    }
+}
+
+pub async fn reads_events_to_a_fixed_place(f: &dyn Fixture) {
+    let hub = f.connect("bounds").await;
+    let start = Place::new("EVT", 0);
+    assert_eq!(hub.events_tail().await.unwrap(), start);
+    assert_eq!(steps(&*hub, "evt.>", &start, &start).await, []);
+
+    let mut sent = Vec::new();
+    for n in 1..=5 {
+        let kind = if n == 4 {
+            "evt.bounds.z"
+        } else {
+            "evt.bounds.y"
+        };
+        sent.push(hub.publish(event(kind, n)).await.unwrap().place);
+    }
+    // A durable reader with one event done and one in hand.
+    let mut d = hub.consume("held", &["evt.bounds.>".into()]).await.unwrap();
+    next(&mut d).await.ack().await.unwrap();
+    let held = next(&mut d).await;
+    let through = hub.events_tail().await.unwrap();
+    assert_eq!(through, sent[4]);
+    // Later than the upper place, and never read below.
+    let later = f.inject("evt.bounds.y", b"not a message".to_vec()).await;
+
+    let read = steps(&*hub, "evt.bounds.y", &start, &through).await;
+    assert_eq!(read.len(), 5);
+    for (step, place) in read.iter().zip(&sent) {
+        assert_eq!(step.place(), Some(place));
+        match step {
+            EventStep::Event(m) => {
+                assert_eq!(m.body["n"], place.seq);
+                assert!(m.accepted_at().is_some());
+            }
+            step => assert_eq!(
+                (step, place),
+                (&EventStep::Passed(sent[3].clone()), &sent[3])
+            ),
+        }
+    }
+    // From a place kept earlier, and one that the kit cannot read.
+    let tail = steps(&*hub, "evt.>", &sent[3], &hub.events_tail().await.unwrap()).await;
+    assert!(
+        matches!(&tail[..], [EventStep::Event(m), EventStep::Unread(bad)]
+            if m.place == sent[4] && bad.place == later && bad.bytes == b"not a message"),
+        "{tail:?}"
+    );
+
+    // The durable reader is where it was: one done, one in hand.
+    assert_eq!((held.place(), held.delivered), (&sent[1], 1));
+    assert!(hub.settled("bounds", "held", &sent[0]).await.unwrap());
+    assert!(!hub.settled("bounds", "held", &sent[1]).await.unwrap());
+
+    // The oldest gone, one from the middle, and the last below the upper place.
+    for i in [0, 2, 4] {
+        f.remove(&sent[i]).await;
+    }
+    let gap = |i: usize| EventStep::Gap {
+        first: sent[i].clone(),
+        last: sent[i].clone(),
+    };
+    let read = steps(&*hub, "evt.>", &start, &through).await;
+    let at: Vec<_> = read.iter().filter_map(EventStep::place).collect();
+    assert_eq!(at, sent.iter().collect::<Vec<_>>());
+    assert_eq!(
+        (&read[0], &read[2], &read[4]),
+        (&gap(0), &gap(2), &gap(4)),
+        "{read:?}"
+    );
+    // One done stays done once its record is gone.
+    assert!(hub.settled("bounds", "held", &sent[0]).await.unwrap());
+    // One gap for a whole range, and the upper place kept where all of it is gone.
+    for i in [1, 3] {
+        f.remove(&sent[i]).await;
+    }
+    f.remove(&later).await;
+    let all = EventStep::Gap {
+        first: sent[0].clone(),
+        last: through.clone(),
+    };
+    assert_eq!(steps(&*hub, "evt.bounds.y", &start, &through).await, [all]);
+    assert_eq!(hub.events_tail().await.unwrap(), later);
+
+    // The durable reader goes on after the one in hand, given nothing meanwhile.
+    held.ack().await.unwrap();
+    let last = hub.publish(event("evt.bounds.y", 6)).await.unwrap();
+    let got = next(&mut d).await;
+    assert_eq!((got.place(), got.delivered), (&last.place, 1));
+    got.ack().await.unwrap();
+
+    let evt = ["evt.>".to_owned()];
+    let note = Place::new("NOTE", 1);
+    for refused in [
+        hub.event_next(&evt, &start, &note).await,
+        hub.event_next(&evt, &note, &through).await,
+        hub.event_next(&["note.>".into()], &start, &through).await,
+        hub.event_next(&["evt.>.x".into()], &start, &through).await,
+        hub.event_next(&["evt".into()], &start, &through).await,
+    ] {
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+    }
 }
 
 pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
