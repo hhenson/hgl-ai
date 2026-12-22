@@ -281,7 +281,7 @@ bridges with a scripted `roles` and seat adaptor. Live delivery order and seat h
 tracked in #2538 and #2539.
 
 The `integration` feature adds the contract tests that start the player's program, a
-shell or a scripted adaptor (hgl-ai#3362). A later live hub tier goes there too.
+shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
 
 ## Replies to asks
 
