@@ -280,3 +280,24 @@ async fn a_binding_during_an_attempt_is_remembered_too() {
     let doc = rig.when(|v| v["state"] == "read" && v["read"]["task"]["to"]["number"] == 70);
     assert_eq!(seen(&doc.await.value), row);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_scan_at_the_start_remembers_what_it_publishes() {
+    let rig = Rig::new().await;
+    rig.read().await;
+    rig.work.abort();
+    // It comes while the adaptor is down, and is gone after the scan.
+    set(&rig, &["Risk-High"]);
+    let ingress = service(&rig.bus, &rig.world);
+    risk::load(&ingress).await.unwrap();
+    ingress.reconcile().await.unwrap();
+    let doc = rig.doc().await.unwrap().value;
+    assert_eq!(
+        (&doc["state"], seen(&doc)),
+        (&json!("refreshing"), high(None))
+    );
+    set(&rig, &[]);
+    let rig = rig.restarted().await;
+    let doc = rig.current().await;
+    assert_eq!((history(&doc), seen(&doc)), (json!("unknown"), high(None)));
+}

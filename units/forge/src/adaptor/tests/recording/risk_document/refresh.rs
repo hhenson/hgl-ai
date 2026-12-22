@@ -82,25 +82,32 @@ async fn a_linked_issue_refreshes_its_pull_request_without_a_push_and_another_do
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_issue_that_changes_while_it_is_first_read_is_read_again() {
-    let rig = Rig::new().await;
-    rig.world(|w| w.edit("closes #12", LATER));
-    rig.hook("pull_request", "edited", 40).await;
-    rig.current().await;
-    // 41 joins the set, and changes after its labels were read.
-    let hold = rig.bus.gate(&format!("put:{DOC}"));
-    rig.world(|w| w.edit("closes #41", "2026-12-18T17:00:02Z"));
-    rig.hook("pull_request", "edited", 40).await;
-    hold.reached().await;
-    let commit = rig.bus.gate(&format!("put:{DOC}"));
-    hold.open();
-    commit.reached().await;
-    rig.world(|w| w.item(41).labels = vec!["risk-high".into()]);
-    rig.hook("issues", "label_updated", 41).await;
-    commit.open();
-    let doc = rig.current().await;
-    let row = subject(&doc["read"], HERE, 41);
-    assert_eq!(row["labels"]["names"], json!(["risk-high"]));
+async fn an_issue_that_changes_while_it_is_read_is_read_again() {
+    // An event that shows a label also writes the document. One that shows
+    // none does not.
+    for (before, after, action) in [
+        (vec![], vec!["risk-high".to_owned()], "label_updated"),
+        (vec!["risk-high".to_owned()], vec![], "label_cleared"),
+    ] {
+        let rig = Rig::new().await;
+        rig.world(|w| w.item(41).labels = before);
+        rig.hook("issues", "label_updated", 41).await;
+        rig.current().await;
+        // The labels are read, and change before the commit.
+        let begin = rig.bus.gate(&format!("put:{DOC}"));
+        rig.world(|w| w.edit("closes #41", LATER));
+        rig.hook("pull_request", "edited", 40).await;
+        begin.reached().await;
+        let commit = rig.bus.gate(&format!("put:{DOC}"));
+        begin.open();
+        commit.reached().await;
+        rig.world(|w| w.item(41).labels.clone_from(&after));
+        rig.hook("issues", action, 41).await;
+        commit.open();
+        let doc = rig.current().await;
+        let row = subject(&doc["read"], HERE, 41);
+        assert_eq!(row["labels"]["names"], json!(after));
+    }
 }
 
 #[tokio::test(start_paused = true)]

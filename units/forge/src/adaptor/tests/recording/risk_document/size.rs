@@ -19,32 +19,45 @@ fn filler(bytes: usize) -> Vec<String> {
     names
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_result_is_committed_at_the_limit_and_not_one_byte_over_it() {
+/// PR 40 closes 41, whose labels make a result that is `over` past the limit.
+async fn sized(over: isize) -> (Rig, hgl_ai_kit::Reply) {
     let mut world = World::new();
     world.edit("closes #41", DATE);
     let rig = Rig::unbound(world).await.restarted().await;
     rig.read().await;
-    let opened = || json!({"by":"opened"});
     // The same length of request and place each time, so only the labels differ.
-    let reply = rig.ask(&rig.request("ask-0", HEAD, opened())).await;
+    let reply = rig
+        .ask(&rig.request("ask-0", HEAD, json!({"by":"opened"})))
+        .await;
     assert_eq!(reply.state, ReplyState::Done);
     let base = length(&rig.doc().await.unwrap().value);
     // The last name has no comma.
-    let room = LIMIT - base + 1;
+    let room = (LIMIT - base + 1).checked_add_signed(over).unwrap();
     rig.world(|w| w.item(41).labels = filler(room));
-    let reply = rig.ask(&rig.request("ask-1", HEAD, opened())).await;
-    assert_eq!(reply.state, ReplyState::Done, "{reply:?}");
-    let full = rig.doc().await.unwrap().value;
-    assert_eq!(length(&full), LIMIT);
+    let reply = rig
+        .ask(&rig.request("ask-1", HEAD, json!({"by":"opened"})))
+        .await;
+    (rig, reply)
+}
 
-    rig.world(|w| w.item(41).labels = filler(room + 1));
-    let reply = rig.ask(&rig.request("ask-2", HEAD, opened())).await;
+#[tokio::test(start_paused = true)]
+async fn a_result_at_the_limit_is_committed() {
+    let (rig, reply) = sized(0).await;
+    assert_eq!(reply.state, ReplyState::Done, "{reply:?}");
+    let doc = rig.doc().await.unwrap().value;
+    assert_eq!(length(&doc), LIMIT);
+    assert_eq!(doc["read"]["complete"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_one_byte_over_the_limit_is_not_committed_and_the_last_one_stays() {
+    let (rig, reply) = sized(1).await;
     assert_eq!(reply.state, ReplyState::Refused);
     let doc = rig.doc().await.unwrap().value;
-    assert_eq!(doc["state"], "refreshing");
-    assert_eq!(doc["read"], full["read"]);
     valid("doc.forge.risk.v1", &doc);
+    assert_eq!(doc["state"], "refreshing");
+    assert_eq!(doc["read"]["complete"], true);
+    assert_eq!(doc["read"]["refresh"]["asks"], json!(["ask-0"]));
     assert!(rig.ingress.risk.check().line().contains("too large"));
     // It is not repeated for its size.
     let calls = rig.world(|w| w.calls.len());
@@ -53,11 +66,14 @@ async fn a_result_is_committed_at_the_limit_and_not_one_byte_over_it() {
         tokio::task::yield_now().await;
     }
     assert_eq!(rig.world(|w| w.calls.len()), calls);
+}
 
-    // The longest `refreshing` still fits, also after a restart.
+#[tokio::test(start_paused = true)]
+async fn the_longest_refreshing_fits_beside_the_largest_result() {
+    let (rig, _) = sized(0).await;
     let rig = rig.restarted().await;
     let hold = rig.bus.gate(&format!("put:{DOC}"));
-    let ask = |i: usize| rig.request(&format!("{i:0160}"), HEAD, opened());
+    let ask = |i: usize| rig.request(&format!("{i:0160}"), HEAD, json!({"by":"opened"}));
     let asks = (0..65).map(ask).collect::<Vec<_>>();
     let largest = async {
         hold.reached().await;
@@ -74,10 +90,11 @@ async fn a_result_is_committed_at_the_limit_and_not_one_byte_over_it() {
     let replies = futures::future::join_all(asks.iter().map(|m| rig.ask(m)));
     let (_, largest) = tokio::join!(replies, largest);
     assert!((LIMIT + 1..=MAX_DOC_BYTES).contains(&largest), "{largest}");
-
     // The next reason begins a new attempt, and what fits is committed.
+    rig.world(|w| w.item(41).labels.truncate(1));
     rig.world(|w| w.edit("", "2026-12-18T17:00:01Z"));
-    let reply = rig.ask(&rig.request("ask-3", HEAD, opened())).await;
+    let msg = rig.request("ask-3", HEAD, json!({"by":"opened"}));
+    let reply = rig.ask(&msg).await;
     assert_eq!(reply.state, ReplyState::Done);
 }
 
@@ -109,37 +126,42 @@ async fn a_failure_that_does_not_fit_beside_the_last_complete_result_is_not_comm
 #[tokio::test(start_paused = true)]
 async fn a_seen_label_that_does_not_fit_is_left_out_and_the_memory_says_so() {
     for spare in [0, 200] {
-        let mut world = World::new();
-        world.edit("closes #41", DATE);
-        let rig = Rig::unbound(world).await.restarted().await;
-        rig.read().await;
-        let opened = || json!({"by":"opened"});
-        rig.ask(&rig.request("ask-0", HEAD, opened())).await;
-        let base = length(&rig.doc().await.unwrap().value);
-        // At the limit but for `spare`.
-        rig.world(|w| w.item(41).labels = filler(LIMIT - base + 1 - spare));
-        let reply = rig.ask(&rig.request("ask-1", HEAD, opened())).await;
+        let (rig, reply) = sized(-spare).await;
         assert_eq!(reply.state, ReplyState::Done);
         let full = rig.doc().await.unwrap().value;
-        assert_eq!(length(&full), LIMIT - spare);
-
-        // Too large now, with a new label that the document has no result for.
-        rig.world(|w| w.item(41).labels.push("z".repeat(spare + 1)));
-        let reply = rig.ask(&rig.request("ask-2", HEAD, opened())).await;
+        assert_eq!(length(&full), LIMIT - spare.unsigned_abs());
+        // Too large now, with a label that the document has no result for.
+        let label = "z".repeat(spare.unsigned_abs() + 1);
+        rig.world(|w| w.item(41).labels.push(label));
+        let reply = rig
+            .ask(&rig.request("ask-2", HEAD, json!({"by":"opened"})))
+            .await;
         assert_eq!(reply.state, ReplyState::Refused);
         let mut doc = rig.doc().await.unwrap().value;
         valid("doc.forge.risk.v1", &doc);
         assert_eq!(doc["read"], full["read"]);
         assert_eq!(doc["seen"]["whole"], false);
+        // At most the word that the memory is not whole uses the room.
         doc.as_object_mut().unwrap().remove("refreshing");
         assert!(length(&doc) <= LIMIT + 64);
+    }
+}
 
-        // It stays so, also after a restart and beside a complete result.
-        rig.world(|w| w.edit("", "2026-12-18T17:00:01Z"));
-        let rig = rig.restarted().await;
+#[tokio::test(start_paused = true)]
+async fn a_memory_that_is_not_whole_stays_so() {
+    let mut rig = Rig::new().await;
+    rig.read().await;
+    let mut doc = rig.doc().await.unwrap();
+    doc.value["seen"] = json!({"labels":[],"whole":false});
+    let hub = rig.bus.connect(ROLE);
+    hub.doc_update(DOC, doc.value, doc.revision).await.unwrap();
+    for _ in 0..2 {
+        rig = rig.restarted().await;
         let doc = rig.current().await;
         assert_eq!(doc["read"]["complete"], true);
-        assert_eq!(doc["seen"]["whole"], false);
-        assert!(length(&doc) <= LIMIT);
+        assert_eq!(doc["seen"], json!({"labels":[],"whole":false}));
     }
+    rig.world(|w| w.item(41).labels = vec!["risk-high".into()]);
+    rig.hook("issues", "label_updated", 41).await;
+    assert_eq!(rig.current().await["seen"]["whole"], false);
 }
