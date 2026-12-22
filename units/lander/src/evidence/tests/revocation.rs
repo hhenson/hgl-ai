@@ -71,29 +71,61 @@ fn only_a_distinct_signoff_can_replace_a_revoked_original() {
     let mut copy = original.clone();
     copy.place.seq = LIMIT + 1;
     copy.env.time += chrono::Duration::seconds(1);
-    for id in [original.env.id.as_str(), "different-id"] {
-        copy.env.id = id.into();
-        let mut events = [writer(), original.clone(), copy.clone()];
+    let same_id = copy.clone();
+    copy.env.id = "different-id".into();
+    let mut changed = copy.clone();
+    changed.body["evidence"] = json!("Fresh review of the same head");
+    let mut stamped = copy.clone();
+    stamped.env.account = Some("arch-a".into());
+    stamped.env.model = Some(stamped.body["model"].as_str().unwrap().into());
+    let mut mismatch = stamped.clone();
+    mismatch.env.model = Some("different-model".into());
+
+    // Shared #2658 controls. Without a trusted checkout, both the full
+    // body and the bridge's fixed stamps distinguish an independent answer.
+    for (case, mut events, credit) in [
+        ("cutoff", vec![original.clone()], false),
+        ("next", vec![copy.clone()], true),
+        ("same ID", vec![original.clone(), same_id], false),
+        ("new ID", vec![original.clone(), copy], false),
+        ("evidence", vec![original.clone(), changed.clone()], true),
+        ("stamps", vec![original.clone(), stamped], true),
+        ("bad model", vec![original.clone(), mismatch], false),
+    ] {
+        events.push(writer());
         for _ in 0..2 {
             let facts = assess(&events, Some(LIMIT));
-            assert_eq!(facts.change.signers, Fact::Known(vec![]));
-            let reason = facts.missing_signoff_reason().unwrap();
-            assert!(reason.contains(&LIMIT.to_string()), "{reason}");
-            assert!(
-                reason.contains("revoked bridge identity bridge.host-a"),
-                "{reason}"
-            );
+            if credit {
+                assert_eq!(
+                    facts.change.signers,
+                    Fact::Known(vec!["claude".into()]),
+                    "{case}"
+                );
+                assert!(facts.missing_signoff_reason().is_none(), "{case}");
+            } else {
+                assert_eq!(facts.change.signers, Fact::Known(vec![]), "{case}");
+                let reason = facts.missing_signoff_reason().unwrap();
+                assert!(reason.contains(&LIMIT.to_string()), "{case}: {reason}");
+                assert!(
+                    reason.contains("revoked bridge identity bridge.host-a"),
+                    "{case}: {reason}"
+                );
+            }
             let allowed = assess(&events, Some(LIMIT - 1));
-            assert_eq!(allowed.change.signers, Fact::Known(vec!["claude".into()]));
+            assert_eq!(
+                allowed.change.signers,
+                Fact::Known(vec!["claude".into()]),
+                "{case}"
+            );
+            assert_eq!(
+                assess(&events, None).change.signers,
+                Fact::Known(vec![]),
+                "{case}"
+            );
             events.reverse();
         }
     }
-    copy.body["evidence"] = json!("Fresh review of the same head");
-    let mut events = [writer(), original, copy];
-    let facts = assess(&events, Some(LIMIT));
-    assert_eq!(facts.change.signers, Fact::Known(vec!["claude".into()]));
-    assert!(facts.missing_signoff_reason().is_none());
-    assert_eq!(assess(&events, None).change.signers, Fact::Known(vec![]));
+    let mut events = [writer(), original, changed];
     events[2].env.sender = "bridge.host-ab".into();
     assert_eq!(
         assess(&events, None).change.signers,
