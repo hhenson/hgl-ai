@@ -954,6 +954,7 @@ impl Proof<'_> {
         p.verdicts.retain(|id, _| keep.contains(id));
         p.superseded_runs.retain(|id| keep.contains(id));
         p.retries.retain(|id, _| keep.contains(id));
+        p.refused_retries.retain(|id, _| keep.contains(id));
         p.build_dispatches.retain(|id, _| keep.contains(id));
         p.side_attempts.retain(|id, _| keep.contains(id));
         p.waiting.retain(|id, _| keep.contains(id));

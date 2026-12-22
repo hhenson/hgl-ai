@@ -46,6 +46,8 @@ mod requests;
 mod restarts;
 #[path = "roll/restores.rs"]
 mod restores;
+#[path = "roll/retries.rs"]
+mod retries;
 #[path = "roll/versions.rs"]
 mod versions;
 

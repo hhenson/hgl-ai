@@ -47,6 +47,10 @@ pub struct Plan {
     pub superseded_runs: Set<String>,
     pub retries: Map<String, String>,
     pub retried: Map<String, String>,
+    // Build or run to how often its retry was refused. The hub keeps each
+    // answer under its request ID, so the count makes the next ID.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub refused_retries: Map<String, u32>,
     // An artifact retry may finish after a newer producer attempt. Keep
     // its dispatch order until the first result establishes its identity.
     #[serde(skip_serializing_if = "Map::is_empty")]

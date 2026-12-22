@@ -81,7 +81,9 @@ After the dependency passes, the operator can run
 Use an operator host file with the archived manifests. This requests the
 builder's or tester's audited `fresh` override for that ID. It invalidates
 the producer's prior result, including other uses of that work. Deploy
-cannot invoke this override under its service identity. An accepted retry
+cannot invoke this override under its service identity. Deploy asks for a
+retry under one request ID until it has an answer. An ask after a refusal
+has a new ID. An accepted retry
 never changes a signed order's build. A replacement needs its own proof.
 
 A roll waits until another unit installed in the fleet provides each contract

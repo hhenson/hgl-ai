@@ -721,11 +721,15 @@ impl Proof<'_> {
                 }
                 continue;
             };
+            // The producer can have accepted an ask whose answer was lost.
+            // Until there is an answer, each tick asks under the same ID.
+            let refused = p.refused_retries.get(&id).copied().unwrap_or_default();
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
                 .v(if unit == "builder" { 2 } else { 1 })
-                .id(digest((&p.tick, &id, &unit)));
+                .id(digest(("again", &unit, &id, refused)));
             let reply = request_reply(self.hub, draft).await?;
             if reply.state == hgl_ai_kit::State::Refused {
+                p.refused_retries.insert(id.clone(), refused + 1);
                 if matches!(
                     reply.reason.as_deref(),
                     Some("build is still in force" | "run is still in force")
