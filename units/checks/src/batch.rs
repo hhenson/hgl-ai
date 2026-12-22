@@ -5,9 +5,10 @@
 //!
 //! A batch proves itself from git alone. From its tip back to the base, each commit on the
 //! first-parent chain is the merge of one member, and each merge holds what git's own
-//! merge of its two parents holds, but for the paths that conflicted. So the members'
-//! diffs add up to the change, and an edit that no member has makes the change no batch.
-//! One such merge is a claim to be a batch, and a claim that is not proved is refused.
+//! merge of its two parents holds. So the members' diffs add up to the change, and an edit
+//! that no member has makes the change no batch. A member that git does not merge cleanly
+//! makes it none too: no batch lands with a resolved conflict. One such merge is a claim to
+//! be a batch, and a claim that is not proved is refused.
 //! What git cannot tell is whether a merged head is the head of the pull request that the
 //! merge names: that is the batch review's part (docs/roles.md, Batch landing).
 //!
@@ -17,7 +18,7 @@
 //! stacked on it, and both readings then start from that member. A commit that two members
 //! share is each one's own where neither holds the other.
 
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
@@ -33,8 +34,7 @@ pub struct Member {
     pub head: String,
     /// Its pull request's own diff.
     pub own: Diff,
-    /// What it changes once it is merged onto the base. A path that conflicts there counts
-    /// as changed, whichever side git's own merge leaves in it.
+    /// What it changes once it is merged onto the base.
     pub landed: Diff,
 }
 
@@ -105,150 +105,34 @@ fn is_ancestor(root: &Path, commit: &str, of: &str) -> Result<bool> {
     }
 }
 
-/// Where git's merge of two commits conflicted. Paths are bytes, as git has them.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Conflicts {
-    paths: BTreeSet<Vec<u8>>,
-    /// The paths that are a file on one side and a directory on the other.
-    directories: BTreeSet<Vec<u8>>,
-}
-
-impl Conflicts {
-    /// The first path that differs from git's own merge and that resolving them does not
-    /// account for. `changed` is the whole difference, each path with its status. Only a
-    /// file that took the place of a directory accounts for the files under it: the
-    /// difference then adds the directory's own path.
-    fn unexplained<'a>(&self, changed: &[(&[u8], &'a [u8])]) -> Option<&'a [u8]> {
-        let replaced: Vec<&[u8]> = changed
-            .iter()
-            .filter(|(status, path)| *status == b"A" && self.directories.contains(*path))
-            .map(|(_, path)| *path)
-            .collect();
-        let under = |path: &[u8]| {
-            replaced.iter().any(|dir| {
-                path.strip_prefix(*dir)
-                    .is_some_and(|rest| rest.starts_with(b"/"))
-            })
-        };
-        changed
-            .iter()
-            .find(|(status, path)| !self.paths.contains(*path) && !(*status == b"D" && under(path)))
-            .map(|(_, path)| *path)
-    }
-
-    /// Each path that resolving them may change, as a diff names it. A directory's path
-    /// ends in `/` and stands for the files under it.
-    fn touched(&self) -> impl Iterator<Item = String> {
-        let text = |path: &Vec<u8>| String::from_utf8_lossy(path).into_owned();
-        let under = move |path: &Vec<u8>| text(path) + "/";
-        self.paths
-            .iter()
-            .map(text)
-            .chain(self.directories.iter().map(under))
-    }
-}
-
-/// `git merge-tree --name-only --messages -z`: the merge's tree and, where it is not
-/// clean, its conflicts. The list of unmerged paths has a file that a directory displaced
-/// by a temporary name only; the conflict's message has its own name too.
-fn parse_merge(out: &[u8], clean: bool) -> Result<(String, Conflicts)> {
-    let mut fields = out.split(|b| *b == 0);
-    let tree = fields.next().filter(|tree| !tree.is_empty());
-    let tree = str::from_utf8(tree.context("no tree from git merge-tree")?)?.to_owned();
-    let mut conflicts = Conflicts::default();
-    if clean {
-        return Ok((tree, conflicts));
-    }
-    let mut next = || fields.next().context("git merge-tree's output is cut");
-    loop {
-        match next()? {
-            b"" => break,
-            path => conflicts.paths.insert(path.to_vec()),
-        };
-    }
-    // Each message: the count of its paths, the paths, its type and its text.
-    loop {
-        let count = next()?;
-        if count.is_empty() {
-            return Ok((tree, conflicts));
-        }
-        let count: usize = str::from_utf8(count)?
-            .parse()
-            .context("unreadable message in git merge-tree")?;
-        let paths = (0..count).map(|_| next()).collect::<Result<Vec<_>>>()?;
-        let (kind, _text) = (next()?, next()?);
-        if kind.starts_with(b"CONFLICT") {
-            conflicts.paths.extend(paths.iter().map(|p| p.to_vec()));
-        }
-        if kind == b"CONFLICT (file/directory)" {
-            conflicts
-                .directories
-                .extend(paths.iter().map(|p| p.to_vec()));
-        }
-    }
-}
-
-/// Git's own merge of two commits, by the attributes of the first, as the batch tool makes
-/// it: a merge attribute in the checkout says nothing about an earlier merge.
-fn merge(root: &Path, ours: &str, theirs: &str) -> Result<(String, Conflicts)> {
+/// The tree of git's own merge of two commits, or `None` where they conflict. It goes by the
+/// attributes of the first, as the batch tool makes it: a merge attribute in the checkout
+/// says nothing about an earlier merge.
+fn merge(root: &Path, ours: &str, theirs: &str) -> Result<Option<String>> {
     let attributes = format!("--attr-source={ours}");
     let args = [
         &attributes,
         "merge-tree",
         "--write-tree",
-        "--name-only",
-        "--messages",
-        "-z",
+        "--no-messages",
         ours,
         theirs,
     ];
     let out = git_output(root, &args)?;
-    let clean = match out.status.code() {
-        Some(0) => true,
-        Some(1) => false,
+    match out.status.code() {
+        Some(0) => Ok(Some(str::from_utf8(&out.stdout)?.trim().to_owned())),
+        Some(1) => Ok(None),
         _ => bail!(
             "git {}: {}",
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim_end()
         ),
-    };
-    parse_merge(&out.stdout, clean)
-}
-
-/// The first path that a merge holds otherwise than git's own merge of its parents, and
-/// that no conflict there explains: an edit that neither parent has.
-fn edited(root: &Path, merged: &str, ours: &str, theirs: &str) -> Result<Option<String>> {
-    let (tree, conflicts) = merge(root, ours, theirs)?;
-    let args = [
-        "diff",
-        "--name-status",
-        "--no-renames",
-        "-z",
-        &tree,
-        merged,
-        "--",
-    ];
-    let out = git_output(root, &args)?;
-    if !out.status.success() {
-        bail!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim_end()
-        );
     }
-    let mut fields = out.stdout.split(|b| *b == 0);
-    let mut changed = Vec::new();
-    while let Some(status) = fields.next().filter(|status| !status.is_empty()) {
-        changed.push((status, fields.next().context("missing path in git diff")?));
-    }
-    Ok(conflicts
-        .unexplained(&changed)
-        .map(|path| String::from_utf8_lossy(path).into_owned()))
 }
 
 /// A commit that holds `onto` and each of `heads`: the last of them where it holds the
-/// others already, else git's merges, on no branch.
-fn join(root: &Path, onto: &str, heads: &[&str]) -> Result<String> {
+/// others already, else git's merges, on no branch. `None` where they conflict.
+fn join(root: &Path, onto: &str, heads: &[&str]) -> Result<Option<String>> {
     let mut tip = onto.to_owned();
     for head in heads {
         if is_ancestor(root, head, &tip)? {
@@ -258,7 +142,9 @@ fn join(root: &Path, onto: &str, heads: &[&str]) -> Result<String> {
             tip = (*head).to_owned();
             continue;
         }
-        let (tree, _) = merge(root, &tip, head)?;
+        let Some(tree) = merge(root, &tip, head)? else {
+            return Ok(None);
+        };
         let args = [
             "-c",
             "user.name=checks",
@@ -275,18 +161,18 @@ fn join(root: &Path, onto: &str, heads: &[&str]) -> Result<String> {
         ];
         tip = git(root, &args)?.trim().to_owned();
     }
-    Ok(tip)
+    Ok(Some(tip))
 }
 
 /// A member by its head, after the heads merged `before` it. Only an earlier head that
-/// this one holds whole is a base of it.
+/// this one holds whole is a base of it. `None` where it does not merge cleanly.
 fn member(
     root: &Path,
     base: &str,
     before: &[(u64, String)],
     pr: u64,
     head: &str,
-) -> Result<Member> {
+) -> Result<Option<Member>> {
     let mut stack = Vec::new();
     for (_, earlier) in before {
         if is_ancestor(root, earlier, head)? {
@@ -294,24 +180,32 @@ fn member(
         }
     }
     let left = git(root, &["merge-base", base, head])?;
-    let reviewed = join(root, left.trim(), &stack)?;
-    let onto = join(root, base, &stack)?;
-    let (tree, conflicts) = merge(root, &onto, head)?;
-    let mut landed = diff::commits(root, &onto, &tree)?;
-    landed.modified.extend(conflicts.touched());
-    Ok(Member {
+    let Some(reviewed) = join(root, left.trim(), &stack)? else {
+        return Ok(None);
+    };
+    let Some(onto) = join(root, base, &stack)? else {
+        return Ok(None);
+    };
+    let Some(tree) = merge(root, &onto, head)? else {
+        return Ok(None);
+    };
+    Ok(Some(Member {
         pr,
         head: head.to_owned(),
         own: diff::commits(root, &reviewed, head)?,
-        landed,
-    })
+        landed: diff::commits(root, &onto, &tree)?,
+    }))
+}
+
+fn unclean(name: &str) -> Batch {
+    Batch::Unproven(format!("{name} does not merge cleanly; rebase it"))
 }
 
 /// Whether the change from `base` to the checkout is a batch, and its members in order.
 pub fn read(root: &Path, base: &str) -> Result<Batch> {
     let mut chain = commits(root, "HEAD", base)?;
-    // Each merge to prove, with its name: a gate build's own merge of the change onto the
-    // base is one, over the batch's tip.
+    // Each merge to prove, with the name of what it merges: a gate build's own merge of the
+    // change onto the base is one, over the batch's tip.
     let mut merges = Vec::new();
     if let [tip] = chain.as_slice()
         && claim(&tip.subject).is_none()
@@ -320,7 +214,7 @@ pub fn read(root: &Path, base: &str) -> Result<Batch> {
     {
         let below = commits(root, theirs, base)?;
         let tip = std::mem::replace(&mut chain, below).remove(0);
-        merges.push(("the merge onto the base".to_owned(), tip));
+        merges.push(("the batch".to_owned(), tip));
     }
     // One member's merge anywhere in the change claims a batch, so a commit beside it does
     // not take the claim back.
@@ -347,7 +241,7 @@ pub fn read(root: &Path, base: &str) -> Result<Batch> {
             )));
         }
         heads.push((pr, head.clone()));
-        merges.push((format!("the merge of #{pr}"), commit));
+        merges.push((format!("member #{pr}"), commit));
     }
     let dirty = git(root, &["diff", "--name-only", "-z", "HEAD", "--"])?;
     if let Some(path) = nul_fields(&dirty).next() {
@@ -355,19 +249,26 @@ pub fn read(root: &Path, base: &str) -> Result<Batch> {
             "the checkout changes {path}, which is in no commit"
         )));
     }
-    for (name, merge) in &merges {
-        if let Some(path) = edited(root, &merge.id, &merge.parents[0], &merge.parents[1])? {
+    for (name, commit) in &merges {
+        let Some(tree) = merge(root, &commit.parents[0], &commit.parents[1])? else {
+            return Ok(unclean(name));
+        };
+        let args = ["diff", "--name-only", "--no-renames", "-z"];
+        let edited = git(root, &[&args[..], &[&tree, &commit.id, "--"]].concat())?;
+        if let Some(path) = nul_fields(&edited).next() {
             return Ok(Batch::Unproven(format!(
-                "{name} changes {path} by itself, in no member's diff"
+                "the merge of {name} changes {path} by itself, in no member's diff"
             )));
         }
     }
     heads.reverse();
-    let members = heads
-        .iter()
-        .enumerate()
-        .map(|(i, (pr, head))| member(root, base, &heads[..i], *pr, head))
-        .collect::<Result<_>>()?;
+    let mut members = Vec::new();
+    for (i, (pr, head)) in heads.iter().enumerate() {
+        match member(root, base, &heads[..i], *pr, head)? {
+            Some(member) => members.push(member),
+            None => return Ok(unclean(&format!("member #{pr}"))),
+        }
+    }
     Ok(Batch::Of(members))
 }
 
@@ -390,40 +291,5 @@ mod tests {
         ] {
             assert_eq!(claim(subject), want, "{subject}");
         }
-    }
-
-    #[test]
-    fn a_merge_names_its_conflicts_by_every_path_and_in_bytes() {
-        let out = b"tree\0f~one\0k\xff\0\x001\0k\xff\0Auto-merging\0text\n\0\
-            2\0f~one\0f\0CONFLICT (file/directory)\0text\n\0\
-            1\0other\0Auto-merging\0text\n\0";
-        let (tree, conflicts) = parse_merge(out, false).unwrap();
-        assert_eq!(tree, "tree");
-        let kept: &[u8] = b"f/x";
-        for (changed, want) in [
-            (&[(&b"M"[..], &b"k\xff"[..])][..], None),
-            // Both read as the same text.
-            (&[(b"M", b"k\xfe")], Some(&b"k\xfe"[..])),
-            // The file takes the place of the directory, and what was under it goes.
-            (&[(b"A", b"f"), (b"D", b"f/x"), (b"D", b"f~one")], None),
-            (&[(b"A", b"f"), (b"D", b"fx")], Some(b"fx")),
-            // The directory stays, so a file under it is an edit.
-            (&[(b"D", b"f/x"), (b"D", b"f~one")], Some(kept)),
-            (&[(b"M", b"f/x")], Some(kept)),
-            // Merged without a conflict.
-            (&[(b"M", b"other")], Some(b"other")),
-        ] {
-            assert_eq!(conflicts.unexplained(changed), want, "{changed:?}");
-        }
-        assert_eq!(
-            conflicts.touched().collect::<Vec<_>>(),
-            ["f", "f~one", "k\u{fffd}", "f/", "f~one/"]
-        );
-        assert_eq!(
-            parse_merge(b"tree\0", true).unwrap(),
-            ("tree".to_owned(), Conflicts::default())
-        );
-        assert!(parse_merge(b"tree\0k\0", false).is_err());
-        assert!(parse_merge(b"", true).is_err());
     }
 }
