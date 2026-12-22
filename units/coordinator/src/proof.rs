@@ -760,6 +760,15 @@ impl Proofs {
 }
 
 impl Checked<'_> {
+    /// The `main` in the checkout of the newest review that counts here and
+    /// came after this place. It proves nothing of `main` now.
+    pub fn checkout_main(&self, after: u64) -> Option<String> {
+        let counts = |r: &&Receipt| r.seq > after && matches!(r.proof, ProofFact::Proven { .. });
+        let newest = self.receipts.iter().filter(counts).map(|r| r.seq).max()?;
+        let seen = self.past.iter().find(|s| s.seq == newest)?;
+        Some(seen.main.clone())
+    }
+
     pub fn last_finding(&self) -> Option<u64> {
         match self.change.last_finding {
             Fact::Known(at) => at,
