@@ -1,5 +1,9 @@
 //! Map provider facts into contract bodies before acknowledging the delivery.
-use super::{ForgejoForge, risk::Risk, sync};
+use super::{
+    ForgejoForge,
+    risk::{Risk, Subject},
+    sync,
+};
 use crate::fact::{Event, ForgeFact, digest, timestamp};
 use axum::http::StatusCode;
 use hgl_ai_kit::{About, Draft, Hub, Message, Place, Revision, hub::nats::MAX_MESSAGE_BYTES};
@@ -578,41 +582,46 @@ impl Record {
         Ok(true)
     }
 
-    // The event is on the hub, or may be: what it changes is read after it.
-    fn refresh(&self, risk: &Risk) {
-        let Some(repo) = self.about.repo.as_deref() else {
-            return;
-        };
+    // Which risk documents the event makes old.
+    fn concerns(&self) -> Option<Subject> {
+        let over = matches!(
+            self.body["kind"].as_str(),
+            Some("pull-request-closed" | "pull-request-merged")
+        );
         match (self.kind.as_str(), self.about.pr, self.about.issue) {
-            ("evt.forge.pr", Some(pr), _) => risk.pull_event(repo, pr),
-            ("evt.forge.issue", _, Some(issue)) => risk.issue_event(repo, issue),
-            _ => (),
+            ("evt.forge.pr", Some(pr), _) if !over => Some(Subject::Pull(pr)),
+            (_, Some(pr), _) => Some(Subject::Text(pr)),
+            ("evt.forge.issue", _, Some(issue)) => Some(Subject::Issue(issue)),
+            _ => None,
         }
     }
 
     async fn finish(&self, hub: &dyn Hub, risk: &Risk, recovering: bool) -> Outcome<()> {
         let key = self.receipt();
         let seen = recovering && hub.doc_get(&key).await.map_err(lookup_error)?.is_some();
+        if !seen && self.historical {
+            let evidence = json!({"historical_push":self.body["push"], "about":self.about});
+            hub.doc_create(&key, evidence)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            return Ok(());
+        }
+        // Held until the cursor is saved, which the attempt after it reads too.
+        // So it is held also where the event is published already.
+        let names = self.body["names"].as_array().map_or(&[][..], Vec::as_slice);
+        let _fence = match (self.concerns(), self.about.repo.as_deref()) {
+            (Some(about), Some(repo)) => risk
+                .before(hub, repo, about, names)
+                .await
+                .map_err(lookup_error)?,
+            _ => None,
+        };
         if !seen {
-            if self.historical {
-                let evidence = json!({"historical_push":self.body["push"], "about":self.about});
-                hub.doc_create(&key, evidence)
-                    .await
-                    .map_err(|_| UNAVAILABLE)?;
-                return Ok(());
-            }
             let previous = if recovering {
                 hub.fetch(&self.id).await.map_err(lookup_error)?
             } else {
                 None
             };
-            if let Some(names) = self.body["names"].as_array() {
-                let number = self.about.pr.or(self.about.issue).ok_or(BAD)?;
-                let repo = self.about.repo.as_deref().ok_or(BAD)?;
-                risk.remember(hub, repo, number, self.about.pr.is_some(), names)
-                    .await
-                    .map_err(lookup_error)?;
-            }
             let seq = if let Some(found) = previous {
                 if found.env.sender != "forge"
                     || found.env.kind != self.kind
@@ -621,11 +630,9 @@ impl Record {
                 {
                     return Err(UNAVAILABLE);
                 }
-                self.refresh(risk);
                 found.place.seq
             } else {
                 let sent = hub.publish(self.message()).await;
-                self.refresh(risk);
                 sent.map_err(|_| UNAVAILABLE)?.place.seq
             };
             hub.doc_create(&key, json!(seq))

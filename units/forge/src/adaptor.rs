@@ -367,6 +367,16 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
             return Ok(());
         }
     }
+    let hub = ingress.hub.as_ref();
+    // A changed inline comment can name a closing issue, and no event says so.
+    let _fence = match delivery {
+        Delivery::Threads => {
+            let text = risk::Subject::Text(number);
+            let fence = ingress.risk.before(hub, &repo.repo, text, &[]).await;
+            fence.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        }
+        _ => None,
+    };
     let (delivery, payload, pushes) = delivery.current(ingress, repo, number, payload).await?;
     let events = ingress
         .observations(

@@ -26,11 +26,8 @@ async fn the_forge_is_read_only_after_the_document_says_refreshing() {
     assert_eq!(rig.world(|w| w.calls.len()), calls);
     // It is made again by itself.
     let before = rig.doc().await.unwrap().revision;
-    let again = rig.when(|v| v["state"] == "refreshing");
-    let (doc, ()) = tokio::join!(again, async {
-        tokio::task::yield_now().await;
-        rig.clock.advance(chrono::Duration::seconds(30));
-    });
+    rig.clock.advance(chrono::Duration::seconds(30));
+    let doc = rig.when(|v| v["state"] == "refreshing").await;
     assert!(doc.revision > before);
 }
 
@@ -65,9 +62,7 @@ async fn a_linked_issue_refreshes_its_pull_request_without_a_push_and_another_do
     let first = rig.current().await;
     let before = rig.doc().await.unwrap().revision;
     rig.hook("issues", "opened", 70).await;
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
+    rig.idle().await;
     assert_eq!(rig.doc().await.unwrap().revision, before);
     rig.world(|w| {
         w.item(41).labels = vec!["risk-high".into()];
@@ -94,13 +89,7 @@ async fn an_issue_that_changes_while_it_is_read_is_read_again() {
         rig.hook("issues", "label_updated", 41).await;
         rig.current().await;
         // The labels are read, and change before the commit.
-        let begin = rig.bus.gate(&format!("put:{DOC}"));
-        rig.world(|w| w.edit("closes #41", LATER));
-        rig.hook("pull_request", "edited", 40).await;
-        begin.reached().await;
-        let commit = rig.bus.gate(&format!("put:{DOC}"));
-        begin.open();
-        commit.reached().await;
+        let commit = rig.paused().await;
         rig.world(|w| w.item(41).labels.clone_from(&after));
         rig.hook("issues", action, 41).await;
         commit.open();
@@ -113,9 +102,10 @@ async fn an_issue_that_changes_while_it_is_read_is_read_again() {
 #[tokio::test(start_paused = true)]
 async fn what_moved_during_the_read_is_discarded() {
     type Move = fn(&mut World);
-    let cases: [(&str, Move); 3] = [
+    let cases: [(&str, Move); 4] = [
         ("edited", |w| w.edit("closes #12", LATER)),
         ("retargeted", |w| w.pull["base"]["ref"] = json!("next")),
+        ("the base moved", |w| w.pull["base"]["sha"] = json!(OTHER)),
         // The head goes to another commit and back: the head is the same, and
         // the stay is not.
         ("away and back", |w| {
@@ -203,20 +193,19 @@ async fn a_stop_during_a_refresh_leaves_nothing_current_and_the_start_begins_aga
     let rig = Rig::new().await;
     let whole = rig.read().await;
     // It stops before the commit.
-    let first = rig.bus.gate(&format!("put:{DOC}"));
     rig.world(|w| w.edit("closes #12", LATER));
-    rig.hook("pull_request", "edited", 40).await;
-    first.reached().await;
-    let commit = rig.bus.gate(&format!("put:{DOC}"));
-    first.open();
-    commit.reached().await;
+    let commit = rig.paused().await;
     let cut = rig.doc().await.unwrap().value;
     assert_eq!(cut["state"], "refreshing");
     assert_eq!(cut["read"], whole);
     rig.work.abort();
     commit.open();
-    // The events are gone, and a new one invalidates before it reads.
-    rig.world(|w| w.calls.clear());
+    // The events are gone too: the document is made from the forge alone.
+    let tail = rig.bus.connect(ROLE).events_tail().await.unwrap().seq;
+    for event in rig.bus.stored().iter().filter(|m| m.place.stream == "EVT") {
+        rig.bus.remove(&event.place);
+    }
+    assert!(!rig.bus.stored().iter().any(|m| m.place.stream == "EVT"));
     let ingress = service(&rig.bus, &rig.world);
     risk::load(&ingress).await.unwrap();
     ingress.reconcile().await.unwrap();
@@ -229,6 +218,7 @@ async fn a_stop_during_a_refresh_leaves_nothing_current_and_the_start_begins_aga
     let rig = rig.restarted().await;
     let doc = rig.current().await;
     assert_eq!(doc["read"]["refresh"]["causes"], json!(["start"]));
+    assert!(doc["read"]["refresh"]["through"].as_u64() >= Some(tail));
     assert_eq!(numbers(&doc["read"]).len(), 2);
 }
 
@@ -236,22 +226,53 @@ async fn a_stop_during_a_refresh_leaves_nothing_current_and_the_start_begins_aga
 async fn a_commit_whose_answer_is_lost_counts_once() {
     let rig = Rig::new().await;
     rig.read().await;
-    // `refreshing` goes through, and the answer to the commit does not.
-    rig.bus.cut(DOC, 1);
+    // The hub writes it, and the answer does not come. The next try finds it.
+    let lost = Arc::new(FailReads::new(Arc::new(rig.bus.connect(ROLE))));
+    let rig = rig.restarted_on(lost.clone()).await;
+    rig.current().await;
+    rig.idle().await;
+    lost.answers
+        .lock()
+        .unwrap()
+        .extend([(DOC.into(), false), (DOC.into(), true)]);
     let msg = rig.request("ask-1", HEAD, json!({"by":"opened"}));
     let (reply, ()) = tokio::join!(rig.ask(&msg), async {
-        rig.when(|v| v["state"] == "refreshing").await;
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-        }
+        lost.failed.notified().await;
+        let doc = rig.doc().await.unwrap().value;
+        assert_eq!(doc["state"], "read");
+        assert_eq!(doc["read"]["refresh"]["asks"], json!(["ask-1"]));
         rig.clock.advance(chrono::Duration::seconds(1));
     });
     let doc = rig.doc().await.unwrap();
     assert_eq!(
         reply.value,
-        Some(
-            json!({"risk":{"revision":doc.revision.0,"refresh":doc.value["read"]["refresh"]["id"]}})
-        )
+        Some(json!({"revision":doc.revision.0,"refresh":doc.value["read"]["refresh"]["id"]}))
+    );
+    let commits = rig
+        .bus
+        .writes()
+        .into_iter()
+        .filter(|w| w.name == DOC && w.value["read"]["refresh"]["asks"] == json!(["ask-1"]));
+    assert_eq!(commits.count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_after_a_commit_whose_answer_is_lost_begins_again() {
+    let rig = Rig::new().await;
+    rig.read().await;
+    let commit = rig.paused().await;
+    let wrote = rig.bus.gate(&format!("wrote:{DOC}"));
+    commit.open();
+    wrote.reached().await;
+    rig.work.abort();
+    let committed = rig.doc().await.unwrap().value;
+    assert_eq!(committed["state"], "read");
+    let rig = rig.restarted().await;
+    let doc = rig.current().await;
+    assert_eq!(doc["read"]["refresh"]["causes"], json!(["start"]));
+    assert_ne!(
+        doc["read"]["refresh"]["id"],
+        committed["read"]["refresh"]["id"]
     );
 }
 
@@ -271,7 +292,7 @@ async fn a_request_is_answered_by_a_read_that_began_after_it() {
         commit.reached().await;
         let late = rig.ask(&late);
         let (late, ()) = tokio::join!(late, async {
-            tokio::task::yield_now().await;
+            rig.ingress.risk.asked(1).await;
             commit.open();
         });
         late
@@ -279,7 +300,7 @@ async fn a_request_is_answered_by_a_read_that_began_after_it() {
     let (first, second) = tokio::join!(rig.ask(&early), story);
     let doc = rig.doc().await.unwrap();
     assert_eq!(doc.value["read"]["refresh"]["asks"], json!(["ask-late"]));
-    let value = |r: &hgl_ai_kit::Reply| r.value.clone().unwrap()["risk"].clone();
+    let value = |r: &hgl_ai_kit::Reply| r.value.clone().unwrap();
     assert_eq!(value(&second)["revision"], doc.revision.0);
     assert_eq!(
         value(&second)["refresh"],
@@ -315,13 +336,10 @@ async fn requests_that_name_another_stay_or_no_open_pull_request_are_refused() {
     let mut foreign = rig.request("a3", HEAD, opened());
     foreign.env.about.as_mut().unwrap().repo = Some("beta".into());
     refused(foreign).await;
-    let mut review = rig.request("a4", HEAD, opened());
-    review.body["what"]["owner-review"] = json!(true);
-    assert!(refused(review).await.contains("owner review"));
     // Every bad example is refused, and the forge is not read for one.
     let bad = CONTRACTS
         .path()
-        .join("forge/req.forge.refresh.v1.examples/bad");
+        .join("forge/req.forge.refresh-risk.v1.examples/bad");
     let mut count = 0;
     for file in std::fs::read_dir(bad).unwrap() {
         let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
@@ -348,20 +366,17 @@ async fn a_refresh_names_at_most_64_requests() {
         .collect::<Vec<_>>();
     // Requests that arrive while one read is under way wait together.
     let begin = rig.bus.gate(&format!("put:{DOC}"));
-    rig.world(|w| w.edit("closes #12", LATER));
-    rig.hook("pull_request", "edited", 40).await;
+    rig.ingress.risk.read_asked("alpha", 40, "first");
     begin.reached().await;
     let replies = futures::future::join_all(asks.iter().map(|m| rig.ask(m)));
     let (replies, ()) = tokio::join!(replies, async {
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        rig.ingress.risk.asked(70).await;
         begin.open();
     });
     // The first 64 share one refresh, and the others the next.
     let ids = replies
         .iter()
-        .map(|r| r.value.clone().unwrap()["risk"]["refresh"].clone())
+        .map(|r| r.value.clone().unwrap()["refresh"].clone())
         .collect::<Vec<_>>();
     assert!(ids[..64].iter().all(|id| *id == ids[0]));
     assert!(ids[64..].iter().all(|id| *id == ids[64]));
@@ -419,15 +434,10 @@ async fn the_document_goes_when_the_pull_request_is_closed_and_its_task_is_over(
     });
     // The task goes on, so the last evidence stays, and it is not current.
     let rig = rig.restarted().await;
-    let read =
-        |rig: &Rig| rig.world(|w| w.calls.iter().filter(|c| c.ends_with("issues/12")).count());
-    let count = read(&rig);
-    let doc = rig.when(|v| v["refreshing"]["causes"] == json!(["start"]));
-    assert_eq!(doc.await.value["state"], "refreshing");
-    while read(&rig) == count {
-        tokio::task::yield_now().await;
-    }
-    assert!(rig.doc().await.is_some());
+    rig.idle().await;
+    let doc = rig.doc().await.unwrap().value;
+    assert_eq!(doc["state"], "refreshing");
+    assert_eq!(doc["refreshing"]["causes"], json!(["start"]));
     rig.world(|w| w.item(12).closed = true);
     rig.hook("issues", "closed", 12).await;
     rig.when(Value::is_null).await;

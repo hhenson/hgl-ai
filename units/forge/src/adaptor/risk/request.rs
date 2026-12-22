@@ -1,4 +1,4 @@
-//! `req.forge.refresh`: a fresh read for the coordinator or the lander. The hub
+//! `req.forge.refresh-risk`: a fresh read for the coordinator or the lander. The hub
 //! holds who may send it. The answer is kept under the request's id.
 use super::{Answered, Ask, HUB, Visit};
 use crate::adaptor::{Ingress, read::backoff, read::transient_lookup};
@@ -7,7 +7,7 @@ use hgl_ai_kit::{Hub, HubError, Message, Reply};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-pub(in crate::adaptor) const REQUEST: &str = "req.forge.refresh";
+pub(in crate::adaptor) const REQUEST: &str = "req.forge.refresh-risk";
 
 // A changed request under the same id is another request.
 fn bound(msg: &Message) -> String {
@@ -23,17 +23,8 @@ struct Wanted {
 }
 
 fn wanted(ingress: &Ingress, msg: &Message) -> Result<Wanted, &'static str> {
-    let what = msg.body["what"].as_object();
-    let asked = |name: &str| what.and_then(|w| w.get(name));
-    let valid = |name: &str| asked(name).is_none_or(|v| *v == true);
-    if msg.env.v != 1 || !valid("risk") || !valid("owner-review") {
-        return Err("not a request of req.forge.refresh.v1");
-    }
-    if asked("owner-review").is_some() {
-        return Err("this adaptor does not write the owner review yet");
-    }
-    if asked("risk").is_none() {
-        return Err("the request names no document");
+    if msg.env.v != 1 {
+        return Err("not a request of req.forge.refresh-risk.v1");
     }
     let visit = &msg.body["visit"];
     let push = visit.get("push");
@@ -91,7 +82,7 @@ pub(in crate::adaptor) async fn answer(ingress: &Ingress, hub: &dyn Hub, msg: &M
     };
     let reply = match answered {
         Answered::Done { revision, refresh } => {
-            Reply::value(json!({"risk":{"revision":revision.0,"refresh":refresh}}))
+            Reply::value(json!({"revision":revision.0,"refresh":refresh}))
         }
         Answered::Refused(why) => Reply::refused(why),
     };

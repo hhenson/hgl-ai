@@ -9,9 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The most that a result takes, with all that is kept beside it.
 pub(super) const LIMIT: usize = MAX_DOC_BYTES - ROOM;
 
-/// A subject and a label of it, in lower case.
+/// A subject and a label of it, in lower case as v2 compares them.
 type Key = (IssueRef, String);
 
+fn key(who: &IssueRef, label: &str) -> Key {
+    (who.clone(), label.to_ascii_lowercase())
+}
+
+/// `from`: the smallest id of a record that is known to be later than the
+/// sighting. None: the order is not known, so no record is.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
     /// As the forge had it.
@@ -19,16 +25,31 @@ struct Row {
     from: Option<u64>,
 }
 
-pub(super) struct Memory {
-    rows: BTreeMap<Key, Row>,
-    whole: bool,
-    /// What this attempt itself saw.
-    saw: BTreeSet<Key>,
-    /// The latest transition that the results of the document have: its id, and
-    /// whether it added the label.
-    latest: BTreeMap<Key, (u64, bool)>,
-    /// Where the references of those results led.
-    led: Vec<(IssueRef, IssueRef)>,
+/// The rows, and the references that led to each subject.
+#[derive(Debug, Clone, Default)]
+struct Rows {
+    of: BTreeMap<Key, Row>,
+    names: BTreeMap<IssueRef, BTreeSet<IssueRef>>,
+}
+
+/// Whether every row is there. If not, the greatest `from` of those left out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Whole {
+    Yes,
+    No(Option<u64>),
+}
+
+fn later(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    Some(a?.max(b?))
+}
+
+impl Whole {
+    fn without(self, from: Option<u64>) -> Self {
+        match self {
+            Self::Yes => Self::No(from),
+            Self::No(old) => Self::No(later(old, from)),
+        }
+    }
 }
 
 fn list(value: &Value) -> impl Iterator<Item = &Value> {
@@ -48,9 +69,11 @@ fn led(result: &Value) -> impl Iterator<Item = (IssueRef, IssueRef)> {
 
 /// Every issue that the document's results and its memory name.
 pub(super) fn known(doc: &Value) -> BTreeSet<IssueRef> {
-    let mut known = list(&doc["seen"]["labels"])
-        .filter_map(issue)
-        .collect::<BTreeSet<_>>();
+    let mut known = BTreeSet::new();
+    for row in list(&doc["seen"]["labels"]) {
+        known.extend(issue(row));
+        known.extend(list(&row["names"]).filter_map(issue));
+    }
     for part in ["read", "kept"] {
         known.extend(list(&doc[part]["subjects"]).filter_map(issue));
         known.extend(led(&doc[part]).flat_map(|(named, to)| [named, to]));
@@ -58,218 +81,297 @@ pub(super) fn known(doc: &Value) -> BTreeSet<IssueRef> {
     known
 }
 
-fn accounts(subject: &Value, label: &str, from: Option<u64>) -> bool {
-    let is = |value: &Value| value.as_str().is_some_and(|l| l.to_lowercase() == label);
-    subject["transitions"]["state"] == "known"
-        && (list(&subject["labels"]["names"]).any(is)
-            || list(&subject["transitions"]["latest"])
-                .any(|t| is(&t["label"]) && t["id"].as_u64() >= Some(from.unwrap_or(1))))
+impl Rows {
+    fn read(seen: &Value) -> Self {
+        let mut rows = Self::default();
+        for row in list(&seen["labels"]) {
+            let (Some(who), Some(label)) = (issue(row), row["label"].as_str()) else {
+                continue;
+            };
+            for name in list(&row["names"]).filter_map(issue) {
+                rows.name(name, &who);
+            }
+            rows.add(&who, label, row["from"].as_u64());
+        }
+        rows
+    }
+
+    fn name(&mut self, name: IssueRef, who: &IssueRef) {
+        self.names.entry(who.clone()).or_default().insert(name);
+    }
+
+    fn add(&mut self, who: &IssueRef, label: &str, from: Option<u64>) {
+        let row = Row {
+            label: label.to_owned(),
+            from,
+        };
+        self.merge(key(who, label), row);
+    }
+
+    fn merge(&mut self, key: Key, row: Row) {
+        self.of
+            .entry(key)
+            .and_modify(|old| old.from = later(old.from, row.from))
+            .or_insert(row);
+    }
+
+    // Give the document these rows. One that would use the room of the next
+    // `refreshing` is left out.
+    fn write(&self, value: &mut Value, mut whole: Whole) {
+        let parts = value.as_object_mut().expect("a document is an object");
+        parts.remove("seen");
+        let refreshing = parts.remove("refreshing");
+        let bare = json!({"labels":[],"whole":false,"from":u64::MAX});
+        let mut size = value.to_string().len() + r#","seen":"#.len() + bare.to_string().len();
+        let mut labels = Vec::new();
+        for ((who, _), row) in &self.of {
+            let mut one = json!({"full_repo":who.full_repo,"number":who.number,"label":row.label});
+            if let Some(from) = row.from {
+                one["from"] = json!(from);
+            }
+            if let Some(names) = self.names.get(who) {
+                one["names"] = json!(names);
+            }
+            let more = one.to_string().len() + 1;
+            if size + more > LIMIT {
+                whole = whole.without(row.from);
+                continue;
+            }
+            size += more;
+            labels.push(one);
+        }
+        if let Some(refreshing) = refreshing {
+            value["refreshing"] = refreshing;
+        }
+        match whole {
+            Whole::Yes if labels.is_empty() => (),
+            Whole::Yes => value["seen"] = json!({"labels":labels,"whole":true}),
+            Whole::No(from) => {
+                value["seen"] = json!({"labels":labels,"whole":false});
+                if let Some(from) = from {
+                    value["seen"]["from"] = json!(from);
+                }
+            }
+        }
+    }
+}
+
+fn whole(seen: &Value) -> Whole {
+    match seen["whole"] == false {
+        true => Whole::No(seen["from"].as_u64()),
+        false => Whole::Yes,
+    }
+}
+
+pub(super) struct Memory {
+    rows: Rows,
+    whole: Whole,
+    /// What this attempt itself saw.
+    saw: BTreeSet<Key>,
+    /// The labels that a result of the document has a transition of.
+    had: BTreeSet<Key>,
+    /// The greatest id that a result of the document has for a subject.
+    last: BTreeMap<IssueRef, u64>,
 }
 
 impl Memory {
     /// What the next result has to account for, from the document it replaces.
     pub fn of(doc: &Value) -> Self {
         let mut memory = Self {
-            rows: rows(&doc["seen"]),
+            rows: Rows::read(&doc["seen"]),
             whole: whole(&doc["seen"]),
             saw: BTreeSet::new(),
-            latest: BTreeMap::new(),
-            led: Vec::new(),
+            had: BTreeSet::new(),
+            last: BTreeMap::new(),
         };
         for part in ["read", "kept"] {
-            memory.led.extend(led(&doc[part]));
+            for (named, to) in led(&doc[part]) {
+                memory.rows.name(named, &to);
+            }
             for subject in list(&doc[part]["subjects"]) {
                 let Some(who) = issue(subject) else { continue };
-                for t in list(&subject["transitions"]["latest"]) {
+                let transitions = &subject["transitions"];
+                let mut last = transitions["last"].as_u64().unwrap_or(0);
+                for t in list(&transitions["latest"]) {
                     if let (Some(label), Some(id)) = (t["label"].as_str(), t["id"].as_u64()) {
-                        let at = (id, t["action"] == "added");
-                        let last = memory
-                            .latest
-                            .entry((who.clone(), label.to_lowercase()))
-                            .or_insert(at);
-                        *last = at.max(*last);
+                        memory.had.insert(key(&who, label));
+                        last = last.max(id);
                     }
                 }
+                let most = memory.last.entry(who).or_default();
+                *most = last.max(*most);
             }
         }
         for subject in list(&doc["read"]["subjects"]) {
             let Some(who) = issue(subject) else { continue };
-            for name in list(&subject["labels"]["names"]).filter_map(Value::as_str) {
-                memory.found(&who, name);
+            let transitions = &subject["transitions"];
+            // Where they are unknown, the write of that result left the rows.
+            if transitions["state"] != "known" {
+                continue;
             }
-            for t in list(&subject["transitions"]["latest"]) {
+            let from = transitions["last"].as_u64().map(|last| last + 1);
+            for name in list(&subject["labels"]["names"]).filter_map(Value::as_str) {
+                memory.rows.add(&who, name, from);
+            }
+            for t in list(&transitions["latest"]) {
                 let cleared = t["action"] == "removed" && t["actor"]["owner"] == true;
                 if let Some(label) = t["label"].as_str()
                     && !cleared
                 {
-                    memory.add(&who, label, t["id"].as_u64());
+                    memory.rows.add(&who, label, t["id"].as_u64());
                 }
             }
         }
         memory
     }
 
-    fn add(&mut self, who: &IssueRef, label: &str, from: Option<u64>) {
-        merge(
-            &mut self.rows,
-            (who.clone(), label.to_lowercase()),
-            Row {
-                label: label.to_owned(),
-                from,
-            },
-        );
-    }
-
-    // A label that a read finds after its removal on record was added since.
-    fn found(&mut self, who: &IssueRef, label: &str) {
-        let key = (who.clone(), label.to_lowercase());
-        let from = self
-            .latest
-            .get(&key)
-            .map(|(id, added)| if *added { *id } else { id + 1 });
-        self.add(who, label, from);
-    }
-
-    /// The attempt read this label on the subject.
+    /// The attempt saw this label on the subject.
     pub fn see(&mut self, who: &IssueRef, label: &str) {
-        self.found(who, label);
-        self.saw.insert((who.clone(), label.to_lowercase()));
+        self.rows.add(who, label, None);
+        self.saw.insert(key(who, label));
     }
 
-    /// The subjects take the identities that the forge now answers with.
+    /// The attempt read this transition, and it does not clear the label.
+    pub fn transition(&mut self, who: &IssueRef, label: &str, id: u64) {
+        self.rows.add(who, label, Some(id));
+        self.saw.insert(key(who, label));
+    }
+
+    /// A timeline of the subject was read whole, up to `last`, and that read
+    /// began after all that was seen on it so far. So a later record came after
+    /// that too. This gives the `last` to state: a record that was deleted does
+    /// not make it smaller.
+    pub fn place(&mut self, who: &IssueRef, last: u64) -> u64 {
+        let rows = || self.rows.of.iter().filter(|((of, _), _)| of == who);
+        let known = rows().filter_map(|(_, row)| row.from).map(|from| from - 1);
+        let known = known.chain(self.last.get(who).copied()).max();
+        let last = last.max(known.unwrap_or(0));
+        for (_, row) in self.rows.of.iter_mut().filter(|((of, _), _)| of == who) {
+            row.from = row.from.or(Some(last + 1));
+        }
+        last
+    }
+
+    /// The subjects of rows that are not among these.
+    pub fn outside(&self, subjects: &BTreeSet<IssueRef>) -> BTreeSet<IssueRef> {
+        let of = self.rows.of.keys().map(|(who, _)| who);
+        of.filter(|who| !subjects.contains(who)).cloned().collect()
+    }
+
+    /// Where each of these leads now. What was seen on an issue that itself
+    /// answers with another identity is that one's. Where only a reference
+    /// leads elsewhere, it was seen on both.
     pub fn moved(&mut self, now: &[(IssueRef, IssueRef)]) {
-        let earlier = self.led.iter().flat_map(|(named, was)| {
-            now.iter()
-                .filter(move |(n, _)| n == named)
-                .map(move |(_, to)| (was, to))
-        });
-        let map = now
-            .iter()
-            .map(|(named, to)| (named, to))
-            .chain(earlier)
-            // An issue that still answers as itself has not moved.
-            .filter(|(from, _)| now.iter().all(|(_, to)| to != *from))
-            .map(|(from, to)| (from.clone(), to.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let to = |who: IssueRef| map.get(&who).cloned().unwrap_or(who);
-        for ((who, label), row) in std::mem::take(&mut self.rows) {
-            merge(&mut self.rows, (to(who), label), row);
+        for (old, to) in now.iter().filter(|(old, to)| old != to) {
+            self.copy(old, to);
+            self.rows.of.retain(|(who, _), _| who != old);
+            for name in self.rows.names.remove(old).unwrap_or_default() {
+                self.rows.name(name, to);
+            }
         }
-        for ((who, label), at) in std::mem::take(&mut self.latest) {
-            let last = self.latest.entry((to(who), label)).or_insert(at);
-            *last = at.max(*last);
+        for (named, to) in now {
+            let names = self.rows.names.iter();
+            let before = names.filter(|(who, names)| *who != to && names.contains(named));
+            for old in before.map(|(who, _)| who.clone()).collect::<Vec<_>>() {
+                self.copy(&old, to);
+                // Once is enough: what `to` accounts for does not come back.
+                if let Some(names) = self.rows.names.get_mut(&old) {
+                    names.remove(named);
+                }
+            }
+            self.rows.name(named.clone(), to);
         }
     }
 
-    /// Whether this row of a result, whose history is known, accounts for every
-    /// label that was seen on it.
+    fn copy(&mut self, old: &IssueRef, to: &IssueRef) {
+        let rows = self.rows.of.iter().filter(|((who, _), _)| who == old);
+        let rows = rows.map(|((_, label), row)| (label.clone(), row.clone()));
+        for (label, row) in rows.collect::<Vec<_>>() {
+            self.rows.merge((to.clone(), label), row);
+        }
+        let had = self.had.iter().filter(|(who, _)| who == old);
+        let had = had.map(|(_, label)| (to.clone(), label.clone()));
+        let had = had.collect::<Vec<_>>();
+        self.had.extend(had);
+    }
+
+    /// Whether this row of a result, whose history is known and agrees with its
+    /// labels, accounts for every label that was seen on it.
     pub fn accounted(&self, who: &IssueRef, subject: &Value) -> bool {
-        self.rows
-            .iter()
-            .filter(|((of, _), _)| of == who)
-            .all(|((_, label), row)| accounts(subject, label, row.from))
+        let names = list(&subject["labels"]["names"]).filter_map(Value::as_str);
+        let present = names
+            .map(str::to_ascii_lowercase)
+            .collect::<BTreeSet<String>>();
+        let mut latest = BTreeMap::new();
+        for t in list(&subject["transitions"]["latest"]) {
+            let (Some(label), Some(id)) = (t["label"].as_str(), t["id"].as_u64()) else {
+                return false;
+            };
+            // What was left out can be any label.
+            let owners = t["action"] == "removed" && t["actor"]["owner"] == true;
+            if let Whole::No(from) = self.whole
+                && owners
+                && from.is_none_or(|from| id < from)
+            {
+                return false;
+            }
+            latest.insert(label.to_ascii_lowercase(), id);
+        }
+        let mut rows = self.rows.of.iter().filter(|((of, _), _)| of == who);
+        rows.all(|(key, row)| match latest.get(&key.1) {
+            Some(id) => present.contains(&key.1) || row.from.is_some_and(|from| *id >= from),
+            // An imported issue has labels with no record. Where there was one,
+            // the history has lost it.
+            None => present.contains(&key.1) && !self.had.contains(key),
+        })
     }
 
     /// Give the document with the new result its `seen`.
     pub fn commit(&self, value: &mut Value) {
+        let known = list(&value["read"]["subjects"])
+            .filter(|s| s["transitions"]["state"] == "known")
+            .filter_map(issue)
+            .collect::<BTreeSet<_>>();
         let mut rows = self.rows.clone();
-        for subject in list(&value["read"]["subjects"]) {
-            let Some(who) = issue(subject) else { continue };
-            rows.retain(|(of, label), row| *of != who || !accounts(subject, label, row.from));
-        }
-        fit(value, &rows, self.whole);
+        rows.of.retain(|(who, _), _| !known.contains(who));
+        rows.write(value, self.whole);
     }
 
     /// What the attempt saw, for a document that gets no result of it.
-    pub fn unread(self) -> Sighting {
-        let saw = self.saw;
-        Sighting(
-            self.rows
-                .into_iter()
-                .filter(|(key, _)| saw.contains(key))
-                .collect(),
-        )
+    pub fn unread(mut self) -> Sighting {
+        self.rows.of.retain(|key, _| self.saw.contains(key));
+        Sighting(self.rows)
     }
 }
 
 /// Labels that were seen, with no result that accounts for them.
-pub(super) struct Sighting(BTreeMap<Key, Row>);
+pub(super) struct Sighting(Rows);
 
 impl Sighting {
-    /// An event shows these labels. It can be late, so any record of one
-    /// accounts for it.
+    /// An event shows these labels. It can be late, so it gives no order.
     pub fn shown(who: &IssueRef, names: &[Value]) -> Self {
-        let rows = names.iter().filter_map(Value::as_str).map(|label| {
-            let row = Row {
-                label: label.to_owned(),
-                from: None,
-            };
-            ((who.clone(), label.to_lowercase()), row)
-        });
-        Self(rows.collect())
+        let mut rows = Rows::default();
+        for label in names.iter().filter_map(Value::as_str) {
+            rows.add(who, label, None);
+        }
+        Self(rows)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.of.is_empty()
     }
 
     pub fn write(&self, value: &mut Value) {
-        let mut all = rows(&value["seen"]);
-        for (key, row) in &self.0 {
-            merge(&mut all, key.clone(), row.clone());
+        let mut all = Rows::read(&value["seen"]);
+        for (who, names) in &self.0.names {
+            for name in names {
+                all.name(name.clone(), who);
+            }
+        }
+        for (key, row) in &self.0.of {
+            all.merge(key.clone(), row.clone());
         }
         let whole = whole(&value["seen"]);
-        fit(value, &all, whole);
-    }
-}
-
-fn rows(seen: &Value) -> BTreeMap<Key, Row> {
-    list(&seen["labels"])
-        .filter_map(|row| {
-            let label = row["label"].as_str()?;
-            let key = (issue(row)?, label.to_lowercase());
-            let from = row["from"].as_u64();
-            let label = label.to_owned();
-            Some((key, Row { label, from }))
-        })
-        .collect()
-}
-
-fn whole(seen: &Value) -> bool {
-    seen["whole"] != false
-}
-
-fn merge(rows: &mut BTreeMap<Key, Row>, key: Key, row: Row) {
-    rows.entry(key)
-        .and_modify(|old| old.from = old.from.max(row.from))
-        .or_insert(row);
-}
-
-// A row that would use the room of the next `refreshing` is left out.
-fn fit(value: &mut Value, rows: &BTreeMap<Key, Row>, mut whole: bool) {
-    let parts = value.as_object_mut().expect("a document is an object");
-    parts.remove("seen");
-    let refreshing = parts.remove("refreshing");
-    let empty = json!({"labels":[],"whole":false}).to_string().len();
-    let mut size = value.to_string().len() + r#","seen":"#.len() + empty;
-    let mut labels = Vec::new();
-    for ((who, _), row) in rows {
-        let mut one = json!({"full_repo":who.full_repo,"number":who.number,"label":row.label});
-        if let Some(from) = row.from {
-            one["from"] = json!(from);
-        }
-        let more = one.to_string().len() + 1;
-        if size + more > LIMIT {
-            whole = false;
-            continue;
-        }
-        size += more;
-        labels.push(one);
-    }
-    if let Some(refreshing) = refreshing {
-        value["refreshing"] = refreshing;
-    }
-    if !whole || !labels.is_empty() {
-        value["seen"] = json!({"labels":labels,"whole":whole});
+        all.write(value, whole);
     }
 }

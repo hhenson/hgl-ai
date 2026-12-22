@@ -89,6 +89,9 @@ struct Entry {
     order: u64,
     after: Option<Time>,
     running: bool,
+    /// Events about to be published, or a binding about to be saved. No attempt
+    /// begins or ends well meanwhile.
+    held: usize,
     /// Issues that changed during the attempt that runs.
     touched: BTreeSet<IssueRef>,
     /// The issues whose change makes the document old. None: any can.
@@ -108,8 +111,11 @@ impl Entry {
 #[derive(Default)]
 struct State {
     entries: BTreeMap<Target, Entry>,
-    /// The issue of each pull request that has a verified binding.
+    /// The issue of each pull request that has a verified binding, also of one
+    /// that is closed and has no document.
     bound: BTreeMap<Target, u64>,
+    /// The issues that have an event on its way to the hub.
+    coming: Vec<IssueRef>,
     order: u64,
 }
 
@@ -123,6 +129,68 @@ impl State {
         }
         entry
     }
+
+    // An attempt that runs may have passed what changed. Until one ends well,
+    // any issue can be a subject.
+    fn changed(&mut self, issue: &IssueRef) {
+        let mut due = Vec::new();
+        for (target, entry) in &mut self.entries {
+            if entry.running {
+                entry.touched.insert(issue.clone());
+            } else if entry.subjects.as_ref().is_none_or(|s| s.contains(issue)) {
+                due.push(target.clone());
+            }
+        }
+        for target in due {
+            self.entry(&target).causes.insert(Cause::Event);
+        }
+    }
+}
+
+/// What an event is about.
+#[derive(Clone, Copy)]
+pub(super) enum Subject {
+    Pull(u64),
+    /// A comment or a review: what it says can name a closing issue.
+    Text(u64),
+    Issue(u64),
+}
+
+/// While this is held, no result is committed for its documents, and each is
+/// `refreshing`. The attempt that takes the change in comes after it.
+pub(super) struct Fence<'a> {
+    risk: &'a Risk,
+    targets: Vec<Target>,
+    issue: Option<IssueRef>,
+    cause: Cause,
+}
+
+impl Fence<'_> {
+    async fn write(&self, hub: &dyn Hub, sighting: &Sighting) -> Result<(), HubError> {
+        for target in &self.targets {
+            keep(hub, target, sighting, Some(self.cause)).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Fence<'_> {
+    fn drop(&mut self) {
+        let mut state = self.risk.state.lock().unwrap();
+        for target in &self.targets {
+            let entry = state.entry(target);
+            entry.held -= 1;
+            entry.causes.insert(self.cause);
+        }
+        if let Some(issue) = &self.issue {
+            if let Some(at) = state.coming.iter().position(|i| i == issue) {
+                state.coming.swap_remove(at);
+            }
+            state.changed(issue);
+        }
+        drop(state);
+        self.risk.wake();
+    }
 }
 
 /// What is due, in memory. A stop loses it: the start makes an attempt for
@@ -133,6 +201,18 @@ pub(super) struct Risk {
     figures: figures::Source,
     state: Mutex<State>,
     wake: Notify,
+    #[cfg(test)]
+    moved: tokio::sync::watch::Sender<()>,
+    /// The worker found nothing that it can do now.
+    #[cfg(test)]
+    pub waits: tokio::sync::watch::Sender<()>,
+}
+
+/// What one attempt is for, and the task that it reads.
+struct Taken {
+    causes: BTreeSet<Cause>,
+    asks: Vec<Ask>,
+    task: Option<u64>,
 }
 
 enum Next {
@@ -147,7 +227,7 @@ enum Outcome {
         refresh: String,
     },
     TooLarge(Box<Evidence>),
-    /// The pull request is closed. With a task, the document stays until the
+    /// The forge says that the pull request is closed. With a task, the document stays until the
     /// task is over too.
     Gone {
         waits_for: Option<IssueRef>,
@@ -171,7 +251,17 @@ impl Risk {
             figures: figures::Source::new(figures, file),
             state: Mutex::default(),
             wake: Notify::new(),
+            #[cfg(test)]
+            moved: Default::default(),
+            #[cfg(test)]
+            waits: Default::default(),
         }
+    }
+
+    fn wake(&self) {
+        self.wake.notify_one();
+        #[cfg(test)]
+        self.moved.send_replace(());
     }
 
     fn due(&self, target: &Target, cause: Cause) {
@@ -181,40 +271,7 @@ impl Risk {
             .entry(target)
             .causes
             .insert(cause);
-        self.wake.notify_one();
-    }
-
-    /// The hub may hold a new evt.forge.pr of this pull request.
-    pub fn pull_event(&self, repo: &str, pr: u64) {
-        self.due(&(repo.to_owned(), pr), Cause::Event);
-    }
-
-    /// The hub may hold a new evt.forge.issue.
-    pub fn issue_event(&self, repo: &str, number: u64) {
-        let Some(full) = self.full.get(repo) else {
-            return;
-        };
-        let issue = IssueRef::new(full, number);
-        let mut state = self.state.lock().unwrap();
-        let mut due = Vec::new();
-        for (target, entry) in &mut state.entries {
-            if entry.running {
-                entry.touched.insert(issue.clone());
-            } else if entry.subjects.as_ref().is_none_or(|s| s.contains(&issue)) {
-                due.push(target.clone());
-            }
-        }
-        for target in due {
-            state.entry(&target).causes.insert(Cause::Event);
-        }
-        self.wake.notify_one();
-    }
-
-    /// Another task in place of an earlier one is a new binding too.
-    pub fn bound(&self, repo: &str, pr: u64, issue: u64) {
-        let target = (repo.to_owned(), pr);
-        self.task(target.clone(), issue);
-        self.due(&target, Cause::Bound);
+        self.wake();
     }
 
     /// The scan at the start found this pull request open.
@@ -222,53 +279,153 @@ impl Risk {
         self.due(&(repo.to_owned(), pr), Cause::Start);
     }
 
-    fn task(&self, target: Target, issue: u64) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(full) = self.full.get(&target.0) {
-            let issue = IssueRef::new(full, issue);
-            state.entry(&target).known.insert(issue);
+    // Hold these documents from here on. An issue whose event is on its way is
+    // held also for an attempt that has yet to find it.
+    fn fence(
+        &self,
+        state: &mut State,
+        targets: Vec<Target>,
+        issue: Option<IssueRef>,
+        cause: Cause,
+    ) -> Fence<'_> {
+        for target in &targets {
+            state.entry(target).held += 1;
         }
-        state.bound.insert(target, issue);
+        if let Some(issue) = &issue {
+            state.coming.push(issue.clone());
+        }
+        Fence {
+            risk: self,
+            targets,
+            issue,
+            cause,
+        }
     }
 
-    /// The attempt that runs found these issues.
+    /// Before an event is published: every document that it concerns says that
+    /// it is not current, and has the labels that the event shows.
+    pub async fn before(
+        &self,
+        hub: &dyn Hub,
+        repo: &str,
+        about: Subject,
+        names: &[Value],
+    ) -> Result<Option<Fence<'_>>, HubError> {
+        let Some(full) = self.full.get(repo) else {
+            return Ok(None);
+        };
+        let (number, pull) = match about {
+            Subject::Pull(n) | Subject::Text(n) => (n, true),
+            Subject::Issue(n) => (n, false),
+        };
+        let who = IssueRef::new(full, number);
+        let target = (repo.to_owned(), number);
+        let sighting = Sighting::shown(&who, names);
+        let fence = {
+            let mut state = self.state.lock().unwrap();
+            let is_task = |t: &Target| t.0 == repo && state.bound.get(t) == Some(&number);
+            let targets = match about {
+                Subject::Pull(_) => vec![target],
+                // Nobody relies on what a closed pull request says.
+                Subject::Text(_) if !state.entries.contains_key(&target) => vec![],
+                Subject::Text(_) => vec![target],
+                Subject::Issue(_) => {
+                    let named = state
+                        .entries
+                        .iter()
+                        .filter(|(t, e)| e.known.contains(&who) || is_task(t))
+                        .map(|(t, _)| t);
+                    // A label on a task is kept also before the first document.
+                    let tasks = state
+                        .bound
+                        .keys()
+                        .filter(|t| !sighting.is_empty() && is_task(t));
+                    let all = named.chain(tasks).cloned().collect::<BTreeSet<_>>();
+                    all.into_iter().collect()
+                }
+            };
+            let issue = (!pull).then_some(who);
+            self.fence(&mut state, targets, issue, Cause::Event)
+        };
+        fence.write(hub, &sighting).await?;
+        Ok(Some(fence))
+    }
+
+    /// Before a binding is saved, or where a saved one is not known here yet:
+    /// an attempt with another task does not end well any more. Another task in
+    /// place of an earlier one is a new binding too.
+    pub async fn bind(
+        &self,
+        hub: &dyn Hub,
+        repo: &str,
+        pr: u64,
+        issue: u64,
+    ) -> Result<Option<Fence<'_>>, HubError> {
+        let target = (repo.to_owned(), pr);
+        let (old, fence) = {
+            let mut state = self.state.lock().unwrap();
+            let old = state.bound.insert(target.clone(), issue);
+            if old == Some(issue) {
+                return Ok(None);
+            }
+            let targets = vec![target.clone()];
+            (old, self.fence(&mut state, targets, None, Cause::Bound))
+        };
+        let none = Sighting::shown(&IssueRef::new(repo, issue), &[]);
+        if let Err(e) = fence.write(hub, &none).await {
+            // It is not saved then, and the next try holds the document again.
+            let mut state = self.state.lock().unwrap();
+            match old {
+                Some(old) => _ = state.bound.insert(target, old),
+                None => _ = state.bound.remove(&target),
+            }
+            return Err(e);
+        }
+        Ok(Some(fence))
+    }
+
+    /// The document names these issues, or the attempt that runs found them.
     fn watch(&self, target: &Target, issues: &BTreeSet<IssueRef>) {
         let mut state = self.state.lock().unwrap();
         state.entry(target).known.extend(issues.iter().cloned());
     }
 
-    /// An event that is about to be published shows these labels. Each document
-    /// that has the issue as a subject says so first, and is not current.
-    pub async fn remember(
-        &self,
-        hub: &dyn Hub,
-        repo: &str,
-        number: u64,
-        pull: bool,
-        names: &[Value],
-    ) -> Result<(), HubError> {
-        let Some(full) = self.full.get(repo) else {
-            return Ok(());
-        };
-        let issue = IssueRef::new(full, number);
-        let sighting = Sighting::shown(&issue, names);
-        if sighting.is_empty() {
-            return Ok(());
-        }
-        let targets = if pull {
-            vec![(repo.to_owned(), number)]
-        } else {
+    /// Once none of these has an event on its way that began before the attempt
+    /// found it. Later ones hold the document. Only the worker waits here.
+    async fn came(&self, issues: &BTreeSet<IssueRef>) {
+        let coming = || {
             let state = self.state.lock().unwrap();
-            let named = state
-                .entries
-                .iter()
-                .filter(|(_, e)| e.known.contains(&issue));
-            named.map(|(target, _)| target.clone()).collect()
+            state.coming.iter().any(|issue| issues.contains(issue))
         };
-        for target in targets {
-            keep(hub, &target, &sighting, pull).await?;
+        while coming() {
+            self.wake.notified().await;
         }
-        Ok(())
+    }
+
+    /// Once nothing runs and nothing is due but a later retry.
+    #[cfg(test)]
+    pub async fn idle(&self, hub: &dyn Hub) {
+        let mut moved = self.moved.subscribe();
+        let idle = |()| {
+            let now = hub.clock().now();
+            let state = self.state.lock().unwrap();
+            state.entries.values().all(|e| {
+                let later = e.asks.is_empty() && e.after.is_some_and(|at| at > now);
+                !e.running && e.held == 0 && (!e.due() || later)
+            })
+        };
+        moved.wait_for(|()| idle(())).await.unwrap();
+    }
+
+    /// Once so many requests wait for the next attempts.
+    #[cfg(test)]
+    pub async fn asked(&self, count: usize) {
+        let mut moved = self.moved.subscribe();
+        let asks = |()| {
+            let state = self.state.lock().unwrap();
+            state.entries.values().map(|e| e.asks.len()).sum::<usize>()
+        };
+        moved.wait_for(|()| asks(()) >= count).await.unwrap();
     }
 
     /// An explicit `read` of the pull request, under the override's id.
@@ -282,7 +439,7 @@ impl Risk {
 
     fn ask(&self, target: &Target, ask: Ask) {
         self.state.lock().unwrap().entry(target).asks.push_back(ask);
-        self.wake.notify_one();
+        self.wake();
     }
 
     // A request does not wait for a retry, nor behind work nobody waits for.
@@ -292,6 +449,7 @@ impl Risk {
             state
                 .entries
                 .iter()
+                .filter(|(_, e)| e.held == 0)
                 .filter(|(_, e)| match asked {
                     true => !e.asks.is_empty(),
                     false => e.due() && e.after.is_none_or(|at| at <= now),
@@ -312,7 +470,7 @@ impl Risk {
         }
     }
 
-    fn take(&self, target: &Target) -> (BTreeSet<Cause>, Vec<Ask>, Option<u64>) {
+    fn take(&self, target: &Target) -> Taken {
         let mut state = self.state.lock().unwrap();
         let task = state.bound.get(target).copied();
         let entry = state.entry(target);
@@ -326,22 +484,29 @@ impl Risk {
         if !asks.is_empty() {
             causes.insert(Cause::Asked);
         }
-        (causes, asks, task)
+        Taken { causes, asks, task }
     }
 
-    fn settle(
-        &self,
-        target: &Target,
-        causes: BTreeSet<Cause>,
-        asks: Vec<Ask>,
-        outcome: Outcome,
-        now: Time,
-    ) {
+    /// Whether an attempt with this task may commit.
+    fn stands(&self, target: &Target, task: Option<u64>) -> bool {
+        let state = self.state.lock().unwrap();
+        state.bound.get(target).copied() == task
+            && state.entries.get(target).is_none_or(|e| e.held == 0)
+    }
+
+    fn settle(&self, target: &Target, taken: Taken, mut outcome: Outcome, now: Time) {
+        let Taken {
+            mut causes,
+            asks,
+            task,
+        } = taken;
         let retry = self.figures.now().0.retry_s;
         let mut state = self.state.lock().unwrap();
-        // It can be another one than this attempt read.
-        let task = state.bound.get(target).copied();
-        let task = task.and_then(|issue| Some(IssueRef::new(self.full.get(&target.0)?, issue)));
+        // Bound to another task while the commit was on its way.
+        if state.bound.get(target).copied() != task {
+            causes.insert(Cause::Bound);
+            outcome = Outcome::Again;
+        }
         let entry = state.entry(target);
         entry.running = false;
         entry.trouble = None;
@@ -382,8 +547,10 @@ impl Risk {
                     .for_each(|ask| ask.refuse("the pull request is not open"));
                 match waits_for {
                     Some(task) => subjects = Some(BTreeSet::from([task])),
-                    None if !entry.due() && entry.touched.is_empty() => {
+                    None if !entry.due() && entry.held == 0 && entry.touched.is_empty() => {
                         state.entries.remove(target);
+                        drop(state);
+                        self.wake();
                         return;
                     }
                     None => (),
@@ -413,11 +580,13 @@ impl Risk {
         };
         entry.subjects = subjects;
         if let Some(subjects) = &entry.subjects {
-            entry.known = subjects.iter().cloned().chain(task).collect();
+            entry.known.clone_from(subjects);
         }
         if old {
             entry.causes.insert(Cause::Event);
         }
+        drop(state);
+        self.wake();
     }
 
     pub fn check(&self) -> Check {
@@ -449,8 +618,12 @@ impl Risk {
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
     let unread = |_| invalid("could not read the risk documents");
-    for (target, issue) in ready::bindings(hub).await? {
-        ingress.risk.task(target, issue);
+    for (full, pr, issue) in ready::bindings(hub).await? {
+        // Another owner's repository can have the same bare name.
+        if let Some(repo) = ingress.repos.get(&full.to_ascii_lowercase()) {
+            let mut state = ingress.risk.state.lock().unwrap();
+            state.bound.insert((repo.repo.clone(), pr), issue);
+        }
     }
     for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
         let Some(doc) = hub.doc_get(&key).await.map_err(unread)? else {
@@ -488,7 +661,12 @@ pub(super) async fn work(ingress: Arc<Ingress>) {
     let clock = ingress.hub.clock();
     let risk = &ingress.risk;
     loop {
-        match risk.next(clock.now()) {
+        let next = risk.next(clock.now());
+        #[cfg(test)]
+        if matches!(next, Next::Wait(_)) {
+            risk.waits.send_replace(());
+        }
+        match next {
             Next::Run(target) => run(&ingress, &target).await,
             Next::Wait(None) => risk.wake.notified().await,
             Next::Wait(Some(at)) => tokio::select! {
@@ -500,10 +678,10 @@ pub(super) async fn work(ingress: Arc<Ingress>) {
 }
 
 async fn run(ingress: &Ingress, target: &Target) {
-    let (causes, asks, task) = ingress.risk.take(target);
-    let outcome = attempt(ingress, target, &causes, &asks, task).await;
+    let taken = ingress.risk.take(target);
+    let outcome = attempt(ingress, target, &taken).await;
     let now = ingress.hub.clock().now();
-    ingress.risk.settle(target, causes, asks, outcome, now);
+    ingress.risk.settle(target, taken, outcome, now);
 }
 
 struct Begun {
@@ -577,21 +755,15 @@ async fn begin(
     }
 }
 
-async fn attempt(
-    ingress: &Ingress,
-    target: &Target,
-    causes: &BTreeSet<Cause>,
-    asks: &[Ask],
-    task: Option<u64>,
-) -> Outcome {
+async fn attempt(ingress: &Ingress, target: &Target, taken: &Taken) -> Outcome {
     let hub = ingress.hub.as_ref();
     let Some(repo) = ingress.repos.values().find(|r| r.repo == target.0) else {
         return Outcome::Gone { waits_for: None };
     };
-    let Ok(mut begun) = begin(hub, target, causes, asks).await else {
+    let Ok(mut begun) = begin(hub, target, &taken.causes, &taken.asks).await else {
         return Outcome::Failed(HUB);
     };
-    let outcome = result(ingress, repo, target, task, &mut begun).await;
+    let outcome = result(ingress, repo, target, taken.task, &mut begun).await;
     if matches!(
         outcome,
         Outcome::Read { .. } | Outcome::Gone { waits_for: None }
@@ -600,7 +772,10 @@ async fn attempt(
     }
     // No result says what this attempt saw, so the document itself does.
     let sighting = begun.memory.unread();
-    while let Err(e) = keep(hub, target, &sighting, false).await {
+    if sighting.is_empty() {
+        return outcome;
+    }
+    while let Err(e) = keep(hub, target, &sighting, None).await {
         if !transient_lookup(&e) {
             return Outcome::Failed(HUB);
         }
@@ -623,7 +798,7 @@ async fn result(
         Seen::Read(evidence) => evidence,
         Seen::Moved => return Outcome::Again,
         Seen::Unreadable(why) => return Outcome::Failed(why),
-        Seen::Gone => return gone(hub, repo, task, begun).await,
+        Seen::Closed => return gone(hub, repo, task, begun).await,
     };
     let mut read = evidence.value.clone();
     read["refresh"] = begun.refresh.clone();
@@ -637,6 +812,10 @@ async fn result(
     if value.to_string().len() > LIMIT {
         return Outcome::TooLarge(evidence);
     }
+    // An event that is about to be published, or a new task.
+    if !ingress.risk.stands(target, task) {
+        return Outcome::Again;
+    }
     match commit(hub, &begun.name, value, begun.revision).await {
         Ok(Some(revision)) => Outcome::Read {
             evidence,
@@ -648,28 +827,27 @@ async fn result(
     }
 }
 
-// Write what was seen into the document, which is then not current. Only an
-// event of the pull request itself makes one where there is none.
+// Write what was seen into the document, which is then not current. With a cause
+// this is a new `refreshing`, also where the document is one already, so that an
+// attempt that runs cannot commit.
 async fn keep(
     hub: &dyn Hub,
     target: &Target,
     sighting: &Sighting,
-    create: bool,
+    cause: Option<Cause>,
 ) -> Result<(), HubError> {
-    if sighting.is_empty() {
-        return Ok(());
-    }
     let name = name(target)?;
     loop {
         let doc = hub.doc_get(&name).await?;
-        let mut value = match &doc {
-            Some(doc) => doc.value.clone(),
-            None if create => json!({"repo":target.0,"pr":target.1}),
-            None => return Ok(()),
+        let mut value = match (&doc, cause) {
+            (Some(doc), _) => doc.value.clone(),
+            (None, Some(_)) => json!({"repo":target.0,"pr":target.1}),
+            (None, None) => return Ok(()),
         };
-        if value["state"] != "refreshing" {
+        if cause.is_some() || value["state"] != "refreshing" {
+            let causes = BTreeSet::from([cause.unwrap_or(Cause::Event)]);
+            value["refreshing"] = refresh(hub, &causes).await?;
             value["state"] = json!("refreshing");
-            value["refreshing"] = refresh(hub, &BTreeSet::from([Cause::Event])).await?;
         }
         sighting.write(&mut value);
         let written = match doc {

@@ -1,4 +1,4 @@
-mod fault;
+pub(in super::super) mod fault;
 use super::*;
 use futures::{FutureExt, StreamExt};
 use hgl_ai_kit::{Answer, Running};

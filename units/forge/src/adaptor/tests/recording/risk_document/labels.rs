@@ -305,8 +305,9 @@ async fn a_label_that_went_without_a_record_stays_unknown_until_there_is_one() {
             // The reason is the adaptor's own text and never the forge's.
             let reason = row["transitions"]["reason"].as_str().unwrap();
             assert!(!reason.contains("risk-high"));
-            let row = json!({"full_repo":HERE,"number":41,"label":"risk-high"});
-            assert_eq!(doc["seen"], json!({"labels":[row],"whole":true}));
+            // A later record than the last one there accounts for it.
+            assert_eq!(seen(&doc), [(41, "risk-high".to_owned(), Some(242))]);
+            assert_eq!(doc["seen"]["whole"], true);
             rig = rig.restarted().await;
         }
         rig.world(|w| {

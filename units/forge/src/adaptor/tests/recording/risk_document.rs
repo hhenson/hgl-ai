@@ -1,5 +1,6 @@
 //! The retained risk document against a scripted forge that can change at any
 //! of its reads.
+use super::binding::skip::fault::FailReads;
 use super::*;
 use crate::http::Reply;
 use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
@@ -10,6 +11,7 @@ use tokio::task::JoinHandle;
 mod labels;
 mod memory;
 mod refresh;
+mod review;
 mod size;
 
 const API: &str = "https://forge.example/api/v1";
@@ -37,7 +39,13 @@ struct World {
     /// Before the n-th read of a path that ends so, this happens.
     changes: Vec<(&'static str, usize, Change)>,
     down: Vec<&'static str>,
+    /// A path that ends so is not found.
+    missing: Vec<&'static str>,
+    /// Each review of the pull request with its inline comments.
+    reviews: Vec<Vec<Value>>,
     calls: Vec<String>,
+    /// The last path that was read.
+    reads: tokio::sync::watch::Sender<String>,
 }
 
 type Shared = Arc<StdMutex<World>>;
@@ -103,7 +111,10 @@ impl World {
             ],
             changes: vec![],
             down: vec![],
+            missing: vec![],
+            reviews: vec![],
             calls: vec![],
+            reads: Default::default(),
         }
     }
 
@@ -145,6 +156,7 @@ impl World {
 
     fn reply(&mut self, path: &str) -> Reply {
         self.calls.push(path.to_owned());
+        self.reads.send_replace(path.to_owned());
         let mut due = vec![];
         let mut i = 0;
         while i < self.changes.len() {
@@ -163,6 +175,9 @@ impl World {
         if self.down.iter().any(|d| path.ends_with(d)) {
             return Reply::new(503, "");
         }
+        if self.missing.iter().any(|m| path.ends_with(m)) {
+            return Reply::new(404, "");
+        }
         let list = |rows: &[Value]| {
             Reply::new(200, json!(rows).to_string())
                 .with_header("x-total-count", rows.len().to_string())
@@ -176,7 +191,13 @@ impl World {
         let rest = parts.next().unwrap();
         match rest {
             "pulls/40" => return Reply::new(200, self.pull.to_string()),
-            "pulls/40/reviews?limit=50" => return list(&[]),
+            "pulls/40/reviews?limit=50" => {
+                let reviews = self.reviews.iter().enumerate();
+                let row = |(i, rows): (usize, &Vec<Value>)| json!({"id":i + 1,"comments_count":rows.len()});
+                return list(&reviews.map(row).collect::<Vec<_>>());
+            }
+            "pulls/40/reviews/1/comments" => return list(&self.reviews[0]),
+            "issues/comments/9" => return Reply::new(200, self.comments[0].to_string()),
             "issues/40/comments?limit=50" => return list(&self.comments),
             "activities/feeds?page=1&limit=50" => {
                 // Only as many updates as the pull request had pushes.
@@ -240,13 +261,17 @@ impl Drop for Rig {
 }
 
 fn service(bus: &MemoryHub, world: &Shared) -> Arc<Ingress> {
+    service_on(Arc::new(bus.connect(ROLE)), world)
+}
+
+fn service_on(hub: Arc<dyn Hub>, world: &Shared) -> Arc<Ingress> {
     let shared = world.clone();
     let script = Scripted::handler(API, move |req| {
         assert!(req.authorization.is_some());
         let path = req.url.strip_prefix(API).unwrap().trim_start_matches('/');
         Ok(shared.lock().unwrap().reply(path))
     });
-    fixture(Arc::new(bus.connect(ROLE)), provider(Arc::new(script)))
+    fixture(hub, provider(Arc::new(script)))
 }
 
 async fn bind(bus: &MemoryHub, pr: u64, issue: u64) {
@@ -269,26 +294,36 @@ impl Rig {
     }
 
     async fn unbound(world: World) -> Self {
+        let rig = Self::quiet(world);
+        rig.hook("pull_request", "opened", 40).await;
+        rig
+    }
+
+    /// Nothing is published yet.
+    fn quiet(world: World) -> Self {
         let (bus, clock) = MemoryHub::scripted();
         let world = Arc::new(StdMutex::new(world));
         let ingress = service(&bus, &world);
         // Idle until the first start.
         let work = tokio::spawn(async {});
-        let rig = Self {
+        Self {
             bus,
             clock,
             world,
             ingress,
             work,
-        };
-        rig.hook("pull_request", "opened", 40).await;
-        rig
+        }
     }
 
     /// Stop where it stands, and start on the same hub and forge.
-    async fn restarted(mut self) -> Self {
+    async fn restarted(self) -> Self {
+        let hub = Arc::new(self.bus.connect(ROLE));
+        self.restarted_on(hub).await
+    }
+
+    async fn restarted_on(mut self, hub: Arc<dyn Hub>) -> Self {
         self.work.abort();
-        self.ingress = service(&self.bus, &self.world);
+        self.ingress = service_on(hub, &self.world);
         risk::load(&self.ingress).await.unwrap();
         self.ingress.reconcile().await.unwrap();
         risk::start(&self.ingress).await.unwrap();
@@ -308,6 +343,24 @@ impl Rig {
             json!({"action":action,"pull_request":pull,"sender":{"id":7}})
         };
         delivery(&self.ingress, signed(event, item)).await.unwrap();
+    }
+
+    /// An attempt that has read the forge and is about to commit. No event
+    /// began it.
+    async fn paused(&self) -> hgl_ai_kit::hub::memory::Gate {
+        self.idle().await;
+        let begin = self.bus.gate(&format!("put:{DOC}"));
+        self.ingress.risk.read_asked("alpha", 40, "paused");
+        begin.reached().await;
+        let commit = self.bus.gate(&format!("put:{DOC}"));
+        begin.open();
+        commit.reached().await;
+        commit
+    }
+
+    /// Every attempt that is due has ended.
+    async fn idle(&self) {
+        self.ingress.risk.idle(self.ingress.hub.as_ref()).await;
     }
 
     async fn doc(&self) -> Option<Doc> {
@@ -349,7 +402,7 @@ impl Rig {
             head: Some(head.into()),
             ..Default::default()
         };
-        let (env, body) = Draft::new(risk::REQUEST, json!({"what":{"risk":true},"visit":visit}))
+        let (env, body) = Draft::new(risk::REQUEST, json!({"visit":visit}))
             .about(about)
             .id(id)
             .stamp("lander", &self.clock);

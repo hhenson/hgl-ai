@@ -364,9 +364,9 @@ fn binding_key(repo: &str, issue: u64) -> String {
     format!("{BINDINGS}{}", digest(&(repo, issue)))
 }
 
-/// Every verified binding: the bare repository, the pull request and its
+/// Every verified binding: the repository's full name, the pull request and its
 /// issue. Also one whose assignment has left the settings.
-pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<((String, u64), u64)>> {
+pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u64)>> {
     let unread = || invalid("could not read the task bindings");
     let mut bound = Vec::new();
     for key in hub.doc_keys(BINDINGS).await.map_err(|_| unread())? {
@@ -375,8 +375,7 @@ pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<((String, u64),
         };
         let intent: Intent = serde_json::from_value(doc.value).map_err(|_| unread())?;
         if let Some(pr) = intent.pr {
-            let (_, repo) = intent.repository.rsplit_once('/').ok_or_else(unread)?;
-            bound.push(((repo.to_owned(), pr), intent.issue));
+            bound.push((intent.repository, pr, intent.issue));
         }
     }
     Ok(bound)
@@ -656,14 +655,21 @@ async fn apply(
     let (moved, progress) = record::observe_cursor(hub, repo, number, observation)
         .await
         .map_err(|_| retry())?;
+    // No attempt with another task ends well from here. A binding that is saved
+    // already can be one whose answer was lost.
+    let binding = ingress
+        .risk
+        .bind(hub, name, number, issue)
+        .await
+        .map_err(|_| retry())?;
     if intent.pr.is_none() {
         intent.pr = Some(number);
         intent.tips.clear();
         hub.doc_update(&key, json!(intent), revision)
             .await
             .map_err(|_| retry())?;
-        ingress.risk.bound(name, number, issue);
     }
+    drop(binding);
     let (position, updates) = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
         .map_err(|_| retry())?;

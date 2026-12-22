@@ -40,15 +40,19 @@ async fn a_label_that_only_a_partial_read_saw_outlives_later_reads_and_restarts(
     set(&rig, &[]);
     rig.world(|w| w.down.clear());
     for _ in 0..3 {
+        // The next whole history gives the order.
         let doc = again(&rig).await;
-        assert_eq!((history(&doc), seen(&doc)), (json!("unknown"), high(None)));
+        assert_eq!(
+            (history(&doc), seen(&doc)),
+            (json!("unknown"), high(Some(242)))
+        );
         assert_eq!(doc["read"]["complete"], false);
         assert_eq!(doc["kept"], whole);
         rig = rig.restarted().await;
         let begun = rig.doc().await.unwrap().value;
         assert_eq!(
             (&begun["state"], seen(&begun)),
-            (&json!("refreshing"), high(None))
+            (&json!("refreshing"), high(Some(242)))
         );
     }
 }
@@ -112,9 +116,11 @@ async fn a_history_that_lost_a_record_does_not_account_for_the_label() {
             w.item(41).timeline.push(row);
         });
         let doc = again(&rig).await;
+        // Later than all that was read with the label, or the removal itself.
+        let from = if present { 336 } else { 335 };
         assert_eq!(
             (history(&doc), seen(&doc)),
-            (json!("unknown"), high(Some(335)))
+            (json!("unknown"), high(Some(from)))
         );
     }
 }
@@ -146,10 +152,32 @@ async fn the_document_says_what_an_event_shows_before_the_event_is_published() {
         wrote.open();
     });
     assert!(events() > before);
-    // Any record of the label accounts for a late hook.
-    let doc = rig.current().await;
-    assert_eq!(doc["read"]["complete"], true);
-    assert!(doc.get("seen").is_none());
+    // The hook does not say whether the removal came before it, so only a later
+    // record accounts for it, also after a restart.
+    let mut rig = rig;
+    for _ in 0..2 {
+        let doc = rig.current().await;
+        assert_eq!(
+            (history(&doc), seen(&doc)),
+            (json!("unknown"), high(Some(341)))
+        );
+        assert_eq!(doc["read"]["complete"], false);
+        rig = rig.restarted().await;
+    }
+    // It is added again, and the owner removes it.
+    set(&rig, &["Risk-High"]);
+    rig.world(|w| {
+        let row = event(350, true, "Risk-High", DATE, dev());
+        w.item(41).timeline.push(row);
+    });
+    assert!(again(&rig).await.get("seen").is_none());
+    set(&rig, &[]);
+    rig.world(|w| {
+        let row = event(351, false, "Risk-High", DATE, owner());
+        w.item(41).timeline.push(row);
+    });
+    let doc = again(&rig).await;
+    assert_eq!((history(&doc), seen(&doc)), (json!("known"), vec![]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -171,7 +199,7 @@ async fn a_label_of_the_pull_request_itself_is_remembered_from_its_first_event()
     });
     let rig = rig.restarted().await;
     let doc = rig.current().await;
-    assert_eq!(seen(&doc), row);
+    assert_eq!(seen(&doc), [(40, "risk-high".to_owned(), Some(82))]);
     assert_eq!(doc["read"]["complete"], false);
 }
 
@@ -203,7 +231,9 @@ async fn an_attempt_without_a_result_leaves_what_it_saw() {
         let msg = rig.request("ask-1", HEAD, json!({"by":"opened"}));
         let reply = rig.ask(&msg).await;
         let doc = rig.doc().await.unwrap().value;
-        assert_eq!(seen(&doc), high(None), "{what}");
+        // It was there after the history was read, too. The next one orders it.
+        let from = (what == "moved").then_some(242);
+        assert_eq!(seen(&doc), high(from), "{what}");
         if what == "moved" {
             assert_eq!(reply.state, ReplyState::Done);
             assert_eq!(history(&doc), "unknown");
@@ -227,10 +257,13 @@ async fn a_row_stays_while_its_subject_is_not_in_the_set_and_follows_a_move() {
         rig.hook("pull_request", "edited", 40).await;
         let doc = rig.current().await;
         assert_eq!(doc["read"]["complete"], true);
-        assert_eq!(seen(&doc), high(None));
+        assert_eq!(seen(&doc), high(Some(242)));
     }
     let doc = again(&rig).await;
-    assert_eq!((history(&doc), seen(&doc)), (json!("unknown"), high(None)));
+    assert_eq!(
+        (history(&doc), seen(&doc)),
+        (json!("unknown"), high(Some(242)))
+    );
     // Twice, to a repository and on to another.
     for (to, number) in [("owner/tools", 5), ("owner/more", 6)] {
         rig.world(|w| {
@@ -240,11 +273,12 @@ async fn a_row_stays_while_its_subject_is_not_in_the_set_and_follows_a_move() {
             w.item(41).moved = Some((to.into(), number));
         });
         let doc = again(&rig).await;
-        let row = &doc["seen"]["labels"];
-        assert_eq!(
-            *row,
-            json!([{"full_repo":to,"number":number,"label":"Risk-High"}])
-        );
+        // The old place answers as itself still, so what was seen there stays.
+        let rows = doc["seen"]["labels"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["full_repo"] == to).unwrap();
+        assert_eq!(row["from"], 242);
+        let names = row["names"].as_array().unwrap();
+        assert!(names.contains(&json!({"full_repo":HERE,"number":41})));
         let there = subject(&doc["read"], to, number);
         assert_eq!(there["transitions"]["state"], "unknown");
     }
@@ -257,28 +291,23 @@ async fn a_binding_during_an_attempt_is_remembered_too() {
     rig.world(|w| {
         w.items.insert((HERE.into(), 70), Item::default());
     });
-    let commit = {
-        let begin = rig.bus.gate(&format!("put:{DOC}"));
-        rig.world(|w| w.edit("closes #12", "2026-12-18T17:00:01Z"));
-        rig.hook("pull_request", "edited", 40).await;
-        begin.reached().await;
-        let commit = rig.bus.gate(&format!("put:{DOC}"));
-        begin.open();
-        commit.reached().await;
-        commit
-    };
-    rig.ingress.risk.bound("alpha", 40, 70);
+    let commit = rig.paused().await;
+    let hub = rig.bus.connect(ROLE);
+    let risk = &rig.ingress.risk;
+    let bound = risk.bind(&hub, "alpha", 40, 70).await.unwrap();
     let next = rig.bus.gate(&format!("put:{DOC}"));
+    drop(bound);
     commit.open();
     next.reached().await;
     let names = [json!("risk-high")];
-    let hub = rig.bus.connect(ROLE);
-    let shown = rig.ingress.risk.remember(&hub, "alpha", 70, false, &names);
-    shown.await.unwrap();
+    let shown = risk::Subject::Issue(70);
     next.open();
-    let row = vec![(70, "risk-high".to_owned(), None)];
+    drop(risk.before(&hub, "alpha", shown, &names).await.unwrap());
     let doc = rig.when(|v| v["state"] == "read" && v["read"]["task"]["to"]["number"] == 70);
-    assert_eq!(seen(&doc.await.value), row);
+    assert_eq!(
+        seen(&doc.await.value),
+        [(70, "risk-high".to_owned(), Some(1))]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -299,5 +328,8 @@ async fn the_scan_at_the_start_remembers_what_it_publishes() {
     set(&rig, &[]);
     let rig = rig.restarted().await;
     let doc = rig.current().await;
-    assert_eq!((history(&doc), seen(&doc)), (json!("unknown"), high(None)));
+    assert_eq!(
+        (history(&doc), seen(&doc)),
+        (json!("unknown"), high(Some(242)))
+    );
 }

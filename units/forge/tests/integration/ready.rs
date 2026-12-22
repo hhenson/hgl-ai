@@ -142,17 +142,14 @@ pub(super) async fn approval(client: &reqwest::Client, url: &str, events: &mut D
 // The retained document on the live hub, as its readers and askers see it.
 pub(super) async fn risk(lander: &dyn Hub, first: bool) {
     let ask = async |id: &str| {
-        let request = Draft::new(
-            "req.forge.refresh",
-            json!({"what":{"risk":true},"visit":{"by":"opened"}}),
-        )
-        .about(About {
-            repo: Some("demo".into()),
-            pr: Some(41),
-            head: Some(HEAD.into()),
-            ..Default::default()
-        })
-        .id(id);
+        let request = Draft::new("req.forge.refresh-risk", json!({"visit":{"by":"opened"}}))
+            .about(About {
+                repo: Some("demo".into()),
+                pr: Some(41),
+                head: Some(HEAD.into()),
+                ..Default::default()
+            })
+            .id(id);
         let until = lander.clock().now() + chrono::Duration::minutes(1);
         let hgl_ai_kit::Answer::Reply(reply) = lander.request(request, until).await.unwrap() else {
             panic!("no reply to {id}");
@@ -172,8 +169,8 @@ pub(super) async fn risk(lander: &dyn Hub, first: bool) {
     assert_eq!(read["task"]["to"]["number"], 99);
     assert_eq!(read["refresh"]["asks"], json!([id]));
     assert!(read["refresh"]["through"].as_u64().unwrap() >= tail);
-    assert_eq!(reply["value"]["risk"]["revision"], doc.revision.0);
-    assert_eq!(reply["value"]["risk"]["refresh"], read["refresh"]["id"]);
+    assert_eq!(reply["value"]["revision"], doc.revision.0);
+    assert_eq!(reply["value"]["refresh"], read["refresh"]["id"]);
     let subjects = read["subjects"].as_array().unwrap();
     let task = subjects.iter().find(|s| s["number"] == 99).unwrap();
     assert_eq!(task["labels"]["names"], json!(["ready", "risk:sensitive"]));
@@ -184,7 +181,7 @@ pub(super) async fn risk(lander: &dyn Hub, first: bool) {
     if !first {
         // The first answer stands after the restart, and nothing is read.
         let before = ask("ask-land-1").await;
-        assert!(before["value"]["risk"]["revision"].as_u64() < Some(doc.revision.0));
+        assert!(before["value"]["revision"].as_u64() < Some(doc.revision.0));
         let after = lander.doc_get("doc.forge.risk.demo.41").await.unwrap();
         assert_eq!(after.unwrap().revision, doc.revision);
     }

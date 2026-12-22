@@ -73,6 +73,36 @@ fn contracts() -> tempfile::TempDir {
     dir
 }
 
+/// The pull requests that the examples of `req.forge.refresh-risk` ask for.
+fn demo() -> Scripted {
+    const API: &str = "https://forge.example/api/v1";
+    const ASKED: &str = "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60";
+    Scripted::handler(API, |req| {
+        let path = req.url.strip_prefix(API).unwrap();
+        let path = path.trim_start_matches("/repos/Owner/demo/");
+        let push = |id: u64| {
+            json!([{"type":"pull_push","id":id,"user":{"id":7},"created_at":DATE,
+                "body":json!({"is_force_push":false,"commit_ids":[ASKED]}).to_string()}])
+        };
+        let pull = |n: u64| {
+            json!({"number":n,"state":"open","title":"t","body":"","updated_at":DATE,"labels":[],
+                "head":{"ref":"work","sha":ASKED},
+                "base":{"ref":"main","sha":HEAD,"repo":{"full_name":"Owner/demo"}}})
+        };
+        let value = match path {
+            "pulls/40" => pull(40),
+            "pulls/41" => pull(41),
+            "/users/Owner" => json!({"id":8,"login":"Owner"}),
+            _ if path.starts_with("issues/40/timeline") => push(81),
+            _ if path.starts_with("issues/41/timeline") => push(87),
+            _ => json!([]),
+        };
+        let count = value.as_array().map_or(0, Vec::len);
+        let reply = crate::http::Reply::new(200, value.to_string());
+        Ok(reply.with_header("x-total-count", count.to_string()))
+    })
+}
+
 #[tokio::test(start_paused = true)]
 async fn contracts_for_signed_facts_and_read() {
     let dir = contracts();
@@ -84,7 +114,13 @@ async fn contracts_for_signed_facts_and_read() {
                 .ok("repos/Owner/hgl-ai/issues/2410", &issue(2410).to_string()),
         ));
         repo.repo = "hgl-ai".into();
-        let ingress = fixture(hub.clone(), repo);
+        let mut ingress = fixture(hub.clone(), repo);
+        let mut demo = provider(Arc::new(demo()));
+        demo.repo = "demo".into();
+        let service = Arc::get_mut(&mut ingress).unwrap();
+        service.repos.insert("owner/demo".into(), demo);
+        service.risk = risk::Risk::new(&service.repos, Figures::default(), None);
+        tokio::spawn(risk::work(ingress.clone()));
         Service::new(ROLE, "test", hub.clone())
             .boot(hub.clock().now(), None)
             .consume(&[ready::SUBJECT])

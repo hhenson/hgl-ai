@@ -66,8 +66,8 @@ pub(super) struct Evidence {
 
 pub(super) enum Seen {
     Read(Box<Evidence>),
-    /// Closed, merged or not there.
-    Gone,
+    /// The forge says that it is closed or merged.
+    Closed,
     /// It moved while it was read, so nothing of this read counts.
     Moved,
     Unreadable(&'static str),
@@ -77,28 +77,45 @@ pub(super) enum Seen {
 #[derive(PartialEq)]
 struct Stand {
     head: String,
-    base: [Value; 2],
+    /// The branch and its commit. The repository is the configured one.
+    base: [String; 2],
+    labels: BTreeSet<String>,
     revision: fact::Revision,
     push: Option<(u64, Option<String>)>,
 }
 
 const PULL: &str = "the pull request could not be read";
 
+/// The greatest id of any record of a timeline. A later record has a greater one.
+fn last_of(rows: &[Value]) -> Option<u64> {
+    rows.iter()
+        .try_fold(0, |last, row| Some(row["id"].as_u64()?.max(last)))
+}
+
+/// The names of the labels that an issue or pull request row has.
+fn shown(row: &Value) -> impl Iterator<Item = &str> {
+    let labels = row["labels"].as_array().into_iter().flatten();
+    labels.filter_map(|l| label(&l["name"]).ok())
+}
+
+// None: it is closed. Not found is no answer to that.
 async fn stand(
     repo: &ForgejoForge,
     number: u64,
+    mut see: impl FnMut(&Value),
 ) -> std::result::Result<Option<(Stand, Value)>, &'static str> {
     let api = repo.repo_api(&repo.repo).map_err(|_| PULL)?;
-    let Some(pull) = repo
-        .get_opt("pull request", &format!("{api}/pulls/{number}"), MAX_JSON)
+    let pull = repo
+        .get("pull request", &format!("{api}/pulls/{number}"), MAX_JSON)
         .await
-        .map_err(|_| PULL)?
-    else {
-        return Ok(None);
-    };
-    if pull["number"] != number {
-        return Err(PULL);
+        .map_err(|_| PULL)?;
+    let full = pull["base"]["repo"]["full_name"].as_str();
+    if pull["number"] != number
+        || !full.is_some_and(|f| f.eq_ignore_ascii_case(&repo.full(&repo.repo)))
+    {
+        return Err("the forge answered with another pull request");
     }
+    see(&pull);
     match pull["state"].as_str() {
         Some("open") => (),
         Some("closed") => return Ok(None),
@@ -109,9 +126,10 @@ async fn stand(
     let stand = Stand {
         head: sha_at(&pull, "/head/sha").ok_or(PULL)?.to_owned(),
         base: [
-            pull["base"]["ref"].clone(),
-            pull["base"]["repo"]["full_name"].clone(),
+            pull["base"]["ref"].as_str().ok_or(PULL)?.to_owned(),
+            sha_at(&pull, "/base/sha").ok_or(PULL)?.to_owned(),
         ],
+        labels: shown(&pull).map(str::to_owned).collect(),
         revision: normalize::pull_revision(&pull).map_err(|_| PULL)?,
         push,
     };
@@ -128,21 +146,29 @@ pub(super) async fn read(
 ) -> Seen {
     let number = target.1;
     let hub = ingress.hub.as_ref();
-    let (first, pull) = match stand(repo, number).await {
+    let full = repo.full(&repo.repo).to_ascii_lowercase();
+    let own = IssueRef::new(&full, number);
+    let mut labels = Vec::new();
+    let first = stand(repo, number, |row| {
+        labels.extend(shown(row).map(str::to_owned))
+    })
+    .await;
+    labels.iter().for_each(|label| memory.see(&own, label));
+    let (first, pull) = match first {
         Ok(Some(found)) => found,
-        Ok(None) => return Seen::Gone,
+        Ok(None) => return Seen::Closed,
         Err(why) => return Seen::Unreadable(why),
     };
     let Ok(visit) = visit(hub, repo, number, &pull, &first).await else {
         return Seen::Unreadable(super::HUB);
     };
-    let full = repo.full(&repo.repo).to_ascii_lowercase();
     let mut complete = visit != Visit::Unknown;
-    let mut subjects = BTreeSet::from([IssueRef::new(&full, number)]);
+    let mut subjects = BTreeSet::from([own.clone()]);
+    let mut seen = Vec::new();
     let mut watched = BTreeSet::new();
     let mut led = Vec::new();
     let mut resolve = async |named: IssueRef, may_be_pull: bool| {
-        let (value, to) = resolve(repo, &named).await;
+        let (value, to, labels) = resolve(repo, &named).await;
         complete &= match value["is"].as_str() {
             Some("issue") => true,
             Some("pull-request") => may_be_pull,
@@ -152,6 +178,7 @@ pub(super) async fn read(
         if let Some(to) = to {
             watched.insert(to.clone());
             subjects.insert(to.clone());
+            seen.extend(labels.into_iter().map(|label| (to.clone(), label)));
             led.push((named, to));
         }
         value
@@ -175,7 +202,19 @@ pub(super) async fn read(
     complete &= known;
     // From here an event that shows a label on one of them is remembered.
     ingress.risk.watch(target, &watched);
+    ingress.risk.came(&watched).await;
+    // What was seen on an issue follows it, also while it is not in the set.
+    for who in memory.outside(&subjects) {
+        if let (_, Some(to), _) = self::resolve(repo, &who).await
+            && to != who
+        {
+            led.push((who, to));
+        }
+    }
     memory.moved(&led);
+    for (who, label) in seen {
+        memory.see(&who, &label);
+    }
     let owner = Owner::read(repo).await;
     let mut rows = Vec::new();
     for who in &subjects {
@@ -183,11 +222,18 @@ pub(super) async fn read(
         complete &= whole;
         rows.push(value);
     }
-    match stand(repo, number).await {
-        Ok(Some((last, _))) if last == first => (),
-        Ok(Some(_)) => return Seen::Moved,
-        Ok(None) => return Seen::Gone,
-        Err(why) => return Seen::Unreadable(why),
+    let mut labels = Vec::new();
+    let last = stand(repo, number, |row| {
+        labels.extend(shown(row).map(str::to_owned))
+    })
+    .await;
+    if !matches!(&last, Ok(Some((last, _))) if *last == first) {
+        labels.iter().for_each(|label| memory.see(&own, label));
+        return match last {
+            Ok(Some(_)) => Seen::Moved,
+            Ok(None) => Seen::Closed,
+            Err(why) => Seen::Unreadable(why),
+        };
     }
     Seen::Read(Box::new(Evidence {
         value: json!({"complete":complete,"full_repo":full,"head":first.head,
@@ -266,8 +312,9 @@ fn full_name(value: &Value) -> Result<&str> {
         .ok_or_else(|| resp("issue", "invalid repository full_name"))
 }
 
-// v2's tier_issue, and the identity that the forge answers with.
-async fn resolve(repo: &ForgejoForge, named: &IssueRef) -> (Value, Option<IssueRef>) {
+// v2's tier_issue, and the identity that the forge answers with, with the
+// labels that this read shows.
+async fn resolve(repo: &ForgejoForge, named: &IssueRef) -> (Value, Option<IssueRef>, Vec<String>) {
     let answer = async {
         let Some(row) = repo.get_opt("issue", &named.api()?, MAX_JSON).await? else {
             return Ok(None);
@@ -278,19 +325,23 @@ async fn resolve(repo: &ForgejoForge, named: &IssueRef) -> (Value, Option<IssueR
             .ok_or_else(|| resp("issue", "no number"))?;
         let to = IssueRef::new(full_name(&row["repository"]["full_name"])?, number);
         let pull = !matches!(row.get("pull_request"), None | Some(Value::Null));
-        Ok::<_, Error>(Some((to, pull)))
+        let labels = shown(&row).map(str::to_owned).collect();
+        Ok::<_, Error>(Some((to, pull, labels)))
     };
     let reason = match answer.await {
-        Ok(Some((to, true))) => {
-            return (json!({"named":named,"is":"pull-request","to":to}), None);
+        Ok(Some((to, true, _))) => {
+            let value = json!({"named":named,"is":"pull-request","to":to});
+            return (value, None, vec![]);
         }
-        Ok(Some((to, false))) => {
-            return (json!({"named":named,"is":"issue","to":&to}), Some(to));
+        Ok(Some((to, false, labels))) => {
+            let value = json!({"named":named,"is":"issue","to":&to});
+            return (value, Some(to), labels);
         }
         Ok(None) => "the forge has no such issue",
         Err(_) => "the issue could not be read",
     };
-    (json!({"named":named,"is":"unknown","reason":reason}), None)
+    let value = json!({"named":named,"is":"unknown","reason":reason});
+    (value, None, vec![])
 }
 
 // The one account that may clear a risk, for every subject.
@@ -342,65 +393,80 @@ fn label(value: &Value) -> Result<&str> {
 struct Transition {
     order: (chrono::DateTime<chrono::FixedOffset>, u64),
     added: bool,
+    /// Removed by the owner.
+    clears: bool,
     row: Value,
 }
 
 // v2's label_history for every label at once, with the latest of each as in
-// its risk_high_with_forge. Pages can come in any order.
+// its risk_high_with_forge. Pages can come in any order. Where a record is not
+// readable, what the others say still comes with the reason.
 fn latest(
     rows: &[Value],
     owner: &Owner<'_>,
-) -> std::result::Result<BTreeMap<String, Transition>, &'static str> {
-    const MALFORMED: &str = "a record of the label history is malformed";
+) -> (BTreeMap<String, Transition>, Option<&'static str>) {
     let mut latest = BTreeMap::<String, Transition>::new();
+    let mut wrong = None;
     for row in rows {
-        let Some(kind) = row["type"].as_str() else {
-            return Err(MALFORMED);
-        };
-        if kind != "label" {
-            continue;
-        }
-        let name = label(&row["label"]["name"]).map_err(|_| MALFORMED)?;
-        let added = match row["body"].as_str() {
-            Some("1") => true,
-            Some("") => false,
-            _ => return Err(MALFORMED),
-        };
-        let id = row["id"].as_u64().filter(|n| *n > 0).ok_or(MALFORMED)?;
-        let date = sync::date(&row["created_at"]).ok_or(MALFORMED)?;
-        let at = row["created_at"].as_str().and_then(fact::timestamp);
-        let user = &row["user"];
-        // Forgejo names nobody by a missing user or by one below 1.
-        let actor = if user.is_null() || user["id"].as_i64().is_some_and(|id| id < 1) {
-            Value::Null
-        } else {
-            let account = user["id"].as_u64().ok_or(MALFORMED)?;
-            let login = user["login"]
-                .as_str()
-                .filter(|s| record::is_login(s))
-                .ok_or(MALFORMED)?;
-            let verified = if login.eq_ignore_ascii_case(owner.login) {
-                owner
-                    .id
-                    .ok_or("the owner's account could not be verified")?
-                    == account
-            } else {
-                false
-            };
-            json!({"id":account,"login":login,"owner":verified})
-        };
-        let next = Transition {
-            order: (date, id),
-            added,
-            row: json!({"label":name,"action":if added {"added"} else {"removed"},
-                "id":id,"at":at,"actor":actor}),
-        };
-        let key = name.to_lowercase();
-        if latest.get(&key).is_none_or(|t| next.order > t.order) {
-            latest.insert(key, next);
+        match transition(row, owner) {
+            Ok(None) => (),
+            Ok(Some((name, next, doubt))) => {
+                wrong = wrong.or(doubt);
+                let key = name.to_ascii_lowercase();
+                if latest.get(&key).is_none_or(|t| next.order > t.order) {
+                    latest.insert(key, next);
+                }
+            }
+            Err(why) => wrong = Some(why),
         }
     }
-    Ok(latest)
+    (latest, wrong)
+}
+
+type Doubt = Option<&'static str>;
+
+fn transition(
+    row: &Value,
+    owner: &Owner<'_>,
+) -> std::result::Result<Option<(String, Transition, Doubt)>, &'static str> {
+    const MALFORMED: &str = "a record of the label history is malformed";
+    if row["type"].as_str().ok_or(MALFORMED)? != "label" {
+        return Ok(None);
+    }
+    let name = label(&row["label"]["name"]).map_err(|_| MALFORMED)?;
+    let added = match row["body"].as_str() {
+        Some("1") => true,
+        Some("") => false,
+        _ => return Err(MALFORMED),
+    };
+    let id = row["id"].as_u64().filter(|n| *n > 0).ok_or(MALFORMED)?;
+    let date = sync::date(&row["created_at"]).ok_or(MALFORMED)?;
+    let at = row["created_at"].as_str().and_then(fact::timestamp);
+    let user = &row["user"];
+    let mut doubt = None;
+    // Forgejo names nobody by a missing user or by one below 1.
+    let actor = if user.is_null() || user["id"].as_i64().is_some_and(|id| id < 1) {
+        Value::Null
+    } else {
+        let account = user["id"].as_u64().ok_or(MALFORMED)?;
+        let login = user["login"]
+            .as_str()
+            .filter(|s| record::is_login(s))
+            .ok_or(MALFORMED)?;
+        let named = login.eq_ignore_ascii_case(owner.login);
+        if named && owner.id.is_none() {
+            doubt = Some("the owner's account could not be verified");
+        }
+        json!({"id":account,"login":login,"owner":named && owner.id == Some(account)})
+    };
+    let next = Transition {
+        order: (date, id),
+        added,
+        clears: !added && actor["owner"] == true,
+        row: json!({"label":name,"action":if added {"added"} else {"removed"},
+            "id":id,"at":at,"actor":actor}),
+    };
+    Ok(Some((name.to_owned(), next, doubt)))
 }
 
 // Whether all of it is known comes with it.
@@ -410,56 +476,76 @@ async fn subject(
     who: &IssueRef,
     memory: &mut Memory,
 ) -> (Value, bool) {
+    const LABELS: &str = "the labels could not be read";
     let mut row = json!(who);
+    let unread = |mut row: Value| {
+        row["labels"] = unknown(LABELS);
+        row["transitions"] = unknown(LABELS);
+        (row, false)
+    };
     let Ok(api) = who.api() else {
-        row["labels"] = unknown("the labels could not be read");
-        row["transitions"] = unknown("the labels could not be read");
-        return (row, false);
+        return unread(row);
     };
     let before = names(repo, &api).await;
-    let rows = repo
-        .list("issue timeline", &format!("{api}/timeline"))
-        .await;
+    for name in before.iter().flatten() {
+        memory.see(who, name);
+    }
+    let timeline = async || {
+        let path = format!("{api}/timeline");
+        repo.list("issue timeline", &path).await
+    };
+    let rows = timeline().await;
+    let last = rows.as_deref().ok().and_then(last_of);
+    let last = last.map(|last| memory.place(who, last));
+    let (history, wrong) = match &rows {
+        Ok(rows) => latest(rows, owner),
+        Err(_) => (
+            BTreeMap::new(),
+            Some("a page of the label history could not be read"),
+        ),
+    };
+    for t in history.values().filter(|t| !t.clears) {
+        if let (Some(label), Some(id)) = (t.row["label"].as_str(), t.row["id"].as_u64()) {
+            memory.transition(who, label, id);
+        }
+    }
     let now = names(repo, &api).await;
-    for name in before.iter().chain(&now).flatten() {
+    for name in now.iter().flatten() {
         memory.see(who, name);
     }
     let Ok(now) = now else {
-        row["labels"] = unknown("the labels could not be read");
-        row["transitions"] = unknown("the labels could not be read");
-        return (row, false);
+        return unread(row);
     };
     let present = now
         .iter()
-        .map(|name| name.to_lowercase())
+        .map(|name| name.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
-    let history = match rows {
-        Ok(rows) => latest(&rows, owner),
-        Err(_) => Err("a page of the label history could not be read"),
-    };
-    let history = history.and_then(|history| {
-        if before.as_ref().ok() != Some(&now) {
-            return Err("the labels changed while their history was read");
-        }
-        if history
-            .iter()
-            .any(|(name, last)| last.added != present.contains(name))
-        {
-            return Err("the labels and their history disagree");
-        }
-        Ok(history)
-    });
+    let disagree = history
+        .iter()
+        .any(|(name, last)| last.added != present.contains(name));
+    let changed = before.ok().as_ref() != Some(&now);
+    let wrong = wrong
+        .or(changed.then_some("the labels changed while their history was read"))
+        .or(disagree.then_some("the labels and their history disagree"));
     row["labels"] = json!({"state":"known","names":now});
-    row["transitions"] = match history {
-        Ok(history) => json!({"state":"known",
+    row["transitions"] = match (wrong, last) {
+        (None, Some(last)) => json!({"state":"known","last":last,
             "latest":history.into_values().map(|t| t.row).collect::<Vec<_>>()}),
-        Err(reason) => unknown(reason),
+        (why, _) => unknown(why.unwrap_or("a record of the history has no id")),
     };
-    let mut whole = row["transitions"]["state"] == "known";
-    if whole && !memory.accounted(who, &row) {
-        whole = false;
+    if row["transitions"]["state"] == "known" && !memory.accounted(who, &row) {
         row["transitions"] =
-            unknown("a label that was seen here is gone, and the history does not account for it");
+            unknown("a label was seen here, and the history does not account for it");
+    }
+    let whole = row["transitions"]["state"] == "known";
+    // The labels that stay outstanding were read again after the history, so
+    // only one more look at it gives their order.
+    if !whole
+        && !now.is_empty()
+        && last.is_some()
+        && let Some(last) = timeline().await.ok().as_deref().and_then(last_of)
+    {
+        memory.place(who, last);
     }
     (row, whole)
 }
@@ -545,15 +631,15 @@ async fn closing(
     let full = repo.full(&repo.repo).to_ascii_lowercase();
     let candidates = async {
         let api = repo.repo_api(&repo.repo)?;
-        let mut texts = vec![text(&pull["title"])?, text(&pull["body"])?];
+        let mut texts = vec![text(pull, "title")?, text(pull, "body")?];
         for row in repo
             .list("issue comments", &format!("{api}/issues/{number}/comments"))
             .await?
         {
-            texts.push(text(&row["body"])?);
+            texts.push(text(&row, "body")?);
         }
         for row in code_comments(repo, &api, number).await? {
-            texts.push(text(&row["body"])?);
+            texts.push(text(&row, "body")?);
         }
         let mut candidates = BTreeSet::new();
         for t in &texts {
@@ -577,21 +663,21 @@ async fn closing(
                 None => Ok(None),
             }
         };
-        if closes
+        let closes = closes
             .await
-            .map_err(|_| "the record of a closing reference could not be read")?
-            == Some(true)
-        {
+            .map_err(|_| "the record of a closing reference could not be read")?;
+        if closes == Some(true) {
             out.insert(issue);
         }
     }
     Ok(out)
 }
 
-fn text(value: &Value) -> Result<String> {
-    match value {
-        Value::String(s) => Ok(s.clone()),
-        Value::Null => Ok(String::new()),
+// As v2: null is no text, and a field that is not there was not read.
+fn text(row: &Value, field: &str) -> Result<String> {
+    match row.get(field) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Null) => Ok(String::new()),
         _ => Err(resp("linked issues", "a referencing text is malformed")),
     }
 }
