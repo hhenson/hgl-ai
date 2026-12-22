@@ -24,6 +24,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Keep a secret that `install landing` made. An existing file always stays.
+pub fn keep_secret(path: &Path, secret: &str) -> Result<()> {
+    ensure!(!secret.trim().is_empty(), "no secret");
+    let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+    let managed = Managed::new(&home, unsafe { libc::geteuid() });
+    let dir = path.parent().context("no directory")?;
+    ensure!(dir.starts_with(&home), "a secret belongs under this home");
+    let missing: Vec<_> = dir.ancestors().take_while(|d| !d.exists()).collect();
+    for dir in missing.into_iter().rev() {
+        managed.mkdir(dir)?;
+    }
+    managed.write(path, secret, None)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stage {
@@ -40,6 +54,38 @@ pub struct Stage {
     tree: Option<Tree>,
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
+    limits: Option<Limits>,
+}
+/// Figures of the host that the owner can stage. Each command reads those in force.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// How long an adaptor's `describe` or `usage` may run. The adaptor must end its CLI itself:
+    /// a CLI outlives an adaptor that is killed first, and keeps the account's login.
+    pub adaptor_seconds: u32,
+}
+/// What a seat adaptor allows itself at most, by its own defaults: two probes of its CLI, each of
+/// 120 s, then 5 s for the CLI to go and 2 s for its output. A staged adaptor has no other
+/// settings, so a lower limit could only cut one short.
+const ADAPTOR_SECONDS_LEAST: u32 = 2 * (120 + 5 + 2);
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            adaptor_seconds: 300,
+        }
+    }
+}
+impl Limits {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.adaptor_seconds >= ADAPTOR_SECONDS_LEAST,
+            "limits.adaptor_seconds must be at least {ADAPTOR_SECONDS_LEAST}, the adaptors' own limits together"
+        );
+        Ok(())
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +100,9 @@ struct Tree {
 struct Program {
     #[serde(default)]
     settings: toml::Table,
+    /// Changes that the reviewed build holds, where a first start needs them.
+    #[serde(default)]
+    includes: Vec<String>,
     manifest: PathBuf,
     path: PathBuf,
     sha256: String,
@@ -74,6 +123,10 @@ pub struct Settings {
     pub landing: Option<Policy>,
     #[serde(default)]
     pub logins: BTreeMap<String, Login>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub includes: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Limits::is_default")]
+    pub limits: Limits,
     files: BTreeMap<String, launch::Pin>,
 }
 
@@ -347,6 +400,80 @@ impl Host {
         Ok(settings)
     }
 
+    /// What doctor reads. Before the first stage the hub host has the verified
+    /// bootstrap stub alone: no program, and the endpoint of its own hub.
+    pub fn checked(&self) -> Result<Settings> {
+        if self.tables.contains_key("install") || self.base == self.home {
+            return self.settings();
+        }
+        let host = self
+            .tables
+            .get("bridge")
+            .and_then(|v| v.get("host"))
+            .and_then(|v| v.as_str())
+            .context("apply the hub first")?;
+        let conf = self
+            .managed
+            .read(&self.base.join("nats/nats.conf"))?
+            .context("apply the hub first")?;
+        Ok(Settings::bootstrap(
+            host,
+            &identity("id", "-un")?,
+            &crate::hub::endpoint(&conf)?,
+        ))
+    }
+
+    /// A first admission rests on what the hub holds, so `stage` asks it
+    /// before it changes anything. Every other profile needs no hub.
+    pub async fn check_first(&self, s: &Stage) -> Result<()> {
+        if cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let settings = self.checked()?;
+        self.check_first_at(s, &settings, &settings.endpoint).await
+    }
+
+    pub(crate) async fn check_first_at(
+        &self,
+        s: &Stage,
+        settings: &Settings,
+        url: &str,
+    ) -> Result<()> {
+        let programs = s
+            .program
+            .iter()
+            .map(|(role, p)| (role.as_str(), p.includes.as_slice()));
+        let units = crate::components::first_time(settings, programs);
+        if units.is_empty() {
+            return Ok(());
+        }
+        let (keys, _, name) = self.audit(settings)?;
+        let (running, js) = keys.admin(url).await?;
+        ensure!(running == name, "hub generation drift");
+        crate::components::unwritten(&js, &units).await
+    }
+
+    /// The same question before `install landing` changes anything. The hub may
+    /// still lack a key that its upgrade makes, so only its administrator's
+    /// is used, and no key is audited.
+    pub async fn check_admission(&self, stated: &BTreeMap<String, Vec<String>>) -> Result<()> {
+        let hub = async || crate::plan::admin(&crate::plan::profile(&self.home)?.1).await;
+        self.check_admission_on(stated, hub).await
+    }
+
+    pub(crate) async fn check_admission_on(
+        &self,
+        stated: &BTreeMap<String, Vec<String>>,
+        hub: impl AsyncFnOnce() -> Result<async_nats::jetstream::Context>,
+    ) -> Result<()> {
+        let programs = stated.iter().map(|(u, s)| (u.as_str(), s.as_slice()));
+        let units = crate::components::first_time(&self.checked()?, programs);
+        if units.is_empty() {
+            return Ok(());
+        }
+        crate::components::unwritten(&hub().await?, &units).await
+    }
+
     // Kit readers see only their own table. Rebuild the bridge view on
     // every save, including logins installed before bridge staging.
     fn record(&self, tables: &mut toml::Table, settings: &Settings) -> Result<String> {
@@ -541,8 +668,8 @@ impl Host {
             "invalid hub endpoint"
         );
         ensure!(
-            !s.program.is_empty() || !s.manifests.is_empty(),
-            "no reviewed programs or manifests"
+            !s.program.is_empty() || !s.manifests.is_empty() || s.limits.is_some(),
+            "no reviewed programs, manifests or limits"
         );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
@@ -572,8 +699,13 @@ impl Host {
                 settings.landing.as_ref().is_none_or(|old| old == &policy),
                 "landing policy already pinned"
             );
+            crate::doctor::policy_schema(self)?;
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
+        }
+        if let Some(limits) = s.limits {
+            limits.validate()?;
+            settings.limits = limits;
         }
         self.managed.destination(&self.base.join("bin"))?;
         let layout = crate::hub::contracts()?;
@@ -645,10 +777,14 @@ impl Host {
                 );
             }
             if matches!(name, "coordinator" | "lander") {
+                // The lander owns this contract and provides it.
+                let reads = if name == "lander" {
+                    &unit.provides
+                } else {
+                    &unit.consumes
+                };
                 ensure!(
-                    unit.consumes
-                        .iter()
-                        .any(|id| id == "file.lander.landing.v1"),
+                    reads.iter().any(|id| id == "file.lander.landing.v1"),
                     "{name} does not support the shared landing policy"
                 );
                 crate::doctor::landing(
@@ -659,6 +795,7 @@ impl Host {
                     &self.home,
                 )?;
             }
+            crate::components::admit(&mut settings, name, &input.includes)?;
             if service {
                 ensure!(
                     crate::hub::APPLICATIONS.contains(&name),

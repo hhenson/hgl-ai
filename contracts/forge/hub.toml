@@ -8,3 +8,13 @@ identity = "forge"
 [[request]]
 name = "req.forge.write"
 senders = ["bridge", "release"]
+
+[[request]]
+name = "req.forge.refresh-risk"
+senders = ["coordinator", "lander"]
+note = "The lander asks for each dispatch, under its landing lease; the coordinator before it relies on the risk to lower what a change needs. It writes nothing on the forge."
+
+[[request]]
+name = "req.forge.refresh-owner-review"
+senders = ["lander"]
+note = "The lander asks for each dispatch, under its landing lease, before it counts the owner's approval. It writes nothing on the forge."

@@ -34,7 +34,7 @@ fn target(pr: u64) -> Target<'static> {
 }
 
 fn seen(h: &History, pr: u64) -> (Vec<u64>, Vec<(u64, u64)>) {
-    let v = h.view(target(pr));
+    let v = h.view(target(pr), Issues::new());
     (
         v.events.iter().map(|m| m.place.seq).collect(),
         v.passed.iter().map(|r| (*r.start(), *r.end())).collect(),
@@ -58,13 +58,47 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
     }
     for h in [&h, &load(&hub).await] {
         assert_eq!((h.through(), h.missing()), (4, &[][..]));
-        assert_eq!(seen(h, 1), (vec![1, 4], vec![(2, 3)]));
+        assert_eq!(seen(h, 1), (vec![1, 2, 4], vec![(3, 3)]));
         assert_eq!(seen(h, 2), (vec![3], vec![(1, 2), (4, 4)]));
         assert_eq!(h.task_of("demo", 2), Some(102));
         assert_eq!(h.task_of("other", 2), None);
     }
     let pages = hub.connect("lander").doc_keys(PAGES).await.unwrap();
-    assert_eq!(pages.len(), 3);
+    assert_eq!(pages.len(), 4);
+}
+
+/// A closing issue names neither the task nor the pull request.
+#[tokio::test]
+async fn the_events_of_a_named_issue_are_kept_in_view_in_any_repository() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    for (repo, number) in [("demo", 41), ("tools", 41), ("demo", 42)] {
+        let draft = Draft::new(
+            "evt.forge.issue",
+            json!({"kind":"issue-closed","number":number}),
+        )
+        .id(format!("{repo}-{number}"))
+        .about(hgl_ai_kit::About {
+            repo: Some(repo.into()),
+            ..Default::default()
+        });
+        let place = hub.connect("forge").publish(draft).await.unwrap().place;
+        let m = hub
+            .connect("lander")
+            .read_at(&place)
+            .await
+            .unwrap()
+            .unwrap();
+        h.take(&m, BIG).await.unwrap();
+    }
+    let places = |issues: &[(&str, u64)]| {
+        let issues = issues.iter().map(|(r, n)| (r.to_string(), *n)).collect();
+        let v = h.view(target(1), issues);
+        v.events.iter().map(|m| m.place.seq).collect::<Vec<_>>()
+    };
+    assert!(places(&[]).is_empty());
+    assert_eq!(places(&[("demo", 41)]), [1]);
+    assert_eq!(places(&[("tools", 41), ("demo", 42)]), [2, 3]);
 }
 
 #[tokio::test]
@@ -82,12 +116,12 @@ async fn a_skipped_place_stays_missing_until_it_is_delivered() {
     let mut h = load(&hub).await;
     assert_eq!(h.missing(), [(2, 2), (4, 4)]);
     // In neither list, so the judge finds the history incomplete.
-    let v = h.view(target(1));
+    let v = h.view(target(1), Issues::new());
     assert!(crate::evidence::complete_originals(&v.events, &v.passed).is_err());
     h.take(&all[1], BIG).await.unwrap();
     h.take(&all[3], BIG).await.unwrap();
     assert_eq!((h.through(), h.missing()), (5, &[][..]));
-    let v = h.view(target(1));
+    let v = h.view(target(1), Issues::new());
     assert!(crate::evidence::complete_originals(&v.events, &v.passed).is_ok());
 }
 
@@ -175,4 +209,44 @@ async fn a_lost_page_or_fact_is_an_error_and_never_a_passed_place() {
         let e = History::load(Arc::new(own)).await.err().unwrap();
         assert!(e.to_string().starts_with("lost evidence"), "{e}");
     }
+}
+
+#[tokio::test]
+async fn the_time_evt_was_made_is_saved_before_the_first_event_and_kept() {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let made = own.stream_state("evt.>").await.unwrap().created;
+    assert_eq!(load(&hub).await.made(), made);
+    let saved = own.doc_get(HEAD).await.unwrap().unwrap();
+    assert_eq!(saved.value["through"], 0);
+    same_evt(&own, made).await.unwrap();
+
+    hub.remake_stream("EVT");
+    let mut h = load(&hub).await;
+    let m = event(&hub, "evt.forge.pr", 1).await;
+    h.take(&m, BIG).await.unwrap();
+    for h in [&h, &load(&hub).await] {
+        assert_eq!(h.made(), made);
+        let e = same_evt(&own, h.made()).await.unwrap_err();
+        assert!(e.is::<Remade>(), "{e}");
+    }
+
+    let doc = own.doc_get(HEAD).await.unwrap().unwrap();
+    let mut value = doc.value;
+    value.as_object_mut().unwrap().remove("made");
+    own.doc_update(HEAD, value, doc.revision).await.unwrap();
+    assert!(History::load(Arc::new(own)).await.is_err());
+}
+
+#[tokio::test]
+async fn two_first_starts_agree_on_one_time() {
+    let (hub, _) = MemoryHub::scripted();
+    let (first, second) = tokio::join!(load(&hub), load(&hub));
+    assert_eq!(first.head, second.head);
+    // An unread time is an error, and nothing is saved without it.
+    let (hub, _) = MemoryHub::scripted();
+    hub.cut("stream:EVT", 0);
+    let own = hub.connect("lander");
+    assert!(History::load(Arc::new(own)).await.is_err());
+    assert!(hub.writes().is_empty());
 }

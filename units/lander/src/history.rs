@@ -2,9 +2,12 @@
 //! places. EVT ages out (14 days in the kit's layout) and a landing needs
 //! every place from the first, so each delivery is saved here before it is
 //! acknowledged. A place never delivered stays missing and blocks a landing.
-use crate::evidence::Target;
+use crate::{
+    evidence::Target,
+    risk::{Issues, short},
+};
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, hub};
+use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -16,11 +19,12 @@ const PAGES: &str = "doc.lander.evidence.page.";
 
 /// The events a landing can rest on (`consumes` of unit.toml). Every other
 /// kind is only counted.
-const FACTS: [&str; 10] = [
+const FACTS: [&str; 11] = [
     "evt.roles.ready",
     "evt.roles.receipt",
     "evt.roles.signoff",
     "evt.bridge.turn",
+    "evt.forge.comment",
     "evt.forge.issue",
     "evt.forge.pr",
     "evt.forge.review",
@@ -29,6 +33,11 @@ const FACTS: [&str; 10] = [
     "evt.tester.verdict",
 ];
 const NOT_RUN: &str = "evt.tester.not_run";
+
+/// The kinds that a landing rests on, each a subject of EVT.
+pub(crate) fn kinds() -> impl Iterator<Item = &'static str> {
+    FACTS.into_iter().chain([NOT_RUN])
+}
 
 pub fn is_fact(m: &Message) -> bool {
     FACTS.contains(&m.env.kind.as_str()) || m.env.kind == NOT_RUN
@@ -72,8 +81,11 @@ pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
         .any(|(r, n)| r.as_deref().is_none_or(|r| r == repo) && (*n == issue || *n == pr))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Head {
+    /// When the hub made the EVT that every place here is of. It is asked
+    /// for and saved before the first event is taken, and never changed.
+    made: Time,
     /// Every place up to here was delivered or is in `missing`.
     through: u64,
     /// Places passed without a delivery, as inclusive ranges.
@@ -86,6 +98,16 @@ struct Head {
 }
 
 impl Head {
+    fn new(made: Time) -> Self {
+        Self {
+            made,
+            through: 0,
+            missing: Vec::new(),
+            pages: Vec::new(),
+            facts: 0,
+        }
+    }
+
     fn fill(&mut self, seq: u64) {
         self.missing = std::mem::take(&mut self.missing)
             .into_iter()
@@ -105,10 +127,42 @@ impl Head {
     }
 }
 
+/// EVT was deleted and made again since the copy was begun. Its places start
+/// again, so the copy says nothing about them.
+#[derive(Debug)]
+pub struct Remade {
+    saved: Time,
+    now: Time,
+}
+
+impl std::fmt::Display for Remade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { saved, now } = self;
+        write!(
+            f,
+            "EVT was made again at {now:?}, the evidence is of the one made at {saved:?}: \
+             nothing lands"
+        )
+    }
+}
+
+impl std::error::Error for Remade {}
+
+async fn evt_made(hub: &dyn Hub) -> Result<Time, HubError> {
+    Ok(hub.stream_state("evt.>").await?.created)
+}
+
+/// Whether EVT is still the one made at `saved`: a [Remade] if it is not.
+pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
+    let now = evt_made(hub).await?;
+    ensure!(now == saved, Remade { saved, now });
+    Ok(())
+}
+
 pub struct History {
     hub: Arc<dyn Hub>,
     head: Head,
-    head_revision: Option<Revision>,
+    head_revision: Revision,
     page_revision: Option<Revision>,
     page: Vec<Value>,
     facts: BTreeMap<u64, Message>,
@@ -123,13 +177,21 @@ impl History {
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
     pub async fn load(hub: Arc<dyn Hub>) -> Result<Self> {
-        let (head, head_revision) = match hub.doc_get(HEAD).await? {
-            Some(doc) => (
-                serde_json::from_value(doc.value).context("invalid evidence head")?,
-                Some(doc.revision),
-            ),
-            None => (Head::default(), None),
+        let saved = match hub.doc_get(HEAD).await? {
+            None => {
+                let head = json!(Head::new(evt_made(hub.as_ref()).await?));
+                match hub.doc_create(HEAD, head).await {
+                    // Another instance was first.
+                    Ok(_) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                hub.doc_get(HEAD).await?
+            }
+            saved => saved,
         };
+        let saved = saved.context("lost evidence head")?;
+        let head: Head = serde_json::from_value(saved.value).context("invalid evidence head")?;
+        let head_revision = saved.revision;
         let mut history = Self {
             hub: hub.clone(),
             head,
@@ -172,6 +234,11 @@ impl History {
 
     pub fn through(&self) -> u64 {
         self.head.through
+    }
+
+    /// Every fact, in the order of its place.
+    pub fn facts(&self) -> impl Iterator<Item = &Message> {
+        self.facts.values()
     }
 
     pub fn missing(&self) -> &[(u64, u64)] {
@@ -230,10 +297,15 @@ impl History {
         Ok(false)
     }
 
+    /// When the EVT that this is a copy of was made.
+    pub fn made(&self) -> Time {
+        self.head.made
+    }
+
     async fn save_head(&mut self, head: Head) -> Result<()> {
         let value = serde_json::to_value(&head)?;
-        let revision = write(self.hub.as_ref(), HEAD, value, self.head_revision).await?;
-        self.head_revision = Some(revision);
+        let at = Some(self.head_revision);
+        self.head_revision = write(self.hub.as_ref(), HEAD, value, at).await?;
         self.head = head;
         Ok(())
     }
@@ -250,11 +322,13 @@ impl History {
         })
     }
 
-    pub fn view(&self, t: Target<'_>) -> View {
+    /// `issues`: what the forge's risk evidence names beside the task. Their
+    /// own events count too, in any repository.
+    pub fn view(&self, t: Target<'_>, issues: Issues) -> View {
         let events: Vec<_> = self
             .facts
             .values()
-            .filter(|m| concerns(m, t.repo, t.issue, t.pr))
+            .filter(|m| concerns(m, t.repo, t.issue, t.pr) || names_one(m, &issues))
             .cloned()
             .collect();
         let mut passed = Vec::new();
@@ -275,6 +349,7 @@ impl History {
             repo: t.repo.into(),
             issue: t.issue,
             pr: t.pr,
+            issues,
             events,
             passed,
             through: self.head.through,
@@ -300,12 +375,25 @@ pub struct View {
     repo: String,
     issue: u64,
     pr: u64,
+    pub issues: Issues,
     pub events: Vec<Message>,
     pub passed: Vec<RangeInclusive<u64>>,
     pub through: u64,
 }
 
+fn names_one(m: &Message, issues: &Issues) -> bool {
+    let repo = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
+    m.env.kind == "evt.forge.issue"
+        && repo
+            .zip(m.body["number"].as_u64())
+            .is_some_and(|(repo, n)| issues.contains(&(short(repo), n)))
+}
+
 impl View {
+    pub fn concerns(&self, m: &Message) -> bool {
+        concerns(m, &self.repo, self.issue, self.pr) || names_one(m, &self.issues)
+    }
+
     /// Read each place up to `place`, in order, without a consumer. `true`: a
     /// fact about this change arrived. `Err`: a place holds nothing readable.
     pub async fn extend(&mut self, hub: &dyn Hub, place: u64) -> Result<bool> {
@@ -316,7 +404,7 @@ impl View {
                 .read_at(&Place::new(hub::EVENTS, seq))
                 .await?
                 .with_context(|| format!("unreadable EVT {seq}"))?;
-            if concerns(&m, &self.repo, self.issue, self.pr) {
+            if self.concerns(&m) {
                 news = true;
                 self.events.push(m);
             } else {

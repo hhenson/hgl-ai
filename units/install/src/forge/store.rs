@@ -5,9 +5,29 @@ use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-pub(super) fn required_streams() -> Result<Vec<String>> {
-    let layout = crate::hub::contracts()?;
-    Ok(layout
+pub(super) fn stream_of(unit: &str) -> String {
+    format!("KV_{}", bucket(unit))
+}
+
+/// The streams that a snapshot holds. `held` is the record of buckets of the
+/// hub that it was taken of. Without one, today's contracts say it.
+pub(super) fn required_streams(held: Option<&str>) -> Result<Vec<String>> {
+    let mut all = streams(&crate::hub::contracts()?);
+    if let Some(record) = held {
+        // After the administrator's key.
+        let units: Vec<_> = record.lines().skip(1).collect();
+        anyhow::ensure!(
+            !units.is_empty() && units.iter().all(|u| hgl_ai_kit::hub::is_host(u)),
+            "invalid record of buckets"
+        );
+        all.retain(|s| !s.starts_with("KV_"));
+        all.extend(units.into_iter().map(stream_of));
+    }
+    Ok(all)
+}
+
+pub(super) fn streams(layout: &hgl_ai_kit::testing::layout::Layout) -> Vec<String> {
+    layout
         .streams
         .iter()
         .map(|s| s.name.clone())
@@ -17,9 +37,9 @@ pub(super) fn required_streams() -> Result<Vec<String>> {
                 .units
                 .iter()
                 .filter(|u| u.identity.is_some())
-                .map(|u| format!("KV_{}", bucket(&u.unit))),
+                .map(|u| stream_of(&u.unit)),
         )
-        .collect())
+        .collect()
 }
 
 /// Record the logical size of every regular file, regardless of compression or sparse blocks.
@@ -62,8 +82,8 @@ impl Inventory {
         Ok(())
     }
 
-    pub(super) fn verify_hub(&self, root: &Path) -> Result<()> {
-        let required = required_streams()?;
+    pub(super) fn verify_hub(&self, root: &Path, held: Option<&str>) -> Result<()> {
+        let required = required_streams(held)?;
         let dir = Path::new("jetstream/HUB/streams");
         if !required.is_empty()
             && !required.iter().any(|name| {

@@ -14,13 +14,16 @@ use hgl_ai_lander::{
 };
 use std::sync::Mutex;
 
-const LANDED: &str = "evt.lander.landed";
-const REFUSED: &str = "evt.lander.refused";
-const STATUS: &str = "evt.lander.status";
+mod attempt;
+
+pub(super) const LANDED: &str = "evt.lander.landed";
+pub(super) const REFUSED: &str = "evt.lander.refused";
+pub(super) const STATUS: &str = "evt.lander.status";
 const GATE: &str = "req.builder.run";
+const VISITS: &str = "doc.lander.visits.demo";
 const QUEUE: &str = "doc.lander.queue.demo";
 /// No other wait of the service has this length.
-const RETRY: u32 = 31;
+pub(super) const RETRY: u32 = 31;
 
 /// A commit of `units/demo/` with these files.
 async fn unit_commit(
@@ -69,11 +72,7 @@ async fn unit_rig() -> Result<Rig> {
     let main = unit_commit(&ws, &[], "demo", &base).await?;
     let head = [("a", "1\n"), ("b", "2\n"), ("tests.toml", TESTS)];
     let head = unit_commit(&ws, &[&main], "demo", &head).await?;
-    for (name, to) in [
-        (MAIN, &main),
-        (Remotes::TEST_SOURCE, &head),
-        ("refs/pull/34/head", &head),
-    ] {
+    for (name, to) in [(MAIN, &main), (SOURCE, &head), ("refs/pull/34/head", &head)] {
         ws.run_checked(&["update-ref", name, to], None, None)
             .await?;
     }
@@ -81,37 +80,22 @@ async fn unit_rig() -> Result<Rig> {
     Ok(r)
 }
 
-/// The played forge, bound to pull request 34.
-struct Played(std::sync::Arc<GitWorkspace>, GitEndpoint, String, Vec<u64>);
+/// The played forge and its second host.
+struct Played(GitEndpoint, GitEndpoint);
 
 #[async_trait]
 impl Site for Played {
     async fn remotes(&self, _: &str, _: &Settings, held: Option<Remotes>) -> Result<Remotes> {
         match held {
             Some(held) => Ok(held),
-            None => {
-                let (primary, mirror) = (self.0.clone(), self.1.clone());
-                let mut played = Remotes::simulated(primary, mirror, 34, self.2.clone()).await?;
-                self.3.iter().for_each(|pr| played.also_simulates(*pr));
-                Ok(played)
-            }
+            None => Remotes::new(self.0.clone(), self.1.clone()).await,
         }
-    }
-}
-
-/// A forge that no one has proven to verify a head at acceptance.
-struct Unproven(GitEndpoint, GitEndpoint);
-
-#[async_trait]
-impl Site for Unproven {
-    async fn remotes(&self, _: &str, _: &Settings, _: Option<Remotes>) -> Result<Remotes> {
-        Remotes::new(self.0.clone(), self.1.clone()).await
     }
 }
 
 /// How the played builder and tester answer.
 #[derive(Clone, Copy, PartialEq)]
-enum Work {
+pub(super) enum Work {
     Pass,
     BuildFails,
     TestsFail,
@@ -121,15 +105,17 @@ enum Work {
     Silent,
 }
 
-type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
+pub(super) type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
 
-struct Fleet {
-    connect: Connect,
-    clock: ScriptedClock,
-    rig: Rig,
-    dir: tempfile::TempDir,
+pub(super) struct Fleet {
+    pub connect: Connect,
+    pub clock: ScriptedClock,
+    pub rig: Rig,
+    pub dir: tempfile::TempDir,
     gates: Arc<Mutex<Vec<Message>>>,
     builder: tokio::task::JoinHandle<()>,
+    pub adaptor: adaptor::Adaptor,
+    _playing: adaptor::Playing,
 }
 
 impl Drop for Fleet {
@@ -149,6 +135,7 @@ fn memory(clock: impl Clock + 'static) -> MemoryHub {
         include_str!("../../../../contracts/tester/hub.toml"),
         include_str!("../../../../contracts/forge/hub.toml"),
         include_str!("../../../../contracts/bridge/hub.toml"),
+        include_str!("../../../../contracts/owner/hub.toml"),
     ] {
         hub.rights(&toml::from_str(text).unwrap());
     }
@@ -156,7 +143,7 @@ fn memory(clock: impl Clock + 'static) -> MemoryHub {
 }
 
 impl Fleet {
-    async fn on_memory(work: Work) -> Result<(Self, MemoryHub)> {
+    pub async fn on_memory(work: Work) -> Result<(Self, MemoryHub)> {
         let clock = ScriptedClock::at_epoch();
         let hub = memory(clock.clone());
         let of = hub.clone();
@@ -165,7 +152,7 @@ impl Fleet {
     }
 
     /// Its clock tells when a loop waits to try again after an error.
-    async fn watched(work: Work) -> Result<(Self, MemoryHub, Arc<tokio::sync::Notify>)> {
+    pub async fn watched(work: Work) -> Result<(Self, MemoryHub, Arc<tokio::sync::Notify>)> {
         let clock = ScriptedClock::at_epoch();
         let idle = Arc::new(tokio::sync::Notify::new());
         let hub = memory(Watched(clock.clone(), seconds(RETRY), idle.clone()));
@@ -176,7 +163,7 @@ impl Fleet {
         Ok((fleet, hub, idle))
     }
 
-    fn figures(&self, figures: &str) -> Result<()> {
+    pub fn figures(&self, figures: &str) -> Result<()> {
         let file = self.dir.path().join("host.toml");
         let text = std::fs::read_to_string(&file)?;
         let text = text.split("[lander.figures]").next().unwrap();
@@ -195,13 +182,21 @@ impl Fleet {
         std::fs::write(
             dir.path().join("host.toml"),
             format!(
-                "[lander]\nlanding='{}'\nhub={{url='nats://hub',credential='seed'}}\n\
+                "[lander]\nlanding='{}'\nfull_name='acme/{{repo}}'\nhub={{url='nats://hub',credential='seed'}}\n\
                  forge={{url='https://forge/{{repo}}'}}\nmirror={{url='https://second/{{repo}}'}}\n",
                 dir.path().join("landing.toml").display()
             ),
         )?;
         connect("rules")
             .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+            .await?;
+        // As the lander saves it when it first sees each head.
+        let lander = connect("lander");
+        let made = lander.stream_state("evt.forge.pr").await?.created;
+        let seen =
+            |pr| json!({"visit":visit_of(&rig.visit, pr),"after":0,"made":made,"told":u64::MAX});
+        lander
+            .doc_create(VISITS, json!({"seen":{"34":seen(34),"35":seen(35)}}))
             .await?;
         let gates = Arc::new(Mutex::new(Vec::new()));
         let play = play_gate(
@@ -212,7 +207,10 @@ impl Fleet {
             rig.staged.tree.clone(),
         );
         let builder = tokio::spawn(async move { play.await.expect("played gate") });
+        let (adaptor, _playing) = adaptor::Adaptor::play(connect("forge"), adaptor::Events::Hub);
         Ok(Self {
+            adaptor,
+            _playing,
             connect,
             clock,
             rig,
@@ -222,12 +220,12 @@ impl Fleet {
         })
     }
 
-    fn hub(&self, who: &str) -> Arc<dyn Hub> {
+    pub fn hub(&self, who: &str) -> Arc<dyn Hub> {
         (self.connect)(who)
     }
 
     /// The forge, bridge and review events of a change ready to land.
-    async fn facts(&self) -> Result<Vec<Message>> {
+    pub async fn facts(&self) -> Result<Vec<Message>> {
         let (spare, _) = MemoryHub::scripted();
         let (_, _, peers) = dispatch_inputs(&self.rig, &spare).await?;
         let mut facts = peers.events;
@@ -235,15 +233,28 @@ impl Fleet {
         Ok(facts)
     }
 
-    async fn publish(&self, facts: &[Message]) -> Result<()> {
+    pub async fn publish(&self, facts: &[Message]) -> Result<()> {
         for m in facts {
             let hub = self.hub(&m.env.sender);
             hub.publish(jetstream::draft(m)).await?;
         }
+        // The adaptor reads the forge again after what it published.
+        let mut heads = std::collections::BTreeMap::new();
+        for m in facts
+            .iter()
+            .filter(|m| m.env.kind.starts_with("evt.forge."))
+        {
+            if let Some((pr, head)) = m.env.about.as_ref().and_then(|a| a.pr.zip(a.head.as_ref())) {
+                heads.insert(pr, head);
+            }
+        }
+        for (pr, head) in heads {
+            self.adaptor.refresh(pr, head, None).await?;
+        }
         Ok(())
     }
 
-    fn landing(&self) -> Draft {
+    pub fn landing(&self) -> Draft {
         self.landing_of("land-34", 34, &self.rig.staged.head)
     }
 
@@ -259,7 +270,7 @@ impl Fleet {
             })
     }
 
-    async fn ask(&self, who: &str, request: Draft) -> Result<Reply> {
+    pub async fn ask(&self, who: &str, request: Draft) -> Result<Reply> {
         let until = self.clock.now() + seconds(300);
         match self.hub(who).request(request, until).await? {
             Answer::Reply(m) => Ok(Reply::of(&m.body).unwrap().1),
@@ -267,16 +278,12 @@ impl Fleet {
         }
     }
 
-    fn site(&self) -> Box<dyn Site> {
-        Box::new(Played(
-            self.rig.primary.clone(),
-            self.rig.remote.mirror.clone(),
-            self.rig.visit.clone(),
-            vec![35],
-        ))
+    pub fn site(&self) -> Box<dyn Site> {
+        let r = &self.rig.remote;
+        Box::new(Played(r.forge.clone(), r.mirror.clone()))
     }
 
-    async fn start(&self, site: Box<dyn Site>) -> Result<(Arc<Lander>, Running)> {
+    pub async fn start(&self, site: Box<dyn Site>) -> Result<(Arc<Lander>, Running)> {
         let hub = self.hub("lander");
         let live = Live::open(&self.dir.path().join("host.toml"))?;
         let lander = Lander::open(hub.clone(), site, live).await?;
@@ -286,7 +293,7 @@ impl Fleet {
         Ok((lander, running))
     }
 
-    async fn on(&self, name: &str) -> Result<String> {
+    pub async fn on(&self, name: &str) -> Result<String> {
         self.rig.primary.resolve_commit(name).await
     }
 
@@ -299,7 +306,7 @@ impl Fleet {
     }
 }
 
-fn stated(hub: &MemoryHub, kind: &str) -> Vec<Message> {
+pub(super) fn stated(hub: &MemoryHub, kind: &str) -> Vec<Message> {
     hub.stored()
         .iter()
         .filter_map(|s| s.decode().ok())
@@ -307,21 +314,21 @@ fn stated(hub: &MemoryHub, kind: &str) -> Vec<Message> {
         .collect()
 }
 
-fn row(m: &Message, item: usize) -> (&str, &str) {
+pub(super) fn row(m: &Message, item: usize) -> (&str, &str) {
     let line = &m.body["lines"][item - 1];
     let text = |k: &str| line[k].as_str().unwrap();
     (text("status"), text("record"))
 }
 
 /// The attempt is saved, before its second check and the push.
-fn saved(hub: &MemoryHub) -> bool {
+pub(super) fn saved(hub: &MemoryHub) -> bool {
     hub.writes()
         .iter()
         .any(|w| w.name == KEY && w.value["attempt"].is_object())
 }
 
 /// Run the landing loops until `done`, then drop them as a crash would.
-async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&MemoryHub) -> bool) {
+pub(super) async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&MemoryHub) -> bool) {
     tokio::select! {
         biased;
         () = hub.until(done) => {}
@@ -470,8 +477,11 @@ async fn an_ask_lands_through_its_gate_on_jetstream() -> Result<()> {
     }
     let connect: Connect = Box::new(move |who| hubs[who].clone());
     let fleet = Fleet::new(connect, clock, Work::Pass).await?;
-    fleet.publish(&fleet.facts().await?).await?;
-    let (lander, running) = fleet.start(fleet.site()).await?;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    // The first status is judged by what was read before the ask.
+    running.wait(|s| s.handled.len() >= facts.len()).await;
     let mut events = fleet
         .hub("coordinator")
         .consume("landings", &["evt.lander.>".into()])
@@ -519,7 +529,7 @@ async fn an_ask_lands_through_its_gate_on_jetstream() -> Result<()> {
     Ok(())
 }
 
-fn landed(hub: &MemoryHub) -> bool {
+pub(super) fn landed(hub: &MemoryHub) -> bool {
     !stated(hub, LANDED).is_empty() && emptied(hub)
 }
 
@@ -562,6 +572,11 @@ async fn stopped_at(point: &str) -> Result<usize> {
         let merge = &events[0].body["merge"];
         assert_eq!(fleet.on(MAIN).await?, merge["merge_commit"], "{after}");
         assert_eq!(merge["previous_main"], fleet.rig.staged.main);
+        // Each push that reached the forge is counted, and only one landed.
+        let counted = attempt::counted(&hub);
+        assert_eq!(counted.last(), Some(&json!("landed")), "{point} {after}");
+        assert!(counted.len() >= attempts(&fleet.rig.primary).len());
+        assert_eq!(counted.iter().filter(|c| **c == "landed").count(), 1);
         if done || point == GATE {
             return Ok(after);
         }
@@ -636,6 +651,8 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
     assert_eq!(landed.len(), 1);
     assert_eq!(landed[0].body["merge"]["merge_commit"], merge);
     assert_eq!(fleet.on(MAIN).await?, merge);
+    // Recovery publishes the decision it was made on, without a new proof.
+    assert_eq!(fleet.adaptor.asked(), 1);
     running.stop().await?;
     Ok(())
 }
@@ -846,6 +863,8 @@ async fn during_dispatch(concerns: bool) -> Result<()> {
         assert_eq!(refused[0].body["failure"], "unresolved");
         assert_eq!(fleet.on(MAIN).await?, s.main);
         assert!(stated(&hub, LANDED).is_empty());
+        // It never pushed, so there is nothing to count.
+        assert!(attempt::counted(&hub).is_empty());
     } else {
         assert_ne!(fleet.on(MAIN).await?, s.main);
         // At the first attempt.
@@ -902,14 +921,11 @@ async fn only_a_named_overrider_drops_an_ask_and_merge_stays_closed() -> Result<
 }
 
 #[tokio::test]
-async fn an_unproven_forge_gets_no_gate_no_mark_and_no_push() -> Result<()> {
+async fn a_forge_without_a_receiver_gets_no_gate_no_mark_and_no_push() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
     fleet.publish(&fleet.facts().await?).await?;
-    let site = Unproven(
-        fleet.rig.remote.forge.clone(),
-        fleet.rig.remote.mirror.clone(),
-    );
-    let (lander, running) = fleet.start(Box::new(site)).await?;
+    std::fs::remove_file(fleet.rig.primary.path().join("hooks/pre-receive"))?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     let judged = |hub: &MemoryHub| {
         stated(hub, STATUS)
@@ -920,7 +936,7 @@ async fn an_unproven_forge_gets_no_gate_no_mark_and_no_push() -> Result<()> {
     let last = stated(&hub, STATUS).pop().unwrap();
     assert_eq!(
         row(&last, 6),
-        ("missing", "forge lacks atomic PR head verification")
+        ("missing", "the forge has no receiver that checks a landing")
     );
     for item in [1, 2, 3, 4, 7, 8, 9] {
         assert_eq!(row(&last, item).0, "holds", "{}", last.body);
@@ -1300,24 +1316,128 @@ async fn a_new_lease_length_acts_on_the_running_lander_and_is_shown() -> Result<
         let until = lease["until"].as_str().and_then(|t| t.parse::<Time>().ok());
         until.is_some_and(|t| t - fleet.clock.now() == chrono::Duration::seconds(most))
     };
-    let shown = async || {
-        let health = Draft::new("req.lander.health", json!({}));
-        let until = fleet.clock.now() + seconds(300);
-        let answer = fleet.hub("operator").request(health, until).await?;
-        let Answer::Reply(m) = answer else {
-            panic!("no health")
-        };
-        Ok::<_, anyhow::Error>(m.body.to_string())
-    };
     until(&lander, &hub, |hub| held(hub, 120)).await;
-    assert!(shown().await?.contains("demo holds a lease of 120 s"));
+    assert!(
+        health(&fleet)
+            .await?
+            .contains("demo holds a lease of 120 s")
+    );
     fleet.figures("lease_seconds=300")?;
     // The new figure is configured, and this lease is still the old one.
-    let health = shown().await?;
-    assert!(health.contains("lease_seconds 300") && health.contains("a lease of 120 s"));
+    let now = health(&fleet).await?;
+    assert!(now.contains("lease_seconds 300") && now.contains("a lease of 120 s"));
     fleet.clock.advance(seconds(40));
     until(&lander, &hub, |hub| held(hub, 300)).await;
-    assert!(shown().await?.contains("demo holds a lease of 300 s"));
+    assert!(
+        health(&fleet)
+            .await?
+            .contains("demo holds a lease of 300 s")
+    );
+    running.stop().await?;
+    Ok(())
+}
+
+async fn health(fleet: &Fleet) -> Result<String> {
+    let health = Draft::new("req.lander.health", json!({}));
+    let until = fleet.clock.now() + seconds(300);
+    let answer = fleet.hub("operator").request(health, until).await?;
+    let Answer::Reply(m) = answer else {
+        anyhow::bail!("no health")
+    };
+    Ok(m.body.to_string())
+}
+
+const REMADE: &str = "EVT was made again at";
+
+/// The ask lacks one fact. The EVT made again gives it at the very next
+/// place, so by the places alone the evidence would be complete.
+#[tokio::test]
+async fn nothing_lands_on_an_evt_made_again() -> Result<()> {
+    for restarted in [false, true] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        let mut facts = fleet.facts().await?;
+        let last = facts.pop().unwrap();
+        fleet.publish(&facts).await?;
+        let (mut lander, mut running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        until(&lander, &hub, |hub| !stated(hub, STATUS).is_empty()).await;
+        let through = fleet.hub("lander").events_tail().await?.seq;
+        hub.until(|hub| {
+            let mut w = hub.writes().into_iter();
+            w.any(|w| w.name == "doc.lander.evidence" && w.value["through"] == through)
+        })
+        .await;
+        assert!(!health(&fleet).await?.contains(REMADE));
+
+        let remake = async || {
+            hub.remake_stream("EVT");
+            for _ in 0..through {
+                let filler = Draft::new("evt.forge.comment", json!({}));
+                fleet.hub("forge").publish(filler).await?;
+            }
+            let forge = fleet.hub(&last.env.sender);
+            forge.publish(jetstream::draft(&last)).await
+        };
+        if restarted {
+            running.stop().await?;
+            remake().await?;
+            // The lease of the one that stopped ends.
+            fleet.clock.advance(seconds(600));
+            (lander, running) = fleet.start(fleet.site()).await?;
+        } else {
+            remake().await?;
+        }
+        let shown = health(&fleet).await?;
+        assert!(shown.contains(REMADE), "{shown}");
+        for _ in 0..2 {
+            tokio::select! {
+                biased;
+                () = idle.notified() => {}
+                () = hub.until(|h| !stated(h, GATE).is_empty()) => panic!("a gate"),
+                ended = lander.work() => panic!("{ended:?}"),
+            }
+            fleet.clock.advance(seconds(RETRY));
+        }
+        // The remake took what was stated before. Nothing was judged since.
+        for kind in [STATUS, GATE, REFUSED, LANDED] {
+            assert!(stated(&hub, kind).is_empty(), "{kind}");
+        }
+        assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The last judgement reads the tail after the attempt is saved.
+#[tokio::test]
+async fn an_evt_made_again_after_the_attempt_was_saved_stops_the_push() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        loop {
+            let written = hub.gate(&format!("wrote:{KEY}"));
+            written.reached().await;
+            let done = saved(&hub);
+            if done {
+                hub.remake_stream("EVT");
+            }
+            written.open();
+            if done {
+                return idle.notified().await;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = act => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    assert!(health(&fleet).await?.contains(REMADE));
     running.stop().await?;
     Ok(())
 }

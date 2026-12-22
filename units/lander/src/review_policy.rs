@@ -730,7 +730,7 @@ pub struct PolicyDoc {
 }
 
 impl PolicyDoc {
-    const RULES: &'static str = "doc.rules.rules";
+    pub(crate) const RULES: &'static str = "doc.rules.rules";
 
     pub async fn read(hub: &dyn Hub) -> Result<Self, String> {
         let current = hub

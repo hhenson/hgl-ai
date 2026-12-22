@@ -1,0 +1,212 @@
+use super::*;
+
+const RECEIVER: &str = "454349e422f05297191ead13e21d3db5";
+
+fn line(source: bool) -> String {
+    let (h, d) = ("a".repeat(40), "b".repeat(64));
+    let source = match source {
+        true => {
+            format!(r#","source":{{"pr":12,"head":"{h}","visit":"{d}","facts":"{d}","new":1}}"#)
+        }
+        false => String::new(),
+    };
+    format!("remote: hgl-receiver {{\"receiver\":\"{RECEIVER}\"{source}}}        \n")
+}
+
+#[test]
+fn an_answer_is_read_from_between_other_output() -> Result<()> {
+    let noise = "remote: hello\n";
+    let end = "error: failed to push some refs\n";
+    let answer = Answer::read(&format!("{noise}{}{end}", line(true)), Some(12))?;
+    assert_eq!(answer.receiver, RECEIVER);
+    assert_eq!(answer.source.unwrap().pr, 12);
+    assert!(Answer::read(&line(false), None)?.source.is_none());
+    Ok(())
+}
+
+#[test]
+fn an_answer_to_another_question_or_an_unreadable_one_is_none() {
+    let of = |n: u64| line(true).replace("\"pr\":12", &format!("\"pr\":{n}"));
+    for (output, pr) in [
+        (String::new(), None),
+        ("remote: hgl-receiver nonsense\n".into(), None),
+        (line(false), Some(12)),
+        (line(true), None),
+        (of(13), Some(12)),
+        (line(false).repeat(2), None),
+        (line(false).replace("4543", "45"), None),
+        (line(true).replace(&"b".repeat(64), "b"), Some(12)),
+    ] {
+        assert!(Answer::read(&output, pr).is_err(), "{output}");
+    }
+}
+
+#[test]
+fn a_refusal_belongs_to_its_attempt() {
+    let refusal = "remote: hgl-refused {\"nonce\":\"n-1\",\"reason\":\"the hub changed\",\
+        \"hub\":{\"stream\":\"EVT\",\"subject\":\"evt.builder.built\",\"after\":4,\"found\":7}}\n";
+    let r = Refusal::read(refusal, "n-1").unwrap();
+    assert_eq!(r.hub.unwrap().subject, "evt.builder.built");
+    assert!(Refusal::read(refusal, "n-2").is_none());
+    let nameless = "remote: hgl-refused {\"reason\":\"the mark states no valid attempt\"}\n";
+    assert!(Refusal::read(nameless, "n-1").is_none());
+    assert!(Refusal::read("fatal: the remote end hung up unexpectedly\n", "n-1").is_none());
+}
+
+#[test]
+fn the_message_keeps_the_nanoseconds_and_a_fence_states_no_landing() -> Result<()> {
+    let created = "2026-12-20T04:15:30.123456789Z";
+    let land = Land {
+        pr: 12,
+        base: "a".repeat(40),
+        head: "b".repeat(40),
+        visit: "c".repeat(64),
+        by: By::Rules,
+        evidence: Evidence {
+            issues: vec![7],
+            facts: "d".repeat(64),
+            hub: vec![Bound {
+                stream: "EVT".into(),
+                subject: "evt.roles.receipt".into(),
+                after: 4100,
+                created: created.parse()?,
+            }],
+            settings: digest(b"[landing]\n"),
+        },
+    };
+    let attempt = Attempt::new(RECEIVER, "n-1", Some(land));
+    let text = attempt.message()?;
+    let json = text.strip_prefix("lander mark\n\n").unwrap();
+    let v: serde_json::Value = serde_json::from_str(json)?;
+    assert_eq!(v["land"]["evidence"]["hub"][0]["created"], created);
+    assert_eq!((&v["v"], &v["land"]["by"]), (&1.into(), &"rules".into()));
+    assert_eq!(Attempt::of_message(&text)?, attempt);
+    let fence = Attempt::new(RECEIVER, "n-2", None).message()?;
+    assert!(!fence.contains("land\":"), "{fence}");
+    Ok(())
+}
+
+#[test]
+fn a_question_names_its_issues_by_commas() {
+    assert_eq!(question(12, &[7, 9]), ["hgl-pr=12", "hgl-issues=7,9"]);
+    assert_eq!(question(12, &[]), ["hgl-pr=12", "hgl-issues="]);
+}
+
+macro_rules! example {
+    ($path:literal) => {
+        serde_json::from_str::<serde_json::Value>(include_str!(concat!(
+            "../../../../contracts/",
+            $path,
+            ".json"
+        )))
+        .unwrap()
+    };
+}
+
+#[test]
+fn an_attempt_reads_as_its_contract_has_it_and_breaks_none() -> Result<()> {
+    for example in [
+        example!("lander/landing-attempt.v1.examples/ok/rules"),
+        example!("lander/landing-attempt.v1.examples/ok/no-issues"),
+        example!("lander/landing-attempt.v1.examples/ok/mark-alone"),
+    ] {
+        let attempt: Attempt = serde_json::from_value(example.clone())?;
+        let text = attempt.message()?;
+        assert_eq!(Attempt::of_message(&text)?, attempt);
+        let json = text.strip_prefix("lander mark\n\n").unwrap();
+        let mut stated: serde_json::Value = serde_json::from_str(json)?;
+        // No issue is stated as an empty list, which the contract reads the same.
+        if let Some(evidence) = stated.pointer_mut("/land/evidence")
+            && evidence["issues"] == serde_json::json!([])
+        {
+            evidence.as_object_mut().unwrap().remove("issues");
+        }
+        // The same time may have more digits.
+        let mut example = example;
+        for v in [&mut stated, &mut example] {
+            let places = v.pointer_mut("/land/evidence/hub");
+            for b in places.into_iter().flat_map(|h| h.as_array_mut().unwrap()) {
+                let created: Time = b["created"].as_str().unwrap().parse()?;
+                b["created"] = created.timestamp_nanos_opt().into();
+            }
+        }
+        assert_eq!(stated, example);
+    }
+    // This lander has no override to state.
+    let other = example!("lander/landing-attempt.v1.examples/ok/override");
+    assert!(serde_json::from_value::<Attempt>(other).is_err());
+
+    let good = example!("lander/landing-attempt.v1.examples/ok/rules");
+    let mut bad: Attempt = serde_json::from_value(good)?;
+    bad.land.as_mut().unwrap().visit = "4c94".into();
+    let why = bad.message().unwrap_err().to_string();
+    assert_eq!(why, "the attempt breaks landing-attempt.v1");
+    Ok(())
+}
+
+#[test]
+fn a_question_is_one_of_its_contract() {
+    for (pr, issues, example) in [
+        (
+            12,
+            &[7, 9][..],
+            example!("forge/receiver-question.v1.examples/ok/pr-and-issues"),
+        ),
+        (
+            12,
+            &[],
+            example!("forge/receiver-question.v1.examples/ok/pr-alone"),
+        ),
+    ] {
+        let asked: serde_json::Map<_, _> = question(pr, issues)
+            .iter()
+            .map(|o| o.split_once('=').unwrap())
+            .map(|(k, v)| (k.to_owned(), v.into()))
+            .collect();
+        assert_eq!(example["options"], serde_json::Value::Object(asked));
+    }
+}
+
+#[test]
+fn answers_and_refusals_are_read_as_their_contracts_have_them() -> Result<()> {
+    let answer = |v: &serde_json::Value, pr| Answer::read(&format!("remote: {ANSWER}{v}\n"), pr);
+    let source = example!("forge/receiver-answer.v1.examples/ok/source");
+    let read = answer(&source, Some(12))?.source.unwrap();
+    assert_eq!(read.visit, source["source"]["visit"]);
+    assert_eq!(read.facts, source["source"]["facts"]);
+    let alone = example!("forge/receiver-answer.v1.examples/ok/identity-alone");
+    assert_eq!(answer(&alone, None)?.receiver, alone["receiver"]);
+    for bad in [
+        example!("forge/receiver-answer.v1.examples/bad/no-receiver"),
+        example!("forge/receiver-answer.v1.examples/bad/source-without-facts"),
+        example!("forge/receiver-answer.v1.examples/bad/source-without-head"),
+        example!("forge/receiver-answer.v1.examples/bad/source-without-visit"),
+    ] {
+        let pr = bad.pointer("/source/pr").and_then(|v| v.as_u64());
+        assert!(answer(&bad, pr).is_err(), "{bad}");
+    }
+
+    let refusal =
+        |v: &serde_json::Value| Refusal::read(&format!("remote: {REFUSED}{v}\n"), "n-0001");
+    let hub = example!("forge/receiver-refusal.v1.examples/ok/hub-changed");
+    let read = refusal(&hub).unwrap();
+    assert_eq!(serde_json::to_value(read.hub)?, hub["hub"]);
+    let other = example!("forge/receiver-refusal.v1.examples/ok/another-reason");
+    let read = refusal(&other).unwrap();
+    assert_eq!(
+        (read.reason.into(), read.hub),
+        (other["reason"].clone(), None)
+    );
+    for none in [
+        example!("forge/receiver-refusal.v1.examples/ok/attempt-unreadable"),
+        example!("forge/receiver-refusal.v1.examples/bad/no-reason"),
+        example!("forge/receiver-refusal.v1.examples/bad/hub-without-after"),
+        example!("forge/receiver-refusal.v1.examples/bad/hub-without-found"),
+        example!("forge/receiver-refusal.v1.examples/bad/hub-without-nonce"),
+        example!("forge/receiver-refusal.v1.examples/bad/hub-without-stream"),
+        example!("forge/receiver-refusal.v1.examples/bad/hub-without-subject"),
+    ] {
+        assert!(refusal(&none).is_none(), "{none}");
+    }
+    Ok(())
+}

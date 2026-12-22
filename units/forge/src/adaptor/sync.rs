@@ -32,6 +32,29 @@ async fn timeline(repo: &ForgejoForge, api: &str, pr: u64) -> Result<Value, Stat
     .map_err(|_| UPSTREAM)
 }
 
+/// The last push record and the head that it names, if it names one. None:
+/// the timeline has no such record.
+pub(super) async fn latest_push(
+    repo: &ForgejoForge,
+    pr: u64,
+) -> Result<Option<(u64, Option<String>)>, StatusCode> {
+    let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
+    let rows = timeline(repo, &api, pr).await?;
+    let mut latest = None;
+    for row in rows.as_array().ok_or(UPSTREAM)? {
+        if row["type"] != "pull_push" {
+            continue;
+        }
+        let id = id(&row["id"]).map_err(|_| UPSTREAM)?;
+        let body = row["body"].as_str().ok_or(UPSTREAM)?;
+        let push: Push = serde_json::from_str(body).map_err(|_| UPSTREAM)?;
+        if latest.as_ref().is_none_or(|(last, _)| id > *last) {
+            latest = Some((id, push.commit_ids.last().cloned()));
+        }
+    }
+    Ok(latest)
+}
+
 /// A branch tip can move after closure and several status changes can
 /// share a second. The latest status row identifies the current closure.
 pub(super) async fn close_id(

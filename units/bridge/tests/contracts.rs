@@ -8,11 +8,14 @@ use hgl_ai_kit::{
         player::{Fixtures, PLAYED_HOST, Player, UnitToml},
     },
 };
+use replies::{builder_wrote, direct_wrote, ready_pass, tester_wrote};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 kit::command_player_test!();
 
+#[path = "contracts/replies.rs"]
+mod replies;
 #[path = "contracts/workers.rs"]
 mod workers;
 
@@ -817,11 +820,18 @@ async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_fir
     h.ack(&first).await;
     h.state("waiting", None).await;
     let later = h.send_task("queued").await;
-    let (ok, _) = h.p.contracts.examples("note.test.v1").unwrap();
-    let mut example = ok[0].value.clone();
+    let mut example = ready_pass(&h);
     example["env"]["about"]["ask"] = json!(id);
-    h.p.seat = "desk".into();
-    let (answer, place) = h.p.give(&example, false).unwrap();
+    tester_wrote(&h.p, &topic, id, &example["body"]).await;
+    // The topic asked, so the tester answers the topic.
+    let answer = "tested";
+    let about = serde_json::from_value(example["env"]["about"].clone()).unwrap();
+    let note = Draft::new("note.test", example["body"].clone())
+        .id(answer)
+        .about(about);
+    let tester = h.p.connect(&h.p.identity("tester"));
+    let asker = serde_json::from_value(topic.clone()).unwrap();
+    let place = tester.send_note_to(&asker, note).await.unwrap().place;
     h.ack(&place).await;
     h.ack(&later).await;
     assert_eq!(h.doc(TOPIC).await["asks"], json!([]));
@@ -1544,6 +1554,8 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     let (examples, _) = h.p.contracts.examples("note.test.v1").unwrap();
     let mut answer = examples[0].value.clone();
     answer["env"]["about"]["ask"] = json!("test-y");
+    let desk = json!({"kind":"control","name":"desk"});
+    answer["body"] = direct_wrote(&h.p, &desk, &test).await;
     h.p.seat = "desk".into();
     let (_, place) = h.p.give(&answer, false).unwrap();
     h.ack(&place).await;
@@ -2660,9 +2672,11 @@ async fn replay_after_cut(sent: bool, moved: bool) {
         usize::from(sent)
     );
     if sent {
-        let (examples, _) = h.p.contracts.examples("note.test.v1").unwrap();
-        let mut answer = examples[0].value.clone();
+        let mut answer = ready_pass(&h);
         answer["env"]["about"]["ask"] = ask["id"].clone();
+        let desk = json!({"kind":"control","name":"desk"});
+        let id = ask["id"].as_str().unwrap();
+        tester_wrote(&h.p, &desk, id, &answer["body"]).await;
         h.p.seat = "desk".into();
         let (_, place) = h.p.give(&answer, false).unwrap();
         h.ack(&place).await;

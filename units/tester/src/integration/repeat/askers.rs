@@ -367,9 +367,16 @@ async fn an_event_with_other_or_unusable_tests_starts_no_run() {
         (two.clone(), json!({"steps":["unit"],"times":1})),
         (two.clone(), json!({"steps":["unit"]})),
         (two.clone(), json!({"steps":["night"],"times":2})),
+        (
+            json!({"steps":["unit"],"times":2.0}),
+            json!({"steps":["unit"],"times":1}),
+        ),
         (json!({"steps":["unit","unit"]}), Value::Null),
         (json!({"steps":[]}), Value::Null),
-        (two, Value::Null),
+        (two.clone(), Value::Null),
+        // Each of these counts is two.
+        (json!({"steps":["unit"],"times":2.0}), Value::Null),
+        (json!({"steps":["unit"],"times":2.0}), two),
     ];
     let mut places = Vec::new();
     for (i, (asked, said)) in cases.iter().enumerate() {
@@ -407,22 +414,93 @@ async fn an_event_with_other_or_unusable_tests_starts_no_run() {
         [
             other.clone(),
             other.clone(),
+            other.clone(),
             other,
             unusable.clone(),
             unusable,
+            Handled::Done,
+            Handled::Done,
+            Handled::Done
+        ]
+    );
+    w.drained().await;
+    let h = p.connect("tester");
+    assert_eq!(h.doc_keys("doc.tester.run.").await.unwrap().len(), 3);
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), 3);
+    for note in notes {
+        assert_eq!(note.body["status"], "pass");
+        assert_eq!(note.body["tests"]["passed"], 2);
+    }
+    let mut starts = events(&p, "evt.tester.run");
+    starts.retain(|m| m.body["event"] == "started");
+    assert_eq!(starts.len(), 3);
+    assert!(starts.iter().all(|m| m.body["times"] == json!(2)));
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+/// The seat and the ask are right in each, so only the task tells them apart.
+#[tokio::test]
+async fn an_event_for_another_task_starts_no_run() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (packed, server) = pack(&p).await;
+    let seat = worker_seat("impl", "demo");
+    let good = ready(&p, seat, "20261220-020100-ab0010", "ask-one", &packed).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut places = Vec::new();
+    for (k, v) in [
+        ("issue", json!(8)),
+        ("issue", Value::Null),
+        ("repo", json!("other")),
+    ] {
+        let mut wrong = good.clone();
+        assert_ne!(wrong["env"]["about"][k], v);
+        wrong["env"]["id"] = format!("built-other-{}", places.len()).into();
+        let about = wrong["env"]["about"].as_object_mut().unwrap();
+        about.remove(k);
+        if !v.is_null() {
+            about.insert(k.into(), v);
+        }
+        places.push(p.give_raw(BUILT, &wrong).unwrap());
+    }
+    let mut wrong = good.clone();
+    wrong["env"]["id"] = "built-other-body".into();
+    wrong["body"]["repo"] = "other".into();
+    places.push(p.give_raw(BUILT, &wrong).unwrap());
+    places.push(p.give_raw(BUILT, &good).unwrap());
+    let last = places.last().unwrap();
+    let status = service
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
+        .await;
+    assert_eq!(status.stuck, None);
+    let of = |place: &Place| {
+        let mut all = status.handled.iter();
+        all.find(|(at, _, _)| at == place).unwrap().2.clone()
+    };
+    let other = Handled::Refused("build is for another task".into());
+    assert_eq!(
+        places.iter().map(of).collect::<Vec<_>>(),
+        [
+            other.clone(),
+            other.clone(),
+            other.clone(),
+            other,
             Handled::Done
         ]
     );
     w.drained().await;
     let h = p.connect("tester");
     assert_eq!(h.doc_keys("doc.tester.run.").await.unwrap().len(), 1);
-    assert!(events(&p, "evt.tester.not_run").is_empty());
-    let notes = events(&p, "note.test");
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].body["status"], "pass");
-    assert_eq!(notes[0].body["tests"]["passed"], 2);
-    let errors = p.check_published(&manifest);
-    assert!(errors.is_empty(), "{errors:?}");
+    let starts = events(&p, "evt.tester.run");
+    assert_eq!(starts[0].body["task"], json!({"repo":"demo","issue":7}));
+    assert_eq!(events(&p, "note.test").len(), 1);
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();
@@ -469,6 +547,7 @@ async fn a_rehearsal_that_states_its_scope_is_accepted_and_ends_as_retired() {
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let h = p.connect("tester");
+    rehearsals::store(&p, &fixture(&p, RUN, "rehearsal.json")).await;
     let (w, mut service) = start(&p, &e, dir.path()).await;
     for (i, (k, v)) in [
         ("times", json!(2)),

@@ -50,7 +50,7 @@ pub(super) async fn started(h: &dyn Hub, r: &Value) -> Result<()> {
     }
     if let Some(steps) = plan::selectors(r)? {
         v["tests"] = json!(steps);
-        v["times"] = json!(r["times"].as_u64().unwrap_or(1))
+        v["times"] = json!(plan::times(&r["times"])?)
     }
     h.publish(
         Draft::new("evt.tester.run", v)

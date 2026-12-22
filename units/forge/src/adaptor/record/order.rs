@@ -23,6 +23,43 @@ async fn last_push(hub: &dyn Hub, key: &str) -> Outcome<(u64, Option<Revision>)>
     }
 }
 
+/// What the stream last said of an open pull request.
+pub(in crate::adaptor) struct Published {
+    pub head: Option<String>,
+    /// The last push record that it accounts for; 0 for none.
+    pub push: u64,
+    pub progress: Option<sync::Progress>,
+}
+
+pub(in crate::adaptor) async fn published(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    pr: u64,
+) -> Outcome<Option<Published>> {
+    let about = About {
+        repo: Some(repo.repo.clone()),
+        pr: Some(pr),
+        ..Default::default()
+    };
+    let (push, _) = last_push(hub, &push_key(&about)).await?;
+    let doc = hub
+        .doc_get(&state_key(&about, "open"))
+        .await
+        .map_err(lookup_error)?;
+    doc.filter(|doc| doc.value["unpublished"] != true)
+        .map(|doc| {
+            Ok(Published {
+                head: crate::sha_at(&doc.value, "/open_head").map(str::to_owned),
+                push,
+                progress: match doc.value.get("progress") {
+                    Some(_) => Some(progress(&doc.value)?),
+                    None => None,
+                },
+            })
+        })
+        .transpose()
+}
+
 // Before open_head was stored, the event was the only source of the
 // published head. An exact opening digest also works after retention.
 async fn legacy_head(

@@ -99,6 +99,7 @@ mod tests {
         };
         let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
         let record = Record {
+            nonce: "n-0001".into(),
             ask: LandAsk {
                 repo: "demo".into(),
                 pr: 34,

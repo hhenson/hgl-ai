@@ -18,6 +18,7 @@ use std::{
 
 mod facts;
 mod hold;
+pub mod hub;
 mod record;
 
 pub const MARK: &str = "refs/lander/mark";
@@ -44,6 +45,8 @@ pub struct Config {
     database_wait: String,
     #[serde(default = "two_seconds")]
     source_wait: String,
+    #[serde(default = "two_seconds")]
+    hub_wait: String,
     /// How long the whole check may take, with the locks that it takes. Once it
     /// has passed only Git's own commit is left, and nothing interrupts that.
     #[serde(default = "ten_seconds")]
@@ -51,6 +54,20 @@ pub struct Config {
     /// After Git's commit: how long each lock may take to say that it was kept.
     #[serde(default = "two_seconds")]
     answer_wait: String,
+    /// The root-owned landing settings, where they are on this host.
+    #[serde(default)]
+    landing_settings: Option<PathBuf>,
+    /// A landing by the rules needs it. An override does not.
+    #[serde(default)]
+    hub: Option<Hub>,
+}
+
+/// The hub's address and the receiver's own credential file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hub {
+    url: String,
+    credential: PathBuf,
 }
 
 fn main_branch() -> String {
@@ -79,6 +96,7 @@ impl Config {
         for figure in [
             &cfg.database_wait,
             &cfg.source_wait,
+            &cfg.hub_wait,
             &cfg.check_limit,
             &cfg.answer_wait,
         ] {
@@ -247,13 +265,42 @@ pub struct Land {
     /// The source branch's newest move as the probe gave it. A return to the
     /// same commit is another visit.
     pub visit: String,
+    /// What the rules were judged on. An override omits it: it sets evidence
+    /// aside, never the head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Evidence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
     /// Issues whose labels the evidence used.
     #[serde(default)]
     pub issues: Vec<u64>,
-    /// Digest of the forge's review, thread and label state. An override
-    /// omits it: it sets evidence aside, never the head.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub facts: Option<String>,
+    /// Digest of the forge's review, thread and label state.
+    pub facts: String,
+    /// Every document, set of documents and event subject that was read.
+    pub hub: Vec<hub::Bound>,
+    /// SHA-256 of the landing settings file.
+    pub settings: String,
+}
+
+impl Land {
+    fn issues(&self) -> &[u64] {
+        self.rules.as_ref().map_or(&[], |r| &r.issues)
+    }
+}
+
+impl Evidence {
+    /// The file is on this host or it is not: then the lander's own read stands.
+    fn settings_unchanged(&self, cfg: &Config) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        if let Some(file) = &cfg.landing_settings {
+            let now = hex::encode(Sha256::digest(std::fs::read(file)?));
+            ensure!(now == self.settings, "the landing settings changed");
+        }
+        Ok(())
+    }
 }
 
 impl Attempt {
@@ -409,6 +456,15 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         (Some(main), Some(land)) => (main, land),
         _ => bail!("the mark and the pushed refs disagree"),
     };
+    if let Some(rules) = &land.rules {
+        ensure!(
+            rules
+                .hub
+                .iter()
+                .any(|b| b.stream == hgl_ai_kit::hub::EVENTS),
+            "the attempt binds no events"
+        );
+    }
     ensure!(main.old == land.base, "main is not at the attempt's base");
     ensure!(
         parents(&main.new)? == [land.base.as_str(), land.head.as_str()],
@@ -543,7 +599,15 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
         record::Record::open(place, here()?.1)?.check(&cfg.main())?;
         if let Some(ask) = ask {
             let land = &ask.land;
-            facts::read(&cfg, &ask.dir, ask.repo, land.pr, &land.issues)?.require(land)?;
+            facts::read(&cfg, &ask.dir, ask.repo, land.pr, land.issues())?.require(land)?;
+            if let Some(rules) = &land.rules {
+                rules.settings_unchanged(&cfg)?;
+                let runtime = hub::runtime()?;
+                hub::within(&runtime, wait(&cfg.hub_wait)?, async {
+                    let reader = hub::Reader::open(&cfg).await?;
+                    reader.unchanged(&rules.hub).await
+                })?;
+            }
         }
     }
     Ok(())

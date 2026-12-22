@@ -1,0 +1,767 @@
+//! The risk evidence at a dispatch: asked for once, proven, and held to the
+//! last read before the push.
+use super::*;
+use adaptor::{closes, closes_moved, subject};
+use hgl_ai_kit::{Reply, State as Said};
+use service::{
+    Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, landed, row, saved, stated, until,
+};
+
+async fn queued(hub: &MemoryHub, r: &Rig) -> Result<(Journal, Peers)> {
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let (ask, _, peers) = dispatch_inputs(r, hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&ask, h.clock().now()).await?;
+    Ok((journal, peers))
+}
+
+async fn unmoved(r: &Rig) -> Result<()> {
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
+    type Reshape = fn(&mut Option<Reply>);
+    type Rewrite = fn(&mut Value);
+    let same: Reshape = |_| {};
+    let keep: Rewrite = |_| {};
+    let r = Rig::new().await?;
+    let cases: [(&str, Reshape, Rewrite); 12] = [
+        (
+            "the forge refused to refresh the risk: too large",
+            |reply| *reply = Some(Reply::refused("too large")),
+            keep,
+        ),
+        (
+            "the risk refresh is not of this request",
+            |reply| *reply = reply.take().map(Reply::repeated),
+            keep,
+        ),
+        (
+            "incomplete reply to a risk refresh",
+            |reply| *reply = Some(Reply::done()),
+            keep,
+        ),
+        (
+            "the risk evidence is not of this refresh",
+            |reply| {
+                let value = reply.as_mut().unwrap().value.as_mut().unwrap();
+                value["refresh"] = json!("rf-9");
+            },
+            keep,
+        ),
+        ("the risk evidence is not of this refresh", same, |doc| {
+            doc["read"]["refresh"]["asks"] = json!(["another"])
+        }),
+        ("risk evidence is older than EVT 1", same, |doc| {
+            doc["read"]["refresh"]["through"] = json!(0)
+        }),
+        ("risk evidence of another stay at the head", same, |doc| {
+            doc["read"]["visit"] = json!({"by":"push","push":3})
+        }),
+        ("closing issues unknown", same, |doc| {
+            doc["read"]["complete"] = json!(false);
+            doc["read"]["closing"] = json!({"state":"unknown","reason":"cut"});
+        }),
+        ("PR tier 2 below minimum 3", same, |doc| {
+            doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "risk-high"])
+        }),
+        ("PR tier 2 below minimum 3", same, |doc| {
+            doc["read"]["complete"] = json!(false);
+            doc["read"]["subjects"][1]["transitions"] = json!({"state":"unknown","reason":"cut"});
+        }),
+        (
+            "events of a closing issue are still to be read",
+            same,
+            |doc| closes(doc, subject("acme/tools", 7, &[])),
+        ),
+        (
+            "owner-question label on PR, task or closing issue",
+            same,
+            |doc| {
+                doc["read"]["subjects"][1]["labels"]["names"] =
+                    json!(["risk:ordinary", "needs-owner"])
+            },
+        ),
+    ];
+    for (why, reply, result) in cases {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, peers) = queued(&hub, &r).await?;
+        peers.adaptor.on_reply(reply);
+        peers.adaptor.on_result(result);
+        let sent = journal
+            .attempt(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(9),
+            )
+            .await;
+        assert_eq!(sent.unwrap_err().to_string(), why);
+        assert!(journal.record().is_none(), "{why}");
+        assert_eq!(peers.adaptor.asked(), 1, "{why}");
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
+/// The refresh names one more closing issue than the receiver was asked about.
+/// Events of another owner's issue with its name and number were read.
+#[tokio::test]
+async fn a_closing_issue_that_the_receiver_was_not_asked_about_starts_no_attempt() -> Result<()> {
+    let r = Rig::new().await?;
+    let known = [("demo".to_owned(), 77)].into();
+    for (issues, why) in [
+        (
+            vec![12],
+            Some("the forge's receiver was not asked about issue #77"),
+        ),
+        (vec![12, 77], None),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, mut peers) = queued(&hub, &r).await?;
+        peers.asked.issues = issues;
+        peers
+            .adaptor
+            .on_result(|doc| closes(doc, subject("acme/demo", 77, &[])));
+        let mut gate = peers.gate();
+        gate.issues = &known;
+        let position = async || Ok(9);
+        let sent = journal
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .await;
+        let Some(why) = why else {
+            sent?;
+            continue;
+        };
+        assert_eq!(sent.unwrap_err().to_string(), why);
+        assert!(journal.record().is_none());
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
+/// The hub does not say when the stream of a bound place was made.
+#[tokio::test]
+async fn a_bound_place_without_an_answer_starts_no_attempt() -> Result<()> {
+    let r = Rig::new().await?;
+    for stream in ["EVT", "KV_doc_rules", "KV_doc_owner", "KV_doc_forge"] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, peers) = queued(&hub, &r).await?;
+        hub.cut(&format!("stream:{stream}"), 0);
+        let gate = peers.gate();
+        let position = async || Ok(9);
+        let sent = journal
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .await;
+        assert!(sent.is_err(), "{stream}");
+        assert!(journal.record().is_none(), "{stream}");
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_question_on_the_first_name_of_a_moved_closing_issue_holds() -> Result<()> {
+    let r = Rig::new().await?;
+    let moved = [("demo".to_owned(), 17), ("tools".to_owned(), 5)].into();
+    for (issue, held) in [("demo#17", true), ("tools#5", true), ("demo#18", false)] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, peers) = queued(&hub, &r).await?;
+        peers.adaptor.on_result(|doc| {
+            closes_moved(doc, ("acme/demo", 17), subject("acme/tools", 5, &[]));
+        });
+        let id = "q-0123abcd";
+        let question = json!({"id":id,"kind":"question","title":"choice","state":"open",
+            "issue":issue,"seat":"seat-a","created_at":"20261127T100000Z",
+            "updated_at":"20261127T100000Z","seq":1});
+        let owner = hub.connect("owner");
+        owner
+            .doc_create(&format!("doc.owner.thread.{id}"), question)
+            .await?;
+        let mut gate = peers.gate();
+        gate.issues = &moved;
+        let position = async || Ok(9);
+        let sent = journal
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .await;
+        if held {
+            let why = sent.unwrap_err().to_string();
+            assert_eq!(why, "open owner question on PR, task or closing issue");
+            unmoved(&r).await?;
+        } else {
+            // Last, since it moves `main`.
+            sent?;
+        }
+    }
+    Ok(())
+}
+
+/// `through` is the tail when the forge was read. Other work published since
+/// the lander's own read puts it past that, and the attempt goes on.
+#[tokio::test]
+async fn evidence_read_after_events_of_other_work_still_lands() -> Result<()> {
+    let r = Rig::new().await?;
+    let (hub, _) = MemoryHub::scripted();
+    let (mut journal, peers) = queued(&hub, &r).await?;
+    peers
+        .adaptor
+        .on_result(|doc| doc["read"]["refresh"]["through"] = json!(50));
+    let gate = peers.gate();
+    let position = async || Ok(9);
+    journal
+        .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+        .await?;
+    let landed = journal.record().unwrap().staged.merge.clone();
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, landed);
+    Ok(())
+}
+
+/// The adaptor writes again after the attempt is saved, with the same labels
+/// and no event: once during the second check, once during the last tail read.
+#[tokio::test]
+async fn a_document_written_again_before_the_push_blocks_it() -> Result<()> {
+    for at in [2, 3] {
+        let r = Rig::new().await?;
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, peers) = queued(&hub, &r).await?;
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let position = async || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == at {
+                peers.adaptor.refresh(34, &r.staged.head, None).await?;
+            }
+            Ok(9)
+        };
+        let sent = journal
+            .attempt(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                position,
+            )
+            .await;
+        let why = sent.unwrap_err().to_string();
+        assert!(why.contains("risk evidence changed during gate"), "{why}");
+        assert!(journal.record().is_some());
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
+/// The adaptor states an edit at the same head while the lander is at its
+/// last read of the hub, and has not written the document again yet.
+#[tokio::test]
+async fn an_edit_delivered_during_the_last_read_stops_the_push() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let read = facts.iter().find(|m| m.body["kind"] == "pull-request-read");
+    let mut edited = read.unwrap().clone();
+    edited.env.id = "edited".into();
+    edited.body = json!({"kind":"pull-request-edited","revision":{
+        "updated_at":"2026-12-22T09:00:00Z","fingerprint":"b".repeat(64)}});
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let document = format!("get:{}", adaptor::key(34));
+    let act = async {
+        hub.until(saved).await;
+        // Both checks held once it says ready. Of the two reads of the
+        // document that follow, the last tail read is before the second.
+        let mut last = 0;
+        loop {
+            let read = hub.gate(&document);
+            read.reached().await;
+            last += readies(&hub);
+            if last == 2 {
+                let forge = fleet.hub("forge");
+                let place = forge.publish(jetstream::draft(&edited)).await?.place.seq;
+                let taken = |w: &Value| w["through"].as_u64() >= Some(place);
+                let evidence = "doc.lander.evidence";
+                hub.until(|hub| {
+                    let mut writes = hub.writes().into_iter();
+                    writes.any(|w| w.name == evidence && taken(&w.value))
+                })
+                .await;
+                read.open();
+                break;
+            }
+            read.open();
+        }
+        let over = |hub: &MemoryHub| {
+            let missed = |w: &Value| w["attempt"]["state"] == "Missed";
+            hub.writes().iter().any(|w| missed(&w.value)) || !stated(hub, LANDED).is_empty()
+        };
+        hub.until(over).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    // The lander stopped it, not the receiver.
+    assert!(attempts(&fleet.rig.primary).is_empty());
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The adaptor writes the document again while the attempt is saved: the
+/// second check refuses the proof, and no status has said ready. The next
+/// attempt has its own proof and lands.
+#[tokio::test]
+async fn an_ask_is_not_called_ready_when_its_document_changes_at_the_save() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let state = |hub: &MemoryHub, is: &str| {
+        let mut writes = hub.writes().into_iter();
+        writes.any(|w| w.name == KEY && w.value["attempt"]["state"] == is)
+    };
+    let act = async {
+        // The first write after the save is held: the second check follows.
+        loop {
+            let write = hub.gate(&format!("put:{KEY}"));
+            write.reached().await;
+            if saved(&hub) {
+                let head = &fleet.rig.staged.head;
+                fleet.adaptor.refresh(34, head, None).await?;
+                write.open();
+                break;
+            }
+            write.open();
+        }
+        hub.until(|hub| state(hub, "Missed") || landed(hub)).await;
+        assert!(!landed(&hub));
+        assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        wake(&fleet, "read-again").await?;
+        hub.until(landed).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!((readies(&hub), fleet.adaptor.asked()), (1, 2));
+    running.stop().await?;
+    Ok(())
+}
+
+/// A finding is stated after both checks held, and is not delivered here: the
+/// last read of the tail finds it. The missed attempt is not called ready.
+#[tokio::test]
+async fn an_event_at_the_tail_stops_the_push_and_takes_ready_back() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let mut late = facts.last().unwrap().clone();
+    assert_eq!(late.env.kind, "evt.forge.review");
+    late.env.id = "late".into();
+    late.body["blocking"] = json!(1);
+    late.body["unresolved"] = json!(1);
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let document = format!("get:{}", adaptor::key(34));
+    let act = async {
+        loop {
+            let read = hub.gate(&document);
+            read.reached().await;
+            if readies(&hub) == 1 {
+                running.stop().await?;
+                // Without a new document, so that only the tail shows it.
+                let forge = fleet.hub("forge");
+                forge.publish(jetstream::draft(&late)).await?;
+                read.open();
+                break;
+            }
+            read.open();
+        }
+        let over = |hub: &MemoryHub| {
+            let last = stated(hub, STATUS).pop();
+            landed(hub) || last.is_some_and(|m| m.body["outcome"] != "ready")
+        };
+        hub.until(over).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    Ok(())
+}
+
+/// An event delivered while the mark commit is written, after every read.
+#[tokio::test]
+async fn news_delivered_while_the_mark_is_written_stops_the_push() -> Result<()> {
+    let r = Rig::new().await?;
+    let (hub, _) = MemoryHub::scripted();
+    let (mut journal, peers) = queued(&hub, &r).await?;
+    // Whether the workspace holds the mark commit of a landing.
+    let written = || {
+        let all = ["cat-file", "--batch-all-objects", "--batch"];
+        let mut git = std::process::Command::new("git");
+        let git = git.arg("--git-dir").arg(r.remote.ws.path()).args(all);
+        let objects = git.output().unwrap();
+        assert!(objects.status.success());
+        String::from_utf8_lossy(&objects.stdout).contains("\"land\":{")
+    };
+    let mut gate = peers.gate();
+    gate.news = &written;
+    let position = async || Ok(9);
+    let sent = journal
+        .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+        .await;
+    let why = sent.unwrap_err().to_string();
+    assert_eq!(why, "news of the change during the last checks");
+    assert!(attempts(&r.primary).is_empty());
+    unmoved(&r).await?;
+    // Nothing was pushed, so it does not count as an attempt.
+    journal.recover(&r.remote).await?;
+    assert!(journal.counted().is_empty());
+    Ok(())
+}
+
+/// The read asked for by the attempt finds a risk-high that no event showed.
+#[tokio::test]
+async fn an_ask_is_not_called_ready_before_its_own_read_is_judged() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        if doc["read"]["refresh"]["asks"].is_array() {
+            doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "risk-high"]);
+        }
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        hub.until(|_| fleet.adaptor.asked() == 1).await;
+        assert_eq!(readies(&hub), 0);
+        wake(&fleet, "read-again").await?;
+        hub.until(|hub| line_one(hub, "below minimum 3")).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(fleet.adaptor.asked(), 1);
+    assert_eq!(readies(&hub), 0);
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
+fn readies(hub: &MemoryHub) -> usize {
+    let all = stated(hub, STATUS);
+    all.iter().filter(|m| m.body["outcome"] == "ready").count()
+}
+
+fn labelled(id: &str, repo: &str, number: u64, names: &[&str]) -> Message {
+    let bytes =
+        include_bytes!("../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json");
+    let mut m = Message::decode(bytes, Place::new("EVT", 1)).unwrap();
+    m.env.id = id.into();
+    let about = m.env.about.as_mut().unwrap();
+    (about.repo, about.issue) = (Some(repo.into()), None);
+    m.body["number"] = json!(number);
+    m.body["names"] = json!(names);
+    m.body["labels"] = json!((1..=names.len()).collect::<Vec<_>>());
+    m
+}
+
+fn line_one(hub: &MemoryHub, said: &str) -> bool {
+    stated(hub, STATUS)
+        .iter()
+        .any(|m| row(m, 1).1.contains(said))
+}
+
+/// A read at the same head wakes the loop of `demo`, which an event of
+/// another repository does not, and leaves the document current.
+async fn wake(fleet: &Fleet, id: &str) -> Result<()> {
+    let facts = fleet.facts().await?;
+    let read = facts.iter().find(|m| m.body["kind"] == "pull-request-read");
+    let mut read = read.unwrap().clone();
+    read.env.id = id.into();
+    fleet.hub("forge").publish(jetstream::draft(&read)).await?;
+    Ok(())
+}
+
+/// An issue of another repository, which the change closes, turns risk-high
+/// after the attempt is saved. Nothing lands until the owner has cleared it.
+#[tokio::test]
+async fn a_closing_issue_raised_after_the_save_holds_the_landing_until_the_owner_clears_it()
+-> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let names = Arc::new(std::sync::Mutex::new((vec![], json!([]))));
+    let now = names.clone();
+    fleet.adaptor.on_result(move |doc| {
+        let (labels, latest) = now.lock().unwrap().clone();
+        let mut issue = subject("acme/tools", 7, &labels);
+        issue["transitions"]["latest"] = latest;
+        closes(doc, issue);
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let head = fleet.rig.staged.head.clone();
+    let act = async {
+        hub.until(saved).await;
+        *names.lock().unwrap() = (vec!["risk-high"], json!([]));
+        let raised = labelled("raised", "tools", 7, &["risk-high"]);
+        // The event alone stops it: the document still stands as it was.
+        fleet.publish(&[raised]).await?;
+        let over = |hub: &MemoryHub| {
+            let missed = |w: &Value| w["attempt"]["state"] == "Missed";
+            hub.writes().iter().any(|w| missed(&w.value)) || !stated(hub, LANDED).is_empty()
+        };
+        hub.until(over).await;
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        fleet.adaptor.refresh(34, &head, None).await?;
+        wake(&fleet, "read-1").await?;
+        hub.until(|hub| line_one(hub, "below minimum 3")).await;
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        let owner = json!({"id":8,"login":"Owner","owner":true});
+        let removed = json!([{"label":"risk-high","action":"removed","id":9,
+            "at":"2026-12-22T09:00:00Z","actor":owner}]);
+        *names.lock().unwrap() = (vec![], removed);
+        fleet
+            .publish(&[labelled("cleared", "tools", 7, &[])])
+            .await?;
+        fleet.adaptor.refresh(34, &head, None).await?;
+        wake(&fleet, "read-2").await?;
+        hub.until(|hub| !stated(hub, LANDED).is_empty()).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(stated(&hub, LANDED).len(), 1);
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+const NOT_JUDGED: (&str, &str) = ("missing", "not judged: an earlier prerequisite is unmet");
+
+/// No event ever showed the task's labels, as for a task labelled before the
+/// hub existed. This one review is enough for a standard task only.
+#[tokio::test]
+async fn a_task_without_a_label_event_is_reviewed_by_the_documents_labels() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let names = Arc::new(std::sync::Mutex::new(vec!["risk:ordinary"]));
+    let now = names.clone();
+    fleet.adaptor.on_result(move |doc| {
+        doc["read"]["subjects"][1]["labels"]["names"] = json!(*now.lock().unwrap());
+        // A closing issue's class is not the task's.
+        closes(doc, subject("acme/tools", 7, &["complexity:standard"]));
+    });
+    let mut facts = fleet.facts().await?;
+    facts.retain(|m| m.env.kind != "evt.forge.issue");
+    for m in facts
+        .iter_mut()
+        .filter(|m| m.env.kind == "evt.roles.receipt")
+    {
+        m.env.model = Some("gpt-6-sol".into());
+        m.body["model"] = json!("gpt-6-sol");
+        m.body["family"] = json!("another");
+    }
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let second = |hub: &MemoryHub| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| row(&m, 2).1.contains("final"))
+    };
+    let either = |hub: &MemoryHub| second(hub) || !stated(hub, LANDED).is_empty();
+    until(&lander, &hub, either).await;
+    assert!(second(&hub) && stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.adaptor.asked(), 0);
+    *names.lock().unwrap() = vec!["risk:ordinary", "complexity:standard"];
+    let head = &fleet.rig.staged.head;
+    fleet.adaptor.refresh(34, head, None).await?;
+    wake(&fleet, "read-again").await?;
+    until(&lander, &hub, |hub| !stated(hub, LANDED).is_empty()).await;
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finding_without_a_document_is_shown_and_ends_the_ask_once_there_is_one() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let mut facts = fleet.facts().await?;
+    for m in &mut facts {
+        if m.env.kind == "evt.roles.receipt" {
+            m.body["verdict"] = json!("findings");
+        }
+        fleet
+            .hub(&m.env.sender)
+            .publish(jetstream::draft(m))
+            .await?;
+    }
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| line_one(hub, "no risk evidence")).await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(row(&last, 2), NOT_JUDGED);
+    let (status, why) = row(&last, 4);
+    assert_eq!(status, "missing");
+    assert!(why.starts_with("review findings at EVT "), "{why}");
+    assert!(stated(&hub, REFUSED).is_empty());
+    let head = &fleet.rig.staged.head;
+    fleet.adaptor.refresh(34, head, None).await?;
+    wake(&fleet, "read-again").await?;
+    until(&lander, &hub, |hub| !stated(hub, REFUSED).is_empty()).await;
+    assert_eq!(stated(&hub, REFUSED)[0].body["failure"], "findings");
+    running.stop().await?;
+    Ok(())
+}
+
+fn service_seconds(n: u32) -> chrono::Duration {
+    hgl_ai_lander::settings::seconds(n)
+}
+
+#[tokio::test]
+async fn without_a_document_the_ask_waits_and_says_so() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let facts = fleet.facts().await?;
+    for m in &facts {
+        let event = jetstream::draft(m);
+        fleet.hub(&m.env.sender).publish(event).await?;
+    }
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| line_one(hub, "no risk evidence")).await;
+    // The rules here accept this review for a class that is `unknown`.
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(row(&last, 2), NOT_JUDGED);
+    assert_eq!(fleet.adaptor.asked(), 0);
+    let head = &fleet.rig.staged.head;
+    fleet.adaptor.refresh(34, head, None).await?;
+    wake(&fleet, "read-again").await?;
+    until(&lander, &hub, |hub| !stated(hub, LANDED).is_empty()).await;
+    assert_eq!(fleet.adaptor.asked(), 1);
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// The forge does not answer within the figure in force, then refuses. Each
+/// try asks under a new id, and no status says ready before the proof.
+#[tokio::test]
+async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Played::Pass).await?;
+    fleet.figures(&format!("retry_seconds={RETRY}\nrisk_seconds=7"))?;
+    let mut tries = 0;
+    fleet.adaptor.on_reply(move |reply| {
+        tries += 1;
+        match tries {
+            1 => *reply = None,
+            2 => *reply = Some(Reply::refused("too large")),
+            _ => {}
+        }
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted);
+    let ask = "req.forge.refresh-risk";
+    let act = async {
+        hub.until(|hub| stated(hub, ask).len() == 1).await;
+        fleet.clock.advance(service_seconds(7));
+        for why in [
+            "the forge did not refresh the risk in time",
+            "the forge refused to refresh the risk: too large",
+        ] {
+            idle.notified().await;
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            assert!(!saved(&hub));
+            let last = stated(&hub, STATUS).pop().unwrap();
+            assert_eq!(row(&last, 1), ("missing", why));
+            assert_eq!(readies(&hub), 0);
+            fleet.clock.advance(service_seconds(RETRY));
+        }
+        hub.until(|hub| !stated(hub, LANDED).is_empty()).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let asks = stated(&hub, ask);
+    assert_eq!(asks.len(), 3);
+    let ids: std::collections::BTreeSet<_> = asks.iter().map(|m| &m.env.id).collect();
+    assert_eq!(ids.len(), 3);
+    assert!(asks.iter().all(|m| m.env.sender == "lander"));
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(last.body["outcome"], "ready");
+    running.stop().await?;
+    Ok(())
+}
+
+/// Stopped after the save and before the push: the next lander settles the
+/// attempt and asks again before its own.
+#[tokio::test]
+async fn a_restart_before_the_push_asks_again() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, saved).await;
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(service_seconds(600));
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| !stated(hub, LANDED).is_empty()).await;
+    let asks = fleet.adaptor.asks.lock().unwrap().clone();
+    assert_eq!(asks.len(), 2);
+    assert_ne!(asks[0].env.id, asks[1].env.id);
+    assert_eq!(asks[0].body["visit"], json!({"by":"opened"}));
+    running.stop().await?;
+    Ok(())
+}
+
+/// However long the setting, a silent forge is not waited for past the lease.
+#[tokio::test]
+async fn the_wait_for_the_forge_ends_with_the_lease() -> Result<()> {
+    let r = Rig::new().await?;
+    let (hub, clock) = MemoryHub::scripted();
+    let (mut journal, peers) = queued(&hub, &r).await?;
+    peers.adaptor.on_reply(|reply| *reply = None);
+    let mut gate = peers.gate();
+    gate.risk_wait = TTL * 100;
+    let position = async || Ok(9);
+    let sent = journal.attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
+    let expire = async {
+        hub.until(|hub| !stated(hub, "req.forge.refresh-risk").is_empty())
+            .await;
+        clock.advance(TTL);
+        std::future::pending::<()>().await
+    };
+    let why = tokio::select! {
+        sent = sent => sent.unwrap_err().to_string(),
+        () = expire => unreachable!(),
+    };
+    assert_eq!(why, "the forge did not refresh the risk in time");
+    assert!(journal.record().is_none());
+    unmoved(&r).await
+}

@@ -112,7 +112,10 @@ fn check_scope(r: &Value) -> Result<()> {
         return Ok(());
     }
     same("build", Value::Null)?;
-    same("times", 1.into())?;
+    ensure!(
+        crate::plan::times(&r["times"])? == crate::plan::times(&plan["times"])?,
+        "times is not the one asked for"
+    );
     // A request can leave these to its build. A record can leave out `for`.
     for k in ["purpose", "unit", "repo"] {
         if !plan[k].is_null() {
@@ -163,7 +166,7 @@ pub fn of(r: &Value) -> Result<Option<Asker>> {
 
 /// A build event restates its request. Check it against the builder's record:
 /// a run for a role needs that role's own request, with the bridge's stamp,
-/// for the same tests, as often and on the same artifact.
+/// for the same task and tests, as often and on the same artifact.
 pub fn check_build(r: &Value, b: &Value) -> Result<()> {
     let event = &r["asked"]["event"];
     if event["kind"] != "evt.builder.built" {
@@ -188,13 +191,22 @@ pub fn check_build(r: &Value, b: &Value) -> Result<()> {
         asked == asker && target(b)?.is_none_or(|seat| seat == asker.seat),
         "build answers another ask"
     );
+    // The run's output goes with its task, and a closed task ends the run. An
+    // event for a role always names one. A saved record can leave out `about`.
+    let task = &request["env"]["about"];
+    let about = &r["about"];
+    ensure!(
+        r["repo"] == task["repo"]
+            && (about.is_null() || ["repo", "issue"].iter().all(|k| about[k] == task[k])),
+        "build is for another task"
+    );
     // A run of anything else would answer an ask that it did not carry out.
-    let times = |v: &Value| v.as_u64().unwrap_or(1);
+    let times = crate::plan::times(&event["times"])?;
     let body = &request["body"];
     for own in [b, body] {
         ensure!(
             event["steps"] == own["test"]["steps"]
-                && times(&event["times"]) == times(&own["test"]["times"])
+                && times == crate::plan::times(&own["test"]["times"])?
                 && r["for"] == own["for"],
             "build was asked for other tests"
         );
@@ -324,8 +336,9 @@ mod tests {
     fn a_build_answers_only_the_role_that_asked_for_it() {
         let examples = crate::examples::Examples::new();
         let p = Player::new(&examples.roots()).unwrap();
-        let run = example(&p, "doc.tester.run.v2", "ready-worker.json");
+        let mut run = example(&p, "doc.tester.run.v2", "ready-worker.json");
         let good = example(&p, "doc.builder.build.v2", "ready-worker.json");
+        run["about"] = good["asked"]["request"]["env"]["about"].clone();
         check_build(&run, &good).unwrap();
         let landed = example(
             &p,
@@ -342,6 +355,8 @@ mod tests {
             ("/asked/request/env/role", Value::Null),
             ("/asked/request/env/seat_parts", Value::Null),
             ("/asked/request/env/seat_parts", seat),
+            ("/asked/request/env/about/issue", json!(8)),
+            ("/asked/request/env/about/repo", json!("other")),
             ("/asked/request/env/id", json!("ask-other")),
             ("/asked/request/env/kind", json!("req.tester.run")),
             ("/asked/request/body/purpose", json!("iterate")),
@@ -377,6 +392,8 @@ mod tests {
             own["test"] = test.clone();
             own["for"] = event["for"].clone();
         }
+        run["about"] = json!({"repo":"x","issue":7});
+        good["asked"]["request"]["env"]["about"] = run["about"].clone();
         // The record can leave out the build under test. No run starts so.
         assert!(check_build(&run, &good).is_err());
         run["for"] = event["for"].clone();
@@ -395,6 +412,15 @@ mod tests {
                 let e = check_build(&run, &b).unwrap_err().to_string();
                 assert_eq!(e, "build was asked for other tests", "{own}{at}");
             }
+        }
+        // A count is a number, however it is spelled.
+        for (text, same) in [("2.0", true), ("2e0", true), ("1.0", false), ("1e0", false)] {
+            let mut b = good.clone();
+            for own in ["", "/asked/request/body"] {
+                let test = b.pointer_mut(&format!("{own}/test")).unwrap();
+                test["times"] = serde_json::from_str(text).unwrap();
+            }
+            assert_eq!(check_build(&run, &b).is_ok(), same, "{text}");
         }
         // No count asks for one run of each.
         let mut once = run.clone();
