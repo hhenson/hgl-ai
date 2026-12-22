@@ -71,16 +71,6 @@ pub fn ready(about: &About, branch: &str) -> Draft {
     ready
 }
 
-/// The forge's read of the open pull request, which the lander needs. The adaptor
-/// does not publish it yet (hgl-ai#3378): drop this once it does.
-pub fn read(about: &About) -> Draft {
-    let body = json!({
-        "kind": "pull-request-read", "draft": false, "bot": "none",
-        "unresolved": 0, "checks": "none",
-    });
-    Draft::new("evt.forge.pr", body).about(about.clone())
-}
-
 /// Answer each gate request with a build and a test run that pass. `tree`: of
 /// the merge that is gated.
 pub async fn gate(builder: NatsHub, tester: NatsHub, tree: String, recipe: u64) {

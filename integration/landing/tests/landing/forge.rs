@@ -181,6 +181,13 @@ impl Forge {
         self.git(who, &["push", "-q", &url, &format!("{commit}:{name}")]);
     }
 
+    /// Wait until the forge has recorded every push. It does so from a queue. A
+    /// branch recorded after its pull request never binds (hgl-ai#2980), and
+    /// between a task's push and its Ready there are minutes, not a second.
+    pub fn recorded(&self) {
+        ok(&mut admin(&self.root, &["manager", "flush-queues"]));
+    }
+
     /// The repository as Forgejo stores it.
     pub fn bare(&self) -> PathBuf {
         self.root.join("repos/owner/demo.git")

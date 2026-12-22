@@ -248,6 +248,7 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
     let head = forge.commit("writer", &[&main], &files);
     let tree = forge.git("writer", &["rev-parse", &format!("{head}^{{tree}}")]);
     forge.push("writer", &head, &format!("refs/heads/{BRANCH}"));
+    forge.recorded();
     let rule = json!({"rule_name": "main", "enable_push": true,
         "enable_push_whitelist": true, "push_whitelist_usernames": ["lander"]});
     forge
@@ -365,8 +366,6 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
             v["seen"]["2"].is_object()
         })
         .await;
-        let stand_in = connect("forge").await;
-        stand_in.publish(peers::read(&about)).await.unwrap();
         bridge.publish(peers::turn(&about, &main)).await.unwrap();
         bridge.publish(peers::review(&about, &main)).await.unwrap();
         let ask = Draft::new("req.lander.land", json!({})).about(about.clone());
