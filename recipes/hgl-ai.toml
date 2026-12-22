@@ -205,7 +205,9 @@ needs = ["tool:cargo", "tool:git"]
 # read that fails, fails the step.
 [[step]]
 name = "v3"
-env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_BASE_COMPARISON = "tree" }
+# No HGL_AI_BASE_COMPARISON = "tree" here or in v3-hub: `units/checks change` finds a
+# batch's members by commit ancestry, so a pass holds for its base commit only (hgl-ai#2932).
+env = { HGL_AI_REQUIRES_BASE = "fallback" }
 # The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
 on = ["pull-request"]
 run = """
@@ -239,7 +241,7 @@ needs = ["tool:cargo", "tool:git", "tool:nats-server"]
 
 [[step]]
 name = "v3-hub"
-env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_BASE_COMPARISON = "tree" }
+env = { HGL_AI_REQUIRES_BASE = "fallback" }
 # The units of ci/v3-hub-units.txt, which run on the hub host only.
 on = ["pull-request"]
 run = """

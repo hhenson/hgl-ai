@@ -1180,6 +1180,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
       commit ID, message, date or ancestry; `git merge-base HEAD <base>` is the base
       itself in a prepared checkout. The builder's `completion.<delivery>` must prove the
       verdict, its `tree=` and its `base-tree=`; anything absent or different builds again.
+      hgl-ai's `v3` steps read ancestry and do not opt in, so an hgl-ai pass still holds
+      for its base commit only.
     - A Land citation covers a required verdict only with a pass of the active recipe. On
       another base it covers one only where the gate would reuse it: this pull request's
       ordinary verdict, with the same veto. The check confirms each covering pass again
