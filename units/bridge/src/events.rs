@@ -52,6 +52,9 @@ pub(super) struct Event {
     pub role: String,
     pub about: kit::About,
     pub body: Value,
+    /// A worker's or a topic's, fixed by the binding that its turn ran under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<seat::Login>,
 }
 
 pub(super) fn pending(record: &Value) -> Result<Vec<Event>> {
@@ -84,12 +87,16 @@ impl Event {
         hex::encode(Sha256::digest(serde_json::to_vec(&fields).unwrap()))
     }
 
-    fn draft(&self, seat: &str) -> Draft {
-        Draft::new(&self.kind, self.body.clone())
-            .id(&self.id)
-            .v(self.v)
-            .about(self.about.clone())
-            .from_seat(seat, &self.role)
+    fn draft(&self, seat: &str) -> Result<Draft> {
+        seat::stamp(
+            Draft::new(&self.kind, self.body.clone())
+                .id(&self.id)
+                .v(self.v)
+                .about(self.about.clone()),
+            seat,
+            &self.role,
+            self.login.as_ref(),
+        )
     }
 
     fn unknown(&self) -> Unknown {
@@ -158,7 +165,7 @@ impl Event {
             return Ok(json!({"id":id}));
         }
         ensure!(!message_pending, "thread has a pending event");
-        let draft = self.draft(seat);
+        let draft = self.draft(seat)?;
         let (env, body) = draft.clone().stamp(&self.sender, bus.hub.clock().as_ref());
         let message = Message {
             env,
@@ -312,7 +319,7 @@ impl Event {
             return Ok(false);
         };
         let (env, body) = self
-            .draft(seat)
+            .draft(seat)?
             .stamp(&self.sender, bus.hub.clock().as_ref());
         ensure!(
             stored.env.fixed() == env.fixed() && stored.body == body,
@@ -331,7 +338,7 @@ impl Event {
         );
         bus.check(&format!("{}.v{}", self.kind, self.v), &self.body)?;
         if !self.visible(bus, seat).await? {
-            let receipt = match bus.hub.publish(self.draft(seat)).await {
+            let receipt = match bus.hub.publish(self.draft(seat)?).await {
                 Err(kit::HubError::Denied { .. }) => return Ok(true),
                 result => result?,
             };
@@ -353,12 +360,12 @@ impl Event {
         until: Option<Time>,
     ) -> Result<bool> {
         let publication = authorization.map(|_| bus.publications.for_event(id));
-        let key = format!("{}{seat}", dispatch::CONTROL);
+        let key = seat::document(seat);
         let journal = recovery::read(bus, &key).await?;
         let live = bus.hub.doc_get(&key).await?.context("missing seat")?;
         ensure!(
             journal.owner(&live.value, Some(live.revision)) == Some(owner)
-                && live.value["seat"] == json!({"kind":"control","name":seat}),
+                && live.value["seat"] == json!(seat::parts(seat)?),
             "seat moved"
         );
         let row = pending_row(&live.value, id)
