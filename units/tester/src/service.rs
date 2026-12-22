@@ -272,7 +272,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
 use crate::{
     build::{BuildStatus, ReuseKind, StepStatus, Summary},
     exec::Cancel,
-    lane::{self, Lane, field, former_task, task},
+    lane::{self, Lane, field, task},
     plan,
 };
 mod admission;
@@ -580,12 +580,9 @@ impl Worker {
     }
 
     fn check_replay(old: &Value, r: &Value) -> Result<()> {
-        // A retry from before hgl-ai#2887 does not say what it replaces. The
-        // run and the request that it names still tell it from another.
-        let unmarked = old["replaces"].is_null() && r["retry_of"].is_string();
         ensure!(
             plan::same_ask(&old["asked"], &r["asked"])
-                && (old["replaces"] == r["replaces"] || unmarked)
+                && old["replaces"] == r["replaces"]
                 && old["retry_of"] == r["retry_of"]
                 && old["retry_request"] == r["retry_request"],
             "run id is already taken"
@@ -730,7 +727,9 @@ impl Worker {
         // after a crash cannot tell us whether an old worker took a tree.
         advance(h.as_ref(), id, |r| {
             r["taking"] = true.into();
-            r["tester_owned"] = true.into();
+            if lock.is_some() {
+                r["tester_owned"] = true.into();
+            }
         })
         .await?;
         self.check_open(h.as_ref(), r, cancel).await?;
@@ -881,14 +880,10 @@ impl Worker {
                 !self.lane.launcher.fenced(),
                 "cap recovery required, retaining claim"
             );
-            // Without the mark the claim is an older tester's, under the task
-            // that it took the run to be for.
-            let owned = r["tester_owned"] == true;
-            let claim = if owned { task(&r) } else { former_task(&r) };
             if r["freed"] != true
-                && let Some(t) = claim
+                && let Some(t) = task(&r)
             {
-                if !owned {
+                if r["tester_owned"] != true {
                     let lane = self.lane.clone();
                     let run = id.to_owned();
                     tokio::task::spawn_blocking(move || lane.free_legacy(&t, &run)).await??;
@@ -1051,16 +1046,12 @@ impl Worker {
                 let t = json!({"repo":a.repo,"issue":a.issue});
                 let lock = self.intake.lock().await;
                 let mut ids = Vec::new();
-                let mut keep = Vec::new();
                 for r in records(h).await? {
-                    if r["host"] != self.lane.cfg.host || r["gone"] == true {
-                        continue;
-                    }
-                    if task(&r).as_ref() == Some(&t) {
+                    if task(&r).as_ref() == Some(&t)
+                        && r["host"] == self.lane.cfg.host
+                        && r["gone"] != true
+                    {
                         ids.push(field(&r, "id")?.to_owned());
-                    } else if former_task(&r).as_ref() == Some(&t) {
-                        // An older tester put its output with the task's.
-                        keep.push(field(&r, "id")?.to_owned());
                     }
                 }
                 // Fence every launch before publishing closure. Do not wait
@@ -1097,7 +1088,7 @@ impl Worker {
                     ensure!(!self.lane.launcher.fenced(), "cap recovery required");
                     let lane = self.lane.clone();
                     let ids = tokio::task::spawn_blocking(move || {
-                        lane.remove(&t, &ids, &legacy, &keep)?;
+                        lane.remove(&t, &ids, &legacy)?;
                         Ok::<_, anyhow::Error>(ids)
                     })
                     .await??;
