@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
 
-use crate::git::{CommitIdentity, GitEndpoint, GitWorkspace, full_head};
+use crate::{
+    git::{CommitIdentity, GitEndpoint, GitWorkspace, full_head},
+    standing::{Status, blocked, ends},
+};
 
 pub const MARK: &str = "refs/lander/mark";
 pub const MAIN: &str = "refs/heads/main";
@@ -23,7 +26,7 @@ pub struct Remotes {
 #[cfg(feature = "integration")]
 struct Simulation {
     primary: std::sync::Arc<GitWorkspace>,
-    pr: u64,
+    prs: Vec<u64>,
     visit: String,
 }
 
@@ -81,8 +84,19 @@ impl Remotes {
         ensure!(pr > 0 && full_head(&visit), "invalid simulated binding");
         let forge = GitEndpoint::unauthenticated(primary.path().to_str().context("primary path")?);
         let mut remotes = Self::new(forge, mirror).await?;
-        remotes.receiver = Some(Simulation { primary, pr, visit });
+        remotes.receiver = Some(Simulation {
+            primary,
+            prs: vec![pr],
+            visit,
+        });
         Ok(remotes)
+    }
+
+    /// The played forge can take this pull request too. The one visit it
+    /// guards belongs to the first.
+    #[cfg(feature = "integration")]
+    pub fn also_simulates(&mut self, pr: u64) {
+        self.receiver.as_mut().expect("simulation").prs.push(pr);
     }
 
     /// The empty tree is independent of any repository contents. Each mark
@@ -146,9 +160,12 @@ impl Remotes {
 
     pub async fn stage(&self, pr: u64, main: &str, head: &str, now: Time) -> Result<Staged> {
         ensure!(
-            pr > 0 && full_head(main) && full_head(head) && head != main,
+            pr > 0 && full_head(main) && full_head(head),
             "invalid target"
         );
+        if head == main {
+            return Err(blocked("already on main"));
+        }
         let at_main = self
             .ws
             .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
@@ -161,12 +178,13 @@ impl Remotes {
             at_main.as_deref() == Some(main) && at_head.as_deref() == Some(head),
             "head or main moved"
         );
-        ensure!(!self.ws.is_ancestor(head, main).await?, "already on main");
-        let tree = self
-            .ws
-            .merge_tree(main, head)
-            .await?
-            .context("the head conflicts with main")?;
+        if self.ws.is_ancestor(head, main).await? {
+            return Err(blocked("already on main"));
+        }
+        let Some(tree) = self.ws.merge_tree(main, head).await? else {
+            let why = "the head conflicts with main";
+            return Err(ends(Status::Fails, "blocked", "CONFLICT", why));
+        };
         let staged_ref = landing_ref(pr);
         let staged = self
             .ws
@@ -221,12 +239,17 @@ impl Remotes {
         if let Some(sim) = &self.receiver {
             ensure!(
                 self.forge.url == sim.primary.path().to_str().context("primary path")?
-                    && pr == sim.pr,
+                    && sim.prs.contains(&pr),
                 "wrong receiver"
             );
             return Ok((&sim.primary, &sim.visit));
         }
         anyhow::bail!("forge lacks atomic PR head verification")
+    }
+
+    /// Whether the forge can accept a landing at all (#2962).
+    pub fn accepts(&self) -> bool {
+        self.primary_id().is_ok()
     }
 
     /// The authoritative primary's own identity, which a copy of its refs

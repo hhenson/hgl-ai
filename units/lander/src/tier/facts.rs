@@ -1,6 +1,6 @@
 use crate::{
     evidence::{Target, complete_originals},
-    schema,
+    schema, standing,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::Message;
@@ -95,7 +95,7 @@ impl<'a> Pull<'a> {
         }
         let kind = m.body["kind"].as_str();
         match kind {
-            Some("pull-request-merged") => anyhow::bail!("PR merged"),
+            Some("pull-request-merged") => return Err(standing::blocked("PR merged")),
             Some("pull-request-closed") => {
                 self.invalidate();
                 self.visit = Visit::Closed;
@@ -159,7 +159,9 @@ impl<'a> Pull<'a> {
     }
 
     fn eligible(self, t: Target<'_>) -> Result<()> {
-        ensure!(self.visit != Visit::Closed, "PR closed");
+        if self.visit == Visit::Closed {
+            return Err(standing::blocked("PR closed"));
+        }
         ensure!(self.head == Some(t.head), "stale PR head");
         ensure!(!self.visit.needs_push(), "missing push for PR head change");
         let comparison = self.comparison.context("missing current PR comparison")?;
@@ -197,7 +199,10 @@ fn push_number(m: &Message) -> Result<u64> {
 /// Rebuild both independent floors on every replay, including after restart.
 /// Git supplies the actual paths for tier and signoff.
 pub(super) fn labels(t: Target<'_>, events: &[Message]) -> Result<Labels> {
-    from_originals(t, &complete_originals(events).map_err(anyhow::Error::msg)?)
+    from_originals(
+        t,
+        &complete_originals(events, &[]).map_err(anyhow::Error::msg)?,
+    )
 }
 
 pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<Labels> {
