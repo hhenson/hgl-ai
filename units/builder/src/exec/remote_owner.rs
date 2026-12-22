@@ -536,7 +536,7 @@ rec=\"$rdir/$4.json\"\n\
 part=\"$rdir/$4.part\"\n\
 mkdir -p \"$rdir\" || exit 1\n\
 ldr=$(\"$7\" {ARG} token \"$$\" 2>/dev/null)\n\
-printf '{{\"nonce\":\"%s\",\"what\":\"%s\",\"owner\":\"%s\",\"container\":{{\"kind\":\"session\",\"sid\":%s,\"leader\":\"%s\"}},\"roots\":%s}}\\n' \"$4\" \"$5\" \"$3\" \"$$\" \"$ldr\" \"$6\" > \"$part\" && mv \"$part\" \"$rec\" || {{ rm -f \"$part\"; exit 1; }}\n\
+printf '{{\"nonce\":\"%s\",\"what\":\"%s\",\"owner\":\"%s\",\"container\":{{\"kind\":\"session\",\"sid\":%s,\"leader\":\"%s\"}},\"roots\":%s}}\\n' \"$4\" \"$5\" \"$3\" \"$$\" \"$ldr\" \"$6\" > \"$part\" && \"$7\" {ARG} sync \"$part\" && mv \"$part\" \"$rec\" || {{ rm -f \"$part\"; exit 1; }}\n\
 hi=$(hgl_hi \"$odir\")\n\
 if [ \"$hi\" != \"$3\" ]; then\n\
   rm -f \"$rec\"\n\
@@ -723,6 +723,25 @@ exec \"$1\" {ARG} kill \"$4\" \"$5\" \"$6\" \"$7\"\n"
         d.quote(&grace_secs.to_string()),
     );
     posix_checked(cmdline)
+}
+
+/// Guarded kill of every process that carries `nonce`, for a former holder's POSIX record
+/// that is empty or cut off (`kill-nonce`, [`super::remote_helper`]). Prints
+/// `killed=<n> left=<n>`.
+pub fn guarded_kill_nonce(
+    work_dir: &str,
+    owner: OwnerMarker,
+    helper: &str,
+    nonce: &str,
+) -> Result<RemoteCmd, String> {
+    let d = Dialect::Posix;
+    let helper = posix_helper(Some(helper))?;
+    let body = format!(
+        "exec {} {ARG} kill-nonce {}",
+        d.quote(helper),
+        d.quote(nonce)
+    );
+    guarded_script(d, work_dir, owner, &body)
 }
 
 /// Guarded kill of a Windows named Job Object recorded by a former holder (or our own

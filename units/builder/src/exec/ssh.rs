@@ -3035,12 +3035,25 @@ impl Executor for Ssh {
                 )
                 .ok()
                 .filter(|r| r.nonce == stem && crate::container::valid_nonce(&r.nonce));
-                let Some(record) = parsed else {
-                    return Err(HostError::Failed(
-                        "cannot drain malformed remote record".into(),
-                    ));
+                // A power loss can leave a record empty or cut off. Its name still has the
+                // nonce, which names its Job Object or the processes that carry it.
+                let torn = parsed.is_none();
+                let container = match parsed {
+                    Some(record) => record.container,
+                    None if !crate::container::valid_nonce(stem) => {
+                        return Err(HostError::Failed(format!(
+                            "cannot drain malformed remote record {rec_path}"
+                        )));
+                    }
+                    None if self.dialect == Dialect::PowerShell => RemoteContainer::JobObject {
+                        name: format!("{}{stem}", remote_owner::JOB_OBJECT_PREFIX),
+                    },
+                    None => RemoteContainer::Session {
+                        sid: 0,
+                        leader: None,
+                    },
                 };
-                match record.container {
+                match container {
                     RemoteContainer::JobObject { name } if self.dialect == Dialect::PowerShell => {
                         let kill_cmd = remote_owner::guarded_kill_job_object(
                             &self.work_dir,
@@ -3063,27 +3076,42 @@ impl Executor for Ssh {
                             );
                             let _ = run("removing drained remote record", rm, SHORT)?;
                         } else {
-                            return Err(HostError::Failed(
-                                "former remote job did not empty".into(),
-                            ));
+                            return Err(HostError::Failed(format!(
+                                "the former remote job of {rec_path} did not empty"
+                            )));
                         }
                     }
                     RemoteContainer::Session { sid, leader } if self.dialect == Dialect::Posix => {
-                        let kill_cmd = remote_owner::guarded_kill_session(
-                            &self.work_dir,
-                            owner,
-                            helper.as_deref().unwrap_or(""),
-                            sid,
-                            leader.as_deref(),
-                            &record.nonce,
-                            remote_owner::GRACE_SECS,
-                        );
+                        let program = helper.as_deref().unwrap_or("");
+                        let kill_cmd = if torn {
+                            remote_owner::guarded_kill_nonce(&self.work_dir, owner, program, stem)
+                        } else {
+                            remote_owner::guarded_kill_session(
+                                &self.work_dir,
+                                owner,
+                                program,
+                                sid,
+                                leader.as_deref(),
+                                stem,
+                                remote_owner::GRACE_SECS,
+                            )
+                        };
                         let kill_out = run("draining remote POSIX session", kill_cmd, SHORT)?;
                         if !kill_out.ok {
                             return Err(HostError::Failed(format!(
-                                "draining a former holder's remote session: {}",
+                                "draining the former remote session of {rec_path}: {}",
                                 failure(&kill_out)
                             )));
+                        }
+                        match remote_owner::parse_kv_usize(&kill_out.stdout, "left") {
+                            Some(0) => {}
+                            left => {
+                                return Err(HostError::Failed(format!(
+                                    "the former remote session of {rec_path} did not empty \
+                                     ({} processes left)",
+                                    left.map_or("unknown".into(), |n| n.to_string())
+                                )));
+                            }
                         }
                         total_killed +=
                             remote_owner::parse_kv_usize(&kill_out.stdout, "killed").unwrap_or(0);
@@ -3096,7 +3124,9 @@ impl Executor for Ssh {
                         let _ = run("removing remote session record", rm, SHORT)?;
                     }
                     _ => {
-                        return Err(HostError::Failed("unknown remote container".into()));
+                        return Err(HostError::Failed(format!(
+                            "unknown remote container in {rec_path}"
+                        )));
                     }
                 }
             }

@@ -19,7 +19,10 @@
 //!   signalled only on proof: the recorded leader lives with its token, or the process
 //!   carries `HGL_AI_RECORD=<NONCE>` (Linux), in any session. A live leader is stopped
 //!   first and killed last.
-//! - `kill-record PATH GRACE`: `kill` for the session of the record at PATH.
+//! - `kill-record PATH GRACE`: `kill` for the session of the record at PATH, or
+//!   `kill-nonce` for the nonce in its name when the record is empty or cut off.
+//! - `kill-nonce NONCE`: KILL every process that carries NONCE; prints as `kill` does.
+//! - `sync PATH`: flush the file to its disk.
 //! - `probe`: print [`probe_line`], which the proxy checks after staging.
 
 use std::ffi::{OsStr, OsString};
@@ -32,7 +35,7 @@ use crate::procs::{self, Process};
 /// The first argument that selects the remote helper in the hgl-ai binary.
 pub const ARG: &str = "__remote-helper";
 /// The helper's protocol: raised when an operation changes its arguments or output.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 /// How often a drain looks at the session again.
 const POLL: Duration = Duration::from_millis(50);
 /// How long KILL is given to take effect.
@@ -77,13 +80,32 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> i32 {
                     println!("{}", kill(sid, &leader, &nonce, grace));
                     0
                 }
-                None => {
-                    eprintln!("hgl-ai: unreadable remote record");
-                    1
-                }
+                None => match torn_nonce(text(0)) {
+                    Some(nonce) => {
+                        println!("{}", kill_nonce(nonce));
+                        0
+                    }
+                    None => {
+                        eprintln!("hgl-ai: unreadable remote record");
+                        1
+                    }
+                },
             },
             None => usage(),
         },
+        Some("kill-nonce") if valid_nonce(text(0)) => {
+            println!("{}", kill_nonce(text(0)));
+            0
+        }
+        Some("sync") if !text(0).is_empty() => {
+            match std::fs::File::open(text(0)).and_then(|f| f.sync_all()) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("hgl-ai: writing a remote record: {e}");
+                    1
+                }
+            }
+        }
         Some("probe") => {
             println!(
                 "{}",
@@ -246,6 +268,21 @@ fn kill(sid: u32, leader: &str, nonce: &str, grace: Duration) -> Killed {
     }
 }
 
+/// `kill-nonce NONCE`: for a record that does not name its session.
+fn kill_nonce(nonce: &str) -> Killed {
+    Killed {
+        killed: kill_carriers(nonce),
+        left: nonce_carriers(nonce).len(),
+    }
+}
+
+/// The nonce in the name of the record at `path`, where the file exists.
+fn torn_nonce(path: &str) -> Option<&str> {
+    let path = std::path::Path::new(path);
+    let nonce = path.file_stem()?.to_str()?;
+    (valid_nonce(nonce) && path.is_file()).then_some(nonce)
+}
+
 /// Whether `pid` is a process that has not exited: a zombie writes nothing.
 fn running(pid: u32) -> bool {
     procs::list().iter().any(|p| p.pid == pid && !p.zombie)
@@ -318,13 +355,18 @@ mod tests {
         assert_eq!(run(&["kill", "42", "", NONCE, "soon"]), 2);
         assert_eq!(run(&["kill-record", "/nonexistent", "x"]), 2);
         assert_eq!(run(&["kill-record", "/nonexistent/record.json", "5"]), 1);
+        let absent = format!("/nonexistent/{NONCE}.json");
+        assert_eq!(run(&["kill-record", &absent, "5"]), 1);
+        assert_eq!(run(&["kill-nonce", "not a nonce"]), 2);
+        assert_eq!(run(&["sync", ""]), 2);
+        assert_eq!(run(&["sync", "/nonexistent/record.part"]), 1);
     }
 
     #[test]
     fn the_probe_names_protocol_os_and_arch() {
         assert_eq!(
             probe_line("linux", "x86_64"),
-            "hgl-ai-remote-helper protocol=2 os=linux arch=x86_64"
+            "hgl-ai-remote-helper protocol=3 os=linux arch=x86_64"
         );
     }
 }

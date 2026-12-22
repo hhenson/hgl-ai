@@ -18,7 +18,6 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
     time::Duration,
 };
 #[path = "support/examples.rs"]
@@ -66,7 +65,7 @@ impl Remote {
         self.root.join(name).to_str().unwrap().into()
     }
 
-    fn ssh(&self, owner: i128) -> Arc<Ssh> {
+    fn unowned(&self) -> Ssh {
         let proxy = self.root.join("proxy");
         let alias = self.root.to_str().unwrap();
         let conn = Conn::direct(
@@ -78,7 +77,7 @@ impl Remote {
         )
         .unwrap();
         assert!(conn.check());
-        let ssh = Ssh::new(
+        Ssh::new(
             Platform::Linux,
             Dialect::Posix,
             alias,
@@ -86,10 +85,14 @@ impl Remote {
             conn,
         )
         .with_cap(&self.path("cap"))
-        .recorded();
+        .recorded()
+    }
+
+    fn ssh(&self, owner: i128) -> Ssh {
+        let ssh = self.unowned();
         ssh.set_owner(owner, 1).unwrap();
         ssh.take_over(&Cancel::default()).unwrap();
-        Arc::new(ssh)
+        ssh
     }
 
     async fn lane(&self) -> Lane {
@@ -271,12 +274,12 @@ fn a_step_whose_kill_fails_stays_tracked() {
     let settled = || ssh.settle(remote.place.to_str());
 
     // Control: the kill works.
-    let (nonce, run) = remote.step(&*ssh, |_, _, cancel| cancel.cancel());
+    let (nonce, run) = remote.step(&ssh, |_, _, cancel| cancel.cancel());
     assert!(run.stopped && !runs(&nonce), "{run:?}");
     settled().unwrap();
 
     remote.set("kill-fails", "all\n");
-    let (nonce, run) = remote.step(&*ssh, |_, _, cancel| cancel.cancel());
+    let (nonce, run) = remote.step(&ssh, |_, _, cancel| cancel.cancel());
     assert!(run.stopped && runs(&nonce), "{run:?}");
     assert!(matches!(settled(), Err(HostError::Failed(_))));
     assert!(ssh.cleanup(&remote.workspace()).is_err() && runs(&nonce));
@@ -292,7 +295,7 @@ fn a_step_whose_kill_does_not_answer_stays_tracked() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);
     remote.set("kill-hangs", "");
-    let (nonce, _) = remote.step(&*ssh, |_, _, cancel| {
+    let (nonce, _) = remote.step(&ssh, |_, _, cancel| {
         ssh.limit_commands(Some(Duration::from_millis(100)));
         cancel.cancel();
     });
@@ -307,7 +310,7 @@ fn a_step_whose_kill_does_not_answer_stays_tracked() {
 fn a_step_whose_session_is_lost_on_a_healthy_connection_stays_tracked() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);
-    let (nonce, run) = remote.step(&*ssh, |_, pid, _| kill_waiting_helper(pid));
+    let (nonce, run) = remote.step(&ssh, |_, pid, _| kill_waiting_helper(pid));
     assert!(run.unreachable && runs(&nonce), "{run:?}");
     ssh.settle(None).unwrap();
     assert!(!runs(&nonce));
@@ -317,8 +320,8 @@ fn a_step_whose_session_is_lost_on_a_healthy_connection_stays_tracked() {
 fn a_failed_kill_does_not_stop_the_next_one() {
     let remote = Remote::new();
     let ssh = remote.ssh(1);
-    let (first, _) = remote.step(&*ssh, |_, pid, _| kill_waiting_helper(pid));
-    let (second, _) = remote.step(&*ssh, |_, pid, _| kill_waiting_helper(pid));
+    let (first, _) = remote.step(&ssh, |_, pid, _| kill_waiting_helper(pid));
+    let (second, _) = remote.step(&ssh, |_, pid, _| kill_waiting_helper(pid));
     assert!(runs(&first) && runs(&second));
     remote.set("kill-fails", &format!("{first}\n"));
     assert!(ssh.settle(None).is_err() && runs(&first) && !runs(&second));
@@ -350,7 +353,7 @@ fn a_newer_owner_ends_the_tracking_and_the_command() {
     let remote = Remote::new();
     let old = remote.ssh(1);
     remote.set("kill-fails", "all\n");
-    let (nonce, _) = remote.step(&*old, |_, _, cancel| cancel.cancel());
+    let (nonce, _) = remote.step(&old, |_, _, cancel| cancel.cancel());
     assert!(old.settle(None).is_err());
     remote.unset("kill-fails");
     let _new = remote.ssh(2);
@@ -451,4 +454,61 @@ async fn a_start_after_the_clock_went_back_takes_the_remote_over() {
     running.abort();
     first.shutdown_remote().await;
     second.shutdown_remote().await;
+}
+
+/// hgl-ai#3016: what a power loss can leave of a former owner's record.
+#[test]
+fn a_start_drains_a_record_that_is_empty_or_cut_off() {
+    let remote = Remote::new();
+    drop(remote.ssh(1));
+    let dir = remote.root.join("records/1.1");
+    fs::create_dir_all(&dir).unwrap();
+    let empty = "0123456789abcdef0123456789abcdef";
+    let cut = "f123456789abcdef0123456789abcdef";
+    let record = |nonce: &str| dir.join(format!("{nonce}.json"));
+    fs::write(record(empty), "").unwrap();
+    fs::write(record(cut), "{\"nonce\":\"f123").unwrap();
+    // One of the two commands still runs.
+    let mut live = Command::new("/bin/sh")
+        .args(["-c", &remote.blocked()])
+        .env("HGL_AI_RECORD", cut)
+        .spawn()
+        .unwrap();
+    assert_eq!(remote.started().0, cut);
+    let ssh = remote.unowned();
+    ssh.set_owner(2, 1).unwrap();
+    let found = ssh.take_over(&Cancel::default()).unwrap();
+    assert_eq!((found.records, found.killed), (2, 1));
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(live.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(!dir.exists());
+
+    // A name that is no nonce proves nothing: the error says which file it is.
+    let dir = remote.root.join("records/2.1");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("other.json"), "").unwrap();
+    let ssh = remote.unowned();
+    ssh.set_owner(3, 1).unwrap();
+    let Err(HostError::Failed(why)) = ssh.take_over(&Cancel::default()) else {
+        panic!("took over")
+    };
+    assert!(
+        why.contains(dir.join("other.json").to_str().unwrap()),
+        "{why}"
+    );
+}
+
+#[test]
+fn an_own_record_that_was_cut_off_does_not_keep_its_checkout() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let (nonce, _) = remote.step(&ssh, |nonce, pid, _| {
+        let record = remote.root.join(format!("records/1.1/{nonce}.json"));
+        assert!(record.is_file());
+        fs::write(record, "").unwrap();
+        kill_waiting_helper(pid);
+    });
+    assert!(runs(&nonce));
+    ssh.settle(None).unwrap();
+    assert!(!runs(&nonce));
 }
