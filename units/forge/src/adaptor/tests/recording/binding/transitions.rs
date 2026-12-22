@@ -36,7 +36,7 @@ fn fresh_head(ingress: &Ingress, state: &StdMutex<Forge>, id: u64) -> Message {
     msg
 }
 
-fn snapshots(bus: &MemoryHub) -> Vec<Message> {
+pub(super) fn snapshots(bus: &MemoryHub) -> Vec<Message> {
     bus.stored()
         .into_iter()
         .filter(|m| m.subject == "evt.forge.pr")

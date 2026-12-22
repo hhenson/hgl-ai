@@ -2,7 +2,7 @@
 //! (contracts/forge/doc.forge.risk.v1). One worker makes every attempt: it
 //! writes `refreshing`, reads the forge, and commits what it read at that
 //! revision. The document is current only after that second write.
-use super::{ForgejoForge, Ingress, read::backoff, read::transient_lookup, ready};
+use super::{ForgejoForge, Ingress, figures::Source, read::backoff, read::transient_lookup, ready};
 use crate::{MAX_JSON, invalid};
 use chrono::SecondsFormat;
 use evidence::{Evidence, IssueRef, Seen, Visit};
@@ -198,14 +198,14 @@ impl Drop for Fence<'_> {
 pub(super) struct Risk {
     /// The full name of each configured repository.
     full: BTreeMap<String, String>,
-    figures: figures::Source,
+    figures: Source<Figures>,
     state: Mutex<State>,
     wake: Notify,
     #[cfg(test)]
     moved: tokio::sync::watch::Sender<()>,
-    /// The worker found nothing that it can do now.
+    /// How often the worker found nothing that it can do now.
     #[cfg(test)]
-    pub waits: tokio::sync::watch::Sender<()>,
+    pub waits: tokio::sync::watch::Sender<usize>,
 }
 
 /// What one attempt is for, and the task that it reads.
@@ -248,7 +248,7 @@ impl Risk {
                 .iter()
                 .map(|(full, r)| (r.repo.clone(), full.clone()))
                 .collect(),
-            figures: figures::Source::new(figures, file),
+            figures: Source::new(figures, file, |cfg| cfg.risk.valid()),
             state: Mutex::default(),
             wake: Notify::new(),
             #[cfg(test)]
@@ -256,6 +256,13 @@ impl Risk {
             #[cfg(test)]
             waits: Default::default(),
         }
+    }
+
+    /// The issue of the pull request's binding, which can still be on its way
+    /// to the hub.
+    pub fn task(&self, repo: &str, pr: u64) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        state.bound.get(&(repo.to_owned(), pr)).copied()
     }
 
     fn wake(&self) {
@@ -463,10 +470,20 @@ impl Risk {
                 state
                     .entries
                     .values()
-                    .filter(|e| e.due())
+                    // What is held has no time: the fence wakes the worker.
+                    .filter(|e| e.held == 0 && e.due())
                     .filter_map(|e| e.after)
                     .min(),
             ),
+        }
+    }
+
+    /// Until when the worker would sleep now. None: it has work.
+    #[cfg(test)]
+    pub fn sleeps(&self, now: Time) -> Option<Option<Time>> {
+        match self.next(now) {
+            Next::Run(_) => None,
+            Next::Wait(until) => Some(until),
         }
     }
 
@@ -607,6 +624,16 @@ impl Risk {
     }
 }
 
+/// Give the document this label, as an event that shows it does.
+#[cfg(test)]
+pub(super) fn see(doc: &mut Value, who: &Value, label: &str) {
+    let who = IssueRef::new(
+        who["full_repo"].as_str().unwrap(),
+        who["number"].as_u64().unwrap(),
+    );
+    Sighting::shown(&who, &[json!(label)]).write(doc);
+}
+
 /// Before the first event is published: which issues each document has.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
@@ -654,10 +681,12 @@ pub(super) async fn work(ingress: Arc<Ingress>) {
     let clock = ingress.hub.clock();
     let risk = &ingress.risk;
     loop {
-        let next = risk.next(clock.now());
+        let now = clock.now();
+        let next = risk.next(now);
         #[cfg(test)]
-        if matches!(next, Next::Wait(_)) {
-            risk.waits.send_replace(());
+        if let Next::Wait(until) = &next {
+            risk.waits.send_modify(|turns| *turns += 1);
+            assert!(until.is_none_or(|at| at > now), "it would not sleep");
         }
         match next {
             Next::Run(target) => run(&ingress, &target).await,

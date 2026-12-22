@@ -1,0 +1,283 @@
+//! What was seen once stays, whatever the forge shows later: the greatest id of
+//! a timeline, and the labels that a webhook had when it came.
+use super::review::asked;
+use super::*;
+
+const PAGE: &str = "issues/41/timeline?limit=50";
+const LATER: &str = "2026-12-18T17:00:01Z";
+
+fn removal(id: u64) -> Value {
+    event(id, false, "risk-high", DATE, owner())
+}
+
+fn row(number: u64, from: Option<u64>) -> Vec<(u64, String, Option<u64>)> {
+    vec![(number, "risk-high".into(), from)]
+}
+
+fn state(doc: &Value, number: u64) -> Value {
+    subject(&doc["read"], HERE, number)["transitions"]["state"].clone()
+}
+
+fn reached(doc: &Value) -> Value {
+    doc["seen"]["timelines"].clone()
+}
+
+/// The owner adds the label on 41 and removes it again, both on record.
+fn cleared_again(rig: &Rig) {
+    rig.world(|w| {
+        let added = event(350, true, "risk-high", LATER, owner());
+        let gone = event(351, false, "risk-high", LATER, owner());
+        w.item(41).timeline.extend([added, gone]);
+    });
+}
+
+/// The task's history cannot be read, so no result is ever complete.
+async fn never_complete() -> Rig {
+    let mut world = World::new();
+    world.edit("closes #41", DATE);
+    world.down = vec!["issues/12/timeline?limit=50"];
+    world.item(41).timeline.push(removal(340));
+    let rig = Rig::unbound(world).await;
+    bind(&rig.bus, 40, 12).await;
+    rig.restarted().await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Again {
+    /// In the issue itself, and gone before its labels are read.
+    Issue,
+    /// The same, and the timeline cannot be read then.
+    Unread,
+    /// In an event.
+    Event,
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_that_one_read_lost_does_not_count_for_a_later_sighting() {
+    for first in [true, false] {
+        for again in [Again::Issue, Again::Unread, Again::Event] {
+            let what = format!("{first} {again:?}");
+            let rig = never_complete().await;
+            if first {
+                rig.world(|w| w.item(41).labels = vec!["risk-high".into()]);
+            }
+            let doc = asked(&rig, "a").await;
+            assert!(doc.get("kept").is_none(), "{what}");
+            let from = first.then_some(341);
+            assert_eq!(seen(&doc), from.map_or(vec![], |f| row(41, Some(f))));
+
+            // The forge does not show the removal for a while.
+            rig.world(|w| {
+                w.item(41).timeline.truncate(1);
+                w.item(41).labels = vec!["risk-high".into()];
+            });
+            if again == Again::Event {
+                rig.hook("issues", "label_updated", 41).await;
+                rig.world(|w| w.item(41).labels.clear());
+            } else {
+                rig.world(|w| {
+                    w.at("issues/41/labels", 1, move |w| {
+                        w.item(41).labels.clear();
+                        if again == Again::Unread {
+                            w.down.push(PAGE);
+                        }
+                    });
+                });
+            }
+            let doc = asked(&rig, "b").await;
+            assert_eq!(state(&doc, 41), "unknown", "{what}");
+            if again == Again::Unread {
+                assert_eq!(seen(&doc), row(41, None), "{what}");
+                let last = json!([{"full_repo":HERE,"number":41,"last":340}]);
+                assert_eq!(reached(&doc), last, "{what}");
+            }
+            rig.world(|w| w.down.truncate(1));
+            let rig = rig.restarted().await;
+            let doc = asked(&rig, "c").await;
+            assert_eq!(seen(&doc), row(41, Some(341)), "{what}");
+
+            rig.world(|w| w.item(41).timeline.push(removal(340)));
+            let doc = asked(&rig, "d").await;
+            assert_eq!(state(&doc, 41), "unknown", "{what}");
+            assert_eq!(seen(&doc), row(41, Some(341)), "{what}");
+            cleared_again(&rig);
+            let doc = asked(&rig, "e").await;
+            assert_eq!(state(&doc, 41), "known", "{what}");
+            assert!(doc.get("seen").is_none(), "{what}: {}", doc["seen"]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn how_far_a_timeline_was_read_is_kept_with_no_row_and_from_an_attempt_with_no_result() {
+    let rig = never_complete().await;
+    let doc = asked(&rig, "a").await;
+    assert_eq!(state(&doc, 41), "known");
+    assert!(doc.get("seen").is_none());
+    // It is read further by an attempt that then cannot see the pull request.
+    rig.world(|w| {
+        let there = w.item(41);
+        there.timeline.push(event(344, true, "bug", DATE, dev()));
+        there.timeline.push(event(345, false, "bug", DATE, owner()));
+        w.at("issues/41/labels", 2, |w| w.down.push("pulls/40"));
+    });
+    let request = rig.request("ask-1", HEAD, json!({"by":"opened"}));
+    assert_eq!(rig.ask(&request).await.state, ReplyState::Refused);
+    let last = json!([{"full_repo":HERE,"number":41,"last":345}]);
+    assert_eq!(reached(&rig.doc().await.unwrap().value), last);
+    // The next result has no timeline of 41 and no label there.
+    rig.world(|w| {
+        w.down.truncate(1);
+        w.item(41).timeline.truncate(1);
+        w.at("issues/41/labels", 1, |w| w.down.push(PAGE));
+    });
+    let doc = asked(&rig, "b").await;
+    assert_eq!((state(&doc, 41), seen(&doc)), (json!("unknown"), vec![]));
+    assert_eq!((reached(&doc), &doc["seen"]["whole"]), (last, &json!(true)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timeline_that_does_not_fit_makes_the_memory_not_whole() {
+    let last = (0..20_000).map(|n| json!({"full_repo":HERE,"number":n + 1_000,"last":n + 1}));
+    let mut doc = json!({"repo":"alpha","pr":40,"state":"refreshing",
+        "seen":{"labels":[],"whole":true,"timelines":last.collect::<Vec<_>>()}});
+    let who = json!({"full_repo":HERE,"number":41});
+    risk::see(&mut doc, &who, "risk-high");
+    let seen = &doc["seen"];
+    let kept = seen["timelines"].as_array().unwrap().len();
+    assert!((1..20_000).contains(&kept), "{kept}");
+    assert_eq!(seen["labels"].as_array().unwrap().len(), 1);
+    // More than the greatest that was left out: no removal up to it counts.
+    assert_eq!(
+        (&seen["whole"], &seen["from"]),
+        (&json!(false), &json!(20_001))
+    );
+    assert!(doc.to_string().len() <= MAX_DOC_BYTES - (16 << 10));
+}
+
+/// A signed hook with this label on what it is about, which the forge does not
+/// show any more.
+pub(super) async fn late(
+    rig: &Rig,
+    kind: &str,
+    action: &str,
+    number: u64,
+) -> std::result::Result<(), StatusCode> {
+    let labels = json!([{"id":1,"name":"risk-high"}, {"id":2,"name":""}, {"id":3}]);
+    let payload = if kind == "pull_request" || kind == "pull_request_comment" {
+        let mut pull = rig.world(|w| w.pull.clone());
+        pull["labels"] = labels;
+        json!({"action":action,"pull_request":pull,"sender":{"id":7}})
+    } else {
+        let comment = json!({"id":9,"body":"b","updated_at":DATE,"created_at":DATE,
+            "user":{"id":21,"login":"dev-1"}});
+        rig.world(|w| w.comments = vec![comment.clone()]);
+        json!({"action":action,"is_pull":number == 40,"comment":comment,
+            "issue":{"number":number,"labels":labels}})
+    };
+    delivery(&rig.ingress, signed(kind, payload)).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_labels_of_a_late_webhook_are_a_sighting_of_their_own() {
+    let cases = [
+        ("issues", "label_updated", 12),
+        ("issues", "label_updated", 41),
+        ("issues", "edited", 41),
+        ("issue_comment", "deleted", 41),
+        ("issue_comment", "deleted", 40),
+        ("pull_request", "label_updated", 40),
+        ("pull_request", "edited", 40),
+        ("pull_request_comment", "created", 40),
+    ];
+    for (kind, action, number) in cases {
+        let what = format!("{kind} {action} {number}");
+        let rig = Rig::new().await;
+        rig.world(|w| w.item(number).timeline.push(removal(340)));
+        let doc = asked(&rig, "a").await;
+        assert_eq!(doc["read"]["complete"], true, "{what}");
+        // The second one tells the forge nothing new.
+        for _ in 0..2 {
+            late(&rig, kind, action, number).await.unwrap();
+        }
+        let rig = rig.restarted().await;
+        for id in ["b", "c"] {
+            let doc = asked(&rig, id).await;
+            assert_eq!(state(&doc, number), "unknown", "{what}");
+            assert_eq!(seen(&doc), row(number, Some(341)), "{what}");
+        }
+        rig.world(|w| {
+            let added = event(350, true, "risk-high", LATER, dev());
+            let gone = event(351, false, "risk-high", LATER, owner());
+            w.item(number).timeline.extend([added, gone]);
+        });
+        let doc = asked(&rig, "d").await;
+        assert_eq!(doc["read"]["complete"], true, "{what}");
+        assert_eq!(seen(&doc), [], "{what}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_labels_of_a_webhook_are_kept_before_the_forge_is_read_for_it() {
+    for (kind, path, number) in [
+        ("issues", "issues/41", 41),
+        ("pull_request", "pulls/40", 40),
+    ] {
+        let rig = Rig::new().await;
+        rig.idle().await;
+        rig.work.abort();
+        rig.world(|w| w.down = vec![path]);
+        let failed = late(&rig, kind, "label_updated", number).await;
+        assert_eq!(failed, Err(StatusCode::BAD_GATEWAY), "{kind}");
+        let doc = rig.doc().await.unwrap().value;
+        valid("doc.forge.risk.v1", &doc);
+        assert_eq!(doc["state"], "refreshing", "{kind}");
+        assert_eq!(seen(&doc), row(number, None), "{kind}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_is_due_under_a_fence_does_not_keep_the_worker_awake() {
+    let rig = Rig::new().await;
+    rig.read().await;
+    rig.world(|w| w.down = vec!["pulls/40"]);
+    let request = rig.request("ask-1", HEAD, json!({"by":"opened"}));
+    assert_eq!(rig.ask(&request).await.state, ReplyState::Refused);
+    rig.idle().await;
+    rig.work.abort();
+    let hub = rig.bus.connect(ROLE);
+    let risk = &rig.ingress.risk;
+    let at = hub.clock().now() + chrono::Duration::seconds(30);
+    assert_eq!(risk.sleeps(hub.clock().now()), Some(Some(at)));
+    let pull = risk::Subject::Pull(40);
+    let fence = risk.before(&hub, "alpha", pull, &[]).await.unwrap();
+    rig.clock.advance(chrono::Duration::seconds(30));
+    // It would wake for a time that has passed, and find nothing to do.
+    assert_eq!(risk.sleeps(hub.clock().now()), Some(None));
+    let mut waits = risk.waits.subscribe();
+    waits.mark_unchanged();
+    let work = AbortOnDrop(tokio::spawn(risk::work(rig.ingress.clone())));
+    waits.changed().await.unwrap();
+    // One turn, and no other for as long as the fence is there.
+    let turns = *waits.borrow_and_update();
+    rig.clock.advance(chrono::Duration::hours(10));
+    tokio::task::yield_now().await;
+    assert_eq!(*waits.borrow(), turns);
+    assert!(!work.0.is_finished());
+    rig.world(|w| w.down.clear());
+    drop(fence);
+    rig.current().await;
+    rig.idle().await;
+    tokio::task::yield_now().await;
+    // The end of the fence woke it. After the attempt it sleeps, and the wake
+    // that the attempt itself left gives one more turn.
+    assert_eq!(*waits.borrow(), turns + 2);
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}

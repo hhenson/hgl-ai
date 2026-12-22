@@ -10,8 +10,10 @@ use tokio::task::JoinHandle;
 
 mod labels;
 mod memory;
+mod orders;
 mod refresh;
 mod review;
+mod sightings;
 mod size;
 
 const API: &str = "https://forge.example/api/v1";
@@ -228,7 +230,14 @@ impl World {
             return Reply::new(404, "");
         };
         match part {
-            "" => Reply::new(200, self.row(&repo, number, item).to_string()),
+            "" => {
+                let mut row = self.row(&repo, number, item);
+                // One that moved answers as the issue that it is now.
+                if let Some(now) = item.moved.as_ref().and_then(|to| self.items.get(to)) {
+                    row["labels"] = self.row(&repo, number, now)["labels"].take();
+                }
+                Reply::new(200, row.to_string())
+            }
             "labels" => Reply::new(200, self.row(&repo, number, item)["labels"].to_string()),
             "timeline?page=0" => Reply::new(200, json!(item.timeline).to_string()),
             _ => {
