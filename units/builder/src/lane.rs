@@ -1,5 +1,6 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
+pub(crate) mod compare;
 mod placement;
 mod site;
 use crate::{
@@ -25,6 +26,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// The Ready reuse policy a stored `ready_key` was written under.
+const READY_POLICY: &str = "ready.v2";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -586,7 +590,14 @@ impl Lane {
 
     // A Ready result can pre-empt a gate checkout only when the merge
     // would keep the exact tree that passed, against this exact base.
+    // The policy version keeps a key written before base markers bound
+    // Ready reuse (hgl-ai#2913) from answering a gate.
     pub(crate) fn ready_key(&self, b: &Value, base: &str) -> Option<String> {
+        let input = json!([READY_POLICY, self.ready_input(b, base)?]);
+        Some(hex::encode(Sha256::digest(input.to_string())))
+    }
+
+    pub(crate) fn ready_input(&self, b: &Value, base: &str) -> Option<Value> {
         if b["unit"] == "release"
             || b["cold"] == true
             || b["measurement"] == true
@@ -594,7 +605,7 @@ impl Lane {
         {
             return None;
         }
-        let input = json!([
+        Some(json!([
             b["repo"],
             b["unit"],
             b["head"],
@@ -608,8 +619,7 @@ impl Lane {
             self.cfg.rust_default,
             self.exec.hgraph_inventory(),
             b["keep_going"] == true
-        ]);
-        Some(hex::encode(Sha256::digest(input.to_string())))
+        ]))
     }
 
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
@@ -720,9 +730,15 @@ impl Lane {
         // Checks read the whole candidate tree, including other units,
         // the root lock and every contract owner. Tree IDs also cover
         // merges of independent changes to the kit.
-        let inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
+        let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":self.checks()?,
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+        // A marked step's result follows its exact comparison inputs, never
+        // the tree alone. The driver decides the skip from the same options.
+        let planning = compare::planning(b, purpose)?;
+        if let Some(c) = compare::comparison(&recipe, &ws, &planning, id) {
+            inputs["compare"] = c;
+        }
         let lane = LaneFacts {
             label: self.cfg.host.clone(),
             platform: platform.to_string(),
@@ -735,6 +751,7 @@ impl Lane {
         };
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
         let ready_key = if purpose == "ready"
+            && compare::ready_reusable(&recipe, &ws)
             && self
                 .exec
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
@@ -785,9 +802,9 @@ impl Lane {
             let checks = self.exec.step_dialect().quote(self.checks()?);
             add_checks(&mut recipe, purpose, main, &checks)?;
         }
-        let only: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        if let Some(mut only) = only {
-            if request::trigger(b) != crate::build::Trigger::Manual {
+        let mut only = planning.only.clone();
+        if let Some(only) = &mut only {
+            if planning.trigger != crate::build::Trigger::Manual {
                 only.extend(
                     recipe
                         .steps
@@ -796,7 +813,7 @@ impl Lane {
                         .map(|s| s.name.clone()),
                 );
             }
-            recipe.plan(platform, Some(&only)).map_err(InvalidSteps)?;
+            recipe.plan(platform, Some(only)).map_err(InvalidSteps)?;
             recipe.steps.retain(|s| only.contains(&s.name));
         }
         let identity = Identity::of(b, &inputs, &recipe, &lane, without, &packed);
@@ -807,12 +824,12 @@ impl Lane {
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
-            gate: purpose == "gate",
+            // Explicit steps are no implicit iteration: a guard among them runs.
+            only,
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),
                 active: matches!(purpose, "artifact" | "release"),
             }),
-            trigger: request::trigger(b),
             env,
             log_dir,
             git_urls: self.cfg.git_urls.clone(),
@@ -823,7 +840,7 @@ impl Lane {
             } else {
                 Default::default()
             },
-            ..Default::default()
+            ..planning
         };
         Ok(Prepared {
             checked_base: main.to_owned(),

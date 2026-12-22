@@ -87,6 +87,7 @@ impl Nats {
         }
         units.push(unit("per-host", &worker));
         units.push(unit("answerer", &ask("req.answerer.add", "asker")));
+        units.push(unit("intake", &ask("req.intake.x", "asker")));
         units.push(unit("late", &ask("req.late.x", "asker2")));
         units.push(unit("due", &ask("req.due.x", "asker3")));
         let mut ids: Vec<&str> = vec![
@@ -107,6 +108,7 @@ impl Nats {
             "unread",
             "noter",
             "answerer",
+            "intake",
             "late",
             "due",
         ];
@@ -137,6 +139,20 @@ impl Fixture for Nats {
             .unwrap()
             .await
             .unwrap();
+    }
+
+    async fn check_request_time(&self, message: &Message) {
+        // Work-queue retention removes the record on ack. Read it directly
+        // before returning it for replay through the service.
+        let stream = self.hub.admin().get_stream("REQ").await.unwrap();
+        let raw = stream.get_raw_message(message.place.seq).await.unwrap();
+        assert_eq!(raw.payload.as_ref(), message.encode());
+        let nanos = message
+            .accepted_at()
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        assert_eq!(i128::from(nanos), raw.time.unix_timestamp_nanos());
     }
 
     fn clock(&self) -> &ScriptedClock {

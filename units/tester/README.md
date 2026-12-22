@@ -44,9 +44,31 @@ same `--thread THREAD` if supplied. For a request file, retry with
 `test override --request FILE --id ID` using the unchanged file.
 Run `test override` alone to list the available ways offline.
 
-The first `again` delivery binds the request ID, fixed envelope and body
-to one retry ID in a private hub document. Renewing the timestamp, deadline
-or reply inbox returns that same run.
+For `run`, `again` and `log`, the request deadline stops both in-flight
+reads and retries, including reads after a definite binding conflict.
+Before queuing work, `run` and `again` save the submission with the request
+ID in a private hub document. After a lost acknowledgement, an empty
+read can race a delayed write. At expiry the tester tries to write an
+expiry marker under the same condition. If the submission won, the
+tester finishes it. If the marker won, it blocks the delayed write and
+a renewed request can replace the marker by revision.
+
+Before a binding write the tester indexes the key, host and expected
+revision in a private document. The index alone cannot start work.
+Startup discovery and retries share a limit of 16 concurrent binding
+reads. An intent can outlive its writer even if no binding was sent.
+The worker rechecks unresolved keys on the hub clock, backing off from
+one second to one minute until a write arrives or the worker stops.
+These reads need no JetStream pull consumers. Listing either fixed
+binding prefix does need a consumer, so the worker retries the listing
+on the hub clock if capacity runs out. Invalid binding contents are
+reported once per scan.
+
+While a run create awaits acknowledgement, the tester reads the row to
+answer renewals and reject collisions. For an absent row, point reads
+continue on the hub clock while a watch opens and waits. The tester
+also rechecks the row when setup finishes, even on denial. A visible
+row or the writer releasing its permit ends the wait.
 
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending

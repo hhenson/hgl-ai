@@ -1,6 +1,6 @@
 //! Join a bridge-stamped Ready to a same-repository PR. The task owns
 //! the branch. The forge assigns the PR number. A SHA proves neither.
-use super::{Delivery, ForgejoForge, Ingress, Settings, record};
+use super::{Delivery, ForgejoForge, Ingress, Settings, record, sync};
 use crate::{
     fact::{Binding, ForgeFact, digest, exact_commit},
     invalid,
@@ -35,6 +35,18 @@ pub struct Assignment {
     wake: std::sync::Arc<tokio::sync::Notify>,
     #[serde(skip)]
     serial: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Assignment {
+    // Track moves even if a lost create response delayed the binding.
+    // The branch alone never authorizes a Ready publication.
+    pub(super) fn tracks(&self, repo: &ForgejoForge, pull: &serde_json::Value) -> bool {
+        self.repo == repo.repo
+            && pull["head"]["ref"] == self.branch
+            && pull["head"]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&repo.full(&self.repo)))
+    }
 }
 
 fn branch_ok(branch: &str) -> bool {
@@ -113,6 +125,17 @@ struct Intent {
     #[serde(default)]
     created: Option<u64>,
     pr: Option<u64>,
+    // Only a matching 201 corroborates the ref checked before POST.
+    // Older claims saved just the preflight tip under create_head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_head: Option<String>,
+    // A 201 at the base has no opening pull_push. Its ref action can
+    // be queued behind creation and must not consume the next push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    empty_opening: Option<String>,
+    // Exact refs seen before an uncertain POST could be reconciled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tips: Vec<String>,
 }
 
 impl Intent {
@@ -122,6 +145,29 @@ impl Intent {
             self.issue, self.marker
         )
     }
+
+    async fn replay_tips(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        pr: u64,
+        pull: &serde_json::Value,
+    ) -> std::result::Result<(), axum::http::StatusCode> {
+        record::begin_claim(
+            hub,
+            repo,
+            pr,
+            pull,
+            self.confirmed_head.as_deref(),
+            self.empty_opening.as_deref(),
+        )
+        .await?;
+        for (index, head) in self.tips.iter().enumerate() {
+            let observation = record::Observation::Claim { head, index };
+            record::observe_cursor(hub, repo, pr, observation).await?;
+        }
+        Ok(())
+    }
 }
 
 struct Ready<'a> {
@@ -129,6 +175,12 @@ struct Ready<'a> {
     repo: &'a ForgejoForge,
     head: &'a str,
     base: &'a str,
+}
+
+struct Tracking<'a> {
+    hub: &'a dyn Hub,
+    pr: u64,
+    verified_open: bool,
 }
 
 // Refused inputs are permanent. Transport, publication and ambiguous
@@ -343,7 +395,7 @@ async fn apply(
         Attempt::Unskip => lookup(hub, &key).await?,
         Attempt::Delivery => hub.doc_get(&key).await.map_err(|_| retry())?,
     };
-    let (mut intent, revision) = match saved {
+    let (mut intent, mut revision) = match saved {
         Some(doc) => {
             let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
             if intent.repository != full
@@ -372,6 +424,9 @@ async fn apply(
                 unsent: true,
                 created: None,
                 pr: None,
+                confirmed_head: None,
+                empty_opening: None,
+                tips: Vec::new(),
             },
             None,
         ),
@@ -381,20 +436,63 @@ async fn apply(
         return Err(refuse());
     }
     let request = attempt.request(&work.id);
-    if attempt == Attempt::Delivery
-        && let Some(pr) = intent.pr
-    {
+    // Save exact tips on the claim before PR discovery can fail.
+    // They affect a PR only after ownership verification.
+    let known = intent.pr.or(intent.created);
+    let tracking = if !intent.unsent && intent.pr.is_none() {
+        let tip = row.branch_tip(repo).await?;
+        if intent.tips.last() != Some(&tip) {
+            intent.tips.push(tip);
+            let prior = revision.ok_or_else(retry)?;
+            revision = Some(
+                hub.doc_update(&key, json!(intent), prior)
+                    .await
+                    .map_err(|_| retry())?,
+            );
+        }
+        let pr = ready.branch_pr().await?.ok_or_else(retry)?;
+        if pr == issue || known.or(work.pr).is_some_and(|p| p != pr) {
+            return Err(refuse());
+        }
+        Some(pr)
+    } else {
+        known
+    };
+    let base = if let Some(pr) = tracking {
         let pending = record::key(name, pr);
         let _guard = ingress.lock(&pending).await;
-        if record::completed(hub, &pending, &request)
-            .await
-            .map_err(|_| retry())?
+        if attempt == Attempt::Delivery
+            && record::completed(hub, &pending, &request)
+                .await
+                .map_err(|_| retry())?
         {
             return Ok(());
         }
-    }
+        record::resume(hub, &pending).await.map_err(|_| retry())?;
+        let verifying_claim = intent.pr.is_none();
+        if verifying_claim {
+            let pull = ready.current(&intent, pr).await?;
+            intent
+                .replay_tips(hub, repo, pr, &pull)
+                .await
+                .map_err(|_| retry())?;
+            let indexed = crate::sha_at(&pull, "/head/sha").ok_or_else(retry)?;
+            if intent.tips.last().map(String::as_str) != Some(indexed) {
+                record::observe_cursor(hub, repo, pr, record::Observation::Index(&pull))
+                    .await
+                    .map_err(|_| retry())?;
+            }
+        }
+        let tracking = Tracking {
+            hub,
+            pr,
+            verified_open: verifying_claim,
+        };
+        ready.live(Some(tracking)).await?
+    } else {
+        ready.live(None).await?
+    };
 
-    let base = ready.live().await?;
     let files = repo
         .compare_files(name, &base, head)
         .await
@@ -443,7 +541,7 @@ async fn apply(
             // The claim may have waited behind other hub writes. Check
             // the live evidence again with no hub round trip before POST.
             let checked = ready
-                .live()
+                .live(None)
                 .await
                 .and_then(|now| if now == base { Ok(()) } else { Err(retry()) });
             if let Err(reason) = checked {
@@ -453,20 +551,19 @@ async fn apply(
                     .map_err(|_| retry())?;
                 return Err(reason);
             }
-            let (created, head_matches) = ready.open(&intent).await?;
-            intent.created = Some(created);
+            ready.open(&mut intent).await?;
             let saved = hub
                 .doc_update(&key, json!(intent), claim)
                 .await
                 .map_err(|_| retry())?;
-            if !head_matches {
+            if intent.confirmed_head.is_none() {
                 return Err(retry());
             }
             (ready.branch_pr().await?.ok_or_else(retry)?, saved)
         }
     };
     if number == issue
-        || intent.pr.or(intent.created).is_some_and(|p| p != number)
+        || tracking.or(intent.created).is_some_and(|p| p != number)
         || work.pr.is_some_and(|p| p != number)
     {
         return Err(refuse());
@@ -477,23 +574,68 @@ async fn apply(
     let pending = record::key(name, number);
     let guard = ingress.lock(&pending).await;
     record::resume(hub, &pending).await.map_err(|_| retry())?;
-    let pull = ready.current(&intent, number, &base).await?;
+    let pull = ready.current(&intent, number).await?;
+    if tracking.is_none() {
+        intent
+            .replay_tips(hub, repo, number, &pull)
+            .await
+            .map_err(|_| retry())?;
+    }
+    // A different SHA may be an intervening update, even when both
+    // exact reads agree. Preserve it before the second read can fail.
+    let indexed = crate::sha_at(&pull, "/head/sha").ok_or_else(retry)?;
+    if indexed != head {
+        record::observe_cursor(hub, repo, number, record::Observation::Index(&pull))
+            .await
+            .map_err(|_| retry())?;
+    }
+    let tracking = Tracking {
+        hub,
+        pr: number,
+        verified_open: true,
+    };
+    if ready.live(Some(tracking)).await? != base || pull["base"]["sha"] != base || indexed != head {
+        return Err(retry());
+    }
+    let observation = record::Observation::Snapshot {
+        pull: &pull,
+        assigned: true,
+    };
+    let (moved, progress) = record::observe_cursor(hub, repo, number, observation)
+        .await
+        .map_err(|_| retry())?;
     if intent.pr.is_none() {
         intent.pr = Some(number);
+        intent.tips.clear();
         hub.doc_update(&key, json!(intent), revision)
             .await
             .map_err(|_| retry())?;
     }
-    let payload = json!({"action":"opened","pull_request":pull});
-    let mut events = ingress
-        .observations(repo, Delivery::PullRequest, &payload, None, vec![])
+    let (position, updates) = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
         .map_err(|_| retry())?;
-    events
-        .iter_mut()
-        .find(|e| matches!(e.forge, ForgeFact::PullRequestOpened))
-        .ok_or_else(retry)?
-        .binding = Some(Binding { issue, files });
+    let fact = if moved {
+        ForgeFact::PullRequestSynchronized {
+            push: position.ok_or_else(retry)?,
+        }
+    } else {
+        ForgeFact::PullRequestOpened
+    };
+    let mut snapshot = fact
+        .into_event(name, Some(number), Some(head))
+        .map_err(|_| retry())?;
+    snapshot.binding = Some(Binding {
+        issue,
+        files,
+        position,
+        updates,
+    });
+    // Include the current labels and thread count in the same ordered batch.
+    let payload = json!({"pull_request":pull});
+    let events = ingress
+        .observations(repo, Delivery::PullLabel, &payload, None, vec![snapshot])
+        .await
+        .map_err(|_| retry())?;
     let result = record::publish(hub, repo, events, &payload, Some(&request)).await;
     drop(guard);
     if attempt == Attempt::Unskip

@@ -1,4 +1,6 @@
 //! v2's command and store cases at the new request boundary.
+mod review;
+
 use super::*;
 use hgl_ai_kit::{Draft, Place, ScriptedClock, State, hub::memory::MemoryHub};
 use serde_json::{Value, json};

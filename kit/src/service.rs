@@ -140,6 +140,8 @@ pub trait Unit: Send + Sync + 'static {
     }
 
     /// One request of the unit's own, `req.<unit>.<name>`. It may come twice.
+    /// [`Message::accepted_at`] gives the REQ record's original hub time.
+    /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
         Reply::refused(format!("{} is not a request of this unit", msg.env.kind))
     }

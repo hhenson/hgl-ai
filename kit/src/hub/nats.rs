@@ -677,7 +677,8 @@ impl NatsHub {
         };
         let raw = self.conn.stream(stream).await?.get_raw_message(seq).await;
         let raw = raw.map_err(|e| self.conn.failed(&format!("reading {stream}/{seq}"), e))?;
-        Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, Place::new(stream, seq)).ok())
+        let place = stored_place(stream, seq, raw.time)?;
+        Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
     }
 
     async fn write(&self, name: &str, change: DocWrite) -> Result<Revision> {
@@ -848,14 +849,21 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
     .boxed()
 }
 
-/// Where the hub put `msg`, and how many times it is given: from its JetStream metadata,
+fn stored_place(stream: &str, seq: u64, published: time::OffsetDateTime) -> Result<Place> {
+    let accepted_at = Time::from_timestamp(published.unix_timestamp(), published.nanosecond())
+        .ok_or_else(|| HubError::Invalid(format!("invalid publish time at {stream}/{seq}")))?;
+    Ok(Place::new(stream, seq).with_accepted_at(accepted_at))
+}
+
+/// Where and when the hub put `msg`, and how many times it is given: from its JetStream metadata,
 /// without which it has no place, and is not read.
 fn place_of(msg: &jetstream::Message) -> Result<(Place, u64)> {
     let i = msg.info().map_err(|e| {
         HubError::Invalid(format!("a message on {} with no place: {e}", msg.subject))
     })?;
     let delivered = u64::try_from(i.delivered).unwrap_or(1);
-    Ok((Place::new(i.stream, i.stream_sequence), delivered))
+    let place = stored_place(i.stream, i.stream_sequence, i.published)?;
+    Ok((place, delivered))
 }
 
 /// What `msg` fixed: the hex SHA-256 of its fixed envelope and its body. A request asked

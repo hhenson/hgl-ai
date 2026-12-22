@@ -198,6 +198,7 @@ impl Worker {
             trigger,
             steps,
             measurement: b["measurement"] == true,
+            unbased: crate::lane::compare::unbased_request(b),
             arch: b["arch"].as_str().map(String::from),
             without: without.map(String::from),
         };

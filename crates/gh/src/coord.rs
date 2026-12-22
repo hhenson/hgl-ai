@@ -11,6 +11,7 @@
 //! Alerts are stored in `HGL_STATE/coord.alerts` before the table advances. Delivery
 //! is retried even while GitHub reads are paused or failing.
 
+use std::future::Future;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,21 @@ pub use repo_idle::report as idle_report;
 pub const MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// `HGL_STATE` key of the alerts not sent yet: a JSON array of their notes.
 pub const KEY_UNSENT: &str = "coord.alerts";
+
+fn phase<F: Future>(name: &'static str, work: F) -> impl Future<Output = F::Output> {
+    let work = Box::pin(work);
+    async move {
+        let started = Instant::now();
+        let result = meter::stage(name, work).await;
+        tracing::info!(
+            target: "hgl_ai_gh::meter",
+            phase = name,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "coordinator round phase"
+        );
+        result
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CoordOpts {
@@ -487,12 +503,14 @@ where
     let mut conflict_cache = conflicts::Cache::default();
     let mut land_asks = crate::land::queue::History::default();
     let mut capacity = crate::cap::History::default();
+    let mut previous_round_work = Duration::ZERO;
     let mut last_rate: Option<RateLimit> = None;
     let mut last_backlog: Option<Instant> = None;
     let mut last_intake: Option<Instant> = None;
     loop {
         // A round finishes before a stop for a replaced binary (hgl-ai#1136).
         let unit = hgl_ai_bus::upgrade::work().unit().await;
+        let round_started = Instant::now();
         let now = Utc::now();
         // A one-shot run reports an operator-check failure only after the rest of its
         // round (table publication, alerts) has run.
@@ -551,27 +569,31 @@ where
         // A missing notes stream must not stop table publication or durable
         // alert staging. Surface the read failure at the routing stage.
         let through = match bus {
-            Some(b) => b.notes_tail().await.map(|(_, seq)| seq),
+            Some(b) => phase("notes_cursor", b.notes_tail())
+                .await
+                .map(|(_, seq)| seq),
             None => Ok(0),
         };
         let read = async {
-            let round =
-                meter::stage("batch", forge::for_fleet(gh, s)?.open_pull_requests()).await?;
-            let infos = rows(s, &round);
+            let round = phase("batch", forge::for_fleet(gh, s)?.open_pull_requests()).await?;
+            let infos = phase("parse_rows", async { rows(s, &round) }).await;
             let (rate, missing) = (round.allowance.clone(), round.missing.clone());
             Ok((round, infos, rate, missing))
         }
         .await;
         if read.is_err()
-            && let Err(e) = retry_alerts(bus, s).await
+            && let Err(e) = phase("retry_alerts", retry_alerts(bus, s)).await
         {
             tracing::warn!("retrying coordinator alerts: {e}");
         }
         // A failed scan still records operator inbox progress.
         if read.is_err()
-            && let Err(e) = operator_round(s, bus, None, &mut land_asks, |repo| {
-                forge::for_repo(gh, s, repo).map_err(Box::new)
-            })
+            && let Err(e) = phase(
+                "operator",
+                operator_round(s, bus, None, &mut land_asks, |repo| {
+                    forge::for_repo(gh, s, repo).map_err(Box::new)
+                }),
+            )
             .await
         {
             tracing::warn!("checking operator Land asks: {e}");
@@ -580,9 +602,12 @@ where
         let mut capacity_round = None;
         match read {
             Ok((round, infos, rate, missing)) => {
-                if let Err(e) = operator_round(s, bus, Some(&infos), &mut land_asks, |repo| {
-                    forge::for_repo(gh, s, repo).map_err(Box::new)
-                })
+                if let Err(e) = phase(
+                    "operator",
+                    operator_round(s, bus, Some(&infos), &mut land_asks, |repo| {
+                        forge::for_repo(gh, s, repo).map_err(Box::new)
+                    }),
+                )
                 .await
                 {
                     tracing::warn!("checking operator Land asks: {e}");
@@ -596,7 +621,7 @@ where
                 let conflicts = if matches!(change, HoldChange::Set(_)) {
                     None
                 } else {
-                    match meter::stage(
+                    match phase(
                         "conflicts",
                         conflicts::survey(gh, s, &round, &mut conflict_cache),
                     )
@@ -629,8 +654,16 @@ where
                         prev = t.rows;
                     }
                     Some(b) => {
-                        let published = publish(b, s, &t, &infos, &round, &mut pending).await;
-                        let held = write_hold(b, s, &change, &rate, hold.as_deref()).await;
+                        let published = phase(
+                            "publish_prs",
+                            publish(b, s, &t, &infos, &round, &mut pending),
+                        )
+                        .await;
+                        let held = phase(
+                            "write_hold",
+                            write_hold(b, s, &change, &rate, hold.as_deref()),
+                        )
+                        .await;
                         let res = match (published, held) {
                             (Err(first), Err(later)) => Err(first_error(Some(first), later)),
                             (published, held) => published.and(held),
@@ -663,8 +696,11 @@ where
                     && !hold
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
-                    && let Err(e) =
-                        Box::pin(superseded::tasks(forge::by_repo(gh, s, b), s, b, &infos)).await
+                    && let Err(e) = phase(
+                        "superseded",
+                        superseded::tasks(forge::by_repo(gh, s, b), s, b, &infos),
+                    )
+                    .await
                 {
                     if matches!(e, Error::RateLimited(_)) {
                         scan_error = Some(e);
@@ -694,7 +730,7 @@ where
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    match meter::stage("tiers", tiers::round(gh, s, b, &infos)).await {
+                    match phase("tiers", tiers::round(gh, s, b, &infos)).await {
                         Err(Error::RateLimited(m)) => {
                             hold = Some(
                                 on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out)
@@ -715,12 +751,12 @@ where
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    match meter::stage(
+                    match phase(
                         "routing",
-                        Box::pin(async {
+                        async {
                             let router = routing::Coordinator::new(gh, s, b, judgement);
                             router.route_through(&infos, Utc::now(), through?).await
-                        })
+                        }
                         .instrument(
                             tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
                         ),
@@ -746,7 +782,7 @@ where
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    meter::stage("train", train()).await;
+                    phase("train", train()).await;
                 }
                 capacity_round = Some(round);
             }
@@ -775,7 +811,7 @@ where
                 tracing::info!("hold until {}: no backlog round", h.trim());
             } else {
                 let started = Instant::now();
-                match meter::stage(
+                match phase(
                     "backlog",
                     backlog_round(gh, s, bus, &mut hold, &mut last_rate, out),
                 )
@@ -790,12 +826,15 @@ where
         }
         let now = Utc::now();
         if let Some(b) = bus
-            && let Err(e) = idle::round(
-                b,
-                s,
-                now,
-                o.interval,
-                !hold.as_deref().is_some_and(|h| table::hold_active(h, now)),
+            && let Err(e) = phase(
+                "idle_seats",
+                idle::round(
+                    b,
+                    s,
+                    now,
+                    o.interval,
+                    !hold.as_deref().is_some_and(|h| table::hold_active(h, now)),
+                ),
             )
             .await
         {
@@ -810,7 +849,7 @@ where
                 .as_deref()
                 .is_some_and(|h| table::hold_active(h, Utc::now()))
         {
-            match meter::stage(
+            match phase(
                 "intake",
                 intake_round(gh, s, bus, &mut hold, &mut last_rate, out),
             )
@@ -831,16 +870,26 @@ where
             });
             // An uncapped publisher also needs current coordinator policy.
             let caps = if let Some(round) = observed {
-                match Box::pin(capacity.publish(
-                    &crate::forge::by_repo(gh, s, b),
-                    b,
-                    s,
-                    round,
-                    o.interval,
-                ))
+                match phase(
+                    "capacity",
+                    capacity.publish(
+                        &crate::forge::by_repo(gh, s, b),
+                        b,
+                        s,
+                        round,
+                        |preparation| {
+                            crate::cap::capacity_cadence_secs(
+                                o.interval,
+                                round_started.elapsed(),
+                                previous_round_work,
+                                preparation,
+                            )
+                        },
+                    ),
+                )
                 .await
                 {
-                    Ok(caps) => Some(caps),
+                    Ok(caps) => caps,
                     Err(e) if o.once => return Err(first_error(operator_error, e)),
                     Err(e) => {
                         tracing::warn!("reading dispatch capacity: {e}");
@@ -850,14 +899,17 @@ where
             } else {
                 None
             };
-            if let Err(e) = Box::pin(repo_idle::round(
-                b,
-                s,
-                caps.as_ref(),
-                &hgl_ai_bus::UtcClock,
-                o.interval,
-                |repo| forge::for_repo(gh, s, repo),
-            ))
+            if let Err(e) = phase(
+                "idle_repos",
+                repo_idle::round(
+                    b,
+                    s,
+                    caps.as_ref(),
+                    &hgl_ai_bus::UtcClock,
+                    o.interval,
+                    |repo| forge::for_repo(gh, s, repo),
+                ),
+            )
             .await
             {
                 if o.once {
@@ -865,7 +917,16 @@ where
                 }
                 tracing::warn!("checking repository intake: {e}");
             }
+            if caps.is_some() {
+                previous_round_work = round_started.elapsed();
+            }
         }
+        let work = round_started.elapsed();
+        tracing::info!(
+            target: "hgl_ai_gh::meter",
+            elapsed_ms = work.as_millis() as u64,
+            "coordinator round finished"
+        );
         meter::log_report(12);
         if o.once {
             return operator_error.map_or(Ok(()), Err);

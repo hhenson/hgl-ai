@@ -435,10 +435,17 @@ pub fn is_kind(s: &str) -> bool {
 
 /// A message's place: its stream and a number there that only rises and that no two
 /// messages of the stream share. Two places of one stream are in the hub's order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Reader metadata is private. Replace `Place { stream, seq }` literals with
+/// `Place::new(&stream, seq)` and patterns with `Place { stream, seq, .. }`.
+/// Serialized places still contain only `stream` and `seq`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Place {
     pub stream: String,
     pub seq: u64,
+    // Reader metadata. A persisted cursor or publish receipt identifies the
+    // same record by stream and sequence alone.
+    #[serde(skip)]
+    accepted_at: Option<Time>,
 }
 
 impl Place {
@@ -446,7 +453,44 @@ impl Place {
         Self {
             stream: stream.to_owned(),
             seq,
+            accepted_at: None,
         }
+    }
+
+    /// Attach the hub's original timestamp when reconstructing a delivery.
+    pub fn with_accepted_at(mut self, time: Time) -> Self {
+        self.accepted_at = Some(time);
+        self
+    }
+
+    fn key(&self) -> (&str, u64) {
+        (&self.stream, self.seq)
+    }
+}
+
+impl PartialEq for Place {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Place {}
+
+impl Ord for Place {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl PartialOrd for Place {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::hash::Hash for Place {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
     }
 }
 
@@ -490,6 +534,13 @@ enum NoteTarget<'a> {
 }
 
 impl Message {
+    /// When the hub stored this record. Both hubs supply it on requests
+    /// and replies, including redelivery. Use `place.seq` for stream order.
+    /// Decoding wire bytes with a bare [`Place::new`] gives `None`.
+    pub fn accepted_at(&self) -> Option<Time> {
+        self.place.accepted_at
+    }
+
     /// Derive the subject and envelope from the same destination on both hubs.
     fn address_note(&mut self, target: NoteTarget<'_>) -> Result<String> {
         if !self.env.kind.starts_with("note.") || !is_kind(&self.env.kind) {

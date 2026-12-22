@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// A hub to run the suite on. Its identities have the rights that follow the names, and
-/// these rows: `noter` writes notes; `asker` sends `req.answerer.add`, `asker2`
+/// these rows: `noter` writes notes; `asker` sends `req.answerer.add` and `req.intake.x`, `asker2`
 /// `req.late.x` and `asker3` `req.due.x`; `per-host` is a unit on every host, which
 /// writes `evt.roles.>` and accepts `req.per-host.work.item`, health and override
 /// from `asker`.
@@ -25,6 +25,8 @@ pub trait Fixture: Send + Sync {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub>;
     /// Store a note under its id without the sender's address checks.
     async fn inject_note(&self, subject: &str, note: &Message);
+    /// Check the first delivery against the hub before advancing the clock.
+    async fn check_request_time(&self, message: &Message);
     /// The clock that the hub's connections wait on.
     fn clock(&self) -> &ScriptedClock;
 }
@@ -41,6 +43,7 @@ impl Default for Memory {
         hub.grant("noter", "note.>");
         hub.reads("seat-host", &["note.>".into()]);
         hub.only("req.answerer.add", &["asker"]);
+        hub.only("req.intake.x", &["asker"]);
         hub.only("req.late.x", &["asker2"]);
         hub.only("req.due.x", &["asker3"]);
         hub.grant("per-host", "evt.roles.>");
@@ -62,6 +65,10 @@ impl Fixture for Memory {
         self.hub.inject(subject, note.encode());
     }
 
+    async fn check_request_time(&self, message: &Message) {
+        assert_eq!(message.accepted_at(), Some(self.clock.now()));
+    }
+
     fn clock(&self) -> &ScriptedClock {
         &self.clock
     }
@@ -81,6 +88,7 @@ pub async fn run(f: &dyn Fixture) {
     checks_explicit_control_recipients(f).await;
     refuses_bad_seat_stamps(f).await;
     answers_a_request(f).await;
+    Box::pin(keeps_request_intake(f)).await;
     Box::pin(requests_by_host(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
     fetches_a_message_by_id(f).await;
@@ -626,6 +634,95 @@ pub async fn answers_a_request(f: &dyn Fixture) {
     assert_eq!(reply.env.sender, "answerer");
 }
 
+struct Intake(tokio::sync::mpsc::UnboundedSender<Message>);
+
+#[async_trait]
+impl Unit for Intake {
+    async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
+        self.0.send(msg.clone()).unwrap();
+        Reply::value(json!({}))
+    }
+}
+
+/// A retry joins the retained record. Return the batch to the same reader,
+/// a reopened reader and finally a service running the request handler.
+pub async fn keeps_request_intake(f: &dyn Fixture) {
+    let clock = f.clock();
+    let asker = f.connect("asker").await;
+    let open = async || f.connect("intake").await.requests("intake").await.unwrap();
+    let mut requests = open().await;
+    let start = crate::clock::whole_second_up(clock.now());
+    let until = start + chrono::Duration::minutes(1);
+    let ask = |id: &str| Draft::new("req.intake.x", json!({})).id(id);
+    let mut batch = Vec::new();
+    let mut first = Vec::new();
+    // Two in the same second, then the sender clock steps back.
+    for (id, ms) in [("intake-c", 250), ("intake-b", 250), ("intake-a", -1000)] {
+        clock.set(start + chrono::Duration::milliseconds(ms));
+        let got = tokio::select! {
+            r = asker.request(ask(id), until) => panic!("ended before delivery: {r:?}"),
+            got = next(&mut requests) => got,
+        };
+        let m = got.message.as_ref().unwrap();
+        assert_eq!(got.delivered, 1);
+        assert_eq!(m.env.id, id);
+        assert_eq!(m.place.stream, crate::hub::memory::REQUESTS);
+        f.check_request_time(m).await;
+        first.push(m.clone());
+        batch.push(got);
+        if id == "intake-c" {
+            // The immediate deadline lets the retry finish publishing before
+            // the next distinct request. A second record would arrive next.
+            clock.set(start + chrono::Duration::seconds(2));
+            let retry = asker.request(ask(id), clock.now()).await.unwrap();
+            assert_eq!(retry, Answer::NoAnswer { id: id.into() });
+        }
+    }
+    assert_eq!(first[0].env.time, first[1].env.time);
+    assert!(first[1].env.time > first[2].env.time);
+    assert!(first.windows(2).all(|w| w[0].place.seq < w[1].place.seq));
+    let check = |m: &Message, original: &Message| {
+        assert_eq!(m.place, original.place);
+        assert_eq!(m.accepted_at(), original.accepted_at());
+        assert_eq!(m.env, original.env);
+    };
+    clock.set(start + chrono::Duration::seconds(5));
+    for count in [2, 3] {
+        for d in batch.drain(..) {
+            d.nak(Duration::ZERO).await.unwrap();
+        }
+        if count == 3 {
+            drop(requests);
+            clock.advance(chrono::Duration::seconds(5));
+            requests = open().await;
+        }
+        for original in &first {
+            let again = next(&mut requests).await;
+            assert_eq!(again.delivered, count);
+            check(again.message.as_ref().unwrap(), original);
+            batch.push(again);
+        }
+    }
+    drop(requests);
+    clock.advance(chrono::Duration::seconds(5));
+    for d in batch {
+        d.nak(Duration::ZERO).await.unwrap();
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut service = Service::new("intake", "v1", f.connect("intake").await)
+        .boot(clock.now(), None)
+        .started(clock.now())
+        .start(Intake(tx))
+        .await
+        .unwrap();
+    for original in &first {
+        check(&rx.recv().await.unwrap(), original);
+    }
+    let status = service.wait(|s| s.settled.len() == first.len()).await;
+    assert_eq!(status.answered, ["intake-c", "intake-b", "intake-a"]);
+    service.stop().await.unwrap();
+}
+
 struct Worker;
 
 #[async_trait]
@@ -700,7 +797,10 @@ pub async fn requests_by_host(f: &dyn Fixture) {
     let status = b.wait(|s| s.settled.contains(original.place())).await;
     assert_eq!(status.passed, [(original.place().clone(), sent.place)]);
     assert_eq!(status.answered, ["cut"]);
-    assert_eq!(reply(asker.request(cut.clone(), deadline()).await), first);
+    let retained = reply(asker.request(cut.clone(), deadline()).await);
+    assert!(first.accepted_at().is_some());
+    assert_eq!(retained.accepted_at(), first.accepted_at());
+    assert_eq!(retained, first);
     assert!(matches!(
         asker.request(cut.host("host-c"), deadline()).await,
         Err(HubError::Invalid(_))

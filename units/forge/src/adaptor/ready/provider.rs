@@ -1,5 +1,7 @@
 //! Forgejo checks and the single create operation for a task branch.
-use super::{Intent, Ready, Result, refuse, retry};
+use super::{
+    Assignment, ForgejoForge, Hub, Intent, Ready, Result, Tracking, record, refuse, retry,
+};
 use crate::{
     MAX_JSON,
     http::{Method, Request},
@@ -8,6 +10,70 @@ use crate::{
 use hgl_ai_kit::hub::is_repo;
 use serde_json::{Value, json};
 
+impl Assignment {
+    pub(in crate::adaptor) async fn branch_tip(&self, repo: &ForgejoForge) -> Result<String> {
+        tip(repo, &self.branch).await
+    }
+
+    // A scan or sync may recover this PR before the next Ready attempt.
+    // Only import the claim's observations after verifying its marker.
+    pub(in crate::adaptor) async fn recover_claim(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+        pull: &Value,
+    ) -> std::result::Result<Option<String>, axum::http::StatusCode> {
+        let unavailable = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+        let key = super::binding_key(&self.repo, self.issue);
+        let Some(doc) = hub.doc_get(&key).await.map_err(|_| unavailable)? else {
+            return Ok(None);
+        };
+        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| unavailable)?;
+        if !intent.unsent
+            && intent.pr.is_none()
+            && intent.created.is_none_or(|pr| pr == number)
+            && intent.repository == repo.full(&self.repo)
+            && intent.issue == self.issue
+            && intent.writer_id == self.writer_id
+            && intent.matches_identity(number, pull)
+        {
+            if pull["state"] == "open" && pull["merged"] == false {
+                intent.replay_tips(hub, repo, number, pull).await?;
+            } else if pull["state"] == "closed" && intent.created == Some(number) {
+                // A late sync needs the verified 201 even if no open
+                // read imported the claim. Never replay tips while closed.
+                return Ok(intent.empty_opening);
+            }
+        }
+        Ok(None)
+    }
+}
+
+async fn tip(repo: &ForgejoForge, branch: &str) -> Result<String> {
+    let api = repo.repo_api(&repo.repo).map_err(|_| refuse())?;
+    let suffix = format!("heads/{branch}");
+    let rows = repo
+        .get_opt("branch ref", &format!("{api}/git/refs/{suffix}"), MAX_JSON)
+        .await
+        .map_err(|_| retry())?
+        .ok_or_else(refuse)?;
+    // Forgejo returns a prefix search, even for a full branch name.
+    let name = format!("refs/{suffix}");
+    let mut exact = rows
+        .as_array()
+        .ok_or_else(retry)?
+        .iter()
+        .filter(|row| row["ref"] == name);
+    let row = exact.next().ok_or_else(refuse)?;
+    if exact.next().is_some() || row["object"]["type"] != "commit" {
+        return Err(refuse());
+    }
+    sha_at(row, "/object/sha")
+        .map(str::to_owned)
+        .ok_or_else(refuse)
+}
+
 impl Ready<'_> {
     fn api(&self) -> Result<String> {
         self.repo
@@ -15,35 +81,9 @@ impl Ready<'_> {
             .map_err(|_| refuse())
     }
 
-    async fn tip(&self, branch: &str) -> Result<String> {
-        let suffix = format!("heads/{branch}");
-        let rows = self
-            .repo
-            .get_opt(
-                "branch ref",
-                &format!("{}/git/refs/{suffix}", self.api()?),
-                MAX_JSON,
-            )
-            .await
-            .map_err(|_| retry())?
-            .ok_or_else(refuse)?;
-        // Forgejo returns a prefix search, even for a full branch name.
-        let name = format!("refs/{suffix}");
-        let mut exact = rows
-            .as_array()
-            .ok_or_else(retry)?
-            .iter()
-            .filter(|row| row["ref"] == name);
-        let row = exact.next().ok_or_else(refuse)?;
-        if exact.next().is_some() || row["object"]["type"] != "commit" {
-            return Err(refuse());
-        }
-        sha_at(row, "/object/sha")
-            .map(str::to_owned)
-            .ok_or_else(refuse)
-    }
-
-    pub(super) async fn live(&self) -> Result<String> {
+    // For an existing PR the caller holds its lock. A stale Ready can
+    // be the only reader of a branch tip ahead of the PR and both feeds.
+    pub(super) async fn live(&self, tracking: Option<Tracking<'_>>) -> Result<String> {
         let row = self.assignment;
         let path = format!("{}/issues/{}", self.api()?, row.issue);
         let issue = self
@@ -60,8 +100,18 @@ impl Ready<'_> {
         {
             return Err(refuse());
         }
-        let base = self.tip(self.base).await?;
-        if self.tip(&row.branch).await? != self.head {
+        let base = tip(self.repo, self.base).await?;
+        let tip = row.branch_tip(self.repo).await?;
+        if let Some(tracking) = tracking {
+            let branch = record::Observation::Branch {
+                head: &tip,
+                verified_open: tracking.verified_open,
+            };
+            record::observe_cursor(tracking.hub, self.repo, tracking.pr, branch)
+                .await
+                .map_err(|_| retry())?;
+        }
+        if tip != self.head {
             return Err(refuse());
         }
         Ok(base)
@@ -121,13 +171,13 @@ impl Ready<'_> {
         if actor["id"] != intent.writer_id {
             return Err(refuse());
         }
-        if self.live().await? != base {
+        if self.live(None).await? != base {
             return Err(retry());
         }
         Ok(())
     }
 
-    pub(super) async fn open(&self, intent: &Intent) -> Result<(u64, bool)> {
+    pub(super) async fn open(&self, intent: &mut Intent) -> Result<()> {
         let body = json!({
             "title": format!("Task #{}",intent.issue),
             "body":intent.body(),
@@ -156,43 +206,52 @@ impl Ready<'_> {
             .as_u64()
             .filter(|&n| n > 0)
             .ok_or_else(retry)?;
-        Ok((number, sha_at(&made, "/head/sha") == Some(self.head)))
+        intent.created = Some(number);
+        if let Some(head) = sha_at(&made, "/head/sha") {
+            if Some(head) == sha_at(&made, "/base/sha") {
+                // The create response establishes an empty opening even
+                // when the branch moved during POST.
+                intent.empty_opening = Some(head.to_owned());
+            } else if head == self.head {
+                intent.confirmed_head = Some(head.to_owned());
+            } else {
+                // A different reported tip can be the opening or a later
+                // update. Reconcile it with the feed on the next attempt.
+                intent.tips.push(head.to_owned());
+            }
+        }
+        Ok(())
     }
 
     // Pushing the checked branch updates an existing PR on Forgejo.
     // Never retarget somebody else's PR or write a stale head back.
-    pub(super) async fn current(&self, intent: &Intent, number: u64, base: &str) -> Result<Value> {
+    pub(super) async fn current(&self, intent: &Intent, number: u64) -> Result<Value> {
         let pull = self
             .repo
             .pr_value(&self.assignment.repo, number, MAX_JSON)
             .await
             .map_err(|_| retry())?;
-        for side in ["head", "base"] {
-            if !pull[side]["repo"]["full_name"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case(&intent.repository))
-            {
-                return Err(refuse());
-            }
-        }
-        if pull["number"] != number
-            || pull["state"] != "open"
-            || pull["merged"] != false
-            || pull["user"]["id"] != intent.writer_id
-            || pull["head"]["ref"] != intent.branch
-            || pull["base"]["ref"] != intent.base
-            || (intent.pr.is_none() && pull["body"] != intent.body())
-        {
+        if !intent.matches(number, &pull) {
             return Err(refuse());
         }
-        // The branch can move before the PR index catches up. Only the
-        // live ref can prove that a different head superseded this Ready.
-        if self.live().await? != base
-            || pull["base"]["sha"] != base
-            || pull["head"]["sha"] != self.head
-        {
-            return Err(retry());
-        }
         Ok(pull)
+    }
+}
+
+impl Intent {
+    fn matches(&self, number: u64, pull: &Value) -> bool {
+        pull["state"] == "open" && pull["merged"] == false && self.matches_identity(number, pull)
+    }
+
+    fn matches_identity(&self, number: u64, pull: &Value) -> bool {
+        ["head", "base"].iter().all(|side| {
+            pull[*side]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&self.repository))
+        }) && pull["number"] == number
+            && pull["user"]["id"] == self.writer_id
+            && pull["head"]["ref"] == self.branch
+            && pull["base"]["ref"] == self.base
+            && (self.pr.is_some() || pull["body"] == self.body())
     }
 }
