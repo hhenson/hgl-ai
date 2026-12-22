@@ -1,0 +1,13 @@
+{
+  "unit": "rules",
+  "version": "3.0.0",
+  "id": "rules-1",
+  "running_commit": "478ce0807bfbc374b9cf8c0e2bf44376be449701",
+  "checks": [
+    {
+      "name": "messages",
+      "level": "ok",
+      "detail": "none stuck"
+    }
+  ]
+}
