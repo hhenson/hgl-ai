@@ -76,6 +76,15 @@ fn helper() {
             let code = hgl_ai_cap::run_with(&spec, Method::Scope, &argv).unwrap();
             std::process::exit(code);
         }
+        // Holds a share of a scripted host until it is killed.
+        #[cfg(target_os = "linux")]
+        ["share", space] => {
+            let _share = shared_host(space).admit(40 << 30, None, |_| ()).unwrap();
+            // stderr: the harness writes on stdout.
+            eprintln!("held");
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            std::process::exit(0);
+        }
         _ => panic!("unknown helper mode {mode}"),
     }
 }
@@ -648,4 +657,41 @@ fn a_dead_bridges_turn_slice_is_removed() {
     let _ = Command::new("systemctl")
         .args(["--user", "revert", &live])
         .output();
+}
+
+/// 70 GiB for caps: two of 40 do not fit together.
+#[cfg(target_os = "linux")]
+fn shared_host(space: &str) -> hgl_ai_cap::admission::Host {
+    hgl_ai_cap::admission::Host::scripted(space, 90 << 30, 20 << 30)
+}
+
+/// hgl-ai#3051: a cap in another process holds its share of the host until that process
+/// is gone, killed without a chance to give it back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_cap_frees_its_share_of_the_host() {
+    let space = format!("hgl-ai-cap-killed-{}", std::process::id());
+    let mut holder = helper_cmd(&format!("share:{space}"))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(holder.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "held\n");
+    let pid = holder.id();
+    let mut said = Vec::new();
+    let share = shared_host(&space).admit(40 << 30, None, |line| {
+        if said.is_empty() {
+            holder.kill().unwrap();
+        }
+        said.push(line);
+    });
+    holder.wait().unwrap();
+    share.unwrap();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains(&format!("40G pid {pid}")), "{said:?}");
+    assert!(said[1].starts_with("the host has room"), "{said:?}");
 }

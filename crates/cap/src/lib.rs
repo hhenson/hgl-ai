@@ -42,6 +42,8 @@
 #[macro_use]
 extern crate hgl_ai_output;
 
+#[cfg(target_os = "linux")]
+pub mod admission;
 pub mod container;
 pub mod nofile;
 pub mod procs;
@@ -1741,6 +1743,16 @@ pub fn run(spec: &CapSpec, argv: &[OsString]) -> io::Result<i32> {
 
 /// [`run`] with an explicit method.
 pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result<i32> {
+    run_env(spec, method, argv, &[])
+}
+
+/// [`run`] with these variables added to the command's environment.
+pub fn run_env(
+    spec: &CapSpec,
+    method: Method,
+    argv: &[OsString],
+    env: &[(&str, String)],
+) -> io::Result<i32> {
     // Steps inherit this limit: parallel test and build steps exhaust a low soft
     // RLIMIT_NOFILE even when the host allows far more (hgl-ai#1157, hgl-ai#1146).
     if let Err(e) = nofile::raise() {
@@ -1758,7 +1770,7 @@ pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result
         eprintln!("{w}");
     }
     let mut base = Command::new(program);
-    base.args(args);
+    base.args(args).envs(env.iter().map(|(k, v)| (k, v)));
     RECEIVED.store(0, Ordering::SeqCst);
     let forwarding = Forwarding::install();
     let child = match CapCommand::new(*spec, &base).method(method).spawn() {
@@ -1787,7 +1799,7 @@ pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result
         && !outcome.limit_reached()
     {
         eprintln!("{PREFIX}: systemd-run did not start a scope; retrying without it");
-        return run_with(spec, Method::Rlimit, argv);
+        return run_env(spec, Method::Rlimit, argv, env);
     }
     for line in outcome.report(spec) {
         eprintln!("{line}");

@@ -728,6 +728,16 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   sanitizer runs (ASan, TSan) use `hgl-ai cap --no-address-limit`, which keeps the
   resident-memory watchdog. A tree in `/dev/shm` counts as memory; whoever makes
   one removes it when the run ends (the cap does not).
+  On Linux a cap starts only when the host can hold it (hgl-ai#3051): its size must
+  fit in `MemAvailable`, less `[limits] cap_reserve_gib` (default a quarter of RAM) and
+  less what the caps already running, of every user, may still grow to. Else it waits
+  and says for what and how long; `--time` starts with the command. A cap that has
+  waited five minutes goes before later ones. A cap whose process is gone frees its
+  share at once. A cap inside another of at least its size does not wait, and neither
+  does one in a build step, which the builder admitted. Set the reserve above the builder's
+  `step_reserve_gib` (default 24) by at least its largest step. If the host cannot be
+  read, or could never hold the cap, nothing runs and the status is 125.
+  `packaging/memcap` is `hgl-ai cap` under its old name.
 - **ROLE-18 — Disk.** Free space is in decimal GB (10^9 bytes) everywhere. The
   desk stops below 170 GB free. Each bridge makes no new tree (`assign`, `review`,
   a moved task's tree), in `drain` mode too, when `work_root` has less than its configured

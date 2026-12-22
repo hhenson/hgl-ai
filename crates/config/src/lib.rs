@@ -521,6 +521,10 @@ pub struct Limits {
     /// the idle reclaim pass selects it.
     #[serde(default = "default_target_budget_gb")]
     pub target_budget_gb: u64,
+    /// GiB of the host's memory `hgl-ai cap` leaves to the builder and the services before
+    /// it starts a command (Linux, hgl-ai#3051); a quarter of it when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_reserve_gib: Option<u32>,
 }
 
 pub fn default_failover_cooldown() -> String {
@@ -557,6 +561,7 @@ impl Default for Limits {
             disk_alert_every: default_disk_alert_every(),
             reclaim: Reclaim::default(),
             target_budget_gb: default_target_budget_gb(),
+            cap_reserve_gib: None,
         }
     }
 }
@@ -2934,6 +2939,18 @@ model = "gpt-6.2-sol"
             let e = c.validate().unwrap_err().to_string();
             assert!(e.contains(bad), "{bad}: {e}");
         }
+    }
+
+    /// hgl-ai#3051: absent, the reserve is the cap's to choose from the host's memory.
+    #[test]
+    fn the_cap_reserve_is_optional() {
+        let c = Config::new("h");
+        assert_eq!(c.limits.cap_reserve_gib, None);
+        let text = toml::to_string(&c).unwrap();
+        assert!(!text.contains("cap_reserve_gib"));
+        let set = text.replace("[limits]\n", "[limits]\ncap_reserve_gib = 48\n");
+        let set: Config = toml::from_str(&set).unwrap();
+        assert_eq!(set.limits.cap_reserve_gib, Some(48));
     }
 
     /// hgl-ai#538: the reclaim pass is a dry run by default, and `on` is not accepted yet.
