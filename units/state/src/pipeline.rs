@@ -161,6 +161,21 @@ impl Heads {
             {
                 return false;
             }
+            // The fold ignores Forge's late deliveries after a merge, and its
+            // late pushes while closed. Neither can move the closing head.
+            if e.kind == "evt.forge.pr" && self.merged.contains(key) {
+                return !has_comparison(e);
+            }
+            if closed && action == "pull-request-synchronized" {
+                // A close can also outrun the push of its own head. Keep that
+                // push's id, as its comparison may come after a reopen.
+                if let Some(current) = self.current.get_mut(key).filter(|c| c.sha == h) {
+                    current.push = push;
+                }
+                // The head is known, so a late opening cannot return to it.
+                self.seen.entry(head).or_default();
+                return true;
+            }
             if has_comparison(e)
                 && let Some(current) = current
             {
@@ -171,7 +186,7 @@ impl Heads {
                 let opening = action == "pull-request-opened"
                     && !self.seen.contains_key(&head)
                     && (!current.authoritative || closed || e.task().is_some());
-                if self.merged.contains(key) || !(supplement || push.is_some() || opening) {
+                if !(supplement || push.is_some() || opening) {
                     return false;
                 }
             }

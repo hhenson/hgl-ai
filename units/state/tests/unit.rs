@@ -6429,3 +6429,91 @@ async fn work_at_another_head_cannot_claim_a_provisional_pr() {
     let pr = get(&c, "pr.demo.18").await;
     assert_eq!((&pr["head"], &pr["task"]["issue"]), (&json!(b), &json!(12)));
 }
+
+// Late deliveries at head A leave the closing head B, in the row and in
+// discovery: work at A links nothing, and work at B still links its reviews.
+async fn check_closing_head(p: &Projector, c: &Ctx, seq: u64, a: &str, b: &str) {
+    for handler in [p, &Projector::default()] {
+        apply(handler, c, work_at(12, a), seq).await;
+        assert_eq!(get(c, "pr.demo.18").await["head"], b);
+        assert!(!has_thread(c, 12).await);
+    }
+    for handler in [p, &Projector::default()] {
+        apply(handler, c, work_at(17, b), seq + 1).await;
+        assert_eq!(get(c, "pr.demo.18").await["head"], b);
+        assert_eq!(get(c, "thread.demo.17").await["reviews"][0]["id"], 45);
+        assert!(!has_thread(c, 12).await);
+    }
+}
+
+#[tokio::test]
+async fn late_deliveries_after_a_merge_keep_the_merged_head() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for late in [
+        forge_pr_at("opened", &a),
+        forge_pr_at("opened-with-files", &a),
+        forge_pr_at("synchronized", &a),
+        forge_pr_at("synchronized-with-files", &a),
+        forge_pr_at("read", &a),
+        close_at(&a),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, forge_pr_at("opened", &b), 1).await;
+        apply(&p, &c, review_at(&b), 2).await;
+        apply(&p, &c, forge_pr_at("merged", &b), 3).await;
+        apply(&p, &c, late, 4).await;
+        check_closing_head(&p, &c, 5, &a, &b).await;
+        assert_eq!(get(&c, "pr.demo.18").await["closed"], true);
+    }
+}
+
+#[tokio::test]
+async fn a_late_push_after_a_close_keeps_the_closing_head() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let push = |name: &str, head: &str, id: u64| {
+        let mut v = forge_pr_at(name, head);
+        v["body"]["push"] = json!(id);
+        v
+    };
+    for (late, own) in [
+        ("synchronized", false),
+        ("synchronized-with-files", false),
+        ("synchronized", true),
+        ("synchronized-with-files", true),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, forge_pr_at("opened", &b), 1).await;
+        apply(&p, &c, review_at(&b), 2).await;
+        apply(&p, &c, close_at(&b), 3).await;
+        apply(&p, &c, push(late, &a, 77), 4).await;
+        if own {
+            // The close outran this push of its own head.
+            apply(&p, &c, push("synchronized", &b, 78), 5).await;
+        }
+        check_closing_head(&p, &c, 6, &a, &b).await;
+        assert_eq!(get(&c, "pr.demo.18").await["closed"], true);
+
+        // A reopen is still read, and then the comparison of that push. The
+        // late push comes again and stays late.
+        apply(&p, &c, forge_pr_at("read", &b), 8).await;
+        let files = push("synchronized-with-files", &b, 78);
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, files.clone(), 9).await;
+            let pr = get(&c, "pr.demo.18").await;
+            assert!(pr.get("closed").is_none());
+            assert_eq!(pr["head"], b);
+            assert_eq!(pr["files"], files["body"]["files"]);
+        }
+        apply(&p, &c, push("synchronized-with-files", &a, 77), 10).await;
+        assert_eq!(get(&c, "pr.demo.18").await["head"], b);
+        // A reopen at a new head, and a push after it, still move the PR.
+        apply(&p, &c, close_at(&b), 11).await;
+        let next = "d".repeat(40);
+        apply(&p, &c, forge_pr_at("opened", &next), 12).await;
+        assert_eq!(get(&c, "pr.demo.18").await["head"], next);
+        apply(&p, &c, push("synchronized", &a, 79), 13).await;
+        assert_eq!(get(&c, "pr.demo.18").await["head"], a);
+    }
+}
