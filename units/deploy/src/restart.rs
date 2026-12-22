@@ -249,6 +249,7 @@ mod tests {
             credential: PathBuf::new(),
             signer: None,
             agent: None,
+            file: None,
         };
         let mut stream = rules.requests("rules").await.unwrap();
         let plan = Plan::default();

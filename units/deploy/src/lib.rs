@@ -1,6 +1,7 @@
 //! Deploy service and host agent. The set revision selects at most one order
 //! for the fleet. The host revision fences every local state transition.
 pub mod agent;
+pub mod limits;
 pub mod local;
 mod proof;
 pub mod proto;
@@ -126,6 +127,9 @@ pub struct Host {
     pub services: Set<String>,
     #[serde(default)]
     pub restarts: Map<u64, restart::Restart>,
+    // As the agent read them. The set has those of the service.
+    #[serde(default)]
+    pub limits: limits::InForce,
 }
 
 #[derive(Default, Serialize, Deserialize)]

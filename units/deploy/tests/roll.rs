@@ -63,6 +63,8 @@ enum LateVerdict {
 impl Fleet {
     fn new(clients: Vec<Arc<dyn Hub>>, key: String) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        std::fs::write(&file, "[deploy]\nhost = 'demo'\n").unwrap();
         let root = PathBuf::from("../../contracts");
         let opts = Options {
             contracts: root.clone(),
@@ -77,6 +79,7 @@ impl Fleet {
             credential: PathBuf::new(),
             signer: None,
             agent: None,
+            file: Some(file),
         };
         Self {
             clients: clients
@@ -627,6 +630,7 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        file: f.opts.file.clone(),
     };
     let running = Deploy::new(opts, key.keypair())
         .unwrap()
@@ -4016,6 +4020,17 @@ async fn request_signed_roll(
     unit: &str,
     build: &str,
 ) -> hgl_ai_deploy::proto::SignedOrder {
+    let (signed, reply) = signed_roll(f, key, unit, build).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+    signed
+}
+
+async fn signed_roll(
+    f: &Fleet,
+    key: &Credential,
+    unit: &str,
+    build: &str,
+) -> (hgl_ai_deploy::proto::SignedOrder, Reply) {
     use hgl_ai_deploy::proto::{Operation, Order};
     let hub = f.hub("deploy");
     // An order for a landing that deploy has not read yet is refused.
@@ -4050,11 +4065,7 @@ async fn request_signed_roll(
     let hgl_ai_kit::Answer::Reply(reply) = answer else {
         panic!()
     };
-    assert_eq!(
-        Reply::of(&reply.body).unwrap().1.state,
-        hgl_ai_kit::State::Accepted
-    );
-    signed
+    (signed, Reply::of(&reply.body).unwrap().1)
 }
 
 #[cfg(feature = "integration")]
@@ -4080,6 +4091,7 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
             reboot: PathBuf::from("disabled"),
             lock: dir.path().join("agent.lock"),
         }),
+        file: None,
     };
     let mut reports = deploy.doc_watch(HOST).await.unwrap();
     let (agent, ()) = tokio::join!(hgl_ai_deploy::serve(deploy.clone(), &opts, BOOT), async {

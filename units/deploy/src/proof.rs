@@ -57,6 +57,7 @@ pub struct Plan {
     // Absent only in a set that an older service wrote. See `load`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fences: Option<prune::Fences>,
+    pub limits: limits::InForce,
     // Sequence of the newest order this service signed.
     pub orders: u64,
     pub flight: Option<Flight>,
@@ -109,6 +110,10 @@ pub struct Roll {
     pub force: Option<String>,
     #[serde(default)]
     pub builds: Map<String, String>,
+    // The place of a signed order's build that was unknown, and that no
+    // fence refused, when the order was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaits: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Flight {

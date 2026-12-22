@@ -61,28 +61,65 @@ and the version's installation manifest.
 
 ## Limits
 
-The hub refuses a document above 1 MiB + 64 KiB. Each tick, and each start of
-the service, drops from `doc.deploy.set` what no version in use needs. In use
-are the wanted version and the latest landed one, each host's installed and
-prior versions, the target of a waiting roll or the flight, and every version
-that a package in use packs. Those keep their builds, runs, reuse and retry
-links. Beside them the set keeps, per version and platform, the newest 8
-attempts and the newest 8 that passed, and 8 displaced runs per build. A roll
-to any other version, or of a unit with no landing in the set, is refused.
+The hub refuses a document above 1 MiB + 64 KiB. These figures keep both
+documents below that. Each is a setting in `[deploy.limits]` of the host file:
+
+| Setting | Default | Acts on |
+| --- | --- | --- |
+| `warn` | 0.5 | Health warns with `set-size` or `HOST-size` above this share of the hub's limit. |
+| `pressure` | 0.75 | Above this share the set is pruned after any event, not only at a tick. |
+| `retire`, `rest` | 0.375, 0.25 | Above `retire` a host report drops finished orders, down to `rest`. |
+| `attempts` | 8 | Newest attempts and newest passing ones kept per version and platform, and displaced runs per build. |
+| `asks`, `overrides` | 64, 64 | Rolls that can wait, and the places more that an override has. |
+| `requests` | 512 | Unsigned request IDs remembered. An older request is refused. |
+| `signed` | 1024 | Signed orders from elsewhere, for good. |
+| `restarts` | 16 | Finished restarts kept per host. |
+
+The service and each agent read their own host's file again at each use, so a
+change needs no restart. It counts from the next event or tick. All the
+figures are checked together: `0 < rest < retire < warn < pressure <= 0.926`,
+each count is at least 1, and full request histories and queues must fit below
+`warn`. If the file is refused, the last good figures stay, also over a
+restart. The set and each host report hold the figures in force under
+`limits`, with the reason in `refused`. `deploy status` shows both, and health
+has `set-limits` and `HOST-limits`.
+
+Each tick, and each start of the service, drops from `doc.deploy.set` what no
+version in use needs. In use are the wanted version and the latest landed one,
+each host's installed and prior versions, the target of a waiting roll or the
+flight, and every version that a package in use packs. Those keep their
+builds, runs, reuse and retry links, and `attempts` more. A roll to any other
+version, or of a unit with no landing in the set, is refused.
 
 Dropped results leave a fence: a build or run that is unknown and no newer
-than one dropped at its place is ignored. Deploy's own orders carry a
-sequence number, and are valid only as the flight. The agent refuses a
-sequence that it has passed. It keeps a short digest of each finished order
-that has none. A signed order from elsewhere has no age, so its ID stays:
-after 1024 of them use `hgl-ai deploy override roll`. Request IDs from before
-this limit also stay, but do not count. A signed order's ID must not look like
-one of deploy's, a SHA-256 in hex. 64 rolls can wait, and 64 overrides more.
+than one dropped at its place is ignored, with a warning in the log that
+names both. A signed order for such a build is refused. If the target host has
+no report, a fence of any platform refuses it. An order can name a build that
+is still to come: that build is taken at the order's own place, even if a
+fence passes it meanwhile. Deploy's own orders carry a sequence number, and
+are valid only as the flight.
+
+A host report keeps the outcome of each finished order, which refuses a copy
+of it. When it retires outcomes, the oldest sequence goes first. Orders without
+a sequence go before all of those, by unit and ID and whatever their age. They
+come from an older service or from elsewhere, and can include one that has just
+finished. The agent then refuses each sequence that it has passed, and
+keeps a short digest of a dropped order that has none.
+
+A signed order from elsewhere has no age, so its ID stays: after `signed` of
+them use `hgl-ai deploy override roll`. Request IDs from before this limit also
+stay, but do not count. A signed order's ID must not look like one of
+deploy's, a SHA-256 in hex.
+
+An older deploy does not know these fences, and its first save removes them.
+After a rollback its agent still refuses every order whose outcome is in the
+report, but no longer those whose outcome was dropped. Its service can queue
+a late copy of a finished order as a new one, or take a dropped build or run
+again.
 
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its
 `doc.deploy.host.HOST`. Its versions and health conditions then go too.
-Health warns with `set-size` or `HOST-size` at half the limit.
 
 ## Host boundary
 
