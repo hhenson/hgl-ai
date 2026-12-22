@@ -259,6 +259,11 @@ the effective `WorkingDirectory`, INI work path, TCP listener, web URL
 and database type. Set `WorkingDirectory` to `data_dir`. The check refuses
 root changes, bind mounts and other unsupported filesystem mappings.
 Use a static service user other than `root` or UID 0.
+The same holds for `Group` and each of `SupplementaryGroups`.
+`Environment` may set `FORGEJO_WORK_DIR` or `GITEA_WORK_DIR` to exactly
+`data_dir`, but no other `FORGEJO_*` or `GITEA_*` variable.
+`EnvironmentFile`, `PassEnvironment`, `ExecStartPre` and `ExecStartPost`
+must be absent or reset to empty.
 The check considers `PrivateTmp`, `ProtectHome`,
 `ProtectSystem` and explicit mounts. The binary must remain executable,
 the config visible and the work directory writable. With the v2

@@ -42,7 +42,7 @@ enum ForgeDatabase {
     Postgres,
 }
 
-fn name_ok(s: &str) -> bool {
+pub(super) fn name_ok(s: &str) -> bool {
     s != "root"
         && s.bytes().any(|b| b != b'0')
         && s.len() <= 40

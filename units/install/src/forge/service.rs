@@ -1,5 +1,6 @@
 //! Offline ExecStart checks from v2 forge/install.rs. No manager calls.
 
+use super::adopt::name_ok;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -106,6 +107,22 @@ fn config_from_words(words: &[String]) -> Option<String> {
         }
     }
     found.filter(|p| !p.is_empty())
+}
+
+/// The assignments to Forgejo's own variables in an `Environment=` value. A specifier in a name
+/// could still expand to such a variable. `None` when the value cannot be read.
+fn forgejo_variables(value: &str) -> Option<Vec<(String, String)>> {
+    let mut found = Vec::new();
+    for word in exec_words(value)? {
+        let (name, value) = word.split_once('=')?;
+        if name.is_empty() || name.contains('%') {
+            return None;
+        }
+        if name.starts_with("FORGEJO_") || name.starts_with("GITEA_") {
+            found.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    Some(found)
 }
 
 fn boolean(value: &str) -> Option<bool> {
@@ -303,6 +320,8 @@ struct Service {
     sandbox: Sandbox,
     user: String,
     working: String,
+    /// Each `FORGEJO_*` and `GITEA_*` assignment, also one that a later one replaces.
+    variables: Vec<(String, String)>,
     words: Vec<String>,
 }
 
@@ -368,6 +387,11 @@ fn service(unit_text: &str) -> Option<Service> {
     let mut user = String::new();
     let mut working = String::new();
     let mut commands: Vec<String> = Vec::new();
+    let mut variables = Vec::new();
+    let mut group = String::new();
+    let mut supplementary: Vec<&str> = Vec::new();
+    // Settings that are refused while they have a value, after any reset.
+    let mut refused = BTreeSet::new();
     for l in logical.iter().map(|l| l.trim_matches(SPACE)) {
         if l.is_empty() || l.starts_with(['#', ';']) {
             continue;
@@ -427,6 +451,23 @@ fn service(unit_text: &str) -> Option<Service> {
                 };
             }
             "User" => user = v.to_owned(),
+            "Group" => group = v.to_owned(),
+            // systemd splits this list on white space and does not unquote it.
+            "SupplementaryGroups" if v.is_empty() => supplementary.clear(),
+            "SupplementaryGroups" => {
+                supplementary.extend(v.split(SPACE).filter(|g| !g.is_empty()));
+            }
+            "Environment" if v.is_empty() => variables.clear(),
+            "Environment" => variables.extend(forgejo_variables(v)?),
+            // Variables from elsewhere and helper commands, which a prefix
+            // can run as root, are not part of the reviewed launch.
+            key @ ("EnvironmentFile" | "PassEnvironment" | "ExecStartPre" | "ExecStartPost") => {
+                if v.is_empty() {
+                    refused.remove(key);
+                } else {
+                    refused.insert(key);
+                }
+            }
             "WorkingDirectory" => working = v.to_owned(),
             "ExecStart" if v.is_empty() => commands.clear(),
             "ExecStart" => commands.push(v.to_string()),
@@ -454,6 +495,11 @@ fn service(unit_text: &str) -> Option<Service> {
     // The reviewed launch uses a static service account. DynamicUser
     // implies additional mounts and overrides even explicit PrivateTmp=no.
     if sandbox.dynamic_user {
+        return None;
+    }
+    // Without a Group the service has its user's own group.
+    let groups = Some(group.as_str()).filter(|g| !g.is_empty());
+    if !refused.is_empty() || !groups.into_iter().chain(supplementary).all(name_ok) {
         return None;
     }
     for (key, entries) in managed {
@@ -508,6 +554,7 @@ fn service(unit_text: &str) -> Option<Service> {
         sandbox,
         user,
         working,
+        variables,
         words,
     })
 }
@@ -525,6 +572,7 @@ pub(super) fn reviewed_sandbox(
         sandbox,
         user,
         working,
+        variables,
         words,
     } = service(unit)?;
     let [program, verb, args @ ..] = words.as_slice() else {
@@ -538,6 +586,14 @@ pub(super) fn reviewed_sandbox(
         || verb != "web"
         || working.trim_end_matches('/') != data_dir.trim_end_matches('/')
     {
+        return None;
+    }
+    // These variables can replace the reviewed settings. v2's unit sets the
+    // work path, which must then be the one that WorkingDirectory names.
+    if !variables.iter().all(|(name, value)| {
+        matches!(name.as_str(), "FORGEJO_WORK_DIR" | "GITEA_WORK_DIR")
+            && value.trim_end_matches('/') == data_dir.trim_end_matches('/')
+    }) {
         return None;
     }
     let direct = match args {
@@ -617,6 +673,82 @@ mod tests {
         // that follows is independent of the previous directive.
         assert!(!check(&format!("{unit}\nEnvironment=X=\\\\\nUser=other")));
         assert!(check(&format!("{unit}\nEnvironment=X=\\\nUser=other")));
+    }
+
+    #[test]
+    fn environment_groups_and_helper_commands_cannot_leave_the_reviewed_launch() {
+        let unit = "[Service]\nUser=svc\nWorkingDirectory=/data\nExecStart=/x web -c=/a";
+        let check = |extra: &str| {
+            let text = format!("{unit}\n[Install]\n[Service]\n{extra}");
+            matches(&text, "/x", "svc", "/data", "/a")
+        };
+        for (key, value) in [
+            ("Environment", "FORGEJO_CUSTOM=/other"),
+            ("Environment", "GITEA_CUSTOM=/other"),
+            ("Environment", "FORGEJO_WORK_DIR=/other"),
+            ("Environment", "FORGEJO_WORK_DIR="),
+            ("Environment", "FORGEJO_WORK_DIR=/data/sub"),
+            ("Environment", "FORGEJO_WORK_DIR=%h"),
+            ("Environment", "GITEA_WORK_DIR=/data%i"),
+            ("Environment", "FORGEJO_WORK_DIR=$HOME"),
+            (
+                "Environment",
+                "FORGEJO_WORK_DIR=/data FORGEJO_WORK_DIR=/other",
+            ),
+            (
+                "Environment",
+                "FORGEJO_WORK_DIR=/other FORGEJO_WORK_DIR=/data",
+            ),
+            ("Environment", "GITEA_CUSTOM=/data"),
+            ("Environment", "USER=svc GITEA_WORK_DIR=/other"),
+            ("Environment", r#"A=b "GITEA_WORK_DIR=/a b""#),
+            ("Environment", "'FORGEJO__server__ROOT_URL=x'"),
+            ("Environment", "FORGEJO_CUSTOM="),
+            ("Environment", r"\x46ORGEJO_CUSTOM=/other"),
+            ("EnvironmentFile", "/etc/other"),
+            ("EnvironmentFile", "-/etc/other"),
+            ("PassEnvironment", "GITEA_CUSTOM"),
+            ("ExecStartPre", "/bin/true"),
+            ("ExecStartPre", "+/bin/true"),
+            ("ExecStartPost", "!/bin/true"),
+            ("ExecStartPost", "-+/bin/true"),
+            ("Group", "root"),
+            ("Group", "0"),
+            ("Group", "00"),
+            ("Group", "%i"),
+            ("Group", "two words"),
+            ("SupplementaryGroups", "root"),
+            ("SupplementaryGroups", "git\t0"),
+            ("SupplementaryGroups", "git root"),
+            ("SupplementaryGroups", "\"git\""),
+        ] {
+            let set = format!("{key}={value}");
+            assert!(!check(&set), "{set}");
+            // An empty assignment in a later drop-in clears the setting,
+            // and one to another key does not.
+            assert!(check(&format!("{set}\n[Service]\n{key} =")), "{set}");
+            assert!(!check(&format!("{set}\nReadWritePaths=")), "{set}");
+        }
+        // These cannot be read, so a reset does not help.
+        for value in ["%iCUSTOM=/other", "\"A=b", "WORD", "=x", r"A=\q"] {
+            assert!(!check(&format!("Environment={value}\nEnvironment=")));
+        }
+        for allowed in [
+            "Environment=USER=svc HOME=/data \"NOTE=a b\" 'X=GITEA_CUSTOM=y' DIR=%t",
+            "Environment=A=b\nEnvironment=MY_FORGEJO_CUSTOM=c",
+            // As v2 renders them, and as one line.
+            "Environment=\"HOME=/data\"\nEnvironment=\"USER=svc\"\nEnvironment=\"FORGEJO_WORK_DIR=/data\"",
+            "Environment=USER=svc HOME=/data FORGEJO_WORK_DIR=/data/ GITEA_WORK_DIR=/data",
+            "Group=svc\nSupplementaryGroups=git  mail\nSupplementaryGroups=1001",
+            "Group=root\n[Service]\nGroup=svc",
+        ] {
+            assert!(check(allowed), "{allowed}");
+        }
+        assert!(!check("SupplementaryGroups=root\nSupplementaryGroups=git"));
+        assert!(!check("Group=svc\nGroup=root"));
+        assert!(!check(
+            "Environment=GITEA_WORK_DIR=/data\nEnvironment=GITEA_WORK_DIR=/other"
+        ));
     }
 
     #[test]
