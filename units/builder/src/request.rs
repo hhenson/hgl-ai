@@ -123,11 +123,10 @@ pub fn check(m: &Message) -> Result<()> {
     if let Some(base) = b["base"].as_str() {
         crate::build::check_base(base)?;
     }
-    for steps in [&b["steps"], &b["test"]["steps"]] {
-        if let Some(steps) = steps.as_array() {
-            ensure!(!steps.is_empty(), "no steps requested");
-        }
+    if let Some(steps) = b["steps"].as_array() {
+        ensure!(!steps.is_empty(), "no steps requested");
     }
+    check_tests(b)?;
     ensure!(
         b["worktree_trigger"] != "manual" || b["steps"].is_array(),
         "manual requires steps"
@@ -136,6 +135,20 @@ pub fn check(m: &Message) -> Result<()> {
         hub::is_repo(b["repo"].as_str().unwrap_or_default()),
         "invalid repository"
     );
+    Ok(())
+}
+
+/// The tester runs a list of tests only if it names each of them once. It
+/// refuses the event of any other build, and the asker would wait for good.
+pub fn check_tests(body: &Value) -> Result<()> {
+    let Some(steps) = body["test"]["steps"].as_array() else {
+        return Ok(());
+    };
+    ensure!(!steps.is_empty(), "no steps requested");
+    let mut named = std::collections::BTreeSet::new();
+    for step in steps {
+        ensure!(named.insert(step.as_str()), "test {step} is named twice");
+    }
     Ok(())
 }
 
