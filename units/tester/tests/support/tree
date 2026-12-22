@@ -10,10 +10,12 @@ if [ "$1" = list ]; then
   exit 0
 fi
 [ "$1" = free ] && [ "$2" = --json ] && [ "$3" = --request ] || exit 2
-grep -q '"key":"test-a=demo=12"' "$4"
+key=test-a=demo=12
+if grep -q '"key":"test-a=seed=12"' "$4"; then key=test-a=seed=12; fi
+grep -q "\"key\":\"$key\"" "$4"
 grep -q '"kind":"run"' "$4"
 flag="$(dirname "$4")/fail-free"
 if [ -f "$flag.reply" ]; then cat "$flag.reply"; exit 1; fi
 if [ -f "$flag" ]; then mv "$flag" "$flag.used"; echo '{"code":"io"}'; exit 1; fi
 touch "$(dirname "$4")/free-succeeded"
-echo '{"key":"test-a=demo=12","freed":true}'
+printf '{"key":"%s","freed":true}\n' "$key"

@@ -324,7 +324,12 @@ impl Lane {
                 .as_str()
                 .and_then(|s| s.rsplit_once(" has "))
                 .is_some_and(|(owner, place)| {
-                    !owner.is_empty() && (place == key || place == "the tree")
+                    // Tree sanitizes the diagnostic, including the key.
+                    // Compare its rendering of this request's key only.
+                    !owner.is_empty()
+                        && (place == key
+                            || place == "the tree"
+                            || place == crate::redact::redact(&key))
                 });
         ensure!(
             (exit == Some(0) && v["key"] == key && v["freed"].is_boolean())

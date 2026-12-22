@@ -105,6 +105,10 @@ async fn invalid_binding_stops_recovery_after_a_transient_read() {
 }
 
 async fn running(p: &Player, h: &dyn Hub, legacy: bool) -> (Value, Summary) {
+    running_for(p, h, legacy, "demo").await
+}
+
+async fn running_for(p: &Player, h: &dyn Hub, legacy: bool, repo: &str) -> (Value, Summary) {
     let mut ready = p
         .contracts
         .examples("doc.tester.run.v1")
@@ -114,8 +118,8 @@ async fn running(p: &Player, h: &dyn Hub, legacy: bool) -> (Value, Summary) {
         .find(|e| e.file.ends_with("ready-from-built.json"))
         .unwrap()
         .value;
-    ready["repo"] = "demo".into();
-    ready["about"] = json!({"repo":"demo","issue":12});
+    ready["repo"] = repo.into();
+    ready["about"] = json!({"repo":repo,"issue":12});
     let id = field(&ready, "id").unwrap();
     let mut run = plan::repeat(h, id, &ready);
     run["status"] = "running".into();
@@ -355,6 +359,9 @@ async fn legacy_cleanup_retries_lock_contention_but_respects_a_new_owner() {
     };
     refuse("another command holds the place lock");
     assert!(w.finish(h.as_ref(), id, &Ok(summary)).await.is_err());
+    // An unrelated sanitized key cannot stand in for test-a=demo=12.
+    refuse("build 20261219-085000-4c2a19 has test-a=[redacted]");
+    assert!(w.recover(h.as_ref(), id).await.is_err());
     let saved = get(h.as_ref(), id).await.unwrap().value;
     assert_ne!(saved["freed"], true);
     assert_ne!(saved["published"], true);
@@ -371,6 +378,47 @@ async fn legacy_cleanup_retries_lock_contention_but_respects_a_new_owner() {
     assert_eq!(recovered["published"], true);
     assert_eq!(recovered["status"], "pass");
     assert!(!root.path().join("free-succeeded").exists());
+}
+
+#[tokio::test]
+async fn legacy_release_recognizes_a_redacted_owner_after_a_lost_freed_write() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let (run, summary) = running_for(&p, h.as_ref(), true, "seed").await;
+    let id = field(&run, "id").unwrap();
+    let w = worker(root.path());
+    // Commit the verdict and release the tree, then lose the freed flag.
+    p.hub.cut(&key(id), 1);
+    assert!(w.finish(h.as_ref(), id, &Ok(summary)).await.is_err());
+    assert!(root.path().join("free-succeeded").is_file());
+    let saved = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(saved["status"], "pass");
+    assert_ne!(saved["freed"], true);
+    assert_ne!(saved["published"], true);
+
+    // Actual tree free diagnostic for test-a=seed=12 after a build takes it.
+    let error =
+        r#"{\"build\":\"20261219-085000-4c2a19\",\"kind\":\"build\"} has test-a=[redacted]"#;
+    std::fs::write(
+        root.path().join("fail-free.reply"),
+        json!({"code":"in-use","error":error}).to_string(),
+    )
+    .unwrap();
+    worker(root.path()).start(h.clone()).await.unwrap();
+    let recovered = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(recovered["freed"], true);
+    assert_eq!(recovered["published"], true);
+    assert_eq!(recovered["steps"], saved["steps"]);
+    assert_eq!(
+        p.hub
+            .stored()
+            .iter()
+            .filter(|m| m.decode().unwrap().env.kind == "evt.tester.verdict")
+            .count(),
+        1
+    );
 }
 
 fn closure(p: &Player) -> Message {
