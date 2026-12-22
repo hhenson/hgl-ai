@@ -1,0 +1,32 @@
+{
+  "args": [
+    "8G",
+    "--time",
+    "30m",
+    "--profile",
+    "fetch",
+    "--readable",
+    "work/demo#12",
+    "--writable",
+    "fetch/cargo",
+    "--writable",
+    "fetch/runs/1",
+    "--",
+    "cargo",
+    "fetch"
+  ],
+  "exit": 0,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false,
+    "peak_bytes": 209715200,
+    "mem_bytes": 8589934592,
+    "started": true
+  }
+}
