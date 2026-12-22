@@ -48,3 +48,18 @@ fn a_repetition_without_a_report_is_not_a_pass() {
         assert_eq!(done.parsed.tests.len(), 1);
     }
 }
+
+#[test]
+fn an_incomplete_report_after_a_failure_ends_the_run_failed() {
+    let script = "#!/bin/sh
+if mkdir $MARK; then
+    echo '<testsuite><testcase name=\"case\"><failure/></testcase></testsuite>' >report.xml
+    exit 7
+fi
+echo '<testsuite>' >report.xml
+";
+    let (_dir, done) = run("junit", script);
+    assert_eq!(done.summary.status, StepStatus::Fail);
+    assert_eq!(done.summary.exit, Some(7));
+    assert_eq!(done.parsed.tests.len(), 1);
+}
