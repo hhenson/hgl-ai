@@ -1222,6 +1222,7 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
         let target = crate::exec::ArtifactTarget {
             dir: &dest,
             kept: &[],
+            spent: &mut Default::default(),
             seen: &mut Default::default(),
         };
         let saved = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
@@ -1240,6 +1241,7 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
             let target = crate::exec::ArtifactTarget {
                 dir: &dest,
                 kept,
+                spent: &mut Default::default(),
                 seen: &mut Default::default(),
             };
             let saved = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());

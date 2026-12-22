@@ -5,7 +5,7 @@ use hgl_ai_builder::{
     build::Platform,
     container::nonce_carriers,
     exec::{
-        Cancel, Executor, HostError, StepRun, StepSpec, Workspace,
+        ArtifactTarget, Cancel, Executor, HostError, Spent, StepRun, StepSpec, Workspace,
         ssh::{Conn, Dialect, Ssh, set_helper_source},
     },
     lane::Lane,
@@ -590,6 +590,87 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     let row = hub.doc_get(&name).await.unwrap().unwrap().value;
     assert!(row["taking_tree"].is_null() && !runs(&nonce) && remote.freed());
     worker.shutdown_remote().await;
+}
+
+/// hgl-ai#3028, item 2: the new owner has the same remote root, and so the same tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() {
+    let remote = Remote::new();
+    let head = remote.repo();
+    let lane = remote.lane().await;
+    let exec = lane.exec.clone();
+    let reply = remote.root.join("response.json");
+    fs::remove_file(&reply).unwrap();
+    let made = Command::new("mkfifo").arg(&reply).status();
+    assert!(made.unwrap().success());
+    let examples = examples::Examples::new();
+    let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
+    let hub = player.connect("builder");
+    let mut record = build(&head);
+    record["status"] = "queued".into();
+    record.as_object_mut().unwrap().remove("taking_tree");
+    let name = format!("doc.builder.build.{ID}");
+    hub.doc_create(&name, record).await.unwrap();
+    let worker = Worker::new(lane);
+    let ownership = worker.start(hub.clone()).await.unwrap();
+    // It opens once tree has the request for the checkout.
+    let open = move || fs::File::options().write(true).open(reply).unwrap();
+    let asked = tokio::task::spawn_blocking(open).await.unwrap();
+    assert!(!exec.superseded());
+
+    let owner = "doc.builder.owner.host-a";
+    let old = hub.doc_get(owner).await.unwrap().unwrap();
+    hub.doc_update(owner, json!({"epoch":i64::MAX}), old.revision)
+        .await
+        .unwrap();
+    let error = ownership.await.unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "successor took over");
+    // It ends the request, and refuses each later command of the former owner.
+    drop(remote.ssh(i128::from(i64::MAX)));
+    drop(asked);
+    worker.quiesce();
+    worker.drained().await;
+    assert!(exec.superseded() && !remote.freed());
+    let told = hub.doc_get("doc.builder.late.host-a").await.unwrap();
+    assert!(told.is_some());
+    worker.shutdown_remote().await;
+}
+
+/// hgl-ai#3009: a copy that a later one replaced was still charged once, and at its size.
+#[test]
+fn a_replaced_copy_is_charged_once_over_both_passes() {
+    let remote = Remote::new();
+    let ssh = remote.unowned().with_artifact_limit(256);
+    let src = remote.place.join("src");
+    for (name, size) in [("a/report.bin", 1), ("b/report.bin", 140), ("notes.txt", 8)] {
+        let file = src.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, vec![b'x'; size]).unwrap();
+    }
+    let dir = remote.root.join("collected");
+    let mut spent = Spent::default();
+    let mut collect = |names: &[&str], kept: &[PathBuf]| {
+        let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+        let target = ArtifactTarget {
+            dir: &dir,
+            kept,
+            spent: &mut spent,
+            seen: &mut Default::default(),
+        };
+        ssh.collect(
+            &remote.workspace(),
+            ".",
+            &names,
+            &[],
+            target,
+            &Cancel::default(),
+        )
+    };
+    let report = dir.join("report.bin");
+    let first = collect(&["a/report.bin", "b/report.bin"], &[]);
+    assert_eq!(first, [report.clone(), report]);
+    assert_eq!(collect(&["notes.txt"], &first), [dir.join("notes.txt")]);
+    assert_eq!((spent.files, spent.bytes), (3, 149));
 }
 
 /// The background retry and the next build's preparation can free one build at a time. The

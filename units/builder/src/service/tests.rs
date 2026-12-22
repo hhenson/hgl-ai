@@ -287,6 +287,71 @@ async fn a_takeover_ends_the_writes_that_were_under_way() {
     next.abort();
 }
 
+/// hgl-ai#3028, item 2: the fence comes while a build is recovered, before the successor
+/// has claimed its record.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_builder_does_not_end_a_record_that_nobody_has_claimed() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    h.doc_create(&key(FIRST), record(FIRST, "running"))
+        .await
+        .unwrap();
+    worker.fenced.cancel();
+    let error = worker.recover(h.as_ref(), FIRST, None).await.unwrap_err();
+    assert_eq!(error.to_string(), "successor took over");
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "running", "{row}");
+}
+
+/// hgl-ai#3028, item 2: the hub answers the look at the owner for the request, but not the
+/// one for the job.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn an_accepted_build_stays_queued_while_its_owner_cannot_be_read() {
+    let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+    let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let memory = MemoryHub::new(Arc::new(Waits {
+        clock: clock.clone(),
+        armed,
+    }));
+    memory.grant("lane", "doc.builder.>");
+    let h: Bus = Arc::new(memory.connect("lane"));
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    worker.start(h.clone()).await.unwrap().abort();
+    let _busy = worker.slots.acquire().await.unwrap();
+    let asked = memory.gate("get:doc.builder.owner.host-a");
+    let mut r = record(FIRST, "queued");
+    r["head"] = "1".repeat(40).into();
+    let refuse = async {
+        asked.reached().await;
+        memory.reads("lane", &["doc.builder.build.>".into()]);
+        asked.open();
+    };
+    tokio::join!(worker.submit(h.clone(), r), refuse).0.unwrap();
+    let retry = chrono::Duration::seconds(30);
+    let wait = async { while waits.recv().await.unwrap() != retry {} };
+    tokio::select! {
+        () = wait => {}
+        () = worker.drained() => panic!("the build was given up"),
+    }
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+
+    memory.reads("lane", &["doc.builder.>".into()]);
+    let mut rows = h.doc_watch(&key(FIRST)).await.unwrap();
+    clock.advance(retry);
+    let owner = worker.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let row = loop {
+        let row = rows.next().await.unwrap().unwrap().value;
+        if row["owner"] == owner {
+            break row;
+        }
+    };
+    assert_eq!(row["status"], "queued", "{row}");
+}
+
 /// A scripted clock that tells how long each wait is, once it is armed.
 #[cfg(feature = "integration")]
 struct Waits {
@@ -343,7 +408,7 @@ async fn a_failed_listing_of_the_landings_is_tried_again() {
     worker.retry_landing.notify_one();
     let mut armed = async || {
         let retry = async { while waits.recv().await.unwrap() != chrono::Duration::seconds(30) {} };
-        serving::soon("the retry", retry).await;
+        retry.await;
         clock.advance(chrono::Duration::seconds(30));
     };
     armed().await;
@@ -1139,7 +1204,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     set("kept_retry = '1h'");
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
-    let first = json!({"reread":"30s","kept_retry":"3600s","fetch_main":"600s","remote_grace":"10s",
+    let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
@@ -1154,7 +1219,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     set("kept_retry = '30s'");
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
-    let good = json!({"reread":"30s","kept_retry":"30s","fetch_main":"600s","remote_grace":"10s",
+    let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
