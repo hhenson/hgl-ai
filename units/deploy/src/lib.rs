@@ -4,6 +4,7 @@ pub mod agent;
 pub mod local;
 mod proof;
 pub mod proto;
+mod prune;
 mod restart;
 pub mod round;
 mod service;

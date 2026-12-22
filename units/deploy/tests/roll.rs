@@ -18,6 +18,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/limits.rs"]
+mod limits;
+
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
@@ -881,6 +884,11 @@ async fn dependent_recovery_on_jetstream() {
 
 #[cfg(feature = "integration")]
 async fn jetstream(story: impl AsyncFnOnce(&Fleet)) {
+    jetstream_from(None, story).await;
+}
+
+#[cfg(feature = "integration")]
+async fn jetstream_from(set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
     use hgl_ai_kit::testing::layout::{LaidOut, Layout};
     let layout = Layout::read(std::path::Path::new("../../contracts")).unwrap();
     let ids = [IDS.as_slice(), &["operator"]].concat();
@@ -906,6 +914,9 @@ async fn jetstream(story: impl AsyncFnOnce(&Fleet)) {
     } else {
         env!("CARGO_BIN_EXE_hgl-ai-deploy")
     };
+    if let Some(set) = set {
+        f.hub("deploy").doc_create(SET, set).await.unwrap();
+    }
     let mut service = tokio::process::Command::new(program)
         .arg("serve")
         .env("HGL_AI_HOST_FILE", path)

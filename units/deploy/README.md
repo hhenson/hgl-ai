@@ -59,6 +59,28 @@ marked artifact, give `--build BUILD` for each platform. An override can
 set aside release tests. Each target platform must still be in the landing
 and the version's installation manifest.
 
+## Limits
+
+The hub refuses a document above 1 MiB + 64 KiB. Each tick, and each start of
+the service, drops from `doc.deploy.set` what no version in use needs. In use
+are the wanted version and the latest landed one, each host's installed and
+prior versions, the target of a waiting roll or the flight, and every version
+that a package in use packs. Those keep their builds, runs, reuse and retry
+links. Beside them the set keeps 8 attempts per version and platform and 8
+displaced runs per build. A roll to any other version is refused.
+
+Dropped results leave a fence: a build or run that is unknown and no newer
+than one dropped at its place is ignored. Deploy's own orders carry a
+sequence number, and are valid only as the flight. The agent refuses a
+sequence that it has passed. It keeps a short digest of each finished order
+that has none. A signed order from elsewhere has no age, so its ID stays:
+after 1024 of them use `hgl-ai deploy override roll`. Its ID must not look
+like one of deploy's, a SHA-256 in hex. 64 rolls can wait, and 64 overrides
+more.
+
+Nothing is dropped while a host report is unreadable, as its versions are
+unknown. Health warns with `set-size` or `HOST-size` at half the limit.
+
 ## Host boundary
 
 `[deploy.agent]` supplies `platform`, a local instance `lock` and a fixed

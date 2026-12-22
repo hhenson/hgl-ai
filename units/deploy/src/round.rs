@@ -27,7 +27,7 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
-const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
+pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
     hub: &'a dyn Hub,
@@ -165,6 +165,8 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
                 .with_context(|| format!("cannot bootstrap {unit}"))?;
         }
     }
+    let (plan, _) = Plan::load(h.as_ref()).await?;
+    host.prune(&plan)?;
     let mut store = Store {
         hub: h.as_ref(),
         name,
@@ -376,9 +378,10 @@ impl Deployer<'_, '_> {
             );
             return self.reconcile(false).await;
         }
-        if self.record.journal.results.contains_key(id) {
+        if self.record.journal.taken(id) {
             bail!("repeated completed order");
         }
+        self.record.prune(&op.unit, self.plan);
         if serde_json::to_vec(&self.store.host)?.len() + serde_json::to_vec(&self.record)?.len()
             > ADMIT_LIMIT
         {

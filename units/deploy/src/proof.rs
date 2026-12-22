@@ -52,7 +52,13 @@ pub struct Plan {
     pub up: Map<String, Map<String, Value>>,
     pub drains: Map<String, Map<u64, Value>>,
     pub asks: Map<String, Roll>,
+    // Signed orders from elsewhere. Our own carry a sequence instead.
     pub seen: Set<String>,
+    // Absent only in a set that an older service wrote. See `load`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fences: Option<prune::Fences>,
+    // Sequence of the newest order this service signed.
+    pub orders: u64,
     pub flight: Option<Flight>,
     pub blocked: Option<String>,
     // Last admission failure for each unit, including while another rolls.
@@ -75,7 +81,7 @@ pub struct Artifact {
     pub seq: u64,
 }
 impl Artifact {
-    fn from_summary(b: &Value, seq: u64) -> Self {
+    pub(crate) fn from_summary(b: &Value, seq: u64) -> Self {
         Self {
             unit: string(&b["unit"]).into(),
             version: b["version"]
@@ -135,8 +141,18 @@ pub fn platform(b: &Value) -> String {
 impl Plan {
     pub async fn load(h: &dyn Hub) -> Result<(Self, Revision)> {
         match h.doc_get(SET).await? {
-            Some(d) => Ok((serde_json::from_value(d.value)?, d.revision)),
-            None => Ok((Self::default(), Revision(0))),
+            Some(d) => {
+                let mut p: Self = serde_json::from_value(d.value)?;
+                p.fence_legacy();
+                Ok((p, d.revision))
+            }
+            None => {
+                let p = Self {
+                    fences: Some(Default::default()),
+                    ..Self::default()
+                };
+                Ok((p, Revision(0)))
+            }
         }
     }
     pub async fn save(&self, h: &dyn Hub, rev: Revision) -> Result<Revision> {
@@ -198,6 +214,7 @@ impl Plan {
                 .is_some_and(|id| self.retries.contains_key(id) && !self.verdicts.contains_key(id))
             {
                 // Keep a known pending attempt eligible for retry.
+                self.displace(&build, &to);
                 self.superseded_runs.insert(to);
             } else {
                 self.select_run(&build, &to);
@@ -229,6 +246,7 @@ impl Plan {
         if let Some(old) = self.runs.insert(build.into(), id.into())
             && old != id
         {
+            self.displace(build, &old);
             if self.retries.get(&old).is_some_and(|kind| kind == "tester") {
                 self.retries.remove(&old);
             }
@@ -285,6 +303,9 @@ impl Plan {
                     && b["purpose"] == "artifact"
                     && (m.env.kind == "evt.builder.not_run" || b["version"] == b["head"]) =>
             {
+                if self.late_build(id, b) {
+                    return;
+                }
                 let missing = m.env.kind == "evt.builder.not_run";
                 if missing {
                     if self.builds.contains_key(id) || self.retried.contains_key(id) {
@@ -306,6 +327,9 @@ impl Plan {
             "evt.tester.verdict"
                 if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
             {
+                if self.late_run(id, string(&b["build"])) {
+                    return;
+                }
                 self.retries.remove(id);
                 if self
                     .verdicts
@@ -329,6 +353,7 @@ impl Plan {
                     && !self.retried.contains_key(id)
                     && !self.waiting.contains_key(id)
                     && !self.superseded_runs.contains(id)
+                    && !self.late_run(id, string(&b["build"]))
                 {
                     self.select_run(string(&b["build"]), id);
                     self.retries.insert(id.into(), "tester".into());
@@ -428,7 +453,7 @@ impl Plan {
                     .is_some_and(|id| self.waiting.contains_key(id)))
     }
 
-    fn last_retry<'a>(&'a self, root: &'a str) -> Result<&'a str> {
+    pub(crate) fn last_retry<'a>(&'a self, root: &'a str) -> Result<&'a str> {
         let mut seen = Set::new();
         let mut id = root;
         while let Some(next) = self.retried.get(id) {
@@ -800,7 +825,7 @@ impl Proof<'_> {
     // Builder packs the maker's ID. For gate or Ready work, recover the
     // landed ask that states that exact work, including for an older version
     // or a signed roll that selects only the package. Retry that ask, too.
-    async fn packed_artifact(&self, plan: &Plan, row: &Value) -> Result<Option<String>> {
+    pub(crate) async fn packed_artifact(&self, plan: &Plan, row: &Value) -> Result<Option<String>> {
         let id = string(&row["build"]);
         if plan.builds.contains_key(id) {
             return Ok(Some(id.into()));

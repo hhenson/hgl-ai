@@ -1,0 +1,724 @@
+//! Both deploy documents have a size limit. Keep what a decision can still
+//! read, and a fence that refuses late copies of what was dropped.
+use super::*;
+use proof::{Artifact, Proof, Roll};
+use restart::Restart;
+
+/// Health warns above this size. The hub refuses a document above twice this.
+pub const WARN_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 2;
+/// Prune before the next tick above this size.
+const PRESSURE_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 4 * 3;
+/// Attempts kept beyond those in use: builds at each version and platform,
+/// passing ones apart, and displaced runs of each build.
+const ATTEMPTS: usize = 8;
+/// Rolls that can wait. An override has as many places again.
+const ASKS: usize = 64;
+/// Unsigned requests remembered by ID. A request older than those is refused.
+const REQUESTS: usize = 512;
+/// Signed orders from elsewhere. Their IDs have no order, so none is dropped.
+const SIGNED: usize = 1024;
+/// Finished restarts kept for each host.
+const RESTARTS: usize = 16;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fences {
+    // Version and platform to the newest build ID dropped there. Build and
+    // run IDs start with their UTC time, so they sort by age.
+    builds: Map<String, String>,
+    // Build to the runs that others displaced, in that order, and to the
+    // newest one dropped from that list.
+    displaced: Map<String, Vec<String>>,
+    runs: Map<String, String>,
+    // Request ID to its time, and the time of the newest one dropped.
+    requests: Map<String, String>,
+    requests_before: String,
+}
+
+fn raise(fences: &mut Map<String, String>, key: &str, id: &str) {
+    let fence = fences.entry(key.into()).or_default();
+    if fence.as_str() < id {
+        *fence = id.into();
+    }
+}
+
+/// `SEQUENCE-DIGEST`. The digest alone was the ID before orders had a sequence.
+pub(crate) fn order_id(sequence: u64, digest: &str) -> String {
+    format!("{sequence:012}-{digest}")
+}
+
+pub(crate) fn sequence(id: &str) -> Option<u64> {
+    let (n, digest) = id.split_once('-')?;
+    (n.len() >= 12 && n.bytes().all(|c| c.is_ascii_digit()) && is_digest(digest))
+        .then(|| n.parse().ok())?
+}
+
+fn is_digest(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// This service issued it. Such an order is only ever valid as the flight.
+pub(crate) fn own_order(id: &str) -> bool {
+    is_digest(id) || sequence(id).is_some()
+}
+
+pub(crate) fn size(v: impl Serialize) -> Result<usize> {
+    Ok(serde_json::to_vec(&v)?.len())
+}
+
+fn place(a: &Artifact) -> String {
+    format!("{}@{}/{}", a.unit, a.version, a.platform)
+}
+
+impl Plan {
+    // An older service left displaced runs without the build they tested.
+    // Fence every tested build against all of them. A fresh run that this
+    // holds back is asked for again once its predecessor is replaced.
+    pub(crate) fn fence_legacy(&mut self) {
+        if self.fences.is_some() {
+            return;
+        }
+        let current: Set<_> = self.runs.values().collect();
+        let newest = self
+            .verdicts
+            .keys()
+            .chain(&self.superseded_runs)
+            .filter(|run| !current.contains(run))
+            .max();
+        let mut fences = Fences::default();
+        if let Some(newest) = newest {
+            for build in self.runs.keys() {
+                raise(&mut fences.runs, build, newest);
+            }
+        }
+        self.fences = Some(fences);
+    }
+
+    pub(crate) fn displace(&mut self, build: &str, run: &str) {
+        let runs = self
+            .fences
+            .get_or_insert_default()
+            .displaced
+            .entry(build.into())
+            .or_default();
+        runs.retain(|id| id != run);
+        runs.push(run.into());
+    }
+
+    /// An unknown build that is no newer than one dropped at its place.
+    pub(crate) fn late_build(&self, id: &str, b: &Value) -> bool {
+        !self.builds.contains_key(id)
+            && !self.build_dispatches.contains_key(id)
+            && self
+                .fences
+                .as_ref()
+                .and_then(|f| f.builds.get(&place(&Artifact::from_summary(b, 0))))
+                .is_some_and(|fence| id <= fence.as_str())
+    }
+
+    /// An unknown run that is no newer than one dropped for its build.
+    pub(crate) fn late_run(&self, id: &str, build: &str) -> bool {
+        !self.verdicts.contains_key(id)
+            && !self.retries.contains_key(id)
+            && !self.superseded_runs.contains(id)
+            && self.runs.get(build).is_none_or(|run| run != id)
+            && self
+                .fences
+                .as_ref()
+                .and_then(|f| f.runs.get(build))
+                .is_some_and(|fence| id <= fence.as_str())
+    }
+
+    /// Queue a request once. False means that it was taken before.
+    pub(crate) fn take_request(&mut self, id: &str, time: String, roll: Roll) -> Result<bool> {
+        let fences = self.fences.get_or_insert_default();
+        if self.seen.contains(id) || fences.requests.contains_key(id) {
+            return Ok(false);
+        }
+        if self.asks.len() >= ASKS {
+            // A retried build never satisfies the order that pinned it.
+            let retried = &self.retried;
+            self.asks.retain(|_, r| {
+                !r.builds.values().any(|b| retried.contains_key(b))
+                    && r.signed
+                        .as_ref()
+                        .is_none_or(|s| !retried.contains_key(&s.order.operation.build))
+            });
+        }
+        let room = if roll.force.is_some() { 2 * ASKS } else { ASKS };
+        ensure!(self.asks.len() < room, "too many rolls are waiting");
+        if roll.signed.is_some() {
+            ensure!(
+                self.seen.len() < SIGNED,
+                "signed order history is full, use deploy override roll"
+            );
+            self.seen.insert(id.into());
+        } else {
+            ensure!(
+                time > fences.requests_before,
+                "request is older than the request history"
+            );
+            fences.requests.insert(id.into(), time);
+            while fences.requests.len() > REQUESTS {
+                let (oldest, time) = fences
+                    .requests
+                    .iter()
+                    .min_by_key(|(id, time)| (*time, *id))
+                    .map(|(id, time)| (id.clone(), time.clone()))
+                    .context("empty request history")?;
+                fences.requests.remove(&oldest);
+                fences.requests_before = time;
+            }
+        }
+        self.asks.insert(id.into(), roll);
+        Ok(true)
+    }
+
+    // A package keeps every version that its release tree packs.
+    fn live_versions(&self, hosts: &Map<String, Host>) -> Set<(String, String)> {
+        let mut live = Set::new();
+        let mut add = |unit: &str, version: &str| {
+            live.insert((unit.to_owned(), version.to_owned()));
+        };
+        for (unit, version) in self.wanted.iter().chain(&self.main_versions) {
+            add(unit, version);
+        }
+        for (unit, entry) in &self.release.units {
+            add(unit, &entry.version);
+        }
+        for roll in self.asks.values() {
+            add(&roll.unit, &roll.version);
+        }
+        if let Some(f) = &self.flight {
+            add(&f.op().unit, &f.op().version);
+            add(&f.op().unit, &f.op().prior);
+        }
+        for (unit, r) in hosts.values().flat_map(|h| &h.units) {
+            for version in [&r.installed, &r.prior, &r.work].into_iter().flatten() {
+                add(unit, version);
+            }
+        }
+        let packed: Vec<_> = live
+            .iter()
+            .filter(|(unit, _)| unit == "release")
+            .filter_map(|(_, version)| self.release_inputs.get(version))
+            .flatten()
+            .map(|(unit, version)| (unit.clone(), version.clone()))
+            .collect();
+        live.extend(packed);
+        live
+    }
+
+    fn drop_drains(&mut self, hosts: &Map<String, Host>) {
+        for (name, answers) in &mut self.drains {
+            let extra = answers.len().saturating_sub(RESTARTS);
+            let old: Vec<_> = answers.keys().take(extra).copied().collect();
+            for id in old {
+                if hosts.get(name).is_none_or(|h| {
+                    !h.services.contains("bridge")
+                        || h.restarts.get(&id).is_some_and(Restart::finished)
+                }) {
+                    answers.remove(&id);
+                }
+            }
+        }
+    }
+}
+
+// Work whose evidence a proof can still read.
+#[derive(Default)]
+struct Walk {
+    todo: Vec<(&'static str, String)>,
+    keep: Set<String>,
+    links: Map<String, String>,
+}
+impl Walk {
+    // A build that can be rolled or packed, with its release tests.
+    fn build(&mut self, p: &Plan, id: &str) {
+        // A legacy host report can lack its build.
+        if !build_id(id) {
+            return;
+        }
+        self.todo.push(("builder", id.into()));
+        if let Some(run) = p.runs.get(id) {
+            self.todo.push(("tester", run.clone()));
+        }
+    }
+}
+
+impl Proof<'_> {
+    /// Drop landings and results that no version in use needs. The caller
+    /// has read every host: a version is in use while any host reports it.
+    pub(crate) async fn prune(&self, p: &mut Plan, hosts: &Map<String, Host>) -> Result<()> {
+        let live = p.live_versions(hosts);
+        let in_use = |a: &Artifact| live.contains(&(a.unit.clone(), a.version.clone()));
+        let mut walk = Walk::default();
+        for r in hosts.values().flat_map(|h| h.units.values()) {
+            walk.build(p, &r.build);
+            if let Some(id) = &r.prior_build {
+                walk.build(p, id);
+            }
+        }
+        if let Some(f) = &p.flight {
+            walk.build(p, &f.op().build);
+            walk.build(p, &f.prior_build);
+        }
+        for roll in p.asks.values() {
+            for id in roll.builds.values() {
+                walk.build(p, id);
+            }
+            if let Some(s) = &roll.signed {
+                walk.build(p, &s.order.operation.build);
+            }
+        }
+        for entry in p.release.units.values() {
+            for id in entry.builds.values() {
+                walk.build(p, id);
+            }
+            for id in entry.runs.values() {
+                walk.todo.push(("tester", id.clone()));
+            }
+        }
+        let mut places = Map::<_, Vec<_>>::new();
+        for (id, a) in p.builds.iter().filter(|(_, a)| in_use(a)) {
+            places.entry(place(a)).or_default().push((id, a));
+            // Without a sequence nothing shows that it was superseded.
+            if a.seq == 0 && p.retries.contains_key(id) {
+                walk.build(p, id);
+            }
+        }
+        for attempts in places.values_mut() {
+            attempts.sort_by_key(|(_, a)| std::cmp::Reverse(a.seq));
+            let (_, a) = attempts[0];
+            if let Some((id, _)) = p.latest_attempt(&a.unit, &a.version, &a.platform, None) {
+                walk.build(p, id);
+            }
+            let passed = attempts.iter().filter(|(_, a)| a.passed).take(ATTEMPTS);
+            for (id, _) in attempts.iter().take(ATTEMPTS).chain(passed) {
+                walk.build(p, id);
+            }
+        }
+        self.walk(p, &mut walk).await?;
+
+        // Nothing below can fail, so the plan is never left half pruned.
+        let mut fences = p.fences.take().unwrap_or_default();
+        fences
+            .displaced
+            .retain(|build, _| walk.keep.contains(build));
+        for (build, runs) in &mut fences.displaced {
+            for run in runs.drain(..runs.len().saturating_sub(ATTEMPTS)) {
+                raise(&mut fences.runs, build, &run);
+            }
+            for run in runs {
+                walk.keep.insert(run.clone());
+                if let Some(next) = p.retried.get(run) {
+                    let last = p.last_retry(run).unwrap_or(next);
+                    walk.keep.insert(last.into());
+                    walk.links.insert(run.clone(), last.into());
+                }
+            }
+        }
+        let Walk { keep, links, .. } = walk;
+        for (id, a) in p.builds.iter().filter(|(_, a)| in_use(a)) {
+            if !keep.contains(id) {
+                raise(&mut fences.builds, &place(a), id);
+                // Its retry can be dispatched and still unanswered.
+                if let Some(next) = p.retried.get(id).filter(|next| !keep.contains(*next)) {
+                    raise(&mut fences.builds, &place(a), next);
+                }
+            }
+        }
+        fences.builds.retain(|key, _| {
+            live.iter()
+                .any(|(unit, version)| key.starts_with(&format!("{unit}@{version}/")))
+        });
+        fences.runs.retain(|build, _| keep.contains(build));
+        p.fences = Some(fences);
+        p.builds.retain(|id, _| keep.contains(id));
+        p.runs
+            .retain(|build, run| keep.contains(build) && keep.contains(run));
+        p.verdicts.retain(|id, _| keep.contains(id));
+        p.superseded_runs.retain(|id| keep.contains(id));
+        p.retries.retain(|id, _| keep.contains(id));
+        p.build_dispatches.retain(|id, _| keep.contains(id));
+        p.side_attempts.retain(|id, _| keep.contains(id));
+        p.waiting.retain(|id, _| keep.contains(id));
+        p.retried = links;
+        for (unit, versions) in &mut p.landed {
+            versions.retain(|version, _| live.contains(&(unit.clone(), version.clone())));
+        }
+        p.release_inputs
+            .retain(|version, _| live.contains(&("release".into(), version.clone())));
+        p.seen.retain(|id| !own_order(id));
+        p.drop_drains(hosts);
+        Ok(())
+    }
+
+    // Follow the links that `work`, `verdict` and `packed` follow. Evidence
+    // for a maker stays while anything restates it: without the entry its
+    // document would no longer be compared with its event.
+    async fn walk(&self, p: &Plan, walk: &mut Walk) -> Result<()> {
+        while let Some((kind, id)) = walk.todo.pop() {
+            if !build_id(&id) || !walk.keep.insert(id.clone()) {
+                continue;
+            }
+            if let Some(cause) = p.waiting.get(&id) {
+                // Only a replaced build makes other work wait.
+                let kind = if *cause == id { kind } else { "builder" };
+                walk.todo.push((kind, cause.clone()));
+            }
+            if let Some(next) = p.retried.get(&id) {
+                // Only the last attempt of a chain can still have a result.
+                let last = p.last_retry(&id).unwrap_or(next).to_owned();
+                walk.todo.push((kind, last.clone()));
+                walk.links.insert(id.clone(), last);
+            }
+            let prefix = if kind == "builder" {
+                "doc.builder.build"
+            } else {
+                "doc.tester.run"
+            };
+            let Some(d) = self.hub.doc_get(&format!("{prefix}.{id}")).await? else {
+                continue;
+            };
+            let d = d.value;
+            if let Some(from) = d["reused"]["from"].as_str() {
+                walk.todo.push((kind, from.into()));
+            }
+            if kind == "tester" {
+                walk.todo.push(("builder", string(&d["build"]).into()));
+                continue;
+            }
+            for row in d["packed"].as_array().into_iter().flatten() {
+                if let Some(input) = self.packed_artifact(p, row).await? {
+                    walk.build(p, &input);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn hosts(&self, p: &Plan) -> Result<Map<String, Result<Host>>> {
+        let mut names: Set<_> = p.health.active.keys().map(|h| host_key(h)).collect();
+        names.extend(self.hub.doc_keys("doc.deploy.host.").await?);
+        let mut hosts = Map::new();
+        for key in names {
+            let host = key
+                .strip_prefix("doc.deploy.host.")
+                .context("invalid host key")?;
+            hosts.insert(host.to_owned(), self.host(&key).await);
+        }
+        Ok(hosts)
+    }
+
+    /// Between ticks: at the start, and once the set is large.
+    pub(crate) async fn reduce(&self, p: &mut Plan) -> Result<()> {
+        let hosts = self
+            .hosts(p)
+            .await?
+            .into_iter()
+            .map(|(name, host)| {
+                let host = host.with_context(|| format!("unreadable host report for {name}"))?;
+                Ok((name, host))
+            })
+            .collect::<Result<_>>()?;
+        self.prune(p, &hosts).await
+    }
+
+    pub(crate) async fn relieve(&self, p: &mut Plan) -> Result<()> {
+        if size(&*p)? > PRESSURE_BYTES
+            && let Err(e) = self.reduce(p).await
+        {
+            // The save decides. Until the hub refuses it there is room.
+            tracing::warn!(error = %e, "cannot prune the deploy set");
+        }
+        Ok(())
+    }
+}
+
+impl Host {
+    pub(crate) fn prune(&mut self, p: &Plan) -> Result<()> {
+        for (unit, r) in &mut self.units {
+            r.prune(unit, p);
+        }
+        if size(&*self)? <= round::ADMIT_LIMIT {
+            for r in self.units.values_mut() {
+                // This stop came before any work. There is room again.
+                if r.state == State::Broken
+                    && r.reason.as_deref() == Some(proto::DEPLOY_HISTORY_FULL)
+                {
+                    r.state = State::Idle;
+                    r.reason = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop finished restarts that neither the rules nor the set still name.
+    pub(crate) fn drop_restarts(&mut self, holds: &Set<u64>, answers: Option<&Map<u64, Value>>) {
+        let extra = self.restarts.len().saturating_sub(RESTARTS);
+        let old: Vec<_> = self
+            .restarts
+            .iter()
+            .take(extra)
+            .filter(|(id, r)| {
+                r.finished() && !holds.contains(id) && answers.is_none_or(|a| !a.contains_key(id))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in old {
+            self.restarts.remove(&id);
+        }
+    }
+}
+
+impl Record {
+    /// Keep failures that the plan could still select. Finished orders
+    /// become the journal's replay fence.
+    pub(crate) fn prune(&mut self, unit: &str, p: &Plan) {
+        // Recovery of an order under way still reads its outcome.
+        if matches!(self.state, State::Idle | State::Broken) {
+            self.journal.retire();
+        }
+        // No landing yet: the set cannot say which versions are gone.
+        let Some(landed) = p.landed.get(unit) else {
+            return;
+        };
+        let used = [&self.deploy.installed, &self.deploy.prior];
+        self.deploy
+            .failed
+            .retain(|v, _| landed.contains_key(v) || used.iter().any(|u| u.as_ref() == Some(v)));
+        self.failed_builds.retain(|id| {
+            p.builds.contains_key(id) || *id == self.build || self.prior_build.as_ref() == Some(id)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RUN: &str = "20261218-1722";
+
+    fn plan() -> Plan {
+        Plan {
+            fences: Some(Fences::default()),
+            ..Default::default()
+        }
+    }
+    fn roll() -> Roll {
+        Roll {
+            unit: "builder".into(),
+            version: "2".repeat(40),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_an_id_that_deploy_issued_has_its_shape() {
+        let digest = digest("order");
+        let id = order_id(41, &digest);
+        assert!(hgl_ai_kit::hub::is_id(&id));
+        assert_eq!(sequence(&id), Some(41));
+        assert!(own_order(&id) && own_order(&digest));
+        for other in ["signed-roll", "01JFH6F00000000000000000R1", "41-ab", ""] {
+            assert!(!own_order(other), "{other}");
+        }
+        assert!(!own_order(&hgl_ai_kit::hub::new_id()));
+        assert_eq!(sequence(&format!("+{id}")), None);
+    }
+
+    #[test]
+    fn a_request_older_than_the_history_is_refused() {
+        let mut p = plan();
+        let time = |n: usize| format!("20261218T{n:06}Z");
+        for n in 1..=REQUESTS + 5 {
+            assert!(
+                p.take_request(&format!("r{n}"), time(n), roll()).unwrap(),
+                "{n}"
+            );
+            assert!(!p.take_request(&format!("r{n}"), time(n), roll()).unwrap());
+            p.asks.clear();
+        }
+        assert_eq!(p.fences.as_ref().unwrap().requests.len(), REQUESTS);
+        for n in 1..=5 {
+            assert!(p.take_request(&format!("r{n}"), time(n), roll()).is_err());
+        }
+        assert!(
+            !p.take_request("r6", time(6), roll()).unwrap() && p.asks.is_empty(),
+            "a request in the history is taken once"
+        );
+    }
+
+    #[test]
+    fn an_override_still_has_room_when_ordinary_rolls_fill_the_queue() {
+        let mut p = plan();
+        let time = || "20261218T000001Z".to_owned();
+        for n in 0..ASKS {
+            p.take_request(&format!("r{n}"), time(), roll()).unwrap();
+        }
+        assert!(p.take_request("more", time(), roll()).is_err());
+        let force = Roll {
+            force: Some("o".into()),
+            ..roll()
+        };
+        assert!(p.take_request("o", time(), force).unwrap());
+        // The order for a retried build makes room. It could never roll.
+        let pinned = "20261218-161000-2b3c4d";
+        p.asks.get_mut("r0").unwrap().builds = Map::from([("linux-x86_64".into(), pinned.into())]);
+        p.asks.remove("o");
+        p.retried
+            .insert(pinned.into(), "20261218-161001-2b3c4d".into());
+        assert!(p.take_request("more", time(), roll()).unwrap());
+        assert!(!p.asks.contains_key("r0"));
+    }
+
+    #[test]
+    fn an_older_set_fences_every_run_that_it_displaced() {
+        let id = |n: u32| format!("{RUN}{n:02}-abcdef");
+        let mut p = Plan::default();
+        p.runs.insert("build".into(), id(1));
+        for n in [1, 2, 3] {
+            p.verdicts.insert(id(n), "pass".into());
+        }
+        p.fence_legacy();
+        for n in [2, 3] {
+            assert!(!p.late_run(&id(n), "build"), "still known");
+            p.verdicts.remove(&id(n));
+            assert!(p.late_run(&id(n), "build"));
+        }
+        assert!(!p.late_run(&id(4), "build") && !p.late_run(&id(2), "other"));
+        assert!(!p.late_run(&id(1), "build"));
+    }
+
+    #[test]
+    fn finished_restarts_go_once_neither_side_names_them() {
+        let boot = "20261218T000000Z".to_owned();
+        let mut host = Host::default();
+        host.services.insert("bridge".into());
+        let mut p = plan();
+        let answers = p.drains.entry("demo".into()).or_default();
+        for id in 0..40 {
+            answers.insert(id, json!({"outcome":"stopped"}));
+            host.restarts.insert(id, Restart::Done);
+        }
+        host.restarts.insert(3, Restart::Waiting(boot.clone()));
+        // The set goes first. The agent would act on an answer again.
+        host.drop_restarts(&Set::new(), p.drains.get("demo"));
+        assert_eq!(host.restarts.len(), 40);
+        let hosts = Map::from([("demo".to_owned(), host)]);
+        p.drop_drains(&hosts);
+        assert_eq!(p.drains["demo"].len(), RESTARTS + 1);
+        assert!(p.drains["demo"].contains_key(&3));
+        let mut host = hosts.into_values().next().unwrap();
+        host.drop_restarts(&Set::from([5]), p.drains.get("demo"));
+        let left: Vec<_> = host.restarts.keys().copied().collect();
+        assert_eq!(left[..3], [3, 5, 24]);
+        assert_eq!(left.len(), RESTARTS + 2);
+    }
+
+    #[test]
+    fn a_start_clears_only_a_stop_for_a_full_history() {
+        let outcome = |state: &str| agent::Outcome {
+            state: state.into(),
+            signer: Some("install/U".into()),
+            ..Default::default()
+        };
+        let record = |state, reason: Option<&str>| Record {
+            deploy: DeployRecord {
+                state,
+                reason: reason.map(String::from),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut host = Host::default();
+        for (unit, state, reason) in [
+            ("builder", State::Broken, Some(proto::DEPLOY_HISTORY_FULL)),
+            ("tester", State::Broken, Some("rollback failed")),
+            ("rules", State::Verifying, None),
+        ] {
+            let mut r = record(state, reason);
+            r.journal.results.insert("order".into(), outcome("x"));
+            host.units.insert(unit.into(), r);
+        }
+        let mut full = Host::default();
+        let mut r = record(State::Broken, Some(proto::DEPLOY_HISTORY_FULL));
+        r.failed
+            .insert("2".repeat(40), "x".repeat(round::ADMIT_LIMIT));
+        full.units.insert("builder".into(), r);
+
+        host.prune(&plan()).unwrap();
+        assert_eq!(host.units["builder"].state, State::Idle);
+        assert_eq!(host.units["builder"].reason, None);
+        assert_eq!(host.units["tester"].state, State::Broken);
+        for unit in ["builder", "tester"] {
+            let journal = &host.units[unit].journal;
+            assert!(journal.results.is_empty() && journal.taken("order"));
+        }
+        // An order under way keeps its outcome.
+        assert!(host.units["rules"].journal.results.contains_key("order"));
+        full.prune(&plan()).unwrap();
+        assert_eq!(full.units["builder"].state, State::Broken);
+        // Once the plan knows the unit's versions, the failure goes too.
+        let mut p = plan();
+        p.landed.insert("builder".into(), Map::new());
+        full.prune(&p).unwrap();
+        assert_eq!(full.units["builder"].state, State::Idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_retry_chain_keeps_only_its_end() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = hub.connect("deploy");
+        let schemas = Schemas::open(PathBuf::from("../../contracts")).unwrap();
+        let proof = Proof {
+            hub: &hub,
+            schemas: &schemas,
+            repo: "hgl-ai",
+            manifests: std::path::Path::new(""),
+        };
+        let version = "2".repeat(40);
+        let id = |n: u64| format!("20261218-{n:06}-abcdef");
+        let mut p = plan();
+        p.wanted.insert("builder".into(), version.clone());
+        p.landed.insert(
+            "builder".into(),
+            Map::from([(version.clone(), vec!["linux-x86_64".into()])]),
+        );
+        for n in 0..1000 {
+            p.builds.insert(
+                id(n),
+                Artifact {
+                    unit: "builder".into(),
+                    version: version.clone(),
+                    platform: "linux-x86_64".into(),
+                    without: vec![],
+                    passed: n == 0,
+                    evidence: String::new(),
+                    seq: n + 1,
+                },
+            );
+            p.retried.insert(id(n), id(n + 1));
+        }
+        p.build_dispatches.insert(id(1000), 1001);
+        proof.prune(&mut p, &Map::new()).await.unwrap();
+        assert_eq!(p.builds.len(), ATTEMPTS + 1);
+        assert_eq!(p.retried[&id(0)], id(1000));
+        assert_eq!(p.retried.len(), ATTEMPTS + 1);
+        assert_eq!(p.build_dispatches[&id(1000)], 1001);
+        assert_eq!(p.last_retry(&id(0)).unwrap(), id(1000));
+        let event = |n| {
+            json!({"id":id(n),"unit":"builder","version":version,
+                   "platform":"linux","arch":"x86_64"})
+        };
+        assert!(p.late_build(&id(5), &event(5)));
+        for n in [0, 999, 1000, 1001] {
+            assert!(!p.late_build(&id(n), &event(n)), "{n}");
+        }
+    }
+}
