@@ -317,5 +317,34 @@ async fn doctor_asks_no_service_that_it_cannot_see_running() -> Result<()> {
         }
         assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 0);
     }
+
+    // The first read after the row, for the lander's records, is unsure. The
+    // next ones agree with the row again.
+    s.program.retain(|app, _| app == "lander");
+    let state = |active: &str, file: &str| {
+        components::units(&format!(
+            "Id=hgl-v3-lander.service\nActiveState={active}\nUnitFileState={file}"
+        ))
+    };
+    let (on, off) = (state("active", "enabled"), state("inactive", "disabled"));
+    let gone = components::Units::new();
+    for (row, between) in [
+        (&on, &gone),
+        (&on, &off),
+        (&on, &state("active", "disabled")),
+        (&off, &gone),
+        (&off, &state("inactive", "enabled")),
+    ] {
+        let first = std::cell::Cell::new(true);
+        let read = |_: &str| if first.replace(false) { between } else { row }.clone();
+        let local = components::watch(row, read);
+        components::records(&js, &s, &local).await?;
+        assert!(!first.get());
+        let checks =
+            doctor::service_checks(&req, &operator, &layout, &p.hosts(), &s, &local).await?;
+        let lander = checks.iter().find(|c| c.name == "lander");
+        assert_eq!(lander.map(|c| c.level), Some(Level::Fail), "{between:?}");
+        assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 0);
+    }
     Ok(())
 }

@@ -13,7 +13,10 @@ use hgl_ai_kit::{
     clock::utc_stamp,
     hub::{EVENTS, nats},
 };
-use std::collections::BTreeMap;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// What a component's build holds before it first starts on a live hub: unit,
 /// statement, what it is for. The program cannot be asked, so the reviewed
@@ -131,7 +134,7 @@ pub enum Local {
 pub type Units = BTreeMap<String, Unit>;
 
 // `systemctl show` prints one block for each unit, a blank line between.
-fn units(text: &str) -> Units {
+pub fn units(text: &str) -> Units {
     text.split("\n\n")
         .filter_map(|block| {
             let fields: BTreeMap<_, _> = block.lines().filter_map(|l| l.split_once('=')).collect();
@@ -175,10 +178,31 @@ pub fn read(host: &Host, apps: &[&str]) -> Units {
         .unwrap_or_default()
 }
 
-/// The state of `app`, where the read that made its row and one just now agree.
-pub fn local(app: &str, before: &Units, now: &Units) -> Local {
+/// Reads the state of an application again at each question. Once a read was
+/// unsure, every later answer of this run is, for the service may have
+/// restarted between two that agree.
+pub fn watch<'a>(
+    before: &'a Units,
+    read: impl Fn(&str) -> Units + 'a,
+) -> impl Fn(&str) -> Local + 'a {
+    let unsure = RefCell::new(BTreeSet::new());
+    move |app| {
+        if unsure.borrow().contains(app) {
+            return Local::Unsure;
+        }
+        let state = local(app, before, &read(app));
+        if state == Local::Unsure {
+            unsure.borrow_mut().insert(app.to_owned());
+        }
+        state
+    }
+}
+
+// The state of `app`, where the read that made its row and one just now agree.
+fn local(app: &str, before: &Units, now: &Units) -> Local {
     let name = service(app);
     match (before.get(&name), now.get(&name)) {
+        (Some(a), Some(b)) if a.file != b.file => Local::Unsure,
         (Some(a), Some(b)) if a.active && b.active => Local::Running,
         (Some(a), Some(b)) if a.stopped && b.stopped => Local::Stopped,
         _ => Local::Unsure,
@@ -429,7 +453,18 @@ mod tests {
         assert_eq!(local(&on, &on), Local::Running);
         assert_eq!(local(&off, &off), Local::Stopped);
         let none = Units::new();
+        // Enabled or disabled since, with the same ActiveState.
+        let disabled = |units: &Units| {
+            let mut units = units.clone();
+            units.values_mut().for_each(|u| u.file = File::Disabled);
+            units
+        };
+        let (on_disabled, off_disabled) = (disabled(&on), disabled(&off));
+        assert_eq!(local(&off_disabled, &off_disabled), Local::Stopped);
         for (a, b) in [
+            (&off_disabled, &off),
+            (&off, &off_disabled),
+            (&on, &on_disabled),
             (&on, &off),
             (&off, &on),
             (&on, &failed),

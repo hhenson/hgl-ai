@@ -180,8 +180,8 @@ async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Che
     let client = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
     let req = js.get_stream("REQ").await?;
     // A disconnected process can leave a pull behind until its expiry.
-    let local = |unit: &str| components::local(unit, before, &components::read(host, &[unit]));
-    let mut checks = components::records(&js, s, local).await?;
+    let local = components::watch(before, |unit| components::read(host, &[unit]));
+    let mut checks = components::records(&js, s, &local).await?;
     checks.extend(service_checks(&req, &client, &layout, &hosts, s, local).await?);
     Ok(checks)
 }
