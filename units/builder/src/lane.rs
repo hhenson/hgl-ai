@@ -929,6 +929,13 @@ impl Lane {
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":self.checks()?,
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+        // Deploy knows a started service only by the version in its `up`
+        // (hgl-ai#3467). The stamp is an input too, so that no program
+        // without it, or with another one, answers this build.
+        let stamp = (repo == "hgl-ai" && purpose == "artifact").then_some(&version);
+        if let Some(commit) = stamp {
+            inputs["stamp"] = commit.clone().into();
+        }
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
         let planning = compare::planning(b, purpose)?;
@@ -961,6 +968,9 @@ impl Lane {
         fs::create_dir_all(&log_dir)?;
         self.install(&log_dir, "unit", unit.as_bytes())?;
         let mut env = driver::build_env(id, &ws);
+        if let Some(commit) = stamp {
+            env.push((driver::STAMP_ENV.into(), commit.clone()));
+        }
         if cold {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
