@@ -63,6 +63,12 @@ impl<T: Copy> CpuWindow<T> {
         let average = self.average.idle.map_or(cores, |(n, _)| n);
         self.recent.idle.map_or(average, |(n, _)| n.min(average))
     }
+
+    /// Whether the last reading came from a tick delta, not the whole-host
+    /// assumption before the first valid one (hgl-ai#2904).
+    pub fn measured(&self) -> bool {
+        self.average.idle.is_some() || self.recent.idle.is_some()
+    }
 }
 
 impl CpuWindow {
@@ -101,6 +107,9 @@ impl CpuWindow {
 pub(super) struct Capacity {
     pub bytes: u64,
     pub cores: usize,
+    /// `cores` came from a valid idle-tick delta, not a fixed share or the
+    /// whole host before the first delta (hgl-ai#2904).
+    pub idle_measured: bool,
     /// Only grants launched by this tick are covered by the recent delta.
     pub since: Option<Duration>,
 }
@@ -117,6 +126,7 @@ impl Capacity {
         Ok(Self {
             bytes: available.saturating_sub(reserve),
             cores,
+            idle_measured: true,
             since: None,
         })
     }
@@ -162,6 +172,9 @@ impl Capacity {
 pub(super) struct Hold {
     /// Charged whole: resident bytes, or all it may use without both reads.
     pub charged: u64,
+    /// Resident now: the larger of the reads either side of MemAvailable,
+    /// `None` without both.
+    pub resident: Option<u64>,
     /// Growth the pool still expects.
     pub growth: u64,
     /// Growth MemAvailable still expects.
@@ -189,6 +202,7 @@ impl Hold {
         let resident = before.max(after);
         Self {
             charged: resident,
+            resident: Some(resident),
             growth: reserved.saturating_sub(reached.max(resident)),
             regrowth: reserved.saturating_sub(resident),
             unsampled: resident - before.min(after),
@@ -295,6 +309,18 @@ mod tests {
     }
 
     #[test]
+    fn idle_cores_are_unmeasured_until_the_first_tick_delta() {
+        let mut cpu = CpuWindow::default();
+        let mut read = |ms, line| {
+            let n = cpu.update(128, Duration::from_millis(ms), line).unwrap();
+            (n, cpu.measured())
+        };
+        assert_eq!(read(0, "cpu 0 0 0 0"), (128, false));
+        assert_eq!(read(100, "cpu 12800 0 0 0"), (128, false));
+        assert_eq!(read(251, "cpu 32128 0 0 0"), (0, true));
+    }
+
+    #[test]
     fn live_capacity_counts_rss_once_and_leaves_headroom() {
         const G: u64 = 1 << 30;
         let mut free = Capacity::linux(112, 24 * G, "MemAvailable:   117440512 kB").unwrap();
@@ -330,6 +356,7 @@ mod tests {
         };
         let jobs = |step: &Step, cores, gib: u64, starting| {
             let free = Capacity {
+                idle_measured: true,
                 bytes: gib << 30,
                 cores,
                 since: None,
@@ -357,26 +384,26 @@ mod tests {
     fn a_step_holds_its_residency_and_expects_the_rest_of_its_reservation() {
         let parts = |reserved, reached, before, after| {
             let h = Hold::new(reserved, reached, before, after);
-            (h.charged, h.growth, h.regrowth, h.unsampled)
+            (h.charged, h.resident, h.growth, h.regrowth, h.unsampled)
         };
         // Not started, or no slice: the whole reservation.
-        assert_eq!(parts(12, 0, None, None), (12, 0, 0, 12));
+        assert_eq!(parts(12, 0, None, None), (12, None, 0, 0, 12));
         // Rising: MemAvailable counted only the smaller read, and pays the rest.
-        assert_eq!(parts(12, 3, Some(4), Some(5)), (5, 7, 7, 1));
+        assert_eq!(parts(12, 3, Some(4), Some(5)), (5, Some(5), 7, 7, 1));
         // It reached 11 of its 12 and fell back to 3: the pool expects 1 more,
         // MemAvailable still regrowth to the grant.
-        assert_eq!(parts(12, 11, Some(3), Some(3)), (3, 1, 9, 0));
+        assert_eq!(parts(12, 11, Some(3), Some(3)), (3, Some(3), 1, 9, 0));
         // Above its reservation: what it holds, and no growth.
-        assert_eq!(parts(12, 13, Some(14), Some(14)), (14, 0, 0, 0));
+        assert_eq!(parts(12, 13, Some(14), Some(14)), (14, Some(14), 0, 0, 0));
         // A read that moved across the sample: MemAvailable pays the difference.
-        assert_eq!(parts(12, 12, Some(2), Some(5)), (5, 0, 7, 3));
+        assert_eq!(parts(12, 12, Some(2), Some(5)), (5, Some(5), 0, 7, 3));
         // A failed read after a good one: no RSS credit and no peak discount,
         // and at least the most it was seen to hold, the good half included.
-        assert_eq!(parts(12, 11, Some(3), None), (12, 0, 0, 12));
-        assert_eq!(parts(12, 11, None, Some(3)), (12, 0, 0, 12));
-        assert_eq!(parts(12, 14, None, None), (14, 0, 0, 14));
-        assert_eq!(parts(12, 11, Some(16), None), (16, 0, 0, 16));
-        assert_eq!(parts(12, 11, None, Some(16)), (16, 0, 0, 16));
+        assert_eq!(parts(12, 11, Some(3), None), (12, None, 0, 0, 12));
+        assert_eq!(parts(12, 11, None, Some(3)), (12, None, 0, 0, 12));
+        assert_eq!(parts(12, 14, None, None), (14, None, 0, 0, 14));
+        assert_eq!(parts(12, 11, Some(16), None), (16, None, 0, 0, 16));
+        assert_eq!(parts(12, 11, None, Some(16)), (16, None, 0, 0, 16));
         assert_eq!(Hold::new(12, 11, None, Some(16)).seen, 16);
     }
 

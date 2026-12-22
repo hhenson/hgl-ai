@@ -68,6 +68,15 @@ growth still expected of all running steps together, and at least the
 largest growth of one step. 100 holds back all of it, 0 only the largest.
 The builder logs the value at its start.
 
+While the first ready step of a running build waits for memory, the build's
+`status.json` in its log directory has `admission`: the step, what holds it
+(`memory-pool`, `mem-available`, `backfill`, or `paused` during a handover
+or a cleanup), what it asks for and the pool's figures. A figure that was
+not measured is left out. The builder logs the same as one `waiting:` line.
+Both change only when the step or the reason changes or a figure moves by
+4 GiB or 16 cores. `build status` reads the hub's record, which has no live
+step state, so it does not show the wait.
+
 ## Grants
 
 Each command runs under cap with the directories it may write and those it

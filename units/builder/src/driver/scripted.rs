@@ -1319,6 +1319,44 @@ fn only_dispatchable_waiters_can_hold_up_other_builds() {
     }
 }
 
+/// hgl-ai#2904: a build waiting at the step pool shows what holds its step and
+/// the pool's charged and resident bytes, and drops the wait once it starts.
+#[test]
+fn a_waiting_step_shows_what_holds_it_until_it_starts() {
+    let host = super::admission::Host::new(12 << 30, 32, true);
+    let peer = host.build().client(|| {});
+    let mut held = peer.take(8 << 30, false);
+    let build = pooled_build(&host, &[("large", 8, None)]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let mut seen = Vec::new();
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        seen.push(s.admission.clone());
+        if s.admission.is_some() {
+            drop(held.take());
+        }
+    });
+    let wait = seen
+        .iter()
+        .flatten()
+        .next()
+        .expect("progress showed the wait");
+    assert_eq!(wait.step, "large");
+    assert_eq!(wait.reason, crate::build::AdmissionBlock::MemoryPool);
+    assert_eq!(
+        (
+            wait.request_bytes,
+            wait.pool_bytes,
+            wait.charged_bytes,
+            wait.available_bytes
+        ),
+        (8 << 30, 12 << 30, Some(8 << 30), Some(4 << 30))
+    );
+    assert_eq!(seen.iter().flatten().count(), 1, "one record per change");
+    assert_eq!(seen.last(), Some(&None));
+    assert_eq!(result.summary.admission, None);
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
+}
+
 #[test]
 fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;

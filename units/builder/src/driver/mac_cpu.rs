@@ -36,8 +36,9 @@ fn idle(cores: usize, before: [u32; 4], after: [u32; 4]) -> Option<usize> {
 }
 
 /// Take the first reading at pool startup. Dispatches in one burst share
-/// a reading, so tiny deltas never replace a useful idle fraction.
-pub(super) fn free(cores: usize, now: Duration) -> io::Result<(usize, Option<Duration>)> {
+/// a reading, so tiny deltas never replace a useful idle fraction. The last
+/// value says whether the count came from a tick delta yet.
+pub(super) fn free(cores: usize, now: Duration) -> io::Result<(usize, Option<Duration>, bool)> {
     static LAST: LazyLock<Mutex<CpuWindow<[u32; 4]>>> = LazyLock::new(Default::default);
     let mut last = LAST.lock().unwrap();
     let n = last.observe(
@@ -47,7 +48,7 @@ pub(super) fn free(cores: usize, now: Duration) -> io::Result<(usize, Option<Dur
         Duration::from_secs(1),
         |before, current| idle(cores, before, current),
     );
-    Ok((n, last.since))
+    Ok((n, last.since, last.measured()))
 }
 
 #[cfg(test)]
