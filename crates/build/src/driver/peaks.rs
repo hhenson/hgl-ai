@@ -1,6 +1,7 @@
 //! The lane's rolling peak estimates: from the builder's own saved summaries at
 //! startup, then from one file its processes on this host share, so a handover
 //! loses no peak (hgl-ai#3149). Reused runs did not measure a new peak.
+use chrono::{DateTime, Utc};
 use hgl_ai_config::figures::Figures;
 use hgl_ai_proto::build::{StepStatus, StepSummary, check_build_id};
 use std::collections::BTreeMap;
@@ -10,7 +11,9 @@ use std::path::{Path, PathBuf};
 /// The runs kept, and the most `step_peak_runs` can count.
 const HISTORY: usize = 50;
 
-/// When a run's measurement completed (a UTC stamp, which sorts by time), and its peak.
+/// When a run's measurement completed, and its peak. The time is a UTC stamp that sorts
+/// by time: to the nanosecond for a pass seen by a running builder, to the second for
+/// one loaded from its build's saved summary, which sorts after that second's passes.
 type Measured = (String, u64);
 
 /// Peaks by repository, step and build id. The id only recognises a run already
@@ -26,6 +29,11 @@ pub(super) struct Peaks {
     seen: Option<(u64, i64, i64)>,
     /// The last failure to read it, logged once.
     failed: Option<String>,
+}
+
+/// Two builders can finish a step within one second, so the order needs its fraction.
+fn completed(at: DateTime<Utc>) -> String {
+    at.format("%Y%m%dT%H%M%S%.9fZ").to_string()
 }
 
 fn measured(step: &StepSummary) -> Option<u64> {
@@ -121,11 +129,17 @@ impl Peaks {
         Ok(())
     }
 
-    /// Whether the step, which completed at the stamp `ended`, measured a new peak.
-    pub fn record(&mut self, repo: &str, id: &str, ended: String, step: &StepSummary) -> bool {
+    /// Whether the step, which completed at `ended`, measured a new peak.
+    pub fn record(
+        &mut self,
+        repo: &str,
+        id: &str,
+        ended: DateTime<Utc>,
+        step: &StepSummary,
+    ) -> bool {
         let peak = measured(step);
         if let Some(peak) = peak {
-            self.add(repo, &step.name, id, (ended, peak));
+            self.add(repo, &step.name, id, (completed(ended), peak));
         }
         peak.is_some()
     }
@@ -163,8 +177,13 @@ mod tests {
         }
     }
 
-    fn stamp(second: usize) -> String {
-        format!("20261201T10{:02}{:02}Z", second / 60, second % 60)
+    fn millis(at: usize) -> DateTime<Utc> {
+        let start = hgl_ai_proto::parse_stamp("20261201T100000Z").unwrap();
+        start + chrono::TimeDelta::milliseconds(at as i64)
+    }
+
+    fn stamp(second: usize) -> DateTime<Utc> {
+        millis(second * 1000)
     }
 
     #[test]
@@ -260,6 +279,36 @@ mod tests {
         assert_eq!(peaks.saved["demo"]["test"].len(), HISTORY);
     }
 
+    /// r5 on #3152: a long run submitted first passed 0.8 s after a short one, within
+    /// one second, and by their ids it counted as the older.
+    #[test]
+    fn runs_that_complete_within_one_second_keep_their_order_across_builders() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let mut peaks = Peaks::default();
+            peaks.share(dir.path().join(".peaks"));
+            peaks
+        };
+        let (mut peaks, mut peer) = (open(), open());
+        let pass = |peaks: &mut Peaks, id: usize, at, bytes| {
+            let mut step = StepSummary::new("test", StepStatus::Pass);
+            step.peak_bytes = Some(bytes);
+            assert!(peaks.record("demo", &format!("run-{id:02}"), millis(at), &step));
+            peaks.publish().unwrap();
+        };
+        pass(&mut peer, 1, 100, 2);
+        pass(&mut peaks, 0, 900, 22);
+        for i in 2..=10 {
+            pass(&mut peer, i, i * 1000, 2);
+            peaks.refresh();
+            for p in [&peaks, &peer, &open()] {
+                assert_eq!(p.expected("demo", "test", &margin(0)), Some(22), "{i}");
+            }
+        }
+        pass(&mut peer, 11, 11_000, 2);
+        assert_eq!(peer.expected("demo", "test", &margin(0)), Some(2));
+    }
+
     /// r5 on #3152: an interrupted build ran again under its id, and the first
     /// attempt's peak came back from the shared file over the retry's.
     #[test]
@@ -283,7 +332,7 @@ mod tests {
             pass(&mut peer, "run-2", "fmt", 2, 1);
             pass(&mut peaks, "run-1", "test", 3, retry);
             assert_eq!(open().expected("demo", "test", &margin(0)), Some(22));
-            assert_eq!(peaks.saved["demo"]["test"]["run-1"].0, stamp(3));
+            assert_eq!(peaks.saved["demo"]["test"]["run-1"].0, completed(stamp(3)));
         }
     }
 

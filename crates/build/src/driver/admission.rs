@@ -349,6 +349,8 @@ pub(crate) struct Host {
     /// Checks again that two profiles keep their trees apart (the startup probe).
     pub(crate) probe: Option<Probe>,
     /// Heartbeats until the next probe, the current backoff, and the last failure.
+    /// The longest wait can change at any moment, so it bounds both where they are
+    /// used: a value stored under a former bound never outlasts the one in force.
     reprobe: Mutex<(u32, u32, Option<String>)>,
     /// Told each time the step mode changes.
     pub(crate) on_mode: std::sync::OnceLock<Wake>,
@@ -524,13 +526,6 @@ impl Host {
         }
         let longest = self.rules().figures.step_reprobe_heartbeats;
         if longest != former.figures.step_reprobe_heartbeats {
-            // A countdown begun under the former bound ends within the new one.
-            // While probing is off it stands still.
-            if longest > 0 {
-                let mut reprobe = self.reprobe.lock().unwrap();
-                reprobe.0 = reprobe.0.min(longest);
-                reprobe.1 = reprobe.1.min(longest);
-            }
             // The report reads the mode, never the pool's state.
             self.report_mode();
         }
@@ -655,7 +650,8 @@ impl Host {
                 // The backoff, not the countdown: the text changes only when a probe
                 // ends, which reports it.
                 let (_, every, failed) = self.reprobe.lock().unwrap().clone();
-                let off = self.rules().figures.step_reprobe_heartbeats == 0;
+                let longest = self.rules().figures.step_reprobe_heartbeats;
+                let (off, every) = (longest == 0, every.min(longest));
                 let next = match (self.probe.is_some(), failed) {
                     (false, _) => String::new(),
                     (true, _) if off => "; probing is off".into(),
@@ -688,7 +684,8 @@ impl Host {
     /// serial step get profiled, parallel steps again. `Some` when a probe ran.
     pub(crate) fn reprobe(&self) -> Option<std::io::Result<()>> {
         let probe = self.probe.as_ref()?;
-        if self.rules().figures.step_reprobe_heartbeats == 0
+        let longest = self.rules().figures.step_reprobe_heartbeats;
+        if longest == 0
             || !self.profiles
             || !self.is_serial()
             || !self.settled(&self.state.lock().unwrap())
@@ -697,8 +694,9 @@ impl Host {
         }
         {
             let mut reprobe = self.reprobe.lock().unwrap();
-            if reprobe.0 > 1 {
-                reprobe.0 -= 1;
+            let left = reprobe.0.min(longest);
+            if left > 1 {
+                reprobe.0 = left - 1;
                 return None;
             }
         }
@@ -721,10 +719,8 @@ impl Host {
             Ok(())
         });
         if let Err(e) = &result {
-            // The bound may have changed while the probe ran.
-            let longest = self.rules().figures.step_reprobe_heartbeats.max(1);
             let mut reprobe = self.reprobe.lock().unwrap();
-            reprobe.1 = (reprobe.1 * 2).min(longest);
+            reprobe.1 = (reprobe.1.min(longest) * 2).min(longest);
             reprobe.0 = reprobe.1;
             reprobe.2 = Some(e.to_string());
         }
@@ -1079,8 +1075,7 @@ impl Host {
 
     pub(super) fn record(&self, repo: &str, id: &str, step: &hgl_ai_proto::build::StepSummary) {
         let mut state = self.state.lock().unwrap();
-        let ended = hgl_ai_proto::utc_now_stamp();
-        if state.peaks.record(repo, id, ended, step)
+        if state.peaks.record(repo, id, chrono::Utc::now(), step)
             && let Some(l) = &self.ledger
             && let Err(e) = l.gate().and_then(|_gate| state.peaks.publish())
         {
@@ -3034,6 +3029,13 @@ mod tests {
         set(4);
         assert!(host.reprobe().is_some());
         assert!(host.mode().contains("probing every 2 heartbeats"));
+        // r5 on #3152: a failed probe that had read the former bound stored its
+        // backoff after the change. The bound in force holds all the same.
+        *host.reprobe.lock().unwrap() = (16, 16, Some("no profile".into()));
+        assert!(host.mode().contains("probing every 4 heartbeats"));
+        let waited = (0..16).take_while(|_| host.reprobe().is_none()).count();
+        assert_eq!(waited, 3);
+        assert!(host.mode().contains("probing every 4 heartbeats"));
     }
 
     #[test]
