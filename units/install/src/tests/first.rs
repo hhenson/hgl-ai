@@ -6,7 +6,7 @@ use crate::{
     doctor::ANY_OWNER,
 };
 use futures::StreamExt;
-use hgl_ai_kit::Level;
+use hgl_ai_kit::{About, Deliveries, Level, Reply, Seat};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
@@ -165,6 +165,112 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Take the bind that the coordinator asks for, as the bridge does, and give the
+/// worker's seat, its login and its model.
+async fn bound(bridge: &NatsHub, binds: &mut Deliveries) -> Result<(Seat, String, String)> {
+    let d = binds.next().await.context("no bind")??;
+    let request = d.message.clone().ok().context("a bind")?;
+    assert_eq!(request.env.kind, "req.bridge.bind");
+    let mut binding = request.body.clone();
+    let worker = binding.as_object_mut().and_then(|b| b.remove("worker"));
+    let seat: Seat = serde_json::from_value(worker.context("worker")?)?;
+    let parts = json!(seat);
+    let doc = json!({"seat": seat, "repo": parts["repo"], "issue": parts["issue"], "bindings": [binding]});
+    let key = format!(
+        "doc.bridge.seat.{}",
+        seat.key().map_err(anyhow::Error::msg)?
+    );
+    bridge.doc_create(&key, doc).await?;
+    let reply = Reply::done().body(&request.env.id);
+    bridge.answer(&request, reply).await?;
+    d.ack().await?;
+    let word = |key: &str| -> Result<String> {
+        Ok(request.body[key].as_str().context("binding")?.to_owned())
+    };
+    let (login, model) = (word("account")?, word("model")?);
+    Ok((seat, login, model))
+}
+
+async fn noted(bridge: &NatsHub, seat: &Seat, kind: &str) -> Result<()> {
+    let durable = seat.key().map_err(anyhow::Error::msg)?.replace('.', "-");
+    let mut notes = bridge.note_inbox(&durable, seat).await?.deliveries;
+    let d = notes.next().await.context("no note")??;
+    assert_eq!(d.message.as_ref().ok().context("a note")?.env.kind, kind);
+    d.ack().await?;
+    Ok(())
+}
+
+/// Play the forge and the bridge from a ready issue to the request for its
+/// review, close it, and give the logins of the author and the reviewer.
+async fn first_review(
+    forge: &NatsHub,
+    bridge: &NatsHub,
+    binds: &mut Deliveries,
+    issue: u64,
+) -> Result<[String; 2]> {
+    let of = |kind: &str| -> Result<serde_json::Value> {
+        let path = format!("../../contracts/{kind}.json");
+        Ok(serde_json::from_str::<serde_json::Value>(&fs::read_to_string(path)?)?["body"].clone())
+    };
+    let repo = About {
+        repo: Some("demo".into()),
+        ..About::default()
+    };
+    let mut labels = of("forge/evt.forge.issue.v1.examples/ok/labelled")?;
+    labels["number"] = json!(issue);
+    labels["names"] = json!(["complexity:standard", "ready", "risk:ordinary"]);
+    let labels = Draft::new("evt.forge.issue", labels).about(repo.clone());
+    forge.publish(labels).await?;
+    let (author, login, model) = bound(bridge, binds).await?;
+    noted(bridge, &author, "note.assign").await?;
+
+    let task = About {
+        issue: Some(issue),
+        ..repo.clone()
+    };
+    let head = format!("{issue:040x}");
+    let change = About {
+        pr: Some(issue + 100),
+        head: Some(head.clone()),
+        ..task.clone()
+    };
+    let families = [("model-a", "claude"), ("model-c", "gpt")];
+    let family = families.iter().find(|(m, _)| *m == model);
+    let mut turn = of("bridge/evt.bridge.turn.v2.examples/ok/ended")?;
+    turn["id"] = json!(format!("20261219T083000Z-one-impl-demo-{issue}-1-1"));
+    turn["host"] = json!("one");
+    turn["family"] = json!(family.context("the author's model")?.1);
+    turn["model"] = json!(model);
+    turn["account"] = json!(login);
+    turn["seat"] = json!(author);
+    turn["task"] = json!({"repo": "demo", "issue": issue});
+    turn["target"] = json!({"kind": "tree", "repo": "demo", "issue": issue});
+    turn["end_head"] = json!(head);
+    let turn = Draft::new("evt.bridge.turn", turn).v(2).about(task);
+    bridge.publish(turn).await?;
+    for name in ["unlabelled", "opened-with-files", "read"] {
+        let body = of(&format!("forge/evt.forge.pr.v1.examples/ok/{name}"))?;
+        let event = Draft::new("evt.forge.pr", body).about(change.clone());
+        forge.publish(event).await?;
+    }
+    let ready = Draft::new("evt.roles.ready", json!({"text": "Ready"}))
+        .from_parts(author, "implementor")
+        .binding(&login, &model);
+    bridge.publish(ready.about(change.clone())).await?;
+    let (reviewer, second, _) = bound(bridge, binds).await?;
+    noted(bridge, &reviewer, "note.review").await?;
+    // Other rules would move a review that is still open.
+    let shut = json!({"kind": "pull-request-closed", "closed_at": "2026-12-20T09:00:00Z"});
+    let shut = Draft::new("evt.forge.pr", shut).about(change);
+    forge.publish(shut).await?;
+    let closed =
+        json!({"kind": "issue-closed", "number": issue, "closed_at": "2026-12-20T09:00:00Z"});
+    let closed = Draft::new("evt.forge.issue", closed).about(repo);
+    forge.publish(closed).await?;
+    noted(bridge, &reviewer, "note.closed").await?;
+    Ok([login, second])
 }
 
 struct Running(Vec<(&'static str, std::process::Child)>);
@@ -344,7 +450,14 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     let key = f.base.join("nats/credentials/bridge.one.cred");
     let key = Credential::load("bridge.one", &key)?;
     let bridge = NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?;
-    for heading in ["## First rules", "### Later: Codex and AGY"] {
+    let key = f.base.join("nats/credentials/forge.cred");
+    let key = Credential::load("forge", &key)?;
+    let adaptor = NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?;
+    let mut binds = bridge.requests("bridge").await?;
+    for (heading, issue, author, reviewer) in [
+        ("## First rules", 12, "claude-a", "claude-b"),
+        ("### Later: Codex and AGY", 13, "codex-a", "agy-a"),
+    ] {
         let text = include_str!("../../README.md")
             .split_once(heading)
             .and_then(|(_, text)| text.split_once("```json\n"))
@@ -410,12 +523,22 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
             let value = value.to_string();
             front(&["rules", "set", key, &value, "--reason", "first rules"])?;
         }
-        let checks = crate::doctor::service_within(&operator, "coordinator", None, guard).await?;
+        let checks = crate::doctor::service_within(&operator, "coordinator", None, guard).await;
+        let checks = checks.with_context(|| fs::read_to_string(log("coordinator")).unwrap())?;
         assert!(
             checks
                 .iter()
                 .any(|c| c.name == "coordinator pool" && c.level == Level::Ok)
         );
+        let family = checks
+            .iter()
+            .find(|c| c.name == "coordinator writer-family");
+        let on = family.context("writer-family")?.detail.starts_with("on: ");
+        assert_eq!(on, issue == 12);
+        // Each finds its author, and then its reviewer, on the login meant.
+        let first = first_review(&adaptor, &bridge, &mut binds, issue);
+        let got = tokio::time::timeout(guard, first).await??;
+        assert_eq!(got, [author, reviewer]);
     }
 
     // Not through the front, which passes its group word on.
