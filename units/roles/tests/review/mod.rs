@@ -1,4 +1,5 @@
 use super::*;
+mod signoff;
 
 impl Fixture {
     fn reviewer() -> Self {
