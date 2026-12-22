@@ -11,6 +11,7 @@ use hgl_ai_builder::{
     lane::Lane,
     service::Worker,
 };
+use hgl_ai_kit::Clock as _;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -100,8 +101,6 @@ impl Remote {
         let lane = Lane::new(serde_json::from_value(cfg).unwrap())
             .await
             .unwrap();
-        lane.exec.set_owner(1, 1).unwrap();
-        lane.exec.take_over(&Cancel::default()).unwrap();
         let write = |name: &str, value: Value| {
             fs::write(self.root.join(name), value.to_string()).unwrap();
         };
@@ -368,6 +367,8 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     git(&src, &["remote", "add", "origin", "."]);
     let head = git(&src, &["rev-parse", "HEAD"]);
     let lane = remote.lane().await;
+    lane.exec.set_owner(1, 1).unwrap();
+    lane.exec.take_over(&Cancel::default()).unwrap();
     let mut record = json!({"v":1,"id":ID,"host":"host-a","repo":"demo","unit":"demo","issue":31,
         "head":head,"purpose":"iterate","platform":"linux","arch":"x86_64","executor":"ssh",
         "started_at":"20261222T120000Z","steps":[],"log_dir":"","status":"running",
@@ -422,4 +423,32 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     let row = hub.doc_get(&name).await.unwrap().unwrap().value;
     assert!(row["taking_tree"].is_null() && !runs(&nonce) && remote.freed());
     worker.shutdown_remote().await;
+}
+
+/// hgl-ai#3015: the first start ran on a clock that was two hours fast.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_after_the_clock_went_back_takes_the_remote_over() {
+    let remote = Remote::new();
+    let examples = examples::Examples::new();
+    let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
+    let hub = player.connect("builder");
+    let first = remote.lane().await;
+    let old = first.exec.clone();
+    let first = Worker::new(first);
+    let ended = first.start(hub.clone()).await.unwrap();
+    old.clean_all(&Default::default()).unwrap();
+
+    player
+        .clock
+        .set(player.clock.now() - chrono::Duration::hours(2));
+    let second = remote.lane().await;
+    let new = second.exec.clone();
+    let second = Worker::new(second);
+    let running = second.start(hub.clone()).await.unwrap();
+    new.clean_all(&Default::default()).unwrap();
+    assert!(old.clean_all(&Default::default()).is_err());
+    ended.await.unwrap().unwrap_err();
+    running.abort();
+    first.shutdown_remote().await;
+    second.shutdown_remote().await;
 }

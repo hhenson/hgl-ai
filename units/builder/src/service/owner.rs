@@ -15,6 +15,40 @@ pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
     }
 }
 
+/// Take the owner document. Its epoch, with the revision, is this start's marker on a
+/// remote, where the highest one owns it. So the epoch follows the clock but never goes
+/// back: a start after the clock was set back still comes after its predecessor. The
+/// revision alone would not do, as a rebuilt hub counts from the start again.
+pub(super) async fn claim(h: &dyn Hub, name: &str) -> Result<(i64, u64)> {
+    loop {
+        let old = h.doc_get(name).await?;
+        let now = h.clock().now();
+        let mut epoch = now.timestamp_nanos_opt().context("invalid builder start")?;
+        if let Some(last) = old.as_ref().and_then(|d| last_epoch(&d.value)) {
+            epoch = epoch.max(last.checked_add(1).context("invalid owner epoch")?);
+        }
+        let v = json!({"started":utc_stamp(now),"epoch":epoch});
+        let wrote = match old {
+            Some(d) => h.doc_update(name, v, d.revision).await,
+            None => h.doc_create(name, v).await,
+        };
+        match wrote {
+            Ok(rev) => return Ok((epoch, rev.0)),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+// A document from before `epoch` names its start to the second, and its marker had the
+// nanoseconds: take the end of that second.
+fn last_epoch(owner: &Value) -> Option<i64> {
+    owner["epoch"].as_i64().or_else(|| {
+        let started = hgl_ai_kit::clock::parse_stamp(owner["started"].as_str()?)?;
+        started.timestamp_nanos_opt()?.checked_add(999_999_999)
+    })
+}
+
 /// The ended builds whose checkout an unproven command may still write. Each one's record
 /// keeps `taking_tree`, so a restart finds it again.
 #[derive(Default)]
@@ -93,17 +127,7 @@ impl Worker {
         self.check_identity(h.as_ref())?;
         let host = &self.lane.cfg.host;
         let owner = format!("doc.builder.owner.{host}");
-        let epoch = h
-            .clock()
-            .now()
-            .timestamp_nanos_opt()
-            .context("invalid builder start")?;
-        let generation = replace(
-            h.as_ref(),
-            &owner,
-            json!({"started":utc_stamp(h.clock().now())}),
-        )
-        .await?;
+        let (epoch, generation) = claim(h.as_ref(), &owner).await?;
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {
             lane.exec
@@ -165,5 +189,55 @@ impl Worker {
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Clock as _, hub::memory::MemoryHub};
+
+    const OWNER: &str = "doc.builder.owner.host-a";
+
+    #[tokio::test]
+    async fn a_start_after_the_clock_went_back_has_the_higher_epoch() {
+        let (memory, clock) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        // A new hub: the epoch is the clock's.
+        let (first, _) = claim(&h, OWNER).await.unwrap();
+        assert_eq!(Some(first), clock.now().timestamp_nanos_opt());
+        clock.set(clock.now() - chrono::Duration::hours(2));
+        let (second, _) = claim(&h, OWNER).await.unwrap();
+        assert_eq!(second, first + 1);
+        clock.advance(chrono::Duration::hours(3));
+        let (third, _) = claim(&h, OWNER).await.unwrap();
+        assert_eq!(Some(third), clock.now().timestamp_nanos_opt());
+
+        // A document without the field: its marker was in the second that it names.
+        let started = utc_stamp(clock.now());
+        replace(&h, OWNER, json!({"started":started}))
+            .await
+            .unwrap();
+        let marker = clock.now() + chrono::Duration::nanoseconds(999_999_999);
+        clock.set(clock.now() - chrono::Duration::hours(2));
+        let (fourth, _) = claim(&h, OWNER).await.unwrap();
+        assert!(Some(fourth) > marker.timestamp_nanos_opt());
+    }
+
+    #[tokio::test]
+    async fn the_later_of_two_racing_starts_has_the_higher_epoch() {
+        let (memory, _clock) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        let old = claim(&h, OWNER).await.unwrap();
+        let gate = memory.gate(&format!("put:{OWNER}"));
+        let late = async {
+            gate.reached().await;
+            let won = claim(&h, OWNER).await.unwrap();
+            gate.open();
+            won
+        };
+        let (last, first) = tokio::join!(claim(&h, OWNER), late);
+        let last = last.unwrap();
+        assert!(old.0 < first.0 && first.0 < last.0);
     }
 }
