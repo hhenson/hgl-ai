@@ -579,3 +579,49 @@ fn both_prep_and_release_errors_survive() {
         "{why}"
     );
 }
+
+/// hgl-ai#2988: a stacked change that merged main has two merge bases with it once its
+/// predecessor landed.
+#[test]
+fn a_full_review_with_two_merge_bases_shows_only_the_changes_own_work() {
+    for conflict in [false, true] {
+        let f = Fixture::reviewer();
+        let git = |args: &[&str]| f.git.run(&f.src, args).unwrap();
+        let commit = |file: &str, text: &str| {
+            fs::write(f.src.join(file), text).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-qm", file]);
+        };
+        let main = fs::read_to_string(f.root.join("task-main")).unwrap();
+        git(&["checkout", "-q", "-b", "landing", &main]);
+        commit("moved", "main moved\n");
+        git(&["checkout", "-q", "-b", "first", &main]);
+        commit("landed", "predecessor\n");
+        // The task's branch: on its predecessor, with the main of before the landing.
+        git(&["checkout", "-q", "q12-fix"]);
+        git(&["reset", "-q", "--hard", "first"]);
+        git(&["merge", "-q", "--no-edit", "landing"]);
+        commit("file", "this change\n");
+        git(&["push", "-q", "--force", "origin", "q12-fix"]);
+        git(&["checkout", "-q", "landing"]);
+        git(&["merge", "-q", "--no-ff", "--no-edit", "first"]);
+        if conflict {
+            commit("file", "another change\n");
+        }
+        git(&["push", "-q", "origin", "landing:main"]);
+        fs::write(f.root.join("task-main"), git(&["rev-parse", "HEAD"]).trim()).unwrap();
+        git(&["checkout", "-q", "q12-fix"]);
+        let bases = git(&["merge-base", "--all", "landing", "q12-fix"]);
+        assert_eq!(bases.lines().count(), 2);
+
+        f.checked_review(&f.review("review", "clean"), "clean");
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        assert!(prompt.contains("more than one merge base"), "{prompt}");
+        assert!(prompt.contains("+this change"), "{prompt}");
+        for other in ["predecessor", "main moved"] {
+            assert!(!prompt.contains(other), "{prompt}");
+        }
+        assert_eq!(prompt.contains("conflict markers in file."), conflict);
+        assert_eq!(prompt.contains("+<<<<<<<"), conflict, "{prompt}");
+    }
+}

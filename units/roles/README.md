@@ -55,7 +55,9 @@ starts fresh with the task thread, including a retry with that binding.
 
 Roles pins a branch base from origin once per review or uses the requested
 commit directly. It supplies the Git patch on stdin so the model needs no
-access to the shared clone. A full review uses the merge base. A stack or
+access to the shared clone. A full review uses the merge base. Where main
+and the head have several, it compares main with the tree of their merge,
+and the prompt says so and names any file that conflicts. A stack or
 fix delta starts at its exact predecessor. An unreadable patch or a prompt
 over 16 MiB fails preparation.
 
