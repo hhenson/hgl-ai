@@ -72,10 +72,8 @@ pub fn renames(root: &Path, commit: &str) -> Result<Diff> {
     parse_name_status(&output)
 }
 
-/// What `head` changes since it left `from`, as a pull request's diff is read, with git's
-/// renames.
-pub fn own(root: &Path, from: &str, head: &str) -> Result<Diff> {
-    let range = format!("{from}...{head}");
+/// One commit or tree against another, with git's renames.
+pub fn commits(root: &Path, from: &str, to: &str) -> Result<Diff> {
     let output = git(
         root,
         &[
@@ -83,7 +81,8 @@ pub fn own(root: &Path, from: &str, head: &str) -> Result<Diff> {
             "--find-renames",
             "--name-status",
             "-z",
-            &range,
+            from,
+            to,
             "--",
         ],
     )?;

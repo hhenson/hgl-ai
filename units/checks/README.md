@@ -19,11 +19,14 @@ finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`
 command still checks example compatibility.
 
-A batch may cross areas where each member alone keeps `one-area` (`src/batch.rs`). Its
-commits prove it: from the tip to the base each one is a merge whose subject is `Batch:
-merge #PR at HEAD` or `Batch ID: merge #PR`, and holds what git's own merge of its
-parents holds, but for paths that conflicted. The check does not ask the forge whether a
-merged head is that pull request's: the batch review does.
+A batch may cross areas where each member alone keeps `one-area` (`src/batch.rs`), and
+each member must keep it even where their sum does. Its commits prove it: from the tip to
+the base each one is a merge whose subject is `Batch: merge #PR at HEAD` or `Batch ID:
+merge #PR`, and holds what git's own merge of its parents holds, but for paths that
+conflicted. A member is judged by its pull request's own diff and by what it changes once
+merged onto the base. An earlier member is its base only where its head holds that
+member's. The check does not ask the forge whether a merged head is that pull request's:
+the batch review does.
 
 Each rule has an `ok` example in its contract that it passes or refuses, as a whole
 fixture. `ci/v3-gate.sh` runs the four commands, and `tests/gate.rs` proves from the

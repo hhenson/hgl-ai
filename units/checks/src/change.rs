@@ -165,40 +165,43 @@ pub fn check(input: &Input) -> Result<Report> {
             ));
         }
     }
-    let Some((file, names)) = crossing(&diff) else {
-        return Ok(report);
-    };
-    // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075). A
-    // request gives trees and no commits, so it is never one.
+    // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075), and
+    // each must keep it, also where the members' sum does. A request gives trees and no
+    // commits, so it is never one.
     let batch = match &input.git {
         Some((root, base)) => batch::read(root, base)?,
         None => Batch::No,
     };
-    match batch {
-        Batch::No => report.push(Finding::new(
-            "one-area",
-            file,
-            format!("{ONE_AREA} this one touches {names}"),
-        )),
-        Batch::Unproven(why) => report.push(Finding::new(
-            "one-area",
-            file,
-            format!("{ONE_AREA} this one touches {names} and is no batch: {why}"),
-        )),
+    let why = match batch {
         Batch::Of(members) => {
             for member in &members {
-                if let Some((file, names)) = crossing(&member.diff) {
-                    report.push(Finding::new(
-                        "one-area",
-                        file,
-                        format!(
-                            "{ONE_AREA} batch member #{} at {} alone touches {names}",
-                            member.pr, member.head
-                        ),
-                    ));
-                }
+                let (at, (file, names)) = if let Some(crossed) = crossing(&member.own) {
+                    ("alone", crossed)
+                } else if let Some(crossed) = crossing(&member.landed) {
+                    ("merged onto the base", crossed)
+                } else {
+                    continue;
+                };
+                report.push(Finding::new(
+                    "one-area",
+                    file,
+                    format!(
+                        "{ONE_AREA} batch member #{} at {} {at} touches {names}",
+                        member.pr, member.head
+                    ),
+                ));
             }
+            return Ok(report);
         }
+        Batch::Unproven(why) => format!(" and is no batch: {why}"),
+        Batch::No => String::new(),
+    };
+    if let Some((file, names)) = crossing(&diff) {
+        report.push(Finding::new(
+            "one-area",
+            file,
+            format!("{ONE_AREA} this one touches {names}{why}"),
+        ));
     }
     Ok(report)
 }
