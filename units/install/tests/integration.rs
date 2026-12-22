@@ -307,9 +307,15 @@ fn pinned_no_arg_entrypoints_are_idempotent_and_do_not_enable_any_job() {
     })
     .unwrap();
     lock.try_lock().unwrap();
-    assert!(!run(&f.home, &args, &stage).status.success());
-    drop(lock);
+    // A sibling test's fork copies this descriptor until its exec, and a
+    // copy keeps the lock after a drop. Hold one, and unlock explicitly.
+    let inherited = lock.try_clone().unwrap();
+    let refused = run(&f.home, &args, &stage);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("installation in progress"));
+    lock.unlock().unwrap();
     ok(&run(&f.home, &args, &stage));
+    drop(inherited);
     let ino = f.file.metadata().unwrap().ino();
     ok(&run(&f.home, &args, &stage));
     assert_eq!(ino, f.file.metadata().unwrap().ino());
