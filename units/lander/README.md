@@ -70,6 +70,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   publishes the count on reviews and thread snapshots. Dispatch requires
   the latest original at this PR and head to report zero. A PR read's
   unresolved total cannot establish that the blocking count is zero.
+- The architect bar requires an eligible signoff at this head in addition
+  to the clean review. As in `crates/gh/src/gate/owner_questions.rs`,
+  check current labels and read `doc.owner.thread.*` on each dispatch
+  check. The label default is `needs-owner`. An empty replacement leaves
+  the thread check in force.
 
 ## JetStream integration
 
@@ -82,13 +87,15 @@ that neither Git ref moves. The fixture checkpoints ten events with their
 original places under a private lander lease before deleting them from EVT.
 After takeover, a gap or stale prefix blocks retry. Reloading the checkpoint
 keeps the higher tier in force even though the surviving snapshot omits it.
+Another case opens an owner question after the fenced save and checks
+both refs before the next holder reconciles the missed push.
 
 ## Limits before live use
 
 - Accepted IDs accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
 - The dispatch tests use a single unit with explicit verdicts, exact heads,
-  current main and a required review. They refuse a separate signoff bar
+  current main and a required review. They refuse the owner approval bar
   or omitted platforms. Simulated peers supply recipe revisions, work
   selection and revocations pending the protected file change (#2645).
   Service intake, land check,
@@ -99,7 +106,10 @@ keeps the higher tier in force even though the surviving snapshot omits it.
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.
 - The reader retains `risk-high` independently on the bound task and PR.
-  Other closing issues and owner removal need forge evidence (#2392, #2930).
+  Owner questions cover these same two subjects. A qualified question
+  with the same repository name and number blocks even if the namespace
+  differs. Full identities, closing issues and owner removal need forge
+  evidence (#2392, #2930).
 - Tests supply task scope and the current EVT position. The lander has
   stream info rights. Until the kit exposes bounded reads (#2649), the
   test administrator supplies the tail. Dispatch requires every place

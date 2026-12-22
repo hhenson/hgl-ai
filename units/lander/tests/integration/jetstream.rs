@@ -25,6 +25,7 @@ pub(super) async fn start() -> Result<LaidOut> {
         rights!("builder"),
         rights!("tester"),
         rights!("forge"),
+        rights!("owner"),
         rights!("bridge"),
     ])
     .map_err(anyhow::Error::msg)?;
@@ -38,6 +39,7 @@ pub(super) async fn start() -> Result<LaidOut> {
             "builder",
             "tester",
             "forge",
+            "owner",
             "bridge.host-a",
         ],
     )
@@ -336,5 +338,52 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
     run.journal.finish(&r.remote).await?;
     assert_eq!(r.primary.resolve_commit(MAIN).await?, staged.merge);
     assert_eq!(run.h.fetch(&id).await?.unwrap().place.seq, 13);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_question_opened_after_save_blocks_the_push() -> Result<()> {
+    let mut run = Run::new().await?;
+    let owner = run.live.connect("owner", run.clock.clone()).await?;
+    let mut question: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/owner/doc.owner.thread.v1.examples/ok/question-answered.json"
+    ))?;
+    question["issue"] = json!("demo#12");
+    owner
+        .doc_create("doc.owner.thread.q-0123abcd", question.clone())
+        .await?;
+    let position = async || {
+        if run.h.doc_get(KEY).await?.unwrap().value["attempt"].is_object() {
+            let mut open = question.clone();
+            open["id"] = json!("q-0123abce");
+            open["issue"] = json!("team/DEMO#34");
+            open["state"] = json!("open");
+            open.as_object_mut().unwrap().remove("answer");
+            open.as_object_mut().unwrap().remove("messages");
+            owner
+                .doc_create("doc.owner.thread.q-0123abce", open)
+                .await?;
+        }
+        tail(&run.live).await
+    };
+    let r = &run.rig;
+    let err = run
+        .journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &run.peers.gate(),
+            position,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("open owner question"), "{err}");
+    assert!(run.journal.record().is_some());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    run.takeover("second").await?;
+    assert!(run.journal.recover(&run.rig.remote).await?.is_none());
+    assert!(!run.journal.queue().asks()[0].under_way);
     Ok(())
 }

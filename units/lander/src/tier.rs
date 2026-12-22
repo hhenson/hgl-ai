@@ -47,6 +47,7 @@ struct Gate {
     tiers: BTreeMap<String, Tier>,
     review_receipt: Option<bool>,
     owner_bar: bool,
+    owner_question_labels: Option<Vec<String>>,
     bar: Bar,
     signoff_paths: Vec<String>,
 }
@@ -83,6 +84,14 @@ impl Gate {
             .context("unresolved tier3_paths")?;
         let issue = &labels.issue.current;
         let pr = &labels.pr.current;
+        // RepoGate defaults to needs-owner. An explicit [] disables only
+        // the label check, never the separate owner thread read.
+        let question = |name: &str| has_label(issue, name) || has_label(pr, name);
+        let open = match &self.owner_question_labels {
+            None => question("needs-owner"),
+            Some(names) => names.iter().any(|name| question(name)),
+        };
+        ensure!(!open, "owner-question label on PR or task");
         let touches = |prefixes: &[String]| {
             files
                 .iter()

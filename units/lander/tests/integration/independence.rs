@@ -240,3 +240,68 @@ async fn finding_on_replay(family: &str, bad_stamp: bool) -> Result<()> {
     assert_eq!(review["stages"][0]["seq"], 12);
     Ok(())
 }
+
+#[tokio::test]
+async fn architect_bar_requires_both_signoff_and_clean_review() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let file = peers.settings.path();
+    let settings = std::fs::read_to_string(file)?.replace(
+        "tier3_paths=[]",
+        "tier3_paths=[]\nowner_bar=true\nreview_receipt=false",
+    );
+    std::fs::write(file, &settings)?;
+    let err = dispatch(&mut journal, &r, &peers, 9).await.unwrap_err();
+    assert!(
+        err.to_string().contains("missing architect signoff"),
+        "{err}"
+    );
+
+    let mut signoff = Message::decode(
+        include_bytes!(
+            "../../../../contracts/roles/evt.roles.signoff.v2.examples/ok/v3-architect.json"
+        ),
+        Place::new("EVT", 10),
+    )
+    .unwrap();
+    signoff.env.seat = Some("architect".into());
+    signoff.env.about = msg.env.about.clone();
+    signoff.body["pr"] = json!(34);
+    signoff.body["head"] = json!(r.staged.head);
+    signoff.body["main"] = json!(r.staged.main);
+    signoff.body["review_base"] = json!(r.staged.head);
+    peers.events.push(signoff);
+    let err = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
+    assert!(
+        err.to_string().contains("missing architect signoff"),
+        "{err}"
+    );
+    peers.events[9].body["review_base"] = json!(r.staged.main);
+    peers.events[5].body["verdict"] = json!("findings");
+    let err = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
+    assert!(err.to_string().contains("policy r"), "{err}");
+    peers.events[5].body["verdict"] = json!("clean");
+
+    std::fs::write(
+        file,
+        settings.replace("owner_bar=true", "owner_bar=true\nbar='owner'"),
+    )?;
+    let err = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
+    assert!(err.to_string().contains("owner approval required"), "{err}");
+    assert!(journal.record().is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+
+    std::fs::write(file, &settings)?;
+    dispatch(&mut journal, &r, &peers, 10).await?;
+    let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+    assert_eq!(review["stages"][0]["seq"], 6);
+    Ok(())
+}

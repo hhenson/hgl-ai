@@ -156,12 +156,13 @@ impl Gate<'_> {
                 current_evt,
             )
             .await?;
-        if tier.bar == Some(crate::tier::Bar::Architect)
-            && let Some(why) = facts.missing_signoff_reason()
-        {
-            anyhow::bail!(why);
+        match tier.bar {
+            // The judgement above already requires the separate clean review.
+            Some(crate::tier::Bar::Architect) => facts.require_signoff()?,
+            Some(crate::tier::Bar::Owner) => anyhow::bail!("owner approval required"),
+            None => {}
         }
-        ensure!(tier.bar.is_none(), "separate signoff required");
+        require_clear_questions(hub, target).await?;
         ensure!(
             remote.verify_target(target, mark).await? == staged.merge,
             "staged merge changed"
@@ -192,6 +193,42 @@ impl Gate<'_> {
             settings,
         })
     }
+}
+
+// crates/gh/src/gate/owner_questions.rs and Thread::open_question_issue.
+// v1 supplies the PR and bound task. Full closing-issue scope needs #2930.
+async fn require_clear_questions(hub: &dyn Hub, target: Target<'_>) -> Result<()> {
+    const PREFIX: &str = "doc.owner.thread.";
+    for key in hub.doc_keys(PREFIX).await? {
+        let doc = hub.doc_get(&key).await?.context("missing owner thread")?;
+        let thread = &doc.value;
+        let id = key
+            .strip_prefix(PREFIX)
+            .context("invalid owner thread key")?;
+        ensure!(
+            crate::schema::accepts("doc.owner.thread.v1", thread)
+                && thread["id"] == id
+                && id.starts_with("q-") == (thread["kind"] == "question"),
+            "invalid owner thread"
+        );
+        if thread["kind"] != "question" || thread["state"] != "open" {
+            continue;
+        }
+        let Some((repo, number)) = thread["issue"].as_str().and_then(|s| s.rsplit_once('#')) else {
+            continue;
+        };
+        // Until we have the forge namespace, conservatively hold on a
+        // qualified reference with the same repository name and number.
+        let repo = repo.rsplit('/').next().unwrap_or_default();
+        if repo.eq_ignore_ascii_case(target.repo)
+            && number
+                .parse::<u64>()
+                .is_ok_and(|n| n == target.issue || n == target.pr)
+        {
+            anyhow::bail!("open owner question on PR or task");
+        }
+    }
+    Ok(())
 }
 
 // Forge applies v2's blocking_threads rules. Only the latest original
@@ -252,4 +289,66 @@ async fn prove_ancestors<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::hub::memory::MemoryHub;
+    use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_questions_cover_task_and_pr_and_reject_invalid_documents() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let owner = hub.connect("owner");
+        let lander = hub.connect("lander");
+        let target = Target {
+            repo: "demo",
+            issue: 12,
+            pr: 34,
+            head: "",
+            main: "",
+        };
+        let check = async || require_clear_questions(&lander, target).await;
+        let mut thread = json!({
+            "id":"q-0123abcd","kind":"question","title":"choice","state":"open",
+            "seat":"seat-a","created_at":"20261127T100000Z","updated_at":"20261127T100000Z","seq":1
+        });
+        let key = "doc.owner.thread.q-0123abcd";
+        let mut rev = owner.doc_create(key, thread.clone()).await?;
+        check().await?;
+        for (issue, blocked) in [
+            ("DEMO#12", true),
+            ("demo#34", true),
+            ("team/demo#12", true),
+            ("other#12", false),
+            ("demo#35", false),
+            ("another topic", false),
+        ] {
+            thread["issue"] = json!(issue);
+            rev = owner.doc_update(key, thread.clone(), rev).await?;
+            assert_eq!(check().await.is_err(), blocked, "{issue}");
+        }
+        thread["issue"] = json!("demo#12");
+        for state in ["answered", "withdrawn", "closed"] {
+            thread["state"] = json!(state);
+            rev = owner.doc_update(key, thread.clone(), rev).await?;
+            check().await?;
+        }
+        thread["kind"] = json!("conversation");
+        thread["state"] = json!("open");
+        thread["id"] = json!("c-89ab4567");
+        owner
+            .doc_create("doc.owner.thread.c-89ab4567", thread.clone())
+            .await?;
+        check().await?;
+        for invalid in [thread, json!({"id":"q-0123abcd"})] {
+            rev = owner.doc_update(key, invalid, rev).await?;
+            assert_eq!(
+                check().await.unwrap_err().to_string(),
+                "invalid owner thread"
+            );
+        }
+        Ok(())
+    }
 }

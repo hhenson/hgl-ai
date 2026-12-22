@@ -734,3 +734,34 @@ fn task_scope_checks_exact_files_and_directory_boundaries() {
         assert!(check_scope(invalid, &paths([])).is_err());
     }
 }
+
+#[test]
+fn question_label_defaults_and_replacements_apply_to_both_subjects() {
+    for task in [true, false] {
+        let assess = |configured: Option<&str>, name: &str| {
+            let mut names = labels(&["risk:ordinary".into()], &["tier-2".into()]);
+            let subject = if task {
+                &mut names.issue
+            } else {
+                &mut names.pr
+            };
+            subject.current.push(name.into());
+            let mut value = json!({"tier3_paths":[]});
+            if let Some(config) = configured {
+                value["owner_question_labels"] = serde_json::from_str(config).unwrap();
+            }
+            let gate: Gate = serde_json::from_value(value).unwrap();
+            gate.assess(&paths(["docs/a"]), &names)
+        };
+        assert!(
+            assess(None, "Needs-Owner")
+                .unwrap_err()
+                .to_string()
+                .contains("owner-question label")
+        );
+        assert!(assess(Some("[]"), "needs-owner").is_ok());
+        let custom = Some(r#"["decision","Ask-Owner"]"#);
+        assert!(assess(custom, "needs-owner").is_ok());
+        assert!(assess(custom, "ask-owner").is_err());
+    }
+}

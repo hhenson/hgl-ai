@@ -349,6 +349,16 @@ pub(crate) fn reviews<'a>(
 }
 
 impl<'a> Checked<'a> {
+    pub(crate) fn require_signoff(&self) -> anyhow::Result<()> {
+        if self.change.signers.known().is_ok_and(|s| !s.is_empty()) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            self.missing_signoff_reason()
+                .unwrap_or_else(|| "missing architect signoff".into())
+        )
+    }
+
     pub(crate) fn missing_signoff_reason(&self) -> Option<String> {
         let r = self.excluded.signoff.as_ref()?;
         self.change
