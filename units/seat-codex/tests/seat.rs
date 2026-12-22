@@ -667,6 +667,131 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
     );
 }
 
+fn limits(used: u64) -> String {
+    json!({"accountId": "acct-fixture-0001", "rateLimits": {
+        "limitId": "codex", "limitName": null, "planType": "pro", "rateLimitReachedType": null,
+        "primary": {"usedPercent": used, "windowDurationMins": 10080, "resetsAt": 1796365025},
+        "secondary": null,
+    }})
+    .to_string()
+}
+
+/// #3019: the current limits need no turn, replace a spent reading, and never make an
+/// old one look fresh where the CLI does not give them.
+#[test]
+fn usage_asks_for_the_current_limits_and_keeps_an_old_readings_time() {
+    let h = Host::new();
+    let login = h.signed_in("codex-a");
+    let usage = || h.call(&["usage", "--account", "codex-a", "--json"], b"");
+    let rollout = login.join("sessions/2026/11/27/rollout-example.jsonl");
+    let old = std::fs::read_to_string(&rollout).unwrap();
+    std::fs::remove_dir_all(login.join("sessions")).unwrap();
+
+    // A new login: no reading without an answer, and the CLI's own text stays out.
+    let none = usage();
+    assert_eq!(none.code, 1, "{}", none.stdout);
+    assert!(!format!("{}{}", none.stdout, none.stderr).contains("private.example"));
+    std::fs::write(login.join("limits.json"), limits(3)).unwrap();
+    let new = usage();
+    assert_eq!(new.code, 0, "{}{}", new.stdout, new.stderr);
+    assert_eq!(new.result()["buckets"][0]["used_pct"], 3.0);
+    assert_eq!(new.result()["source_age_s"], 0);
+
+    // A rollout that says the account is spent, and a limit that was reset since.
+    std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    let spent = old.replace(r#""used_percent":7.0"#, r#""used_percent":100.0"#);
+    assert_ne!(spent, old);
+    std::fs::write(&rollout, spent).unwrap();
+    assert_eq!(usage().result()["buckets"][0]["used_pct"], 3.0);
+
+    // No answer, or another account's: the old reading at its old time.
+    let other = limits(3).replace("acct-fixture-0001", "acct-fixture-0002");
+    for answer in [None, Some(other)] {
+        match answer {
+            Some(text) => std::fs::write(login.join("limits.json"), text).unwrap(),
+            None => std::fs::remove_file(login.join("limits.json")).unwrap(),
+        }
+        let old = usage();
+        assert_eq!(old.code, 0, "{}{}", old.stdout, old.stderr);
+        assert_eq!(old.result()["buckets"][0]["used_pct"], 100.0);
+        assert_eq!(old.result()["observed_at"], "20261127T171650Z");
+        assert_ne!(old.result()["source_age_s"], 0);
+    }
+}
+
+/// Both the stand-in's processes read the FIFO until the returned end closes.
+fn held_fifo(path: &Path) -> std::fs::File {
+    fifo(path);
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
+}
+
+/// The groups the stand-in led since the last call, each of them gone.
+fn assert_groups_gone(h: &Host, count: usize) {
+    use hgl_ai_kit::adaptor::proc::{TreeId, members};
+    let file = h.root.join("groups");
+    let groups = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(groups.lines().count(), count, "{groups}");
+    for group in groups.lines() {
+        let tree = TreeId {
+            marker: None,
+            pgid: Some(group.parse().unwrap()),
+        };
+        assert_eq!(members(&tree), [0i32; 0], "group {group} is left");
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+/// `call` with a CLI that never answers, at its time limit. Only the clock moves, once
+/// the CLI says that it runs.
+async fn at_its_limit<T: std::fmt::Debug>(
+    h: &Host,
+    call: impl AsyncFnOnce(&hgl_ai_seat_codex::codex::Config) -> T,
+) -> T {
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let mut cfg = hgl_ai_seat_codex::codex::Config::load(&h.host_file, &ctx).unwrap();
+    cfg.limits.kill_grace = std::time::Duration::ZERO;
+    let hang = h.root.join("hang");
+    fifo(&hang);
+    let said = hang.clone();
+    tokio::time::pause();
+    let started = tokio::task::spawn_blocking(move || std::fs::read_to_string(said).unwrap());
+    let call = call(&cfg);
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut call => {
+            // The reader would wait for ever.
+            std::fs::write(&hang, "").unwrap();
+            panic!("ended before its limit: {r:?}");
+        }
+        s = started => assert_eq!(s.unwrap(), "started\n"),
+    }
+    tokio::time::advance(cfg.usage_timeout).await;
+    tokio::time::resume();
+    call.await
+}
+
+/// #3019: a server that never answers is killed with its helper at the time limit, and
+/// the old reading is given.
+#[tokio::test]
+async fn an_unanswered_limits_call_takes_its_group_with_it() {
+    let h = Host::new();
+    let login = h.signed_in("codex-a");
+    let _open = held_fifo(&h.root.join("helper"));
+    let record = at_its_limit(&h, async |cfg| {
+        hgl_ai_seat_codex::codex::usage::collect(cfg, &login, "codex-a").await
+    })
+    .await
+    .unwrap();
+    assert_eq!(record.observed_at, "20261127T171650Z");
+    assert_groups_gone(&h, 1);
+}
+
 #[test]
 fn describe_and_health_read_the_cli() {
     let h = Host::new();

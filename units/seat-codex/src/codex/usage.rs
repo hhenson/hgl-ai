@@ -1,8 +1,11 @@
-//! Codex usage from v2 crates/usage/src/{lib,parse}.rs. The login's sessions
-//! tree now includes each binding's CODEX_HOME and its dated rollouts.
+//! Codex usage: the current limits, asked of the CLI. Where it gives none, v2's
+//! reading of the rollouts (crates/usage/src/{lib,parse}.rs), at their own older time.
+//! The login's sessions tree now includes each binding's CODEX_HOME and its dated
+//! rollouts.
 use chrono::{DateTime, Utc};
 use hgl_ai_kit::{adaptor::stamp::account_fingerprint, clock::utc_stamp};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -33,7 +36,7 @@ pub struct UsageRecord {
     pub collected_at: String,
     pub source_age_s: u64,
     pub buckets: Vec<UsageBucket>,
-    pub exhaustion: Vec<serde_json::Value>,
+    pub exhaustion: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit_reached: Option<String>,
     pub unparsed: Vec<String>,
@@ -72,7 +75,16 @@ const ROLLOUT_HEAD_BYTES: u64 = 1 << 20;
 /// The most of a file read: account files, a rollout, a log.
 const MAX_FILE_BYTES: u64 = 64 << 20;
 
-pub fn collect(
+/// What the login has left. An account that has had no turn, or none since its limit
+/// was reset, has no rollout that says so: the CLI is asked first (#3019).
+pub async fn collect(cfg: &super::Config, home: &Path, login: &str) -> Result<UsageRecord, String> {
+    let answer = super::app_server::rate_limits(cfg, home).await;
+    record(answer, home, &cfg.host, login, Utc::now())
+}
+
+/// The record of the CLI's `answer`, which came at `now`, else of the newest rollout.
+fn record(
+    answer: Result<Value, String>,
     home: &Path,
     host: &str,
     login: &str,
@@ -81,7 +93,13 @@ pub fn collect(
     let bytes = super::auth::read(&home.join("auth.json"))
         .map_err(|e| format!("reading auth.json: {e}"))?;
     let id = codex_account(&String::from_utf8_lossy(&bytes))?;
-    let limits = codex_limits(&home.join("sessions"), &id)?;
+    let limits = match answer.and_then(|a| current_limits(&a, &id, now)) {
+        Ok(limits) => limits,
+        Err(why) => {
+            tracing::warn!(%why, "no current Codex limits; reading the last turn's");
+            codex_limits(&home.join("sessions"), &id).map_err(|e| format!("{why}; {e}"))?
+        }
+    };
     let observed_at = limits.observed_at;
     let collected_at = now.max(observed_at);
     Ok(UsageRecord {
@@ -98,6 +116,33 @@ pub fn collect(
         limit_reached: limits.limit_reached,
         unparsed: limits.parsed.unparsed,
     })
+}
+
+/// The result of `account/rateLimits/read`, in the words of a rollout's `rate_limits`.
+fn current_limits(v: &Value, id: &str, now: DateTime<Utc>) -> Result<CodexLimits, String> {
+    if v["accountId"].as_str().is_some_and(|a| a != id) {
+        return Err("the CLI gave another account's limits".into());
+    }
+    let rl = &v["rateLimits"];
+    if !rl.is_object() {
+        return Err("the CLI's answer has no limits".into());
+    }
+    let window = |w: &Value| match w {
+        Value::Null => Value::Null,
+        w => json!({
+            "used_percent": w["usedPercent"],
+            "window_minutes": w["windowDurationMins"],
+            "resets_at": w["resetsAt"],
+        }),
+    };
+    let rl = json!({
+        "limit_name": rl["limitName"],
+        "plan_type": rl["planType"],
+        "rate_limit_reached_type": rl["rateLimitReachedType"],
+        "primary": window(&rl["primary"]),
+        "secondary": window(&rl["secondary"]),
+    });
+    Ok(parse_limits(&rl, now))
 }
 
 /// The account's newest rate limits: the latest `observed_at` over the recently written
@@ -142,8 +187,8 @@ fn read_rollout(p: &Path, tail: u64) -> std::io::Result<Rollout> {
     let len = f.metadata()?.len();
     let meta = super::session::header(&mut f, ROLLOUT_HEAD_BYTES)?;
     let account_id = match meta.get("creator_account_id") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
         _ => return Err(std::io::Error::other("invalid rollout account")),
     };
     let mut want = tail.max(1);
@@ -262,7 +307,7 @@ pub fn codex_rollout(text: &str) -> Rollout {
     let mut out = Rollout::default();
     for line in text.lines() {
         if out.account_id.is_none() && line.contains("\"session_meta\"") {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+            if let Ok(v) = serde_json::from_str::<Value>(line)
                 && v["type"] == "session_meta"
             {
                 out.account_id = v["payload"]["creator_account_id"]
@@ -274,7 +319,7 @@ pub fn codex_rollout(text: &str) -> Rollout {
         if !line.contains("\"rate_limits\"") {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let rl = &v["payload"]["rate_limits"];
@@ -292,7 +337,7 @@ pub fn codex_rollout(text: &str) -> Rollout {
     out
 }
 
-fn parse_limits(rl: &serde_json::Value, observed_at: DateTime<Utc>) -> CodexLimits {
+fn parse_limits(rl: &Value, observed_at: DateTime<Utc>) -> CodexLimits {
     let mut parsed = Parsed::default();
     let scope = rl["limit_name"]
         .as_str()
@@ -351,6 +396,32 @@ mod tests {
             resets_at: resets.map(String::from),
         }
     }
+    fn unasked() -> Result<Value, String> {
+        Err("not asked".into())
+    }
+
+    #[test]
+    fn the_clis_answer_is_a_reading_at_its_own_time() {
+        let now = at("2026-12-22T08:00:00Z");
+        let answer = json!({"accountId": "acct-1", "rateLimits": {
+            "limitId": "codex", "limitName": null, "planType": "pro",
+            "rateLimitReachedType": "rate_limit_reached",
+            "primary": {"usedPercent": 3, "windowDurationMins": 300, "resetsAt": 1796300000},
+            "secondary": {"usedPercent": 12, "windowDurationMins": null},
+        }});
+        let l = current_limits(&answer, "acct-1", now).unwrap();
+        assert_eq!(l.observed_at, now);
+        assert_eq!(l.plan.as_deref(), Some("pro"));
+        assert_eq!(l.limit_reached.as_deref(), Some("rate_limit_reached"));
+        assert_eq!(
+            l.parsed.buckets,
+            vec![b("all", "5h", 3.0, Some("20261203T121320Z"))]
+        );
+        assert_eq!(l.parsed.unparsed.len(), 1);
+        assert!(current_limits(&answer, "acct-2", now).is_err());
+        assert!(current_limits(&json!({}), "acct-1", now).is_err());
+    }
+
     #[test]
     fn codex_captured() {
         let r = codex_rollout(ROLLOUT);
@@ -521,7 +592,15 @@ mod tests {
         for login in [&a, &b] {
             std::fs::create_dir_all(login.join("sessions/binding/sessions/2026/11/27")).unwrap();
         }
-        let get = |p: &Path| collect(p, "build-1", "example", at("2026-11-28T00:00:00Z"));
+        let get = |p: &Path| {
+            record(
+                unasked(),
+                p,
+                "build-1",
+                "example",
+                at("2026-11-28T00:00:00Z"),
+            )
+        };
         std::fs::write(a.join("auth.json"), AUTH).unwrap();
         std::fs::write(
             a.join("sessions/binding/sessions/2026/11/27/rollout-a.jsonl"),
@@ -559,15 +638,15 @@ mod tests {
             ROLLOUT.replace("acct-fixture-0001", "acct-other"),
         )
         .unwrap();
-        assert!(collect(p, "h", "a", at("2026-11-28T00:00:00Z")).is_err());
+        assert!(record(unasked(), p, "h", "a", at("2026-11-28T00:00:00Z")).is_err());
         std::fs::write(p.join("sessions/rollout-mine.jsonl"), ROLLOUT).unwrap();
         assert_eq!(
-            collect(p, "h", "a", at("2026-11-28T00:00:00Z"))
+            record(unasked(), p, "h", "a", at("2026-11-28T00:00:00Z"))
                 .unwrap()
                 .observed_at,
             "20261127T171650Z"
         );
         std::fs::remove_file(p.join("auth.json")).unwrap();
-        assert!(collect(p, "h", "a", at("2026-11-28T00:00:00Z")).is_err());
+        assert!(record(unasked(), p, "h", "a", at("2026-11-28T00:00:00Z")).is_err());
     }
 }

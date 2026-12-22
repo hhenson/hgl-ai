@@ -4,8 +4,10 @@
 //! the codex arm of v2's `crates/config/src/login.rs` (`variable`,
 //! `overriding_credentials`, `sign_in`; PR #2456).
 
+mod app_server;
 pub mod auth;
 pub mod capture;
+mod child;
 pub mod command;
 pub mod login;
 pub mod parser;
@@ -101,7 +103,8 @@ pub struct Settings {
     pub host: Option<String>,
     /// The longest line of the CLI's output kept, in bytes.
     pub max_line: Option<usize>,
-    /// How long the CLI version probe may take (`2m`).
+    /// How long the CLI version probe may take (`2m`), and the read of the current
+    /// limits, which has 30 s at most.
     pub usage_timeout: Option<String>,
 }
 
