@@ -616,8 +616,11 @@ async fn slice_two(p: &Player, ctx: &Ctx, archive: bool) {
 // The state unit folds the task's later events too, such as its labels and
 // Ready, so `through` is the place its timeline has been folded through.
 async fn turn_timeline(p: &Player, turns: &[&Message], through: u64) {
+    // State indexes an event ID once, at its first place.
+    let mut ids = std::collections::BTreeSet::new();
     let rows: Vec<_> = turns
         .iter()
+        .filter(|m| ids.insert(&m.env.id))
         .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}))
         .collect();
     let doc = json!({"repo":"demo","issue":12,"rows":rows,
@@ -660,10 +663,13 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
                 play(&ctx, &ready(30, HEAD, Some(40))).await;
                 assert!(asks(&p).is_empty(), "{case} {archive}");
                 let last = all.last().unwrap();
+                let indexed = prefix.iter().any(|m| m.env.id == last.env.id);
                 revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
-                    doc["rows"].as_array_mut().unwrap().push(
-                        json!({"place":last.place.seq,"id":last.env.id,"kind":last.env.kind}),
-                    );
+                    if !indexed {
+                        doc["rows"].as_array_mut().unwrap().push(
+                            json!({"place":last.place.seq,"id":last.env.id,"kind":last.env.kind}),
+                        );
+                    }
                 })
                 .await;
             } else {
@@ -824,133 +830,6 @@ async fn the_watcher_wakes_a_parked_row_once_its_timeline_catches_up() {
     assert!(answering.findings().is_empty());
 }
 
-// As a live key-value watch can: the first waits document is written
-// after the watch found no key and before it began, so it starts after
-// that write.
-struct LateWatch {
-    hub: Arc<dyn hgl_ai_kit::Hub>,
-    race: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
-}
-
-#[async_trait::async_trait]
-impl hgl_ai_kit::Hub for LateWatch {
-    fn identity(&self) -> &str {
-        self.hub.identity()
-    }
-    fn host(&self) -> Option<&str> {
-        self.hub.host()
-    }
-    fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
-        self.hub.clock()
-    }
-    async fn publish(
-        &self,
-        event: hgl_ai_kit::Draft,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.hub.publish(event).await
-    }
-    async fn send_note(
-        &self,
-        seat: &str,
-        note: hgl_ai_kit::Draft,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.hub.send_note(seat, note).await
-    }
-    async fn send_note_to(
-        &self,
-        seat: &hgl_ai_kit::Seat,
-        note: hgl_ai_kit::Draft,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.hub.send_note_to(seat, note).await
-    }
-    async fn request(
-        &self,
-        request: hgl_ai_kit::Draft,
-        until: hgl_ai_kit::Time,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
-        self.hub.request(request, until).await
-    }
-    async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
-        self.hub.requests(unit).await
-    }
-    async fn pass(
-        &self,
-        request: &Message,
-        host: &str,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
-        self.hub.pass(request, host).await
-    }
-    async fn answer(&self, request: &Message, body: Value) -> hgl_ai_kit::hub::Result<()> {
-        self.hub.answer(request, body).await
-    }
-    async fn consume(
-        &self,
-        durable: &str,
-        filters: &[String],
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
-        self.hub.consume(durable, filters).await
-    }
-    async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<Message>> {
-        self.hub.fetch(id).await
-    }
-    async fn read_at(&self, place: &hgl_ai_kit::Place) -> hgl_ai_kit::hub::Result<Option<Message>> {
-        self.hub.read_at(place).await
-    }
-    async fn settled(
-        &self,
-        identity: &str,
-        durable: &str,
-        place: &hgl_ai_kit::Place,
-    ) -> hgl_ai_kit::hub::Result<bool> {
-        self.hub.settled(identity, durable, place).await
-    }
-    async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
-        self.hub.doc_get(name).await
-    }
-    async fn doc_get_at(
-        &self,
-        name: &str,
-        revision: hgl_ai_kit::Revision,
-    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
-        self.hub.doc_get_at(name, revision).await
-    }
-    async fn doc_create(
-        &self,
-        name: &str,
-        value: Value,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-        self.hub.doc_create(name, value).await
-    }
-    async fn doc_update(
-        &self,
-        name: &str,
-        value: Value,
-        revision: hgl_ai_kit::Revision,
-    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-        self.hub.doc_update(name, value, revision).await
-    }
-    async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
-        let race = if name == "doc.coordinator.waits" {
-            self.race.lock().unwrap().take()
-        } else {
-            None
-        };
-        let Some(race) = race else {
-            return self.hub.doc_watch(name).await;
-        };
-        let before = self.hub.doc_get(name).await?;
-        race.await;
-        let mut docs = self.hub.doc_watch(name).await?;
-        if before.is_none() {
-            futures::StreamExt::next(&mut docs).await;
-        }
-        Ok(docs)
-    }
-    async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
-        self.hub.doc_keys(prefix).await
-    }
-}
-
 #[tokio::test]
 async fn the_watcher_keeps_a_first_wait_written_while_it_starts() {
     let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
@@ -971,9 +850,9 @@ async fn the_watcher_keeps_a_first_wait_written_while_it_starts() {
         play(&racing, &ready(30, HEAD, Some(40))).await;
         parked.send(()).unwrap();
     });
-    let late = LateWatch {
-        hub: ctx.hub.clone(),
+    let late = Altered {
         race: std::sync::Mutex::new(Some(race)),
+        ..Altered::new(&ctx)
     };
     let watcher = tokio::spawn(hgl_ai_coordinator::watch(Arc::new(late)));
     waited.await.unwrap();
@@ -1054,6 +933,56 @@ async fn an_unreadable_writer_row_inside_the_migration_bound_withholds_the_chain
                 );
                 assert!(asks(&p).is_empty(), "{name}");
             }
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_state_never_indexed_is_read_from_its_own_place() {
+    // Slice 2 kept the first completion and acknowledged a later event
+    // under its ID. State has no row for that event.
+    for (case, want) in [
+        ("exact", Ok(())),
+        ("changed", Err("conflicting turn evidence")),
+        ("other-task", Err("conflicting turn evidence")),
+        ("expired", Err("retained writer history unavailable")),
+        ("expired-later", Ok(())),
+    ] {
+        for archive in [false, true] {
+            let name = format!("{case} {archive}");
+            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+            let answering = p.answer_requests(&unit).await;
+            let mut turns = replayed_writer("done-exact");
+            let mut copy = turns.pop().unwrap();
+            match case {
+                "changed" | "expired" => copy.body["family"] = json!("claude"),
+                "other-task" => {
+                    copy.env.about.as_mut().unwrap().issue = Some(13);
+                    copy.body["task"]["issue"] = json!(13);
+                    copy.body["seat"]["issue"] = json!(13);
+                }
+                _ => (),
+            }
+            for m in &mut turns {
+                inject(&p, m);
+                play(&ctx, m).await;
+            }
+            inject(&p, &mut copy);
+            slice_two(&p, &ctx, archive).await;
+            turn_timeline(&p, &turns.iter().collect::<Vec<_>>(), 30).await;
+            let lost = expire(&ctx, [copy.place.seq]);
+            let first = if case == "expired" { &lost } else { &ctx };
+            play(first, &ready(30, HEAD, Some(40))).await;
+            caught_up(&p, 30).await;
+            wake(&p, first).await;
+            if case == "expired-later" {
+                // The comparison made while EVT held the copy still stands.
+                play(&lost, &changed(40)).await;
+            }
+            let choice = one(&lost).await.choice.map(|_| ());
+            assert_eq!(choice, want.map_err(String::from), "{name}");
+            assert_eq!(asks(&p).len(), usize::from(want.is_ok()), "{name}");
             assert!(answering.findings().is_empty());
         }
     }

@@ -42,10 +42,13 @@ struct Legacy {
     // Only a timeline folded through both bounds holds every candidate.
     #[serde(default)]
     park: Option<u64>,
-    // Every retained turn row through this place was read and compared
-    // while EVT still held it, so a later expiry cannot reopen it.
+    // Every EVT place from the task's first turn through this one was read
+    // and compared, so a later expiry cannot reopen it.
     #[serde(default)]
     verified: Option<u64>,
+    // The first of those places that EVT no longer holds.
+    #[serde(default)]
+    gap: Option<u64>,
 }
 
 /// One task-scoped decision, published once after the upgrade. A timeline
@@ -331,8 +334,14 @@ impl Writers {
         let mut found = BTreeSet::new();
         let mut considered = BTreeSet::new();
         let mut consider = |m: &Message| -> anyhow::Result<()> {
+            if !considered.insert(m.place.seq) {
+                return Ok(());
+            }
+            // One ID has one event, even where a copy names another task.
+            if self.originals.events.contains_key(&m.env.id) {
+                self.conflict |= !self.originals.record(m)?;
+            }
             if !authenticated(m)
-                || !considered.insert(m.place.seq)
                 || !matches!(crate::events::fact(m), Ok(crate::events::Fact::Turn(t)) if t == *task)
             {
                 return Ok(());
@@ -374,21 +383,54 @@ impl Writers {
         // no longer holds could be a contradicting copy. It withholds the
         // chain unless an earlier recovery already compared it.
         let mut unreadable = false;
-        for (id, place) in retained {
-            let at = hgl_ai_kit::Place::new(hgl_ai_kit::hub::EVENTS, place);
+        for (id, place) in &retained {
+            let at = hgl_ai_kit::Place::new(hub::EVENTS, *place);
             match hub.read_at(&at).await? {
-                Some(m) if m.env.id == id => consider(&m)?,
+                Some(m) if m.env.id == *id => consider(&m)?,
                 _ => {
                     unreadable |= legacy
-                        && bound.is_some_and(|b| place <= b)
-                        && self.legacy.verified.is_none_or(|v| place > v);
+                        && bound.is_some_and(|b| *place <= b)
+                        && self.legacy.verified.is_none_or(|v| *place > v);
                 }
             }
         }
-        self.unreadable = unreadable;
-        if legacy && !self.uncovered && !unreadable && !self.conflict {
-            self.legacy.verified = self.legacy.verified.max(bound);
+        // State indexes an event ID once. Slice 2 can have acknowledged a
+        // contradicting copy at a later place that no row names, so read
+        // every place from the first turn through the bound.
+        let mut clash = false;
+        if legacy && !self.uncovered && self.legacy.verified < bound {
+            let first = retained.first().map(|(_, place)| *place);
+            if let (Some(first), Some(bound)) = (first.filter(|f| Some(*f) <= bound), bound)
+                && !unreadable
+                && self.legacy.gap.is_none()
+            {
+                let mut turns = Vec::new();
+                self.legacy.gap = crate::evt::read_history(hub, first - 1, bound, |m| {
+                    let ours = matches!(crate::events::fact(&m), Ok(crate::events::Fact::Turn(t)) if t == *task);
+                    if ours || retained.iter().any(|(id, _)| *id == m.env.id) {
+                        turns.push(m);
+                    }
+                })
+                .await?;
+                for m in &turns {
+                    // This ID was first used outside the task's timeline.
+                    if !retained.iter().any(|(id, _)| *id == m.env.id)
+                        && let Some(first) = hub.fetch(&m.env.id).await?
+                    {
+                        clash |= fixed(&first) != fixed(m) || first.body != m.body;
+                    }
+                    consider(m)?;
+                }
+                if self.legacy.gap.is_none() {
+                    self.legacy.verified = Some(bound);
+                }
+            } else {
+                unreadable = true;
+            }
+            unreadable |= self.legacy.gap.is_some();
         }
+        self.unreadable = unreadable;
+        self.conflict |= clash;
         if starts.iter().all(|id| found.contains(id)) {
             self.first_worker = first;
         }

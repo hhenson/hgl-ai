@@ -522,7 +522,6 @@ impl Notes for PlayedController {
 fn played(lose_ack: bool) -> Dispatch {
     Dispatch {
         notes: Arc::new(PlayedController { lose_ack }),
-        consumed: Arc::new(InOrder),
         ..service()
     }
 }
@@ -1064,6 +1063,10 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
     );
     assert!(answering.findings().is_empty());
 }
+
+#[path = "routing/altered.rs"]
+mod altered;
+use altered::{Altered, expire};
 
 #[path = "routing/recovery.rs"]
 mod recovery;

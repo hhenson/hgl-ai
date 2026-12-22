@@ -191,33 +191,107 @@ async fn carried_families_belong_to_the_first_worker_binding_even_when_main_reac
     }
 }
 
+fn revoke(sender: &str, through: u64) -> Dispatch {
+    let mut d = service();
+    d.landing = serde_json::from_value(json!({
+        "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[],
+            "owner_bar":true,"signoff_paths":["design/"]}}},
+        "landing":{"overriders":[],"revoked":[{"identity":sender,"through_seq":through}]}
+    }))
+    .unwrap();
+    d
+}
+
+fn unproved(p: &Player) -> Vec<Message> {
+    let mut found = all(p, "evt.coordinator.decision");
+    found.retain(|m| m.body["rule"] == "proof-history");
+    found
+}
+
+// Ready at a real place, after every place the setup chose.
+async fn requested(day: u8) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, mut m) = setup_route(day, false, false).await;
+    upgrade(&p, 20);
+    inject(&p, &mut m);
+    (p, unit, ctx, m)
+}
+
 #[tokio::test]
 async fn a_new_id_cannot_move_sol_past_a_sequence_limited_revocation() {
     for reverse in [false, true] {
-        let (p, unit, ctx, m) = setup_route(19, false, false).await;
+        let (p, unit, ctx, m) = requested(19).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
-        let mut d = service();
-        d.landing = serde_json::from_value(json!({
-            "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[]}}},
-            "landing":{"overriders":[],"revoked":[{"identity":"bridge.host-b","through_seq":41}]}
-        }))
-        .unwrap();
-        let first = receipt(&asks(&p)[0], 41, SOL, "clean");
+        let mut first = receipt(&asks(&p)[0], 41, SOL, "clean");
+        inject(&p, &mut first);
         let mut copy = first.clone();
-        copy.place.seq = 60;
         copy.env.id = "new-id-for-revoked-sol".into();
-        let order = if reverse {
-            // 41 is still outstanding here when the identical answer comes
-            // under its new ID. Route sees no credit for it before 41.
-            d.consumed = Arc::new(Behind(41));
-            [&copy, &first]
-        } else {
-            [&first, &copy]
-        };
+        inject(&p, &mut copy);
+        let mut order = [&first, &copy];
+        if reverse {
+            // The original is stored but outstanding. The copy earns
+            // nothing even for a moment.
+            order.reverse();
+        }
         for e in order {
+            let d = revoke("bridge.host-b", first.place.seq);
             assert_eq!(d.handle(&ctx, e).await, Handled::Done);
             assert_eq!(asks(&p).len(), 1, "{reverse}");
+        }
+        assert!(unproved(&p).is_empty());
+        assert!(decisions(&p, "escalate").is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_post_cutoff_answer_needs_the_history_between_its_request_and_the_cutoff() {
+    // (case, credit). The coordinator is only ever given the last answer,
+    // as after a filter upgrade, a set-aside or a long stop.
+    for (case, credit) in [
+        ("fresh", true),
+        ("whole", true),
+        ("before-request", true),
+        ("copy", false),
+        ("copy-expired", false),
+        ("other-expired", false),
+    ] {
+        let (p, unit, ctx, m) = requested(19).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
+        let mut original = if case.starts_with("copy") {
+            answer.clone()
+        } else {
+            changed(0)
+        };
+        original.env.id = "stored-and-never-given".into();
+        inject(&p, &mut original);
+        inject(&p, &mut answer);
+        let cutoff = if case == "fresh" {
+            m.place.seq
+        } else {
+            original.place.seq
+        };
+        let lost: Vec<u64> = match case {
+            "fresh" | "before-request" => (1..=m.place.seq).collect(),
+            "copy-expired" | "other-expired" => vec![cutoff],
+            _ => Vec::new(),
+        };
+        let ctx = expire(&ctx, lost);
+        let d = || revoke("bridge.host-b", cutoff);
+        assert_eq!(d().handle(&ctx, &answer).await, Handled::Done);
+        assert_eq!(asks(&p).len(), 1 + usize::from(credit), "{case}");
+        // A restarted service on a later event changes nothing.
+        assert_eq!(d().handle(&ctx, &changed(70)).await, Handled::Done);
+        assert_eq!(asks(&p).len(), 1 + usize::from(credit), "{case}");
+        let told = unproved(&p);
+        assert_eq!(told.len(), usize::from(case.ends_with("expired")), "{case}");
+        if let [told] = &told[..] {
+            assert_eq!(told.body["state"], "not-acted");
+            assert_eq!(told.body["trigger"], answer.place.seq);
+            let why = format!("EVT place {cutoff} is unavailable");
+            assert!(told.body["reason"].as_str().unwrap().contains(&why));
         }
         assert!(decisions(&p, "escalate").is_empty());
         assert!(answering.findings().is_empty());
@@ -225,62 +299,47 @@ async fn a_new_id_cannot_move_sol_past_a_sequence_limited_revocation() {
 }
 
 #[tokio::test]
-async fn a_post_cutoff_answer_counts_once_the_floor_passes_its_cutoff() {
-    for case in ["recheck", "fresh", "upgraded"] {
-        let (p, unit, ctx, m) = setup_route(19, false, false).await;
+async fn a_raised_cutoff_needs_the_history_up_to_it() {
+    let (p, unit, ctx, m) = requested(19).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let mut original = receipt(&asks(&p)[0], 41, SOL, "clean");
+    let mut copy = original.clone();
+    copy.env.id = "copy-of-an-answer-never-given".into();
+    inject(&p, &mut original);
+    inject(&p, &mut copy);
+    let d = revoke("bridge.host-b", original.place.seq - 1);
+    assert_eq!(d.handle(&ctx, &copy).await, Handled::Done);
+    assert_eq!(asks(&p).len(), 2);
+    let d = revoke("bridge.host-b", original.place.seq);
+    assert_eq!(d.handle(&ctx, &changed(70)).await, Handled::Done);
+    let reviews = decisions(&p, "review");
+    assert_eq!(reviews.last().unwrap().body["binding"]["model"], SOL);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_post_cutoff_finding_with_a_bad_stamp_still_ends_earlier_credit() {
+    for expired in [false, true] {
+        let (p, unit, ctx, m) = requested(14).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
-        // A request after its sender's cutoff cannot have an earlier copy,
-        // even with nothing acknowledged.
-        let (cutoff, acked) = if case == "fresh" {
-            (m.place.seq, 0)
-        } else {
-            (41, 40)
-        };
-        let floor = Arc::new(std::sync::atomic::AtomicU64::new(acked));
-        let service = || {
-            let mut d = service();
-            d.landing = serde_json::from_value(json!({
-                "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[]}}},
-                "landing":{"overriders":[],
-                    "revoked":[{"identity":"bridge.host-b","through_seq":cutoff}]}
-            }))
-            .unwrap();
-            d.consumed = Arc::new(Acked(floor.clone()));
-            d
-        };
-        if case == "upgraded" {
-            // This durable started delivering proofs after the request.
-            revise(&p, "coordinator", "doc.coordinator.coverage", |c| {
-                c["since"] = json!(m.place.seq + 1)
-            })
-            .await;
-        }
-        // Routing runs before this answer's own ack moves the floor.
-        let answer = receipt(&asks(&p)[0], 60, SOL, "clean");
-        assert_eq!(service().handle(&ctx, &answer).await, Handled::Done);
-        let rechecks = all(&p, "evt.coordinator.decision")
-            .into_iter()
-            .filter(|d| d.env.id.starts_with("recheck-60-"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            asks(&p).len(),
-            if case == "fresh" { 2 } else { 1 },
-            "{case}"
-        );
-        assert_eq!(rechecks.len(), usize::from(case != "fresh"), "{case}");
-        if case != "fresh" {
-            // The ack moves the floor past the cutoff with no later event.
-            // A restarted service consumes the recheck after it.
-            floor.store(60, std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(service().handle(&ctx, &rechecks[0]).await, Handled::Done);
-            assert_eq!(
-                asks(&p).len(),
-                if case == "recheck" { 2 } else { 1 },
-                "{case}"
-            );
-        }
-        assert!(decisions(&p, "escalate").is_empty());
+        bound_astra(&p).await;
+        play(&ctx, &effort(40, "high")).await;
+        // Its request followed the cutoff, so this answer counts.
+        let d = || revoke("bridge.host-b", m.place.seq);
+        let ctx = expire(&ctx, expired.then_some(1));
+        let mut clean = receipt(&asks(&p)[0], 41, SOL, "clean");
+        inject(&p, &mut clean);
+        assert_eq!(d().handle(&ctx, &clean).await, Handled::Done);
+        assert_eq!(asks(&p).len(), 2, "{expired}");
+        let mut finding = receipt(&asks(&p)[1], 53, ASTRA, "findings");
+        finding.body["reviewer"]["role"] = json!("review");
+        inject(&p, &mut finding);
+        assert_eq!(d().handle(&ctx, &finding).await, Handled::Done);
+        assert_eq!(asks(&p).len(), 3, "{expired}");
+        assert_eq!(decisions(&p, "review")[2].body["binding"]["model"], SOL);
+        assert_eq!(unproved(&p).len(), usize::from(expired));
         assert!(answering.findings().is_empty());
     }
 }
@@ -556,65 +615,54 @@ async fn a_same_id_answer_contradiction_keeps_an_accepted_signoff() {
 }
 
 #[tokio::test]
-async fn a_new_id_copy_cannot_restore_a_revoked_signoff() {
-    for (case, signed) in [
-        ("copy", false),
-        ("copy-first", false),
-        ("excluded", false),
-        // A signoff names no request, so nothing bounds where an earlier
-        // copy could be. Even a separate review after a finite cutoff,
-        // with every event consumed, earns no credit and Ready asks.
-        ("independent", false),
+async fn a_post_cutoff_signoff_counts_only_when_history_shows_it_is_new() {
+    // (case, handles the original first, requests for a signoff)
+    for (case, given, asked) in [
+        ("copy", true, 1),
+        ("copy-first", false, 1),
+        ("excluded", false, 1),
+        ("copy-expired", false, 1),
+        ("independent", true, 0),
+        ("independent-first", false, 0),
+        ("independent-expired", false, 1),
     ] {
         let (p, unit, ctx, m) = setup_route(19, true, true).await;
         let answering = p.answer_requests(&unit).await;
-        let mut d = service();
         let mut original = arch(8, HEAD);
         inject(&p, &mut original);
         // Published again under a fresh ID and time, after the cutoff.
-        let mut copy = original.clone();
-        copy.env.id = "copy-of-revoked-signoff".into();
-        copy.env.time += chrono::TimeDelta::seconds(5);
-        if case == "independent" {
-            copy.body["evidence"] = json!("A separate review after the cutoff");
+        let mut later = original.clone();
+        later.env.id = "later-signoff".into();
+        later.env.time += chrono::TimeDelta::seconds(5);
+        if case.starts_with("independent") {
+            later.body["evidence"] = json!("A separate review after the cutoff");
         }
-        inject(&p, &mut copy);
-        d.landing = serde_json::from_value(json!({
-            "github":{"gate":{"demo":{"review_receipt":false,"tiers":{"3":{"review_receipt":true}},
-                "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"]}}},
-            "landing":{"overriders":[],"revoked":[
-                {"identity":original.env.sender,"through_seq":original.place.seq}]}
-        }))
-        .unwrap();
-        if case == "copy" || case == "independent" {
-            for e in [&original, &copy] {
-                assert_eq!(d.handle(&ctx, e).await, Handled::Done, "{case}");
-            }
-            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-        } else {
-            // The original is retained but this consumer has not settled
-            // it. A state timeline that omits it, as after a set-aside,
-            // proves nothing: the copy earns no credit and Ready asks.
-            d.consumed = Arc::new(Behind(original.place.seq));
-            if case == "excluded" {
-                let rows = [json!({"place":copy.place.seq,"id":copy.env.id,"kind":copy.env.kind})];
-                let doc = json!({"repo":"demo","issue":12,"rows":rows,
-                    "folded":{"id":copy.env.id,"place":copy.place.seq}});
-                p.connect("state")
-                    .doc_create("doc.state.timeline.demo.12", doc)
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(d.handle(&ctx, &copy).await, Handled::Done);
-            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-            assert_eq!(all(&p, "note.signoff").len(), 1, "{case}");
-            assert_eq!(d.handle(&ctx, &original).await, Handled::Done);
+        inject(&p, &mut later);
+        if case == "excluded" {
+            // A state timeline can omit the original after a set-aside.
+            let rows = [json!({"place":later.place.seq,"id":later.env.id,"kind":later.env.kind})];
+            let doc = json!({"repo":"demo","issue":12,"rows":rows,
+                "folded":{"id":later.env.id,"place":later.place.seq}});
+            p.connect("state")
+                .doc_create("doc.state.timeline.demo.12", doc)
+                .await
+                .unwrap();
         }
-        assert_eq!(
-            all(&p, "note.signoff").len(),
-            usize::from(!signed),
-            "{case}"
-        );
+        let expired = case.ends_with("expired");
+        let ctx = expire(&ctx, expired.then_some(original.place.seq));
+        let d = || revoke("bridge.host-a", original.place.seq);
+        if given {
+            assert_eq!(d().handle(&ctx, &original).await, Handled::Done, "{case}");
+        }
+        assert_eq!(d().handle(&ctx, &later).await, Handled::Done, "{case}");
+        assert_eq!(d().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(all(&p, "note.signoff").len(), asked, "{case}");
+        assert_eq!(unproved(&p).len(), usize::from(expired), "{case}");
+        if !given && !expired {
+            // The original arriving late agrees with what was read.
+            assert_eq!(d().handle(&ctx, &original).await, Handled::Done);
+            assert_eq!(all(&p, "note.signoff").len(), asked, "{case}");
+        }
         assert!(answering.findings().is_empty());
     }
 }

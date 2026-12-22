@@ -77,22 +77,38 @@ pub(crate) fn id(task: &Task, through: u64) -> String {
 
 async fn publish(hub: &dyn Hub, task: &Task, through: u64) -> Result<()> {
     let reason = format!("task timeline folded through {through}");
-    once(hub, task, id(task, through), through, reason).await
+    once(hub, task, id(task, through), through, RULE, "again", reason).await
 }
 
-/// Route the task again after the proof at `place` is acknowledged. The
-/// durable delivers one event at a time, so this comes after that ack.
-pub(crate) async fn recheck(hub: &dyn Hub, task: &Task, place: u64) -> Result<()> {
-    let id = format!("recheck-{place}-{}", crate::review::scope(task));
-    let reason = format!("proof at {place} acknowledged");
-    once(hub, task, id, place, reason).await
+/// Report a proof that earns no credit because its history is incomplete.
+pub(crate) async fn unproved(
+    hub: &dyn Hub,
+    task: &Task,
+    place: u64,
+    cutoff: u64,
+    gap: u64,
+) -> Result<()> {
+    let id = format!("unproved-{place}-{}", crate::review::scope(task));
+    let reason = format!(
+        "proof at EVT {place} earns no credit: EVT place {gap} is unavailable, so an \
+         earlier copy at or below revocation cutoff {cutoff} cannot be ruled out"
+    );
+    once(hub, task, id, place, "proof-history", "park", reason).await
 }
 
-async fn once(hub: &dyn Hub, task: &Task, id: String, trigger: u64, reason: String) -> Result<()> {
+async fn once(
+    hub: &dyn Hub,
+    task: &Task,
+    id: String,
+    trigger: u64,
+    rule: &str,
+    action: &str,
+    reason: String,
+) -> Result<()> {
     if hub.fetch(&id).await?.is_some() {
         return Ok(());
     }
-    let body = json!({"trigger":trigger,"rule":RULE,"action":"again","state":"not-acted",
+    let body = json!({"trigger":trigger,"rule":rule,"action":action,"state":"not-acted",
         "to":null,"candidates":[],"reason":reason});
     let event = Draft::new("evt.coordinator.decision", body)
         .v(2)

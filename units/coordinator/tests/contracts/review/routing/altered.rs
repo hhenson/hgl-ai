@@ -1,0 +1,159 @@
+//! The hub in memory with a real hub's faults.
+use super::*;
+use std::sync::Mutex;
+
+pub(super) struct Altered {
+    pub hub: Arc<dyn hgl_ai_kit::Hub>,
+    // The first write of the waits document lands while its watch opens,
+    // after the watch found no key and before it began.
+    pub race: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    // EVT places the stream no longer holds.
+    pub expired: std::collections::BTreeSet<u64>,
+}
+
+impl Altered {
+    pub fn new(ctx: &Ctx) -> Self {
+        Self {
+            hub: ctx.hub.clone(),
+            race: Mutex::new(None),
+            expired: Default::default(),
+        }
+    }
+
+    fn holds(&self, place: &hgl_ai_kit::Place) -> bool {
+        place.stream != hgl_ai_kit::hub::EVENTS || !self.expired.contains(&place.seq)
+    }
+}
+
+/// The same unit once EVT has lost these places.
+pub(super) fn expire(ctx: &Ctx, places: impl IntoIterator<Item = u64>) -> Ctx {
+    let mut ctx = ctx.clone();
+    ctx.hub = Arc::new(Altered {
+        expired: places.into_iter().collect(),
+        ..Altered::new(&ctx)
+    });
+    ctx
+}
+
+#[async_trait::async_trait]
+impl hgl_ai_kit::Hub for Altered {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
+        self.hub.clock()
+    }
+    async fn publish(
+        &self,
+        event: hgl_ai_kit::Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.hub.publish(event).await
+    }
+    async fn send_note(
+        &self,
+        seat: &str,
+        note: hgl_ai_kit::Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(
+        &self,
+        seat: &hgl_ai_kit::Seat,
+        note: hgl_ai_kit::Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+    async fn request(
+        &self,
+        request: hgl_ai_kit::Draft,
+        until: hgl_ai_kit::Time,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+        self.hub.requests(unit).await
+    }
+    async fn pass(
+        &self,
+        request: &Message,
+        host: &str,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> hgl_ai_kit::hub::Result<()> {
+        self.hub.answer(request, body).await
+    }
+    async fn consume(
+        &self,
+        durable: &str,
+        filters: &[String],
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+        self.hub.consume(durable, filters).await
+    }
+    async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<Message>> {
+        let found = self.hub.fetch(id).await?;
+        Ok(found.filter(|m| self.holds(&m.place)))
+    }
+    async fn read_at(&self, place: &hgl_ai_kit::Place) -> hgl_ai_kit::hub::Result<Option<Message>> {
+        if !self.holds(place) {
+            return Ok(None);
+        }
+        self.hub.read_at(place).await
+    }
+    async fn settled(
+        &self,
+        identity: &str,
+        durable: &str,
+        place: &hgl_ai_kit::Place,
+    ) -> hgl_ai_kit::hub::Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+    async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        self.hub.doc_get(name).await
+    }
+    async fn doc_get_at(
+        &self,
+        name: &str,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+    async fn doc_create(
+        &self,
+        name: &str,
+        value: Value,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        self.hub.doc_create(name, value).await
+    }
+    async fn doc_update(
+        &self,
+        name: &str,
+        value: Value,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        self.hub.doc_update(name, value, revision).await
+    }
+    async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        let race = if name == "doc.coordinator.waits" {
+            self.race.lock().unwrap().take()
+        } else {
+            None
+        };
+        let Some(race) = race else {
+            return self.hub.doc_watch(name).await;
+        };
+        let before = self.hub.doc_get(name).await?;
+        race.await;
+        let mut docs = self.hub.doc_watch(name).await?;
+        if before.is_none() {
+            futures::StreamExt::next(&mut docs).await;
+        }
+        Ok(docs)
+    }
+    async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
+        self.hub.doc_keys(prefix).await
+    }
+}

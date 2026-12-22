@@ -327,29 +327,44 @@ impl Dispatch {
         Ok(Some(repo.clone()))
     }
 
-    /// A proof after its sender's revocation cutoff counts once no earlier
-    /// copy of its original can still come: its request followed the
-    /// cutoff, or every event from the request through the cutoff has been
-    /// consumed here. A signoff has no such bound and earns no credit. An
-    /// answer still waiting gets one recheck, consumed after its own ack.
-    async fn settle(&self, hub: &dyn Hub, task: &Task, j: &mut Journal) -> Result<bool> {
+    /// A proof after its sender's revocation cutoff counts once EVT shows
+    /// no earlier copy of its original at or below the cutoff. All of those
+    /// places precede the proof, so they can be read now, whether or not
+    /// this unit was given them. A place that EVT no longer holds leaves
+    /// the proof without credit, and one decision says so.
+    async fn prove(&self, hub: &dyn Hub, task: &Task, j: &mut Journal) -> Result<bool> {
         let mut changed = false;
-        for u in j.row.proofs.unsettled(&self.landing) {
-            let Some(from) = u.from else { continue };
-            if from >= u.cutoff || self.consumed.through(hub, from, u.cutoff).await? {
-                j.row.proofs.settle(&u.id);
-                changed = true;
-            } else {
-                crate::wake::recheck(hub, task, u.seq).await?;
-            }
+        loop {
+            let unproved = j.row.proofs.unproved(&self.landing);
+            let Some(next) = unproved.iter().find(|u| u.gap.is_none()) else {
+                for u in unproved {
+                    if let Some(gap) = u.gap
+                        && j.row.proofs.report(&u.id)
+                    {
+                        crate::wake::unproved(hub, task, u.seq, u.cutoff, gap).await?;
+                        changed = true;
+                    }
+                }
+                return Ok(changed);
+            };
+            let mut found = Vec::new();
+            let gap = crate::evt::read_history(hub, next.read, next.cutoff, |m| {
+                if let Ok(Fact::Receipt(t, seen)) = fact(&m)
+                    && t == *task
+                {
+                    found.push((m.env.id, *seen));
+                }
+            })
+            .await?;
+            j.row.proofs.folded(next.from, next.cutoff, gap, found);
+            changed = true;
         }
-        Ok(changed)
     }
 
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let (mut j, rev) = Journal::load(hub, task, None).await?;
         let mut rev = rev.context("missing task pool")?;
-        if self.settle(hub, task, &mut j).await? {
+        if self.prove(hub, task, &mut j).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
         // Persist what the row waits for before this delivery is done.

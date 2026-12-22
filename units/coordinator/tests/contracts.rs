@@ -103,38 +103,9 @@ impl Notes for CutDelivery {
     }
 }
 
-// Messages handed over one at a time: every earlier event is settled.
-struct InOrder;
-#[async_trait::async_trait]
-impl hgl_ai_coordinator::Consumed for InOrder {
-    async fn through(&self, _hub: &dyn Hub, _from: u64, _place: u64) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-}
-
-// An event at or after this place is still outstanding.
-struct Behind(u64);
-#[async_trait::async_trait]
-impl hgl_ai_coordinator::Consumed for Behind {
-    async fn through(&self, _hub: &dyn Hub, _from: u64, place: u64) -> anyhow::Result<bool> {
-        Ok(place < self.0)
-    }
-}
-
-// The production coverage rule over a simulated acknowledgement floor.
-struct Acked(Arc<std::sync::atomic::AtomicU64>);
-#[async_trait::async_trait]
-impl hgl_ai_coordinator::Consumed for Acked {
-    async fn through(&self, hub: &dyn Hub, from: u64, place: u64) -> anyhow::Result<bool> {
-        let floor = self.0.load(std::sync::atomic::Ordering::SeqCst);
-        Ok(hgl_ai_coordinator::covers(hub, from).await? && place <= floor)
-    }
-}
-
 fn dispatch() -> Dispatch {
     Dispatch {
         notes: Arc::new(Inbox),
-        consumed: Arc::new(InOrder),
         landing: serde_json::from_value(example(
             "lander/file.lander.landing.v1.examples/ok/tiers-and-bar.json",
         ))

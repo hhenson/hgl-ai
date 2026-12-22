@@ -118,17 +118,16 @@ A slice 2 row publishes one task-scoped `park` decision after the upgrade.
 Its place follows all history slice 2 saw, so the row parks until the task
 timeline is folded through it. `doc.coordinator.waits` lists parked rows.
 A watcher follows those timelines and publishes a wake decision, which the
-coordinator consumes in EVT order to route the row again. Recovery reads
-each retained row at its own EVT place. A row inside the migration bound
-that EVT no longer holds withholds the chain unless an earlier recovery
-compared it. A checkout answer after its sender's revocation cutoff counts
-once no earlier copy of it can still arrive. Either its request followed the
-cutoff, or this durable has covered everything from the request through the
-cutoff. Coverage starts at the first delivery under the current filters
-(`doc.coordinator.coverage`). An upgraded durable never received older events
-on newly added subjects. An answer still waiting publishes one recheck,
-delivered after its own ack. A signoff names no request, so after a finite
-cutoff it earns no credit. The state timeline cannot prove that absence.
+coordinator consumes in EVT order to route the row again. State indexes
+an event ID once, so recovery then reads every EVT place from the task's
+first turn through the migration decision. A contradicting copy blocks the
+chain. A missing place withholds it unless an earlier read got past it.
+A proof after its sender's revocation cutoff counts once EVT shows no
+earlier copy at or below the cutoff. Read every place in that range: from
+the request's trigger for a checkout answer, from place 1 for a signoff or
+an unverified finding. The acknowledgement floor and the state timeline
+cannot show this. If a place is gone, the proof earns no credit and one
+`proof-history` decision names it. A finding still ends earlier credit.
 Keep a digest of each fixed turn envelope and full body. Starts for the
 same turn must agree on the whole body. One completion ID can settle
 each owed end. A takeover bridge can republish a decided end unchanged.

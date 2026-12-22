@@ -25,24 +25,37 @@ pub(crate) struct Proofs {
     // and other heads to be judged on their own evidence.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     review_conflicts: BTreeSet<(u64, String)>,
-    // Proofs after their sender's revocation cutoff, once this unit had
-    // consumed every event through the cutoff.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    settled: BTreeSet<String>,
     // The EVT place that triggered each request NOTE. Its answer names the
     // NOTE, so no copy of that answer can precede this place.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     request_at: BTreeMap<u64, u64>,
+    // EVT history read for this task, by the place each read starts after.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    history: BTreeMap<u64, Read>,
+    // Unproved proofs already reported.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reported: BTreeSet<String>,
 }
 
-/// A proof after its sender's cutoff that has no credit yet.
-pub(crate) struct Unsettled {
+/// Every place through this one was read, and this task's proofs folded.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Read {
+    through: u64,
+    // The next place holds no readable event, and never will.
+    #[serde(default)]
+    gap: Option<u64>,
+}
+
+/// The history that a proof after its sender's cutoff still needs. An
+/// earlier copy of its original would be in `(from, cutoff]`: after the
+/// trigger of the request it answers, or anywhere for a proof without one.
+pub(crate) struct Unproved {
     pub id: String,
     pub seq: u64,
-    // No copy of its original can precede this place. A signoff names no
-    // request, so nothing bounds where an earlier copy could be.
-    pub from: Option<u64>,
+    pub from: u64,
+    pub read: u64,
     pub cutoff: u64,
+    pub gap: Option<u64>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -317,30 +330,51 @@ impl Proofs {
             .any(|s| s.seq <= cutoff && s.same_original(seen))
     }
 
-    fn unsettled_cutoff(&self, id: &str, s: &Seen, settings: &LandingSettings) -> Option<u64> {
-        s.revoked_before(settings)
-            .filter(|cutoff| !self.settled.contains(id) && !self.has_earlier(s, *cutoff))
+    fn needs(&self, id: &str, s: &Seen, settings: &LandingSettings) -> Option<Unproved> {
+        let cutoff = s.revoked_before(settings)?;
+        let from = s
+            .request
+            .and_then(|q| self.request_at.get(&q).copied())
+            .unwrap_or(0);
+        let done = self.history.get(&from);
+        let read = done.map_or(from, |r| r.through);
+        (read < cutoff && !self.has_earlier(s, cutoff)).then(|| Unproved {
+            id: id.to_owned(),
+            seq: s.seq,
+            from,
+            read,
+            cutoff,
+            gap: done.and_then(|r| r.gap),
+        })
     }
 
-    /// Proofs that cannot count until every event through their sender's
-    /// cutoff is known.
-    pub fn unsettled(&self, settings: &LandingSettings) -> Vec<Unsettled> {
+    /// Proofs that earn no credit until their history has been read.
+    pub fn unproved(&self, settings: &LandingSettings) -> Vec<Unproved> {
         self.seen
             .iter()
-            .filter_map(|(id, s)| {
-                self.unsettled_cutoff(id, s, settings)
-                    .map(|cutoff| Unsettled {
-                        id: id.clone(),
-                        seq: s.seq,
-                        from: s.request.and_then(|q| self.request_at.get(&q).copied()),
-                        cutoff,
-                    })
-            })
+            .filter_map(|(id, s)| self.needs(id, s, settings))
             .collect()
     }
 
-    pub fn settle(&mut self, id: &str) {
-        self.settled.insert(id.to_owned());
+    /// Fold the proofs found by reading on from `from` through `through`,
+    /// or up to the first place that could not be read.
+    pub fn folded(
+        &mut self,
+        from: u64,
+        through: u64,
+        gap: Option<u64>,
+        found: Vec<(String, Seen)>,
+    ) {
+        for (id, seen) in found {
+            self.record(&id, seen);
+        }
+        let through = gap.map_or(through, |at| at - 1);
+        self.history.insert(from, Read { through, gap });
+    }
+
+    /// Whether this proof has not been reported before.
+    pub fn report(&mut self, id: &str) -> bool {
+        self.reported.insert(id.to_owned())
     }
 
     pub fn mark_conflict(&mut self, signoff: bool, targets: &[(u64, String)]) {
@@ -520,8 +554,10 @@ impl Proofs {
             if s.request.is_none() && !s.original.is_empty() && !unrequested.insert(&s.original) {
                 continue;
             }
-            // A revoked original can still be delivered late.
-            if self.unsettled_cutoff(id, s, settings).is_some() {
+            // Without its history this could be a copy of a revoked original.
+            // It earns no credit, but a finding still ends earlier credit.
+            let unproved = self.needs(id, s, settings).is_some();
+            if unproved && s.verdict != "findings" {
                 continue;
             }
             let answer = s.request.map(|q| (&s.sender, &s.head, q));
@@ -548,7 +584,7 @@ impl Proofs {
             if s.verdict == "findings" && here {
                 last_finding = Some(s.seq);
             }
-            let Some(reviewer) = &s.reviewer else {
+            let Some(reviewer) = s.reviewer.as_ref().filter(|_| !unproved) else {
                 continue;
             };
             let key = reviewer.key()?;

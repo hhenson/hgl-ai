@@ -56,61 +56,8 @@ impl Notes for Inbox {
     }
 }
 
-/// Whether this unit's EVT consumer has seen every event in `(from, place]`.
-/// A proof can then rely on the absence of an earlier original there: one
-/// in that range was either folded or refused here. The state timeline
-/// cannot show this, since state can exclude an event that the coordinator
-/// still folds.
-#[async_trait]
-pub trait Consumed: Send + Sync {
-    async fn through(&self, hub: &dyn Hub, from: u64, place: u64) -> Result<bool>;
-}
-
-const COVERAGE: &str = "doc.coordinator.coverage";
-
-/// Record the first place this durable delivered with its current filters.
-/// An upgraded durable resumes after the place it last delivered, so an
-/// event below that place on a newly added subject never came here.
-pub async fn begin_coverage(hub: &dyn Hub, place: u64) -> Result<()> {
-    if hub.doc_get(COVERAGE).await?.is_some() {
-        return Ok(());
-    }
-    match hub
-        .doc_create(COVERAGE, serde_json::json!({"since":place}))
-        .await
-    {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Every event after `from` came to this durable with its current
-/// filters. An event that expired from EVT before this place was never
-/// covered.
-pub async fn covers(hub: &dyn Hub, from: u64) -> Result<bool> {
-    let Some(doc) = hub.doc_get(COVERAGE).await? else {
-        return Ok(false);
-    };
-    let since = doc.value["since"].as_u64().context("bad coverage place")?;
-    Ok(from >= since)
-}
-
-/// The live consumer's acknowledgement floor, from its coverage start.
-pub struct Floor;
-#[async_trait]
-impl Consumed for Floor {
-    async fn through(&self, hub: &dyn Hub, from: u64, place: u64) -> Result<bool> {
-        if !covers(hub, from).await? {
-            return Ok(false);
-        }
-        let place = hgl_ai_kit::Place::new(hgl_ai_kit::hub::EVENTS, place);
-        Ok(hub.settled(hub.identity(), "coordinator", &place).await?)
-    }
-}
-
 pub struct Dispatch {
     pub notes: std::sync::Arc<dyn Notes>,
-    pub consumed: std::sync::Arc<dyn Consumed>,
     pub landing: crate::LandingSettings,
     pub bind_seconds: u32,
 }
@@ -1070,9 +1017,6 @@ impl Unit for Dispatch {
         vec![check]
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
-        if let Err(e) = begin_coverage(ctx.hub.as_ref(), m.place.seq).await {
-            return Handled::Stuck(e.to_string());
-        }
         // A duplicate can arrive while the original delivery is set aside.
         // Resolve its first EVT place before ordering, dedup or publication.
         let original = match ctx.hub.fetch(&m.env.id).await {
