@@ -30,10 +30,12 @@ fn ready_note(ingress: &Ingress) -> Message {
 }
 
 fn pull(number: u64, branch: &str) -> Value {
-    json!({"number":number,"state":"open","merged":false,"user":{"id":7},"updated_at":DATE,
+    json!({"number":number,"state":"open","merged":false,"draft":false,"user":{"id":7},"updated_at":DATE,
         "base":{"repo":{"full_name":REPO},"ref":"main","sha":BASE},
         "head":{"repo":{"full_name":REPO},"ref":branch,"sha":HEAD},"labels":[]})
 }
+
+type Change = (&'static str, usize, fn(&mut Forge));
 
 struct Forge {
     pulls: Vec<Value>,
@@ -45,6 +47,12 @@ struct Forge {
     ref_updates: Vec<&'static str>,
     activity_actor: u64,
     activity_unavailable: bool,
+    /// The branch has no activity from before the PR.
+    late_branch: bool,
+    /// Rows of another branch between the opening and the first update.
+    unrelated: usize,
+    /// Later pages of the feed fail.
+    feed_pages: usize,
     pull_unavailable: bool,
     posts: usize,
     rejected: Option<crate::Result<Reply>>,
@@ -57,6 +65,8 @@ struct Forge {
     fail_after_post: bool,
     oversize: bool,
     criss_cross: bool,
+    /// Comparison reads get a proxy's page or lose their count, with HTTP 200.
+    corrupt: bool,
     capped: bool,
     unavailable: bool,
     main: &'static str,
@@ -67,6 +77,11 @@ struct Forge {
     path: &'static str,
     issue: Value,
     actor: u64,
+    comments: Value,
+    /// The status of each context at the head.
+    statuses: Vec<&'static str>,
+    /// Before the n-th read from now of a path that starts so, this happens.
+    change: Option<Change>,
 }
 
 impl Default for Forge {
@@ -81,6 +96,9 @@ impl Default for Forge {
             ref_updates: vec![],
             activity_actor: 8,
             activity_unavailable: false,
+            late_branch: false,
+            unrelated: 0,
+            feed_pages: usize::MAX,
             pull_unavailable: false,
             posts: 0,
             rejected: None,
@@ -93,6 +111,7 @@ impl Default for Forge {
             fail_after_post: false,
             oversize: false,
             criss_cross: false,
+            corrupt: false,
             capped: false,
             unavailable: false,
             main: BASE,
@@ -103,6 +122,9 @@ impl Default for Forge {
             path: "units/demo/src/lib.rs",
             issue: json!({"number":12,"state":"open","labels":[{"name":"unit:demo"}]}),
             actor: 7,
+            comments: json!([]),
+            statuses: vec![],
+            change: None,
         }
     }
 }
@@ -131,16 +153,29 @@ fn activities(f: &Forge) -> Vec<Value> {
         json!({"id":12, "op_type":"create_pull_request", "act_user_id":7,
             "content":json!(["40","Task #12"]).to_string()}),
     ];
+    if f.late_branch {
+        feed.swap(0, 1);
+        feed[0]["id"] = json!(10);
+        let mut made = action(11, BASE, BASE);
+        made["content"] = json!("");
+        feed.insert(1, made);
+        feed[2]["id"] = json!(12);
+    }
+    for _ in 0..f.unrelated {
+        let mut other = action(13 + feed.len(), BASE, NEXT);
+        other["ref_name"] = json!("refs/heads/other");
+        feed.push(other);
+    }
     let mut prior = f.opening;
     for i in 0..=f.ref_updates.len() {
         for &(at, op, comment) in &f.status_actions {
             if at == i {
-                feed.push(json!({"id":11 + feed.len(), "op_type":op, "act_user_id":7,
+                feed.push(json!({"id":13 + feed.len(), "op_type":op, "act_user_id":7,
                     "content":"[\"40\",\"\"]", "comment_id":comment}));
             }
         }
         if let Some(head) = f.ref_updates.get(i) {
-            feed.push(action(11 + feed.len(), prior, head));
+            feed.push(action(13 + feed.len(), prior, head));
             prior = head;
         }
     }
@@ -162,7 +197,6 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(200, json!({"id":f.actor}).to_string()));
         }
         let path = path.strip_prefix(&format!("/repos/Owner/{name}/")).unwrap();
-        let head = f.head;
         if req.method == Method::Post {
             assert_eq!(path, "pulls");
             let input = req.body.unwrap();
@@ -199,7 +233,36 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(201, made.to_string()));
         }
         assert_eq!(req.method, Method::Get);
+        if let Some((_, left, change)) = f.change.as_mut().filter(|c| path.starts_with(c.0)) {
+            *left -= 1;
+            if *left == 0 {
+                let change = *change;
+                f.change = None;
+                change(&mut f);
+            }
+        }
+        let head = f.head;
         let value = match path {
+            "issues/40/comments?limit=50" | "issues/41/comments?limit=50" => f.comments.clone(),
+            "pulls/41/reviews?page=0" => json!([]),
+            "pulls/41" => f.pulls.iter().find(|p| p["number"] == 41).unwrap().clone(),
+            _ if path.starts_with("commits/") => {
+                let sha = &path["commits/".len()..][..40];
+                if path != format!("commits/{sha}/status?limit=50&page=1") {
+                    return Ok(Reply::new(200, "{}")
+                        .with_header("x-total-count", f.statuses.len().to_string()));
+                }
+                let rows = f.statuses.iter().enumerate();
+                // The count has this one, and the page has not.
+                let rows = rows.filter(|(_, status)| **status != "left out");
+                let rows =
+                    rows.map(|(i, status)| json!({"context":format!("ci/{i}"),"status":status}));
+                let rows = rows.collect::<Vec<_>>();
+                return Ok(
+                    Reply::new(200, json!({"sha":sha,"statuses":rows}).to_string())
+                        .with_header("x-total-count", f.statuses.len().to_string()),
+                );
+            }
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
@@ -208,21 +271,23 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 return Ok(Reply::new(503, ""));
             }
             "issues/40/timeline?page=0" => f.timeline.clone(),
-            "activities/feeds?page=1&limit=50" | "activities/feeds?page=2&limit=50" => {
-                if f.activity_unavailable {
+            _ if path.starts_with("activities/feeds?page=") => {
+                let page = path["activities/feeds?page=".len()..]
+                    .strip_suffix("&limit=50")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                if f.activity_unavailable || page > f.feed_pages {
                     return Ok(Reply::new(503, ""));
                 }
                 let feed = activities(&f);
-                let (newer, older) = feed.split_at(feed.len() - 1);
-                let page = if path.contains("page=1") {
-                    newer
-                } else {
-                    older
-                };
+                // A short feed still takes two pages.
+                let size = 50.min(feed.len() - 1);
+                let page = feed.chunks(size).nth(page - 1).unwrap();
                 return Ok(Reply::new(200, json!(page).to_string())
                     .with_header("x-total-count", feed.len().to_string()));
             }
-            "pulls/40/reviews?limit=50" => json!([]),
+            "pulls/40/reviews?page=0" => json!([]),
             "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
                 return Ok(Reply::new(503, ""));
             }
@@ -267,6 +332,12 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     .collect::<Vec<_>>();
                 return Ok(Reply::new(200, json!(commits).to_string())
                     .with_header("x-total-count", "50001"));
+            }
+            _ if path.starts_with("commits?") && path.contains("&limit=1&") && f.corrupt => {
+                return Ok(Reply::new(200, json!([{"sha":BASE}]).to_string()));
+            }
+            _ if path.starts_with("git/trees/") && f.corrupt => {
+                return Ok(Reply::new(200, "<html>Bad gateway</html>"));
             }
             _ if path.starts_with("commits?") && f.criss_cross => {
                 if path.contains("&limit=1&") {
@@ -503,7 +574,7 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
 #[tokio::test(start_paused = true)]
 async fn no_create_for_stale_foreign_or_ambiguous_ready() {
     for case in [
-        "missing",
+        "empty",
         "role",
         "sender",
         "branch",
@@ -525,7 +596,7 @@ async fn no_create_for_stale_foreign_or_ambiguous_ready() {
         {
             let mut f = state.lock().unwrap();
             match case {
-                "missing" => msg.body = json!({"text":"no branch"}),
+                "empty" => msg.body["branch"] = json!(""),
                 "role" => msg.env.role = Some("reviewer".into()),
                 "sender" => msg.env.sender = "bridge.other".into(),
                 "branch" => msg.body["branch"] = json!("another"),
@@ -551,6 +622,44 @@ async fn no_create_for_stale_foreign_or_ambiguous_ready() {
         assert_eq!(state.lock().unwrap().posts, 0, "{case}");
         assert!(bus.stored().is_empty());
     }
+}
+
+// The body that units/roles::note_send::stamp_ready writes before a PR
+// exists. evt.roles.ready.v1 requires only `text`.
+#[tokio::test(start_paused = true)]
+async fn a_ready_without_a_branch_opens_and_binds_the_assigned_one() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let service = start(&bus, &state);
+    let mut msg = ready_note(&service);
+    msg.body = json!({"text":format!(
+        "[claude] Ready: demo#12 at {HEAD}\n\nFamily claude, model claude-opus-5-6. \
+         Release tests passed on build b1."
+    )});
+    let dir = contracts();
+    let errors = contract::check(
+        &[dir.path().to_owned()],
+        "evt.roles.ready.v1",
+        &msg.to_json(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    // Without a branch the head must still be the assigned branch's tip.
+    state.lock().unwrap().head = NEXT;
+    assert!(matches!(apply(&service, &msg).await, Handled::Refused(_)));
+    assert_eq!(state.lock().unwrap().posts, 0);
+    state.lock().unwrap().head = HEAD;
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+    let bound = bus
+        .stored()
+        .iter()
+        .map(|s| s.decode().unwrap())
+        .find(|m| m.body["kind"] == "pull-request-opened")
+        .unwrap();
+    let about = bound.env.about.unwrap();
+    assert_eq!((about.issue, about.pr), (Some(12), Some(40)));
+    assert_eq!(about.head.as_deref(), Some(HEAD));
+    assert_eq!(bound.body["whole"], true);
 }
 
 // The create cases of v2 forge/write/conformance.rs::pull_requests.
@@ -607,6 +716,8 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
 }
 
 mod claim;
+mod feed;
+mod reads;
 mod recovery;
 
 pub(super) mod skip;

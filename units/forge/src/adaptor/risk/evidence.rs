@@ -291,8 +291,8 @@ async fn visit(
     };
     Ok(
         match sync::current_position(repo, number, pull, &progress, false, None).await {
-            Ok((_, 0)) => Visit::Opened,
-            Ok((Some(id), _)) if latest == Some(id) => Visit::Push(id),
+            Ok(sync::Position { updates: 0, .. }) => Visit::Opened,
+            Ok(sync::Position { push: Some(id), .. }) if latest == Some(id) => Visit::Push(id),
             _ => Visit::Unknown,
         },
     )

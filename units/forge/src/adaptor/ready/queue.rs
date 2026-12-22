@@ -6,7 +6,7 @@ use super::{
     Assignment, Attempt, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest,
     lookup, refuse, resume_unskip, retry,
 };
-use crate::adaptor::read::{backoff, transient_lookup};
+use crate::adaptor::read::{backoff, pause, transient_lookup};
 use futures::StreamExt;
 use hgl_ai_kit::{Aside, Check, Revision};
 use serde_json::{Value, json};
@@ -104,7 +104,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
         if saved.value != original(&work, msg) {
             return Err(refuse());
         }
-        return apply(ingress, hub, row, &work, Attempt::Unskip).await;
+        return apply(ingress, hub, row, &work, Attempt::Unskip, None).await;
     }
     let Some((row, work)) = checked(ingress, msg)? else {
         return Ok(());
@@ -112,7 +112,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     let mut cursor = Cursor::load(hub, row).await?;
     let mut pending = cursor.front(hub).await?;
     if pending.is_none() {
-        match apply(ingress, hub, row, &work, Attempt::Delivery).await {
+        match apply(ingress, hub, row, &work, Attempt::Delivery, None).await {
             Err(Handled::Stuck(_)) => (),
             outcome => return outcome,
         }
@@ -161,83 +161,143 @@ enum Front {
 // Cooperate with the kit's documented doc.<unit>.stuck protocol
 // (kit/README.md). Only after settlement of the original delivery does
 // this FIFO become the consumer. The kit alone owns the aside, the
-// override receipt and the transition from aside to termed. A retry and
-// a skip compete for the same stuck revision.
-async fn run_front(ingress: &Ingress, row: &Assignment, work: &Work) -> Result<Front> {
-    let hub = ingress.hub.as_ref();
-    let original = hub
-        .doc_get(&source(&work.id))
-        .await
-        .map_err(|_| retry())?
-        .ok_or_else(retry)?
-        .value;
-    let place = serde_json::from_value(original["place"].clone()).map_err(|_| retry())?;
-    if !hub
-        .settled(hub.identity(), crate::adaptor::ROLE, &place)
-        .await
-        .map_err(|_| retry())?
-    {
-        return Err(retry());
-    }
-    let key = format!("doc.forge.stuck.{}", work.id);
-    let mut held = json!({
-        "place": place,
-        "message": original["message"],
-        "consumer": hub.identity(),
-        "hold": "trying",
-        "why": "retrying deferred Ready"
-    });
-    let taken = match hub.doc_get(&key).await.map_err(|_| retry())? {
-        None => None,
-        Some(doc) => {
-            if doc.value["place"] != held["place"] || doc.value["consumer"] != hub.identity() {
-                return Err(retry());
-            }
-            match doc.value["hold"].as_str() {
-                Some("termed") => return Ok(Front::Settled),
-                Some("aside") => return Err(retry()),
-                // A past marker can also be from a kit retry of the
-                // original handoff. Replaying uses the original Ready ID.
-                Some("trying" | "stuck" | "past") => Some(
-                    hub.doc_update(&key, held.clone(), doc.revision)
-                        .await
-                        .map_err(|_| retry())?,
-                ),
-                _ => return Err(retry()),
-            }
+// override receipt and the transition from aside to termed.
+//
+// A skip takes only a `stuck` record. Provider reads can wait on the forge
+// for a long time, so the record stays `stuck` through them, and a skip
+// stops the retry there as a restart would. The retry takes the record as
+// `trying` for the writes alone. Both go by the same revision, so a Ready
+// that was skipped never starts a write.
+pub(super) struct Held<'a> {
+    hub: &'a dyn Hub,
+    key: String,
+    record: Value,
+    revision: Revision,
+}
+
+impl<'a> Held<'a> {
+    // `None`: the kit has terminated it.
+    async fn take(hub: &'a dyn Hub, work: &Work) -> Result<Option<Self>> {
+        let original = hub
+            .doc_get(&source(&work.id))
+            .await
+            .map_err(|_| retry())?
+            .ok_or_else(retry)?
+            .value;
+        let place = serde_json::from_value(original["place"].clone()).map_err(|_| retry())?;
+        if !hub
+            .settled(hub.identity(), crate::adaptor::ROLE, &place)
+            .await
+            .map_err(|_| retry())?
+        {
+            return Err(retry());
         }
-    };
-    let outcome = apply(ingress, hub, row, work, Attempt::Delivery).await;
-    if let Err(Handled::Stuck(why)) = outcome {
-        held["hold"] = json!("stuck");
-        held["why"] = json!(why);
-        match taken {
-            Some(r) => hub.doc_update(&key, held, r).await,
-            None => hub.doc_create(&key, held).await,
-        }
-        .map_err(|_| retry())?;
-        // A skip releases the next item without waiting for retry time.
-        let mut watch = hub.doc_watch(&key).await.map_err(|_| retry())?;
-        let termed = async {
-            while let Some(Ok(doc)) = watch.next().await {
-                if doc.value["hold"] == "termed" {
-                    return Ok(Front::Settled);
+        let key = format!("doc.forge.stuck.{}", work.id);
+        let mut record = json!({
+            "place": place,
+            "message": original["message"],
+            "consumer": hub.identity(),
+            "hold": "stuck",
+            "why": "retrying deferred Ready"
+        });
+        let revision = match hub.doc_get(&key).await.map_err(|_| retry())? {
+            None => hub.doc_create(&key, record.clone()).await,
+            Some(doc) => {
+                if doc.value["place"] != record["place"] || doc.value["consumer"] != hub.identity()
+                {
+                    return Err(retry());
+                }
+                match doc.value["hold"].as_str() {
+                    Some("termed") => return Ok(None),
+                    Some("aside") => return Err(retry()),
+                    Some("stuck") => record["why"] = doc.value["why"].clone(),
+                    // A past marker can also be from a kit retry of the
+                    // original handoff. Replaying uses the original Ready ID.
+                    Some("trying" | "past") => (),
+                    _ => return Err(retry()),
+                }
+                if doc.value == record {
+                    Ok(doc.revision)
+                } else {
+                    hub.doc_update(&key, record.clone(), doc.revision).await
                 }
             }
-            Err(retry())
-        };
+        }
+        .map_err(|_| retry())?;
+        Ok(Some(Self {
+            hub,
+            key,
+            record,
+            revision,
+        }))
+    }
+
+    async fn set(&mut self, hold: &str) -> Result<()> {
+        self.record["hold"] = json!(hold);
+        self.revision = self
+            .hub
+            .doc_update(&self.key, self.record.clone(), self.revision)
+            .await
+            .map_err(|_| retry())?;
+        Ok(())
+    }
+
+    /// From here a skip waits. An error means that a skip came first.
+    pub(super) async fn writing(&mut self) -> Result<()> {
+        self.set("trying").await
+    }
+
+    /// The writes are over, and slow reads follow.
+    pub(super) async fn written(&mut self) -> Result<()> {
+        self.set("stuck").await
+    }
+}
+
+// The forge can stay down for hours. Each retry repeats all its reads.
+fn delay(failures: u32) -> i64 {
+    1 << failures.min(5)
+}
+
+async fn run_front(
+    ingress: &Ingress,
+    row: &Assignment,
+    work: &Work,
+    failures: u32,
+) -> Result<Front> {
+    let hub = ingress.hub.as_ref();
+    let Some(mut held) = Held::take(hub, work).await? else {
+        return Ok(Front::Settled);
+    };
+    let mut watch = hub.doc_watch(&held.key).await.map_err(|_| retry())?;
+    let termed = async {
+        while let Some(Ok(doc)) = watch.next().await {
+            if doc.value["hold"] == "termed" {
+                return Ok(Front::Settled);
+            }
+        }
+        Err(retry())
+    };
+    tokio::pin!(termed);
+    let outcome = tokio::select! {
+        // A skip releases the next item without waiting for the forge.
+        done = &mut termed => return done,
+        outcome = apply(ingress, hub, row, work, Attempt::Delivery, Some(&mut held)) => outcome,
+    };
+    if let Err(Handled::Stuck(why)) = outcome {
+        if held.record["hold"] != "stuck" || held.record["why"] != json!(why) {
+            held.record["why"] = json!(why);
+            // On a conflict a skip has it. Its next step is `termed`.
+            let _ = held.set("stuck").await;
+        }
         return tokio::select! {
             done = termed => done,
-            () = backoff(hub) => Ok(Front::Retry),
+            () = pause(hub, delay(failures)) => Ok(Front::Retry),
         };
     }
     if let Err(Handled::Refused(reason)) = outcome {
         tracing::warn!(repo=%row.repo,issue=row.issue,%reason,"deferred Ready refused");
     }
-    if let Some(r) = taken {
-        held["hold"] = json!("past");
-        hub.doc_update(&key, held, r).await.map_err(|_| retry())?;
-    }
+    held.set("past").await?;
     Ok(Front::Settled)
 }
 
@@ -266,14 +326,18 @@ pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<
     checks
 }
 
-async fn drain_one(ingress: &Ingress, row: &Assignment) -> Result<bool> {
+async fn drain_one(ingress: &Ingress, row: &Assignment, failures: &mut u32) -> Result<bool> {
     let hub = ingress.hub.as_ref();
     let cursor = Cursor::load(hub, row).await?;
     let Some(work) = cursor.front(hub).await? else {
         return Ok(false);
     };
-    if let Front::Settled = run_front(ingress, row, &work).await? {
-        cursor.advance(hub).await?;
+    match run_front(ingress, row, &work, *failures).await? {
+        Front::Settled => {
+            *failures = 0;
+            cursor.advance(hub).await?;
+        }
+        Front::Retry => *failures = failures.saturating_add(1),
     }
     Ok(true)
 }
@@ -283,8 +347,9 @@ pub(in crate::adaptor) fn workers(ingress: &Arc<Ingress>) -> JoinSet<()> {
     for row in ingress.ready.iter().cloned() {
         let ingress = ingress.clone();
         set.spawn(async move {
+            let mut failures = 0;
             loop {
-                match drain_one(&ingress, &row).await {
+                match drain_one(&ingress, &row, &mut failures).await {
                     Ok(true) => continue,
                     Ok(false) => row.wake.notified().await,
                     Err(_) => backoff(ingress.hub.as_ref()).await,
@@ -293,4 +358,13 @@ pub(in crate::adaptor) fn workers(ingress: &Arc<Ingress>) -> JoinSet<()> {
         });
     }
     set
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn retries_back_off_to_a_bound() {
+        let delays = [0, 1, 2, 3, 4, 5, 6, u32::MAX].map(super::delay);
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 32, 32]);
+    }
 }

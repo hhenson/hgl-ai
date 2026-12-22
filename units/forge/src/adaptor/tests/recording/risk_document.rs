@@ -193,12 +193,18 @@ impl World {
         let rest = parts.next().unwrap();
         match rest {
             "pulls/40" => return Reply::new(200, self.pull.to_string()),
-            "pulls/40/reviews?limit=50" => {
+            "pulls/40/reviews?page=0" | "pulls/40/reviews?limit=50" => {
                 let reviews = self.reviews.iter().enumerate();
                 let row = |(i, rows): (usize, &Vec<Value>)| json!({"id":i + 1,"comments_count":rows.len()});
                 return list(&reviews.map(row).collect::<Vec<_>>());
             }
             "pulls/40/reviews/1/comments" => return list(&self.reviews[0]),
+            "git/refs/pull/40/head" => {
+                let head = &self.pull["head"]["sha"];
+                let row =
+                    json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":head}}]);
+                return Reply::new(200, row.to_string());
+            }
             "issues/comments/9" => return Reply::new(200, self.comments[0].to_string()),
             "issues/40/comments?limit=50" => return list(&self.comments),
             "activities/feeds?page=1&limit=50" => {
