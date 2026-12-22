@@ -371,13 +371,16 @@ impl StepContext<'_> {
         if self.opts.times > 1 {
             let logs = self.log(step);
             let reports = first.xml_reports(step);
+            // The row keeps the first failure. Whether to go on is a matter of
+            // the latest repetition: one that is inconclusive ends the loop.
+            let mut last = first.summary.status;
             let mut repeat = || -> std::io::Result<()> {
                 let mut joined = tempfile::NamedTempFile::new_in(&self.opts.log_dir)?;
                 for n in 1..=self.opts.times {
                     if n > 1 {
                         if cancel.is_cancelled()
                             || first.unreachable
-                            || !matches!(first.summary.status, StepStatus::Pass | StepStatus::Fail)
+                            || !matches!(last, StepStatus::Pass | StepStatus::Fail)
                         {
                             break;
                         }
@@ -441,7 +444,8 @@ impl StepContext<'_> {
                         row.log_bytes += more.log_bytes;
                         row.peak_bytes = row.peak_bytes.max(more.peak_bytes);
                         row.cpu_ms = row.cpu_ms.zip(more.cpu_ms).map(|(a, b)| a + b);
-                        if more.status != StepStatus::Pass {
+                        last = more.status;
+                        if more.status != StepStatus::Pass && row.status != StepStatus::Fail {
                             row.status = more.status;
                             row.reason = more.reason;
                             row.exit = more.exit;
@@ -453,7 +457,9 @@ impl StepContext<'_> {
                 joined.persist(&logs)?;
                 Ok(())
             };
-            if let Err(e) = repeat() {
+            if let Err(e) = repeat()
+                && first.summary.status != StepStatus::Fail
+            {
                 first.summary.status = StepStatus::NotRun;
                 first.summary.reason = Some(format!("saving repeated test output: {e}"));
             }
