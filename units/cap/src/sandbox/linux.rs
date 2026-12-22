@@ -19,6 +19,8 @@ const ALL: u32 = (LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1;
 pub(super) struct Rules {
     fd: OwnedFd,
     scratch: tempfile::TempDir,
+    // The granted file the flag named. The child's environment names the same one.
+    host_file: Option<std::path::PathBuf>,
 }
 
 // Pin the regular file itself. A replacement link must not redirect the grant.
@@ -58,7 +60,12 @@ impl Rules {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(std::env::temp_dir().canonicalize()?)?;
         opts.check_fetch_writes(scratch.path())?;
-        let rules = Self { fd, scratch };
+        let host_file = opts.host.clone().filter(|_| opts.host_flag);
+        let rules = Self {
+            fd,
+            scratch,
+            host_file,
+        };
         rules.grant_dir(rules.scratch.path(), ALL)?;
         for dir in [
             "/usr",
@@ -179,6 +186,11 @@ impl Rules {
         // Keep the report and the caller's other files outside child scratch.
         cmd.env("TMPDIR", self.scratch.path())
             .env("CLAUDE_CODE_TMPDIR", self.scratch.path());
+        // The seat reads this file; any hgl-ai command it runs must too, not the
+        // default the grant leaves denied.
+        if let Some(host) = &self.host_file {
+            cmd.env(hgl_ai_kit::settings::HOST_FILE_ENV, host);
+        }
         let fd = self.fd.try_clone()?;
         // SAFETY: only raw system calls in the child. The descriptor is held
         // through restrict_self and closed on exec. No fallback to an unconfined run.
