@@ -29,6 +29,20 @@ pub(crate) struct Proofs {
     // consumed every event through the cutoff.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     settled: BTreeSet<String>,
+    // The EVT place that triggered each request NOTE. Its answer names the
+    // NOTE, so no copy of that answer can precede this place.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    request_at: BTreeMap<u64, u64>,
+}
+
+/// A proof after its sender's cutoff that has no credit yet.
+pub(crate) struct Unsettled {
+    pub id: String,
+    pub seq: u64,
+    // No copy of its original can precede this place. A signoff names no
+    // request, so nothing bounds where an earlier copy could be.
+    pub from: Option<u64>,
+    pub cutoff: u64,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -309,13 +323,18 @@ impl Proofs {
     }
 
     /// Proofs that cannot count until every event through their sender's
-    /// cutoff is known: (id, cutoff).
-    pub fn unsettled(&self, settings: &LandingSettings) -> Vec<(String, u64)> {
+    /// cutoff is known.
+    pub fn unsettled(&self, settings: &LandingSettings) -> Vec<Unsettled> {
         self.seen
             .iter()
             .filter_map(|(id, s)| {
                 self.unsettled_cutoff(id, s, settings)
-                    .map(|cutoff| (id.clone(), cutoff))
+                    .map(|cutoff| Unsettled {
+                        id: id.clone(),
+                        seq: s.seq,
+                        from: s.request.and_then(|q| self.request_at.get(&q).copied()),
+                        cutoff,
+                    })
             })
             .collect()
     }
@@ -332,7 +351,17 @@ impl Proofs {
         }
     }
 
-    pub fn sent(&mut self, seq: u64, head: &str, visit: u64, worker: &Worker, binding: &Binding) {
+    pub fn sent(
+        &mut self,
+        seq: u64,
+        trigger: u64,
+        head: &str,
+        visit: u64,
+        worker: &Worker,
+        binding: &Binding,
+    ) {
+        let at = self.request_at.entry(seq).or_insert(trigger);
+        *at = (*at).min(trigger);
         let r = Request {
             visit,
             head: head.into(),

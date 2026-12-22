@@ -327,15 +327,20 @@ impl Dispatch {
         Ok(Some(repo.clone()))
     }
 
-    /// A proof after its sender's revocation cutoff counts once every event
-    /// through the cutoff has been consumed here without an earlier copy of
-    /// its original. Until then it earns no credit and the row routes on.
-    async fn settle(&self, hub: &dyn Hub, j: &mut Journal) -> Result<bool> {
+    /// A proof after its sender's revocation cutoff counts once no earlier
+    /// copy of its original can still come: its request followed the
+    /// cutoff, or every event from the request through the cutoff has been
+    /// consumed here. A signoff has no such bound and earns no credit. An
+    /// answer still waiting gets one recheck, consumed after its own ack.
+    async fn settle(&self, hub: &dyn Hub, task: &Task, j: &mut Journal) -> Result<bool> {
         let mut changed = false;
-        for (id, cutoff) in j.row.proofs.unsettled(&self.landing) {
-            if self.consumed.through(hub, cutoff).await? {
-                j.row.proofs.settle(&id);
+        for u in j.row.proofs.unsettled(&self.landing) {
+            let Some(from) = u.from else { continue };
+            if from >= u.cutoff || self.consumed.through(hub, from, u.cutoff).await? {
+                j.row.proofs.settle(&u.id);
                 changed = true;
+            } else {
+                crate::wake::recheck(hub, task, u.seq).await?;
             }
         }
         Ok(changed)
@@ -344,7 +349,7 @@ impl Dispatch {
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let (mut j, rev) = Journal::load(hub, task, None).await?;
         let mut rev = rev.context("missing task pool")?;
-        if self.settle(hub, &mut j).await? {
+        if self.settle(hub, task, &mut j).await? {
             rev = j.save(hub, Some(rev)).await?;
         }
         // Persist what the row waits for before this delivery is done.
@@ -369,7 +374,7 @@ impl Dispatch {
         {
             j.row
                 .proofs
-                .sent(seq, &order.intent.head, order.visit, w, b);
+                .sent(seq, order.trigger, &order.intent.head, order.visit, w, b);
             order.sent = true;
             rev = j.save(hub, Some(rev)).await?;
         }
@@ -688,7 +693,7 @@ impl Dispatch {
             if let Some((w, b)) = &order.intent.reviewer {
                 j.row
                     .proofs
-                    .sent(seq, &order.intent.head, order.visit, w, b)
+                    .sent(seq, order.trigger, &order.intent.head, order.visit, w, b)
             }
         }
         Ok(Delivery::Sent)

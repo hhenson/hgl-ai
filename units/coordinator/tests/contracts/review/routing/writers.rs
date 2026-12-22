@@ -411,6 +411,8 @@ fn replayed_writer(case: &str) -> Vec<Message> {
         "end-account" => copy.body["account"] = json!("claude-b"),
         "done-extra" => copy.env.id = "another-completion".into(),
         "end-exact" | "done-exact" => (),
+        // The same ID again with another body, at its own place.
+        "done-same-id" => copy.body["family"] = json!("claude"),
         _ => unreachable!(),
     }
     turns.push(copy);
@@ -633,6 +635,7 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
         ("start-note", false),
         ("start-same-body", true),
         ("done-exact", true),
+        ("done-same-id", false),
     ] {
         for (archive, grow) in [(false, false), (true, false), (false, true), (true, true)] {
             let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
@@ -819,6 +822,241 @@ async fn the_watcher_wakes_a_parked_row_once_its_timeline_catches_up() {
         .await;
     assert_eq!(waits.unwrap().unwrap().value["waits"], json!([]));
     assert!(answering.findings().is_empty());
+}
+
+// As a live key-value watch can: the first waits document is written
+// after the watch found no key and before it began, so it starts after
+// that write.
+struct LateWatch {
+    hub: Arc<dyn hgl_ai_kit::Hub>,
+    race: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+}
+
+#[async_trait::async_trait]
+impl hgl_ai_kit::Hub for LateWatch {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
+        self.hub.clock()
+    }
+    async fn publish(
+        &self,
+        event: hgl_ai_kit::Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.hub.publish(event).await
+    }
+    async fn send_note(
+        &self,
+        seat: &str,
+        note: hgl_ai_kit::Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(
+        &self,
+        seat: &hgl_ai_kit::Seat,
+        note: hgl_ai_kit::Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+    async fn request(
+        &self,
+        request: hgl_ai_kit::Draft,
+        until: hgl_ai_kit::Time,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+        self.hub.requests(unit).await
+    }
+    async fn pass(
+        &self,
+        request: &Message,
+        host: &str,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> hgl_ai_kit::hub::Result<()> {
+        self.hub.answer(request, body).await
+    }
+    async fn consume(
+        &self,
+        durable: &str,
+        filters: &[String],
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+        self.hub.consume(durable, filters).await
+    }
+    async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<Message>> {
+        self.hub.fetch(id).await
+    }
+    async fn read_at(&self, place: &hgl_ai_kit::Place) -> hgl_ai_kit::hub::Result<Option<Message>> {
+        self.hub.read_at(place).await
+    }
+    async fn settled(
+        &self,
+        identity: &str,
+        durable: &str,
+        place: &hgl_ai_kit::Place,
+    ) -> hgl_ai_kit::hub::Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+    async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        self.hub.doc_get(name).await
+    }
+    async fn doc_get_at(
+        &self,
+        name: &str,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+    async fn doc_create(
+        &self,
+        name: &str,
+        value: Value,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        self.hub.doc_create(name, value).await
+    }
+    async fn doc_update(
+        &self,
+        name: &str,
+        value: Value,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        self.hub.doc_update(name, value, revision).await
+    }
+    async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        let race = if name == "doc.coordinator.waits" {
+            self.race.lock().unwrap().take()
+        } else {
+            None
+        };
+        let Some(race) = race else {
+            return self.hub.doc_watch(name).await;
+        };
+        let before = self.hub.doc_get(name).await?;
+        race.await;
+        let mut docs = self.hub.doc_watch(name).await?;
+        if before.is_none() {
+            futures::StreamExt::next(&mut docs).await;
+        }
+        Ok(docs)
+    }
+    async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
+        self.hub.doc_keys(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn the_watcher_keeps_a_first_wait_written_while_it_starts() {
+    let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut turns = replayed_writer("done-exact");
+    for m in &mut turns {
+        inject(&p, m);
+    }
+    for m in &turns[..turns.len() - 1] {
+        play(&ctx, m).await;
+    }
+    slice_two(&p, &ctx, false).await;
+    turn_timeline(&p, &turns.iter().collect::<Vec<_>>(), 30).await;
+    // Ready parks the row and writes the first wait while the watch starts.
+    let (parked, waited) = tokio::sync::oneshot::channel();
+    let racing = ctx.clone();
+    let race = Box::pin(async move {
+        play(&racing, &ready(30, HEAD, Some(40))).await;
+        parked.send(()).unwrap();
+    });
+    let late = LateWatch {
+        hub: ctx.hub.clone(),
+        race: std::sync::Mutex::new(Some(race)),
+    };
+    let watcher = tokio::spawn(hgl_ai_coordinator::watch(Arc::new(late)));
+    waited.await.unwrap();
+    assert!(asks(&p).is_empty());
+    caught_up(&p, 30).await;
+    p.hub
+        .until(|hub| {
+            hub.stored().iter().any(|s| {
+                s.decode()
+                    .is_ok_and(|m| m.body["rule"] == "timeline-caught-up")
+            })
+        })
+        .await;
+    watcher.abort();
+    let woken = wakes(&p);
+    assert_eq!(woken.len(), 1);
+    play(&ctx, &woken[0]).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_unreadable_writer_row_inside_the_migration_bound_withholds_the_chain() {
+    for case in ["start-note", "start-same-body", "expired-after-recovery"] {
+        for archive in [false, true] {
+            let name = format!("{case} {archive}");
+            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+            let answering = p.answer_requests(&unit).await;
+            let mut turns = replayed_writer(if case == "start-note" {
+                case
+            } else {
+                "start-same-body"
+            });
+            // Slice 2 folded the start and end and acknowledged the copy.
+            for m in &turns[..turns.len() - 1] {
+                play(&ctx, m).await;
+            }
+            slice_two(&p, &ctx, archive).await;
+            let expired = case != "expired-after-recovery";
+            for m in &mut turns[usize::from(expired)..] {
+                inject(&p, m);
+            }
+            let mut rows: Vec<_> = turns
+                .iter()
+                .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}))
+                .collect();
+            if expired {
+                // EVT no longer holds the start, under either of its IDs.
+                assert!(ctx.hub.fetch(&turns[0].env.id).await.unwrap().is_none());
+            }
+            let doc = json!({"repo":"demo","issue":12,"rows":rows,
+                "folded":{"id":"event-30","place":30}});
+            p.connect("state")
+                .doc_create("doc.state.timeline.demo.12", doc)
+                .await
+                .unwrap();
+            play(&ctx, &ready(30, HEAD, Some(40))).await;
+            caught_up(&p, 30).await;
+            wake(&p, &ctx).await;
+            if !expired {
+                // Recovery compared every row while EVT held it. A later
+                // expiry of the start leaves that comparison standing.
+                assert_eq!(asks(&p).len(), 1, "{name}");
+                rows[0]["id"] = json!("expired-start");
+                revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
+                    doc["rows"] = json!(rows);
+                })
+                .await;
+                play(&ctx, &changed(40)).await;
+                assert!(one(&ctx).await.choice.is_ok(), "{name}");
+                assert_eq!(asks(&p).len(), 1, "{name}");
+            } else {
+                let choice = one(&ctx).await.choice;
+                assert_eq!(
+                    choice,
+                    Err("retained writer history unavailable".into()),
+                    "{name}"
+                );
+                assert!(asks(&p).is_empty(), "{name}");
+            }
+            assert!(answering.findings().is_empty());
+        }
+    }
 }
 
 #[tokio::test]

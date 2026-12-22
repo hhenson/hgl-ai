@@ -118,10 +118,17 @@ A slice 2 row publishes one task-scoped `park` decision after the upgrade.
 Its place follows all history slice 2 saw, so the row parks until the task
 timeline is folded through it. `doc.coordinator.waits` lists parked rows.
 A watcher follows those timelines and publishes a wake decision, which the
-coordinator consumes in EVT order to route the row again. A signoff or
-checkout answer after its sender's revocation cutoff counts only once this
-unit's EVT consumer has settled the cutoff without an earlier copy of it.
-The state timeline cannot prove that absence.
+coordinator consumes in EVT order to route the row again. Recovery reads
+each retained row at its own EVT place. A row inside the migration bound
+that EVT no longer holds withholds the chain unless an earlier recovery
+compared it. A checkout answer after its sender's revocation cutoff counts
+once no earlier copy of it can still arrive. Either its request followed the
+cutoff, or this durable has covered everything from the request through the
+cutoff. Coverage starts at the first delivery under the current filters
+(`doc.coordinator.coverage`). An upgraded durable never received older events
+on newly added subjects. An answer still waiting publishes one recheck,
+delivered after its own ack. A signoff names no request, so after a finite
+cutoff it earns no credit. The state timeline cannot prove that absence.
 Keep a digest of each fixed turn envelope and full body. Starts for the
 same turn must agree on the whole body. One completion ID can settle
 each owed end. A takeover bridge can republish a decided end unchanged.

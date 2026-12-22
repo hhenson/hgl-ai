@@ -225,6 +225,67 @@ async fn a_new_id_cannot_move_sol_past_a_sequence_limited_revocation() {
 }
 
 #[tokio::test]
+async fn a_post_cutoff_answer_counts_once_the_floor_passes_its_cutoff() {
+    for case in ["recheck", "fresh", "upgraded"] {
+        let (p, unit, ctx, m) = setup_route(19, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        // A request after its sender's cutoff cannot have an earlier copy,
+        // even with nothing acknowledged.
+        let (cutoff, acked) = if case == "fresh" {
+            (m.place.seq, 0)
+        } else {
+            (41, 40)
+        };
+        let floor = Arc::new(std::sync::atomic::AtomicU64::new(acked));
+        let service = || {
+            let mut d = service();
+            d.landing = serde_json::from_value(json!({
+                "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[]}}},
+                "landing":{"overriders":[],
+                    "revoked":[{"identity":"bridge.host-b","through_seq":cutoff}]}
+            }))
+            .unwrap();
+            d.consumed = Arc::new(Acked(floor.clone()));
+            d
+        };
+        if case == "upgraded" {
+            // This durable started delivering proofs after the request.
+            revise(&p, "coordinator", "doc.coordinator.coverage", |c| {
+                c["since"] = json!(m.place.seq + 1)
+            })
+            .await;
+        }
+        // Routing runs before this answer's own ack moves the floor.
+        let answer = receipt(&asks(&p)[0], 60, SOL, "clean");
+        assert_eq!(service().handle(&ctx, &answer).await, Handled::Done);
+        let rechecks = all(&p, "evt.coordinator.decision")
+            .into_iter()
+            .filter(|d| d.env.id.starts_with("recheck-60-"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            asks(&p).len(),
+            if case == "fresh" { 2 } else { 1 },
+            "{case}"
+        );
+        assert_eq!(rechecks.len(), usize::from(case != "fresh"), "{case}");
+        if case != "fresh" {
+            // The ack moves the floor past the cutoff with no later event.
+            // A restarted service consumes the recheck after it.
+            floor.store(60, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(service().handle(&ctx, &rechecks[0]).await, Handled::Done);
+            assert_eq!(
+                asks(&p).len(),
+                if case == "recheck" { 2 } else { 1 },
+                "{case}"
+            );
+        }
+        assert!(decisions(&p, "escalate").is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn the_original_finding_cutoff_survives_the_switch_to_december_19() {
     for model in [true, false] {
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
@@ -500,7 +561,10 @@ async fn a_new_id_copy_cannot_restore_a_revoked_signoff() {
         ("copy", false),
         ("copy-first", false),
         ("excluded", false),
-        ("independent", true),
+        // A signoff names no request, so nothing bounds where an earlier
+        // copy could be. Even a separate review after a finite cutoff,
+        // with every event consumed, earns no credit and Ready asks.
+        ("independent", false),
     ] {
         let (p, unit, ctx, m) = setup_route(19, true, true).await;
         let answering = p.answer_requests(&unit).await;

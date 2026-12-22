@@ -76,12 +76,24 @@ pub(crate) fn id(task: &Task, through: u64) -> String {
 }
 
 async fn publish(hub: &dyn Hub, task: &Task, through: u64) -> Result<()> {
-    let id = id(task, through);
+    let reason = format!("task timeline folded through {through}");
+    once(hub, task, id(task, through), through, reason).await
+}
+
+/// Route the task again after the proof at `place` is acknowledged. The
+/// durable delivers one event at a time, so this comes after that ack.
+pub(crate) async fn recheck(hub: &dyn Hub, task: &Task, place: u64) -> Result<()> {
+    let id = format!("recheck-{place}-{}", crate::review::scope(task));
+    let reason = format!("proof at {place} acknowledged");
+    once(hub, task, id, place, reason).await
+}
+
+async fn once(hub: &dyn Hub, task: &Task, id: String, trigger: u64, reason: String) -> Result<()> {
     if hub.fetch(&id).await?.is_some() {
         return Ok(());
     }
-    let body = json!({"trigger":through,"rule":RULE,"action":"again","state":"not-acted",
-        "to":null,"candidates":[],"reason":format!("task timeline folded through {through}")});
+    let body = json!({"trigger":trigger,"rule":RULE,"action":"again","state":"not-acted",
+        "to":null,"candidates":[],"reason":reason});
     let event = Draft::new("evt.coordinator.decision", body)
         .v(2)
         .id(id)
@@ -110,25 +122,39 @@ pub async fn wakes(hub: &dyn Hub) -> Result<()> {
     Ok(())
 }
 
-/// Follow the waits document and each listed task's timeline. Every watch
-/// starts with the current value, so a change between two reads is never
-/// passed over, and a restart resumes from the persisted list.
+/// Follow the waits document and each listed task's timeline. A watch
+/// opened while its document is first written can start after that write,
+/// so each opened watch is reconciled with a read of the current value. A
+/// restart resumes from the persisted list.
 pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
     let mut waits_doc = hub.doc_watch(WAITS).await?;
     let mut waits = BTreeMap::new();
     let mut timelines = SelectAll::new();
+    let mut current = hub.doc_get(WAITS).await?;
     loop {
+        if let Some(doc) = current.take() {
+            waits = if doc.is_deleted() {
+                BTreeMap::new()
+            } else {
+                list(doc.value)?
+            };
+            timelines = SelectAll::new();
+            for (task, through) in &waits {
+                let docs = hub.doc_watch(&timeline::key(task)).await?;
+                let owned: Task = task.clone();
+                timelines.push(docs.map(move |d| (owned.clone(), d)).boxed());
+                if timeline::folded(hub.as_ref(), task)
+                    .await?
+                    .is_some_and(|f| f >= *through)
+                {
+                    publish(hub.as_ref(), task, *through).await?;
+                }
+            }
+        }
         tokio::select! {
             doc = waits_doc.next() => {
                 let Some(doc) = doc else { return Ok(()) };
-                let doc = doc?;
-                waits = if doc.is_deleted() { BTreeMap::new() } else { list(doc.value)? };
-                timelines = SelectAll::new();
-                for task in waits.keys() {
-                    let task: Task = task.clone();
-                    let docs = hub.doc_watch(&timeline::key(&task)).await?;
-                    timelines.push(docs.map(move |d| (task.clone(), d)).boxed());
-                }
+                current = Some(doc?);
             }
             Some((task, doc)) = timelines.next(), if !timelines.is_empty() => {
                 let doc = doc?;

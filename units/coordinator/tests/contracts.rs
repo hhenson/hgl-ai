@@ -107,7 +107,7 @@ impl Notes for CutDelivery {
 struct InOrder;
 #[async_trait::async_trait]
 impl hgl_ai_coordinator::Consumed for InOrder {
-    async fn through(&self, _hub: &dyn Hub, _place: u64) -> anyhow::Result<bool> {
+    async fn through(&self, _hub: &dyn Hub, _from: u64, _place: u64) -> anyhow::Result<bool> {
         Ok(true)
     }
 }
@@ -116,8 +116,18 @@ impl hgl_ai_coordinator::Consumed for InOrder {
 struct Behind(u64);
 #[async_trait::async_trait]
 impl hgl_ai_coordinator::Consumed for Behind {
-    async fn through(&self, _hub: &dyn Hub, place: u64) -> anyhow::Result<bool> {
+    async fn through(&self, _hub: &dyn Hub, _from: u64, place: u64) -> anyhow::Result<bool> {
         Ok(place < self.0)
+    }
+}
+
+// The production coverage rule over a simulated acknowledgement floor.
+struct Acked(Arc<std::sync::atomic::AtomicU64>);
+#[async_trait::async_trait]
+impl hgl_ai_coordinator::Consumed for Acked {
+    async fn through(&self, hub: &dyn Hub, from: u64, place: u64) -> anyhow::Result<bool> {
+        let floor = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(hgl_ai_coordinator::covers(hub, from).await? && place <= floor)
     }
 }
 

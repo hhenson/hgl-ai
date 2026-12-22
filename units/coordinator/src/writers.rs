@@ -21,9 +21,12 @@ pub(crate) struct Writers {
     #[serde(default)]
     legacy: Legacy,
     conflict: bool,
-    // Set by recovery: the timeline has not yet folded through `legacy.through`.
+    // Set by recovery: the timeline has not yet folded through the migration
+    // bound, or a retained row inside it can no longer be read.
     #[serde(skip)]
     uncovered: bool,
+    #[serde(skip)]
+    unreadable: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -39,6 +42,10 @@ struct Legacy {
     // Only a timeline folded through both bounds holds every candidate.
     #[serde(default)]
     park: Option<u64>,
+    // Every retained turn row through this place was read and compared
+    // while EVT still held it, so a later expiry cannot reopen it.
+    #[serde(default)]
+    verified: Option<u64>,
 }
 
 /// One task-scoped decision, published once after the upgrade. A timeline
@@ -275,6 +282,7 @@ impl Writers {
         trigger: Option<u64>,
     ) -> anyhow::Result<()> {
         self.uncovered = false;
+        self.unreadable = false;
         if self.conflict {
             return Ok(());
         }
@@ -361,12 +369,25 @@ impl Writers {
         let (retained, folded) = crate::timeline::events(hub, task, "evt.bridge.turn").await?;
         let bound = self.legacy.park.max(self.legacy.through);
         self.uncovered = legacy && !matches!((bound, folded), (Some(at), Some(f)) if f >= at);
+        // Read each row at its own place: a copy under an earlier ID is not
+        // what that ID resolves to. A retained row inside the bound that EVT
+        // no longer holds could be a contradicting copy. It withholds the
+        // chain unless an earlier recovery already compared it.
+        let mut unreadable = false;
         for (id, place) in retained {
-            if let Some(m) = hub.fetch(&id).await?
-                && m.place.seq == place
-            {
-                consider(&m)?;
+            let at = hgl_ai_kit::Place::new(hgl_ai_kit::hub::EVENTS, place);
+            match hub.read_at(&at).await? {
+                Some(m) if m.env.id == id => consider(&m)?,
+                _ => {
+                    unreadable |= legacy
+                        && bound.is_some_and(|b| place <= b)
+                        && self.legacy.verified.is_none_or(|v| place > v);
+                }
             }
+        }
+        self.unreadable = unreadable;
+        if legacy && !self.uncovered && !unreadable && !self.conflict {
+            self.legacy.verified = self.legacy.verified.max(bound);
         }
         if starts.iter().all(|id| found.contains(id)) {
             self.first_worker = first;
@@ -481,6 +502,9 @@ impl Writers {
         }
         if self.uncovered {
             return Err("waiting for retained writer history");
+        }
+        if self.unreadable {
+            return Err("retained writer history unavailable");
         }
         if self.done.keys().any(|id| !self.ends.contains_key(id)) {
             return Err("missing owing turn");
