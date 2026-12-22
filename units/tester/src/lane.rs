@@ -50,11 +50,20 @@ pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 pub fn digest(input: &[u8]) -> u64 {
     u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
 }
+/// The task a run is for, by the issue it names. A pull request's number is no
+/// issue. An artifact, release or nightly run and a rehearsal are for no task,
+/// whatever their build says about its origin.
 pub fn task(r: &Value) -> Option<Value> {
-    r["about"]["issue"]
-        .as_u64()
-        .or_else(|| r["about"]["pr"].as_u64())
-        .map(|issue| json!({"repo":r["repo"],"issue":issue}))
+    let shared = match r["kind"].as_str() {
+        Some("custom") => false,
+        Some("rehearsal") => true,
+        _ => matches!(
+            r["purpose"].as_str(),
+            Some("artifact" | "release" | "nightly")
+        ),
+    };
+    let issue = r["about"]["issue"].as_u64().filter(|_| !shared)?;
+    Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
 pub async fn build(h: &dyn Hub, id: &str) -> Result<Value> {
@@ -569,6 +578,25 @@ pub fn prune_logs(root: &Path, keep: usize) {
         };
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn only_an_issue_on_task_work_names_a_task() {
+    let of = |kind: &str, purpose: &str, about: Value| {
+        task(&json!({"repo":"demo","kind":kind,"purpose":purpose,"about":about}))
+    };
+    let both = json!({"issue":12,"pr":34});
+    let bound = Some(json!({"repo":"demo","issue":12}));
+    for purpose in ["ready", "gate"] {
+        assert_eq!(of("release", purpose, both.clone()), bound);
+        assert_eq!(of("release", purpose, json!({"pr":12})), None);
+    }
+    for purpose in ["artifact", "release", "nightly"] {
+        assert_eq!(of("release", purpose, both.clone()), None);
+        // A role can ask for its own tests of such a build.
+        assert_eq!(of("custom", purpose, both.clone()), bound);
+    }
+    assert_eq!(of("rehearsal", "custom", both), None);
 }
 
 #[test]
