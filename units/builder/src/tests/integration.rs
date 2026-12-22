@@ -1094,3 +1094,70 @@ fn real_cap_gives_a_fetch_the_accounts_git_configuration() {
     assert_eq!(header.status.code(), Some(1));
     assert!(header.stdout.is_empty());
 }
+
+/// The fetch of main runs in the shared clone. An account's settings for the checkout or
+/// its branch (a credential, a rewritten URL) still reach it.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_cap_fetches_main_with_the_settings_of_the_linked_checkout() {
+    use crate::{
+        cap::Method,
+        exec::{Executor, local::Local},
+        git::Git,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let clone = root.join("clones/demo");
+    let upstream = clone.join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&clone, &["init", "--quiet", "--bare", "-b", "main"]);
+    // Without the account's settings there is nothing at this address.
+    let url = root.join("nowhere");
+    let url = url.to_str().unwrap();
+    git(&clone, &["remote", "add", "origin", url]);
+    git(&upstream, &["init", "--quiet", "--bare", "-b", "main"]);
+    let empty = git(&upstream, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let start = git(&clone, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let start = git(&clone, &["commit-tree", "-m", "start", &start]);
+    let src = root.join("task/src");
+    let checkout = src.to_str().unwrap();
+    git(
+        &clone,
+        &[
+            "worktree", "add", "--quiet", "-b", "topic", checkout, &start,
+        ],
+    );
+    let own = git(&src, &["rev-parse", "--absolute-git-dir"]);
+    assert_eq!(Path::new(&own).parent(), Some(&*clone.join("worktrees")));
+    fs::write(clone.join("real-cap"), real_cap()).unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(
+        home.join("forge"),
+        format!("[url \"{}\"]\n insteadOf = \"{url}\"\n", upstream.display()),
+    )
+    .unwrap();
+    let config = home.join("config");
+    let local = Local::new(
+        root.join("service"),
+        Default::default(),
+        Git::isolated(&config),
+    )
+    .recorded_with(Method::Rlimit)
+    .unwrap();
+    for (condition, holds) in [
+        (format!("gitdir:{own}"), true),
+        ("onbranch:topic".to_owned(), true),
+        ("onbranch:main".to_owned(), false),
+    ] {
+        let commit = git(&upstream, &["commit-tree", "-m", &condition, &empty]);
+        git(&upstream, &["update-ref", "refs/heads/main", &commit]);
+        let include = format!("[includeIf \"{condition}\"]\n path = forge\n");
+        fs::write(&config, include).unwrap();
+        let fetched = local.fetch_main(checkout, "demo");
+        assert_eq!(fetched.is_ok(), holds, "{condition}: {fetched:?}");
+        if holds {
+            assert_eq!(git(&clone, &["rev-parse", "origin/main"]), commit);
+        }
+    }
+}

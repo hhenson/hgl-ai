@@ -179,10 +179,15 @@ impl Local {
         // Run in the shared clone, which has the remote and the ref. Then the fetch
         // needs no grant of the checkout, whose .git a macOS fetch cannot read. A
         // standalone repository lies inside its checkout. Record the grant before
-        // launch, separately from recipe step permissions.
+        // launch, separately from recipe step permissions. The account's conditional
+        // settings still hold for the checkout and its branch.
         let dir = clone.as_deref().unwrap_or(src);
         let cmd = self.git_command(dir, super::super::FETCH_MAIN);
-        let result = self.launcher.start("fetch", &[dir], &[])?.capture(&cmd)?;
+        let result = self
+            .launcher
+            .start("fetch", &[dir], &[])?
+            .git_config_from(src)
+            .capture(&cmd)?;
         ensure!(result.status.success(), "cannot fetch origin/main");
         Ok(())
     }

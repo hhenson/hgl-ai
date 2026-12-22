@@ -76,6 +76,8 @@ pub struct Launch {
     roots: Vec<PathBuf>,
     readable: Vec<PathBuf>,
     profile: &'static str,
+    // Where Git's configuration is read from, if not the command's directory.
+    config_dir: Option<PathBuf>,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
@@ -144,6 +146,7 @@ impl Launcher {
             recorded,
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
             readable: readable.iter().map(|p| p.to_path_buf()).collect(),
+            config_dir: None,
             diagnostics: None,
             registration: None,
             profile: match what {
@@ -242,7 +245,12 @@ fn small_output(reader: impl io::Read, limit: u64) -> io::Result<String> {
 /// hold credentials (`http.<url>.extraHeader`, a rewritten URL). Any other gets
 /// `safe.*` alone. A credential helper or key file that needs the home stays out of
 /// reach.
-fn write_git_config(cmd: &Command, path: &Path, network: bool) -> io::Result<()> {
+fn write_git_config(
+    cmd: &Command,
+    dir: Option<&Path>,
+    path: &Path,
+    network: bool,
+) -> io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut query = Command::new(cmd.get_program());
@@ -252,9 +260,9 @@ fn write_git_config(cmd: &Command, path: &Path, network: bool) -> io::Result<()>
             None => query.env_remove(k),
         };
     }
-    // From the command's own directory: an includeIf can depend on its repository. The
+    // An includeIf can depend on the repository or its branch, so read from `dir`. The
     // repository's own settings have another scope, and git_config leaves them out.
-    if let Some(dir) = cmd.get_current_dir() {
+    if let Some(dir) = dir {
         query.current_dir(dir);
     }
     let out = query
@@ -666,6 +674,13 @@ impl Launch {
         small_output(output.stdout.as_slice(), limit)
     }
 
+    /// Read the account's Git configuration as for a command in the checkout `dir`, where
+    /// the command itself runs in the clone that the checkout shares.
+    pub(super) fn git_config_from(mut self, dir: &Path) -> Self {
+        self.config_dir = Some(dir.to_owned());
+        self
+    }
+
     pub fn capture(self, cmd: &Command) -> io::Result<Output> {
         if self.recorded.is_none() {
             return busy_retry(|| self.tag(cmd).stdin(Stdio::null()).output());
@@ -683,7 +698,8 @@ impl Launch {
     ) -> io::Result<(tempfile::TempDir, Command)> {
         let tmp = tempfile::tempdir()?;
         let config = tmp.path().join("gitconfig");
-        write_git_config(cmd, &config, network)?;
+        let dir = self.config_dir.as_deref().or(cmd.get_current_dir());
+        write_git_config(cmd, dir, &config, network)?;
         self.roots.push(tmp.path().to_owned());
         let mut cmd = copy(cmd);
         cmd.env("GIT_CONFIG_GLOBAL", config)
@@ -1038,7 +1054,7 @@ mod tests {
         let mut cmd = Command::new("git");
         cmd.env("GIT_CONFIG_GLOBAL", &home)
             .env("GIT_CONFIG_NOSYSTEM", "1");
-        write_git_config(&cmd, &copy, true).unwrap();
+        write_git_config(&cmd, None, &copy, true).unwrap();
         let mode = copy.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let list = |file: &Path| {
@@ -1055,7 +1071,7 @@ mod tests {
         assert_eq!(list(&copy), list(&home));
         assert_eq!(list(&copy).len(), 6);
         std::fs::write(&home, "[broken").unwrap();
-        assert!(write_git_config(&cmd, &dir.path().join("none"), true).is_err());
+        assert!(write_git_config(&cmd, None, &dir.path().join("none"), true).is_err());
     }
 
     /// An include that depends on the repository holds for a command run there, and the
@@ -1094,12 +1110,11 @@ mod tests {
             (&other, true, ""),
         ] {
             let mut cmd = Command::new("git");
-            cmd.current_dir(cwd)
-                .env("GIT_CONFIG_GLOBAL", &home)
+            cmd.env("GIT_CONFIG_GLOBAL", &home)
                 .env("GIT_CONFIG_NOSYSTEM", "1");
             let copy = tempfile::tempdir_in(&root).unwrap();
             let copy = copy.path().join("copy");
-            write_git_config(&cmd, &copy, network).unwrap();
+            write_git_config(&cmd, Some(cwd), &copy, network).unwrap();
             assert_eq!(std::fs::read_to_string(copy).unwrap(), want, "{cwd:?}");
         }
     }

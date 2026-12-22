@@ -49,7 +49,8 @@ of the dependency fetch.
   cache seed, the lane's toolchains and the directories of `checks` and
   `sccache`. Unlike v2, a step cannot write its checkout.
 - The fetch of main runs in the shared clone and writes only that. It gets no
-  grant of the checkout. A standalone repository is fetched in its checkout.
+  grant of the checkout, but the account's settings for the checkout and its
+  branch apply. A standalone repository is fetched in its checkout.
 - A Git query reads a tree checkout and its clone, and writes neither.
 
 cap grants no home, and Git stops at an account configuration it cannot read.
