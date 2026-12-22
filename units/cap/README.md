@@ -16,6 +16,12 @@ A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
 
+On macOS, while a sandboxed command runs, a process count that a fork or an exit made
+incomplete is a lower bound: the memory limit applies to what it saw. Only
+`census_limit` in `[cap]` of the host file without one complete count stops the
+command: `"60s"` by default, `"0"` never. The file is read again at each such
+count, a bad value keeps the last good one, and the error names the value in force.
+
 With neither a profile nor a writable directory the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
 `build`, `test` and `fetch`. Writable directories alone select `seat`.
@@ -46,11 +52,6 @@ scratch and, except for `seat-agy run`, a temporary home. Seat adaptors receive 
 host file through `HGL_AI_HOST_FILE`. Build and test allow loopback except
 outbound TCP to SSH and the default egress proxy port (3128). The Seatbelt
 fetch profile also denies `.git` and uses a private writable cache.
-While a sandboxed command runs, a process count that a fork or an exit made
-incomplete is a lower bound: the memory limit applies to what it saw. Only
-`census_limit` in `[cap]` of the host file without one complete count stops the
-command: `"60s"` by default, `"0"` never. The file is read again at each such
-count, a bad value keeps the last good one, and the error names the value in force.
 Seatbelt profiles cannot nest. When already confined, cap refuses a new
 profile or writable grant before starting the command.
 
