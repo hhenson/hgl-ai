@@ -158,3 +158,34 @@ async fn an_end_still_stops_a_step_that_runs() {
     assert_eq!(row["not_run_cause"], "ended", "{row}");
     site.worker.drained().await;
 }
+
+/// hgl-ai#3026
+#[tokio::test(start_paused = true)]
+async fn a_cargo_log_with_other_bytes_still_packs_its_programs() {
+    let recipe = r#"[[step]]
+name = "compile"
+parser = "cargo"
+run = '''
+say() { printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$1" "$HGL_AI_BUILD_DIR/$1"; }
+for name in one two; do printf "$name" > "$HGL_AI_BUILD_DIR/$name"; done
+printf 'caf\351\n'
+say one
+printf 'caf\351\n'
+say two
+printf 'caf\351\n'
+'''
+"#;
+    let site = Site::new(recipe).await;
+    for (id, reused) in [(FIRST, None), (SECOND, Some(FIRST))] {
+        site.submit(id).await;
+        let row = site.ended(id).await;
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["reused"]["from"].as_str(), reused, "{row}");
+        site.worker.drained().await;
+    }
+    let packed = site.fixture.lane.cfg.root.join("artifacts").join(FIRST);
+    for name in ["one", "two"] {
+        let program = packed.join("pack/bin").join(name);
+        assert_eq!(fs::read_to_string(program).unwrap(), name);
+    }
+}
