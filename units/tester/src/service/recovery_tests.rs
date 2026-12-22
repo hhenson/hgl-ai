@@ -190,13 +190,15 @@ async fn check_lost_cap_result(block_rotation: bool) {
     mkdir("pack/tests");
     let program = dir.join("pack/tests/check");
     let inline = r#"<testcase name="inline"><failure/></testcase>"#;
+    let marks = mkdir("marks");
+    let mark = format!("{marks}/mark");
     let report = r#"<testcase name="saved"><failure/></testcase>"#;
     std::fs::write(
         &program,
         format!(
             r#"#!/bin/sh
 set -eu
-if test -f report.xml; then
+if ! mkdir "{mark}" 2>/dev/null; then
     echo 'retry log'
 else
     echo '<testsuite>{inline}</testsuite>'
@@ -208,6 +210,7 @@ fi
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut launcher = w.lane.launcher.clone();
+    launcher.marks.push(marks.into());
     let first_log = dir.join("suite@first.log");
     launcher.before_result = Some(Arc::new(move |file| {
         if first_log.exists() {
@@ -216,7 +219,7 @@ fi
         }
     }));
     let job = lane::Prepared {
-        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default() },
+        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default(), states: Default::default() },
         ws,
         recipe: crate::Recipe::parse("repo='demo'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='junit'\nartifacts=['*.xml']").unwrap(),
         opts: driver::Options { release: true, log_dir: dir.clone(), times: 1, ..Default::default() },

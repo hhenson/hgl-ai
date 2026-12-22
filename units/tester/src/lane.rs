@@ -23,7 +23,7 @@ use std::{
     sync::Arc,
 };
 
-mod cleanup;
+pub(crate) mod cleanup;
 
 #[derive(Deserialize)]
 pub struct Settings {
@@ -524,6 +524,7 @@ impl Lane {
             input_root: root,
             inputs,
             sdk: self.cfg.sdk.clone(),
+            states: Default::default(),
         };
         Ok(Prepared {
             exec,

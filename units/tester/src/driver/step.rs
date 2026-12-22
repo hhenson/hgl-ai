@@ -27,6 +27,22 @@ pub(super) struct Completion {
     pub unreachable: bool,
 }
 
+/// One execution of a step: its workspace, and its command there.
+struct Attempt {
+    ws: Workspace,
+    spec: StepSpec,
+}
+
+impl Attempt {
+    /// Only to report an attempt that got no workspace.
+    fn shared(ws: &Workspace, spec: &StepSpec) -> Self {
+        Self {
+            ws: ws.clone(),
+            spec: spec.clone(),
+        }
+    }
+}
+
 impl StepSummary {
     // The supervisor can measure a reaped process even when cap's result
     // was lost. Record these observations before classifying the attempt.
@@ -129,6 +145,74 @@ impl StepContext<'_> {
         })
     }
 
+    /// Every step `step` is declared to build on, directly or through another.
+    fn prerequisites(&self, step: &Step) -> Vec<String> {
+        let direct = |step: &Step| {
+            step.needs().into_iter().filter_map(|need| match need {
+                Need::Step(name) => Some(name),
+                _ => None,
+            })
+        };
+        let mut wanted: std::collections::BTreeSet<_> = direct(step).collect();
+        let mut after = Vec::new();
+        // A recipe puts each prerequisite before the steps that need it.
+        for earlier in self.recipe.steps.iter().rev() {
+            if wanted.contains(&earlier.name) {
+                wanted.extend(direct(earlier));
+                after.push(earlier.name.clone());
+            }
+        }
+        after.reverse();
+        after
+    }
+
+    /// Set up one attempt. Its paths take the place of the shared ones.
+    fn attempt(&self, spec: &StepSpec, cancel: &Cancel) -> Result<Attempt, Box<StepRun>> {
+        match self.exec.attempt(self.ws, spec, cancel) {
+            Ok(ws) => {
+                let mut spec = spec.clone();
+                for (_, value) in &mut spec.env {
+                    *value = self.ws.rebase(&ws, value);
+                }
+                Ok(Attempt { ws, spec })
+            }
+            Err(e) => {
+                let (why, unreachable) = match e {
+                    HostError::Unreachable(why) => (why, true),
+                    HostError::Failed(why) => (why, false),
+                };
+                Err(Box::new(StepRun {
+                    stopped: cancel.is_cancelled(),
+                    unreachable,
+                    error: Some(format!("could not prepare a clean workspace: {why}")),
+                    ..Default::default()
+                }))
+            }
+        }
+    }
+
+    /// The reports that are in a workspace before its attempt runs. They
+    /// cannot judge that attempt.
+    fn inherited(
+        &self,
+        step: &Step,
+        attempt: &Attempt,
+        cancel: &Cancel,
+    ) -> std::io::Result<ArtifactVersions> {
+        let mut seen = ArtifactVersions::new();
+        if !step.artifacts.is_empty() {
+            let copies = tempfile::tempdir_in(&self.opts.log_dir)?;
+            let target = crate::exec::ArtifactTarget {
+                dir: copies.path(),
+                seen: &mut seen,
+            };
+            let env = &attempt.spec.env;
+            self.exec
+                .collect(&attempt.ws, &step.cwd, &step.artifacts, env, target, cancel);
+        }
+        Ok(seen)
+    }
+
     pub fn prepare(&self, index: usize, step: &Step) -> Result<StepSpec, HostError> {
         let exec = self.exec;
         let scratch = crate::exec::step_tmp(&self.scratch_root, index);
@@ -194,6 +278,7 @@ impl StepContext<'_> {
                 .is_some_and(|a| a.host.allows_slices),
             track_profile: false,
             scratch: Some(scratch),
+            after: self.prerequisites(step),
             name: step.name.clone(),
             script,
             cwd: step.cwd.clone(),
@@ -229,10 +314,41 @@ impl StepContext<'_> {
         cancel: &Cancel,
         retrying: impl FnOnce(),
     ) -> Completion {
+        let done = self.attempts(step, &spec, st, cancel, retrying);
+        // Without proof that the attempt ended, its workspace is still in use.
+        if !done.unreachable {
+            let needed = Need::Step(step.name.clone());
+            let keep = done.summary.status == StepStatus::Pass
+                && self
+                    .recipe
+                    .steps
+                    .iter()
+                    .any(|s| s.needs().contains(&needed));
+            self.exec.settle(&spec, keep);
+        }
+        done
+    }
+
+    fn attempts(
+        &self,
+        step: &Step,
+        spec: &StepSpec,
+        st: StepSummary,
+        cancel: &Cancel,
+        retrying: impl FnOnce(),
+    ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
         let mut versions = ArtifactVersions::new();
-        let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
-        let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run, 1);
+        let (at, run) = match self.attempt(spec, cancel) {
+            Ok(at) => {
+                let run = self
+                    .exec
+                    .run_step(&at.ws, &at.spec, &self.log(step), cancel);
+                (at, run)
+            }
+            Err(run) => (Attempt::shared(self.ws, spec), *run),
+        };
+        let mut first = self.finish(step, &at, st.clone(), cancel, &mut versions, run, 1);
         // An explicit count requests exactly that many executions. Keep
         // failures visible even when a later repetition passes.
         if self.opts.times > 1 {
@@ -247,16 +363,26 @@ impl StepContext<'_> {
                         {
                             break;
                         }
-                        let mut repeat_spec = spec.clone();
-                        repeat_spec.log_budget =
-                            spec.log_budget.saturating_sub(first.summary.log_bytes);
-                        let run = self.exec.run_step(self.ws, &repeat_spec, &logs, cancel);
+                        let (at, run) = match self.attempt(spec, cancel) {
+                            Ok(mut at) => {
+                                versions = self.inherited(step, &at, cancel)?;
+                                at.spec.log_budget =
+                                    spec.log_budget.saturating_sub(first.summary.log_bytes);
+                                let run = self.exec.run_step(&at.ws, &at.spec, &logs, cancel);
+                                (at, run)
+                            }
+                            // Nothing ran, so the log is not this repetition's.
+                            Err(run) => {
+                                std::fs::write(&logs, [])?;
+                                (Attempt::shared(self.ws, spec), *run)
+                            }
+                        };
                         // Each repetition owns its reports. Preserve relative
                         // offsets into every earlier file, even on name reuse.
                         let mut attempt = st.clone();
                         attempt.artifacts = vec![];
                         let mut next =
-                            self.finish(step, &repeat_spec, attempt, cancel, &mut versions, run, n);
+                            self.finish(step, &at, attempt, cancel, &mut versions, run, n);
                         let offset = first.summary.log_bytes;
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
@@ -319,13 +445,32 @@ impl StepContext<'_> {
             return first;
         }
         let started = Instant::now();
-        if let Err(check) = self.verify_retry(&spec, cancel, started) {
+        if let Err(check) = self.verify_retry(spec, cancel, started) {
             first.verification_failed(*check);
             return first;
         }
+        // The first attempt has its result and reports. Its workspace goes.
+        let clean = self.attempt(spec, cancel).and_then(|at| {
+            let seen = self.inherited(step, &at, cancel).map_err(|e| StepRun {
+                error: Some(format!("could not list the reports before a retry: {e}")),
+                ..Default::default()
+            })?;
+            Ok((at, seen))
+        });
         if cancel.is_cancelled() {
             return first;
         }
+        let mut at = match clean {
+            Ok((at, seen)) => {
+                versions = seen;
+                at
+            }
+            Err(run) => {
+                first.unreachable = run.unreachable;
+                first.summary.reason = run.error.map(|e| format!("no retry: {e}"));
+                return first;
+            }
+        };
         // Keep STEP.log as the source of final diagnostic ranges for old clients.
         // '@' is outside the recipe step alphabet. A start error can leave no log.
         let earlier = self.opts.log_dir.join(format!("{}@first.log", step.name));
@@ -337,17 +482,16 @@ impl StepContext<'_> {
                 return first;
             }
         };
-        let mut retry_spec = spec.clone();
-        retry_spec.log_budget = spec.log_budget.saturating_sub(first.summary.log_bytes);
-        retry_spec.time = spec.time.saturating_sub(started.elapsed());
-        let run = if retry_spec.time.is_zero() {
+        at.spec.log_budget = spec.log_budget.saturating_sub(first.summary.log_bytes);
+        at.spec.time = spec.time.saturating_sub(started.elapsed());
+        let run = if at.spec.time.is_zero() {
             StepRun {
                 limit: Some("time"),
                 ..Default::default()
             }
         } else {
             self.exec
-                .run_step(self.ws, &retry_spec, &self.log(step), cancel)
+                .run_step(&at.ws, &at.spec, &self.log(step), cancel)
         };
         if run.exit.is_none() && (run.stopped || run.limit.is_some()) {
             // A launch refused after rotation is not a second execution.
@@ -388,11 +532,10 @@ impl StepContext<'_> {
                 *path = saved_path(path);
             }
         }
-        // Keep the first inventory so an unchanged XML report cannot judge the retry.
         let mut retry = st;
         retry.first_attempt = Some(first.take_first_attempt());
         let failed = first.summary;
-        let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run, 1);
+        let mut done = self.finish(step, &at, retry, cancel, &mut versions, run, 1);
         let result = &mut done.summary;
         // A successful process exit alone cannot overturn a reported failure.
         // Only fresh artifacts or this invocation's inline XML reach the parser.
@@ -430,7 +573,7 @@ impl StepContext<'_> {
     fn finish(
         &self,
         step: &Step,
-        spec: &StepSpec,
+        Attempt { ws, spec }: &Attempt,
         mut st: StepSummary,
         cancel: &Cancel,
         versions: &mut ArtifactVersions,
@@ -438,7 +581,6 @@ impl StepContext<'_> {
         attempt: u32,
     ) -> Completion {
         let exec = self.exec;
-        let ws = self.ws;
         let log_dir = &self.opts.log_dir;
         let log = self.log(step);
         st.start_offset_ms = r
@@ -670,14 +812,19 @@ fn packed_completion(
     };
     path("pack/tests");
     let program = root.join("pack/tests/check");
+    let marks = PathBuf::from(path("marks"));
+    let mark = marks.join("mark").display().to_string();
 
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut launcher = Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit);
+    launcher.marks.push(marks);
     let exec = Local {
-        launcher: Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit),
+        launcher,
         input_root: root.clone(),
         inputs: Default::default(),
         sdk: Default::default(),
+        states: Default::default(),
     };
     let opts = Options {
         release: true,
@@ -693,7 +840,10 @@ fn packed_completion(
         opts: &opts,
         recipe,
         build_stop: &cancel,
-        build_env: vec![],
+        // An attempt leaves nothing in the next one's workspace. A script that
+        // must tell them apart makes this directory outside of it. Cap lets it
+        // write there because the launcher names the parent in `marks`.
+        build_env: vec![("MARK".into(), mark)],
         scratch_root: exec.prepare_step_dirs(&ws, &[0]).unwrap(),
     };
     let mut spec = ctx.prepare(0, step).unwrap();
@@ -959,7 +1109,7 @@ fn failed_rotation_keeps_original_inline_and_artifact_ranges_readable() {
     let script = format!(
         r#"#!/bin/sh
 set -eu
-if test -f report.xml; then
+if ! mkdir "$MARK" 2>/dev/null; then
     echo 'retry log'
 else
     echo '<testsuite>{inline}</testsuite>'
@@ -1036,7 +1186,7 @@ fn retry_needs_a_unique_named_case_across_inline_and_saved_xml() {
             let script = format!(
                 r#"#!/bin/sh
 set -eu
-if test -f failed.xml; then
+if ! mkdir "$MARK" 2>/dev/null; then
   printf '%s\n' '<testsuite name="s">{retry}</testsuite>' >fresh.xml
   printf '%s\n' '{open}<testsuite name="s">{retry_stdout}</testsuite>{close}'
 else
@@ -1159,7 +1309,7 @@ REPORT"#,
             let script = format!(
                 r#"#!/bin/sh
 set -eu
-if test -f report.xml; then
+if ! mkdir "$MARK" 2>/dev/null; then
   pass='<testsuite><testcase name="x"/></testsuite>'
   {retry}
 else
@@ -1208,10 +1358,9 @@ fn inline_suites_keep_separate_results_and_require_all_failures_to_pass() {
             let script = format!(
                 r#"#!/bin/sh
 set -eu
-if test -f ran && test -n '{retry}'; then
+if ! mkdir "$MARK" 2>/dev/null && test -n '{retry}'; then
   echo '{retry}'
 else
-  touch ran
   echo '{fail}'
   echo 'elapsed < 1s' >&2
   echo '{second}'
@@ -1253,10 +1402,9 @@ echo '<testsuite><testcase name="y"><failure/></testcase></testsuite>' >z.xml"#
             let script = format!(
                 r#"#!/bin/sh
 set -eu
-if test -f ran; then
+if ! mkdir "$MARK" 2>/dev/null; then
   echo '<testsuite><testcase name="x"/></testsuite>' >fresh.xml
 else
-  touch ran
   bad='<testsuite><testcase name="x"><failure/></testcase>'
   {first}
 fi
@@ -1300,21 +1448,27 @@ fn colliding_xml_failures_cannot_be_cleared_by_report_paths() {
                 r#"#!/bin/sh
 set -eu
 pass='<testsuite name="s"><testcase classname="c" name="x"/></testsuite>'
-if test -f b.xml; then
+if ! mkdir "$MARK" 2>/dev/null; then
   {retry}
-else
-  echo "<!--initial-->$pass" >a.xml
-  echo '<testsuite name="s"><testcase classname="c" name="x"><failure/></testcase></testsuite>' >b.xml
 fi
 "#
             );
-            let got = packed_suite(
-                dir.path().canonicalize().unwrap(),
-                &recipe,
-                &script,
-                1,
-                PIPED_LOG_BYTES,
-            );
+            // Both attempts find these reports in their workspace.
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir(root.join("pack")).unwrap();
+            for (name, body) in [
+                (
+                    "a.xml",
+                    r#"<!--initial--><testsuite name="s"><testcase classname="c" name="x"/></testsuite>"#,
+                ),
+                (
+                    "b.xml",
+                    r#"<testsuite name="s"><testcase classname="c" name="x"><failure/></testcase></testsuite>"#,
+                ),
+            ] {
+                std::fs::write(root.join("pack").join(name), body).unwrap();
+            }
+            let got = packed_suite(root, &recipe, &script, 1, PIPED_LOG_BYTES);
             assert_eq!(got.exit, Some(0), "{got:?}");
             assert!(got.first_attempt.is_some());
             assert_eq!(got.artifacts.len(), fresh, "{retry}: {got:?}");
@@ -1414,7 +1568,7 @@ fn incomplete_xml_cannot_clear_a_failure_or_produce_a_pass() {
             let script = format!(
                 r#"#!/bin/sh
 out=first.xml
-if test -f "$out"; then out=second.xml; fi
+if ! mkdir "$MARK" 2>/dev/null; then out=second.xml; fi
 cat >"$out" <<'REPORT'
 <testsuite><testcase name="done">{result}</testcase>{tail}
 REPORT
@@ -1501,22 +1655,159 @@ fn zero_exit_packed_failure_after_the_last_retained_byte_cannot_pass() {
         let root = dir.path().canonicalize().unwrap();
         let script = format!(
             r#"#!/bin/sh
-if test -e ran; then
+if ! mkdir "$MARK" 2>/dev/null; then
   echo 'test x ... FAILED'
-  touch twice
+  touch "$MARK/twice"
 else
   echo 'test x ... {first}'
-  touch ran
 fi
 "#
         );
         // Spend the entire budget on the first complete line.
         let budget = format!("test x ... {first}\n").len() as u64;
         let result = packed_suite(root.clone(), &recipe, &script, times, budget);
-        assert!(root.join("pack/twice").exists(), "{result:?}");
+        assert!(root.join("marks/mark/twice").exists(), "{result:?}");
         assert_eq!(result.exit, Some(0));
         assert_eq!(result.status, StepStatus::NotRun);
         assert!(!result.flaky);
         assert_eq!(result.first_attempt.is_some(), times == 1);
     }
+}
+
+/// Two steps that run at the same time, one that builds on the first, and one
+/// whose first attempt leaves a file that would fail its retry.
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn packed_steps_and_retries_share_only_declared_state() {
+    use crate::exec::{launch::Launcher, local::Local};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = |name: &str| {
+        let p = root.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p.display().to_string()
+    };
+    let ws = Workspace {
+        src: path("pack"),
+        build: path("out"),
+        tmp: path("scratch"),
+    };
+    path("pack/tests");
+    let program = root.join("pack/tests/check");
+    let script = r#"#!/bin/sh
+set -eu
+meet() { # Both sides pass only once both have written.
+  if test "$1" = left; then echo >"$MARK/one"; read -r _ <"$MARK/two"
+  else read -r _ <"$MARK/one"; echo >"$MARK/two"; fi
+}
+# A side that fails must not leave the other waiting.
+trap 'code=$?; test $code = 0 || { echo >"$MARK/one"; echo >"$MARK/two"; }; exit $code' EXIT
+test "$(cat input)" = packed
+case "$1" in
+left | right)
+  test ! -e state
+  test ! -e "$HGL_AI_BUILD_DIR/state"
+  echo "$1" >state
+  echo "$1" >"$HGL_AI_BUILD_DIR/state"
+  echo "$1" >input
+  meet "$1"
+  test "$(cat state "$HGL_AI_BUILD_DIR/state" input)" = "$(printf '%s\n' "$1" "$1" "$1")"
+  echo packed >input ;;
+after)
+  test "$(cat state)" = left
+  test "$(cat "$HGL_AI_BUILD_DIR/state")" = left ;;
+flaky)
+  test ! -e state
+  test ! -e stale
+  test ! -e "$TMPDIR/stale"
+  touch stale "$TMPDIR/stale"
+  echo changed >input
+  ! mkdir "$MARK/flaky" 2>/dev/null ;;
+esac
+"#;
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("pack/input"), "packed\n").unwrap();
+    let mark = path("mark");
+    // Held open here, so that neither side waits for the other to open it.
+    let _pipes = ["one", "two"].map(|name| {
+        let pipe = root.join("mark").join(name);
+        let status = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(status.unwrap().success());
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(pipe)
+            .unwrap()
+    });
+    let mut text = "repo='fixture'\n".to_owned();
+    for (name, needs) in [
+        ("left", ""),
+        ("right", ""),
+        ("after", "'step:left'"),
+        ("flaky", ""),
+    ] {
+        text.push_str(&format!(
+            "[[step]]\nname='{name}'\nrun='tests/check {name}'\nneeds=[{needs}]\n"
+        ));
+    }
+    let mut launcher = Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit);
+    launcher.marks.push(root.join("mark"));
+    let exec = Local {
+        launcher,
+        input_root: root.clone(),
+        inputs: Default::default(),
+        sdk: Default::default(),
+        states: Default::default(),
+    };
+    let opts = Options {
+        release: true,
+        times: 1,
+        keep_going: true,
+        log_dir: root.clone(),
+        env: vec![
+            ("MARK".into(), mark),
+            ("HGL_AI_BUILD_DIR".into(), ws.build.clone()),
+        ],
+        ..Default::default()
+    };
+    let done = super::drive_at_width::<2>(
+        &exec,
+        &ws,
+        &Recipe::parse(&text).unwrap(),
+        &Default::default(),
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    let rows: Vec<_> = done
+        .summary
+        .steps
+        .iter()
+        .map(|s| (s.name.as_str(), s.status, s.flaky))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("left", StepStatus::Pass, false),
+            ("right", StepStatus::Pass, false),
+            ("after", StepStatus::Pass, false),
+            ("flaky", StepStatus::Pass, true),
+        ],
+        "{:?}",
+        done.summary
+    );
+    // The unpacked files were read only, and no copy outlives the run.
+    assert_eq!(
+        std::fs::read_to_string(root.join("pack/input")).unwrap(),
+        "packed\n"
+    );
+    assert!(!root.join("pack/state").exists());
+    drop(exec);
+    let left = std::fs::read_dir(root.join("scratch")).unwrap();
+    assert!(
+        left.map(|e| e.unwrap().file_name().into_string().unwrap())
+            .all(|name| !name.ends_with(".run"))
+    );
 }

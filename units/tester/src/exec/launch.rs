@@ -62,6 +62,9 @@ pub(crate) const PIPED_LOG_BYTES: u64 = 64 << 20;
 pub struct Launcher {
     #[cfg(all(test, feature = "integration"))]
     pub(crate) before_result: Option<ResultProbe>,
+    /// Directories outside the workspace where a test's script marks its attempts.
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) marks: Vec<PathBuf>,
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
 }
@@ -176,6 +179,8 @@ impl Launcher {
         Launcher {
             #[cfg(all(test, feature = "integration"))]
             before_result: None,
+            #[cfg(all(test, feature = "integration"))]
+            marks: Vec::new(),
             fenced: Default::default(),
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
@@ -218,6 +223,9 @@ impl Launcher {
         } else {
             None
         };
+        let writable = roots.iter().map(|p| p.to_path_buf());
+        #[cfg(all(test, feature = "integration"))]
+        let writable = writable.chain(self.marks.iter().cloned());
         Ok(Launch {
             #[cfg(all(test, feature = "integration"))]
             before_result: self.before_result.clone(),
@@ -229,7 +237,7 @@ impl Launcher {
             packed: false,
             fenced: self.fenced.clone(),
             recorded,
-            roots: roots.iter().map(|p| p.to_path_buf()).collect(),
+            roots: writable.collect(),
             diagnostics: None,
             registration: None,
             profile: match what {

@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+mod state;
 type Identities = Vec<(u64, u64, u32)>;
 
 /// The supervisor owns the work directory above the writable pack. Start
@@ -68,6 +69,7 @@ pub struct Local {
     pub input_root: PathBuf,
     pub inputs: BTreeMap<PathBuf, Input>,
     pub sdk: BTreeMap<String, String>,
+    pub states: state::States,
 }
 
 // Run packed entry points with literal arguments. Some packs first unpack a
@@ -205,6 +207,20 @@ impl Executor for Local {
             Ok(root.display().to_string())
         };
         create().map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn attempt(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        cancel: &Cancel,
+    ) -> Result<Workspace, HostError> {
+        self.states
+            .attempt(ws, step, cancel)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+    fn settle(&self, step: &StepSpec, keep: bool) {
+        self.states.settle(&step.name, keep);
     }
 
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
