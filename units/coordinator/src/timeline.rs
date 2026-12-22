@@ -62,9 +62,14 @@ struct Event {
     kind: String,
 }
 
-/// The task's retained turn events in EVT order, and the place through
-/// which the state unit has folded the timeline (none when it is absent).
-pub(crate) async fn turns(hub: &dyn Hub, task: &Task) -> Result<(Vec<(String, u64)>, Option<u64>)> {
+/// The task's retained events of one kind in EVT order, and the place
+/// through which the state unit has folded the timeline (none when it is
+/// absent).
+pub(crate) async fn events(
+    hub: &dyn Hub,
+    task: &Task,
+    kind: &str,
+) -> Result<(Vec<(String, u64)>, Option<u64>)> {
     let Some(parts) = read_parts(hub, task).await? else {
         return Ok((Vec::new(), None));
     };
@@ -72,7 +77,7 @@ pub(crate) async fn turns(hub: &dyn Hub, task: &Task) -> Result<(Vec<(String, u6
     let mut turns: Vec<_> = parts
         .into_iter()
         .flat_map(|p| p.rows)
-        .filter(|e| e.kind == "evt.bridge.turn")
+        .filter(|e| e.kind == kind)
         .map(|e| (e.id, e.place))
         .collect();
     turns.sort_by_key(|(_, at)| *at);

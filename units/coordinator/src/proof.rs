@@ -20,10 +20,11 @@ pub(crate) struct Proofs {
     #[serde(default)]
     observed: BTreeMap<String, EffortHistory>,
     conflict: bool,
-    // Contradictory reviewer answers block the review stage, but leave an
-    // independent architect signoff to be judged on its own evidence.
-    #[serde(default)]
-    review_conflict: bool,
+    // Contradictory reviewer answers block the review stage for their PR
+    // and head, on every visit, but leave an independent architect signoff
+    // and other heads to be judged on their own evidence.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    review_conflicts: BTreeSet<(u64, String)>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -127,8 +128,25 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
 }
 
 impl Seen {
+    pub(crate) fn target(&self) -> (u64, String) {
+        (self.pr, self.head.clone())
+    }
+
     fn signoff(&self) -> bool {
         matches!(self.reviewer, Some(Seat::Control { .. }))
+    }
+
+    /// A signoff after its sender's revocation cutoff still folds to an
+    /// earlier original at or below it. That original can be delivered
+    /// late, so the task timeline must show it first.
+    pub(crate) fn revoked_before(&self, settings: &LandingSettings) -> Option<u64> {
+        self.signoff()
+            .then(|| settings.cutoff_below(&self.sender, self.seq))
+            .flatten()
+    }
+
+    pub(crate) fn same_original(&self, other: &Seen) -> bool {
+        !self.original.is_empty() && self.original == other.original && self.seq < other.seq
     }
 
     // The bridge resolves a tier from its host configuration. Check the
@@ -263,7 +281,8 @@ impl Proofs {
                 if old.signoff() || copy.signoff() {
                     self.conflict = true;
                 } else {
-                    self.review_conflict = true;
+                    self.review_conflicts.insert(old.target());
+                    self.review_conflicts.insert(copy.target());
                 }
             }
             old.seq = first;
@@ -273,11 +292,18 @@ impl Proofs {
         }
     }
 
-    pub fn mark_conflict(&mut self, signoff: bool) {
+    /// An earlier copy of this original has already been folded.
+    pub fn has_earlier(&self, seen: &Seen, cutoff: u64) -> bool {
+        self.seen
+            .values()
+            .any(|s| s.seq <= cutoff && s.same_original(seen))
+    }
+
+    pub fn mark_conflict(&mut self, signoff: bool, targets: &[(u64, String)]) {
         if signoff {
             self.conflict = true;
         } else {
-            self.review_conflict = true;
+            self.review_conflicts.extend(targets.iter().cloned());
         }
     }
 
@@ -545,7 +571,7 @@ impl Proofs {
             receipts,
             signed,
             findings,
-            conflict: conflict || self.review_conflict,
+            conflict: conflict || self.review_conflicts.contains(&(c.pr, c.head.clone())),
             past,
             requests: &self.requests,
         })

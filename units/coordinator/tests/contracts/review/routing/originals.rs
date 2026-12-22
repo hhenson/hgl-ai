@@ -487,40 +487,138 @@ async fn a_new_id_copy_cannot_restore_a_revoked_signoff() {
     for (case, signed) in [
         ("copy", false),
         ("copy-first", false),
+        ("ready-between", false),
         ("independent", true),
     ] {
         let (p, unit, ctx, m) = setup_route(19, true, true).await;
         let answering = p.answer_requests(&unit).await;
         let mut d = service();
-        let original = arch(8, HEAD);
-        d.landing = serde_json::from_value(json!({
-            "github":{"gate":{"demo":{"review_receipt":false,"tiers":{"3":{"review_receipt":true}},
-                "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"]}}},
-            "landing":{"overriders":[],"revoked":[{"identity":original.env.sender,"through_seq":8}]}
-        }))
-        .unwrap();
+        let mut original = arch(8, HEAD);
+        inject(&p, &mut original);
         // Published again under a fresh ID and time, after the cutoff.
         let mut copy = original.clone();
         copy.env.id = "copy-of-revoked-signoff".into();
         copy.env.time += chrono::TimeDelta::seconds(5);
-        copy.place.seq = 9;
         if case == "independent" {
             copy.body["evidence"] = json!("A separate review after the cutoff");
         }
-        let order = if case == "copy-first" {
-            [&copy, &original]
-        } else {
-            [&original, &copy]
+        inject(&p, &mut copy);
+        d.landing = serde_json::from_value(json!({
+            "github":{"gate":{"demo":{"review_receipt":false,"tiers":{"3":{"review_receipt":true}},
+                "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"]}}},
+            "landing":{"overriders":[],"revoked":[
+                {"identity":original.env.sender,"through_seq":original.place.seq}]}
+        }))
+        .unwrap();
+        let timeline = || async {
+            let rows: Vec<_> = [&original, &copy]
+                .map(|e| json!({"place":e.place.seq,"id":e.env.id,"kind":e.env.kind}))
+                .into();
+            let doc = json!({"repo":"demo","issue":12,"rows":rows,
+                "folded":{"id":copy.env.id,"place":copy.place.seq}});
+            p.connect("state")
+                .doc_create("doc.state.timeline.demo.12", doc)
+                .await
+                .unwrap();
         };
-        for e in order {
-            assert_eq!(d.handle(&ctx, e).await, Handled::Done, "{case}");
+        if case == "ready-between" {
+            // The original is retained but not yet delivered. Until the
+            // timeline shows what precedes the copy, Ready asks for a
+            // signoff rather than crediting the copy.
+            let waiting = Handled::Stuck("waiting for retained signoff history".into());
+            assert_eq!(d.handle(&ctx, &copy).await, waiting);
+            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+            assert_eq!(all(&p, "note.signoff").len(), 1);
+            timeline().await;
+            assert_eq!(d.handle(&ctx, &copy).await, Handled::Done);
+            assert_eq!(all(&p, "note.signoff").len(), 1);
+            assert_eq!(d.handle(&ctx, &original).await, Handled::Done);
+        } else {
+            if case != "copy" {
+                timeline().await;
+            }
+            let order = if case == "copy" {
+                [&original, &copy]
+            } else {
+                [&copy, &original]
+            };
+            for e in order {
+                assert_eq!(d.handle(&ctx, e).await, Handled::Done, "{case}");
+            }
+            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
         }
-        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
         assert_eq!(
             all(&p, "note.signoff").len(),
             usize::from(!signed),
             "{case}"
         );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_same_id_answer_conflict_stays_with_its_pr_and_head() {
+    for case in ["next", "return"] {
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let mut first = receipt(&asks(&p)[0], 41, NEON, "clean");
+        inject(&p, &mut first);
+        let mut copy = first.clone();
+        copy.place.seq = first.place.seq + 1;
+        copy.body["limitations"] = json!("new limitations");
+        play(&ctx, &first).await;
+        play(&ctx, &copy).await;
+        play(&ctx, &changed(50)).await;
+        assert_eq!(decisions(&p, "escalate").len(), 1);
+        let before = asks(&p).len();
+        let events = if case == "next" {
+            // A writer link to NEXT, then its read and Ready.
+            let mut push = pr(51, "synchronized-with-files", NEXT, Some(12));
+            push.body["whole"] = json!(true);
+            let mut w = writer(53);
+            w.body["id"] = json!("20261220T090000Z-next");
+            w.body["start_head"] = json!(HEAD);
+            w.body["end_head"] = json!(NEXT);
+            w.body["family"] = json!("gpt");
+            vec![
+                push,
+                pr(52, "read", NEXT, Some(12)),
+                w,
+                pr(54, "unlabelled", NEXT, None),
+                ready(55, NEXT, Some(40)),
+            ]
+        } else {
+            // Push away and back, then a fresh read and Ready on HEAD.
+            vec![
+                regressions::sync(51, NEXT, 77),
+                regressions::sync(52, HEAD, 78),
+                pr(53, "read", HEAD, None),
+                pr(54, "unlabelled", HEAD, None),
+                ready(55, HEAD, Some(40)),
+            ]
+        };
+        for e in &events {
+            play(&ctx, e).await;
+        }
+        play(&ctx, &changed(56)).await;
+        let choice = one(&ctx).await.choice.unwrap();
+        if case == "next" {
+            assert_eq!(choice.head, NEXT);
+            assert_eq!(asks(&p).len(), before + 1, "NEXT is reviewed");
+            assert_eq!(decisions(&p, "escalate").len(), 1);
+        } else {
+            assert_eq!(choice.head, HEAD);
+            assert_eq!(asks(&p).len(), before, "HEAD stays blocked");
+            let last = decisions(&p, "escalate");
+            assert!(last.len() >= 2);
+            assert!(
+                last.last().unwrap().body["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("conflicting")
+            );
+        }
         assert!(answering.findings().is_empty());
     }
 }

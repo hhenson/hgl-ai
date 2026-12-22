@@ -30,9 +30,10 @@ pub(crate) struct Writers {
 struct Legacy {
     starts: BTreeSet<String>,
     done: BTreeSet<String>,
-    // Every event the old row acknowledged precedes the first fold after
-    // the upgrade. Deliveries held for recovery raise this place. Only a
-    // timeline folded through it can show every candidate for a key.
+    // The newest place this task has folded since the upgrade, or held
+    // for recovery. A delayed first delivery can sit below history the old
+    // row acknowledged, so every later fold raises it. Only a timeline
+    // folded through it can show every candidate for a key.
     #[serde(default)]
     through: Option<u64>,
 }
@@ -280,8 +281,8 @@ impl Writers {
         }
         let owed = self.legacy.done.clone();
         let legacy = !self.legacy.starts.is_empty() || !owed.is_empty();
-        if legacy && self.legacy.through.is_none() {
-            self.legacy.through = trigger;
+        if legacy {
+            self.legacy.through = self.legacy.through.max(trigger);
         }
         if starts.is_empty() && owed.is_empty() {
             return Ok(());
@@ -325,7 +326,7 @@ impl Writers {
                 consider(&m)?;
             }
         }
-        let (retained, folded) = crate::timeline::turns(hub, task).await?;
+        let (retained, folded) = crate::timeline::events(hub, task, "evt.bridge.turn").await?;
         self.uncovered =
             legacy && !matches!((self.legacy.through, folded), (Some(at), Some(f)) if f >= at);
         for (id, place) in retained {
@@ -374,6 +375,11 @@ impl Writers {
                 self.ends.contains_key(&m.env.id) && !self.originals.events.contains_key(&m.env.id)
             }
         }
+    }
+
+    /// Slice 2 history is not yet covered by the task timeline.
+    pub fn uncovered(&self) -> bool {
+        self.uncovered
     }
 
     pub fn mark_conflict(&mut self) -> bool {

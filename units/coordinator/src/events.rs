@@ -21,8 +21,8 @@ pub(crate) enum Fact {
     Closed(Task),
     Turn(Task),
     WriterConflict(Task),
-    // Whether either copy is an architect signoff.
-    ReceiptConflict(Task, bool),
+    // Whether either copy is an architect signoff, and each copy's PR and head.
+    ReceiptConflict(Task, bool, Vec<(u64, String)>),
     Done(Worker, String),
     Other,
 }
@@ -35,7 +35,7 @@ impl Fact {
             | Self::Closed(t)
             | Self::Turn(t)
             | Self::WriterConflict(t)
-            | Self::ReceiptConflict(t, _) => Some(t),
+            | Self::ReceiptConflict(t, _, _) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules | Self::Main | Self::Other | Self::Pull(_) => None,

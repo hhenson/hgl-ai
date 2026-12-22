@@ -164,6 +164,19 @@ impl LandingSettings {
             .iter()
             .any(|r| r.identity == sender && r.through_seq.is_none_or(|n| seq <= n.get()))
     }
+    /// The newest finite cutoff for this sender below `seq`, unless an
+    /// entry already revokes `seq` itself.
+    pub(crate) fn cutoff_below(&self, sender: &str, seq: u64) -> Option<u64> {
+        if self.revoked(sender, seq) {
+            return None;
+        }
+        self._landing
+            .revoked
+            .iter()
+            .filter(|r| r.identity == sender)
+            .filter_map(|r| r.through_seq.map(NonZeroU64::get))
+            .max()
+    }
     pub(crate) fn for_routing(
         &self,
         repo: &str,

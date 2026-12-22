@@ -203,11 +203,12 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
                 .await
                 .unwrap();
         }
-        play(&ctx, &ready(21, HEAD, Some(40))).await;
+        let ready = ready(21, HEAD, Some(40));
         if archive {
             // Only the later start can be fetched by its turn ID. A partial
-            // ordering cannot prove the root. Restore the separate EVT index
-            // after rotating back to the archive and retry on rules alone.
+            // ordering cannot prove the root. Ready waits for the separate
+            // EVT index after rotating back to the archive.
+            stuck(&ctx, &ready).await;
             assert!(asks(&p).is_empty());
             labels(&p, &ctx, 22, "demo", 13, "ordinary").await;
             let rows = [&first, &next]
@@ -221,7 +222,7 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
                 .unwrap();
             assert!(one(&ctx).await.choice.is_ok());
         }
-        play(&ctx, &changed(23)).await;
+        play(&ctx, &ready).await;
         let c = one(&ctx).await.choice.unwrap();
         assert_eq!(c.writers, ["gpt".into(), "previous".into()].into());
         assert_eq!(asks(&p).len(), 1);
@@ -492,7 +493,8 @@ async fn old_rows_recover_full_start_and_completion_identity_from_the_timeline()
             .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}))
             .collect();
         let last = turns.last().unwrap();
-        let doc = json!({"repo":"demo","issue":12,"rows":rows,"folded":{"id":last.env.id,"place":last.place.seq}});
+        let doc =
+            json!({"repo":"demo","issue":12,"rows":rows,"folded":{"id":"event-30","place":30}});
         p.connect("state")
             .doc_create("doc.state.timeline.demo.12", doc)
             .await
@@ -554,7 +556,8 @@ async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
             for m in &mut turns {
                 inject(&p, m);
             }
-            play(&ctx, &ready(20, HEAD, Some(40))).await;
+            let ready = ready(20, HEAD, Some(40));
+            stuck(&ctx, &ready).await;
             assert!(asks(&p).is_empty(), "{archive} {defect}");
             let done = &turns[2];
             let doc = json!({"repo":"demo","issue":12,
@@ -564,7 +567,7 @@ async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
                 .doc_create("doc.state.timeline.demo.12", doc)
                 .await
                 .unwrap();
-            play(&ctx, &changed(21)).await;
+            play(&ctx, &ready).await;
             let valid = defect == "none";
             assert_eq!(one(&ctx).await.choice.is_ok(), valid, "{archive} {defect}");
             assert_eq!(asks(&p).len(), usize::from(valid));
@@ -640,7 +643,8 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
                 let prefix = &all[..all.len() - 1];
                 turn_timeline(&p, prefix, prefix.last().unwrap().place.seq).await;
                 labels(&p, &ctx, 25, "demo", 12, "sensitive").await;
-                play(&ctx, &ready(30, HEAD, Some(40))).await;
+                let ready = ready(30, HEAD, Some(40));
+                stuck(&ctx, &ready).await;
                 assert!(asks(&p).is_empty(), "{case} {archive}");
                 let last = all.last().unwrap();
                 revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
@@ -650,7 +654,7 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
                     doc["folded"] = json!({"id":"event-30","place":30});
                 })
                 .await;
-                play(&ctx, &changed(31)).await;
+                play(&ctx, &ready).await;
             } else {
                 turn_timeline(&p, &all, 30).await;
                 play(&ctx, &ready(30, HEAD, Some(40))).await;
@@ -662,6 +666,52 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
                 usize::from(valid),
                 "{case} {archive} {grow}"
             );
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delayed_first_fold_below_acknowledged_history_waits_for_the_timeline() {
+    for (case, valid) in [
+        ("done-extra", false),
+        ("start-note", false),
+        ("done-exact", true),
+    ] {
+        for archive in [false, true] {
+            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+            let answering = p.answer_requests(&unit).await;
+            let mut turns = replayed_writer(case);
+            for m in &mut turns {
+                inject(&p, m);
+            }
+            for m in &turns[..turns.len() - 1] {
+                play(&ctx, m).await;
+            }
+            slice_two(&p, &ctx, archive).await;
+            // The first fold after the upgrade is a late redelivery of the
+            // first start, below the copy slice 2 acknowledged. A timeline
+            // folded past it but not past Ready still lacks the copy.
+            let all: Vec<_> = turns.iter().collect();
+            let prefix = &all[..all.len() - 1];
+            play(&ctx, &turns[0]).await;
+            turn_timeline(&p, prefix, prefix.last().unwrap().place.seq).await;
+            let ready = ready(30, HEAD, Some(40));
+            stuck(&ctx, &ready).await;
+            assert!(asks(&p).is_empty(), "{case} {archive}");
+            revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
+                let last = all.last().unwrap();
+                doc["rows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"place":last.place.seq,"id":last.env.id,"kind":last.env.kind}));
+                doc["folded"] = json!({"id":"event-30","place":30});
+            })
+            .await;
+            play(&ctx, &ready).await;
+            let choice = one(&ctx).await.choice;
+            assert_eq!(choice.is_ok(), valid, "{case} {archive}: {choice:?}");
+            assert_eq!(asks(&p).len(), usize::from(valid), "{case} {archive}");
             assert!(answering.findings().is_empty());
         }
     }
@@ -696,10 +746,13 @@ async fn slice_two_rows_judge_early_deliveries_only_with_the_timeline() {
                 copy.clone()
             };
             play(&ctx, &early).await;
-            play(&ctx, &ready(30, HEAD, Some(40))).await;
+            let ready = ready(30, HEAD, Some(40));
+            stuck(&ctx, &ready).await;
             assert!(asks(&p).is_empty(), "{case} {archive}");
+            // State folds Ready and the redelivery routes without any
+            // unrelated event.
             turn_timeline(&p, &retained, 30).await;
-            play(&ctx, &changed(31)).await;
+            play(&ctx, &ready).await;
             let choice = one(&ctx).await.choice;
             assert_eq!(choice.is_ok(), valid, "{case} {archive}: {choice:?}");
             assert_eq!(asks(&p).len(), usize::from(valid), "{case} {archive}");
