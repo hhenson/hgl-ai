@@ -168,7 +168,7 @@ fn held() -> Value {
 }
 
 /// What a unit does to a record that it wrote.
-async fn amend(h: &H, unit: &str, name: &str, change: impl FnOnce(&mut Value)) {
+pub(super) async fn amend(h: &H, unit: &str, name: &str, change: impl FnOnce(&mut Value)) {
     let hub = h.p.connect(&h.p.identity(unit));
     let doc = hub.doc_get(name).await.unwrap().unwrap();
     let mut next = doc.value;
@@ -520,9 +520,28 @@ async fn a_direct_test_of_another_seats_build_ends_its_wait() {
     h.check();
 }
 
+/// The builder's record of `build`, as of a gate build: the lander asked for
+/// it, so no seat is its target.
+pub(super) async fn made_a_gate_build(h: &H, build: &str) {
+    amend(h, "builder", &build_doc(build), |record| {
+        record["purpose"] = json!("gate");
+        record.as_object_mut().unwrap().remove("notify");
+        record.as_object_mut().unwrap().remove("notify_parts");
+        record["asked"]["request"]["env"] = json!({"id":"gate-1","kind":"req.builder.run",
+            "v":2,"time":"20261217T000000Z","sender":"lander","about":task()});
+        let body = &mut record["asked"]["request"]["body"];
+        body["purpose"] = json!("gate");
+        body["base"] = json!(HEAD);
+        body["platform"] = json!("linux");
+        body["arch"] = json!("x86_64");
+    })
+    .await;
+}
+
 /// A run that a request asked for is of its build's purpose where the request
 /// names none: a seat's own test of a gate build is a gate run with a target,
 /// by name or by parts, and it ends the seat's wait, passed or failed (#3346).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
     let parts = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
@@ -544,20 +563,7 @@ async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
         }
         let mut note = direct_wrote(&h.p, &to, &row).await;
         row.as_object_mut().unwrap().remove("request");
-        // The lander asked for the build, so no seat is its target.
-        amend(&h, "builder", &build_doc(build), |record| {
-            record["purpose"] = json!("gate");
-            record.as_object_mut().unwrap().remove("notify");
-            record.as_object_mut().unwrap().remove("notify_parts");
-            record["asked"]["request"]["env"] = json!({"id":"gate-1","kind":"req.builder.run",
-                "v":2,"time":"20261217T000000Z","sender":"lander","about":task()});
-            let body = &mut record["asked"]["request"]["body"];
-            body["purpose"] = json!("gate");
-            body["base"] = json!(HEAD);
-            body["platform"] = json!("linux");
-            body["arch"] = json!("x86_64");
-        })
-        .await;
+        made_a_gate_build(&h, build).await;
         note["purpose"] = json!("gate");
         note["status"] = json!(status);
         if status == "fail" {
@@ -598,6 +604,7 @@ async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
 
 /// A custom build that does not compile ends its wait, also where the build
 /// under test was replaced meanwhile: no test ran it, and no other reply comes.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_custom_compile_failure_ends_its_wait_after_its_artifact_was_replaced() {
     let mut h = H::new(json!([])).await;

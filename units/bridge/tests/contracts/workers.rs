@@ -1800,6 +1800,71 @@ async fn a_distilling_role_has_a_last_turn_and_a_moved_topic_a_new_binding() {
     w.check();
 }
 
+/// A bound worker's own test of a gate build, named by the worker's parts and
+/// answered to its own inbox, after a restart (#3346).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_workers_own_test_of_a_gate_build_ends_its_wait() {
+    let (run, build) = ("20261217-020000-000002", "20261217-000000-aaaaaa");
+    let seat = json!(worker("impl"));
+    for (explicit, status) in [
+        (false, "pass"),
+        (false, "fail"),
+        (true, "pass"),
+        (true, "fail"),
+    ] {
+        let case = format!("explicit: {explicit}, {status}");
+        let mut w = W::new().await;
+        w.roles.answers(quiet());
+        let mut body = json!({"repo":"demo","id":run,"kind":"custom","build":build,
+            "steps":["unit"]});
+        let mut row = json!({"kind":"test","id":"ask-g","task":{"repo":"demo","issue":12},
+            "ref":run,"of_build":build,"expected":"custom"});
+        if explicit {
+            body["purpose"] = json!("gate");
+            row["purpose"] = json!("gate");
+        }
+        let mut sent = row.clone();
+        sent["request"] = json!({"about":{"repo":"demo","issue":12,"ask":"ask-g"},"body":body});
+        let mut note = direct_wrote(&w.h.p, &seat, &sent).await;
+        replies::made_a_gate_build(&w.h, build).await;
+        note["purpose"] = json!("gate");
+        note["status"] = json!(status);
+        if status == "fail" {
+            note["steps"] = json!([{"name":"unit","status":"fail","exit":1}]);
+            note["tests"] = json!({"passed":0,"failed":1,"skipped":0});
+        }
+        let doc = format!("doc.tester.run.{run}");
+        replies::amend(&w.h, "tester", &doc, |record| {
+            for key in ["purpose", "status", "steps", "tests"] {
+                record[key] = note[key].clone();
+            }
+        })
+        .await;
+        let running = w.start().await;
+        w.bind("impl", 1).await;
+        running.stop().await.unwrap();
+        w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([row]))
+            .await;
+        w.start().await.stop().await.unwrap();
+        let running = w.start().await;
+        let about = serde_json::from_value(json!({"repo":"demo","issue":12,"ask":"ask-g"}));
+        let answer = Draft::new("note.test", note)
+            .id("tested")
+            .about(about.unwrap());
+        let tester = w.h.p.connect(&w.h.p.identity("tester"));
+        let place = tester
+            .send_note_to(&worker("impl"), answer)
+            .await
+            .unwrap()
+            .place;
+        w.h.ack(&place).await;
+        assert_eq!(w.h.doc(DOC).await["asks"], json!([]), "{case}");
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
 /// What `roles` gives for a writer's turn that ran a model and asks for its
 /// Ready build: its usage first, then the build (units/roles/src/turn.rs).
 fn with_usage(head: &str) -> Value {
