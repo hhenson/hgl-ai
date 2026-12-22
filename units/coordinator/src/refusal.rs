@@ -45,6 +45,11 @@ impl Refusal {
             b["kind"] != "CONFLICT" || b["failure"] == "blocked",
             "contradictory lander refusal"
         );
+        let main = &b["main"];
+        ensure!(
+            main.is_null() || main.as_str().is_some_and(crate::events::commit),
+            "invalid main"
+        );
         let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
         Ok(Self {
             repo: a
@@ -64,7 +69,7 @@ impl Refusal {
             failure: text("failure"),
             kind: text("kind"),
             retry: b["retry"] == true,
-            main: b["main"].as_str().map(str::to_owned),
+            main: main.as_str().map(str::to_owned),
             line: text("line"),
         })
     }
@@ -146,7 +151,9 @@ impl Refusals {
 
     /// The faults at this visit that no newer `main` overtook, oldest first.
     pub fn faults(&self, now: &Visit, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
-        let asked = |r: &Refusal| self.asked.get(&r.request).is_none_or(|&at| now.holds(at));
+        // A request named before the last known change of head asked for an
+        // earlier visit, even if this one looks like the head's first.
+        let asked = |r: &Refusal| self.asked.get(&r.request).is_none_or(|&at| at > now.after);
         let mut found: Vec<_> = self
             .faults
             .values()

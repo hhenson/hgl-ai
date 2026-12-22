@@ -218,7 +218,8 @@ with any other failure is refused as contradictory. Only the typed fields of
 `evt.lander.refused` count, and only with `retry` false at the current head.
 The request it answers must first be seen in this visit, in a status or a
 refusal, and no later lander event may have named another main. An event that
-could not read `main` hides no earlier one. Any other refusal, a lander status,
+could not read `main` hides no earlier one, and one whose `main` is no commit
+is refused. Any other refusal, a lander status,
 evidence for another visit and contradictory answers send nothing back.
 Contradictory answers still go to the controller. A refusal that comes
 before its PR's task is known is kept with the PR until then.
