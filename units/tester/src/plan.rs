@@ -98,6 +98,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
     if let Some(a) = &m.env.about {
         r["about"] = json!(a)
     }
+    selectors(&r)?;
     Ok(r)
 }
 

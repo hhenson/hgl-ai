@@ -162,7 +162,8 @@ pub fn of(r: &Value) -> Result<Option<Asker>> {
 }
 
 /// A build event restates its request. Check it against the builder's record:
-/// a run for a role needs that role's own request, with the bridge's stamp.
+/// a run for a role needs that role's own request, with the bridge's stamp,
+/// for the same tests, as often and on the same artifact.
 pub fn check_build(r: &Value, b: &Value) -> Result<()> {
     let event = &r["asked"]["event"];
     if event["kind"] != "evt.builder.built" {
@@ -187,6 +188,17 @@ pub fn check_build(r: &Value, b: &Value) -> Result<()> {
         asked == asker && target(b)?.is_none_or(|seat| seat == asker.seat),
         "build answers another ask"
     );
+    // A run of anything else would answer an ask that it did not carry out.
+    let times = |v: &Value| v.as_u64().unwrap_or(1);
+    let body = &request["body"];
+    for own in [b, body] {
+        ensure!(
+            event["steps"] == own["test"]["steps"]
+                && times(&event["times"]) == times(&own["test"]["times"])
+                && r["for"] == own["for"],
+            "build was asked for other tests"
+        );
+    }
     Ok(())
 }
 
@@ -345,5 +357,53 @@ mod tests {
         b["asked"]["request"]["env"]["seat_parts"] = Value::Null;
         b["asked"]["request"]["body"]["notify_parts"] = run["notify_parts"].clone();
         assert!(check_build(&run, &b).is_err());
+    }
+
+    #[test]
+    fn a_build_answers_only_the_tests_that_were_asked() {
+        let examples = crate::examples::Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let mut run = example(&p, "doc.tester.run.v2", "custom-final-review-x.json");
+        let event = run["asked"]["event"].clone();
+        let mut good = example(&p, "doc.builder.build.v2", "ready-worker.json");
+        let test = json!({"steps":event["steps"],"times":event["times"]});
+        let request = &mut good["asked"]["request"];
+        request["env"]["id"] = event["ask"].clone();
+        request["env"]["seat_parts"] = event["notify_parts"].clone();
+        for at in ["", "/asked/request/body"] {
+            let own = good.pointer_mut(at).unwrap();
+            own.as_object_mut().unwrap().remove("notify_parts");
+            own["purpose"] = "custom".into();
+            own["test"] = test.clone();
+            own["for"] = event["for"].clone();
+        }
+        // The record can leave out the build under test. No run starts so.
+        assert!(check_build(&run, &good).is_err());
+        run["for"] = event["for"].clone();
+        check_build(&run, &good).unwrap();
+        for own in ["", "/asked/request/body"] {
+            for (at, v) in [
+                ("/test/steps", json!(["probe", "another"])),
+                ("/test/steps", Value::Null),
+                ("/test/times", json!(3)),
+                ("/test/times", Value::Null),
+                ("/for", json!("20261220-010000-abcde0")),
+                ("/for", Value::Null),
+            ] {
+                let mut b = good.clone();
+                *b.pointer_mut(&format!("{own}{at}")).unwrap() = v;
+                let e = check_build(&run, &b).unwrap_err().to_string();
+                assert_eq!(e, "build was asked for other tests", "{own}{at}");
+            }
+        }
+        // No count asks for one run of each.
+        let mut once = run.clone();
+        let mut b = good;
+        for r in [&mut once, &mut b["asked"]["request"]["body"]["test"]] {
+            r["times"] = 1.into();
+        }
+        once["asked"]["event"]["times"] = 1.into();
+        b["test"].as_object_mut().unwrap().remove("times");
+        check_build(&once, &b).unwrap();
     }
 }
