@@ -65,6 +65,10 @@ pub struct Figures {
     pub git_seconds: u32,
     /// The size at which an evidence page is full.
     pub page_bytes: usize,
+    /// How many of a repository's first landing attempts are counted.
+    pub attempts_counted: u32,
+    /// The share of them that the hub may refuse before health warns.
+    pub attempts_hub_percent: u32,
 }
 
 impl Default for Figures {
@@ -78,6 +82,8 @@ impl Default for Figures {
             ask_seconds: 30,
             git_seconds: 60,
             page_bytes: 128 << 10,
+            attempts_counted: 20,
+            attempts_hub_percent: 10,
         }
     }
 }
@@ -102,13 +108,23 @@ impl Figures {
             (1..=hgl_ai_kit::hub::nats::MAX_DOC_BYTES).contains(&self.page_bytes),
             "page_bytes is zero or above a hub document"
         );
+        // Each attempt is a line of the dispatch document.
+        ensure!(
+            self.attempts_counted <= 200,
+            "attempts_counted is above 200"
+        );
+        ensure!(
+            self.attempts_hub_percent <= 100,
+            "attempts_hub_percent is above 100"
+        );
         Ok(())
     }
 
     fn line(&self) -> String {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
-             recheck_seconds {}, ask_seconds {}, git_seconds {}, page_bytes {}",
+             recheck_seconds {}, ask_seconds {}, git_seconds {}, page_bytes {}, \
+             attempts_counted {}, attempts_hub_percent {}",
             self.lease_seconds,
             self.lease_refreshes,
             self.lease_retries,
@@ -116,7 +132,9 @@ impl Figures {
             self.recheck_seconds,
             self.ask_seconds,
             self.git_seconds,
-            self.page_bytes
+            self.page_bytes,
+            self.attempts_counted,
+            self.attempts_hub_percent
         )
     }
 }

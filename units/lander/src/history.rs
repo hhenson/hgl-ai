@@ -30,6 +30,11 @@ const FACTS: [&str; 10] = [
 ];
 const NOT_RUN: &str = "evt.tester.not_run";
 
+/// The kinds that a landing rests on, each a subject of EVT.
+pub(crate) fn kinds() -> impl Iterator<Item = &'static str> {
+    FACTS.into_iter().chain([NOT_RUN])
+}
+
 pub fn is_fact(m: &Message) -> bool {
     FACTS.contains(&m.env.kind.as_str()) || m.env.kind == NOT_RUN
 }
@@ -172,6 +177,11 @@ impl History {
 
     pub fn through(&self) -> u64 {
         self.head.through
+    }
+
+    /// Every fact, in the order of its place.
+    pub fn facts(&self) -> impl Iterator<Item = &Message> {
+        self.facts.values()
     }
 
     pub fn missing(&self) -> &[(u64, u64)] {

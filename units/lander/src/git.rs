@@ -31,6 +31,16 @@ pub struct CommitIdentity {
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// What a push of refs that move together came to. A push that was not taken
+/// can still have moved them: only the remote's refs say.
+pub struct Pushed {
+    pub taken: bool,
+    /// Git saw another old value and sent nothing.
+    pub stale: bool,
+    /// The error output, with the lines of the remote's hooks.
+    pub output: String,
+}
+
 pub(super) enum PushStatus {
     Pushed,
     Rejected,
@@ -99,10 +109,6 @@ pub struct GitWorkspace {
     dir: tempfile::TempDir,
     disable_authenticated_redirects: bool,
     timeout: Duration,
-    // The played forge assigns a distinct identity to each disposable
-    // repository. Copying its refs and objects does not copy that identity.
-    #[cfg(feature = "integration")]
-    repository_id: String,
 }
 
 impl GitWorkspace {
@@ -114,8 +120,6 @@ impl GitWorkspace {
             dir,
             disable_authenticated_redirects: false,
             timeout: GIT_TIMEOUT,
-            #[cfg(feature = "integration")]
-            repository_id: hgl_ai_kit::hub::new_id(),
         };
         ws.run_checked(&["init", "--bare", "--quiet", "--template="], None, None)
             .await?;
@@ -137,11 +141,6 @@ impl GitWorkspace {
 
     pub fn path(&self) -> &Path {
         self.dir.path()
-    }
-
-    #[cfg(feature = "integration")]
-    pub fn repository_id(&self) -> &str {
-        &self.repository_id
     }
 
     /// Resolve a rev to a 40-character lowercase commit SHA.
@@ -352,6 +351,39 @@ impl GitWorkspace {
         } else {
             Err(invalid("git push failed"))
         }
+    }
+
+    /// Push every `(object, ref, old)` or none, each only from its old value (empty: the
+    /// ref is new), with these push options.
+    pub(crate) async fn push_together(
+        &self,
+        endpoint: &GitEndpoint,
+        moves: &[(&str, &str, &str)],
+        options: &[String],
+    ) -> Result<Pushed> {
+        let mut args = vec!["push".to_owned(), "--porcelain".into(), "--atomic".into()];
+        for (object, name, old) in moves {
+            check_head(object)?;
+            if !old.is_empty() {
+                check_head(old)?;
+            }
+            args.push(format!("--force-with-lease={name}:{old}"));
+        }
+        args.extend(options.iter().map(|o| format!("--push-option={o}")));
+        args.extend(["--".into(), endpoint.url.clone()]);
+        args.extend(
+            moves
+                .iter()
+                .map(|(object, name, _)| format!("{object}:{name}")),
+        );
+        let mut cmd = self.base_command(Some(endpoint))?;
+        cmd.env("LC_ALL", "C").args(args);
+        let out = exec_with_timeout(cmd, None, "push", self.timeout).await?;
+        Ok(Pushed {
+            taken: out.status.success(),
+            stale: String::from_utf8_lossy(&out.stdout).contains("\t[rejected] (stale info)"),
+            output: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
     }
 
     /// Read `full_ref` (for example `refs/heads/main`) on `endpoint` without fetching.

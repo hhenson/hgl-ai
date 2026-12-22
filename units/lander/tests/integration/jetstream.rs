@@ -152,7 +152,7 @@ async fn published_work_and_decision_survive_interruption_after_push() -> Result
     let mut run = Run::new().await?;
     let r = &run.rig;
     run.journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
@@ -170,10 +170,7 @@ async fn published_work_and_decision_survive_interruption_after_push() -> Result
     let visit = commit(&r.primary, &[&r.visit], "visit-2").await?;
     let movement = format!(
         "update {} {later} {}\nupdate {} {visit} {}\n",
-        Remotes::TEST_SOURCE,
-        saved.staged.head,
-        Remotes::TEST_VISIT,
-        r.visit
+        SOURCE, saved.staged.head, VISIT, r.visit
     );
     r.primary
         .run_checked(&["update-ref", "--stdin"], None, Some(movement.as_bytes()))
@@ -201,14 +198,8 @@ async fn published_work_and_decision_survive_interruption_after_push() -> Result
     run.takeover("fourth").await?;
     assert!(run.journal.recover(&run.rig.remote).await?.is_none());
     assert!(run.journal.queue().asks().is_empty());
-    assert_eq!(
-        run.rig.primary.resolve_commit(Remotes::TEST_SOURCE).await?,
-        later
-    );
-    assert_eq!(
-        run.rig.primary.resolve_commit(Remotes::TEST_VISIT).await?,
-        visit
-    );
+    assert_eq!(run.rig.primary.resolve_commit(SOURCE).await?, later);
+    assert_eq!(run.rig.primary.resolve_commit(VISIT).await?, visit);
     assert_eq!(tail(&run.live).await?, event.place.seq);
     Ok(())
 }
@@ -265,7 +256,7 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
     let r = &run.rig;
     let err = run
         .journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
@@ -325,7 +316,7 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
         run.peers.events = [prefix, rest].concat();
         let err = run
             .journal
-            .dispatch(
+            .attempt(
                 &r.remote,
                 staged.clone(),
                 mark.clone(),
@@ -351,7 +342,7 @@ async fn a_late_high_risk_event_blocks_dispatch_even_across_prefix_loss() -> Res
         .push(event.message.as_ref().unwrap().clone());
     event.ack().await?;
     run.journal
-        .dispatch(
+        .attempt(
             &r.remote,
             staged.clone(),
             mark,
@@ -393,7 +384,7 @@ async fn an_owner_question_opened_after_save_blocks_the_push() -> Result<()> {
     let r = &run.rig;
     let err = run
         .journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),

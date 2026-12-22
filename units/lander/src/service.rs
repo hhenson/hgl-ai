@@ -2,10 +2,11 @@
 //! on the evidence so far, push once and state the outcome. A restart settles
 //! an outstanding push before anything else (v2: crates/gh/src/land/service.rs).
 use crate::{
+    count::Counted,
     evidence::{Target, complete_originals},
     git::full_head,
     history::{History, View, concerns, is_fact},
-    journal::{Gate, GateUnit, Journal, Work, platforms},
+    journal::{Asked, Gate, GateUnit, Journal, Work, platforms},
     landing::{MAIN, Remotes, Staged, pull_ref},
     plan::{self, State},
     queue::{LandAsk, Withdrawal, public_key},
@@ -13,6 +14,7 @@ use crate::{
     schema,
     settings::{Figures, Live, Settings, seconds},
     standing::{End, Standing, Unmet, blocked, refused},
+    visits::{self, Visits},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -31,8 +33,8 @@ use tokio::sync::{Mutex, watch};
 const CLOSED: &str = "override merge stays closed until the forge verifies the pull request \
                       head as it accepts a landing (hgl-ai#2962)";
 
-/// The two Git ends of a repository. The test tier plays a forge that can
-/// verify a head as it accepts a landing. No real one is proven to (#2962).
+/// The two Git ends of a repository. The test tier plays the forge. On any
+/// forge a landing needs the receiver's answer (#2962).
 #[async_trait]
 pub trait Site: Send + Sync {
     /// `held` is what this gave before. Keep it while it still fits.
@@ -77,6 +79,8 @@ struct Lane {
     asked: BTreeMap<String, (String, Option<String>)>,
     /// The last status of each ask.
     told: BTreeMap<String, Value>,
+    /// Loaded again after an error.
+    visits: Option<Visits>,
 }
 
 #[derive(Default)]
@@ -113,6 +117,8 @@ pub struct Lander {
     /// The newest EVT place known to be the lander's own, from this run. The
     /// kit cannot read the tail yet (#2649).
     tail: AtomicU64,
+    /// The first landing attempts of each repository.
+    counted: std::sync::Mutex<BTreeMap<String, Counted>>,
     started: Time,
 }
 
@@ -159,6 +165,7 @@ impl Lander {
             trouble: Default::default(),
             leases: Default::default(),
             tail: AtomicU64::new(0),
+            counted: Default::default(),
         }))
     }
 
@@ -243,12 +250,20 @@ impl Lander {
                 }
                 taken => taken?,
             };
+            self.show_count(repo, &taken);
             slot.journal = Some(taken);
             slot.lease_seconds = figures.lease_seconds;
             let mut leases = self.leases.lock().expect("leases");
             leases.insert(repo.into(), figures.lease_seconds);
         }
-        Ok(slot.journal.as_mut().expect("journal"))
+        let journal = slot.journal.as_mut().expect("journal");
+        journal.count_first(figures.attempts_counted);
+        Ok(journal)
+    }
+
+    fn show_count(&self, repo: &str, journal: &Journal) {
+        let mut counted = self.counted.lock().expect("attempts");
+        counted.insert(repo.into(), journal.counted().clone());
     }
 
     /// Give up this lease, so the next use reads the saved state again.
@@ -432,6 +447,7 @@ impl Lander {
             mark: None,
             asked: BTreeMap::new(),
             told: BTreeMap::new(),
+            visits: None,
         };
         loop {
             news.borrow_and_update();
@@ -484,6 +500,7 @@ impl Lander {
                 Ok(()) => journal.state_refusal().await,
                 e => e,
             };
+            self.show_count(&lane.repo, journal);
             let mut asks = journal.queue().asks().to_vec();
             let refusing = journal.refusing().cloned();
             match settled {
@@ -500,16 +517,25 @@ impl Lander {
                 }
             }
             // Before any new attempt: no push of an earlier holder can still
-            // arrive. A forge that accepts no landing keeps its refs.
-            if remotes.accepts() && !(slot.fenced && lane.mark.is_some()) {
-                lane.mark = Some(remotes.advance_mark().await?);
-                slot.fenced = true;
+            // arrive. A forge without a receiver keeps its refs.
+            if !asks.is_empty() && !(slot.fenced && lane.mark.is_some()) {
+                match remotes.advance_mark().await {
+                    Ok(mark) => {
+                        lane.mark = Some(mark);
+                        slot.fenced = true;
+                    }
+                    Err(e) => {
+                        trouble.get_or_insert(format!("{e:#}"));
+                    }
+                }
             }
             asks
         };
         let open = |request: &String| asks.iter().any(|a| a.request == *request);
         lane.told.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
+        // As soon as a head is known: evidence counts only from here on.
+        let unseen = self.see(&mut lane.visits, &lane.repo, remotes).await;
         let mut gating = false;
         for (i, ask) in asks.iter().enumerate() {
             let place = (i + 1, asks.len());
@@ -521,7 +547,69 @@ impl Lander {
                 }
             }
         }
-        Ok((false, trouble))
+        Ok((false, trouble.or(unseen.err().map(|e| format!("{e:#}")))))
+    }
+
+    /// Ask the receiver for the visit of each head that Forge has told of
+    /// since the last look.
+    async fn see(&self, seen: &mut Option<Visits>, repo: &str, remotes: &Remotes) -> Result<()> {
+        let pulls = visits::pulls(self.history.lock().await.facts(), repo);
+        let known = self.visits(seen, repo).await?;
+        if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {
+            *seen = None;
+            return Err(e);
+        }
+        let mut unseen = Ok(());
+        let open = pulls.into_iter().filter_map(|(pr, told)| Some((pr, told?)));
+        for (pr, told) in open {
+            if self.visits(seen, repo).await?.knows(pr, told) {
+                continue;
+            }
+            if let Err(e) = self.asked(seen, repo, remotes, (pr, &[]), told).await {
+                // Without a receiver the others need no question.
+                remotes.identity().await?;
+                unseen = Err(e.context(format!("the visit of #{pr} is not known")));
+            }
+        }
+        unseen
+    }
+
+    async fn visits<'a>(&self, seen: &'a mut Option<Visits>, repo: &str) -> Result<&'a mut Visits> {
+        if seen.is_none() {
+            *seen = Some(Visits::load(self.hub.clone(), repo).await?);
+        }
+        Ok(seen.as_mut().expect("visits"))
+    }
+
+    /// Ask the receiver about a pull request and these issues: the head of
+    /// its source branch, and what an attempt binds. Ask before reading the
+    /// evidence, so that the receiver refuses a later change.
+    async fn asked(
+        &self,
+        seen: &mut Option<Visits>,
+        repo: &str,
+        remotes: &Remotes,
+        about: (u64, &[u64]),
+        told: u64,
+    ) -> Result<(String, Asked)> {
+        let answer = remotes.ask(Some(about)).await?;
+        let source = answer.source.context("the receiver named no source")?;
+        let known = self.visits(seen, repo).await?;
+        let after = match known.note(about.0, &source.visit, told).await {
+            Ok(after) => after,
+            Err(e) => {
+                *seen = None;
+                return Err(e);
+            }
+        };
+        let asked = Asked {
+            receiver: answer.receiver,
+            visit: source.visit,
+            facts: source.facts,
+            issues: about.1.to_vec(),
+            after,
+        };
+        Ok((source.head, asked))
     }
 
     async fn consider(
@@ -540,11 +628,23 @@ impl Lander {
             head: &ask.head,
             main: "",
         };
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        // Its labels were read. The pull request itself is always covered.
+        let issues: Vec<_> = ask.issue.into_iter().collect();
+        let asked = match self
+            .asked(&mut lane.visits, &lane.repo, remotes, (ask.pr, &issues), 0)
+            .await
+        {
+            Ok((head, asked)) if head == ask.head => Ok(asked),
+            Ok((head, _)) => Err(format!("the source branch is at {head}")),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let asked = asked.as_ref().map_err(String::as_str);
         let (mut view, task) = {
             let history = self.history.lock().await;
             (history.view(target), history.task_of(&ask.repo, ask.pr))
         };
-        let judged = self.judge(lane, s, ask, &view, task).await?;
+        let judged = self.judge(lane, s, ask, asked, &view, task).await?;
         let main = judged.main.as_deref();
         let body = judged
             .standing
@@ -591,7 +691,8 @@ impl Lander {
             );
             return self.refuse(r, s, ask, body).await;
         }
-        self.land(lane, r, s, ask, &view, judged, &body).await
+        self.land(lane, r, s, ask, asked, &view, judged, &body)
+            .await
     }
 
     async fn tell(&self, ask: &LandAsk, body: &Value) -> Result<u64> {
@@ -634,6 +735,7 @@ impl Lander {
         lane: &Lane,
         s: &Settings,
         ask: &LandAsk,
+        asked: Result<&Asked, &str>,
         view: &View,
         task: Option<u64>,
     ) -> Result<Judged> {
@@ -693,11 +795,12 @@ impl Lander {
                     unit: unit.clone(),
                     platforms,
                 });
-                self.gate(lane, ask, view, &staged, &mut j).await
+                self.gate(lane, ask, asked, view, &staged, &mut j).await
             }
             Err(e) => Err(e),
         };
         let judge = Gate {
+            asked,
             events: &view.events,
             passed: &view.passed,
             settings: &s.landing,
@@ -727,6 +830,7 @@ impl Lander {
         &self,
         lane: &Lane,
         ask: &LandAsk,
+        asked: Result<&Asked, &str>,
         view: &View,
         staged: &Staged,
         j: &mut Judged,
@@ -742,6 +846,7 @@ impl Lander {
         let originals =
             complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
         let after = crate::tier::from_originals(target, &originals)?.after;
+        let after = after.max(asked.map_or(0, |a| a.after));
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let recipe = format!("{}:units/{}/tests.toml", staged.merge, unit.unit);
         let recipe = remotes.ws.run_checked(&["show", &recipe], None, None).await;
@@ -833,6 +938,7 @@ impl Lander {
         r: &Repo,
         s: &Settings,
         ask: &LandAsk,
+        asked: Result<&Asked, &str>,
         view: &View,
         judged: Judged,
         body: &Value,
@@ -841,6 +947,7 @@ impl Lander {
         let unit = judged.unit.context("no gate unit")?.unit;
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let gate = Gate {
+            asked,
             events: &view.events,
             passed: &view.passed,
             settings: &s.landing,
@@ -873,12 +980,19 @@ impl Lander {
             last.set(place);
             Ok(view.through)
         };
-        let sent = journal.dispatch(remotes, staged, mark, &gate, tail).await;
+        let read = || last.get();
+        let sent = journal
+            .dispatch(remotes, staged, mark, &gate, tail, read)
+            .await;
         // A lost answer is settled now, and never sent again.
         if let Err(e) = settle(journal, remotes).await {
             self.let_go(&ask.repo, &mut slot).await;
-            return Err(e);
+            return Err(match sent {
+                Err(sent) => sent.context(format!("{e:#}")),
+                Ok(()) => e,
+            });
         }
+        self.show_count(&ask.repo, journal);
         if journal
             .queue()
             .asks()
@@ -960,6 +1074,25 @@ impl Unit for Front {
         };
         let tail = lander.tail.load(Ordering::Relaxed);
         checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
+        let figures = lander.settings.current().figures;
+        let (first, most) = (figures.attempts_counted, figures.attempts_hub_percent);
+        let counted = lander.counted.lock().expect("attempts").clone();
+        let lines: Vec<_> = counted
+            .iter()
+            .map(|(repo, c)| format!("{repo}: {}", c.line(first)))
+            .collect();
+        let lines = match lines.is_empty() {
+            true => "no repository held yet".into(),
+            false => lines.join("; "),
+        };
+        checks.push(match counted.values().any(|c| c.over(first, most)) {
+            false => Check::ok("attempts", lines),
+            true => Check::warn(
+                "attempts",
+                format!("the hub refused more than {most} in 100. {lines}"),
+                "read the forge's log for the unknown ones, then ask the architect (#2410)",
+            ),
+        });
         let trouble = lander.trouble.lock().expect("trouble");
         checks.push(match trouble.iter().next() {
             None => Check::ok("landing", "no landing deferred by an error"),
