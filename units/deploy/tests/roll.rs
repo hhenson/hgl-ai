@@ -18,6 +18,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/attempts.rs"]
+mod attempts;
 #[path = "roll/evidence.rs"]
 mod evidence;
 #[path = "roll/hand_over.rs"]

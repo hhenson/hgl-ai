@@ -700,7 +700,7 @@ impl Proof<'_> {
                     && a.seq != 0
                     && a.without.is_empty()
                     && p.latest_attempt(&a.unit, &a.version, &a.platform, None)
-                        .is_some_and(|(_, latest)| latest.seq > a.seq)
+                        .is_some_and(|(latest, _)| *latest != id)
                     && !p.pinned_build(&id)
                 {
                     p.retries.remove(&id);

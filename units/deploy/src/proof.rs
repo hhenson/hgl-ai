@@ -162,6 +162,9 @@ pub struct Artifact {
     pub seq: u64,
 }
 impl Artifact {
+    fn same_place(&self, other: &Self) -> bool {
+        self.unit == other.unit && self.version == other.version && self.platform == other.platform
+    }
     pub(crate) fn from_summary(b: &Value, seq: u64) -> Self {
         Self {
             unit: string(&b["unit"]).into(),
@@ -377,8 +380,9 @@ impl Plan {
     // ordering survives between that attempt and the indexed verdict. Require
     // fresh proof before ingesting later events or acting on a saved flight.
     pub(crate) async fn restore_attempts(&mut self, h: &dyn Hub, repo: &str) -> Result<()> {
-        // Old queues also lack an index for builds that never ran. Recover
-        // missing slots without displacing any sequenced build result.
+        // Old queues also lack an index for builds that never ran. An ID
+        // starts with its UTC time, so it gives the attempt's place among
+        // the sequenced ones: after each older attempt, before any newer.
         for (id, kind) in &self.retries {
             if kind == "builder"
                 && !self.builds.contains_key(id)
@@ -390,7 +394,15 @@ impl Plan {
                     && b["purpose"] == "artifact"
                     && matches!(string(&b["status"]), "not-run" | "stopped")
                 {
-                    self.builds.insert(id.clone(), Artifact::from_summary(b, 0));
+                    let mut a = Artifact::from_summary(b, 0);
+                    a.seq = self
+                        .builds
+                        .iter()
+                        .filter(|(old, o)| *old < id && o.same_place(&a))
+                        .map(|(_, o)| o.seq)
+                        .max()
+                        .unwrap_or_default();
+                    self.builds.insert(id.clone(), a);
                 }
             }
         }
@@ -422,17 +434,7 @@ impl Plan {
             } else {
                 continue;
             };
-            if self
-                .runs
-                .get(&build)
-                .is_some_and(|id| self.retries.contains_key(id) && !self.verdicts.contains_key(id))
-            {
-                // Keep a known pending attempt eligible for retry.
-                self.displace(&build, &to);
-                self.superseded_runs.insert(to);
-            } else {
-                self.select_run(&build, &to);
-            }
+            self.recover_run(&build, &to);
         }
         let unknown: Vec<_> = self
             .retries
@@ -446,12 +448,29 @@ impl Plan {
             .collect();
         for id in unknown {
             if let Some(build) = retry_build(h, repo, &id).await? {
-                self.select_run(&build, &id);
+                self.recover_run(&build, &id);
             } else {
                 self.retries.remove(&id);
             }
         }
         Ok(())
+    }
+
+    // Only the newest unresolved attempt of a build is active. No event
+    // orders a recovered one, so compare the UTC times in the IDs. A verdict
+    // does not settle it: the recovered attempt still needs fresh proof.
+    fn recover_run(&mut self, build: &str, id: &str) {
+        if self
+            .runs
+            .get(build)
+            .is_some_and(|run| run.as_str() > id && !self.verdicts.contains_key(run))
+        {
+            self.displace(build, id);
+            self.retries.remove(id);
+            self.superseded_runs.insert(id.into());
+        } else {
+            self.select_run(build, id);
+        }
     }
 
     // Retire the previous retry while the event order is known. A later
@@ -852,7 +871,8 @@ impl Plan {
                     && a.platform == platform
                     && explicit.map_or(a.without.is_empty(), |wanted| *id == wanted)
             })
-            .max_by_key(|(_, a)| a.seq)
+            // A recovered attempt shares the sequence of the one before it.
+            .max_by_key(|(id, a)| (a.seq, *id))
     }
 
     pub(crate) fn pinned_build(&self, id: &str) -> bool {
