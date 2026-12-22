@@ -23,6 +23,13 @@ release pass for each exact artifact it packs on that platform, including
 older versions. Deploy status keeps the last admission failure per unit
 in `stalled` while other units roll.
 
+An event can come again, and `unskip` gives it at its first place, after
+later ones. The set keeps the place behind each version, build and run, and
+an event changes only what an earlier one left. A late landing thus corrects
+the inputs of the releases that landed after it. It does not undo a later
+landing or roll. In a set from an older service, no older event changes what
+is wanted: roll that version by request.
+
 The agent rechecks the reserved unit's entire gate before and after staging.
 The reservation records a digest of the builds, runs and reuse chains in that
 proof. Unrelated landings do not invalidate it.

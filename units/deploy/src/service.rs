@@ -202,14 +202,16 @@ impl Deploy {
 
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let (mut p, rev) = Plan::load(h).await?;
-        if m.place.seq <= p.seq {
-            return Ok(());
-        }
+        // The kit gives an event again after a lost acknowledgement, and at
+        // its old place after `unskip`. Only `ingest` can tell them apart.
+        let before = (m.place.seq <= p.seq).then(|| json!(p));
+        let round = p.next_tick(m);
         p.restore_attempts(h, &self.options.repo).await?;
         p.ingest(m, &self.options.repo);
-        if m.env.kind == "evt.scheduler.tick"
-            && let Err(e) = self.round(h, &mut p).await
-        {
+        if before.is_some_and(|before| before == json!(p)) {
+            return Ok(());
+        }
+        if round && let Err(e) = self.round(h, &mut p).await {
             if let Some(r) = e.downcast_ref::<Replaced>() {
                 r.recover(&mut p);
             }
@@ -360,7 +362,7 @@ impl Deploy {
                     bail!("wrong prior version");
                 }
                 if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
-                    p.wanted.insert(r.unit.clone(), r.version.clone());
+                    p.want(&r.unit, &r.version);
                 }
             }
             let units: Vec<_> = if let Some(op) = signed_target {

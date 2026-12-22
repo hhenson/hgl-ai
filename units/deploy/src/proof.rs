@@ -64,12 +64,51 @@ pub struct Plan {
     // Last admission failure for each unit, including while another rolls.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub stalled: Map<String, String>,
+    // The newest event taken. An older one can still come: `unskip` gives it
+    // at its first place. `places` decides what such an event may change.
     pub seq: u64,
+    // Absent only in a set that an older service wrote. See `load`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub places: Option<Places>,
     pub tick: String,
     pub last_round: String,
     pub main: String,
     pub health: crate::restart::FleetHealth,
 }
+/// The place in the event stream of the event behind each fact. An event
+/// changes a fact only from a later place, so the order in which events come
+/// does not matter and a copy changes nothing.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Places {
+    main: u64,
+    tick: u64,
+    // Unit to its version to where that landed.
+    pub(crate) landings: Map<String, Map<String, u64>>,
+    // Unit to the landing, or the roll that was taken after it.
+    wanted: Map<String, u64>,
+    main_versions: Map<String, u64>,
+    // Build or run to the event that gave its evidence.
+    pub(crate) builds: Map<String, u64>,
+    pub(crate) verdicts: Map<String, u64>,
+    // Run to its first event or its dispatch. The latest one counts.
+    pub(crate) runs: Map<String, u64>,
+}
+// True if the event at `at` is the first or a later one for the fact.
+fn advance(places: &mut Map<String, u64>, key: &str, at: u64) -> bool {
+    match places.get_mut(key) {
+        Some(place) if *place >= at => false,
+        Some(place) => {
+            *place = at;
+            true
+        }
+        None => {
+            places.insert(key.into(), at);
+            true
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Artifact {
     pub unit: String,
@@ -144,11 +183,13 @@ impl Plan {
             Some(d) => {
                 let mut p: Self = serde_json::from_value(d.value)?;
                 p.fence_legacy();
+                p.place_legacy();
                 Ok((p, d.revision))
             }
             None => {
                 let p = Self {
                     fences: Some(Default::default()),
+                    places: Some(Default::default()),
                     ..Self::default()
                 };
                 Ok((p, Revision(0)))
@@ -157,6 +198,40 @@ impl Plan {
     }
     pub async fn save(&self, h: &dyn Hub, rev: Revision) -> Result<Revision> {
         put(h, SET, serde_json::to_value(self)?, rev).await
+    }
+
+    // An older service kept no places. It took every event up to its cursor
+    // in order, so nothing at or before the cursor may change what it left.
+    fn place_legacy(&mut self) {
+        if self.places.is_some() {
+            return;
+        }
+        let at = self.seq;
+        let all = |ids: &mut dyn Iterator<Item = &String>| ids.map(|id| (id.clone(), at)).collect();
+        self.places = Some(Places {
+            main: at,
+            tick: at,
+            landings: Map::new(),
+            wanted: all(&mut self.wanted.keys()),
+            main_versions: all(&mut self.main_versions.keys()),
+            builds: all(&mut self.builds.keys().chain(self.side_attempts.keys())),
+            verdicts: all(&mut self.verdicts.keys()),
+            runs: all(&mut self.runs.values()),
+        });
+    }
+
+    // A roll replaces the wanted version, and every landing taken so far.
+    pub(crate) fn want(&mut self, unit: &str, version: &str) {
+        let at = self.seq;
+        self.wanted.insert(unit.into(), version.into());
+        let places = self.places.get_or_insert_default();
+        places.wanted.insert(unit.into(), at);
+    }
+
+    /// A tick that no newer one has overtaken.
+    pub(crate) fn next_tick(&self, m: &Message) -> bool {
+        m.env.kind == "evt.scheduler.tick"
+            && self.places.as_ref().is_none_or(|p| m.place.seq > p.tick)
     }
 
     // Old writers queued not-run IDs without advancing runs[build]. No
@@ -243,6 +318,24 @@ impl Plan {
     // Retire the previous retry while the event order is known. A later
     // reader cannot infer that order from two different IDs.
     pub(crate) fn select_run(&mut self, build: &str, id: &str) {
+        self.select_run_at(build, id, self.seq);
+    }
+
+    // False if the build has a run from a later place. This one is then the
+    // displaced one: a verdict for it is kept, and never promoted.
+    fn select_run_at(&mut self, build: &str, id: &str, at: u64) -> bool {
+        let places = self.places.get_or_insert_default();
+        places.runs.entry(id.into()).or_insert(at);
+        if let Some(current) = self.runs.get(build)
+            && current != id
+            && places.runs.get(current).is_some_and(|place| *place > at)
+        {
+            if !self.verdicts.contains_key(id) {
+                self.superseded_runs.insert(id.into());
+            }
+            self.displace(build, id);
+            return false;
+        }
         if let Some(old) = self.runs.insert(build.into(), id.into())
             && old != id
         {
@@ -254,33 +347,83 @@ impl Plan {
                 self.superseded_runs.insert(old);
             }
         }
+        true
+    }
+
+    // `unskip` can give a landing after later ones. A release that landed
+    // after it packed this version, unless a later landing came between.
+    fn land(&mut self, unit: &str, version: &str, platforms: &Value, at: u64) {
+        self.landed.entry(unit.into()).or_default().insert(
+            version.into(),
+            serde_json::from_value(platforms.clone()).unwrap(),
+        );
+        let places = self.places.get_or_insert_default();
+        let landings = &mut places.landings;
+        landings
+            .entry(unit.into())
+            .or_default()
+            .insert(version.into(), at);
+        if places.wanted.get(unit).is_none_or(|place| *place <= at) {
+            self.wanted.insert(unit.into(), version.into());
+            places.wanted.insert(unit.into(), at);
+        }
+        let main = &mut places.main_versions;
+        if main.get(unit).is_none_or(|place| *place <= at) {
+            self.main_versions.insert(unit.into(), version.into());
+            main.insert(unit.into(), at);
+        }
+        for (release, inputs) in &mut self.release_inputs {
+            let place = |unit: &str, version: &str| landings.get(unit)?.get(version).copied();
+            if place("release", release).is_some_and(|place| place > at)
+                && let Some(input) = inputs.get_mut(unit)
+                && place(unit, input).is_some_and(|place| place < at)
+            {
+                *input = version.into();
+            }
+        }
+    }
+
+    // The packed versions that are certain. A unit whose latest landing came
+    // after the release is left out.
+    fn snapshot(&self, at: u64) -> Map<String, String> {
+        let places = self.places.as_ref().map(|p| &p.main_versions);
+        self.main_versions
+            .iter()
+            .filter(|(unit, _)| {
+                places
+                    .and_then(|p| p.get(*unit))
+                    .is_none_or(|place| *place <= at)
+            })
+            .map(|(unit, version)| (unit.clone(), version.clone()))
+            .collect()
     }
 
     pub fn ingest(&mut self, m: &Message, repo: &str) {
         let b = &m.body;
         let id = string(&b["id"]);
-        self.seq = m.place.seq;
+        let at = m.place.seq;
+        self.seq = self.seq.max(at);
+        let places = self.places.get_or_insert_default();
         match m.env.kind.as_str() {
             "evt.lander.landed"
                 if m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(repo) =>
             {
                 let head = string(&b["merge"]["resulting_main"]);
-                self.main = head.into();
+                if places.main <= at {
+                    self.main = head.into();
+                    places.main = at;
+                }
+                let mut release = false;
                 for row in b["units"].as_array().into_iter().flatten() {
                     let unit = string(&row["unit"]);
                     if matches!(unit, "kit" | "contracts") {
                         continue;
                     }
-                    self.landed.entry(unit.into()).or_default().insert(
-                        head.into(),
-                        serde_json::from_value(row["platforms"].clone()).unwrap(),
-                    );
-                    self.wanted.insert(unit.into(), head.into());
-                    self.main_versions.insert(unit.into(), head.into());
+                    self.land(unit, head, &row["platforms"], at);
+                    release |= unit == "release";
                 }
-                if self.main_versions.get("release").is_some_and(|v| v == head) {
-                    self.release_inputs
-                        .insert(head.into(), self.main_versions.clone());
+                if release && !self.release_inputs.contains_key(head) {
+                    self.release_inputs.insert(head.into(), self.snapshot(at));
                 }
             }
             "evt.builder.built" | "evt.builder.not_run"
@@ -289,6 +432,9 @@ impl Plan {
                     && self.side_attempts.contains_key(id) =>
             {
                 if m.env.kind == "evt.builder.built" {
+                    if !advance(&mut places.builds, id, at) {
+                        return;
+                    }
                     self.retries.remove(id);
                     self.side_attempts.insert(id.into(), Some(side_key(b)));
                 } else if self.side_attempts[id].is_none()
@@ -306,20 +452,25 @@ impl Plan {
                 if self.late_build(id, b) {
                     return;
                 }
+                let places = self.places.get_or_insert_default();
                 let missing = m.env.kind == "evt.builder.not_run";
                 if missing {
                     if self.builds.contains_key(id) || self.retried.contains_key(id) {
                         return;
                     }
+                    places.builds.insert(id.into(), at);
                     self.retries.insert(id.into(), "builder".into());
                 } else {
+                    if !advance(&mut places.builds, id, at) {
+                        return;
+                    }
                     self.retries.remove(id);
                     if self.builds.get(id).is_some_and(|a| !a.passed) {
                         self.waiting.remove(id);
                     }
                 }
                 // Preserve order across both late replies and redelivery.
-                let seq = self.build_dispatches.remove(id).unwrap_or(self.seq);
+                let seq = self.build_dispatches.remove(id).unwrap_or(at);
                 let seq = self.builds.get(id).map_or(seq, |a| a.seq);
                 self.builds
                     .insert(id.into(), Artifact::from_summary(b, seq));
@@ -328,6 +479,10 @@ impl Plan {
                 if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
             {
                 if self.late_run(id, string(&b["build"])) {
+                    return;
+                }
+                let places = self.places.get_or_insert_default();
+                if !advance(&mut places.verdicts, id, at) {
                     return;
                 }
                 self.retries.remove(id);
@@ -341,7 +496,7 @@ impl Plan {
                     // its first verdict. Keep the evidence without promoting
                     // it. The verdict index now guards against replay.
                     if !self.superseded_runs.remove(id) {
-                        self.select_run(string(&b["build"]), id);
+                        self.select_run_at(string(&b["build"]), id, at);
                     }
                 }
             }
@@ -354,29 +509,41 @@ impl Plan {
                     && !self.waiting.contains_key(id)
                     && !self.superseded_runs.contains(id)
                     && !self.late_run(id, string(&b["build"]))
+                    && self.select_run_at(string(&b["build"]), id, at)
                 {
-                    self.select_run(string(&b["build"]), id);
                     self.retries.insert(id.into(), "tester".into());
                 }
             }
             "evt.bridge.drain" => {
+                let (host, hold) = (string(&b["host"]), b["hold"].as_u64().unwrap());
+                if self.late_drain(host, hold) {
+                    return;
+                }
                 self.drains
-                    .entry(string(&b["host"]).into())
+                    .entry(host.into())
                     .or_default()
-                    .entry(b["hold"].as_u64().unwrap())
+                    .entry(hold)
                     .or_insert_with(|| b.clone());
             }
             "evt.scheduler.tick" => {
-                self.tick = m.env.id.clone();
+                if places.tick < at {
+                    self.tick = m.env.id.clone();
+                    places.tick = at;
+                }
             }
             k if k.ends_with(".up") => {
                 if let Some(host) = b["host"].as_str() {
+                    let unit = k.split('.').nth(1).unwrap();
+                    let ups = self.up.entry(host.into()).or_default();
+                    if ups
+                        .get(unit)
+                        .is_some_and(|up| up["seq"].as_u64() > Some(at))
+                    {
+                        return;
+                    }
                     let mut up = b.clone();
-                    up["seq"] = self.seq.into();
-                    self.up
-                        .entry(host.into())
-                        .or_default()
-                        .insert(k.split('.').nth(1).unwrap().into(), up);
+                    up["seq"] = at.into();
+                    ups.insert(unit.into(), up);
                 }
             }
             _ => {}

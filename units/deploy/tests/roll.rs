@@ -22,6 +22,8 @@ use std::{
 mod hand_over;
 #[path = "roll/limits.rs"]
 mod limits;
+#[path = "roll/replay.rs"]
+mod replay;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";

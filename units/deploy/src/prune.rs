@@ -30,6 +30,8 @@ pub struct Fences {
     // newest one dropped from that list.
     displaced: Map<String, Vec<String>>,
     runs: Map<String, String>,
+    // Host to the newest hold whose drain answer was dropped.
+    drains: Map<String, u64>,
     // Request ID to its time, and the time of the newest one dropped.
     requests: Map<String, String>,
     requests_before: String,
@@ -138,6 +140,19 @@ impl Plan {
                 .is_some_and(|fence| id <= fence.as_str())
     }
 
+    /// An unknown answer to a hold no newer than one dropped for its host.
+    /// The agent has finished that restart and would act on it again.
+    pub(crate) fn late_drain(&self, host: &str, hold: u64) -> bool {
+        self.drains
+            .get(host)
+            .is_none_or(|answers| !answers.contains_key(&hold))
+            && self
+                .fences
+                .as_ref()
+                .and_then(|f| f.drains.get(host))
+                .is_some_and(|fence| hold <= *fence)
+    }
+
     /// Queue a request once. False means that it was taken before.
     pub(crate) fn take_request(&mut self, id: &str, time: String, roll: Roll) -> Result<bool> {
         let fences = self.fences.get_or_insert_default();
@@ -219,6 +234,7 @@ impl Plan {
     }
 
     fn drop_drains(&mut self, hosts: &Map<String, Host>) {
+        let fences = &mut self.fences.get_or_insert_default().drains;
         for (name, answers) in &mut self.drains {
             let extra = answers.len().saturating_sub(RESTARTS);
             let old: Vec<_> = answers.keys().take(extra).copied().collect();
@@ -228,6 +244,8 @@ impl Plan {
                         || h.restarts.get(&id).is_some_and(Restart::finished)
                 }) {
                     answers.remove(&id);
+                    let fence = fences.entry(name.clone()).or_default();
+                    *fence = id.max(*fence);
                 }
             }
         }
@@ -355,6 +373,13 @@ impl Proof<'_> {
         p.retried = links;
         for (unit, versions) in &mut p.landed {
             versions.retain(|version, _| live.contains(&(unit.clone(), version.clone())));
+        }
+        let places = p.places.get_or_insert_default();
+        for (unit, versions) in &mut places.landings {
+            versions.retain(|version, _| live.contains(&(unit.clone(), version.clone())));
+        }
+        for places in [&mut places.builds, &mut places.verdicts, &mut places.runs] {
+            places.retain(|id, _| keep.contains(id));
         }
         p.release_inputs
             .retain(|version, _| live.contains(&("release".into(), version.clone())));
@@ -656,6 +681,9 @@ mod tests {
         p.drop_drains(&hosts);
         assert_eq!(p.drains["demo"].len(), RESTARTS + 1);
         assert!(p.drains["demo"].contains_key(&3));
+        // A copy of a dropped answer would start the restart again.
+        assert!(p.late_drain("demo", 0) && p.late_drain("demo", 23));
+        assert!(!p.late_drain("demo", 3) && !p.late_drain("demo", 40));
         let mut host = hosts.into_values().next().unwrap();
         host.drop_restarts(&Set::from([5]), p.drains.get("demo"));
         let left: Vec<_> = host.restarts.keys().copied().collect();
