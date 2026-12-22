@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::process::{ChildStderr, ChildStdout};
 
 /// How long the cleanup after a CLI's exit may take, by `[seat-agy]`.
 #[derive(Debug, Clone, Copy)]
@@ -123,20 +124,30 @@ pub(super) enum Failure {
     TimedOut,
 }
 
+pub(super) struct Output {
+    pub ok: bool,
+    pub stdout: Vec<u8>,
+    /// Empty unless the command has it piped.
+    pub stderr: Vec<u8>,
+}
+
 /// Run `cmd` to its exit within `timeout`: whether it succeeded, and at most
-/// `limit` bytes of stdout. The cleanup after the exit is bounded by `cleanup`.
+/// `limit` bytes of each output. The cleanup after the exit is bounded by `cleanup`.
 pub(super) async fn output(
     cmd: Command,
     limit: usize,
     timeout: Duration,
     cleanup: Cleanup,
-) -> Result<(bool, Vec<u8>), Failure> {
+) -> Result<Output, Failure> {
     let mut cli = Cli::spawn(cmd, cleanup).map_err(Failure::Start)?;
-    let mut stdout = cli.child.stdout.take().expect("piped");
-    let mut bytes = Vec::new();
+    let mut pipes = (
+        cli.child.stdout.take().expect("piped"),
+        cli.child.stderr.take(),
+    );
+    let mut bytes = (Vec::new(), Vec::new());
     let exited = tokio::time::timeout(timeout, async {
         tokio::select! {
-            read = read(&mut stdout, &mut bytes, limit) => {
+            read = read(&mut pipes, &mut bytes, limit) => {
                 read?;
                 cli.exited().await
             }
@@ -152,21 +163,39 @@ pub(super) async fn output(
     }
     let status = cli.wait().await.map_err(Failure::Wait)?;
     // What the CLI wrote before its exit is still in the pipe.
-    if let Ok(read) =
-        tokio::time::timeout(cleanup.drain, read(&mut stdout, &mut bytes, limit)).await
+    if let Ok(read) = tokio::time::timeout(cleanup.drain, read(&mut pipes, &mut bytes, limit)).await
     {
         read?;
     }
-    Ok((status.success(), bytes))
+    let (stdout, stderr) = bytes;
+    Ok(Output {
+        ok: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+async fn read(
+    (stdout, stderr): &mut (ChildStdout, Option<ChildStderr>),
+    (out, err): &mut (Vec<u8>, Vec<u8>),
+    limit: usize,
+) -> Result<(), Failure> {
+    let errors = async {
+        match stderr {
+            Some(pipe) => fill(pipe, err, limit).await,
+            None => Ok(()),
+        }
+    };
+    tokio::try_join!(fill(stdout, out, limit), errors).map(|_| ())
 }
 
 // read_buf keeps what it read when the call is cancelled.
-async fn read(
-    stdout: &mut (impl AsyncRead + Unpin),
+async fn fill(
+    pipe: &mut (impl AsyncRead + Unpin),
     bytes: &mut Vec<u8>,
     limit: usize,
 ) -> Result<(), Failure> {
-    while stdout.read_buf(bytes).await.map_err(Failure::Read)? > 0 {
+    while pipe.read_buf(bytes).await.map_err(Failure::Read)? > 0 {
         if bytes.len() > limit {
             return Err(Failure::TooLarge);
         }
