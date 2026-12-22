@@ -121,6 +121,7 @@ async fn an_attempt_states_every_place_that_the_judgement_read() -> Result<()> {
             "evt.bridge.turn",
             "evt.builder.built",
             "evt.builder.not_run",
+            "evt.forge.comment",
             "evt.forge.issue",
             "evt.forge.pr",
             "evt.forge.review",
