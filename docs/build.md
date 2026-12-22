@@ -763,16 +763,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `step_peak_margin_percent` (default 10%). The history term stops at the
     enforced step cap. Without either estimate it
     reserves the step's kill limit, `memcap_gb`. Once it runs, the pool charges
-    a step its live cgroup RSS plus the growth still expected: how far the
-    reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904). A
-    step past its peak holds little more than its RSS in the pool.
-    `MemAvailable` less the reserve stays the safety limit: on Linux it pays
-    `step_growth_percent` (0 to 100, default 50, rounded up) of each step's
-    regrowth up to its whole reservation, since a step past one peak can reach
-    another while a competing grant runs or a retry relaunches. Peaks are short
-    and rarely coincide, so the default holds back half; 100 holds all of it
-    and 0 none (hgl-ai#3039). The builder logs the value at startup and
-    `builder list` shows it. A changed value applies at the next builder
+    a step its live cgroup RSS. The growth it still expects is how far the
+    reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904).
+    `MemAvailable` less the reserve stays the safety limit: it expects regrowth
+    up to the whole reservation, since a step past one peak can reach another
+    while a competing grant runs or a retry relaunches. On Linux the pool and
+    `MemAvailable` each hold back `step_growth_percent` (0 to 100, default 25,
+    rounded up) of that growth summed over the running steps, and at least the
+    largest growth of one step (hgl-ai#3066). An RSS rise seen since the
+    `MemAvailable` sample is already in use and counts whole. Peaks are short and rarely
+    coincide: on a full builder the steps together grew by 8% of the sum at the
+    median and 21% at p90. 100 holds all of it, 0 only the largest. The builder
+    logs the value at startup and `builder list` shows it. A changed value applies at the next builder
     handover (`hgl-ai builder handover`), which cuts no running build. A
     step without both RSS reads around the `MemAvailable` sample (no slice
     yet, or a failed read) gets no RSS credit and no peak discount: both pay

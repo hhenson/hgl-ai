@@ -372,9 +372,13 @@ prepare_runner() {
     link_input ../../units/checks/Cargo.lock "$runner/Cargo.lock" &&
     manifest=$(mktemp "$runner/manifest.XXXXXX") &&
     cat units/checks/Cargo.toml >"$manifest" &&
-    printf '\n[[bin]]\nname = "v3-recipe"\npath = "../../ci/v3-recipe.rs"\n' >>"$manifest" &&
-    mv "$manifest" "$runner/Cargo.toml" ||
+    printf '\n[[bin]]\nname = "v3-recipe"\npath = "../../ci/v3-recipe.rs"\n' >>"$manifest" ||
     die "cannot prepare the recipe runner"
+  if cmp -s "$manifest" "$runner/Cargo.toml"; then
+    rm "$manifest" || die "cannot remove temporary runner manifest"
+  else
+    mv "$manifest" "$runner/Cargo.toml" || die "cannot publish runner manifest"
+  fi
 }
 link_input() {
   [ "$(readlink "$2")" = "$1" ] || ln -sfn "$1" "$2"
