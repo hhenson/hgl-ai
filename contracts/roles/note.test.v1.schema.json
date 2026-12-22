@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "build": {
-      "description": "v2 `VerdictValue.id`, renamed because `id` names the run: the build whose artifacts were tested.",
+      "description": "v2 `VerdictValue.id`. The run has its own `id`. For an automatic test, match `build` to the build that supplied the tests (asked.event.build). A custom build packs tests against a separate artifact build (asked.event.for). The bridge checks both before admission. Only the packing build supplies the matching ref. For a direct test `build` is the requested input and the matching ref is the run id.",
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
