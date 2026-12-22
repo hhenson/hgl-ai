@@ -208,12 +208,10 @@ pub(super) fn bind(
         fields.remove("turn");
         if admitted {
             let end = completion::displaced(turn, now)?;
-            fields
-                .entry("turns")
-                .or_insert(json!([]))
-                .as_array_mut()
-                .context("invalid turns")?
-                .push(end);
+            let Value::Array(turns) = fields.entry("turns").or_insert(json!([])) else {
+                anyhow::bail!("invalid turns");
+            };
+            work::add(turns, end)?;
             binding["over"] = json!(turn_id);
             // Its note's end is written, but the close may not have run, nor
             // sent all its notes: it waits to run again under the new
@@ -227,7 +225,8 @@ pub(super) fn bind(
             }
         }
     }
-    if let Some(debt) = debt(old).filter(|t| t["owed"]["host"] != host) {
+    // With the end just decided: a displaced writer may owe its head there.
+    if let Some(debt) = debt(&next).filter(|t| t["owed"]["host"] != host) {
         let owes = debt["owed"]["host"].as_str().context("no owing host")?;
         if !over {
             return refused(format!("a round end is owed on {owes}"));

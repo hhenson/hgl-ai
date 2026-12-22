@@ -52,6 +52,19 @@ pub(super) async fn turn(
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let result = result?;
     let mut out = job.outcome(&handler.bus, &result)?;
+    if handler.unprepared(&result).await {
+        // It says that it acted, and no preparation is saved for it: nothing
+        // it says of its own work is taken, nor sent.
+        let mut failed = TurnOut::failed("crashed");
+        failed
+            .diagnostics
+            .insert("error".into(), json!("the turn acted without preparing"));
+        failed.result = json!({});
+        if let Some(paid) = result.get("owed_end") {
+            failed.result["owed_end"] = paid.clone();
+        }
+        return Ok(failed);
+    }
     // A close may run again: its notes keep their ids, one per place in
     // its list, so each goes once (roles, close: the layers in order).
     let closing = job
@@ -177,12 +190,19 @@ async fn run_command(
     handler: &Handler,
     mut control: mpsc::Receiver<Value>,
 ) -> Result<Value> {
+    // An older roles refuses a flag it does not know, and so cannot run a
+    // bound turn that it would not prepare.
+    let flags: &[&str] = if job.turn["binding"].is_u64() {
+        &["--json", "--prepared-v1"]
+    } else {
+        &["--json"]
+    };
     let file = tempfile::NamedTempFile::new()?;
     serde_json::to_writer(file.as_file(), &job.request)?;
     let mut child = Command::new(program)
         .args(["turn", "--request"])
         .arg(file.path())
-        .arg("--json")
+        .args(flags)
         .env(ENDPOINT_ENV, endpoint.address())
         .env(TOKEN_ENV, endpoint.token())
         .stdin(Stdio::piped())
@@ -216,10 +236,10 @@ async fn run_command(
         "roles turn failed"
     );
     let result = result.context("no result")?;
+    let args = [&["--request", "turn.json"], flags].concat();
     handler.bus.check(
         "cmd.roles.turn.v2",
-        &json!({"args":["--request","turn.json","--json"],
-        "request":job.request,"exit":0,"result":result}),
+        &json!({"args":args,"request":job.request,"exit":0,"result":result}),
     )?;
     Ok(result)
 }

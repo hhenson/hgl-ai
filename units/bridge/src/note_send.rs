@@ -16,12 +16,12 @@ const MAX_IN_FLIGHT: usize = 8;
 
 pub(super) struct Handler {
     pub bus: Bus,
-    cfg: SeatConfig,
-    doc: Document,
+    pub cfg: SeatConfig,
+    pub doc: Document,
     /// The document's turn, which every send checks.
-    turn: String,
+    pub turn: String,
     /// The command's turn, which its warnings name.
-    job: String,
+    pub job: String,
     warning: Arc<Mutex<Option<String>>>,
 }
 
@@ -516,7 +516,11 @@ impl Endpoint {
                 if line.len() <= MAX_REQUEST
                     && tokens_equal(request["token"].as_str().unwrap_or_default(), &self.token) =>
             {
-                relay_reply(handler.handle(&request).await)
+                match prepared::operation(&request) {
+                    prepared::Operation::Prepared => handler.prepared(&request).await,
+                    prepared::Operation::Relay => relay_reply(handler.handle(&request).await),
+                    prepared::Operation::Mixed => json!({"error":"not one operation"}),
+                }
             }
             _ => json!({"error":"invalid turn request"}),
         };

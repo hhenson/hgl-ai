@@ -11,6 +11,7 @@ mod dispatch_hold;
 mod events;
 mod lock;
 mod note_send;
+mod prepared;
 mod recovery;
 mod requests;
 mod role_service;

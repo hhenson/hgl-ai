@@ -60,28 +60,46 @@ read, and every write is guarded by its revision.
 
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
-worker or a topic waits while the text is not whole. A first-round review of
-any reviewer role starts a new session even where one is saved. A turn's
+worker or a topic waits while the text is not whole. A reviewer is given the
+thread and the notes before beside a saved session too: roles decides whether
+its round starts anew. A turn's
 family is the rules' `models.<model>.family`, and a model without a row takes
 no work. Only a topic binding that names no model takes its row's `family`. A
 binding that no turn could run under, such as a pin with a login, is neither
 stated nor served, with or without readable rules. Each binding that a bind
 wrote is stated once by the host that holds it, also after a move.
 
-A writer's turn starts at the newest link of the task's branch across the
-writers' documents. Its start and end pair as the coordinator reads them: a
-turn whose start head is unknown, that takes up a debt, or that runs no model
-(a passing test note) states no writing at its start; a read-only turn
-owes no round end. An owing end states the head committed for it, and none
-where the commit itself was refused. The debt of a turn that states no
+A bound turn runs `roles turn --request FILE --json --prepared-v1`. Once it
+has the tree, and before it acts, roles says on the turn's private endpoint
+what it may write and where it starts (`cmd.bridge.prepared.v1`). One guarded
+write saves that, the start and the checkpoint of the debt it recovered; then
+the start is published, the ownership is read again, and the reply is
+`accepted`. The same preparation again is accepted as a repeat, after the same
+two steps. `refused` is said only where the document shows that nothing was
+saved for the turn. Every other failure is an `error`, which grants nothing.
+The bridge guesses no head.
+
+Both halves of a turn keep the saved binding, head and `can_write`. The end
+of a turn that never prepared is decided with its start in one write: both
+write nothing, and it owes nothing. One that says it acted all the same is a
+crash. A turn whose private fields are lost is recovered from its published
+start. A writer's end claims that the forge has an unmoved head only where a
+round end, a done or the carried head shows it; else it owes that head, also
+when a bind displaced it. An owing end states the head committed for it, and
+none where the commit itself was refused. The debt of a turn that states no
 writing, a probe's, is private: its end names none, and its payment removes
-it with no done. A turn whose private start is lost is recovered from its
-published start. The bridge runs alone the newest owed round end that no
+it with no done. A close run again admits no note, so its start names none:
+State sets that start aside and takes the end.
+
+The bridge runs alone the newest owed round end that no
 run took up. If the forge refuses it again, the next note's turn takes it
-up, with the refusal. A debt's first committed head is its checkpoint: a
-later refusal never moves it. A push pays every debt of its host; each keeps
-its own committed head through done, the newest too. An ended or closing task's debt is tried again each hour, and
-the clearing waits for it. A closing note waits while its host owes work. A
+up, with the refusal and the committed head. The first head that roles names
+`committed` is the debt's checkpoint, though its list of commits is empty: a
+later refusal never moves it, and only a push of that head pays it. A push
+also pays the committed debts before it, each at its own head: those of its
+host, and those that a pushed writer's start stands on, whatever host owes
+them. An ended or closing task's debt is tried again each hour, and the
+clearing waits for it. A closing note waits while its host owes work. A
 closing turn that ended busy, or that a restart cut short, runs again after
 30 s on a free tree, with the note it kept, and the task ends with the one
 that ran. A close whose notes did not all go, whose command gave no
@@ -107,7 +125,10 @@ checked again. A restart drain answers stopped once each worker here is over, ca
 run nothing, or has stated held.
 
 Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
-`first`, `notice`, `writes` and `closing_note`; `closing.message`; `cleared_by.revision`, the clearing that is
+`first`, `notice`, `closing_note`, `prepared` (what roles said, whole),
+`proved` (the forge has its start head) and `retained` (its start was found
+published); in a decided one `prepared` and, until it is published, `began`,
+its start; `closing.message`; `cleared_by.revision`, the clearing that is
 published, and `cleared_by.drained`.
 
 Not here yet: `full` and `replay`, `evt.bridge.account`, `bridge status`.

@@ -122,21 +122,28 @@ pub(super) async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
             && (turn["binding"].is_u64() || start["can_write"] == false),
         "invalid turn start"
     );
-    if let Some(body) = turn.get("notice") {
-        ensure!(
-            body["note"] == turn["notes"][0]
-                && (turn["binding"].is_u64() || body["seat"] == start["seat"])
-                && body["state"] == "taken",
-            "wrong notice"
-        );
-        let mut end = body.clone();
-        end["state"] = json!("ended");
-        end["end"] = json!("turn");
-        end["turn"] = json!(id);
-        bus.publish_once("evt.bridge.note", 1, &notice_id(id), &end)
-            .await?;
-    }
+    publish_notice(bus, turn).await?;
     bus.publish_once("evt.bridge.turn", 2, id, &turn["start"])
+        .await
+}
+
+/// State that the turn's note is over: this turn has it.
+pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
+    let id = turn["id"].as_str().context("missing turn id")?;
+    let Some(body) = turn.get("notice") else {
+        return Ok(());
+    };
+    ensure!(
+        body["note"] == turn["notes"][0]
+            && (turn["binding"].is_u64() || body["seat"] == turn["start"]["seat"])
+            && body["state"] == "taken",
+        "wrong notice"
+    );
+    let mut end = body.clone();
+    end["state"] = json!("ended");
+    end["end"] = json!("turn");
+    end["turn"] = json!(id);
+    bus.publish_once("evt.bridge.note", 1, &notice_id(id), &end)
         .await
 }
 
@@ -293,12 +300,13 @@ pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
         result: Value::Null,
     };
     let mut body = out.end_event(turn, now)?;
-    // A writing start ends writing. What the displaced turn did is not
-    // known: as far as the task's branch shows, its link moved nothing.
+    // A writing start ends writing, at the same head and binding. What the
+    // displaced turn did is not known: as far as the task's branch shows,
+    // its link moved nothing.
     if body["can_write"] == true {
-        work::unmoved(&mut body);
+        work::unmoved(turn, &mut body);
     }
-    Ok(json!({"id":turn["end_id"],"body":body,"model_ran":false,"published":false}))
+    Ok(work::row(turn, body, false))
 }
 
 async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: TurnOut) -> Result<()> {

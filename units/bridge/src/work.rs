@@ -19,7 +19,7 @@ fn token(name: &str) -> String {
     }
 }
 
-fn handoff_doc(name: &str) -> String {
+pub(super) fn handoff_doc(name: &str) -> String {
     format!("doc.bridge.handoff.{name}")
 }
 
@@ -136,119 +136,6 @@ pub(super) struct Order<'a> {
     pub rules: u64,
 }
 
-/// One link of the task's branch: where it started, the head it left, and
-/// what orders it where ancestry does not.
-#[derive(Clone)]
-struct Link {
-    /// The statement that names its head, by which the hub orders it.
-    id: Value,
-    place: Option<u64>,
-    at: String,
-    start: Value,
-    head: Value,
-}
-
-/// The links that a writer's document records. A debt's link is its own
-/// committed head, or the head that paid it. Work owed on another host is
-/// not in this host's tree: its link is not here.
-fn links(value: &Value, host: &str) -> Vec<Link> {
-    let mut links = Vec::new();
-    for turn in list(value, "turns") {
-        let (body, owed) = (&turn["body"], &turn["owed"]);
-        if body["can_write"] != true && !owed.is_object() {
-            continue;
-        }
-        let done = &owed["done"];
-        if owed.is_object() && !done.is_object() && owed["host"] != host {
-            continue;
-        }
-        let head = [
-            &done["body"]["end_head"],
-            &owed["committed"],
-            &body["end_head"],
-        ]
-        .into_iter()
-        .find(|h| h.is_string());
-        if head.is_none() && !owed.is_object() {
-            continue;
-        }
-        let id = if done.is_object() {
-            &done["id"]
-        } else {
-            &turn["id"]
-        };
-        links.push(Link {
-            id: id.clone(),
-            place: None,
-            at: body["ended_at"].as_str().unwrap_or_default().into(),
-            start: body["start_head"].clone(),
-            head: head.cloned().unwrap_or(Value::Null),
-        });
-    }
-    links
-}
-
-/// The last link: the one that no other starts at. Where the branch forks,
-/// or no turn moved it, the hub's order of their statements decides, and one
-/// not yet stated is the newest. A sender's clock orders nothing.
-fn last_link(links: &[Link]) -> Option<&Link> {
-    let follows = |a: &Link, i: usize| {
-        a.head.is_string()
-            && links
-                .iter()
-                .enumerate()
-                .any(|(j, b)| j != i && b.start == a.head && b.head != a.head)
-    };
-    let tips: Vec<_> = links
-        .iter()
-        .enumerate()
-        .filter(|(i, l)| !follows(l, *i))
-        .collect();
-    let order = |(i, l): &(usize, &Link)| (l.place.unwrap_or(u64::MAX), l.at.clone(), *i);
-    let pick = if tips.is_empty() {
-        links.iter().enumerate().max_by_key(order)
-    } else {
-        tips.into_iter().max_by_key(order)
-    };
-    pick.map(|(_, l)| l)
-}
-
-/// The head that the task's branch stands at, where the writers' documents
-/// know it: the last link of every worker that writes the task's tree. A
-/// debt with no committed head leaves it unknown.
-async fn tip(bus: &Bus, name: &str, value: &Value) -> Result<Option<Value>> {
-    let seat = seat::parts(name)?;
-    let kit::hub::Seat::Worker { repo, issue, .. } = &seat else {
-        return Ok(None);
-    };
-    let host = bus.host()?;
-    let mut all = links(value, host);
-    for role in ["impl", "pin"] {
-        let other = kit::hub::Seat::Worker {
-            role: role.into(),
-            repo: repo.clone(),
-            issue: *issue,
-        };
-        let key = seat::key(&other)?;
-        if key != name
-            && let Some(doc) = bus.hub.doc_get(&seat::document(&key)).await?
-        {
-            all.extend(links(&doc.value, host));
-        }
-    }
-    for link in &mut all {
-        if let Some(id) = link.id.as_str()
-            && let Some(stated) = bus.hub.fetch(id).await?
-        {
-            link.place = Some(stated.place.seq);
-        }
-    }
-    if let Some(last) = last_link(&all) {
-        return Ok(last.head.is_string().then(|| last.head.clone()));
-    }
-    Ok(bindings::in_force(value).and_then(|b| b.get("carried").cloned()))
-}
-
 /// The task's text. A long thread is kept in parts, all of one fold. A session
 /// reads one text. None while the parts do not agree yet.
 async fn thread(bus: &Bus, task: &Value) -> Result<Option<Value>> {
@@ -356,13 +243,6 @@ async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
     Ok(notes)
 }
 
-/// A reviewer's first round starts a session of its own, though a retry
-/// finds one (roles `Job::resume`).
-fn first_review(seat: &kit::hub::Seat, msg: &Message) -> bool {
-    matches!(seat, kit::hub::Seat::Worker { role, .. } if seat::role(role) == "reviewer")
-        && msg.body["review"]["round"].as_u64().is_none_or(|r| r == 1)
-}
-
 impl Order<'_> {
     /// None while a required input is not there yet: the task's text for a
     /// new session, or the handoff record that the document names.
@@ -377,7 +257,11 @@ impl Order<'_> {
         let session = cfg.binding.get("session");
         // The clearing turn of a worker runs no model.
         let models = cfg.binding["model"].is_string() && self.note.is_some() && !(worker && last);
-        let fresh = session.is_none() || self.note.is_some_and(|(m, _)| first_review(&seat, m));
+        // Roles decides whether a reviewer resumes: its first round starts
+        // anew, a retry too, so its text goes beside a saved session.
+        let reviews = matches!(&seat,
+            kit::hub::Seat::Worker { role, .. } if seat::role(role) == "reviewer");
+        let fresh = session.is_none() || reviews;
         let text = if models && fresh {
             let Some(text) = thread(bus, &task).await? else {
                 return Ok(None);
@@ -394,24 +278,12 @@ impl Order<'_> {
             kit::hub::Seat::Worker { role, .. } => role.as_str(),
             _ => "",
         };
-        let own = self.note.is_some() && !last;
-        // A passing release test of a writer is read-only: roles runs no
-        // model and states Ready at the head it tested (roles, `Job::pass`).
-        let passing = self.note.is_some_and(|(msg, _)| {
-            let b = &msg.body;
-            msg.env.kind == "note.test"
-                && b["kind"] == "release"
-                && b["purpose"] == "ready"
-                && b["status"] == "pass"
-        });
-        let writes = own && !passing && matches!(role, "impl" | "pin");
-        let can_write = writes;
+        // What the turn may do is roles' to say, once the tree is checked out
+        // (cmd.bridge.prepared.v1). Until its preparation is saved, this start
+        // writes nothing, runs no model and names no head.
         let mut start = json!({"id":id,"phase":"started","started_at":at,"seat":seat,
             "role":cfg.role,"task":task,"binding":cfg.binding["number"],"host":host,
-            "family":null,"can_write":can_write,"notes":[]});
-        if models {
-            cfg.stamp_binding(&mut start);
-        }
+            "family":null,"can_write":false,"notes":[]});
         let mut target = json!({"kind":"inbox"});
         if worker {
             target = json!({"kind":"tree","repo":task["repo"],"issue":task["issue"]});
@@ -420,29 +292,10 @@ impl Order<'_> {
                 target["tree"] = json!(seat::tree(&seat, host));
             }
         }
-        if (can_write || self.note.is_none())
-            && let Some(head) = tip(bus, &cfg.name, value).await?
-        {
-            start["start_head"] = head;
-        }
-
-        if list(value, "turns").is_empty() {
-            let bound = bindings::in_force(value).context("no binding")?;
-            for key in ["carried", "wrote"] {
-                if let Some(value) = bound.get(key) {
-                    start[key] = value.clone();
-                }
-            }
-        }
         let mut request = json!({"turn_id":id,"seat":seat,"role":cfg.role,"binding":cfg.binding,
             "target":target});
-        // `round`: a restart cannot tell what this turn left in its tree.
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
-            "binding":cfg.binding["number"],
-            "round":writes || (own && matches!(role, "debug" | "test"))});
-        if writes {
-            turn["writes"] = json!(true);
-        }
+            "binding":cfg.binding["number"]});
         if let Some((msg, delivered)) = self.note {
             let from = msg
                 .env
@@ -471,15 +324,11 @@ impl Order<'_> {
             if let Some(why) = owing["owed"].get("refusal") {
                 request["owed"]["refusal"] = why.clone();
             }
+            if let Some(head) = pinned(owing) {
+                request["owed"]["committed"] = head.clone();
+            }
             turn["owed"] = owing["id"].clone();
             start["from_turn"] = owing["id"].clone();
-        }
-        // The coordinator pairs a writing start with its end by start head.
-        // Where the bridge cannot know it, for the task's first writer or
-        // after a debt that roles may commit again to pay, only the end
-        // states the writing, at the head that roles names.
-        if can_write && (!start["start_head"].is_string() || self.owing.is_some()) {
-            start["can_write"] = json!(false);
         }
         if let Some(revision) = value["handoff"]["revision"].as_u64() {
             // Only the record at the named revision is in force.
@@ -621,7 +470,8 @@ pub(super) async fn begin(
     if !settle_answers(bus, &mut doc, &job.id, msg).await? {
         return Ok(Begun::Over);
     }
-    job.publish(bus).await?;
+    // Its start is stated once it is prepared, or with its end.
+    completion::publish_notice(bus, &job.turn).await?;
     doc.reload(bus).await?;
     if doc.value["turn"]["id"] != job.id {
         return Ok(Begun::Over);
@@ -722,22 +572,27 @@ async fn admitted(bus: &Bus, value: &Value) -> Result<bool> {
     }
 }
 
-/// The start of a turn whose document has none: as it was published, or as
-/// its binding, its note and the rules give it.
-async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
+/// The start of this turn that is on the hub, stated by any bridge.
+async fn retained(bus: &Bus, value: &Value) -> Result<Option<Value>> {
     let turn = &value["turn"];
     let id = turn["id"].as_str().context("missing turn id")?;
-    if let Some(event) = bus.hub.fetch(id).await?
-        && event.env.kind == "evt.bridge.turn"
-        && event.env.v == 2
-        && event.body["phase"] == "started"
-        && event.body["id"] == id
-        && event.body["seat"] == value["seat"]
-        && event.body["binding"] == turn["binding"]
-        && bus.check("evt.bridge.turn.v2", &event.body).is_ok()
-    {
-        return Ok(event.body);
-    }
+    let event = bus.hub.fetch(id).await?.filter(|event| {
+        let from = event.env.sender.strip_prefix("bridge.");
+        from.is_some_and(kit::hub::is_host)
+            && event.env.kind == "evt.bridge.turn"
+            && event.env.v == 2
+            && event.body["phase"] == "started"
+            && event.body["id"] == id
+            && event.body["seat"] == value["seat"]
+            && event.body["binding"] == turn["binding"]
+            && bus.check("evt.bridge.turn.v2", &event.body).is_ok()
+    });
+    Ok(event.map(|e| e.body))
+}
+
+/// The start of a turn that prepared nothing and whose document has none.
+async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
+    let turn = &value["turn"];
     let seat: kit::hub::Seat = serde_json::from_value(value["seat"].clone())?;
     let binding = list(value, "bindings")
         .iter()
@@ -749,10 +604,9 @@ async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
             bound::control_role(rules, name)
         }
     };
-    let mut start = json!({"id":id,"phase":"started","started_at":turn["started_at"],
+    let mut start = json!({"id":turn["id"],"phase":"started","started_at":turn["started_at"],
         "seat":seat,"role":role,"task":seat::task(&seat),"binding":turn["binding"],
         "host":binding["host"],"family":null,"can_write":false,"notes":[]});
-    let mut closing = false;
     for note in list(turn, "notes") {
         let mut row = json!({"id":note});
         if let Some(msg) = bus.hub.fetch(note.as_str().context("bad note")?).await? {
@@ -762,45 +616,34 @@ async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
                 .env
                 .from_seat()
                 .map_or(json!(msg.env.sender), |s| json!(s));
-            closing |= ends_task(&msg, &seat);
         }
         start["notes"].as_array_mut().unwrap().push(row);
     }
-    if let kit::hub::Seat::Worker { role, .. } = &seat {
+    if let kit::hub::Seat::Worker { .. } = &seat {
         start["target"] = json!({"kind":"tree","repo":start["task"]["repo"],
             "issue":start["task"]["issue"]});
-        // What a turn of a writer did is not known, so it may have written.
-        let writes = !closing && matches!(role.as_str(), "impl" | "pin");
-        start["writes"] = json!(writes);
-        // It started where the branch stood before it. As for a turn's own
-        // start, only a known head lets the start state the writing.
-        if writes && let Some(head) = tip(bus, &seat::key(&seat)?, value).await? {
-            start["start_head"] = head;
-        }
-        start["can_write"] = json!(writes && start["start_head"].is_string());
     }
-    if let (Some(account), Some(model)) = (binding["account"].as_str(), binding["model"].as_str())
-        && !closing
-        && let Some(family) = family(rules, &binding["model"])
-    {
-        start["family"] = family;
-        start["model"] = json!(model);
-        start["account"] = json!(account);
-        if let Some(runtime) = rules["accounts"][account]["runtime"].as_str() {
-            start["runtime"] = json!(runtime);
-        }
-    }
-    let writes = start.as_object_mut().unwrap().remove("writes");
     bus.check("evt.bridge.turn.v2", &start)?;
-    if writes == Some(json!(true)) {
-        start["writes"] = json!(true);
-    }
     Ok(start)
+}
+
+/// Roles prepared the turn, and the bridge saved it, or a start of it is on
+/// the hub that says as much. Any other turn ended before it did anything.
+pub(super) fn accepted(turn: &Value) -> bool {
+    turn["prepared"].is_object() || turn["retained"] == true
+}
+
+/// A restart cannot tell what this turn left in its tree: a writer's in the
+/// task's, a debug or test worker's model in its own copy.
+pub(super) fn round(start: &Value) -> bool {
+    start["can_write"] == true
+        || (start["family"].is_string()
+            && matches!(start["role"].as_str(), Some("debugger" | "test-writer")))
 }
 
 /// What a bridge that is not the turn's own finds of the document's turn.
 pub(super) enum Cut {
-    /// Its note's end names it. The turn has its start, which is published.
+    /// Its note's end names it. The turn has its start.
     Admitted(Value),
     /// Its note is fenced and has no end of it: no turn ran.
     Not,
@@ -816,29 +659,24 @@ pub(super) async fn cut(bus: &Bus, value: &Value, rules: &Value) -> Result<Optio
         return Ok(Some(Cut::Not));
     }
     let mut turn = turn.clone();
-    if turn.get("start").is_none() {
-        let mut start = snapshot(bus, value, rules).await?;
-        // A derived start may have written; a published one says so itself.
-        let derived = start.as_object_mut().unwrap().remove("writes").is_some();
-        if derived || start["can_write"] == true {
-            turn["writes"] = json!(true);
-        }
+    if !turn["prepared"].is_object()
+        && let Some(start) = retained(bus, value).await?
+    {
+        turn["round"] = json!(round(&start));
         turn["start"] = start;
-        if turn.get("round").is_none()
-            && let kit::hub::Seat::Worker { role, .. } =
-                serde_json::from_value(value["seat"].clone())?
-        {
-            let wrote = turn["writes"] == true || matches!(role.as_str(), "debug" | "test");
-            turn["round"] = json!(wrote);
-        }
-        if turn.get("notice").is_none()
-            && let Some(note) = turn["notes"][0].as_str()
-            && let Some(msg) = bus.hub.fetch(note).await?
-        {
-            turn["notice"] = completion::notice(&json!(msg.env.recipient()), &msg);
-        }
+        turn["retained"] = json!(true);
+    } else if turn.get("start").is_none() {
+        turn["start"] = snapshot(bus, value, rules).await?;
     }
-    if !list(&turn, "notes").is_empty() {
+    if turn.get("notice").is_none()
+        && let Some(note) = turn["notes"][0].as_str()
+        && let Some(msg) = bus.hub.fetch(note).await?
+    {
+        turn["notice"] = completion::notice(&json!(msg.env.recipient()), &msg);
+    }
+    // The start of a turn that prepared nothing goes out with its end: its
+    // own bridge may still save a preparation, and one write decides.
+    if accepted(&turn) {
         completion::publish_start(bus, &turn).await?;
     }
     Ok(Some(Cut::Admitted(turn)))
@@ -864,8 +702,9 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
     let Cut::Admitted(turn) = cut else {
         return withdraw(bus, &mut record, id).await;
     };
-    // Nothing was stated of a run alone. The next run takes its debt up.
-    if list(&turn, "notes").is_empty() {
+    // Nothing was stated of a run alone, nor of a close run again that had
+    // not prepared. The next run takes its debt up, or the close.
+    if list(&turn, "notes").is_empty() && !accepted(&turn) {
         return withdraw(bus, &mut record, id).await;
     }
     record
@@ -878,7 +717,9 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
             Ok(Some(next))
         })
         .await?;
-    if let Some(msg) = bus.hub.fetch(turn["notes"][0].as_str().unwrap()).await? {
+    if let Some(note) = turn["notes"][0].as_str()
+        && let Some(msg) = bus.hub.fetch(note).await?
+    {
         settle_answers(bus, &mut record, id, &msg).await?;
     }
     drop(record);
@@ -974,7 +815,12 @@ pub(super) async fn finish(bus: &Bus, doc: &Document, id: &str, out: &TurnOut) -
 
 /// A record that no end names. Deleting purges the record's history, so only
 /// where ours is the live one and the document names none.
-async fn forget_handoff(bus: &Bus, doc: &Record, key: &str, ours: Revision) -> Result<()> {
+pub(super) async fn forget_handoff(
+    bus: &Bus,
+    doc: &Record,
+    key: &str,
+    ours: Revision,
+) -> Result<()> {
     let live = bus.hub.doc_get(key).await?;
     if live.is_some_and(|d| d.revision == ours) && doc.value.get("handoff").is_none() {
         match bus.hub.doc_delete(key, ours).await {
@@ -1015,7 +861,7 @@ async fn sweep_handoff(bus: &Bus, doc: &mut Record) -> Result<()> {
 /// A turn whose model gave no part leaves the model's part as it was. Each
 /// attempt is made only while the document still shows the turn. None: it
 /// does not.
-async fn write_handoff(
+pub(super) async fn write_handoff(
     bus: &Bus,
     doc: &mut Record,
     id: &str,
@@ -1055,104 +901,77 @@ async fn write_handoff(
     }
 }
 
-/// The end's body, with what the round end left.
+/// The end's body, with what the round end left. Its half of the pair keeps
+/// what the start says: the binding, the head and whether it may write.
 fn end_body(turn: &Value, out: &TurnOut, now: Time) -> Result<Value> {
     let mut body = out.end_event(turn, now)?;
+    // A turn that prepared nothing did nothing, and leaves no debt.
+    if !accepted(turn) {
+        return Ok(body);
+    }
+    // Neither does a read-only turn: only a writer, and a model in its own
+    // copy, leave a round end.
+    if turn["round"] != true {
+        return Ok(body);
+    }
+    let writer = body["can_write"] == true;
     let result = &out.result;
-    // A writing start is paired with a writing end (the coordinator's
-    // writers). A writer whose start head was unknown states it at its end.
-    let stated = body["can_write"] == true;
-    let writer = stated || turn["writes"] == true;
-    if result.is_null() {
-        // The command gave no result. Its tree is unknown.
-        if turn["round"] == true {
-            body["forge_has"] = json!(false);
-            body["owed_host"] = body["host"].clone();
-        }
-        if writer {
-            body["can_write"] = json!(true);
-        }
-        return Ok(body);
-    }
-    let (record, end, paid) = (&result["record"], &result["round_end"], &result["owed_end"]);
-    // Roles stops after an owed round end that it ran alone, or that the
-    // forge refused before the turn's own work: that result is the debt's.
-    let own = !(paid.is_object() && !end.is_object() && result.get("run").is_none());
-    let ran = result.get("run").is_some()
-        || record["family"].is_string()
-        || (!record.is_object() && result["outcome"] == "failed");
-    // Busy, or a failure before the run: a writing start whose turn wrote
-    // nothing of its own.
-    if stated && (!own || (!ran && !end.is_object())) {
-        unmoved(&mut body);
-        return Ok(body);
-    }
-    // A writing start's end keeps its binding's identity, as the pair needs.
-    if !ran && !stated {
-        body["family"] = Value::Null;
-        for key in ["runtime", "model", "account", "effort"] {
-            body.as_object_mut().unwrap().remove(key);
-        }
-    }
-    if !own {
-        body["can_write"] = json!(false);
-        return Ok(body);
-    }
-    if writer {
-        body["can_write"] = json!(
-            stated
-                || match record["can_write"].as_bool() {
-                    Some(wrote) => wrote,
-                    None => ran || end.is_object(),
-                }
-        );
-    }
-    // Where the turn's own work began: as roles says, after the debt it paid
-    // first, or at its own head where it committed nothing.
-    if let Some(head) = record.get("start_head") {
-        body["start_head"] = head.clone();
-    } else if paid["head"].is_string() && end.is_object() {
-        body["start_head"] = paid["head"].clone();
-    } else if body.get("start_head").is_none()
-        && end["head"].is_string()
-        && end["commits"].as_array().is_some_and(Vec::is_empty)
-    {
-        body["start_head"] = end["head"].clone();
-    }
-    if turn["round"] != true && !end.is_object() {
-        return Ok(body);
-    }
+    let (record, end) = (&result["record"], &result["round_end"]);
     // Roles names a committed head only in its record. The round end's own
     // head is the prior link where the commit itself was refused: that is
     // no head of this end, which then states none (review 12329 item 10).
     let committed = end["pushed"] == true || !list(end, "commits").is_empty();
-    let head = if record.is_object() {
-        &record["end_head"]
-    } else if committed {
-        &end["head"]
-    } else {
-        &Value::Null
-    };
+    let mut head = &record["end_head"];
+    if !head.is_string() && committed {
+        head = &end["head"];
+    }
+    let pushed = end["pushed"].as_bool().or(record["forge_has"].as_bool());
+    if !head.is_string() && pushed == Some(true) {
+        // The forge has the tree, and no head of its own is named.
+        head = &turn["start"]["start_head"];
+    }
     if head.is_string() {
         body["end_head"] = head.clone();
     }
-    let pushed = end["pushed"].as_bool().or(record["forge_has"].as_bool());
-    if pushed == Some(true) {
+    let still = !head.is_string() || *head == turn["start"]["start_head"];
+    if pushed == Some(true) && head.is_string() {
         body["forge_has"] = json!(true);
-    } else if pushed == Some(false) || body["can_write"] == true {
+    } else if pushed.is_none() && !result.is_null() && !writer {
+        // A probe that left nothing.
+    } else if pushed.is_none()
+        && writer
+        && !result.is_null()
+        && still
+        && (head.is_string() || result.get("run").is_none())
+    {
+        unmoved(turn, &mut body);
+    } else {
+        // Refused, or the command gave no result, or its model ran and
+        // nothing says what it left: the tree is unknown.
         body["forge_has"] = json!(false);
         body["owed_host"] = body["host"].clone();
     }
     Ok(body)
 }
 
-/// A writing end that moved nothing: its link stays at its start head, the
-/// last link, which the forge has. A start that took up a debt states no
-/// writing, so it is never one of these.
-pub(super) fn unmoved(body: &mut Value) {
-    body["can_write"] = json!(true);
-    body["end_head"] = body["start_head"].clone();
-    body["forge_has"] = json!(true);
+/// A writing end that moved nothing: its link stays at its start head. That
+/// the head did not change is no proof that the forge has it: without one
+/// the end owes that head (cmd.bridge.prepared.v1).
+pub(super) fn unmoved(turn: &Value, body: &mut Value) {
+    if body["start_head"].is_string() {
+        body["end_head"] = body["start_head"].clone();
+    }
+    body["forge_has"] = json!(turn["proved"] == true && body["end_head"].is_string());
+    if body["forge_has"] == false {
+        body["owed_host"] = body["host"].clone();
+    }
+}
+
+/// The head committed for a debt, once it is fixed.
+pub(super) fn pinned(owing: &Value) -> Option<&Value> {
+    [&owing["owed"]["committed"], &owing["body"]["end_head"]]
+        .into_iter()
+        .find(|h| h.is_string())
 }
 
 /// The done statement of a debt, with the head that was committed for it.
@@ -1165,69 +984,90 @@ fn done(owing: &Value, head: &Value) -> Result<Value> {
     Ok(json!({"id":id,"body":body,"published":false}))
 }
 
-/// What the owed round end of `paid` did to the debts of `host`. A push pays
-/// every debt there: each keeps its own committed head through done, and one
-/// that committed nothing has the head pushed. The first committed head is
-/// the debt's checkpoint: a later refusal never moves it, and work past it
-/// is its successor's (review 12329 item 9). `record`: the run's record
-/// where the run was the debt's alone. It names the head committed for it,
-/// though the list of commits may be lost, and none where the refusal came
-/// before the commit (roles, record).
-fn pay(turns: &mut [Value], host: &Value, paid: &Value, record: Option<&Value>) -> Result<()> {
+/// What the owed round end of `paid` did to the debts of `host`. The first
+/// head that roles names committed for a debt is its checkpoint: a later
+/// refusal never moves it, and work past it is its successor's (review 12329
+/// item 9). A push of another head is no proof of it. Where nothing was
+/// committed, the debt is of the head it started at.
+pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()> {
     let Some(named) = turns
-        .iter()
-        .position(|t| t["id"] == paid["turn"] && t["owed"].is_object())
+        .iter_mut()
+        .find(|t| t["id"] == paid["turn"] && t["owed"].is_object())
     else {
         return Ok(());
     };
-    if turns[named]["owed"].get("done").is_some() {
+    if named["owed"].get("done").is_some() {
         return Ok(());
+    }
+    if !named["owed"]["committed"].is_string() && paid["committed"].is_string() {
+        named["owed"]["committed"] = paid["committed"].clone();
     }
     if paid["pushed"] != true {
-        let owed = &mut turns[named]["owed"];
-        let committed = record
-            .map(|r| &r["end_head"])
-            .filter(|h| h.is_string())
-            .cloned()
-            .or_else(|| (!list(paid, "commits").is_empty()).then(|| paid["head"].clone()));
-        if let Some(head) = committed
-            && !owed["committed"].is_string()
-        {
-            owed["committed"] = head;
-        }
         if let Some(why) = paid.get("refusal") {
-            owed["refusal"] = why.clone();
+            named["owed"]["refusal"] = why.clone();
         }
         return Ok(());
     }
+    if named["body"]["can_write"] == true {
+        let at = match &named["owed"]["committed"] {
+            at if at.is_string() => at,
+            _ => &named["body"]["start_head"],
+        };
+        if !at.is_string() || *at != paid["head"] {
+            return Ok(());
+        }
+        named["owed"]["committed"] = paid["head"].clone();
+    }
+    // The push was of the host's tree, which stands on every debt before.
+    let mut held = Vec::new();
     for turn in turns.iter_mut() {
         if turn["owed"]["host"] != *host || turn["owed"].get("done").is_some() {
             continue;
         }
-        // A debt that was not stated is not stated done.
         if turn["body"]["can_write"] != true {
+            // A debt that was not stated is not stated done.
             turn.as_object_mut().unwrap().remove("owed");
-            continue;
+        } else if turn["owed"]["committed"].is_string() {
+            held.push(turn["owed"]["committed"].clone());
         }
-        let head = match &turn["owed"]["committed"] {
-            own if own.is_string() => own.clone(),
-            _ => paid["head"].clone(),
-        };
-        turn["owed"]["done"] = done(turn, &head)?;
+    }
+    cover(turns, held)
+}
+
+/// The forge has these heads, and so what they stand on: a debt at one of
+/// them is done, whatever host owes it, and then the forge has its start.
+fn cover(turns: &mut [Value], mut held: Vec<Value>) -> Result<()> {
+    while let Some(head) = held.pop() {
+        for turn in turns.iter_mut() {
+            if head.is_string()
+                && turn["body"]["can_write"] == true
+                && turn["owed"]["committed"] == head
+                && turn["owed"].get("done").is_none()
+            {
+                turn["owed"]["done"] = done(turn, &head)?;
+                held.push(turn["body"]["start_head"].clone());
+            }
+        }
     }
     Ok(())
 }
 
-/// Decide one turn's end into `turns`.
-fn close(turns: &mut Vec<Value>, turn: &Value, out: &TurnOut, now: Time) -> Result<()> {
-    let body = end_body(turn, out, now)?;
-    let mut end = json!({"id":turn["end_id"],"body":body,"model_ran":out.model_ran,
-        "published":false});
-    if let Some(host) = body.get("owed_host") {
-        end["owed"] = json!({"host":host});
-        if let Some(why) = out.result["round_end"].get("refusal") {
-            end["owed"]["refusal"] = why.clone();
+/// The row of a decided end. It holds what is not stated yet: the start of a
+/// turn that prepared nothing, or whose publication was cut short.
+pub(super) fn row(turn: &Value, body: Value, model_ran: bool) -> Value {
+    let mut end = json!({"id":turn["end_id"],"body":body,"model_ran":model_ran,"published":false});
+    if accepted(turn) {
+        end["prepared"] = json!(true);
+    }
+    if accepted(turn) || !list(turn, "notes").is_empty() {
+        end["began"] = json!({"id":turn["id"],"binding":turn["binding"],
+            "notes":turn["notes"],"start":turn["start"]});
+        if let Some(notice) = turn.get("notice") {
+            end["began"]["notice"] = notice.clone();
         }
+    }
+    if let Some(host) = end["body"].get("owed_host") {
+        end["owed"] = json!({"host":host});
         // An owing end states the head committed for it, where one was
         // (evt.bridge.turn.v2 `end_head`); the debt keeps it too.
         if let Some(head) = end["body"].get("end_head") {
@@ -1236,24 +1076,43 @@ fn close(turns: &mut Vec<Value>, turn: &Value, out: &TurnOut, now: Time) -> Resu
         // The debt of a turn that states no writing is of its own probe
         // branch. It stays in this document: a stated one would have the
         // task wait for a push that no writer owes (review 12329 item 9).
-        if body["can_write"] != true {
+        if end["body"]["can_write"] != true {
             let stated = end["body"].as_object_mut().unwrap();
             stated.remove("forge_has");
             stated.remove("owed_host");
         }
+    }
+    end
+}
+
+/// Add a decided end. A writer's that the forge has covers the debts below.
+pub(super) fn add(turns: &mut Vec<Value>, end: Value) -> Result<()> {
+    let body = &end["body"];
+    let held = if body["can_write"] == true && body["forge_has"] == true {
+        vec![body["end_head"].clone(), body["start_head"].clone()]
+    } else {
+        Vec::new()
+    };
+    turns.push(end);
+    cover(turns, held)
+}
+
+/// Decide one turn's end into `turns`.
+fn close(turns: &mut Vec<Value>, turn: &Value, out: &TurnOut, now: Time) -> Result<()> {
+    let mut end = row(turn, end_body(turn, out, now)?, out.model_ran);
+    if end.get("owed").is_some()
+        && let Some(why) = out.result["round_end"].get("refusal")
+    {
+        end["owed"]["refusal"] = why.clone();
     }
     if let Some(paid) = out
         .result
         .get("owed_end")
         .filter(|o| o["turn"] == turn["owed"])
     {
-        let result = &out.result;
-        let alone = !result["round_end"].is_object() && result.get("run").is_none();
-        let record = Some(&result["record"]).filter(|r| alone && r.is_object());
-        pay(turns, &body["host"], paid, record)?;
+        pay(turns, &end["body"]["host"], paid)?;
     }
-    turns.push(end);
-    Ok(())
+    add(turns, end)
 }
 
 /// The one write that ends a turn, as a function of the document. A turn
@@ -1354,10 +1213,16 @@ pub(super) async fn closing_note(
 }
 
 /// Publish each end and each round end done under its own id, then mark it.
+/// The start that a row still holds goes before its end.
 /// Any bridge may do so: the id and the body are the document's.
 pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
     let mut stated = Vec::new();
     for turn in list(&doc.value, "turns") {
+        if turn["published"] != true
+            && let Some(began) = turn.get("began")
+        {
+            completion::publish_start(bus, began).await?;
+        }
         for part in [Some(turn), turn["owed"].get("done")].into_iter().flatten() {
             if part["published"] == true {
                 continue;
@@ -1380,6 +1245,7 @@ pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
         for turn in next["turns"].as_array_mut().into_iter().flatten() {
             if stated.contains(&turn["id"]) {
                 turn["published"] = json!(true);
+                turn.as_object_mut().unwrap().remove("began");
             }
             if stated.contains(&turn["owed"]["done"]["id"]) {
                 turn["owed"]["done"]["published"] = json!(true);
@@ -1501,7 +1367,7 @@ mod tests {
     }
 
     fn turn() -> Value {
-        json!({"id":"t2","end_id":"t2-end","binding":1,"round":true,
+        json!({"id":"t2","end_id":"t2-end","binding":1,"round":true,"prepared":{},
             "started_at":"20261217T230000Z",
             "start":{"phase":"started","id":"t2","host":"one","binding":1,
                 "can_write":true,"start_head":H1}})
@@ -1518,33 +1384,54 @@ mod tests {
     }
 
     #[test]
-    fn a_debt_paid_alone_is_no_work_of_the_turn() {
-        let paid = json!({"owed_end":{"turn":"t1","head":H2,"pushed":true}});
-        // A start that took up a debt states no writing: only its end could.
+    fn a_turn_that_prepared_nothing_ends_without_work_or_debt() {
         let mut turn = turn();
-        turn["writes"] = json!(true);
+        turn.as_object_mut().unwrap().remove("prepared");
         turn["start"]["can_write"] = json!(false);
-        turn["start"]["from_turn"] = json!("t1-end");
-        let body = end_body(&turn, &out(paid), now()).unwrap();
-        assert_eq!(body["can_write"], false);
-        assert!(body.get("end_head").is_none());
-        assert!(body.get("owed_host").is_none());
-        assert!(body["family"].is_null());
+        for result in [
+            Value::Null,
+            json!({"owed_end":{"turn":"t1","head":H2,"pushed":true}}),
+            json!({"round_end":{"head":H2,"commits":["c"],"pushed":false},"run":{}}),
+        ] {
+            let body = end_body(&turn, &out(result), now()).unwrap();
+            assert_eq!(body["can_write"], false);
+            for key in ["end_head", "forge_has", "owed_host"] {
+                assert!(body.get(key).is_none(), "{body}");
+            }
+        }
     }
 
+    /// The writing end is at the start's head whatever the result says, and
+    /// an unchanged head is no proof that the forge has it.
     #[test]
-    fn a_turns_own_work_starts_after_the_debt_it_paid() {
-        let result = json!({"owed_end":{"turn":"t1","head":H2,"pushed":true},
-            "round_end":{"head":H3,"commits":["c"],"pushed":true},"run":{}});
-        let body = end_body(&turn(), &out(result), now()).unwrap();
-        assert_eq!(body["start_head"], H2);
-        assert_eq!(body["end_head"], H3);
-        assert_eq!(body["forge_has"], true);
-        // Without a debt it starts where the start said.
-        let result = json!({"round_end":{"head":H3,"commits":["c"],"pushed":false},"run":{}});
-        let body = end_body(&turn(), &out(result), now()).unwrap();
-        assert_eq!(body["start_head"], H1);
-        assert_eq!(body["owed_host"], "one");
+    fn a_writers_end_keeps_its_start_and_claims_only_what_is_shown() {
+        let ends = |result: Value, proved: bool| {
+            let mut turn = turn();
+            turn["proved"] = json!(proved);
+            let body = end_body(&turn, &out(result), now()).unwrap();
+            assert_eq!(body["start_head"], H1);
+            assert_eq!(body["can_write"], true);
+            assert_eq!(body["forge_has"] == false, body["owed_host"] == "one");
+            (body["end_head"].clone(), body["forge_has"].clone())
+        };
+        let end = |pushed: bool| {
+            json!({"round_end":{"head":H3,"commits":["c"],"pushed":pushed},"run":{},
+                "record":{"start_head":H2,"can_write":false}})
+        };
+        assert_eq!(ends(end(true), false), (json!(H3), json!(true)));
+        assert_eq!(ends(end(false), true), (json!(H3), json!(false)));
+        // No model ran after the preparation: a link of no length.
+        assert_eq!(ends(json!({}), true), (json!(H1), json!(true)));
+        assert_eq!(ends(json!({}), false), (json!(H1), json!(false)));
+        // Its record names the head it left, or says that the forge has it.
+        let still = json!({"record":{"end_head":H1},"run":{}});
+        assert_eq!(ends(still.clone(), true), (json!(H1), json!(true)));
+        assert_eq!(ends(still, false), (json!(H1), json!(false)));
+        let held = json!({"record":{"forge_has":true},"run":{}});
+        assert_eq!(ends(held, false), (json!(H1), json!(true)));
+        // Nothing says what the model, or the command, left.
+        assert_eq!(ends(json!({"run":{}}), true), (Value::Null, json!(false)));
+        assert_eq!(ends(Value::Null, true), (Value::Null, json!(false)));
     }
 
     fn debt(id: &str, committed: Option<&str>) -> Value {
@@ -1558,42 +1445,75 @@ mod tests {
     }
 
     #[test]
-    fn a_push_pays_every_debt_of_its_host_and_a_refusal_only_its_own() {
+    fn a_push_pays_the_debts_of_its_host_at_their_own_heads() {
+        let one = json!("one");
         let mut turns = vec![debt("a", Some(H1)), debt("b", None), debt("c", Some(H2))];
+        // The first real commit is fixed, though its push is refused.
         let refused = json!({"turn":"b","pushed":false,"commits":["x"],"head":H3,
-            "refusal":"protected"});
-        pay(&mut turns, &json!("one"), &refused, None).unwrap();
+            "committed":H3,"refusal":"protected"});
+        pay(&mut turns, &one, &refused).unwrap();
         assert_eq!(turns[1]["owed"]["committed"], H3);
         assert_eq!(turns[1]["owed"]["refusal"], "protected");
         assert!(turns.iter().all(|t| t["owed"].get("done").is_none()));
-        // A later refusal never moves the checkpoint.
+        // A later refusal never moves it.
         let again = json!({"turn":"b","pushed":false,"commits":["y"],"head":H1,
-            "refusal":"again"});
-        pay(
-            &mut turns,
-            &json!("one"),
-            &again,
-            Some(&json!({"end_head":H1})),
-        )
-        .unwrap();
+            "committed":H1,"refusal":"again"});
+        pay(&mut turns, &one, &again).unwrap();
         assert_eq!(turns[1]["owed"]["committed"], H3);
         assert_eq!(turns[1]["owed"]["refusal"], "again");
+        // A push of another head proves nothing of it.
+        let other = json!({"turn":"b","pushed":true,"head":H4,"committed":H4});
+        pay(&mut turns, &one, &other).unwrap();
+        assert!(turns.iter().all(|t| t["owed"].get("done").is_none()));
 
-        let pushed = json!({"turn":"b","pushed":true,"head":H4});
-        pay(&mut turns, &json!("one"), &pushed, None).unwrap();
+        let pushed = json!({"turn":"b","pushed":true,"head":H3,"commits":[]});
+        pay(&mut turns, &one, &pushed).unwrap();
         let heads: Vec<_> = turns
             .iter()
             .map(|t| t["owed"]["done"]["body"]["end_head"].clone())
             .collect();
-        // Each keeps its own commit through done, the newest too: work past
-        // it is its successor's.
         assert_eq!(heads, [json!(H1), json!(H3), json!(H2)]);
-        // One that committed nothing has the head pushed.
+    }
+
+    #[test]
+    fn a_head_without_a_commit_pays_only_a_turn_that_moved_nothing() {
+        let one = json!("one");
         let mut turns = vec![debt("a", None)];
-        let pushed = json!({"turn":"a","pushed":true,"head":H4});
-        pay(&mut turns, &json!("one"), &pushed, None).unwrap();
-        assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H4);
+        turns[0]["body"]["start_head"] = json!(H1);
+        let fallback = |head: &str| json!({"turn":"a","pushed":true,"head":head,"commits":[]});
+        pay(&mut turns, &one, &fallback(H2)).unwrap();
+        assert_eq!(turns[0]["owed"], json!({"host":"one"}));
+        pay(&mut turns, &one, &fallback(H1)).unwrap();
+        assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H1);
         assert_eq!(turns[0]["owed"]["done"]["body"]["from_turn"], "a");
+        // Named committed, it is a checkpoint though the list is empty.
+        let mut turns = vec![debt("a", None)];
+        let named = json!({"turn":"a","pushed":true,"head":H2,"commits":[],"committed":H2});
+        pay(&mut turns, &one, &named).unwrap();
+        assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H2);
+    }
+
+    /// One push covers each link below it, on whatever host it is owed.
+    #[test]
+    fn a_covered_debt_is_done_at_its_own_head() {
+        let link = |id: &str, start: &str, head: &str| {
+            let mut turn = debt(id, Some(head));
+            turn["body"]["start_head"] = json!(start);
+            turn
+        };
+        let mut turns = vec![link("a", H1, H2), link("b", H2, H3), link("x", H1, H4)];
+        turns[0]["owed"]["host"] = json!("two");
+        let mut end = json!({"id":"c","body":{"can_write":true,"start_head":H3,"end_head":H4,
+            "forge_has":false}});
+        add(&mut turns, end.clone()).unwrap();
+        assert!(turns.iter().all(|t| t["owed"].get("done").is_none()));
+        end["body"]["end_head"] = json!("5555555555555555555555555555555555555555");
+        end["body"]["forge_has"] = json!(true);
+        add(&mut turns, end).unwrap();
+        assert_eq!(turns[1]["owed"]["done"]["body"]["end_head"], H3);
+        assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H2);
+        // Not one that the push does not stand on.
+        assert!(turns[2]["owed"].get("done").is_none());
     }
 
     /// The end says nothing of a debt, and its payment leaves none to state
@@ -1608,17 +1528,18 @@ mod tests {
         let body = &turns[0]["body"];
         assert!(body.get("forge_has").is_none() && body.get("owed_host").is_none());
         let refused = json!({"turn":"t2-end","pushed":false,"commits":[],"refusal":"hook"});
-        pay(&mut turns, &json!("one"), &refused, None).unwrap();
+        pay(&mut turns, &json!("one"), &refused).unwrap();
         assert_eq!(turns[0]["owed"]["refusal"], "hook");
         let pushed = json!({"turn":"t2-end","pushed":true,"head":H4});
-        pay(&mut turns, &json!("one"), &pushed, None).unwrap();
+        pay(&mut turns, &json!("one"), &pushed).unwrap();
         assert!(turns[0].get("owed").is_none());
         // A writer's is stated, and stated done.
         let mut turns = Vec::new();
         close(&mut turns, &turn(), &TurnOut::failed("restart"), now()).unwrap();
         assert_eq!(turns[0]["body"]["forge_has"], false);
         assert_eq!(turns[0]["body"]["owed_host"], "one");
-        pay(&mut turns, &json!("one"), &pushed, None).unwrap();
+        let pushed = json!({"turn":"t2-end","pushed":true,"head":H4,"committed":H4});
+        pay(&mut turns, &json!("one"), &pushed).unwrap();
         assert_eq!(turns[0]["owed"]["done"]["published"], false);
     }
 
@@ -1718,74 +1639,6 @@ mod tests {
         assert!(bus.hub.doc_get(&handoff).await.unwrap().is_none());
     }
 
-    fn link(start: &str, head: &str, at: &str, place: Option<u64>) -> Link {
-        Link {
-            id: Value::Null,
-            place,
-            at: at.into(),
-            start: json!(start),
-            head: json!(head),
-        }
-    }
-
-    #[test]
-    fn the_last_link_is_the_one_no_other_starts_at_whatever_the_clocks_say() {
-        // The later turn's clock stepped back.
-        let links = [
-            link("H0", H1, "20261218T120100Z", Some(2)),
-            link(H1, H2, "20261218T120000Z", Some(3)),
-        ];
-        assert_eq!(last_link(&links).unwrap().head, H2);
-        let reversed = [links[1].clone(), links[0].clone()];
-        assert_eq!(last_link(&reversed).unwrap().head, H2);
-        // A turn that committed nothing leaves the head where it was.
-        let still = [link(H1, H2, "b", Some(3)), link(H2, H2, "a", Some(4))];
-        assert_eq!(last_link(&still).unwrap().head, H2);
-        // A fork is ordered by the hub, and a link not yet stated is newest.
-        let fork = [link(H1, H2, "z", Some(5)), link(H1, H3, "a", Some(6))];
-        assert_eq!(last_link(&fork).unwrap().head, H3);
-        let unstated = [link(H1, H3, "z", None), link(H1, H2, "a", Some(9))];
-        assert_eq!(last_link(&unstated).unwrap().head, H3);
-    }
-
-    #[test]
-    fn work_owed_on_another_host_is_no_link_of_this_tree() {
-        let value = json!({"turns":[
-            {"id":"a","body":{"can_write":true,"start_head":H1,"end_head":H2,"ended_at":"a"}},
-            {"id":"b","body":{"can_write":true,"start_head":H2,"end_head":H3,"ended_at":"b"},
-                "owed":{"host":"two","committed":H3}}]});
-        let here: Vec<_> = links(&value, "one").into_iter().map(|l| l.head).collect();
-        assert_eq!(here, [json!(H2)]);
-        let there: Vec<_> = links(&value, "two").into_iter().map(|l| l.head).collect();
-        assert_eq!(there, [json!(H2), json!(H3)]);
-    }
-
-    #[test]
-    fn a_refused_run_alone_keeps_the_head_its_record_committed() {
-        // The commit was made, and the list of commits was lost after it.
-        let mut turns = vec![debt("a", None)];
-        let lost = json!({"turn":"a","pushed":false,"commits":[],"head":H2,"refusal":"rev-list"});
-        pay(
-            &mut turns,
-            &json!("one"),
-            &lost,
-            Some(&json!({"end_head":H2})),
-        )
-        .unwrap();
-        assert_eq!(turns[0]["owed"]["committed"], H2);
-        // Refused before the commit: the record names no head, nothing is kept.
-        let mut turns = vec![debt("a", None)];
-        let before = json!({"turn":"a","pushed":false,"commits":[],"head":H1,"refusal":"hook"});
-        pay(
-            &mut turns,
-            &json!("one"),
-            &before,
-            Some(&json!({"can_write":false})),
-        )
-        .unwrap();
-        assert!(turns[0]["owed"].get("committed").is_none());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_seats_own_ask_is_not_retired_while_its_send_is_publishing() {
         let (bus, _) = bus();
@@ -1878,26 +1731,6 @@ mod tests {
         seat(json!({"cleared":true})).await;
         sweep_handoff(&bus, &mut doc).await.unwrap();
         assert!(bus.hub.doc_get(&handoff).await.unwrap().is_none());
-    }
-
-    #[test]
-    fn every_reviewer_role_starts_its_first_round_fresh() {
-        let review = |round: u64| {
-            let (env, body) = Draft::new("note.review", json!({"review":{"round":round}}))
-                .stamp("controller", &kit::ScriptedClock::at_epoch());
-            Message {
-                env,
-                body,
-                place: kit::Place::new("notes", 1),
-            }
-        };
-        for role in ["review", "review-final"] {
-            let seat = seat::parts(&format!("worker.{role}.demo.12")).unwrap();
-            assert!(first_review(&seat, &review(1)), "{role}");
-            assert!(!first_review(&seat, &review(2)), "{role}");
-        }
-        let writer = seat::parts("worker.impl.demo.12").unwrap();
-        assert!(!first_review(&writer, &review(1)));
     }
 
     #[tokio::test(start_paused = true)]

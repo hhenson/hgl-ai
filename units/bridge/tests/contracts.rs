@@ -44,6 +44,29 @@ fn hold() -> Value {
     json!({"id":7,"by":"operator","reason":"maintenance","at":"20261219T120000Z","host":PLAYED_HOST,"seats":["desk"]})
 }
 
+/// The played command, as a topic's session runs it: it prepares first
+/// (cmd.bridge.prepared.v1). A control seat's own turn does not.
+fn preparing(dir: &Path, roles: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let text = r#"#!/usr/bin/env bash
+request=$(cat "$3")
+if [ "$5" = --prepared-v1 ]; then
+  [[ $request =~ '"turn_id":"'([^'"']*) ]] && turn=${BASH_REMATCH[1]}
+  [[ $request =~ '"binding":{'[^}]*'"number":'([0-9]+) ]] && number=${BASH_REMATCH[1]}
+  exec 3<> "/dev/tcp/${HGL_AI_NOTE_ENDPOINT/://}"
+  echo "{\"token\":\"$HGL_AI_NOTE_TOKEN\",\"prepared\":{\"turn_id\":\"$turn\",\"binding\":$number,\"writes\":false,\"start_head\":null,\"session\":\"new\"}}" >&3
+  IFS= read -r reply <&3
+  exec 3>&-
+  [[ $reply == '{"accepted":'* ]] || exit 1
+fi
+exec "ROLES" "$@"
+"#;
+    let program = dir.join("preparing");
+    std::fs::write(&program, text.replace("ROLES", roles.to_str().unwrap())).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
 fn options(dir: &Path, roles: PathBuf) -> Options {
     Options {
         host: PLAYED_HOST.into(),
@@ -205,7 +228,7 @@ impl H {
         )
         .unwrap();
         roles.answer(CLEAN).unwrap();
-        let opts = options(dir.path(), roles.program().into());
+        let opts = options(dir.path(), preparing(dir.path(), roles.program()));
         Self {
             _dir: dir,
             p,
