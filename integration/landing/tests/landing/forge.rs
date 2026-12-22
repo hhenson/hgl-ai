@@ -1,0 +1,188 @@
+//! A Forgejo of its own, its users and one repository.
+use crate::{ok, private};
+use serde_json::Value;
+use std::{
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use tokio::process::Child;
+
+pub const MAIN: &str = "refs/heads/main";
+pub const MARK: &str = "refs/lander/mark";
+
+/// A free port on a loopback address of this process: no other test takes it
+/// between this call and the server's start.
+pub fn address(own: u8) -> SocketAddr {
+    let [.., high, low] = std::process::id().to_be_bytes();
+    let free = TcpListener::bind((Ipv4Addr::new(127, own, high, low), 0)).unwrap();
+    free.local_addr().unwrap()
+}
+
+pub struct Forge {
+    root: PathBuf,
+    pub at: SocketAddr,
+    client: reqwest::Client,
+}
+
+fn admin(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("forgejo");
+    cmd.arg("--config").arg(root.join("app.ini")).args(args);
+    // The hooks find the receiver on this path, as on a forge's host.
+    let path = std::env::var("PATH").unwrap();
+    cmd.env("HOME", root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PATH", format!("{}/bin:{path}", root.display()));
+    cmd
+}
+
+impl Forge {
+    /// The users are `owner` (1), `lander` (2) and `writer` (3).
+    pub async fn start(root: &Path) -> (Self, Child) {
+        let at = address(1);
+        let dir = root.display();
+        let user = ok(Command::new("id").arg("-un"));
+        let secret = |kind| ok(Command::new("forgejo").args(["generate", "secret", kind]));
+        let ini = format!(
+            "RUN_USER = {user}\nRUN_MODE = prod\nWORK_PATH = {dir}\n\
+             [server]\nHTTP_ADDR = {}\nHTTP_PORT = {}\nROOT_URL = http://{at}/\n\
+             DISABLE_SSH = true\nOFFLINE_MODE = true\nAPP_DATA_PATH = {dir}/data\n\
+             [database]\nDB_TYPE = sqlite3\nPATH = {dir}/forge.db\nSQLITE_JOURNAL_MODE = WAL\n\
+             SQLITE_TIMEOUT = 30000\n[repository]\nROOT = {dir}/repos\n\
+             [security]\nINSTALL_LOCK = true\nSECRET_KEY = {}\nINTERNAL_TOKEN = {}\n\
+             [oauth2]\nJWT_SECRET = {}\n[service]\nDISABLE_REGISTRATION = true\n\
+             REQUIRE_SIGNIN_VIEW = true\n[webhook]\nALLOWED_HOST_LIST = loopback\n\
+             [mailer]\nENABLED = false\n[actions]\nENABLED = false\n\
+             [log]\nMODE = console\nLEVEL = warn\n",
+            at.ip(),
+            at.port(),
+            secret("SECRET_KEY"),
+            secret("INTERNAL_TOKEN"),
+            secret("JWT_SECRET"),
+        );
+        private(&root.join("app.ini"), &ini);
+        ok(&mut admin(root, &["migrate"]));
+        for name in ["owner", "lander", "writer"] {
+            let mut create = admin(root, &["admin", "user", "create", "--username", name]);
+            create.args(["--email", &format!("{name}@lab.invalid")]);
+            create.args(["--random-password", "--must-change-password=false"]);
+            if name == "owner" {
+                create.arg("--admin");
+            }
+            ok(&mut create);
+            let mut token = admin(root, &["admin", "user", "generate-access-token"]);
+            token.args(["--username", name, "--token-name", "t", "--scopes", "all"]);
+            let token = ok(token.arg("--raw"));
+            private(&root.join(format!("{name}.token")), &token);
+            private(
+                &root.join(format!("{name}.auth")),
+                &format!("token {token}"),
+            );
+            // Git reads the header from this file: it is on no command line.
+            let git = format!(
+                "[http]\n\textraHeader = Authorization: token {token}\n\
+                 [user]\n\tname = {name}\n\temail = {name}@lab.invalid\n"
+            );
+            private(&root.join(format!("{name}.gitconfig")), &git);
+        }
+        let ready = tokio::net::UnixDatagram::bind(root.join("ready")).unwrap();
+        let log = std::fs::File::create(root.join("forgejo.log")).unwrap();
+        let mut web = admin(root, &["web"]);
+        web.env("NOTIFY_SOCKET", root.join("ready"))
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let mut server = tokio::process::Command::from(web)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut buf = [0; 512];
+        loop {
+            tokio::select! {
+                ended = server.wait() => panic!("Forgejo ended: {ended:?}"),
+                n = ready.recv(&mut buf) => {
+                    if String::from_utf8_lossy(&buf[..n.unwrap()]).contains("READY=1") {
+                        break;
+                    }
+                }
+            }
+        }
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let client = reqwest::Client::builder().tls_backend_preconfigured(tls);
+        let forge = Self {
+            root: root.into(),
+            at,
+            client: client.build().unwrap(),
+        };
+        (forge, server)
+    }
+
+    pub async fn api(&self, who: &str, method: &str, path: &str, body: Value) -> Value {
+        let auth = std::fs::read_to_string(self.root.join(format!("{who}.auth"))).unwrap();
+        let url = format!("http://{}/api/v1/{path}", self.at);
+        let ask = self.client.request(method.parse().unwrap(), url);
+        let ask = ask
+            .header("authorization", auth)
+            .header("content-type", "application/json");
+        let reply = ask.body(body.to_string()).send().await.unwrap();
+        let status = reply.status();
+        let text = reply.text().await.unwrap();
+        assert!(status.is_success(), "{method} {path}: {status} {text}");
+        serde_json::from_str(&text).unwrap_or(Value::Null)
+    }
+
+    /// Git in a work repository beside the forge, as this user.
+    pub fn git(&self, who: &str, args: &[&str]) -> String {
+        self.git_with(who, args, "")
+    }
+
+    pub fn git_with(&self, who: &str, args: &[&str], input: &str) -> String {
+        let work = self.root.join("work");
+        if !work.exists() {
+            ok(Command::new("git").args(["init", "-q"]).arg(&work));
+        }
+        // From a file: no writer can block on a full pipe.
+        let stdin = self.root.join("stdin");
+        std::fs::write(&stdin, input).unwrap();
+        let config = self.root.join(format!("{who}.gitconfig"));
+        ok(Command::new("git")
+            .args(args)
+            .current_dir(work)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", config)
+            .stdin(Stdio::from(std::fs::File::open(stdin).unwrap())))
+    }
+
+    /// A commit of `units/demo/` with these files.
+    pub fn commit(&self, who: &str, parents: &[&str], files: &[(&str, &str)]) -> String {
+        let mut rows = String::new();
+        for (name, text) in files {
+            let blob = self.git_with(who, &["hash-object", "-w", "--stdin"], text);
+            rows += &format!("100644 blob {blob}\t{name}\n");
+        }
+        for name in ["demo", "units"] {
+            let tree = self.git_with(who, &["mktree"], &rows);
+            rows = format!("040000 tree {tree}\t{name}\n");
+        }
+        let tree = self.git_with(who, &["mktree"], &rows);
+        let mut args = vec!["commit-tree", &tree, "-m", "work"];
+        for p in parents {
+            args.extend(["-p", p]);
+        }
+        self.git(who, &args)
+    }
+
+    pub fn push(&self, who: &str, commit: &str, name: &str) {
+        let url = format!("http://{}/owner/demo.git", self.at);
+        self.git(who, &["push", "-q", &url, &format!("{commit}:{name}")]);
+    }
+
+    /// The repository as Forgejo stores it.
+    pub fn bare(&self) -> PathBuf {
+        self.root.join("repos/owner/demo.git")
+    }
+}
