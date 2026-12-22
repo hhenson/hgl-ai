@@ -497,6 +497,47 @@ mod git_cases {
         assert_eq!(row["published"], true);
     }
 
+    /// Its event would open a wait for tests that no tester runs.
+    #[tokio::test]
+    async fn an_accepted_build_with_a_test_named_twice_hands_nothing_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = execution::origin(dir.path());
+        for (id, tests, built) in [
+            (FIRST, json!(["unit"]), true),
+            (SECOND, json!(["unit", "unit"]), false),
+        ] {
+            let (memory, _) = fleet();
+            let site = Site::new(&memory, LINUX).await;
+            site.checkout(dir.path(), true);
+            let mut ask = gate();
+            ask.body = ready(id).body;
+            ask.body["purpose"] = "iterate".into();
+            ask.body["test"] = json!({"steps":tests});
+            ask.body["head"] = head.clone().into();
+            ask.env.about.as_mut().unwrap().head = Some(head.clone());
+            // The worker's own entry, past the check of a new request.
+            site.worker.request(site.h.clone(), &ask).await.unwrap();
+            site.worker.drained().await;
+            let row = get(site.h.as_ref(), id).await.unwrap().value;
+            assert_eq!(row["published"], true, "{row}");
+            let kinds: Vec<_> = memory
+                .stored()
+                .iter()
+                .filter_map(|s| s.decode().ok())
+                .map(|m| m.env.kind)
+                .filter(|k| k == "evt.builder.built" || k == "evt.builder.not_run")
+                .collect();
+            if built {
+                assert_eq!(row["status"], "pass", "{row}");
+                assert_eq!(kinds, ["evt.builder.built"]);
+            } else {
+                assert_eq!(row["status"], "not-run");
+                assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+                assert_eq!(kinds, ["evt.builder.not_run"]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ready_checks_the_pending_omission_against_the_actual_checkout() {
         let dir = tempfile::tempdir().unwrap();

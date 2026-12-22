@@ -27,7 +27,8 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
-/// From the hand-over to a healthy answer.
+/// From the hand-over to a healthy answer, and from the start of a roll-back
+/// to a restored service.
 pub(crate) const VERIFY: Duration = Duration::from_secs(300);
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
@@ -47,6 +48,31 @@ impl<'h> Store<'h> {
             revision: doc.revision,
             host: serde_json::from_value(doc.value)?,
         })
+    }
+    /// Work on this host's order, or else on its restarts. A broken unit
+    /// ends all work on the order, so it holds no restart back: a reboot
+    /// leaves the order and the stop as they are. Returns the reboot helper,
+    /// once the report says that it runs.
+    pub async fn turn<'l>(
+        &mut self,
+        p: &Plan,
+        options: &Options,
+        schemas: &Schemas,
+        units: impl FnOnce(&str) -> Option<&'l dyn Helper>,
+    ) -> Result<Option<PathBuf>> {
+        if let Some(f) = p.flight.as_ref().filter(|f| f.op().host == options.host) {
+            let unit = &f.op().unit;
+            let local = units(unit).context("unknown unit")?;
+            self.apply(p, options, schemas, local).await?;
+            if self.host.units[unit].state != State::Broken {
+                return Ok(None);
+            }
+        } else {
+            self.refresh(options).await?;
+        }
+        let reboot = restart::step(self.hub, &mut self.host, p, options).await?;
+        self.save().await?;
+        Ok(reboot)
     }
     pub async fn apply(
         &mut self,
@@ -196,17 +222,11 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
             next=rules.next()=>{next.context("rules watch ended")??;}
         }
         let (p, _) = Plan::load(h.as_ref()).await?;
-        if let Some(f) = p.flight.as_ref().filter(|f| f.op().host == options.host) {
-            let unit = &f.op().unit;
-            let local = cfg.units.get(unit).context("unknown unit")?;
-            store.apply(&p, options, &schemas, local).await?;
-        } else {
-            store.refresh(options).await?;
-            if let Some(path) = restart::step(h.as_ref(), &mut store.host, &p, options).await? {
-                store.save().await?;
-                local::reboot(&path).await?;
-            }
-            store.save().await?;
+        let turn = store.turn(&p, options, &schemas, |unit| {
+            cfg.units.get(unit).map(|local| local as &dyn Helper)
+        });
+        if let Some(path) = turn.await? {
+            local::reboot(&path).await?;
         }
     }
 }
@@ -464,15 +484,10 @@ impl Deployer<'_, '_> {
         }
         let (build, staged) = match self.verify().await {
             Ok(v) => v,
-            Err(e) => return self.cancel(&e.to_string()).await,
+            Err(e) => return self.cancel(&e.to_string(), passing(&e)).await,
         };
-        if self
-            .local
-            .check(self.proof.hub, &build, &main, &base)
-            .await
-            .is_err()
-        {
-            return self.cancel("check refused").await;
+        if let Err(e) = self.local.check(self.proof.hub, &build, &main, &base).await {
+            return self.cancel("check refused", passing(&e)).await;
         }
         self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
         self.enter(State::Installing).await?;
@@ -481,19 +496,21 @@ impl Deployer<'_, '_> {
             // Orders saved before proof fingerprints still need a stable
             // selection over both sides of the helper call.
             Ok((_, live)) if live != staged => {
-                return self.cancel("changed deployment proof").await;
+                return self.cancel("changed deployment proof", false).await;
             }
-            Err(e) => return self.cancel(&e.to_string()).await,
+            Err(e) => return self.cancel(&e.to_string(), passing(&e)).await,
             Ok(_) => {}
         }
         let _ = self.local.install().await;
         self.reconcile(true).await
     }
 
-    async fn cancel(&mut self, why: &str) -> Result<()> {
+    // Nothing is installed. An interrupted order can be given again.
+    async fn cancel(&mut self, why: &str, interrupted: bool) -> Result<()> {
         self.record.reason = Some(why.chars().take(200).collect());
         self.record.journal.finish("not installed");
         self.record.completed = Some(self.flight.id().into());
+        self.record.interrupted = interrupted.then(|| self.flight.id().into());
         self.record.work = None;
         self.enter(State::Idle).await
     }
@@ -573,11 +590,14 @@ impl Deployer<'_, '_> {
                     && installed == base =>
             {
                 return self
-                    .cancel(if just_invoked {
-                        "install did not commit"
-                    } else {
-                        "interrupted ticket"
-                    })
+                    .cancel(
+                        if just_invoked {
+                            "install did not commit"
+                        } else {
+                            "interrupted ticket"
+                        },
+                        !just_invoked,
+                    )
                     .await;
             }
             _ => {
@@ -609,7 +629,6 @@ impl Deployer<'_, '_> {
             return self.halt("rollback failed").await;
         }
         if self.record.state != State::Restoring {
-            self.local.settle(false).await?;
             if self.record.build != base.build {
                 self.record.without = std::mem::take(&mut self.record.prior_without);
             }
@@ -618,6 +637,17 @@ impl Deployer<'_, '_> {
             self.record.prior = Some(main.version);
             self.record.prior_build = Some(main.build);
             self.record.prior_without = self.flight.without.clone();
+            // The helper can repeat this, so ask again in the next rounds.
+            if let Err(e) = self.local.settle(false).await {
+                tracing::warn!(error = %e, "cannot restore the service");
+                let since = self.now().saturating_sub(self.record.since_us);
+                if since < VERIFY.as_micros() as i64 {
+                    return self.save().await;
+                }
+                return self
+                    .halt("cannot restore the service on the previous version")
+                    .await;
+            }
             self.enter(State::Restoring).await?;
         }
         let (_, base) = self.change();
@@ -636,7 +666,9 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         p.up.get(&op.host)?.get(&op.unit).filter(|u| {
             u["boot"] == self.store.host.boot
-                && u["running_commit"] == image.version
+                && (u["running_commit"] == image.version
+                    // A stamp names the commit that was built, or the version.
+                    || u["running_commit"] == p.head(&op.unit, &image.version))
                 && u["seq"]
                     .as_u64()
                     .is_some_and(|seq| seq > self.record.switch_seq)
@@ -774,6 +806,26 @@ impl Deployer<'_, '_> {
         self.notify().await
     }
 
+    // Without an answer the ID stays, as rules may still act on it. After a
+    // refusal it is spent. Rules can have set the pin all the same, and an
+    // owner can have changed it since, so read it first.
+    async fn pin(&self, pin: Value, why: &str) -> Result<()> {
+        let unit = &self.flight.op().unit;
+        let h = self.proof.hub;
+        let rules = self.proof.schemas.doc(h, RULES, "doc.rules.v2").await?;
+        let now = &rules.value["pins"][unit];
+        if *now == pin || (now["by"] != "deploy" && string(&now["at"]) >= string(&pin["at"])) {
+            return Ok(());
+        }
+        let id = match self.record.refused_pins {
+            0 => digest(("pin", self.flight.id())),
+            n => digest(("pin", self.flight.id(), n)),
+        };
+        let body = json!({"key":format!("pins.{unit}"),"value":pin,"by":"deploy","reason":why,"if_revision":rules.revision.0});
+        ask(h, Draft::new("req.rules.set", body).id(id)).await?;
+        Ok(())
+    }
+
     async fn notify(&mut self) -> Result<()> {
         let f = self.flight;
         let op = f.op();
@@ -801,18 +853,21 @@ impl Deployer<'_, '_> {
             body["reason"] = json!(why);
             body["prior_build"] = json!(f.prior_build);
             let pin = json!({"version":op.prior,"build":f.prior_build,"reason":why,"by":"deploy","at":utc_stamp(hgl_ai_kit::Time::from_timestamp_micros(self.record.since_us).context("invalid time")?)});
-            let request =
-                json!({"key":format!("pins.{}",op.unit),"value":pin,"by":"deploy","reason":why});
-            ask(
-                h,
-                Draft::new("req.rules.set", request).id(digest(("pin", f.id()))),
-            )
-            .await?;
+            if let Err(e) = self.pin(pin, why).await {
+                if !e.is::<Refusal>() {
+                    return Err(e);
+                }
+                tracing::warn!(unit = op.unit, error = %e, "cannot pin after the roll-back");
+                // Save the count before the next round asks by it.
+                self.record.refused_pins += 1;
+                return self.save().await;
+            }
             "evt.deploy.rolled_back"
         };
         self.proof.schemas.check(&format!("{event}.v1"), &body)?;
         h.publish(Draft::new(event, body).id(digest((event, f.id()))))
             .await?;
+        self.record.refused_pins = 0;
         self.record.completed = self.record.pending.take();
         self.record.work = None;
         self.save().await

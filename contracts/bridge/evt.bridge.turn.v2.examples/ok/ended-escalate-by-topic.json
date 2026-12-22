@@ -1,0 +1,49 @@
+{
+  "env": {
+    "id": "evt-0413-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 2,
+    "time": "20261219T113510Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "phase": "ended",
+    "id": "20261219T113010Z-host-a-controller-demo-12-1-1",
+    "host": "host-a",
+    "seat": {
+      "kind": "topic",
+      "name": "controller",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "controller",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "claude-opus-5-5",
+    "target": {
+      "kind": "inbox"
+    },
+    "started_at": "20261219T113010Z",
+    "notes": [
+      {
+        "id": "escalate-review-no-family-120801",
+        "seq": 116210,
+        "kind": "escalate",
+        "from": "coordinator"
+      }
+    ],
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "account": "claude-a",
+    "can_write": false,
+    "ended_at": "20261219T113510Z",
+    "duration_ms": 300000,
+    "outcome": "clean"
+  }
+}

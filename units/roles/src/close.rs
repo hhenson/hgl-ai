@@ -344,8 +344,12 @@ pub async fn turn(env: &Env, c: &Closing, mut replies: crate::soft_limit::Replie
         Err(e) => return c.failed(&e.to_string(), None),
     };
     // Never `--salvage`: work not on the forge keeps the place (#2609).
-    // The place is the task's whole place, by its unsuffixed key.
-    let remove = crate::launch::remove(env, &key);
+    // The place is the task's whole place, by its unsuffixed key. First end
+    // a run that outlived its role: it could still write there.
+    let remove = async {
+        crate::run_lock::RunLock::new(env, &key)?.settle().await?;
+        crate::launch::remove(env, &key).await
+    };
     tokio::pin!(remove);
     let answer = loop {
         tokio::select! {
@@ -361,6 +365,9 @@ pub async fn turn(env: &Env, c: &Closing, mut replies: crate::soft_limit::Replie
             }
         }
     };
+    if matches!(&answer, Err(e) if e.to_string() == "in-use") {
+        return json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
+    }
     match answer
         .map_err(|e| e.to_string())
         .and_then(|(exit, v)| removal(&key, exit, &v))

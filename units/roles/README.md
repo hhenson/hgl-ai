@@ -1,6 +1,7 @@
 # roles
 
-`roles turn --request FILE --json` runs one implementor or reviewer turn. The bridge
+`roles turn --request FILE --json` runs one implementor or reviewer turn, or an
+architect's turn for one sign-off. The bridge
 supplies the binding, deliveries and task context. It publishes the returned
 messages and merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -8,10 +9,26 @@ from the bridge on stdin.
 
 The role pairs each successful `tree make` with `tree free` for the same user.
 An account-local task lock covers both commands so a concurrent retry
-cannot release the active turn's claim. If release fails, the role keeps
+cannot release the active turn's claim. Beside it is a second lock that
+only the capped run holds, by inheritance. It outlives a killed role, so
+the next turn ends what is left of that run before it asks for the tree.
+A turn commits only once its own run is gone. Where a process survives,
+a new turn answers `in-use` and a round end stays owed. If release fails, the role keeps
 the commit and push facts and restores the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
+The waits are durations in `[roles]` of the host file, read again
+whenever one acts. A bad table is refused whole, the last good one stays
+in force, and the message of what a wait ended names the value.
+
+| Setting | Default | Range | What it is |
+| --- | --- | --- | --- |
+| `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
+| `run_kill_wait` | `5s` | 1 s to 60 s | for that run to be gone after KILL |
+| `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge |
+| `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
+| `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
+
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
 interrupted round. A refused push leaves the local commit pending and the
@@ -19,9 +36,29 @@ last pushed head in the handoff. If the commit itself is blocked, the role
 checkpoints the earlier writer's eligible changes before launching a repair.
 If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
+A Git command that reaches the forge ends after `forge_answer` without an
+answer. A turn-level `end` also applies outside the model's run: it stops
+the forge command, `tree make` or `tree free` that waits, with its whole
+process group, and the turn fails as `controller-ended`. A push stopped
+that way stays owed, and the next round end asks the forge first.
+Where cap counts a kill for memory that was not the run's own limit, and
+that kill ended the adaptor or the vendor CLI, the turn fails as `crashed`
+with "host out of memory". Another process of the run that was killed that
+way, such as a build, does not change how the turn ended.
 Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.
+
+The model has no Git: the checkout's Git directory is in the shared clone,
+which cap does not grant. For a conflict that a `note.sendback` names in
+`conflict.base`, the role checks that the commit is on origin's `main` and
+merges exactly it before launch, without a commit. The prompt lists each
+conflicted file and its kind. The round end stages what the model left and
+makes the merge commit. It refuses while a conflict marker is left. A
+conflict without markers takes the file as it stands, or its deletion.
+Hygiene and size rules skip what comes unchanged from `main`. A merge that
+no model was shown, or that a failed run left untouched, is undone. The role
+does not merge where a submodule conflicts, and the prompt says so.
 
 Inside the turn, `note send --kind ready --body-file FILE [--unit UNIT]`
 requests a release build at the pushed head. The unit defaults to the
@@ -42,14 +79,37 @@ starts fresh with the task thread, including a retry with that binding.
 
 Roles pins a branch base from origin once per review or uses the requested
 commit directly. It supplies the Git patch on stdin so the model needs no
-access to the shared clone. A full review uses the merge base. A stack or
-fix delta starts at its exact predecessor. An unreadable patch or a prompt
-over 16 MiB fails preparation.
+access to the shared clone. A full review uses the merge base. Where main
+and the head have several, it compares main with the tree of their merge,
+and the prompt says so and names any file that conflicts. A stack or
+fix delta starts at its exact predecessor. Text that is not UTF-8 is shown
+with replacement characters, and the prompt names its files. An unreadable
+patch or a prompt over 16 MiB fails preparation.
 
 `note send --kind receipt --body-file -` takes one JSON review on stdin.
 The role checks the receipt against the request, binding and clean checkout.
 It returns the event only after a successful run and a final checkout check.
 The bridge publishes it and the forge posts it. No task round end runs.
+
+## Sign-off
+
+An architect's turn takes one `note.signoff.v1` from the coordinator, in the
+architect's topic of the task (#3383). The request has the control seat, its
+topic and an inbox target. The topic holds the tree, the binding and the
+session. Any other note, or another control seat's turn, is refused.
+
+The checkout, its checks and the writable session are a review's, at the
+exact head of the note. The diff is always the whole change from the merge
+base with `main`: the note names no stack predecessor. Cap runs it in its
+`seat` profile, since it names no control role. A topic with a session
+resumes it, and the thread is needed only without one.
+
+The turn sends one answer. `note send --kind signoff --body-file -` takes the
+JSON of the prompt, clean and with evidence, and returns one
+`evt.roles.signoff.v2` in the name of the control seat. To withhold it the
+architect sends `note send --kind blocked` with its objections, and no
+sign-off leaves. No answer fails the turn. As for a receipt, the answer
+leaves only after a successful run and a final checkout check.
 
 ## End of a task
 

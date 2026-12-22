@@ -484,6 +484,13 @@ pub(super) fn run(
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());
+    // What the plan leaves out is settled before the first step, so that no
+    // progress counts it as work that remains.
+    for index in 0..state.slots.len() {
+        if state.slots[index].plan.is_skipped() {
+            state.prepare(index, ctx, external, &child);
+        }
+    }
     // Serialize the launch decision with delivery of a stopping completion.
     // Neither preparation nor a potentially blocking progress callback holds this lock.
     let closing = &Mutex::new(false);

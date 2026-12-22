@@ -393,7 +393,7 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
             format!("the login {account} is not signed in"),
         ));
     }
-    match crate::codex::usage::collect(&login, &cfg.host, account, chrono::Utc::now()) {
+    match runtime(crate::codex::usage::collect(cfg, &login, account))? {
         Ok(record) => Ok(serde_json::to_value(record)?),
         Err(why) => Err(refuse(None, why)),
     }

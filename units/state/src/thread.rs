@@ -74,6 +74,7 @@ impl Thread {
             first["issue_text"] = self.issue.clone();
         }
         let mut size = bytes(&first);
+        let mut empty = first.get("issue_text").is_none();
         let mut parts = vec![first];
         let mut reviews = self.reviews.clone();
         let mut comments = Vec::new();
@@ -102,20 +103,27 @@ impl Thread {
         ] {
             for piece in pieces {
                 let n = bytes(&piece) + 1;
-                if size + n > PART_BYTES {
+                // An item too large for any part stands alone, with no
+                // empty part before it.
+                if !empty && size + n > PART_BYTES {
                     parts.push(t.value());
                     size = 0;
                 }
                 push(parts.last_mut().unwrap(), field, piece);
                 size += n;
+                empty = false;
             }
         }
         let key = format!("doc.state.thread.{}", t.key());
-        // An edit or deletion may shrink the thread. Clear the old pieces
-        // before publishing the shorter count, even for a reader of a part.
+        // An edit or deletion may shrink the thread. Clear and withdraw the old
+        // pieces before publishing the shorter count, even for a reader of a part.
         let old = std::mem::replace(&mut self.parts, parts.len());
         parts[0]["parts"] = json!(parts.len());
-        parts.resize_with(old.max(parts.len()), || t.value());
+        parts.resize_with(old.max(parts.len()), || {
+            let mut part = t.value();
+            part["withdrawn"] = json!(true);
+            part
+        });
         for (i, mut part) in parts.into_iter().enumerate() {
             part["folded"] = e.folded.clone();
             let k = if i == 0 {

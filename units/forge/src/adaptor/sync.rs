@@ -117,7 +117,7 @@ pub(super) async fn observe(
     repo: &ForgejoForge,
     pr: u64,
     payload: &Value,
-    empty_opening: Option<&str>,
+    origin: &Origin,
 ) -> Result<Vec<(u64, String)>, StatusCode> {
     let sender = actor(&payload["sender"]).ok_or(BAD)?;
     pushes(
@@ -128,12 +128,45 @@ pub(super) async fn observe(
         // Hook lookup finds the signed row first. Stage publication
         // separately against the full cursor, including any gap.
         &Progress {
-            empty_opening: empty_opening.map(str::to_owned),
+            empty_opening: origin.empty.clone(),
+            opening: origin.opening.clone(),
+            anchor: origin.anchor.clone(),
             ..Progress::default()
         },
     )
     .await
     .map(|rows| rows.exact)
+}
+
+/// A verified place in the repository's activity feed. A later read stops
+/// here, so its cost depends on what has happened since and not on the age
+/// of the PR.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct Anchor {
+    /// Every row of the branch up to this activity ID is accounted for.
+    activity: u64,
+    /// The branch tip, the number of its updates since the opening and the
+    /// last timeline push that they explain, all at that place.
+    head: String,
+    updates: u64,
+    push: u64,
+}
+
+/// What is known of the opening apart from the feed, and where to stop.
+#[derive(Clone, Default)]
+pub(super) struct Origin {
+    /// Head equal to base in the 201.
+    pub empty: Option<String>,
+    pub opening: Option<String>,
+    pub anchor: Option<Anchor>,
+}
+
+/// The current push, if any, and the branch updates at the live head.
+#[derive(Default)]
+pub(super) struct Position {
+    pub push: Option<u64>,
+    pub updates: u64,
+    pub anchor: Option<Anchor>,
 }
 
 // A snapshot can expose a head before the push webhook or even its
@@ -145,6 +178,12 @@ pub(super) struct Progress {
     /// Head equal to base in the 201, even after later base movement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_opening: Option<String>,
+    /// The opening head that the create claim established. It is needed
+    /// only where the feed has no row before the PR to show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Anchor>,
     pub moves: Vec<String>,
     /// A disagreeing PR index can lag or lead a ref read. Require
     /// evidence of these heads without guessing their order.
@@ -192,6 +231,14 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    pub fn origin(&self) -> Origin {
+        Origin {
+            empty: self.empty_opening.clone(),
+            opening: self.opening.clone(),
+            anchor: self.anchor.clone(),
+        }
+    }
+
     pub fn has_gap(&self) -> bool {
         !self.moves.is_empty() || !self.indexed.is_empty()
     }
@@ -232,6 +279,7 @@ enum Source {
 struct PushRows {
     exact: Vec<(u64, String)>,
     updates: u64,
+    anchor: Option<Anchor>,
 }
 
 // An ordinary scan may retire earlier deliveries only before a gap.
@@ -259,12 +307,16 @@ pub(super) async fn current_position(
     progress: &Progress,
     moved: bool,
     signed: Option<u64>,
-) -> Result<(Option<u64>, u64), StatusCode> {
+) -> Result<Position, StatusCode> {
     if progress.needs_sync && signed.is_none() {
         return Err(UPSTREAM);
     }
     let mut rows = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await?;
-    Ok((rows.exact.pop().map(|(id, _)| id), rows.updates))
+    Ok(Position {
+        push: rows.exact.pop().map(|(id, _)| id),
+        updates: rows.updates,
+        anchor: rows.anchor,
+    })
 }
 
 async fn pushes(
@@ -389,11 +441,11 @@ async fn pushes(
         {
             return Err(UPSTREAM);
         }
-        let updates =
-            creation::prove_current(repo, &api, pr, opener, pull, &targets, progress).await?;
-        let Some(updates) = updates
-            .filter(|count| *count > progress.updates || (!moved && *count == progress.updates))
-        else {
+        let feed = creation::Feed::new(repo, pr, pull)?;
+        let proof = feed.prove_current(&timeline, &targets, progress).await?;
+        let Some((updates, anchor)) = proof.filter(|(count, _)| {
+            *count > progress.updates || (!moved && *count == progress.updates)
+        }) else {
             if signed.is_some() {
                 // Incomplete or ambiguous evidence cannot resolve the gap.
                 return Ok(PushRows::default());
@@ -405,7 +457,11 @@ async fn pushes(
             Some((id, true)) if id > progress.through || (!moved && id == progress.through) => {}
             _ => return Err(UPSTREAM),
         }
-        return Ok(PushRows { exact, updates });
+        return Ok(PushRows {
+            exact,
+            updates,
+            anchor: Some(anchor),
+        });
     }
     let Some((last, true)) = latest else {
         return Err(UPSTREAM);
@@ -423,19 +479,15 @@ async fn pushes(
     {
         // Opening snapshots and genuine first pushes have the same timeline
         // shape. Corroborate a real ref update using the repository feed.
-        creation::prove_first_push(
-            repo,
-            &api,
-            pr,
-            opener,
-            pull,
-            progress.empty_opening.as_deref(),
-            after_reopen,
-        )
-        .await?;
+        let feed = creation::Feed::new(repo, pr, pull)?;
+        feed.prove_first_push(&timeline, progress.origin(), after_reopen)
+            .await?;
         exact.push((last, head.to_owned()));
     }
-    Ok(PushRows { exact, updates: 0 })
+    Ok(PushRows {
+        exact,
+        ..PushRows::default()
+    })
 }
 
 fn actor(value: &Value) -> Option<i64> {

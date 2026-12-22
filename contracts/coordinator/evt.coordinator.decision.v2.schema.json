@@ -38,7 +38,7 @@
         "block",
         "unblock"
       ],
-      "description": "The card's step. v2's RoutingEvent actions (review to alert) and, added for the card's notes and asks, assign to unblock. escalate is the card's pass to the controller seat."
+      "description": "The card's step. v2's RoutingEvent actions (review to alert) and, added for the card's notes and asks, assign to unblock. escalate is the card's pass to the controller seat: where it is applied, its note is note.escalate, which is sent after this decision and names it in about.step."
     },
     "to": {
       "type": [

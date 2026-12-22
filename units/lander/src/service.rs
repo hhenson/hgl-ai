@@ -927,14 +927,16 @@ impl Lander {
                 State::Open(request) => {
                     let id = request.id.clone().context("missing gate id")?;
                     let build = request.body["id"].as_str().unwrap_or_default();
+                    let past = gate.earlier(platform);
+                    let past = past.map_or(String::new(), |why| format!(" ({why})"));
                     waits.push(match lane.asked.get(&id) {
                         Some((_, Some(why))) => {
                             return Err(plan::unasked(platform, "build", why));
                         }
-                        Some((_, None)) => format!("{platform}: build {build} asked"),
+                        Some((_, None)) => format!("{platform}: build {build} asked{past}"),
                         None => {
                             j.open.push(*request);
-                            format!("{platform}: no build yet")
+                            format!("{platform}: no build yet{past}")
                         }
                     });
                     j.gating = true;

@@ -2,8 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-use hgl_ai_kit::testing::{contract, schema::Schemas};
-use hgl_ai_usage::{UsageRecord, schema};
+use futures::StreamExt;
+use hgl_ai_kit::{
+    Hub, Reply,
+    command::{WithValue, exit_code_for},
+    hub::memory::MemoryHub,
+    testing::{contract, schema::Schemas},
+};
+use hgl_ai_usage::{UsageRecord, command, schema};
 use serde_json::Value;
 
 fn roots() -> Vec<PathBuf> {
@@ -78,4 +84,55 @@ fn doc_usage_account_examples_round_trip_and_match_schema() {
         bad_count += 1;
     }
     assert!(bad_count > 0);
+}
+
+/// hgl-ai#2986: what `hgl-ai usage override` sends for each way matches the contract that
+/// names it, with the reason, the thread and the id as typed.
+#[tokio::test]
+async fn override_requests_match_their_contracts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+    let mut schemas = Schemas::new(&roots());
+    let (bus, _) = MemoryHub::scripted();
+    bus.only("req.usage.override", &["operator"]);
+    let (op, usage) = (bus.connect("operator"), bus.connect("usage"));
+    let mut requests = usage.requests("usage").await.unwrap();
+    for (way, item, figures, contract) in [
+        (
+            "rewrite",
+            "codex.0a1b2c3d4e5f",
+            "--bucket all 5h 0 20261218T200000Z --bucket all week 40.5 20261221T000000Z",
+            "usage/override.usage.v1",
+        ),
+        ("skip", "evt-1", "", "common/override.v1"),
+        ("unskip", "evt-1", "", "common/override.v1"),
+    ] {
+        let id = format!("ov-{way}");
+        let mut args: Vec<String> = ["override", way, item].map(str::to_owned).into();
+        args.extend(figures.split_whitespace().map(str::to_owned));
+        args.extend(["--thread", "th-1", "--id", &id, "--reason"].map(str::to_owned));
+        args.push("the probe read a stale page".into());
+        let answer = async {
+            let delivery = requests.next().await.unwrap().unwrap();
+            let request = delivery.message.clone().unwrap();
+            let reply = Reply::refused("not now").body(&request.env.id);
+            usage.answer(&request, reply).await.unwrap();
+            delivery.ack().await.unwrap();
+            request
+        };
+        let (sent, request) = tokio::join!(command::run(&op, &args), answer);
+        assert_eq!((request.env.id.as_str(), request.env.v), (id.as_str(), 1));
+        assert_eq!(request.env.sender, "operator");
+        assert_eq!(request.body["way"], way);
+        assert_eq!(request.body["thread"], "th-1");
+        assert_eq!(request.body["reason"], "the probe read a stale page");
+        let schema = root.join(format!("{contract}.schema.json"));
+        let errors = schemas.validate(&schema, &request.body);
+        assert!(errors.is_empty(), "{way}: {errors:?}");
+        // A refusal is a failure that gives its reason, and the reply with --json.
+        let refused = sent.unwrap_err();
+        assert_eq!(exit_code_for(&refused), 1);
+        assert!(format!("{refused:#}").contains("refused: not now"));
+        let value = &refused.downcast_ref::<WithValue>().unwrap().value;
+        assert_eq!(value["state"], "refused");
+    }
 }

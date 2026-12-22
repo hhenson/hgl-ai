@@ -32,6 +32,7 @@ pub(crate) struct Binding {
     /// Provider ordering evidence staged with the comparison, off wire.
     pub position: Option<u64>,
     pub updates: u64,
+    pub anchor: Option<crate::adaptor::Anchor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

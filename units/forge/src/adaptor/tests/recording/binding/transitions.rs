@@ -1,7 +1,7 @@
 mod gaps;
 use super::*;
 
-async fn opened() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
+pub(super) async fn opened() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge::default()));
     let ingress = start(&bus, &state);
@@ -9,7 +9,7 @@ async fn opened() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
     (bus, state, ingress)
 }
 
-fn at(ingress: &Ingress, state: &StdMutex<Forge>, head: &'static str) -> Message {
+pub(super) fn at(ingress: &Ingress, state: &StdMutex<Forge>, head: &'static str) -> Message {
     let mut f = state.lock().unwrap();
     f.head = head;
     f.pulls[1]["head"]["sha"] = json!(head);

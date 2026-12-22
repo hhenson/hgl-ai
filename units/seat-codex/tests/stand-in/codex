@@ -3,6 +3,17 @@
 set -eu
 umask 077
 [ -z "${OPENAI_API_KEY+x}${CODEX_API_KEY+x}${HGL_AI_HUB_CREDENTIAL+x}" ] || exit 88
+home=${HOME:-/nonexistent}
+# A helper that keeps our output open, in our group, until the test's FIFO closes.
+if [ -p "$home/helper" ]; then
+  echo $$ >> "$home/groups"
+  (read -r _ < "$home/helper") &
+fi
+# And a CLI that never answers.
+if [ -p "$home/hang" ]; then
+  echo started > "$home/hang"
+  read -r _ < "$home/helper"
+fi
 case "$1" in
   --version) echo "codex-cli 0.172.0"; exit 0 ;;
   login)
@@ -38,6 +49,21 @@ case "$1" in
     [ ! -f "$login/refuse" ] || exit 1
     [ ! -f "$login/no-write" ] || exit 0
     echo '{"tokens":{"account_id":"acct-fixture-0001","access_token":"fixture"}}' > "$CODEX_HOME/auth.json"
+    exit 0 ;;
+  app-server)
+    [ "$2" = -c ] && [ "$3" = 'cli_auth_credentials_store="file"' ] && [ "$#" = 3 ] || exit 2
+    ask() { read -r line; case "$line" in *"\"$1\""*) ;; *) exit 2 ;; esac; }
+    ask initialize
+    echo '{"id":1,"result":{}}'
+    ask initialized
+    ask account/rateLimits/read
+    echo '{"method":"remoteControl/status/changed","params":{}}'
+    if [ -f "$CODEX_HOME/limits.json" ]; then
+      echo '{"id":2,"result":'"$(cat "$CODEX_HOME/limits.json")"'}'
+    else
+      echo '{"id":2,"error":{"code":-32603,"message":"GET https://private.example failed"}}'
+    fi
+    cat > /dev/null
     exit 0 ;;
   exec) shift ;;
   *) exit 2 ;;

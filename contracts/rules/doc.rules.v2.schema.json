@@ -1649,9 +1649,18 @@
       "items": {
         "type": "string",
         "pattern": "^[^A-Z]*$",
-        "description": "A repository name: v2's validate_repo_names, lower case (lib.rs); v2 also needs it in github.repos."
+        "description": "A repository name: v2's validate_repo_names, lower case (lib.rs); it is also in `repos`, where that is set."
       },
       "description": "v2's [github] queue_priority: the owner's priorities, first first."
+    },
+    "repos": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$",
+        "description": "A repository name: v2's check_repo, lower case (validate_repo_names, crates/config/src/lib.rs), so each has one storage key."
+      },
+      "description": "Added (hgl-ai#2705): v2's [github] repos, the configured repositories in their order. The queue uses the order for its ties: priority first, then the repositories of queue_priority in list order, then created_at oldest first, then this order, then the number (doc.state.task `queue`; v2's order and prioritise, crates/gh/src/backlog.rs). Absent: no order is configured, and a reader keeps its own fixed one. Two rules need words that the schema does not have, so rules enforces them at a set and at a revert: no name comes twice, and where `repos` is set each name of queue_priority is in it."
     },
     "freezes": {
       "type": "object",
@@ -2289,6 +2298,12 @@
                     "description": "An account, by its row in `accounts`."
                   },
                   "description": "The accounts that offer the model at this position, each a row of `accounts`. They rank equally regardless of their written order."
+                },
+                "effort": {
+                  "type": "string",
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                  "maxLength": 128,
+                  "description": "Added (hgl-ai#2948): the one effort at which a worker bound from this offer runs the model, such as `high`. It is a value of its own and never part of the model's name. Absent: the offer states none, as in an old row, and the runtime's default applies. A review stage whose policy selects by effort is met only by an offer that states a value in its set; the set itself never says what a worker will run. Offers of one model at two efforts are two offers. The bounds are the policy selectors' own; v2 has no offer (its effort is Binding.effort, crates/config/src/lib.rs, which Resolved carries to the run)."
                 }
               },
               "required": [

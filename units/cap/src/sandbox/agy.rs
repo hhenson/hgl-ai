@@ -81,32 +81,40 @@ fn checked_files(home: &Path, binding: &Path) -> io::Result<Vec<Grant>> {
     let source = directory(&native)?;
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    names
-        .iter()
-        .map(|&name| {
-            #[cfg(target_os = "linux")]
-            let file = rustix::fs::openat(
-                &source,
-                name,
-                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
-            #[cfg(target_os = "linux")]
-            let stat = rustix::fs::fstat(&file)?;
-            #[cfg(target_os = "macos")]
-            let stat = rustix::fs::statat(&source, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-                || stat.st_nlink != 1
-                || stat.st_uid != uid
-            {
-                return Err(io::Error::other("invalid native login file"));
-            }
-            #[cfg(target_os = "linux")]
-            return Ok(file.into());
-            #[cfg(target_os = "macos")]
-            Ok(native.join(name))
-        })
-        .collect()
+    let open = |name: &str| -> io::Result<Grant> {
+        #[cfg(target_os = "linux")]
+        let file = rustix::fs::openat(
+            &source,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        #[cfg(target_os = "linux")]
+        let stat = rustix::fs::fstat(&file)?;
+        #[cfg(target_os = "macos")]
+        let stat = rustix::fs::statat(&source, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_nlink != 1
+            || stat.st_uid != uid
+        {
+            return Err(io::Error::other("invalid native login file"));
+        }
+        #[cfg(target_os = "linux")]
+        return Ok(file.into());
+        #[cfg(target_os = "macos")]
+        Ok(native.join(name))
+    };
+    let mut files = Vec::new();
+    for &name in names {
+        match open(name) {
+            Ok(file) => files.push(file),
+            // Agy may rotate or remove its optional session file at any time. Only that
+            // grant is lost (hgl-ai#3059). A file that is there but unsafe refuses all.
+            Err(e) if name == SIDECAR && e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -170,6 +178,54 @@ mod tests {
         assert_eq!(grants(Profile::Build, &mine, "run"), 0);
         fs::remove_file(links.join(SIDECAR)).unwrap();
         symlink(native.join(UNIFIED), links.join(SIDECAR)).unwrap();
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn a_missing_session_file_drops_only_its_own_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let binding = root.join("login/sessions/mine");
+        let (native, links) = (home.join(NATIVE), binding.join(NATIVE));
+        for dir in [&native, &links] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for name in [UNIFIED, SIDECAR] {
+            fs::write(native.join(name), name).unwrap();
+            symlink(native.join(name), links.join(name)).unwrap();
+        }
+        let count = || Login::new(home.clone(), Some(&binding)).files.len();
+        assert_eq!(count(), 2);
+        let session = native.join(SIDECAR);
+        fs::remove_file(&session).unwrap();
+        let login = Login::new(home.clone(), Some(&binding));
+        assert_eq!(login.files.len(), 1);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                login.files[0].metadata().unwrap().ino(),
+                native.join(UNIFIED).metadata().unwrap().ino()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(login.files, [native.join(UNIFIED)]);
+
+        // Present but unsafe: a link, a second name, not a regular file.
+        let key = root.join("service.key");
+        fs::write(&key, "private").unwrap();
+        symlink(&key, &session).unwrap();
+        assert_eq!(count(), 0);
+        fs::remove_file(&session).unwrap();
+        fs::hard_link(&key, &session).unwrap();
+        assert_eq!(count(), 0);
+        fs::remove_file(&session).unwrap();
+        fs::create_dir(&session).unwrap();
+        assert_eq!(count(), 0);
+        fs::remove_dir(&session).unwrap();
+        // The token itself is not optional.
+        fs::remove_file(native.join(UNIFIED)).unwrap();
         assert_eq!(count(), 0);
     }
 

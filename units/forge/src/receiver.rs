@@ -13,20 +13,21 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Command,
-    sync::mpsc,
+    sync::{Arc, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
+mod attempt;
 mod facts;
 mod hold;
 pub mod hub;
 mod record;
 mod report;
 
+pub use attempt::{Answer, Attempt, By, Evidence, Land, Refusal, Source};
+
 pub const MARK: &str = "refs/lander/mark";
 const PROBE: &str = "refs/lander/probe/";
-/// The first line of every mark, before the attempt.
-const TITLE: &str = "lander mark";
 
 /// `[receiver]` of the hook's file, read on every run. A file that does not
 /// pass keeps the last one that did.
@@ -51,6 +52,7 @@ pub struct Config {
     hub_wait: String,
     /// How long the whole check may take, with the locks that it takes. Once it
     /// has passed only Git's own commit is left, and nothing interrupts that.
+    /// A question waits no longer than this for a branch that moves.
     #[serde(default = "ten_seconds")]
     check_limit: String,
     /// After Git's commit: how long each lock may take to say that it was kept.
@@ -161,6 +163,8 @@ pub struct Place {
     state: PathBuf,
     /// The Git process that runs the hook and waits for it.
     push: u32,
+    /// The nonce of the attempt that this push states, once it has been read.
+    nonce: Arc<OnceLock<String>>,
 }
 
 impl Place {
@@ -247,53 +251,6 @@ impl Place {
     }
 }
 
-/// What a mark commit states. Without `land` it only fences older pushes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Attempt {
-    /// The receiver's own identity, from its answer to a probe.
-    pub receiver: String,
-    /// Makes every mark new, even with the same parent.
-    pub nonce: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub land: Option<Land>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Land {
-    pub pr: u64,
-    pub base: String,
-    pub head: String,
-    /// The source branch's newest move as the probe gave it. A return to the
-    /// same commit is another visit.
-    pub visit: String,
-    /// What the rules were judged on. An override omits it: it sets evidence
-    /// aside, never the head.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rules: Option<Evidence>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Evidence {
-    /// Issues whose labels the evidence used.
-    #[serde(default)]
-    pub issues: Vec<u64>,
-    /// Digest of the forge's review, thread and label state.
-    pub facts: String,
-    /// Every document, set of documents and event subject that was read.
-    pub hub: Vec<hub::Bound>,
-    /// SHA-256 of the landing settings file.
-    pub settings: String,
-}
-
-impl Land {
-    fn issues(&self) -> &[u64] {
-        self.rules.as_ref().map_or(&[], |r| &r.issues)
-    }
-}
-
 impl Evidence {
     /// The file is on this host or it is not: then the lander's own read stands.
     fn settings_unchanged(&self, cfg: &Config) -> Result<()> {
@@ -304,28 +261,6 @@ impl Evidence {
         }
         Ok(())
     }
-}
-
-impl Attempt {
-    pub fn message(&self) -> Result<String> {
-        Ok(format!("{TITLE}\n\n{}\n", serde_json::to_string(self)?))
-    }
-}
-
-/// The receiver's answer to a probe.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Answer {
-    pub receiver: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<Source>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Source {
-    pub pr: u64,
-    pub head: String,
-    pub visit: String,
-    pub facts: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -373,13 +308,11 @@ fn parents(commit: &str) -> Result<Vec<String>> {
     Ok(line.split_whitespace().skip(1).map(Into::into).collect())
 }
 
-fn attempt(mark: &str) -> Result<Attempt> {
+fn attempt(place: &Place, mark: &str) -> Result<Attempt> {
     let text = git(&["show", "--no-patch", "--format=%B", mark, "--"])?;
-    let body = text
-        .strip_prefix(TITLE)
-        .and_then(|t| t.strip_prefix("\n\n"))
-        .context("the mark states no attempt")?;
-    serde_json::from_str(body).context("the mark states no valid attempt")
+    Attempt::read(&text, |nonce| {
+        let _ = place.nonce.set(nonce.into());
+    })
 }
 
 /// The repository's identity. A copy of its refs, objects and even its files
@@ -436,11 +369,13 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         return Ok(None);
     }
     let mark = to_mark.context("the lander moves main only with its mark")?;
+    // Read first, so that each refusal of the lander's push can state its nonce.
+    let stated = attempt(place, &mark.new);
     ensure!(
         all.len() == 1 + usize::from(to_main.is_some()) && !none(&mark.new),
         "the lander moves main and its mark, and nothing else"
     );
-    let stated = attempt(&mark.new)?;
+    let stated = stated?;
     let previous = parents(&mark.new)?;
     ensure!(
         if none(&mark.old) {
@@ -460,9 +395,9 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
         (Some(main), Some(land)) => (main, land),
         _ => bail!("the mark and the pushed refs disagree"),
     };
-    if let Some(rules) = &land.rules {
+    if let Some(evidence) = &land.evidence {
         ensure!(
-            rules
+            evidence
                 .hub
                 .iter()
                 .any(|b| b.stream == hgl_ai_kit::hub::EVENTS),
@@ -566,7 +501,7 @@ fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
         && committed
         && !kept
     {
-        match attempt(&mark.new) {
+        match attempt(place, &mark.new) {
             Ok(Attempt { land: None, .. }) => {}
             Ok(Attempt { land: Some(l), .. }) => {
                 let text = format!(
@@ -597,18 +532,9 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
         );
         let (dir, repo) = here()?;
         record::Record::open(place, repo)?.check(&cfg.main())?;
-        let source = match option("hgl-pr") {
-            Some(pr) => {
-                let issues = option("hgl-issues").unwrap_or_default();
-                let issues = issues
-                    .split(',')
-                    .filter(|i| !i.is_empty())
-                    .map(str::parse)
-                    .collect::<Result<Vec<u64>, _>>()?;
-                Some(facts::read(&cfg, &dir, repo, pr.parse()?, &issues)?)
-            }
-            None => None,
-        };
+        let source = attempt::question(&probe.name, option)?
+            .map(|(pr, issues)| facts::answer(&cfg, &dir, repo, pr, &issues))
+            .transpose()?;
         let answer = Answer {
             receiver: identity(place, &dir, repo)?,
             source,
@@ -624,18 +550,32 @@ fn pre_receive(place: &Place, all: &[Update]) -> Result<()> {
         record::Record::open(place, here()?.1)?.check(&cfg.main())?;
         if let Some(ask) = ask {
             let land = &ask.land;
-            facts::read(&cfg, &ask.dir, ask.repo, land.pr, land.issues())?.require(land)?;
-            if let Some(rules) = &land.rules {
-                rules.settings_unchanged(&cfg)?;
+            let (now, _) = facts::read(&cfg, &ask.dir, ask.repo, land.pr, land.issues())?;
+            now.require(land)?;
+            if let Some(evidence) = &land.evidence {
+                evidence.settings_unchanged(&cfg)?;
                 let runtime = hub::runtime()?;
                 hub::within(&runtime, wait(&cfg.hub_wait)?, async {
                     let reader = hub::Reader::open(&cfg).await?;
-                    reader.unchanged(&rules.hub).await
+                    reader.unchanged(&evidence.hub).await
                 })?;
             }
         }
     }
     Ok(())
+}
+
+/// A refused push that states an attempt gives its reason as a
+/// `receiver-refusal.v1` too. The early check's reaches the lander. The one in
+/// the transaction is certain only in the forge's log.
+fn state_refusal(place: &Place, all: &[Update], result: Result<()>) -> Result<()> {
+    if let Err(err) = &result
+        && all.iter().any(|u| u.name == MARK)
+    {
+        let refusal = Refusal::of(err).stated(place.nonce.get());
+        eprintln!("hgl-refused {}", serde_json::to_string(&refusal)?);
+    }
+    result
 }
 
 fn option(key: &str) -> Option<String> {
@@ -697,6 +637,7 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
         file: file.into(),
         state: state.into(),
         push: push.to_str().context("push process")?.parse()?,
+        nonce: Arc::default(),
     };
     let stdin = || -> Result<String> {
         let mut text = String::new();
@@ -718,8 +659,14 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
             }
         }
         (Some("hold"), []) => hold::serve(&place, &stdin()?),
-        (Some("pre-receive"), []) => pre_receive(&place, &updates(&stdin()?)),
-        (Some("prepared"), []) => prepared(&place, updates(&stdin()?), from),
+        (Some("pre-receive"), []) => {
+            let all = updates(&stdin()?);
+            state_refusal(&place, &all, pre_receive(&place, &all))
+        }
+        (Some("prepared"), []) => {
+            let all = updates(&stdin()?);
+            state_refusal(&place, &all, prepared(&place, all.clone(), from))
+        }
         (Some(end @ ("committed" | "aborted")), []) => {
             ended(&place, updates(&stdin()?), end == "committed")
         }

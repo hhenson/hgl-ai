@@ -13,7 +13,11 @@ The kit host file's `[deploy]` section supplies `host`, `repo`, `contracts`,
 a separate signing credential at `signer`. Both service and agents read
 `manifests/<commit>/<unit>/unit.toml` for installation permissions and
 `manifests/<commit>/release/release.toml` to check package inputs against
-the versions at that landing.
+the versions at that landing. A unit's version is the commit that last
+changed it, which can be earlier than the landing. The first build of a
+landing names the version. From then on the set, a roll and an override go by
+that version, and `heads` in the set maps it to its landing. A build that names
+a second version for a landing, or the version of another one, is ignored.
 
 The service stores the current set, proof references, pending requests and
 one signed order in `doc.deploy.set`. Each scheduler tick admits ordinary
@@ -65,6 +69,10 @@ The host report journals each transition
 and the event still owed. The service waits for completion before signing
 the next order. Rollback pins the prior build.
 
+Deploy reads both versions of the builder's event and of the tester's record,
+also in one reuse chain. A Ready run must answer the ask and the seat of its
+own build. Gate and artifact work names no seat.
+
 Deploy retries a replaced packed input or the build behind a reused test
 before it can use dependent evidence. A new input cannot repair an old
 package or verdict. When the parent is still in force, deploy waits for a
@@ -77,7 +85,9 @@ After the dependency passes, the operator can run
 Use an operator host file with the archived manifests. This requests the
 builder's or tester's audited `fresh` override for that ID. It invalidates
 the producer's prior result, including other uses of that work. Deploy
-cannot invoke this override under its service identity. An accepted retry
+cannot invoke this override under its service identity. Deploy asks for a
+retry under one request ID until it has an answer. An ask after a refusal
+has a new ID. An accepted retry
 never changes a signed order's build. A replacement needs its own proof.
 
 A roll waits until another unit installed in the fleet provides each contract
@@ -90,17 +100,20 @@ in `unprovided`, with the unit and version that consume it, while that unit
 rolls.
 
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
-`hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
+`hgl-ai restart HOST`. Restart waits for the agent's decision, which
+waits for a roll under way on that host but not for a broken unit. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
 marked artifact, give `--build BUILD` for each platform on which a host runs
 the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
-and the version's installation manifest. An override ends when a host joins
-on a platform that it has no build for.
+and the version's installation manifest. An override stays queued until each
+host has the build. A restart or a failed read before the install does not
+end it, unless `interruptions` orders in a row end so. A refusal or a roll-back
+does, and so does a host that joins on a platform that it has no build for.
 
 ## Limits
 
-The hub refuses a document above 1 MiB + 64 KiB. All but the last two of these
+The hub refuses a document above 1 MiB + 64 KiB. All but the last three of these
 figures keep both documents below that. Each is a setting in `[deploy.limits]`
 of the host file:
 
@@ -114,6 +127,7 @@ of the host file:
 | `requests` | 512 | Unsigned request IDs remembered. An older request is refused. |
 | `signed` | 1024 | Signed orders from elsewhere, for good. |
 | `restarts` | 16 | Finished restarts kept per host. |
+| `interruptions` | 10 | Orders in a row that end before the install, with nothing refused, and then end their request. |
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
 
@@ -211,7 +225,10 @@ The exported root helper is Linux-specific. Each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
 `deploy_user`, `binary`, `stage` and optionally `manager`, one key and value
 per line. `systemd-pair` expects a protected `labels` file with the two
-notify service names. The service manager must drain on stop. A macOS
+notify service names. The service manager must drain on stop. A drain can be
+cut off after it chose the new slot. A later roll-back then finishes that
+switch and starts the new slot on the version put back. If the helper cannot
+do so within 300 seconds, the unit is broken, with the reason. A macOS
 installation needs a native helper implementing the same verbs and receipts.
 The agent checks a fresh up event for the host and boot, then requests health
 from that host. During a hand-over the old process can answer too, so only an

@@ -143,6 +143,31 @@ impl ForgejoForge {
         }
     }
 
+    /// As [`Self::get`]; `Ok(None)` when the forge has the record and no body
+    /// for it (HTTP 204).
+    async fn get_unless_empty(
+        &self,
+        what: &str,
+        relative: &str,
+        max: usize,
+    ) -> Result<Option<Value>> {
+        let url = self.url(relative);
+        let authorization = self.read_authorization();
+        let reply = self
+            .transport
+            .send(Request::get(&url, http::JSON, Some(&authorization), max))
+            .await?;
+        if reply.status == 204 {
+            return Ok(None);
+        }
+        if !read_status(what, &reply)? {
+            return Err(not_found(what));
+        }
+        serde_json::from_str(&reply.body)
+            .map(Some)
+            .map_err(|_| resp(what, "invalid JSON"))
+    }
+
     async fn get(&self, what: &str, relative: &str, max: usize) -> Result<Value> {
         self.get_opt(what, relative, max)
             .await?

@@ -337,3 +337,32 @@ async fn kit_keeps_consuming_past_permanent_and_transient_failures_and_recovers_
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_created_pr_closed_before_its_first_publication_is_found_by_its_claim() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        fail_after_post: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert!(bus.stored().is_empty());
+    {
+        let mut f = state.lock().unwrap();
+        f.open_items = json!([]);
+        f.timeline = json!([{"id":82,"type":"close","created_at":DATE}]);
+        f.pulls[1]["state"] = json!("closed");
+        f.pulls[1]["closed_at"] = json!(DATE);
+    }
+    for _ in 0..2 {
+        let restarted = start(&bus, &state);
+        assert!(restarted.reconcile().await.unwrap().is_empty());
+        let events = bus.stored();
+        assert_eq!(events.len(), 1);
+        let closed = events[0].decode().unwrap();
+        assert_eq!(closed.body["kind"], "pull-request-closed");
+        assert_eq!(closed.env.about.unwrap().pr, Some(40));
+    }
+}

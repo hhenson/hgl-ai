@@ -36,6 +36,7 @@ pub use risk::Figures;
 mod normalize;
 mod review;
 mod sync;
+pub(crate) use sync::Anchor;
 mod threads;
 mod tiers;
 use normalize::Delivery;
@@ -83,6 +84,7 @@ struct Ingress {
     hub: Arc<dyn Hub>,
     order: [Mutex<()>; 64],
     risk: risk::Risk,
+    deferred: read::Deferred,
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
     stats: Arc<Stats>,
@@ -194,6 +196,7 @@ impl Receiver {
                 repos,
                 hub,
                 stats: Arc::default(),
+                deferred: Default::default(),
                 order: std::array::from_fn(|_| Mutex::new(())),
             }),
         })
@@ -204,13 +207,9 @@ impl Receiver {
         risk::load(&ingress).await?;
         tiers::load(&ingress).await?;
         let service = async move {
-            use futures::stream::{FuturesUnordered, StreamExt};
-            let mut refresh = ingress
-                .reconcile()
-                .await?
-                .into_iter()
-                .map(|(repo, number)| ingress.refresh(repo, number))
-                .collect::<FuturesUnordered<_>>();
+            for (repo, number) in ingress.reconcile().await? {
+                ingress.defer(repo, number);
+            }
             risk::start(&ingress).await?;
             let mut workers = ready::workers(&ingress);
             workers.spawn(risk::work(ingress.clone()));
@@ -222,15 +221,14 @@ impl Receiver {
                 .start(read::Reader(ingress.clone()))
                 .await?;
             let service = running.join();
-            tokio::pin!(service);
-            loop {
-                tokio::select! {
-                    result = &mut service => break result?,
-                    Some(()) = refresh.next() => (),
-                    Some(result) = workers.join_next() => {
-                        result?;
-                        anyhow::bail!("forge worker stopped");
-                    }
+            let refreshes = ingress.refreshes();
+            tokio::pin!(service, refreshes);
+            tokio::select! {
+                result = &mut service => result?,
+                () = &mut refreshes => anyhow::bail!("forge refresh stopped"),
+                Some(result) = workers.join_next() => {
+                    result?;
+                    anyhow::bail!("forge worker stopped");
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -375,6 +373,22 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         return Ok(());
     }
     let number = delivery.number(&payload)?;
+    let result = record_delivery(ingress, repo, number, delivery, payload).await;
+    // Forgejo need not send this delivery again. Read the item itself
+    // once the unskip that holds its cursor has finished.
+    if result == Err(StatusCode::LOCKED) {
+        ingress.defer(repo, number);
+    }
+    result
+}
+
+async fn record_delivery(
+    ingress: &Ingress,
+    repo: &ForgejoForge,
+    number: u64,
+    delivery: Delivery,
+    payload: Value,
+) -> std::result::Result<(), StatusCode> {
     let key = record::key(&repo.repo, number);
     let _guard = ingress.lock(&key).await;
     let hub = ingress.hub.as_ref();

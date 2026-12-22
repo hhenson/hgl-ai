@@ -52,11 +52,14 @@ requests and set labels. The adaptor makes no Git pushes.
 
 An implementor Ready from that bridge must name the task and exact live
 head. A structured seat must be the task's `impl` worker.
-First creation also needs the checked branch (#2664, #2666). The
+The Ready may omit its branch, also on first creation. The assignment
+names the branch, and a stated one must agree. The
 adaptor checks the open issue, required label, branch, main and complete
 changed paths from the unique merge base. A comparison with inconsistent
 tree pages, incompatible Git modes or an oversized encoded snapshot is
-refused before creation. The v2 branch cases use all states here because
+refused before creation. An HTTP 200 that is not the answer asked for,
+such as a proxy's error page, a truncated body or a missing count, proves
+nothing and is retried. The v2 branch cases use all states here because
 even a closed PR spends the branch. The comparison cases cover range
 parents and recursive trees. Merge commit verification, statuses
 and root-only reads are outside this slice.
@@ -79,8 +82,7 @@ write. A crash before sending or before recording a rejection requires
 operator proof of non-creation to reset the claim. Keep the marker until
 the binding is confirmed. Never reuse a task branch. A push updates
 the PR on the forge. Each subsequent Ready rechecks the association
-and comparison. A stamped PR must agree. Branchless Ready can refresh
-an established association only.
+and comparison. A stamped PR must agree.
 
 Exhausting the page limit on a fixed commit range refuses the comparison.
 On a transient failure the adaptor saves the whole event and its place in
@@ -91,8 +93,13 @@ the front of each pending queue. Other tasks continue independently.
 Once the hub confirms settlement, the worker rechecks the assignment
 and live refs. A lagging PR can catch up while its branch still matches.
 A newer branch head supersedes the old Ready. Persistent failures use
-the kit's `doc.forge.stuck.*` states. A retry and `skip` compete for the
-same revision. After the kit sets the record aside and marks it termed,
+the kit's `doc.forge.stuck.*` states. The record stays `stuck` while a
+retry reads the forge, so `skip` is done at once even if the forge hangs,
+and the retry stops there. It is `trying` only from the create claim to
+the outcome of the POST, and for the publication. A retry and `skip`
+compete for the same revision, so a skipped Ready starts no write.
+Retries wait 1 second, then twice as long each time up to 32 seconds.
+After the kit sets the record aside and marks it termed,
 the next item can proceed. An `unskip` retries the original inline under
 the kit lease and must finish publication before reporting success.
 On lease loss, startup leaves that batch for the redelivered override.
@@ -105,6 +112,9 @@ either a commit or deferral, send a fresh Ready.
 The adaptor retries transient lookup failures and reports unreadable
 documents to the kit. Publication retries release the PR
 lock during backoff so other deliveries for that PR can receive HTTP 423.
+The adaptor reads the item of such a delivery again once the unskip has
+finished, once for any number of them. The read supplies the item's
+state, not a comment or a push ID that the delivery carried.
 During startup, an unfinished unskip or a provider read failure for an
 individual open item defers that item while the workers start. The
 adaptor waits for any required completion receipt and rereads current
@@ -136,6 +146,13 @@ activity position across retries and restarts.
 Missing or inconsistent history defers publication. The pending batch
 saves both the timeline position and the branch update count.
 
+Each verified position also saves its place in the activity feed. A
+later read stops there, so its cost does not grow with the age of the
+PR. The rows of the newest page are read again, since a row can appear
+late. If the read limit comes before the saved place, the timeline must
+show no closure since then and no push that the feed rows do not explain.
+A PR that was bound before this place was saved needs one full read.
+
 Both histories can lag the live branch. Tracking starts on the assigned
 branch even if a scan or hook published the opening before the first
 binding. Until the PR is verified, Ready saves exact task branch tips
@@ -145,6 +162,13 @@ an empty opening. Forgejo can record the corresponding branch action
 after creation without an opening timeline row. The adaptor checks
 that the first action connects the preceding tip to that exact head
 before excluding it from the post-opening updates.
+
+Forgejo queues branch activity, so all of it can follow the PR's own
+row. The empty row for the new branch, or the end of the feed, shows that
+no earlier push exists. The first push is then the opening. Its head
+must be the one in the create reply or, if the reply was lost, in the
+opening timeline row. That row has the PR's author and creation time.
+Any other first push defers.
 
 For a lost reply or another changed head, the adaptor uses branch
 activity immediately before creation to identify the opening. A
@@ -348,9 +372,11 @@ writes nothing there but its own reports.
 The lander's push stays an ordinary `git push --atomic` of `main` and
 `refs/lander/mark`, so branch protection and writer rights are unchanged.
 
-The new mark commit states the attempt: the receiver's identity and, for a
-landing, the PR, base, head and visit. A landing by the rules adds the evidence:
-forge facts, hub places and the settings digest. An override omits the evidence.
+The new mark commit states the attempt (`landing-attempt.v1`): the receiver's
+identity and, for a landing, the PR, base, head and visit. A landing by the rules
+adds the evidence: forge facts, hub places and the settings digest. An override has
+none. Rules without evidence, an override with it and a version that the receiver
+does not know are refused. A field that it does not know is ignored.
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves the PR's
 real source repository and branch from it, and prepares a second Git transaction
@@ -361,8 +387,8 @@ comes first and refuses both refs, or follows both.
 
 - **Visit:** a digest of the newest move in the source branch's reflog, which Git
   writes with the ref. A return to the same commit is another visit, and so is a
-  branch that was deleted and made again. If Git has expired that entry, the
-  attempt is refused.
+  branch that was deleted and made again. `git gc` keeps the entry and so the
+  visit, until the entry expires: then the attempt is refused.
 - **Facts:** a digest of the state and labels of the PR and the named issues, the
   PR's title and text, each review with its author, verdict, text, commit and
   dismissal, and each code thread comment with its author, text, place, commits
@@ -415,9 +441,17 @@ comes first and refuses both refs, or follows both.
   it waits for. After `renew` no older attempt moves a ref. Run it where the
   forge's own process numbers are visible, not from outside its container.
 - **Mark:** only the lander can move it, always forward from the last one.
-- **Question:** the lander pushes any object to `refs/lander/probe/<new id>` with
-  the options `hgl-pr=N` and `hgl-issues=N,N`. The push is always refused. Its
-  `hgl-receiver` line gives the identity, head, visit and facts.
+- **Question** (`receiver-question.v1`): the lander pushes any object to
+  `refs/lander/probe/<new id>` with the options `hgl-pr=N` and `hgl-issues=N,N`.
+  The push is always refused. Its `hgl-receiver` line (`receiver-answer.v1`) gives
+  the identity, head, visit and facts. Git's history counts in seconds, so the
+  answer waits until the second of the branch's newest move is over. If the branch
+  still moves after `check_limit`, or its newest move is later than the clock, there
+  is no answer and the reason says so.
+- **Refusal:** a refused push that moves the mark gets an `hgl-refused` line
+  (`receiver-refusal.v1`) with the attempt's nonce and the reason and, if the hub
+  has gone past a bound place, that place. Without readable settings, or if someone
+  other than the lander pushes, the attempt is not read and the line has no nonce.
 
 Set-up for repository ID `N`, as the forge's user. `STATE` is a private (0700)
 directory outside the repositories.
@@ -432,7 +466,8 @@ schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
 hub_wait = "2s"
-check_limit = "10s"                 # for the whole `prepared` hook, from its start
+check_limit = "10s"                 # for the whole `prepared` hook, from its start,
+                                    # and for a question about a branch that moves
 answer_wait = "2s"                  # for each lock to say that it was kept; the
                                     # hook waits three times that for both
 landing_settings = "/etc/example/landing.toml" # no default
@@ -478,8 +513,9 @@ the operator has to look at the log or the stream.
 The file is read once for each hook that Git runs. A bad one keeps the last good
 settings, and `show` prints those in force. With neither, only pushes to the mark
 and to the branch in `STATE/receiver.main` are refused. `init` and each new good
-file write that name. If it is gone too, every push to a branch is refused. The reason for a refusal reaches the lander from `pre-receive`. If a
-change comes after that check, only the forge's log has the reason.
+file write that name. If it is gone too, every push to a branch is refused.
+The reason for a refusal reaches the lander from `pre-receive`. If a change comes
+after that check, it is certain only in the forge's log.
 
 Limits:
 - The hub has no `receiver` identity yet. Its contract file is a change of its
@@ -499,7 +535,9 @@ Limits:
   the record shows nothing. Run `renew N` after every such restore.
 - A question or a fence is also refused while another push to `main` or the mark
   has passed its check and not ended. The lander asks again.
-- The source's file system must say when a file was made.
+- If the clock goes back between a question and its landing, a branch that is
+  deleted and made again in the same second as before, by the same pusher and at
+  the same commit, looks unmoved.
 - It reads Forgejo's own tables. After an upgrade that changes their version it
   refuses landings until `schema` allows the new one.
 - A repository without the hook stores a question's ref and gives no answer. The
@@ -509,7 +547,11 @@ Limits:
 
 The listener serves during recovery and the open issue and PR scan.
 The scan uses numbered pages at the configured API base and restarts
-from page one if the listing changes. Webhooks read current fields even
+from page one if the listing changes. `doc.forge.open.*` names each issue
+and PR that was last published open. The scan also reads those absent from
+the open list, so a close or merge during downtime is published once. It
+does the same for a PR that only a create claim names. An item that the
+forge no longer has is dropped with a warning. Webhooks read current fields even
 on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.
 Comment edits supersede creation and a delete receipt
@@ -549,8 +591,10 @@ Invalid old pending records are kept in `doc.forge.rejected.*` for inspection.
 ## Blocking review threads
 
 Subscribe to `pull_request_review`, `pull_request_comment`,
-`pull_request` and `pull_request_sync`. The adaptor reads all reviews
-and each nonempty review's inline comments. Replies share a path and
+`pull_request` and `pull_request_sync`. The adaptor reads all submitted
+reviews and each nonempty review's inline comments. It leaves out `PENDING`
+drafts, which some tokens can see. It asks for page zero, whose rows are
+complete even if `X-Total-Count` includes a hidden draft. Replies share a path and
 signed line across reviews. The lowest comment ID opens the conversation.
 A matching login alone cannot exempt a human finding. With provider proof
 of bot identity, the configured bot's first-line P0 and P1 badges block
@@ -561,6 +605,11 @@ that field. If the selected commit is missing or malformed, the adaptor
 reports an unknown blocking count (`null`).
 Disabling the bot exempts only proven bots. Other conversations block at
 every head.
+
+Forgejo delivers an inline comment's edit as a comment on the PR and
+answers HTTP 204 for it at the issue comment endpoint. The adaptor then
+takes the current row from the PR's reviews. A comment that no review has
+gets HTTP 502 for retry.
 
 Every `evt.forge.review` states `blocking` for its exact head. Incomplete
 reads, including unconfirmed comment edits and disagreements between

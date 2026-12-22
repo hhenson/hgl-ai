@@ -1,0 +1,79 @@
+{
+  "v": 1,
+  "id": "20261218-181500-6e7f80",
+  "repo": "hgl-ai",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+  "tree": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261218T181500Z",
+  "ended_at": "20261218T181646Z",
+  "wall_ms": 106000,
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "integration",
+      "status": "fail",
+      "exit": 101
+    }
+  ],
+  "tests": {
+    "passed": 19,
+    "failed": 1,
+    "skipped": 0,
+    "failures": [
+      {
+        "step": "integration",
+        "name": "again_after_restart",
+        "message": "answered twice",
+        "start": 5120,
+        "end": 6004
+      }
+    ]
+  },
+  "errors_total": 0,
+  "warnings_total": 0,
+  "status": "fail",
+  "build": "20261127-083000-3fa9c1",
+  "builder": "lab1",
+  "full": false,
+  "kind": "custom",
+  "purpose": "custom",
+  "unit": "builder",
+  "times": 20,
+  "kept": true,
+  "notify": "seat-a",
+  "asked": {
+    "request": {
+      "env": {
+        "id": "01JFH000000000000000000081",
+        "kind": "req.tester.run",
+        "v": 1,
+        "time": "20261218T181400Z",
+        "sender": "bridge.host-a",
+        "seat": "seat-a",
+        "role": "implementor",
+        "about": {
+          "repo": "hgl-ai",
+          "issue": 2405
+        },
+        "until": "20261218T181900Z",
+        "reply": "_INBOX.bridge.host-a.81"
+      },
+      "body": {
+        "id": "20261218-181500-6e7f80",
+        "repo": "hgl-ai",
+        "kind": "custom",
+        "build": "20261127-083000-3fa9c1",
+        "steps": [
+          "integration"
+        ],
+        "times": 20
+      }
+    }
+  }
+}

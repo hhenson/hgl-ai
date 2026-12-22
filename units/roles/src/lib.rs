@@ -3,17 +3,20 @@ use hgl_ai_kit::clock::{Clock, UtcClock, utc_stamp};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+mod child;
 mod close;
 mod endpoint;
 mod git;
 mod job;
 mod launch;
+mod limits;
 mod note_checks;
 mod note_send;
 mod prompt;
 mod record;
 mod redact;
 mod review;
+mod run_lock;
 #[cfg(test)]
 mod scripted;
 mod soft_limit;
@@ -64,7 +67,10 @@ impl Trees {
     pub fn new(checkout: PathBuf, git: Git) -> Self {
         Self {
             checkout,
-            git: git::TreeGit { git },
+            git: git::TreeGit {
+                git,
+                stop: child::Stop::new(&Env::new()),
+            },
         }
     }
     fn rev(&self, cwd: &Path, rev: impl AsRef<OsStr>) -> Result<String> {

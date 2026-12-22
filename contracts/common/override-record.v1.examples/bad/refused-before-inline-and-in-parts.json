@@ -1,0 +1,33 @@
+{
+  "env": {
+    "id": "ovrec-2718-1",
+    "kind": "evt.usage.override",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "usage"
+  },
+  "body": {
+    "request": "ov-20261221-001",
+    "by": "operator",
+    "way": "rewrite",
+    "item": {
+      "id": "account-a",
+      "at": 3
+    },
+    "reason": "the reset time is a day out",
+    "outcome": "refused",
+    "refusal": "the record has moved",
+    "after": {
+      "n": 1
+    },
+    "revision": 4,
+    "before_parts": {
+      "sha256": "3d04f1c98d61f42cb978ede270fc4b4f1fe3ab669e6c67a59929bd8b8eb90de6",
+      "bytes": 76,
+      "parts": 2
+    },
+    "before": {
+      "n": 0
+    }
+  }
+}

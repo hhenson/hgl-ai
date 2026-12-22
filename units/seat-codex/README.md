@@ -13,7 +13,8 @@ seat-codex health --json
 
 In the host file, `[seat-codex]` accepts `program` (default `codex`),
 `logins` (default `.config/hgl-ai/seat-codex/logins` under the home directory), `host` (default
-host name), `max_line` (16 MiB) and `usage_timeout` (2m for the version probe).
+host name), `max_line` (16 MiB) and `usage_timeout` (2m for the version probe;
+the read of the current limits has 30 s of it at most).
 
 Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
 Only a successful challenge with a new valid file replaces the account's
@@ -31,7 +32,13 @@ profiles cannot nest. Every command would then fail while the turn still ends we
 `seat-codex run` is unconfined**, as `seat-claude run` is.
 
 Each binding keeps its own dated rollouts, session tag and captures.
-Usage takes the newest applicable rate limits across this login's rollouts.
+
+`usage` asks `codex app-server` for the login's current limits
+(`account/rateLimits/read`), which takes no model turn. So a new account has a reading,
+and so has one whose limit was reset (#3019). The CLI runs under the login's own
+directory and leaves its state files there. Where it gives no answer, `usage` takes the
+newest applicable rate limits across this login's rollouts, at their own time, and the
+log says why.
 
 ## Sources
 

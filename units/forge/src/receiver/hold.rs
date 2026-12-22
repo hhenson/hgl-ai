@@ -7,7 +7,8 @@
 //! not even a restart of the forge. It never ends a push itself, because Git
 //! moves main and the mark one after the other.
 use super::{
-    Config, Land, Place, Update, facts, hub, identity, record::Record, report, wait, within,
+    Config, Land, Place, Refusal, Update, facts, hub, identity, record::Record, report, wait,
+    within,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -87,8 +88,12 @@ pub(super) fn start(place: &Place, ask: &Request, end: Instant) -> Result<()> {
     }
     let said = said?;
     ensure!(!said.is_empty(), "refused: the check ended with no answer");
-    ensure!(said.trim() == HELD, "refused: {}", said.trim());
-    Ok(())
+    if said.trim() == HELD {
+        return Ok(());
+    }
+    serde_json::from_str::<Refusal>(&said)
+        .context("refused: the check gave no readable answer")?
+        .again()
 }
 
 /// Run by the `committed` or `aborted` hook. Returns once the locks are gone,
@@ -280,7 +285,7 @@ pub(super) fn serve(place: &Place, text: &str) -> Result<()> {
         Ok(()) => Ok(()),
         // The `prepared` hook reads one line. The locks are already gone.
         Err(err) => {
-            println!("{}", format!("{err:#}").replace('\n', " "));
+            println!("{}", serde_json::to_string(&Refusal::of(&err))?);
             bail!("not held")
         }
     }
@@ -296,7 +301,7 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let hub_wait = wait(&cfg.hub_wait)?;
     let runtime = hub::runtime()?;
     // Connect first: an absent hub then costs the forge no waiting.
-    let reader = match &land.rules {
+    let reader = match &land.evidence {
         Some(_) => Some(hub::within(&runtime, hub_wait, hub::Reader::open(cfg))?),
         None => None,
     };
@@ -304,8 +309,8 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let mut db = facts::Database::open(cfg, "BEGIN IMMEDIATE")?;
     let at = facts::bind(&mut db, cfg, &ask.dir, ask.repo, land.pr)?;
     let source = SourceLock::take(cfg, &at, &land.head)?;
-    at.source(&mut db, ask.repo, land.pr, land.issues())?
-        .require(land)?;
+    let (now, _) = at.source(&mut db, ask.repo, land.pr, land.issues())?;
+    now.require(land)?;
     let record = || Record::open(place, ask.repo);
     // Any wait for the record's lock comes before the hub is read.
     let mut own = record()?;
@@ -317,9 +322,9 @@ fn held(place: &Place, text: &str) -> Result<()> {
     );
     // The hub shares no transaction with Git, so it is read last. A write that
     // it stored before this read refuses the attempt; a later one follows it.
-    if let (Some(rules), Some(reader)) = (&land.rules, reader) {
-        rules.settings_unchanged(cfg)?;
-        hub::within(&runtime, hub_wait, reader.unchanged(&rules.hub))?;
+    if let (Some(evidence), Some(reader)) = (&land.evidence, reader) {
+        evidence.settings_unchanged(cfg)?;
+        hub::within(&runtime, hub_wait, reader.unchanged(&evidence.hub))?;
     }
     drop(runtime);
     let (_dir, path) = socket(place)?;

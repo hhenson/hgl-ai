@@ -3,7 +3,16 @@ use super::*;
 
 const BUILT: &str = "doc.tester.run.20261219-101502-3cb902";
 const NIGHTLY: &str = "doc.tester.run.20261218-170001-12e8ca";
+const PLAN: &str = "doc.tester.nightly.";
 const OVERRIDE: &str = "override.tester.v2";
+
+/// The document that the delivery of `event` writes: a night's plan, or the run.
+fn saved(event: &Value, run: &str) -> String {
+    match run {
+        NIGHTLY => format!("{PLAN}{}", event["env"]["id"].as_str().unwrap()),
+        _ => run.into(),
+    }
+}
 
 async fn nightly(p: &Player, built: &Value) -> Value {
     let builder = p.connect("builder");
@@ -88,15 +97,14 @@ async fn unskip_hands_built_and_nightly_runs_to_worker_through_publication_retry
         };
         let cut = cut::Cut::new(h.clone());
         let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
-        let unskip = skip(&mut p, &mut service, &event, key).await;
+        let saved = saved(&event, key);
+        let unskip = skip(&mut p, &mut service, &event, &saved).await;
         // Hold the worker's claim past fence closure. With a lost create
-        // reply the handler itself reads back the run before returning.
-        let claim = if key == NIGHTLY {
-            drop(cut.hold_create_reply(key));
-            p.hub.gate(&format!("put:{key}"))
-        } else {
-            p.hub.gate(&format!("get:{key}"))
-        };
+        // reply the handler itself reads back the plan before returning.
+        if key == NIGHTLY {
+            drop(cut.hold_create_reply(&saved));
+        }
+        let claim = p.hub.gate(&format!("get:{key}"));
         assert_eq!(
             ask(&mut p, &mut service, OVERRIDE, &unskip).await,
             Reply::done()
@@ -202,12 +210,13 @@ async fn nightly_confirms_the_saved_plan_before_queuing_any_run() {
     drop(cut.hold_create_reply(&plan));
     cut.fail_read_after(&plan, 1);
     let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
-    cut.read_failed.notified().await;
+    // The delivery ends at once, so that requests are taken meanwhile.
+    service.wait(|s| s.stuck.is_some()).await;
     assert!(h.doc_keys("doc.tester.run.").await.unwrap().is_empty());
     newer_artifact(&p, &built["body"]["id"]).await;
-    p.clock.advance(chrono::Duration::seconds(1));
+    p.clock.advance(chrono::Duration::minutes(1));
     let status = service
-        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place) || s.stuck.is_some())
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
         .await;
     assert_eq!(status.handled.last().unwrap().2, Handled::Done);
     w.drained().await;
@@ -248,18 +257,23 @@ async fn interrupted(key: &str, suite: &str) {
         } else {
             built
         };
-        let unskip = skip(&mut p, &mut service, &event, key).await;
-        let held = cut.hold_create_reply(key);
-        let mut writes = h.doc_watch(key).await.unwrap();
+        let saved = saved(&event, key);
+        let unskip = skip(&mut p, &mut service, &event, &saved).await;
+        let held = cut.hold_create_reply(&saved);
+        let mut writes = h.doc_watch(&saved).await.unwrap();
         let before = p.hub.replies().len();
         let place = p.give_raw(OVERRIDE, &unskip).unwrap();
-        let queued = writes.next().await.unwrap().unwrap();
-        assert_eq!(queued.value["status"], "queued");
+        let mut queued = writes.next().await.unwrap().unwrap().value;
+        if key == NIGHTLY {
+            assert_eq!(queued["state"], "choosing");
+            queued = queued["runs"][0].take();
+        }
+        assert_eq!(queued["status"], "queued");
         assert!(service.stop_unless(std::future::ready(())).await.is_none());
         assert!(held.is_closed());
         assert!(events(&p, "evt.tester.run").is_empty());
         if key == NIGHTLY {
-            newer_artifact(&p, &queued.value["build"]).await;
+            newer_artifact(&p, &queued["build"]).await;
         }
 
         // Let the abandoned attempt's lease and the kit's retry interval expire.
@@ -268,6 +282,7 @@ async fn interrupted(key: &str, suite: &str) {
             w.shutdown().await;
             w = worker(dir.path());
             w.start(h.clone()).await.unwrap();
+            w.finish_discovery().await;
             w.drained().await;
             assert_one_pass(&p, key, suite);
         }
@@ -286,12 +301,12 @@ async fn interrupted(key: &str, suite: &str) {
         assert_eq!(reply.state, State::Done, "{reply:?}");
         w.drained().await;
         let settled = h.doc_get(key).await.unwrap().unwrap().value;
-        assert_eq!(settled["asked"], queued.value["asked"]);
+        assert_eq!(settled["asked"], queued["asked"]);
         assert_eq!(settled["published"], true);
         assert_one_pass(&p, key, suite);
         assert_eq!(
             events(&p, "evt.tester.verdict")[0].body["build"],
-            queued.value["build"]
+            queued["build"]
         );
         assert_eq!(h.doc_keys("doc.tester.run.").await.unwrap(), [key]);
         service.stop().await.unwrap();

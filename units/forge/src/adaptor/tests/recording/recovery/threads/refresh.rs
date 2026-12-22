@@ -153,33 +153,112 @@ fn pr_issue_comment(action: &str, comment: &Value) -> Request {
     )
 }
 
+const INLINE: &str = "repos/Owner/alpha/issues/comments/9";
+
+fn comment_edits(bus: &MemoryHub) -> Vec<String> {
+    bus.stored()
+        .into_iter()
+        .filter(|s| s.subject == "evt.forge.comment")
+        .map(|s| {
+            let m = s.decode().unwrap();
+            assert_eq!(m.body["kind"], "comment-edited");
+            assert_eq!(m.body["comment"], 9);
+            assert_eq!(m.env.about.unwrap().pr, Some(40));
+            m.body["body"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// The bot's finding 9 at `priority`, edited at 17:00:`second`.
+fn badge(priority: &str, second: u32) -> Value {
+    let mut row = serde_json::from_str::<Value>(&finding()).unwrap()[0].clone();
+    row["body"] = json!(format!("![{priority} Badge](url)"));
+    row["updated_at"] = json!(format!("2026-12-18T17:00:{second:02}Z"));
+    row
+}
+
+// Forgejo 15 answers 204 with no body for a comment that is not a plain
+// one, and sends an inline comment's edit as a PR issue comment.
 #[tokio::test(start_paused = true)]
-async fn pr_issue_comment_edit_checks_the_refreshed_body_against_inline_rows() {
+async fn an_inline_comment_edit_is_read_from_the_reviews_of_its_pr() {
     let (bus, _) = MemoryHub::scripted();
-    let mut current = serde_json::from_str::<Value>(&finding()).unwrap()[0].clone();
-    current["updated_at"] = json!(DATE);
-    let mut stale = current.clone();
-    stale["body"] = json!("![P2 Badge](url)");
+    let (high, low) = (badge("P1", 1), badge("P2", 2));
+    let rows = |row: &Value| json!([row]).to_string();
     let ingress = scripted(
         &bus,
         Scripted::new(API)
             .ok(PR, &pr().to_string())
-            .ok(
-                "repos/Owner/alpha/issues/comments/9",
-                &json!({"id":9,"body":current["body"],"updated_at":DATE}).to_string(),
-            )
+            .reply(INLINE, 204, "", None, None)
             .page(LIST, ONE, 1, None)
-            .ok(COMMENTS, &json!([stale]).to_string())
-            .ok(COMMENTS, &json!([current]).to_string()),
+            // Each delivery resolves the comment, then counts the threads.
+            .ok(COMMENTS, &rows(&high))
+            .ok(COMMENTS, &rows(&high))
+            .ok(COMMENTS, &rows(&low)),
+    );
+    for signed_row in [&high, &low, &high] {
+        // The last delivery is late: the forge already has the later edit.
+        delivery(&ingress, pr_issue_comment("edited", signed_row))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        comment_edits(&bus),
+        ["![P1 Badge](url)", "![P2 Badge](url)"]
+    );
+    let blocking = counts(&bus)
+        .into_iter()
+        .map(|(_, body)| body["blocking"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(blocking, [json!(1), json!(0)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_inline_edit_between_its_two_reads_leaves_the_count_unknown() {
+    let (bus, _) = MemoryHub::scripted();
+    let (high, low) = (badge("P1", 1), badge("P2", 2));
+    let ingress = scripted(
+        &bus,
+        Scripted::new(API)
+            .ok(PR, &pr().to_string())
+            .reply(INLINE, 204, "", None, None)
+            .page(LIST, ONE, 1, None)
+            .ok(COMMENTS, &json!([high]).to_string())
+            .ok(COMMENTS, &json!([low]).to_string()),
     );
     for _ in 0..2 {
-        delivery(&ingress, pr_issue_comment("edited", &stale))
+        delivery(&ingress, pr_issue_comment("edited", &high))
             .await
             .unwrap();
     }
     let rows = counts(&bus);
     assert_eq!(rows[0].1.get("blocking"), Some(&Value::Null));
-    assert_eq!(rows[1].1["blocking"], 1);
+    assert_eq!(rows[1].1["blocking"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_comment_in_neither_list_is_refused_for_retry() {
+    let edited = badge("P1", 1);
+    for (pull, comments) in [(true, "[]"), (false, ONE)] {
+        let (bus, _) = MemoryHub::scripted();
+        let ingress = scripted(
+            &bus,
+            Scripted::new(API)
+                .ok(PR, &pr().to_string())
+                .reply(INLINE, 204, "", None, None)
+                .page(LIST, if pull { ZERO } else { ONE }, 1, None)
+                .ok(COMMENTS, comments),
+        );
+        let hook = signed(
+            "issue_comment",
+            json!({"action":"edited","issue":{"number":40},"is_pull":pull,"comment":edited}),
+        );
+        assert_eq!(
+            delivery(&ingress, hook).await,
+            Err(StatusCode::BAD_GATEWAY),
+            "{pull}"
+        );
+        assert!(bus.stored().is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -272,10 +351,9 @@ async fn idless_review_requires_consistent_visible_evidence() {
             &bus,
             Scripted::new(API)
                 .ok(PR, &pr().to_string())
-                .ok(&format!("{PR}/reviews?page=0"), &page_zero.to_string())
-                .page(LIST, &listing.to_string(), usize::from(!empty), None)
-                .ok(&format!("{PR}/reviews?page=0"), &json!([row]).to_string())
-                .page(LIST, &json!([row]).to_string(), 1, None),
+                .ok(LIST, &page_zero.to_string())
+                .ok(LIST, &listing.to_string())
+                .ok(LIST, &json!([row]).to_string()),
         );
         let signal = || {
             signed(

@@ -311,10 +311,10 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
         cleanup: cfg.cleanup(),
     };
     probe(src).await?;
-    let (success, bytes) = cli_output(src, &AGY_USAGE_ARGS, src.timeout).await?;
-    let result: serde_json::Value = serde_json::from_slice(&bytes)
+    let usage = cli_output(src, &AGY_USAGE_ARGS, src.timeout).await?;
+    let result: serde_json::Value = serde_json::from_slice(&usage.stdout)
         .map_err(|_| Skipped::new("agy returned an invalid usage result"))?;
-    match agy_signed_in(success, &result) {
+    match agy_signed_in(usage.ok, &result) {
         Some(true) => {}
         Some(false) => return Err(Skipped::new("not signed in")),
         None => return Err(Skipped::new("agy usage check failed")),
@@ -341,30 +341,42 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
     })
 }
 
-/// v2 checks for a usable login without triggering interactive OAuth.
+/// v2 checks for a usable login without triggering interactive OAuth. Only the CLI's
+/// own request to sign in says that the login is signed out: it fails alike where the
+/// network is down (#3031).
 pub async fn probe(src: &Sources<'_>) -> Result<(), Skipped> {
-    let (ok, models) =
-        cli_output(src, &["models"], src.timeout.min(Duration::from_secs(20))).await?;
-    if agy_has_models(ok, &models) {
+    let limit = src.timeout.min(Duration::from_secs(20));
+    let models = cli_output(src, &["models"], limit).await?;
+    if agy_has_models(models.ok, &models.stdout) {
         Ok(())
-    } else {
+    } else if !models.ok && asks_to_sign_in(&models.stderr) {
         Err(Skipped::new("not signed in"))
+    } else {
+        Err(Skipped::new("agy models check failed"))
     }
 }
 
+/// `agy models` signed out, or with a saved login that it cannot use (1.6.2, exit 1):
+/// `Error: Please sign in to view available models. Launch the CLI ...`.
+fn asks_to_sign_in(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr)
+        .to_ascii_lowercase()
+        .contains("please sign in")
+}
+
 /// Run the CLI (stdin closed, in the home directory) under the login and return its
-/// standard output. Never relay a CLI diagnostic, which may contain an OAuth URL or
+/// output. Never relay a CLI diagnostic, which may contain an OAuth URL or
 /// credential.
 async fn cli_output(
     src: &Sources<'_>,
     args: &[&str],
     timeout: Duration,
-) -> Result<(bool, Vec<u8>), Skipped> {
+) -> Result<super::child::Output, Skipped> {
     use super::child::{Failure, output};
     const LIMIT: usize = 128 * 1024;
     let mut cmd = unattended::command(src.agy, src.env, super::UNATTENDED)
         .map_err(|_| Skipped::new("cannot prepare CLI"))?;
-    cmd.args(args).stderr(std::process::Stdio::null());
+    cmd.args(args).stderr(std::process::Stdio::piped());
     if let Some(h) = src
         .env
         .iter()
