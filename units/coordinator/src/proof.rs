@@ -424,7 +424,7 @@ impl Proofs {
         let mut signers = BTreeSet::new();
         let mut answered = BTreeMap::new();
         let mut revoked = BTreeSet::new();
-        let mut unverified_findings = BTreeSet::new();
+        let mut unrequested = BTreeSet::new();
         let mut last_finding = None;
         let mut conflict = false;
         let mut proofs: Vec<_> = self.seen.values().collect();
@@ -434,11 +434,10 @@ impl Proofs {
                 continue;
             }
             // Keep the earliest EVT place even when revocation excludes
-            // that original and a later copy carries a new event ID.
-            if s.reviewer.is_none()
-                && !s.original.is_empty()
-                && !unverified_findings.insert(&s.original)
-            {
+            // that original and a later copy carries a new event ID. A
+            // checkout answer is keyed by its request below; a signoff or
+            // an unverified finding only by its original.
+            if s.request.is_none() && !s.original.is_empty() && !unrequested.insert(&s.original) {
                 continue;
             }
             let answer = s.request.map(|q| (&s.sender, &s.head, q));

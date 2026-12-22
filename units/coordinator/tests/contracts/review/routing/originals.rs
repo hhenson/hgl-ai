@@ -481,3 +481,46 @@ async fn a_same_id_answer_contradiction_keeps_an_accepted_signoff() {
         assert!(answering.findings().is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_new_id_copy_cannot_restore_a_revoked_signoff() {
+    for (case, signed) in [
+        ("copy", false),
+        ("copy-first", false),
+        ("independent", true),
+    ] {
+        let (p, unit, ctx, m) = setup_route(19, true, true).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut d = service();
+        let original = arch(8, HEAD);
+        d.landing = serde_json::from_value(json!({
+            "github":{"gate":{"demo":{"review_receipt":false,"tiers":{"3":{"review_receipt":true}},
+                "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"]}}},
+            "landing":{"overriders":[],"revoked":[{"identity":original.env.sender,"through_seq":8}]}
+        }))
+        .unwrap();
+        // Published again under a fresh ID and time, after the cutoff.
+        let mut copy = original.clone();
+        copy.env.id = "copy-of-revoked-signoff".into();
+        copy.env.time += chrono::TimeDelta::seconds(5);
+        copy.place.seq = 9;
+        if case == "independent" {
+            copy.body["evidence"] = json!("A separate review after the cutoff");
+        }
+        let order = if case == "copy-first" {
+            [&copy, &original]
+        } else {
+            [&original, &copy]
+        };
+        for e in order {
+            assert_eq!(d.handle(&ctx, e).await, Handled::Done, "{case}");
+        }
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(
+            all(&p, "note.signoff").len(),
+            usize::from(!signed),
+            "{case}"
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
