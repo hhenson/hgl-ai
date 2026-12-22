@@ -487,7 +487,9 @@ impl Host {
         host.backfill = Duration::from_secs(cfg.step_backfill_seconds.unwrap_or(120).into());
         host.growth_percent = growth_percent;
         if session.is_none() {
-            host.state.get_mut().unwrap().peaks = Peaks::load(logs);
+            let mut peaks = Peaks::load(logs);
+            peaks.share(ledger.join(PEAKS));
+            host.state.get_mut().unwrap().peaks = peaks;
         }
         Ok(pool)
     }
@@ -1033,8 +1035,14 @@ impl Host {
         assert!(!state.queue.is_empty(), "build never queued for admission");
     }
 
-    pub(super) fn record(&self, repo: &str, step: &crate::build::StepSummary) {
-        self.state.lock().unwrap().peaks.record(repo, step);
+    pub(super) fn record(&self, repo: &str, id: &str, step: &crate::build::StepSummary) {
+        let mut state = self.state.lock().unwrap();
+        if state.peaks.record(repo, id, step)
+            && let Some(l) = &self.ledger
+            && let Err(e) = l.gate().and_then(|_gate| state.peaks.publish())
+        {
+            tracing::warn!("sharing step peaks: {e}");
+        }
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
@@ -1214,6 +1222,7 @@ impl Client {
             self.host
                 .remove_waiters(&mut state, |k| k.0 == self.id && k.1 != index);
         }
+        state.peaks.refresh();
         let expected = state
             .peaks
             .expected(repo, &step.name, self.host.margin)
@@ -1745,6 +1754,8 @@ impl Drop for Permit {
 /// Prefix of a pool's ledger file in the lane's run registry (`<logs>.live`), beside the
 /// run files, whose names are build ids.
 const LEDGER_PREFIX: &str = ".pool.";
+/// The lane's step peaks, shared by its processes on this host (hgl-ai#3149).
+const PEAKS: &str = ".peaks";
 /// The registry's gate, shared with its job-directory updates.
 const LEDGER_GATE: &str = ".gate";
 
@@ -2137,7 +2148,7 @@ mod tests {
         drop((first, second));
         let mut passed = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
         passed.peak_bytes = Some(20 << 30);
-        host.record("demo", &passed);
+        host.record("demo", "20261222-100000-aaaaaa", &passed);
         let large = a.admit(1, "demo", &step, 2).unwrap().unwrap();
         assert_eq!(host.state.lock().unwrap().reserved, 22 << 30);
         assert!(b.take(11 << 30, false).is_none());
@@ -2372,6 +2383,32 @@ mod tests {
         }
         let refused = native(Some(101)).err().unwrap().to_string();
         assert!(refused.contains("from 0 to 100"), "{refused}");
+    }
+
+    /// hgl-ai#3154: a builder that started before the only run measuring a step
+    /// ended asked for the step's whole cap until its own first pass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_builder_uses_the_peak_its_peer_measured() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Builder {
+            concurrency: 1,
+            step_reserve_gib: Some(0),
+            ..Default::default()
+        };
+        let open = || Host::native(false, 1, &cfg, dir.path(), dir.path()).unwrap();
+        let (outgoing, incoming) = (open(), open());
+        let step = step("");
+        let client = incoming.build().client(|| {});
+        let asks = || match client.admit(0, "demo", &step, 1) {
+            Err(HostError::Failed(why)) => why,
+            _ => panic!("the pool holds 1 GiB"),
+        };
+        assert!(asks().starts_with(&format!("requests {} bytes", 40u64 << 30)));
+        let mut done = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+        done.peak_bytes = Some(20 << 30);
+        outgoing.record("demo", "20261222-084810-e20dc0", &done);
+        assert!(asks().starts_with(&format!("requests {} bytes", 22u64 << 30)));
     }
 
     /// A failed read after a good sample, on either side of the MemAvailable
@@ -3931,7 +3968,7 @@ mod tests {
         compile.memcap_gb = Some(12);
         let mut pass = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
         pass.peak_bytes = Some(23 << 29);
-        host.record("demo", &pass);
+        host.record("demo", "20261222-100000-aaaaaa", &pass);
         let _permit = c.admit(0, "demo", &compile, 1).unwrap().unwrap();
         assert_eq!(host.state.lock().unwrap().reserved, 12 << 30);
     }

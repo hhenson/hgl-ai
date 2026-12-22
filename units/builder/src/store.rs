@@ -15,7 +15,7 @@ pub fn receipt_body(s: &Summary) -> String {
 }
 pub const STATUS_FILE: &str = "status.json";
 pub const SUMMARY_FILE: &str = "summary.json";
-fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }

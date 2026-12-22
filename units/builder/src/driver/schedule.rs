@@ -423,6 +423,7 @@ impl<'a> Schedule<'a> {
         if let Some(policy) = &opts.admission {
             policy.host.record(
                 &super::peaks::namespace(&ctx.recipe.repo, ctx.recipe.unit.as_deref()),
+                &self.summary.id,
                 &done.summary,
             );
         }

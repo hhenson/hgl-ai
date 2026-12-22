@@ -67,6 +67,9 @@ On Linux the pool and `MemAvailable` each hold back
 growth still expected of all running steps together, and at least the
 largest growth of one step. 100 holds back all of it, 0 only the largest.
 The builder logs the value at its start.
+A step asks for the highest of its last ten passing peaks plus a margin. The
+builder processes of a lane share these peaks in `ledger/.peaks`, so a
+handover loses none.
 
 While the first ready step of a running build waits for memory, the build's
 `status.json` in its log directory has `admission`: the step, what holds it
