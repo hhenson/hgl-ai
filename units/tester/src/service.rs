@@ -907,7 +907,7 @@ impl Worker {
         if task(&r).is_none() && r["status"] == "pass" && r["taking"] == true {
             let logs = self.lane.cfg.root.join("logs");
             if std::fs::write(logs.join(id).join("published"), b"").is_ok() {
-                lane::prune_logs(&logs, 100);
+                lane::prune_logs(&self.lane.cfg.root, 100);
             }
         }
         Ok(())

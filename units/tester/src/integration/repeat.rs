@@ -253,7 +253,7 @@ async fn packed_gate_needs_no_tree_and_keeps_logs_until_task_close() {
     drop(tester);
     server.abort();
 
-    crate::lane::prune_logs(&dir.path().join("logs"), 0);
+    crate::lane::prune_logs(dir.path(), 0);
     let (w, tester) = start().await;
     let mut log = fixture(&p, "req.tester.log.v1", "step.json");
     log["body"]["id"] = id.into();

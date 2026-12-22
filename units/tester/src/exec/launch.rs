@@ -508,7 +508,7 @@ impl Launch {
                 }
             });
         }
-        let before = children_cpu();
+        let mut cpu = None;
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             // A private descriptor for cap only. The trusted redirect above
@@ -561,7 +561,7 @@ impl Launch {
                     let copier = scope.spawn(|| output.drain(reader, &finish));
                     let exited = wait_for_exit(&child);
                     *pid.lock().unwrap() = None;
-                    let status = child.wait();
+                    let status = reap(&child);
                     finish.store(true, std::sync::atomic::Ordering::Release);
                     copier.thread().unpark();
                     (exited.and(status), copier.join().is_err())
@@ -570,9 +570,10 @@ impl Launch {
                 status
             } else {
                 drop(reader);
-                child.wait()
+                reap(&child)
             };
-            let status = status?;
+            let (status, used) = status?;
+            cpu = Some(used);
             // Retire a reaped setup even if it exited before readiness with
             // only a diagnostic. A Cap record still requires the drain proof.
             if self
@@ -610,7 +611,7 @@ impl Launch {
             Ok(())
         })();
         r.wall = started.elapsed();
-        r.cpu = Some(children_cpu().saturating_sub(before));
+        r.cpu = cpu;
         if cancel.is_cancelled() {
             r.stopped = true;
         } else if let Err(e) = result {
@@ -932,19 +933,32 @@ fn gate(cmd: &Command) -> Command {
     g
 }
 
-/// A program exec'd while it is open for writing fails with ETXTBSY before it runs
-/// (hgl-ai#1083): nothing ran, so a retry is side-effect-free.
-/// User and system time of reaped children so far.
-fn children_cpu() -> Duration {
-    // SAFETY: `ru` is a valid rusage to write into.
+/// Reap `child` with the user and system time of it and what it reaped.
+/// RUSAGE_CHILDREN would also count the steps of other runs. The caller has
+/// closed its stdin and does not wait on it again.
+fn reap(child: &std::process::Child) -> io::Result<(std::process::ExitStatus, Duration)> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut status = 0;
+    // SAFETY: a zeroed rusage is a valid value.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) } != 0 {
-        return Duration::ZERO;
+    loop {
+        // SAFETY: this is our own unreaped child. Both outputs are valid to write.
+        let rc = unsafe { libc::wait4(child.id() as libc::pid_t, &mut status, 0, &mut ru) };
+        if rc >= 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
     let tv = |t: libc::timeval| {
         Duration::from_secs(t.tv_sec.max(0) as u64) + Duration::from_micros(t.tv_usec.max(0) as u64)
     };
-    tv(ru.ru_utime) + tv(ru.ru_stime)
+    Ok((
+        std::process::ExitStatus::from_raw(status),
+        tv(ru.ru_utime) + tv(ru.ru_stime),
+    ))
 }
 
 #[cfg(test)]
@@ -993,6 +1007,45 @@ mod tests {
         assert_eq!(result.exit, Some(0), "{result:?}");
         assert!(root.join("ran").exists());
         assert!(std::fs::read(log).unwrap().is_empty());
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_step_counts_no_cpu_time_of_a_step_beside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // The idle step holds a pipe open from before the busy one starts
+        // until after it has ended.
+        let started = Command::new("/usr/bin/mkfifo")
+            .args([root.join("begun"), root.join("end")])
+            .status();
+        assert!(started.unwrap().success());
+        let program = |name: &str, body: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            packed::command(root, &format!("./{name}"), &Default::default()).unwrap()
+        };
+        let idle = program("idle", "echo >begun; read -r line <end");
+        let busy = program("busy", "i=0; while [ $i -lt 800000 ]; do i=$((i+1)); done");
+        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+        let run = |name: &str, cmd: &Command| {
+            let mut launch = launcher.start(name, &[root]).unwrap();
+            launch.packed = true;
+            let log = root.join(format!("{name}.log"));
+            let r = launch.run_piped(cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
+            assert_eq!(r.exit, Some(0), "{r:?}");
+            r.cpu.unwrap()
+        };
+        let (idle, busy) = std::thread::scope(|s| {
+            let idle = s.spawn(|| run("idle", &idle));
+            std::fs::read(root.join("begun")).unwrap();
+            let busy = run("busy", &busy);
+            std::fs::write(root.join("end"), b"\n").unwrap();
+            (idle.join().unwrap(), busy)
+        });
+        assert!(idle < busy / 2, "idle {idle:?}, busy {busy:?}");
     }
 
     #[cfg(feature = "integration")]
