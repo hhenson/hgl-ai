@@ -922,6 +922,32 @@ async fn contradictory_answers_at_the_earlier_head_carry_nothing() {
     assert_eq!(on(&asks(&p)[1]).2.as_deref(), Some(NEXT));
 }
 
+/// One host runs the two reads in turn, in either order (hgl-ai#3440).
+#[tokio::test]
+async fn the_sign_off_and_the_review_in_either_order_give_one_ask() {
+    for signoff_last in [false, true] {
+        let (mut p, unit, ctx, m) = setup_route(14, true, true).await;
+        let _a = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        assert_eq!((asks(&p).len(), all(&p, "note.signoff").len()), (1, 1));
+        let review = receipt(&asks(&p)[0], 41, NEON, "clean");
+        let (first, second) = if signoff_last {
+            (review, arch(42, HEAD))
+        } else {
+            (arch(41, HEAD), receipt(&asks(&p)[0], 42, NEON, "clean"))
+        };
+        give(&ctx, &first).await;
+        assert!(asked(&p).is_empty(), "{signoff_last}");
+        // The second proof alone brings the ask, and a repeat brings no other.
+        for _ in 0..2 {
+            give(&ctx, &second).await;
+            assert_eq!(asked(&p).len(), 1, "{signoff_last}");
+        }
+        assert_eq!((asks(&p).len(), all(&p, "note.signoff").len()), (1, 1));
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
 #[tokio::test]
 async fn a_finding_nobody_asked_for_holds_the_ask_and_is_told() {
     for signoff_last in [false, true] {
