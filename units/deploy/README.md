@@ -110,7 +110,6 @@ of the host file:
 | `pressure` | 0.75 | Above this share the set is pruned after any event, not only at a tick. |
 | `retire`, `rest` | 0.375, 0.25 | Above `retire` a host report drops finished orders, down to `rest`. |
 | `attempts` | 8 | Newest attempts and newest passing ones kept per version and platform, displaced runs per build, and builds per unit with no known landing. |
-| `landings` | 2 | Last landings of each unit, and last ones before each release in use, that keep all their results. |
 | `asks`, `overrides` | 64, 64 | Rolls that can wait, and the places more that an override has. |
 | `requests` | 512 | Unsigned request IDs remembered. An older request is refused. |
 | `signed` | 1024 | Signed orders from elsewhere, for good. |
@@ -130,15 +129,14 @@ restart. The set and each host report hold the figures in force under
 has `set-limits` and `HOST-limits`.
 
 Each tick, and each start of the service, drops from `doc.deploy.set` what no
-version in use needs. In use are the wanted version and the last `landings`
-landed, each host's installed and prior versions, the target of a waiting roll
-or the flight, every version that a package in use packs, and the last
-`landings` landed before a release in use. The one before the last can still
-turn out to be the last, when `unskip` gives the first event of the other. All
-of those keep their builds, runs, reuse and retry links, and `attempts` more.
-The landing of a result can have been set aside, so `attempts` builds without
-one stay, too. A roll to any other version, or of a unit with no landing in the
-set, is refused.
+version in use needs. In use are the wanted version and the last two landed,
+each host's installed and prior versions, the target of a waiting roll or the
+flight, every version that a package in use packs, and the last two landed
+before a release in use. The second of two can still turn out to be the last,
+when `unskip` gives the first event of the other. All of those keep their
+builds, runs, reuse and retry links, and `attempts` more. The landing of a
+result can have been set aside, so `attempts` builds without one stay, too. A
+roll to any other version, or of a unit with no landing in the set, is refused.
 
 Dropped results leave a fence: a build or run that is unknown and no newer than
 one dropped at its place is ignored, with a warning in the log that names both.

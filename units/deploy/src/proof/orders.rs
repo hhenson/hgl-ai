@@ -130,8 +130,7 @@ struct Change {
 struct Case<'a> {
     events: &'a [E],
     changed: Vec<Change>,
-    // The attempts and the last landings that a prune keeps.
-    kept: (usize, usize),
+    attempts: usize,
     // A landing that a package's record shows, and the step before which it does.
     found: Option<(usize, usize)>,
 }
@@ -150,7 +149,7 @@ async fn run(proof: &Proof<'_>, case: &Case<'_>, prune: Prune, last_first: bool)
         fences: Some(Default::default()),
         ..Default::default()
     };
-    (p.limits.values.attempts, p.limits.values.landings) = case.kept;
+    p.limits.values.attempts = case.attempts;
     let mut order: Vec<(u64, E)> = Vec::new();
     for (n, event) in case.events.iter().enumerate() {
         let change = case.changed.iter().find(|change| change.event == n);
@@ -246,7 +245,7 @@ async fn any_change(events: &[E], changed: Vec<Change>, expected: &Says) {
     let case = Case {
         events,
         changed,
-        kept: (1, 2),
+        attempts: 1,
         found: None,
     };
     let mut p = run(&proof(&hub, &schemas), &case, Prune::Always, false).await;
@@ -270,7 +269,7 @@ async fn any_order(events: &[E], most: usize) {
     let straight = Case {
         events,
         changed: vec![],
-        kept: (8, 2),
+        attempts: 8,
         found: None,
     };
     let mut p = run(&proof, &straight, Prune::Never, false).await;
@@ -295,16 +294,9 @@ async fn any_order(events: &[E], most: usize) {
                 .into_iter()
                 .chain((0..after).map(Prune::After));
             for prune in prunes {
-                for (kept, last_first) in [
-                    ((1, 2), false),
-                    ((1, 2), true),
-                    ((2, 2), false),
-                    ((2, 2), true),
-                    ((1, 1), false),
-                    ((1, 1), true),
-                ] {
-                    if prune != Prune::Always && kept != (1, 2)
-                        || found.is_some() && kept.0 > 1
+                for (attempts, last_first) in [(1, false), (1, true), (2, false), (2, true)] {
+                    if prune != Prune::Always && attempts > 1
+                        || found.is_some() && attempts > 1
                         || last_first && late < 2
                     {
                         continue;
@@ -312,7 +304,7 @@ async fn any_order(events: &[E], most: usize) {
                     let case = Case {
                         events,
                         changed: changed.clone(),
-                        kept,
+                        attempts,
                         found,
                     };
                     let mut p = run(&proof, &case, prune, last_first).await;
@@ -320,7 +312,7 @@ async fn any_order(events: &[E], most: usize) {
                         let now = says(&mut p, events, expired);
                         let why = || {
                             format!(
-                                "{changed:?} {found:?} {prune:?} kept={kept:?} \
+                                "{changed:?} {found:?} {prune:?} attempts={attempts} \
                              last_first={last_first} expired={expired}: {now:?}, not {truth:?}"
                             )
                         };
@@ -425,6 +417,9 @@ async fn a_release_packs_what_landed_last_before_it() {
     any_order(&events, 2).await;
     any_order(&[A, B, C, R, D], 3).await;
     any_order(&[A, B, R, C, D], 3).await;
+    // One landing is dropped before the release, and one after it.
+    let last = [Land("e", "builder"), Land("h", "builder")];
+    any_order(&[&[A, B, C, R, D][..], &last].concat(), 1).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -470,28 +465,6 @@ async fn the_landing_before_the_last_one_can_still_take_its_place() {
     .await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_setting_says_how_many_landings_keep_their_results() {
-    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-    let hub = hub.connect("deploy");
-    let schemas = Schemas::open("../../contracts".into()).unwrap();
-    let mut p = Plan::default();
-    for (at, event) in [(10, A), (20, B), (30, C), (40, D)] {
-        p.ingest(&event.at(at), REPO);
-        let Land(version, _) = event else { continue };
-        p.ingest(&Build(at, version, true).at(at + 1), REPO);
-    }
-    for landings in [4, 3, 1] {
-        p.limits.values.landings = landings;
-        let proof = proof(&hub, &schemas);
-        proof.prune(&mut p, &Map::new()).await.unwrap();
-        assert_eq!(
-            (p.landed["builder"].len(), p.builds.len()),
-            (landings, landings)
-        );
-    }
-}
-
 // A copy of A hides the roll for a while.
 #[tokio::test(start_paused = true)]
 async fn a_roll_keeps_its_results_behind_a_later_landing() {
@@ -519,14 +492,14 @@ async fn a_release_that_was_found_does_not_hold_an_older_landing() {
     let proof = proof(&hub, &schemas);
     let events = [A, B, R, C, D];
     let mut p = Plan::default();
-    (p.limits.values.attempts, p.limits.values.landings) = (1, 1);
+    p.limits.values.attempts = 1;
     for (at, event) in [(10, A), (20, B), (40, C), (50, D)] {
         p.ingest(&event.at(at), REPO);
     }
     proof.prune(&mut p, &Map::new()).await.unwrap();
     let package = artifact(&mut p, "release", "f", Some(2));
     proof.find_origin(&mut p, &package).await;
-    assert_eq!(says(&mut p, &events, false).holds, []);
+    assert_eq!(says(&mut p, &events, false).holds, [("f", head("b"))]);
 }
 
 // Before `unskip`: it has no platforms yet, so it could not roll.
