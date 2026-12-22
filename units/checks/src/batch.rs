@@ -14,7 +14,9 @@
 //!
 //! Each member is read twice: as its pull request was reviewed, from where it left the
 //! base, and as it lands, merged onto the base that the change is judged against, where a
-//! file may have moved since. A member whose head holds an earlier member's whole head is
+//! file may have moved since. What the base holds already is no member's own: a member that
+//! left it at several commits, as one stacked on a pull request that has landed since, is
+//! read from all of them. A member whose head holds an earlier member's whole head is
 //! stacked on it, and both readings then start from that member. A commit that two members
 //! share is each one's own where neither holds the other.
 
@@ -107,10 +109,10 @@ fn is_ancestor(repo: &Replay, commit: &str, of: &str) -> Result<bool> {
     }
 }
 
-/// The tree of git's own merge of two commits, or `None` where they conflict. It goes by the
-/// attributes of the first, as the batch tool makes it: a merge attribute in the checkout
-/// says nothing about an earlier merge.
-fn merge(repo: &Replay, ours: &str, theirs: &str) -> Result<Option<String>> {
+/// The tree of git's own merge of two commits, and whether it is clean: where they conflict
+/// the tree holds the conflict markers. It goes by the attributes of the first, as the batch
+/// tool makes it: a merge attribute in the checkout says nothing about an earlier merge.
+fn merge_tree(repo: &Replay, ours: &str, theirs: &str) -> Result<(String, bool)> {
     let attributes = format!("--attr-source={ours}");
     let args = [
         &attributes,
@@ -121,15 +123,44 @@ fn merge(repo: &Replay, ours: &str, theirs: &str) -> Result<Option<String>> {
         theirs,
     ];
     let out = repo.output(&args)?;
-    match out.status.code() {
-        Some(0) => Ok(Some(str::from_utf8(&out.stdout)?.trim().to_owned())),
-        Some(1) => Ok(None),
+    let clean = match out.status.code() {
+        Some(0) => true,
+        Some(1) => false,
         _ => bail!(
             "git {}: {}",
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim_end()
         ),
-    }
+    };
+    // The tree's line comes first; the conflicted paths follow it.
+    let tree = str::from_utf8(&out.stdout)?.lines().next();
+    let tree = tree.context("no tree from git merge-tree")?;
+    Ok((tree.to_owned(), clean))
+}
+
+/// The tree of git's own merge of two commits, or `None` where they conflict.
+fn merge(repo: &Replay, ours: &str, theirs: &str) -> Result<Option<String>> {
+    let (tree, clean) = merge_tree(repo, ours, theirs)?;
+    Ok(clean.then_some(tree))
+}
+
+/// A commit of `tree` with two parents, on no branch.
+fn commit(repo: &Replay, tree: &str, ours: &str, theirs: &str) -> Result<String> {
+    let args = [
+        "-c",
+        "user.name=checks",
+        "-c",
+        "user.email=checks@localhost",
+        "commit-tree",
+        tree,
+        "-p",
+        ours,
+        "-p",
+        theirs,
+        "-m",
+        "checks: members before",
+    ];
+    Ok(repo.git(&args)?.trim().to_owned())
 }
 
 /// A commit that holds `onto` and each of `heads`: the last of them where it holds the
@@ -147,23 +178,29 @@ fn join(repo: &Replay, onto: &str, heads: &[&str]) -> Result<Option<String>> {
         let Some(tree) = merge(repo, &tip, head)? else {
             return Ok(None);
         };
-        let args = [
-            "-c",
-            "user.name=checks",
-            "-c",
-            "user.email=checks@localhost",
-            "commit-tree",
-            &tree,
-            "-p",
-            &tip,
-            "-p",
-            head,
-            "-m",
-            "checks: members before",
-        ];
-        tip = repo.git(&args)?.trim().to_owned();
+        tip = commit(repo, &tree, &tip, head)?;
     }
     Ok(Some(tip))
+}
+
+/// Where a member's own change starts: a commit that holds every commit at which `head` left
+/// the base, and the earlier members in `stack`. Several are merged as git merges the bases
+/// of a merge, conflict markers and all: `head` holds each of them, so what it has in the
+/// place of a conflict is its own.
+fn start(repo: &Replay, base: &str, head: &str, stack: &[&str]) -> Result<String> {
+    let left = repo.git(&["merge-base", "--all", base, head])?;
+    // Without those that another holds: it has resolved their conflicts already.
+    let mut args = vec!["merge-base", "--independent"];
+    args.extend(left.lines());
+    args.extend(stack);
+    let heads = repo.git(&args)?;
+    let mut heads = heads.lines();
+    let mut tip = heads.next().context("no merge base")?.to_owned();
+    for head in heads {
+        let (tree, _) = merge_tree(repo, &tip, head)?;
+        tip = commit(repo, &tree, &tip, head)?;
+    }
+    Ok(tip)
 }
 
 /// A member by its head, after the heads merged `before` it. Only an earlier head that
@@ -181,10 +218,6 @@ fn member(
             stack.push(earlier.as_str());
         }
     }
-    let left = repo.git(&["merge-base", base, head])?;
-    let Some(reviewed) = join(repo, left.trim(), &stack)? else {
-        return Ok(None);
-    };
     let Some(onto) = join(repo, base, &stack)? else {
         return Ok(None);
     };
@@ -194,7 +227,7 @@ fn member(
     Ok(Some(Member {
         pr,
         head: head.to_owned(),
-        own: diff::commits(repo, &reviewed, head)?,
+        own: diff::commits(repo, &start(repo, base, head, &stack)?, head)?,
         landed: diff::commits(repo, &onto, &tree)?,
     }))
 }
