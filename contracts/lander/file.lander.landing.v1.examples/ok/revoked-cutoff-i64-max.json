@@ -51,7 +51,7 @@
     "revoked": [
       {
         "identity": "bridge.host-a",
-        "through_seq": 48210.0
+        "through_seq": 9223372036854775807
       }
     ]
   }

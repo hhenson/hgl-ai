@@ -259,8 +259,8 @@
               "through_seq": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "A stream sequence of the EVT stream, inclusive; places start at 1 and fit a u64 (1 to 2^64-1). A whole number: a settings file read from TOML may carry it as an integral float such as 48210.0, which counts, and a fractional or out-of-range number is refused, never rounded or saturated. The lander leaves out this identity's messages at or before it and counts later ones. Absent leaves out all of them; null is not absent. The owner sets it to the sequence at which the new credential was issued, so the entry can stay for good.",
-                "maximum": 18446744073709551615
+                "description": "A stream sequence of the EVT stream, inclusive: an integer from 1 to 9223372036854775807 (i64::MAX, the range of the lander's typed reader); places start at 1. Write it as an integer: a fractional or out-of-range number is refused, never rounded or saturated. A TOML float such as 48210.0 is not an integer to the reader, and this schema cannot tell it from 48210 once read as JSON, so the settings loader must refuse it (hgl-ai#2956). The lander leaves out this identity's messages at or before it and counts later ones. Absent leaves out all of them; null is not absent. The owner sets it to the sequence at which the new credential was issued, so the entry can stay for good.",
+                "maximum": 9223372036854775807
               }
             },
             "required": [
