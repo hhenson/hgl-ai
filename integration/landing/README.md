@@ -16,12 +16,6 @@ its webhook and a protected `main`, the hub with the rights of `contracts/`.
 builder, the tester and the rules. The second host is a bare repository.
 Nothing between the lander and the receiver is played.
 
-**Stand-in:** the adaptor does not publish `pull-request-read` yet, so the test
-does, as `forge` (hgl-ai#3378). Remove it with that fix.
-
-**Known failure:** until hgl-ai#3377 is fixed, a run can hang on `PR comparison
-lacks the task binding`. That is the lander's fault, not the test's.
-
 The test covers, in order:
 
 1. The lander's fence passes the receiver.
