@@ -3,8 +3,8 @@
 # pins the stage inode and uses its real two journals and reservation.
 set -eu
 src=$(dirname "$0")
-# A sync without -d waits for every filesystem under uutils (hgl-ai#3207).
-if grep -n '/usr/bin/sync [^-]' "$src/common.sh" "$src/hgl-ai-deploy"; then exit 1; fi
+# Every sync goes through fsync() in common.sh, one operand at a time (hgl-ai#3207).
+if grep -Hn 'bin/[a-z]*sync' "$src/common.sh" "$src/hgl-ai-deploy" | grep -v '/common.sh:[0-9]*:.*fsync_tool=/usr/bin/'; then exit 1; fi
 [ "$(id -u)" = 0 ] && [ "$(stat -c %u .)" = 0 ]
 [ ! -e ./private ] || exit 2
 chmod 0711 .

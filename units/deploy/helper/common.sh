@@ -86,19 +86,24 @@ match_set() {
     [ "$actual" = "$expected" ] || die 'digest mismatch or incomplete deployment'
 }
 
-# Always pass -d: GNU and uutils sync then call fdatasync on each file or
-# directory. Without a flag uutils calls sync() for every filesystem and waits
-# for unrelated writes. Sync the directory last to commit its files' metadata.
+# A full fsync of each file or directory, so modes and renames last too. uutils
+# sync has no such form: with no flag it syncs every filesystem and waits for
+# unrelated writes, and -d is fdatasync. Its Ubuntu package requires gnusync.
+# Elsewhere sync is GNU's, or a slower sync of everything.
+fsync_tool=/usr/bin/gnusync
+[ -x "$fsync_tool" ] || fsync_tool=/usr/bin/sync
+fsync() { "$fsync_tool" -- "$@"; }
+
 sync_set() {
-    for dest in $files; do /usr/bin/sync -d "$1/${dest##*/}"; done
-    /usr/bin/sync -d "$1/digests" "$1"
+    for dest in $files; do fsync "$1/${dest##*/}"; done
+    fsync "$1/digests" "$1"
 }
 
 publish_phase() {
     printf '%s\n' "$2" > "$1/phase.tmp"
-    /usr/bin/sync -d "$1/phase.tmp"
+    fsync "$1/phase.tmp"
     /usr/bin/mv -Tf "$1/phase.tmp" "$1/phase"
-    /usr/bin/sync -d "$1"
+    fsync "$1"
 }
 
 current() {
@@ -120,9 +125,9 @@ EOF
 # recorded slot. The manager is fixed by install, never part of an artifact.
 select_slot() {
     printf '%s\n' "$1" > "$state/slot.tmp"
-    /usr/bin/sync -d "$state/slot.tmp"
+    fsync "$state/slot.tmp"
     /usr/bin/mv -Tf "$state/slot.tmp" "$state/slot"
-    /usr/bin/sync -d "$state"
+    fsync "$state"
 }
 pair() {
     [ -n "$manager" ] || die 'not a service'
