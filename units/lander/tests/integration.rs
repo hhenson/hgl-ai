@@ -18,6 +18,7 @@ struct Rig {
     remote: Remotes,
     staged: Staged,
     mark: String,
+    visit: String,
 }
 
 async fn commit(ws: &GitWorkspace, parents: &[&str], name: &str) -> Result<String> {
@@ -54,9 +55,17 @@ impl Rig {
         let mirror = GitWorkspace::new().await?;
         let endpoint =
             |ws: &GitWorkspace| GitEndpoint::unauthenticated(ws.path().to_str().unwrap());
-        let remote = Remotes::simulated(primary.clone(), endpoint(&mirror)).await?;
+        let visit = commit(&primary, &[], "visit-1").await?;
+        let remote =
+            Remotes::simulated(primary.clone(), endpoint(&mirror), 34, visit.clone()).await?;
         let main = commit(&primary, &[], "base").await?;
         let head = commit(&primary, &[&main], "change").await?;
+        primary
+            .run_checked(&["update-ref", Remotes::TEST_SOURCE, &head], None, None)
+            .await?;
+        primary
+            .run_checked(&["update-ref", Remotes::TEST_VISIT, &visit], None, None)
+            .await?;
         primary
             .run_checked(&["update-ref", MAIN, &main], None, None)
             .await?;
@@ -71,10 +80,17 @@ impl Rig {
             remote,
             staged,
             mark,
+            visit,
         })
     }
     async fn restart(&self) -> Result<Remotes> {
-        Remotes::simulated(self.primary.clone(), self.remote.mirror.clone()).await
+        Remotes::simulated(
+            self.primary.clone(),
+            self.remote.mirror.clone(),
+            34,
+            self.visit.clone(),
+        )
+        .await
     }
 }
 

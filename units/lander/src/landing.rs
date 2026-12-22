@@ -14,7 +14,17 @@ pub struct Remotes {
     pub forge: GitEndpoint,
     pub mirror: GitEndpoint,
     #[cfg(feature = "integration")]
-    receiver: Option<std::sync::Arc<GitWorkspace>>,
+    receiver: Option<Simulation>,
+}
+
+/// One PR in a disposable repository. The fixture supplies the source
+/// binding and the visit that earned the evidence. Neither is inferred
+/// from the current pull ref or added to the shared contracts (#2962).
+#[cfg(feature = "integration")]
+struct Simulation {
+    primary: std::sync::Arc<GitWorkspace>,
+    pr: u64,
+    visit: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,15 +64,24 @@ impl Remotes {
         })
     }
 
-    /// Played forge. Only a disposable workspace can act as the receiver.
+    #[cfg(feature = "integration")]
+    pub const TEST_SOURCE: &str = "refs/heads/author";
+    #[cfg(feature = "integration")]
+    pub const TEST_VISIT: &str = "refs/test/visit";
+
+    /// Played forge. Keep the original visit across restart, even if
+    /// the source has since returned to its previous SHA.
     #[cfg(feature = "integration")]
     pub async fn simulated(
         primary: std::sync::Arc<GitWorkspace>,
         mirror: GitEndpoint,
+        pr: u64,
+        visit: String,
     ) -> Result<Self> {
+        ensure!(pr > 0 && full_head(&visit), "invalid simulated binding");
         let forge = GitEndpoint::unauthenticated(primary.path().to_str().context("primary path")?);
         let mut remotes = Self::new(forge, mirror).await?;
-        remotes.receiver = Some(primary);
+        remotes.receiver = Some(Simulation { primary, pr, visit });
         Ok(remotes)
     }
 
@@ -167,14 +186,16 @@ impl Remotes {
 
     // #2962. Never create a recovery obligation for an endpoint that
     // cannot compare the PR head as part of accepting main and the mark.
-    pub(crate) fn receiver(&self) -> Result<&GitWorkspace> {
+    pub(crate) fn receiver(&self, pr: u64) -> Result<(&GitWorkspace, &str)> {
+        ensure!(pr > 0, "invalid PR");
         #[cfg(feature = "integration")]
-        if let Some(primary) = &self.receiver {
+        if let Some(sim) = &self.receiver {
             ensure!(
-                self.forge.url == primary.path().to_str().context("primary path")?,
+                self.forge.url == sim.primary.path().to_str().context("primary path")?
+                    && pr == sim.pr,
                 "wrong receiver"
             );
-            return Ok(primary);
+            return Ok((&sim.primary, &sim.visit));
         }
         anyhow::bail!("forge lacks atomic PR head verification")
     }
@@ -195,7 +216,7 @@ impl Remotes {
         }
         #[cfg(feature = "integration")]
         {
-            let primary = self.receiver()?;
+            let (primary, visit) = self.receiver(staged.pr)?;
             ensure!(
                 full_head(expected_mark)
                     && full_head(&staged.merge)
@@ -211,8 +232,8 @@ impl Remotes {
                 self.ws.remote_ref(&self.forge, &pull).await?.as_ref() == Some(&staged.head),
                 "head moved"
             );
-            // Transfer objects without changing any refs. The receiver locks
-            // all three refs together, including the read-only PR comparison.
+            // Transfer objects without changing any refs. The receiver
+            // verifies the source, visit and pull ref without writing them.
             let source = self.ws.path().to_str().context("workspace path")?;
             primary
                 .run_checked(
@@ -231,8 +252,13 @@ impl Remotes {
                 )
                 .await?;
             let transaction = format!(
-                "verify {pull} {}\nupdate {MAIN} {} {}\nupdate {MARK} {next} {expected_mark}\n",
-                staged.head, staged.merge, staged.main
+                "verify {pull} {head}\nverify {branch} {head}\nverify {guard} {visit}\n\
+                 update {MAIN} {merge} {base}\nupdate {MARK} {next} {expected_mark}\n",
+                head = staged.head,
+                branch = Self::TEST_SOURCE,
+                guard = Self::TEST_VISIT,
+                merge = staged.merge,
+                base = staged.main
             );
             fence().await?;
             primary

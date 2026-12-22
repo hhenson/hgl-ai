@@ -101,8 +101,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
-After a push, the test replaces the lease holder and Git workspace twice,
-changes the policy and checks for one landed event with the saved judgement.
+After a push, the test moves the source branch, replaces the lease holder
+and Git workspace twice, changes the policy and checks for one landed
+event with the saved judgement.
 A second case publishes a late risk change after the fenced save and checks
 that neither Git ref moves. The fixture checkpoints ten events with their
 original places under a private lander lease before deleting them from EVT.
@@ -113,14 +114,19 @@ both refs before the next holder reconciles the missed push.
 
 ## Limits before live use
 
-- Live acceptance is closed pending #2962. Dispatch refuses an unsupported
+- Both rules-based and override landings stay closed in production pending
+  protected Forgejo proof under #2962. Dispatch refuses an unsupported
   endpoint before saving an attempt. A normal Git push can omit an unchanged
   PR ref. The forge must verify the author's current head in the same
   transaction that moves main and the mark, or serialize all three.
-  Only the integration receiver runs this transaction in a disposable
-  bare repository with `git update-ref --stdin`. Moving or deleting the PR
-  head after the last read leaves both updates unapplied in that test.
-  Hub reads and the Git transaction remain separate.
+  The bare Git fixture supplies one PR's source binding and the visit
+  that earned its evidence. The receiver checks source, pull ref and
+  visit together with both updates using `git update-ref --stdin`. A stale
+  pull ref cannot conceal a source move or deletion. Returning to the
+  original SHA still changes the visit. The fixture supplies these changes
+  explicitly. Live tracking, cross-repository enforcement and any shared
+  binding or visit contract with #2392 remain open. Hub reads and the Git
+  transaction remain separate.
 - Accepted IDs accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot

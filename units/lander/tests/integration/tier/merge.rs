@@ -54,6 +54,8 @@ async fn sibling(r: &Rig, rename: bool) -> Result<Staged> {
         .await?;
     ws.run_checked(&["update-ref", "refs/pull/34/head", &head], None, None)
         .await?;
+    ws.run_checked(&["update-ref", Remotes::TEST_SOURCE, &head], None, None)
+        .await?;
     let stage = r.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
     let diff = async |from: &str, to: &str| {
         r.remote

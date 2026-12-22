@@ -164,6 +164,20 @@ async fn published_work_and_decision_survive_interruption_after_push() -> Result
     assert_eq!(r.primary.resolve_commit(MAIN).await?, saved.staged.merge);
     assert_ne!(r.primary.resolve_commit(MARK).await?, saved.mark);
     assert!(run.h.fetch(&saved.landed_id()).await?.is_none());
+    // Acceptance won. Moving the source and its visit after the lost
+    // reply must not undo the saved decision during either takeover.
+    let later = commit(&r.primary, &[&saved.staged.head], "later").await?;
+    let visit = commit(&r.primary, &[&r.visit], "visit-2").await?;
+    let movement = format!(
+        "update {} {later} {}\nupdate {} {visit} {}\n",
+        Remotes::TEST_SOURCE,
+        saved.staged.head,
+        Remotes::TEST_VISIT,
+        r.visit
+    );
+    r.primary
+        .run_checked(&["update-ref", "--stdin"], None, Some(movement.as_bytes()))
+        .await?;
     let rules = run.live.connect("rules", run.clock.clone()).await?;
     let rev = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
     // A freeze holds future landings. It cannot undo an atomic move or
@@ -187,6 +201,14 @@ async fn published_work_and_decision_survive_interruption_after_push() -> Result
     run.takeover("fourth").await?;
     assert!(run.journal.recover(&run.rig.remote).await?.is_none());
     assert!(run.journal.queue().asks().is_empty());
+    assert_eq!(
+        run.rig.primary.resolve_commit(Remotes::TEST_SOURCE).await?,
+        later
+    );
+    assert_eq!(
+        run.rig.primary.resolve_commit(Remotes::TEST_VISIT).await?,
+        visit
+    );
     assert_eq!(tail(&run.live).await?, event.place.seq);
     Ok(())
 }

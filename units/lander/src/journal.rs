@@ -286,7 +286,7 @@ impl Journal {
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
-        remote.receiver()?;
+        remote.receiver(record.staged.pr)?;
         self.save(queue, Some(record.clone())).await?;
         self.refresh().await?;
         let current = gate

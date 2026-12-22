@@ -25,35 +25,122 @@ async fn missed(journal: &mut Journal, r: &Rig) -> Result<()> {
 
 #[tokio::test]
 async fn head_moves_after_the_last_read_before_receiver_acceptance() -> Result<()> {
-    change_head_at_acceptance(false).await
+    change_head_at_acceptance(Change::MovePull).await
 }
 
 #[tokio::test]
 async fn head_deleted_after_the_last_read_before_receiver_acceptance() -> Result<()> {
-    change_head_at_acceptance(true).await
+    change_head_at_acceptance(Change::DeletePull).await
 }
 
-async fn change_head_at_acceptance(delete: bool) -> Result<()> {
+#[tokio::test]
+async fn a_stale_pull_ref_cannot_hide_source_movement_or_deletion() -> Result<()> {
+    change_head_at_acceptance(Change::MoveSource).await?;
+    change_head_at_acceptance(Change::DeleteSource).await
+}
+
+#[tokio::test]
+async fn a_return_to_the_same_source_sha_cannot_restore_the_original_visit() -> Result<()> {
+    change_head_at_acceptance(Change::Return).await
+}
+
+#[tokio::test]
+async fn the_receiver_requires_the_visit_guard() -> Result<()> {
+    change_head_at_acceptance(Change::DeleteVisit).await
+}
+
+#[tokio::test]
+async fn another_pr_with_the_same_source_cannot_use_the_binding() -> Result<()> {
+    let r = Rig::new().await?;
+    r.primary
+        .run_checked(
+            &["update-ref", "refs/pull/35/head", &r.staged.head],
+            None,
+            None,
+        )
+        .await?;
+    let other = r
+        .remote
+        .stage(35, &r.staged.main, &r.staged.head, Time::UNIX_EPOCH)
+        .await?;
+    let err = r.remote.push_ref_fenced(&other, &r.mark).await.unwrap_err();
+    assert!(err.to_string().contains("wrong receiver"), "{err}");
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    MovePull,
+    DeletePull,
+    MoveSource,
+    DeleteSource,
+    Return,
+    DeleteVisit,
+}
+
+async fn change_head_at_acceptance(change: Change) -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let r = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &r).await?;
-    let next = if delete {
-        None
-    } else {
-        Some(commit(&r.primary, &[&r.staged.head], "next").await?)
-    };
+    let other = commit(&r.primary, &[&r.staged.head], "next").await?;
     let pull = "refs/pull/34/head";
+    let source = Remotes::TEST_SOURCE;
+    let guard = Remotes::TEST_VISIT;
+    let head = &r.staged.head;
+    let visit = &r.visit;
+    let third;
+    // Isolate each comparison. In the return case the fixture changes
+    // the source and its visit together twice, with no new EVT delivery.
+    let (writes, expected) = match change {
+        Change::MovePull => (
+            vec![format!("update {pull} {other} {head}")],
+            [Some(&other), Some(head), Some(visit)],
+        ),
+        Change::DeletePull => (
+            vec![format!("delete {pull} {head}")],
+            [None, Some(head), Some(visit)],
+        ),
+        Change::MoveSource => (
+            vec![format!("update {source} {other} {head}")],
+            [Some(head), Some(&other), Some(visit)],
+        ),
+        Change::DeleteSource => (
+            vec![format!("delete {source} {head}")],
+            [Some(head), None, Some(visit)],
+        ),
+        Change::DeleteVisit => (
+            vec![format!("delete {guard} {visit}")],
+            [Some(head), Some(head), None],
+        ),
+        Change::Return => {
+            let second = commit(&r.primary, &[visit], "visit-2").await?;
+            third = commit(&r.primary, &[&second], "visit-3").await?;
+            (
+                vec![
+                    format!("update {source} {other} {head}\nupdate {guard} {second} {visit}"),
+                    format!("update {source} {head} {other}\nupdate {guard} {third} {second}"),
+                ],
+                [Some(head), Some(head), Some(&third)],
+            )
+        }
+    };
     let calls = std::cell::Cell::new(0);
     let position = async || {
         calls.set(calls.get() + 1);
         // At the final fence the merge objects have already arrived. Only
         // the receiver can observe a concurrent move from this point.
         if r.primary.commit_exists(&r.staged.merge).await? {
-            let args = match next.as_deref() {
-                Some(other) => ["update-ref", pull, other, &r.staged.head],
-                None => ["update-ref", "-d", pull, &r.staged.head],
-            };
-            r.primary.run_checked(&args, None, None).await?;
+            for write in &writes {
+                r.primary
+                    .run_checked(
+                        &["update-ref", "--stdin"],
+                        None,
+                        Some(format!("{write}\n").as_bytes()),
+                    )
+                    .await?;
+            }
         }
         Ok(9)
     };
@@ -69,7 +156,17 @@ async fn change_head_at_acceptance(delete: bool) -> Result<()> {
         .unwrap_err();
     assert!(err.to_string().contains("update-ref failed"), "{err}");
     assert_eq!(calls.get(), 3);
-    assert_eq!(r.remote.ws.remote_ref(&r.remote.forge, pull).await?, next);
+    for (name, value) in [pull, source, guard].into_iter().zip(expected) {
+        assert_eq!(
+            r.remote
+                .ws
+                .remote_ref(&r.remote.forge, name)
+                .await?
+                .as_ref(),
+            value,
+            "{name}"
+        );
+    }
     let event = journal.record().unwrap().landed_id();
     missed(&mut journal, &r).await?;
     assert!(hub.connect("lander").fetch(&event).await?.is_none());
