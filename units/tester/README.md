@@ -8,9 +8,11 @@ whose packed `tests.toml` has no such suite gets no run. A recipe that
 cannot be read in time, or that names another repository or unit, does not
 cancel the night: the run ends with that reason. A host that cannot read
 the builder's contract plans nothing, and the tick is tried again.
-Before queuing any run, the tester saves the tick's selections and run
-IDs in a private hub document. Redelivery uses that plan even if newer
-artifacts have arrived.
+The tick saves its builds and run IDs in a private hub document, and is
+then done. The worker reads the recipes beside the service, saves which
+runs remain, and queues them. So a builder that is slow or away delays the
+night alone. Redelivery and a restart go on from that document even if
+newer artifacts have arrived.
 Named runs can repeat a test. Only release runs produce verdicts.
 
 Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
@@ -43,10 +45,14 @@ a worker or topic by its parts (`notify_parts`), never by a rendered name.
 Gate, release, artifact and night runs have no asker. A build event is
 read by the version it carries and must restate its build's request: the
 seat, the ask, the task, the named tests, how often they run and the build
-under test (`for`). One that does not, that names a test twice or none, or
-whose build record is missing or invalid, is refused: it starts no run and
-holds up no later event. The start event names the asker. A completed run sends `note.test` once, as
-`test-RUN` with the original ask in `about.ask`, also after reuse,
+under test (`for`). The request must also be for the unit that was
+built. One that does not, that names a test twice or none, whose build
+record is missing or invalid, or that leaves no space for a result in a
+hub message, is refused: it starts no run and holds up no later event.
+While the build record cannot be reached, the kit gives the event again
+and takes requests. The start event names the asker. A completed run
+sends `note.test` once, as `test-RUN` with the original ask in
+`about.ask`, also after reuse,
 `again`, `fresh` or a restart. A run that did not run sends no note.
 
 The `fresh` override commits when the leader records both the replacement
