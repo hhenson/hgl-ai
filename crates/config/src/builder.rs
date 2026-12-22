@@ -39,8 +39,8 @@ pub struct Builder {
     /// After this wait, newer requests stop passing a blocked step (default 120 s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_backfill_seconds: Option<u32>,
-    /// Share of a running step's remaining growth held back from MemAvailable on
-    /// Linux, 0 to 100 (default 50). 100 holds all of it.
+    /// Share of the running steps' summed growth held back on Linux, 0 to 100
+    /// (default 25), and at least the largest growth of one step. 100 holds all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_growth_percent: Option<u32>,
     /// Accepted for older deployments. Recipes now declare safety per step.

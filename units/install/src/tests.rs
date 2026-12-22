@@ -753,15 +753,14 @@ async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart(
         .get_consumer::<pull::Config>("req_bridge~two")
         .await
         .map_err(anyhow::Error::from_boxed)?;
+    // The hub acks a publish before the consumer counts it, so a `fetch`, which
+    // never waits, can find nothing. Leave a pull waiting, then publish.
     let pull = || async {
+        let mut batch = consumer.batch().max_messages(1).messages().await?;
         js.publish("_req.bridge.two.ask.health", "health".into())
             .await?
             .await?;
-        consumer
-            .fetch()
-            .max_messages(1)
-            .messages()
-            .await?
+        batch
             .try_next()
             .await
             .map_err(anyhow::Error::from_boxed)?
