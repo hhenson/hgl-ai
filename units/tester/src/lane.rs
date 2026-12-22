@@ -85,6 +85,13 @@ pub fn task(r: &Value) -> Option<Value> {
     let issue = r["about"]["issue"].as_u64().filter(|_| !shared)?;
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
+/// The task that a tester from before hgl-ai#2886 took a run to be for. Such a
+/// run can still have its place, its output or its end recorded under it.
+pub fn former_task(r: &Value) -> Option<Value> {
+    let about = &r["about"];
+    let issue = about["issue"].as_u64().or_else(|| about["pr"].as_u64())?;
+    Some(json!({"repo":r["repo"],"issue":issue}))
+}
 
 pub fn compatible(b: &Value) -> bool {
     b["platform"] == std::env::consts::OS && b["arch"] == std::env::consts::ARCH
@@ -567,7 +574,15 @@ impl Lane {
         Ok(())
     }
 
-    pub fn remove(&self, t: &Value, ids: &[String], legacy: &[String]) -> Result<()> {
+    /// Remove the output of the runs `ids` of a task. Its directory goes whole,
+    /// but for the output of the runs `keep`, which are for no task.
+    pub fn remove(
+        &self,
+        t: &Value,
+        ids: &[String],
+        legacy: &[String],
+        keep: &[String],
+    ) -> Result<()> {
         // Derive deletion targets from the task and the run records,
         // never the index. Both layouts can predate index publication.
         for id in ids.iter().chain(legacy) {
@@ -576,7 +591,21 @@ impl Lane {
         if !legacy.is_empty() {
             self.remove_legacy(t, legacy)?;
         }
-        cleanup::task(&self.task_root(t)?)?;
+        let root = self.task_root(t)?;
+        let mut kept = false;
+        if !keep.is_empty() && root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(&root)? {
+                let entry = entry?;
+                if keep.iter().any(|id| entry.file_name() == id.as_str()) {
+                    kept = true;
+                } else {
+                    cleanup::task(&entry.path())?;
+                }
+            }
+        }
+        if !kept {
+            cleanup::task(&root)?;
+        }
         let index = self.cfg.root.join("index");
         if !index.try_exists()? {
             return Ok(());
@@ -808,7 +837,7 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
     for _ in 0..2 {
-        lane.remove(&task, &ids, &[]).unwrap();
+        lane.remove(&task, &ids, &[], &[]).unwrap();
         assert!(!dir.exists() && !second.exists());
         assert!(other.exists());
         assert!(index.join(other.file_name().unwrap()).is_file());
