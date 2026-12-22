@@ -90,12 +90,13 @@ fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
     Ok((LatestDump { unix_secs, files }, inventory))
 }
 
-fn verify_database(root: &Path, files: &Sums) -> Result<()> {
+fn verify_database(system: &impl System, root: &Path, files: &Sums) -> Result<()> {
     if !files.contains_key(Path::new("forge.db")) {
         return Ok(());
     }
     // v2 restore_from_dump checks SQLite integrity before restoring. Keep
     // the frozen input read-only and never use paths from the copied ini.
+    // The check takes minutes on a large database. As in v2, it has no limit.
     let cmd = Cmd::new("sqlite3")
         .cwd(root)
         .args([
@@ -109,8 +110,9 @@ fn verify_database(root: &Path, files: &Sums) -> Result<()> {
             "PRAGMA trusted_schema=OFF; PRAGMA integrity_check;
               SELECT lower_name, owner_name, is_archived FROM repository LIMIT 0;",
         )
-        .bounded_output(4096);
-    let result = RealSystem.run(&cmd).context("cannot check SQLite dump")?;
+        .bounded_output(4096)
+        .time_limit(None);
+    let result = system.run(&cmd).context("cannot check SQLite dump")?;
     ensure!(
         result.ok() && result.stdout.trim() == "ok",
         "invalid Forgejo SQLite dump"
@@ -161,7 +163,7 @@ pub fn doctor_check(root: &Path, pin: &str, now: i64, limit: i64) -> Check {
         let from = files::DirectoryLock::acquire(files::directory(root, false)?)?;
         let (dump, _) = capture(root)?;
         let verified = verify(&from, &dump.files, pin)?;
-        verify_database(root, &dump.files)?;
+        verify_database(&RealSystem, root, &dump.files)?;
         check_manifest_age(
             verified.unix_secs.context("backup has no timestamp")?,
             now,
@@ -223,7 +225,7 @@ pub fn transfer(src: &Path, dst: &Path, expected: Option<&str>) -> Result<()> {
         serde_json::to_vec(&dump)?
     };
     ensure!(bytes.len() as u64 <= LIMIT, "oversized backup manifest");
-    verify_database(&src, &dump.files)?;
+    verify_database(&RealSystem, &src, &dump.files)?;
     for name in dump.files.keys() {
         copy(&src, &to, name)?;
     }
@@ -244,6 +246,19 @@ pub fn transfer(src: &Path, dst: &Path, expected: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_database_check_has_no_time_limit() {
+        struct Unlimited;
+        impl System for Unlimited {
+            fn run(&self, cmd: &Cmd) -> io::Result<crate::sys::Output> {
+                assert_eq!(*cmd, cmd.clone().time_limit(None));
+                Ok(crate::sys::Output::success("ok\n"))
+            }
+        }
+        let files = Sums::from([("forge.db".into(), String::new())]);
+        verify_database(&Unlimited, Path::new("/"), &files).unwrap();
+    }
 
     #[test]
     fn doctor_checks_dump_age_and_future_skew() {

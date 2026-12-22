@@ -317,12 +317,13 @@ separately before live use.
 
 The local archive checks, dump age and SQLite integrity check come from
 v2 `forge/backup.rs` at the revision above. Use a frozen 0700 staging
-directory containing only the cold `store/` and one Forgejo capture.
-Use the v2 SQLite `.backup` output `forge.db` with optional `app.ini`
-(both 0600), or the existing 0600 `forge.zip` format. The SQLite path
-requires `sqlite3` and checks the repository table and database integrity
-read-only. ZIP contents are opaque. Keep the original dump modification
-time. Prepare the two halves together while writes are quiescent.
+directory containing only the cold `store/` and one Forgejo capture. Use
+the v2 SQLite `.backup` output `forge.db` with optional `app.ini` (both
+0600), or the existing 0600 `forge.zip` format. The SQLite path requires
+`sqlite3` and checks the repository table and database integrity
+read-only, however long that takes. ZIP contents are opaque. Keep the
+original dump modification time. Prepare the two halves together while
+writes are quiescent.
 
 1. Run `install backup SRC DEST` with an empty private destination on an
    operator-mounted off-host volume. Keep the printed manifest SHA-256

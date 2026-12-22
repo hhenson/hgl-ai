@@ -207,12 +207,16 @@ fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -
 fn usage_check(host: &Host, s: &Settings, account: &str) -> Result<()> {
     let login = &s.logins[account];
     let cmd = crate::login::adaptor(host, s, &login.user, &login.runtime)?;
-    let usage = RealSystem.run(&cmd.args(["usage", "--account", account, "--json"]))?;
+    let usage = crate::login::ask(
+        &RealSystem,
+        &cmd,
+        &["usage", "--account", account, "--json"],
+    )?;
     ensure!(
         usage.ok()
             && !usage.stdout_invalid
             && allowance(
-                &serde_json::from_str(&usage.stdout)?,
+                &serde_json::from_str(&usage.stdout).unwrap_or_default(),
                 &s.host,
                 account,
                 &login.runtime,
@@ -302,14 +306,13 @@ pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {
     let mut out = vec![];
     for (account, login) in &s.logins {
         let name = format!("{account} usage");
-        out.push(if usage_check(host, s, account).is_ok() {
-            Check::ok(name, "current login allowance")
-        } else {
-            Check::fail(
+        out.push(match usage_check(host, s, account) {
+            Ok(()) => Check::ok(name, "current login allowance"),
+            Err(e) => Check::fail(
                 name,
-                "allowance unavailable",
+                e.to_string(),
                 "check the login and adaptor as its user",
-            )
+            ),
         });
         if login.user != s.user {
             let name = format!("{account} shared places");
