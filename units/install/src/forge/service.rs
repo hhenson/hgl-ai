@@ -396,16 +396,26 @@ fn service(unit_text: &str) -> Option<Service> {
         if l.is_empty() || l.starts_with(['#', ';']) {
             continue;
         }
-        if let Some(name) = l.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        // Read every section's lines. A header or a line that systemd does not
+        // accept could otherwise hide the [Service] settings that follow it.
+        if let Some(header) = l.strip_prefix('[') {
+            let name = header.strip_suffix(']')?;
+            if name.is_empty() || name.contains(['[', ']']) {
+                return None;
+            }
             section = name.to_string();
             continue;
+        }
+        let (key, value) = l.split_once('=')?;
+        let key = key.trim_matches(SPACE);
+        if key.is_empty() {
+            return None;
         }
         if section != "Service" {
             continue;
         }
-        let (key, value) = l.split_once('=')?;
         let v = value.trim_matches(SPACE);
-        match key.trim_matches(SPACE) {
+        match key {
             "DynamicUser" => sandbox.dynamic_user = boolean(v)?,
             key @ ("StateDirectory"
             | "RuntimeDirectory"
@@ -764,6 +774,38 @@ mod tests {
         assert!(!check(&unit.replace(" -c=", "\u{2003}-c=")));
         assert!(!check(&unit.replace("User=", "User\u{a0}=")));
         assert!(check(&unit.replace("/x web", "/x\tweb")));
+    }
+
+    #[test]
+    fn malformed_lines_in_any_section_cannot_hide_a_drop_in() {
+        let unit = "[Unit]\nDescription=x\n[Service]\nUser=svc\nWorkingDirectory=/data\nExecStart=/x web -c=/a\n";
+        let check = |text: &str| matches(text, "/x", "svc", "/data", "/a");
+        for section in ["[Unit]", "[Install]", "[X-Note]"] {
+            let before = format!("{unit}{section}\nA=b\n");
+            assert!(check(&format!("{before}[Service] \t\nUser=svc")));
+            for header in [
+                "[Service] # drop-in",
+                "[Service] ; drop-in",
+                "[Service] # a=b",
+                "[Service a=b",
+                "[Service",
+                "[Service]]",
+                "[[Service]",
+                "[a][b]",
+                "[]",
+                "[",
+            ] {
+                assert!(!check(&format!("{before}{header}")), "{header}");
+                for hidden in ["User=other", "WorkingDirectory=/other", "ReadWritePaths=/o"] {
+                    assert!(!check(&format!("{before}{header}\n{hidden}")), "{header}");
+                }
+            }
+            for line in ["Service]", "WantedBy", "= value", "=", "\u{a0}"] {
+                assert!(!check(&format!("{before}{line}\n")), "{section} {line}");
+            }
+        }
+        assert!(!check(&format!("word\n{unit}")));
+        assert!(check(&format!("# word\n\n; [note\n{unit}")));
     }
 
     #[test]
