@@ -162,6 +162,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                 &[],
                 ArtifactTarget {
                     dir: staging.path(),
+                    kept: &[],
                     seen: &mut BTreeSet::new(),
                 },
                 cancel,
@@ -237,6 +238,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                 &[],
                 ArtifactTarget {
                     dir: &dest,
+                    kept: &[],
                     seen: &mut BTreeSet::new(),
                 },
                 cancel,
@@ -266,6 +268,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                 &[],
                 ArtifactTarget {
                     dir: staging.path(),
+                    kept: &[],
                     seen: &mut BTreeSet::new(),
                 },
                 cancel,

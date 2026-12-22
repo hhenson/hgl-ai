@@ -2868,7 +2868,7 @@ impl Executor for Ssh {
     ) -> Vec<PathBuf> {
         let dest = target.dir;
         let mut out = Vec::new();
-        let mut total = 0u64;
+        let mut total = target.kept_bytes();
         for p in patterns {
             let p = expand_vars(p, env).replace('\\', "/");
             let full = if self.is_absolute(&p) {
@@ -2923,7 +2923,11 @@ impl Executor for Ssh {
                 if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
                     continue;
                 }
-                if out.len() >= ARTIFACT_FILES || total >= self.artifact_limit {
+                let count = out.len() + target.kept.len();
+                if count >= ARTIFACT_FILES
+                    || total >= self.artifact_limit
+                    || target.kept.contains(&dest.join(name))
+                {
                     continue;
                 }
                 let budget = self.artifact_limit - total;

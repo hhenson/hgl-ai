@@ -108,6 +108,9 @@ pub struct Lane {
     connection: std::sync::Mutex<Option<Connection>>,
     pub arch: String,
     workspaces: std::sync::Mutex<BTreeMap<String, Workspace>>,
+    /// The builds that asked tree for a checkout and have not given it back. tree can
+    /// give one that the build then has no workspace for.
+    taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
     admission: Option<Arc<driver::admission::Host>>,
 }
 
@@ -341,6 +344,7 @@ impl Lane {
         };
         let lane = Self {
             workspaces: Default::default(),
+            taking: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
             cfg,
@@ -433,7 +437,7 @@ impl Lane {
             .root
             .join("tree-fetch")
             .join(format!("{repo}.lock"));
-        let fetched = crate::exec::ResourceWait::of("the fetch of main", cancel)
+        let fetched = crate::exec::ResourceWait::unbounded("the fetch of main", cancel)
             .lock(&lock)
             .map_err(anyhow::Error::msg)
             .and_then(|_held| {
@@ -485,12 +489,13 @@ impl Lane {
             "invalid tree free result"
         );
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
+        self.taking.lock().unwrap().remove(id);
         Ok(true)
     }
 
-    /// Whether build `id` took a checkout here and has not freed it.
+    /// Whether build `id` asked for a checkout here and may still have it.
     pub(crate) fn holds(&self, id: &str) -> bool {
-        self.workspaces.lock().unwrap().contains_key(id)
+        self.taking.lock().unwrap().contains(id)
     }
 
     // Recovery also covers a lost make/copy reply. Never give back a
@@ -507,6 +512,9 @@ impl Lane {
                 freed &= self.free_at(field(row, "key")?, id, dir)?;
             }
         }
+        if freed {
+            self.taking.lock().unwrap().remove(id);
+        }
         Ok(freed)
     }
 
@@ -518,6 +526,7 @@ impl Lane {
         let main = matches!(field(record, "purpose")?, "artifact" | "release");
         let mut expected = format!("{}={repo}", self.cfg.host);
         let mut base_sha = None;
+        self.taking.lock().unwrap().insert(id.into());
         let result = if main {
             self.tree(
                 "make",

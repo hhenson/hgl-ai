@@ -1221,6 +1221,7 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
         let dest = root.path().join(format!("collected-{daemon}"));
         let target = crate::exec::ArtifactTarget {
             dir: &dest,
+            kept: &[],
             seen: &mut Default::default(),
         };
         let saved = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());

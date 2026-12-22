@@ -248,6 +248,65 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
     }
 }
 
+/// hgl-ai#3009: an unchanged file does not replace a new one of its name, and both
+/// attempts' files share the limits of one attempt.
+#[tokio::test(start_paused = true)]
+async fn a_retry_keeps_its_new_file_and_one_budget() {
+    let recipe = "[[step]]\nname='check'\nartifacts=['new/report.txt', 'old/report.txt', 'more/*']\n\
+         run='''\nmkdir -p new old more\nif [ -f new/report.txt ]; then\n\
+         echo second > new/report.txt\n\
+         for i in $(seq 60); do echo again > more/a$i; done\nexit 0\nfi\n\
+         echo first > new/report.txt\necho other > old/report.txt\n\
+         for i in $(seq 60); do echo a > more/a$i; echo b > more/b$i; done\nexit 1\n'''\n";
+    let site = Site::new(recipe).await;
+    let lane = &site.fixture.lane;
+    let job = lane
+        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .unwrap();
+    let s = lane
+        .execute_job(&job, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    let step = s.steps.iter().find(|s| s.name == "check").unwrap();
+    assert!(step.flaky, "{step:?}");
+    let saved = job.opts.log_dir.join("artifacts/check");
+    let report = fs::read_to_string(saved.join("report.txt")).unwrap();
+    assert_eq!(report, "second\n");
+    assert_eq!(step.artifacts.len(), 100);
+    assert_eq!(fs::read_dir(&saved).unwrap().count(), 100);
+    assert!(saved.join("a60").is_file() && saved.join("b1").is_file());
+}
+
+/// hgl-ai#3028, item 2: tree gives the checkout only after the takeover.
+#[tokio::test]
+async fn a_checkout_that_comes_after_a_takeover_is_given_back() {
+    use std::io::Write;
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let root = &site.fixture.root;
+    let answer = fs::read(root.join("make-response.json")).unwrap();
+    fs::remove_file(root.join("make-response.json")).unwrap();
+    let late = root.join("response.json");
+    let made = std::process::Command::new("mkfifo").arg(&late).status();
+    assert!(made.unwrap().success());
+    let dir: Value = serde_json::from_slice(&answer).unwrap();
+    let row = json!([{"host":"host-a","key":PLACE,"path":dir["dir"],
+        "user":{"kind":"build","build":FIRST}}]);
+    fs::write(root.join("list.json"), row.to_string()).unwrap();
+    site.submit(FIRST).await;
+    // It opens once tree has the request.
+    let open = move || fs::File::options().write(true).open(late).unwrap();
+    let mut late = tokio::task::spawn_blocking(open).await.unwrap();
+    site.worker.fenced.cancel();
+    for c in site.worker.active.lock().unwrap().values() {
+        c.cancel();
+    }
+    late.write_all(&answer).unwrap();
+    drop(late);
+    site.worker.drained().await;
+    let freed = fs::read_to_string(root.join("freed")).unwrap();
+    assert!(freed.contains(PLACE) && freed.contains(FIRST), "{freed}");
+    assert_eq!(site.saved(FIRST).await["status"], "running");
+}
+
 /// hgl-ai#3017
 #[tokio::test]
 async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
@@ -367,7 +426,7 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
 
     // Each built-in check asks for 32 GiB. Another step holds 1 to the end of the test.
     let pool = site.worker.lane.pool().unwrap();
-    let wait = crate::exec::ResourceWait::of("the test", &Cancel::default());
+    let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
     let _held = pool.build().provision(1 << 30, &wait).unwrap();
     site.submit(FIRST).await;
     soon("the refusal", pool.blocked.notified()).await;
