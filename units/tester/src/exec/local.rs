@@ -135,6 +135,9 @@ impl Local {
         launch.registration = step.slice.clone();
         launch.log_budget = step.log_budget;
         launch.packed = true;
+        if step.sockets {
+            launch.sockets = step.scratch.as_ref().map(PathBuf::from);
+        }
         let cmd = cmd(&mut launch)?;
         Ok(launch.run_piped(&cmd, spec, log, cancel))
     }

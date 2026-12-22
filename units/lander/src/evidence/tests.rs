@@ -809,7 +809,7 @@ fn the_policy_says_whether_a_writer_family_review_counts_and_answers_a_finding()
     let mut finding = sol_or_astra(41, false, "test-first");
     finding.body["verdict"] = json!("findings");
     finding.body["findings"] = json!([{"rule":"PC-10"}]);
-    let events = [writer(), finding, sol_or_astra(53, true, "gpt")];
+    let events = [writer(), finding, sol_or_astra(53, false, "gpt")];
     let facts = check(&events, false);
     assert_eq!(facts.receipts[1].family, "gpt");
     for (counts, holds) in [
@@ -819,7 +819,7 @@ fn the_policy_says_whether_a_writer_family_review_counts_and_answers_a_finding()
     ] {
         let doc = policy(1, &text(counts));
         let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
-        let open = facts.unanswered_finding(judged.counts_writer_family(Ok(&doc)));
+        let open = facts.unanswered_finding(Ok(&doc), Some(&judged));
         assert_eq!(open, (!holds).then_some(41), "{judged}");
         match facts.require_review(Ok(&doc), judged) {
             Ok(j) => {
@@ -847,6 +847,56 @@ fn the_policy_says_whether_a_writer_family_review_counts_and_answers_a_finding()
     let error = facts.require_review(Ok(&doc), judged).unwrap_err();
     assert!(error.to_string().contains("needs current"), "{error}");
     assert!(error.downcast_ref::<WriterConflict>().is_none());
+}
+
+/// #3508: an answer to a finding must itself be eligible under the rule.
+#[test]
+fn only_a_receipt_that_the_rule_lets_count_answers_a_finding() {
+    let text = |more: &str| {
+        format!(
+            "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\nid = \"s\"\n\
+             proof = [\"bridge\"]\nmain = \"current\"\nwriter_family_counts = true\n{more}"
+        )
+    };
+    let named = text("family_not_in = [\"authors\"]");
+    let open = text("");
+    let mut finding = sol_or_astra(41, false, "test-first");
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    for (text, later, answers) in [
+        (&named, sol_or_astra(53, false, "gpt"), false),
+        (&named, sol_or_astra(53, false, "test-first"), true),
+        (&open, sol_or_astra(53, false, "gpt"), true),
+        // No stage of the rule has the role `review-final`.
+        (&open, sol_or_astra(53, true, "gpt"), false),
+        (&open, sol_or_astra(53, true, "test-final"), true),
+    ] {
+        // The earlier independent clean fills the only stage all the same.
+        let events = [
+            writer(),
+            sol_or_astra(31, false, "test-first"),
+            finding.clone(),
+            later,
+        ];
+        let mut facts = check(&events, false);
+        let doc = policy(1, text);
+        let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+        assert!(judged.holds(), "{judged}");
+        let at = facts.unanswered_finding(Ok(&doc), Some(&judged));
+        assert_eq!(at, (!answers).then_some(41), "{text}");
+        // A review that was not judged gives a writer's family no credit.
+        let independent = facts.receipts[2].family != "gpt";
+        let at = facts.unanswered_finding(Ok(&doc), None);
+        assert_eq!(at, (!independent).then_some(41), "{text}");
+        // A seat that wrote the change answers nothing, whatever its family.
+        let seat = facts.receipts[2].seat.clone();
+        let Fact::Known(seats) = &mut facts.change.contributors else {
+            panic!("contributors");
+        };
+        seats.push(seat);
+        let at = facts.unanswered_finding(Ok(&doc), Some(&judged));
+        assert_eq!(at, Some(41), "{text}");
+    }
 }
 
 #[tokio::test]

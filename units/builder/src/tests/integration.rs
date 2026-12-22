@@ -1112,7 +1112,8 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
 /// directory of its own, kept beside this test program's. Cargo sets `CARGO_PKG_NAME`
 /// and more for a test, and ring's build script depends on them: in the shared
 /// directory this build would replace ring and all that uses it, async-nats included,
-/// while another unit's doc tests read those files (hgl-ai#3474).
+/// while another unit's doc tests read those files (hgl-ai#3474). `units/cli` also builds
+/// a program named `hgl-ai`, and there it would take this one's place (hgl-ai#3445).
 #[cfg(target_os = "linux")]
 pub(crate) fn real_cap() -> String {
     let test = std::env::current_exe().unwrap();

@@ -1,6 +1,7 @@
 //! The receiver hook in a real Forgejo with a protected main (#2962). The test
 //! plays the lander with plain Git pushes. Named pipes in the hook script are
 //! the barriers: one before the receiver's check, one while it holds its locks.
+use super::program;
 use hgl_ai_forge::receiver::{
     Answer, Attempt, By, Evidence, Land, MARK, Refusal,
     hub::{Bound, Passed},
@@ -208,8 +209,7 @@ impl Forge {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("bin")).unwrap();
-        let program = env!("CARGO_BIN_EXE_hgl-ai-forge");
-        std::os::unix::fs::symlink(program, root.join("bin/hgl-ai-forge")).unwrap();
+        std::os::unix::fs::symlink(program(), root.join("bin/hgl-ai-forge")).unwrap();
         let at = address();
         let user = ok(Command::new("id").arg("-un"));
         let secret = |kind: &str| ok(Command::new("forgejo").args(["generate", "secret", kind]));
@@ -252,10 +252,14 @@ impl Forge {
             write(&root.join(format!("{name}.gitconfig")), &git, 0o600);
             tokens.push((name, token));
         }
-        let ready = UnixDatagram::bind(root.join("ready")).unwrap();
+        // A socket's address has room for about 100 bytes and the path of a step's
+        // directory can be longer, so it goes through a descriptor of the directory.
+        let open = std::fs::File::open(root).unwrap();
+        let at_ready = format!("/proc/{}/fd/{}/ready", std::process::id(), open.as_raw_fd());
+        let ready = UnixDatagram::bind(&at_ready).unwrap();
         let log = std::fs::File::create(root.join("web.log")).unwrap();
         let server = Self::command(root, &["web"])
-            .env("NOTIFY_SOCKET", root.join("ready"))
+            .env("NOTIFY_SOCKET", &at_ready)
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
@@ -455,7 +459,7 @@ impl<'a> Repo<'a> {
 
     /// `init` or `renew`, as the operator runs it, or a hook without Git.
     fn receive(&self, what: &str) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-forge"));
+        let mut cmd = Command::new(program());
         cmd.args(["receive", "--config"]);
         cmd.arg(self.state().join("receiver.toml"));
         cmd.arg("--state").arg(self.state());
@@ -468,7 +472,7 @@ impl<'a> Repo<'a> {
 
     /// `show`, which takes no repository.
     fn show(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-forge"));
+        let mut cmd = Command::new(program());
         cmd.args(["receive", "--config"]);
         cmd.arg(self.state().join("receiver.toml"));
         cmd.arg("--state").arg(self.state());
@@ -484,7 +488,7 @@ impl<'a> Repo<'a> {
         ok(&mut self.receive("init"));
         let run = format!(
             "{} receive --config {s}/receiver.toml --state {s}",
-            env!("CARGO_BIN_EXE_hgl-ai-forge"),
+            program().display(),
             s = state.display()
         );
         let hooks = self.bare("owner").join("hooks");

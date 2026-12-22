@@ -61,13 +61,22 @@ fn check_message_stream(place: &Place) -> Result<()> {
 }
 
 fn check_inbox_filters(durable: &str, existing: &[String], wanted: &[String]) -> Result<()> {
-    // Seat::note_filters gives one or two distinct subjects.
+    // An inbox has at most three subjects, each distinct.
     if existing.len() != wanted.len() || !wanted.iter().all(|f| existing.contains(f)) {
         return Err(HubError::Invalid(format!(
             "note durable {durable} has different recipient filters"
         )));
     }
     Ok(())
+}
+
+/// The note subjects of a control seat and of all its topics.
+fn control_inbox_filters(name: &str) -> Result<Vec<String>> {
+    let seat = Seat::Control { name: name.into() };
+    let mut filters = seat.note_filters().map_err(HubError::Invalid)?;
+    let token = key_token(name).map_err(HubError::Invalid)?;
+    filters.push(format!("note.topic.{token}.*.*"));
+    Ok(filters)
 }
 
 /// An optional field of a type: absent is `None`; `null` is not of the type, and is refused.
@@ -1067,6 +1076,14 @@ pub trait Hub: Send + Sync {
     /// reader per durable and [Delivery::into_acker] for held notes. An
     /// existing note durable must already have the same set of subjects.
     async fn note_inbox(&self, _durable: &str, _seat: &Seat) -> Result<NoteInbox> {
+        Err(HubError::Invalid("note inboxes are unsupported".into()))
+    }
+
+    /// [`Self::note_inbox`] for the control seat `name` with its topics: the
+    /// seat's two note subjects and `note.topic.<name>.*.*`, so that a topic
+    /// first named after the open is read too. A serial durable of the same
+    /// three subjects is upgraded in the same way.
+    async fn control_inbox(&self, _durable: &str, _name: &str) -> Result<NoteInbox> {
         Err(HubError::Invalid("note inboxes are unsupported".into()))
     }
 

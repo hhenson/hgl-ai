@@ -328,6 +328,7 @@ on another. Host, user, names, models and figures here are examples:
                 "id": "review",
                 "reviewer": { "model": ["model-b"] },
                 "proof": ["bridge"],
+                "writer_family_counts": true,
                 "seat_not_in": ["contributors"],
                 "main": "any",
                 "after_findings": true
@@ -346,11 +347,12 @@ on another. Host, user, names, models and figures here are examples:
 }
 ```
 
-**These rules are not enough yet (#3470).** `review` has no `family_not_in`, so
-it accepts a reviewer of the writer's family. The coordinator and the lander
-still refuse one in code: the task is not started, and nothing lands. #3470 adds
-a setting to the stage that lets one count. Put it in the `review` stage here,
-and use builds of both that read it.
+**A reviewer of the writer's family counts only by `writer_family_counts`**
+(#3470). It is a field of one review stage, and absent means no. Set it only
+when the rules unit, the coordinator and the lander that all run are builds that
+know it. An older rules unit refuses the field. An older coordinator or lander
+cannot read the review rules that have it, and the coordinator's `pool` row stays
+ok all the same.
 
 Set the keys in the order of the file, since each is checked against those
 before it:

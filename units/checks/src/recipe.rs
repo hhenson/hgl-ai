@@ -471,6 +471,10 @@ pub struct Step {
     /// where the cap falls back to one (`hgl-ai cap --no-address-limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_limit: Option<bool>,
+    /// The step may use named Unix sockets below its `TMPDIR` (Linux,
+    /// `hgl-ai cap --sockets`). Without it a step has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sockets: bool,
     /// Allow a debugger to access processes in the same macOS builder-step sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_debug: Option<bool>,
@@ -936,6 +940,9 @@ time = "40m"
         );
         assert_eq!(r.steps[1].memcap_gb, Some(32));
         assert_eq!(r.steps[1].time.as_deref(), Some("40m"));
+        assert!(!r.steps[1].sockets);
+        let asks = "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nsockets = true\n";
+        assert!(Recipe::parse(asks).unwrap().steps[0].sockets);
         assert_eq!(
             r.steps[1].needs(),
             [

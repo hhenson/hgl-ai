@@ -414,16 +414,25 @@ impl<'a> Checked<'a> {
         authors.is_ok_and(|a| a.contains(&r.family))
     }
 
-    /// The last finding at this head that no later clean review answers. A
-    /// receipt that can earn no credit answers nothing: `writer_family` says
-    /// whether the policy gives any to a family that wrote the change.
-    pub(crate) fn unanswered_finding(&self, writer_family: bool) -> Option<u64> {
+    /// The last finding at this head that no later clean review answers. A receipt that
+    /// can earn no credit answers nothing: none of a seat that wrote the change, and one
+    /// of a family that wrote it only where the rule in `judged` lets its reviewer count.
+    pub(crate) fn unanswered_finding(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        judged: Option<&Judgement>,
+    ) -> Option<u64> {
         let last = (*self.change.last_finding.known().ok()?)?;
+        let wrote = |r: &Receipt| {
+            let seats = self.change.contributors.known();
+            seats.is_ok_and(|s| s.contains(&r.seat))
+        };
         let answered = |r: &Receipt| {
             r.verdict == "clean"
                 && r.seq > last
                 && matches!(r.proof, ProofFact::Proven { .. })
-                && (writer_family || !self.by_writer_family(r))
+                && !wrote(r)
+                && (!self.by_writer_family(r) || judged.is_some_and(|j| j.counts_writer(policy, r)))
         };
         (!self.receipts.iter().any(answered)).then_some(last)
     }

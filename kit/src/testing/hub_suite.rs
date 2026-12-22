@@ -110,6 +110,8 @@ pub async fn run(f: &dyn Fixture) {
     keeps_what_a_durable_acknowledged(f).await;
     Box::pin(delivers_by_parts(f)).await;
     Box::pin(answer_past_held_notes(f)).await;
+    Box::pin(control_inbox_reads_past_held_notes(f)).await;
+    control_inbox_keeps_to_its_seat(f).await;
     delivers_a_note_to_its_seat(f).await;
     refuses_a_misaddressed_note(f).await;
     checks_explicit_control_recipients(f).await;
@@ -540,6 +542,132 @@ async fn hold_through_answer(f: &dyn Fixture, worker: &Seat) -> (Message, Place)
     );
     // Disconnect with only the first delivery left unsettled.
     (original, sent.place)
+}
+
+/// Upgrade a control seat's serial durable in place. Later notes arrive while
+/// earlier ones are unsettled, also of a topic that no note had named when the
+/// inbox was opened, and the notes of other seats are not given.
+pub async fn control_inbox_reads_past_held_notes(f: &dyn Fixture) {
+    let sender = f.connect("noter").await;
+    let reader = f.connect("seat-host").await;
+    let seat = |key: &str| Seat::from_key(key).unwrap();
+    let desk = seat("control.desk_5fc");
+    let note = || Draft::new("note.note", json!({}));
+    let first = sender.send_note_to(&desk, note()).await.unwrap();
+    let mut filters = desk.note_filters().unwrap();
+    filters.insert(0, "note.topic.desk_5fc.*.*".into());
+    let mut serial = reader.consume("control-desk_c", &filters).await.unwrap();
+    let got = next(&mut serial).await;
+    assert_eq!(got.place(), &first.place);
+    let mut held = vec![got.into_acker()];
+    drop(serial);
+
+    let inbox = reader
+        .control_inbox("control-desk_c", "desk_c")
+        .await
+        .unwrap();
+    assert_eq!(
+        (inbox.opened_pending, inbox.opened_through),
+        (1, first.place.seq)
+    );
+    let mut notes = inbox.deliveries;
+    // The bare name, then a topic first named now.
+    let legacy = sender.send_note("desk_c", note()).await.unwrap();
+    let topic = sender
+        .send_note_to(&seat("topic.desk_5fc.late.7"), note())
+        .await
+        .unwrap();
+    for sent in [&legacy, &topic] {
+        let got = next(&mut notes).await;
+        assert_eq!((got.place(), got.delivered), (&sent.place, 1));
+        held.push(got.into_acker());
+    }
+    // Other names, their topics and the workers of its task.
+    for other in [
+        "control.desk_5fd",
+        "topic.desk_5fd.late.7",
+        "worker.impl.late.7",
+    ] {
+        sender.send_note_to(&seat(other), note()).await.unwrap();
+    }
+    sender.send_note("desk_d", note()).await.unwrap();
+    let answer = sender.send_note_to(&desk, note()).await.unwrap();
+    let got = next(&mut notes).await;
+    assert_eq!(got.place(), &answer.place);
+    got.ack().await.unwrap();
+    for handle in held {
+        handle.ack().await.unwrap();
+    }
+}
+
+/// A control inbox is of one name's three subjects: a durable of other
+/// subjects is refused, and so is a note of another seat that it inherits.
+pub async fn control_inbox_keeps_to_its_seat(f: &dyn Fixture) {
+    let sender = f.connect("noter").await;
+    let reader = f.connect("seat-host").await;
+    let desk = Seat::from_key("control.desk_5fe").unwrap();
+    let invalid = |result: Result<(), HubError>| {
+        assert!(matches!(result, Err(HubError::Invalid(_))), "{result:?}");
+    };
+    invalid(reader.control_inbox("control-bad", "a.b").await.map(drop));
+    drop(reader.note_inbox("two-subjects", &desk).await.unwrap());
+    invalid(
+        reader
+            .control_inbox("two-subjects", "desk_e")
+            .await
+            .map(drop),
+    );
+    drop(
+        reader
+            .control_inbox("control-desk_e", "desk_e")
+            .await
+            .unwrap(),
+    );
+    invalid(
+        reader
+            .control_inbox("control-desk_e", "desk_f")
+            .await
+            .map(drop),
+    );
+
+    let others = [
+        ("keeps-control", "control.desk_5ff", "note.control.desk_5ff"),
+        (
+            "keeps-topic",
+            "topic.desk_5ff.late.7",
+            "note.topic.desk_5ff.*.*",
+        ),
+        (
+            "keeps-worker",
+            "worker.impl.other.7",
+            "note.worker.impl.other.7",
+        ),
+    ];
+    for (durable, to, filter) in others {
+        let to = Seat::from_key(to).unwrap();
+        let note = || Draft::new("note.note", json!({}));
+        let foreign = sender.send_note_to(&to, note()).await.unwrap();
+        let mut old = reader.consume(durable, &[filter.into()]).await.unwrap();
+        // Earlier cases may have left notes of this filter.
+        loop {
+            let got = next(&mut old).await;
+            if got.place() == &foreign.place {
+                got.nak(Duration::ZERO).await.unwrap();
+                break;
+            }
+            got.ack().await.unwrap();
+        }
+        drop(old);
+        // A serial reader takes the durable over without a pull.
+        let mut filters = desk.note_filters().unwrap();
+        filters.push("note.topic.desk_5fe.*.*".into());
+        drop(reader.consume(durable, &filters).await.unwrap());
+        let mut inbox = reader.control_inbox(durable, "desk_e").await.unwrap();
+        assert_eq!(inbox.opened_pending, 1, "{durable}");
+        let got = inbox.deliveries.next().await.expect("a delivery");
+        invalid(got.map(drop));
+        assert!(inbox.deliveries.next().await.is_none());
+    }
 }
 
 pub async fn refuses_a_misaddressed_note(f: &dyn Fixture) {

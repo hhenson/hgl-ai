@@ -821,7 +821,7 @@ impl CapCommand {
             pgid,
             session: self.drain_session,
             #[cfg(target_os = "linux")]
-            refusal: step.map(|step| step.refusal()),
+            refusal: step.map(|step| step.started()),
             #[cfg(target_os = "macos")]
             step_tree: None,
         })
