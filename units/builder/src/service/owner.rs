@@ -145,12 +145,14 @@ impl Worker {
                 Err(error) => tracing::warn!(%id, %error, "cannot free a kept checkout"),
             }
         }
-        let main = only.is_none_or(|(_, task)| task.is_none());
         let all = only.is_none();
+        let main = only
+            .filter(|(_, task)| task.is_none())
+            .map(|(repo, _)| repo.clone());
         let lane = self.lane.clone();
         let rest = tokio::task::spawn_blocking(move || -> Result<()> {
-            if main {
-                lane.reclaim_shells()?;
+            if all || main.is_some() {
+                lane.reclaim_shells(main.as_deref())?;
             }
             // A command of no kept checkout must end too.
             if all {
@@ -247,7 +249,7 @@ impl Worker {
                 .map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))
         })
         .await??;
-        self.lane.reclaim_shells()?;
+        self.lane.reclaim_shells(None)?;
         let mut ownership = h.doc_watch(&owner).await?;
         ensure!(
             h.doc_get(&owner)
