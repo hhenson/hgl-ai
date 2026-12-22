@@ -93,7 +93,10 @@ impl Beside {
     }
 }
 
+// A Mac stages no service that has settings. What it does stage is replaced in
+// `a_staged_command_is_replaced_only_where_its_table_says_so`.
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "services with settings are Linux only")]
 async fn a_staged_service_is_replaced_only_where_its_table_says_so() -> Result<()> {
     let f = Beside::new().await?;
     let table = |code: &str, note: &str, replace: bool| {
