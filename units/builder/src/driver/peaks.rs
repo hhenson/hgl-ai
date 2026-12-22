@@ -9,9 +9,13 @@ use std::path::{Path, PathBuf};
 /// Passing runs kept for each step: the most that `step_peak_runs` can use.
 pub(super) const KEPT: usize = 50;
 
-/// Peaks by repository, step and build id. The id starts with the run's time,
-/// so the last ids are the newest runs, and merging two histories is a union.
-type Saved = BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>>;
+/// When a run's measurement completed, in microseconds of UTC, and its peak.
+type Measured = (i64, u64);
+
+/// Peaks by repository, step and build id. The id only recognises a run already
+/// known: it holds the time of submission, and a long run ends after later short
+/// ones. The completion says which runs are the newest.
+type Saved = BTreeMap<String, BTreeMap<String, BTreeMap<String, Measured>>>;
 
 #[derive(Default)]
 pub(super) struct Peaks {
@@ -19,6 +23,8 @@ pub(super) struct Peaks {
     shared: Option<PathBuf>,
     /// The version of the shared file last read: each write is a new inode.
     seen: Option<(u64, i64, i64)>,
+    /// The last failure to read it, logged once.
+    failed: Option<String>,
 }
 
 pub(super) fn namespace(repo: &str, unit: Option<&str>) -> String {
@@ -69,9 +75,11 @@ impl Peaks {
                     .ok()
                     .filter(|u| crate::recipe::name_ok(u));
                 let key = namespace(&s.repo, unit.as_deref());
+                let ended = s.ended_at.as_deref().and_then(crate::parse_stamp);
+                let ended = ended.map_or(0, |t| t.timestamp_micros());
                 for step in s.steps {
                     if let Some(peak) = measured(&step) {
-                        peaks.add(&key, &step.name, &id, peak);
+                        peaks.add(&key, &step.name, &id, (ended, peak));
                     }
                 }
             }
@@ -86,56 +94,78 @@ impl Peaks {
         self.refresh();
     }
 
-    fn add(&mut self, repo: &str, step: &str, id: &str, peak: u64) {
+    /// An interrupted build runs again under its id: the run keeps its later
+    /// completion and its higher peak, so the order of merges never matters.
+    fn add(&mut self, repo: &str, step: &str, id: &str, (ended, peak): Measured) {
         let steps = self.saved.entry(repo.into()).or_default();
         let recent = steps.entry(step.into()).or_default();
-        recent.insert(id.into(), peak);
+        let known = recent.entry(id.into()).or_insert((ended, peak));
+        *known = (known.0.max(ended), known.1.max(peak));
         if recent.len() > KEPT {
-            recent.pop_first();
+            let oldest = recent.iter().min_by_key(|(id, run)| (run.0, *id));
+            let oldest = oldest.map(|(id, _)| id.clone()).expect("not empty");
+            recent.remove(&oldest);
         }
     }
 
-    /// Merge the shared file if it changed. An unreadable one adds nothing:
-    /// a peak is an estimate, never a reason to stop admission.
+    /// Merge the shared file if it changed. One that cannot be read now is tried
+    /// again at the next check, and admission goes on from what is known: a peak
+    /// is an estimate, never a reason to stop admission.
     pub fn refresh(&mut self) {
-        let Some(file) = &self.shared else { return };
-        let Ok(meta) = std::fs::metadata(file) else {
-            return;
+        let failed = self.merge().err().map(|e| e.to_string());
+        if let Some(why) = &failed
+            && self.failed != failed
+        {
+            tracing::warn!("reading the shared step peaks: {why}");
+        }
+        self.failed = failed;
+    }
+
+    /// An error means the file may hold peaks that are not merged. One that was
+    /// read but holds no history has none to lose.
+    fn merge(&mut self) -> std::io::Result<()> {
+        let Some(file) = &self.shared else {
+            return Ok(());
+        };
+        let meta = match std::fs::metadata(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            read => read?,
         };
         let version = Some((meta.ino(), meta.mtime(), meta.mtime_nsec()));
         if version == self.seen {
-            return;
+            return Ok(());
         }
+        let data = std::fs::read(file)?;
         self.seen = version;
-        let read = std::fs::read(file)
-            .and_then(|data| serde_json::from_slice::<Saved>(&data).map_err(Into::into));
-        match read {
+        match serde_json::from_slice::<Saved>(&data) {
             Ok(saved) => {
                 for (repo, steps) in saved {
                     for (step, recent) in steps {
-                        for (id, peak) in recent.into_iter().filter(|(_, peak)| *peak > 0) {
-                            self.add(&repo, &step, &id, peak);
+                        for (id, run) in recent.into_iter().filter(|(_, run)| run.1 > 0) {
+                            self.add(&repo, &step, &id, run);
                         }
                     }
                 }
             }
             Err(e) => tracing::warn!("step peaks {}: {e}", file.display()),
         }
+        Ok(())
     }
 
-    /// Whether the step measured a new peak.
-    pub fn record(&mut self, repo: &str, id: &str, step: &StepSummary) -> bool {
+    /// Whether the step, which completed at `ended`, measured a new peak.
+    pub fn record(&mut self, repo: &str, id: &str, ended: i64, step: &StepSummary) -> bool {
         let peak = measured(step);
         if let Some(peak) = peak {
-            self.add(repo, &step.name, id, peak);
+            self.add(repo, &step.name, id, (ended, peak));
         }
         peak.is_some()
     }
 
     /// Write the merged history. Call it under the ledger's gate, so that no
-    /// other process writes between the read and the write.
+    /// other process writes between the read and the write. A file that cannot be
+    /// read is left as it is; this process's next pass writes both histories.
     pub fn publish(&mut self) -> std::io::Result<()> {
-        self.refresh();
+        self.merge()?;
         let Some(file) = &self.shared else {
             return Ok(());
         };
@@ -144,8 +174,10 @@ impl Peaks {
 
     /// The highest of the step's last `runs` peaks and `margin` percent more.
     pub fn expected(&self, repo: &str, step: &str, runs: usize, margin: u32) -> Option<u64> {
-        let recent = self.saved.get(repo)?.get(step)?.values();
-        let peak = *recent.rev().take(runs).max()?;
+        let recent = self.saved.get(repo)?.get(step)?;
+        let mut newest: Vec<_> = recent.iter().map(|(id, run)| (run.0, id, run.1)).collect();
+        newest.sort_unstable_by(|a, b| b.cmp(a));
+        let peak = newest.iter().take(runs).map(|(.., peak)| *peak).max()?;
         Some(peak.saturating_add(peak.saturating_mul(u64::from(margin)).div_ceil(100)))
     }
 }
@@ -205,22 +237,114 @@ mod tests {
         let mut step = StepSummary::new("test", StepStatus::Pass);
         for (i, bytes) in [90, 10, 11, 12, 13, 14, 15, 16, 17, 18].iter().enumerate() {
             step.peak_bytes = Some(*bytes);
-            assert!(peaks.record("demo", &format!("run-{i:02}"), &step));
+            assert!(peaks.record("demo", &format!("run-{i:02}"), i as i64, &step));
         }
         step.status = StepStatus::Fail;
         step.peak_bytes = Some(500);
-        assert!(!peaks.record("demo", "run-10", &step));
+        assert!(!peaks.record("demo", "run-10", 10, &step));
         assert_eq!(peaks.expected("demo", "test", 10, 10), Some(99));
         assert_eq!(peaks.expected("other", "test", 10, 10), None);
         assert_eq!(peaks.expected("demo", "fmt", 10, 10), None);
         step.status = StepStatus::Pass;
         step.peak_bytes = Some(20);
-        peaks.record("demo", "run-11", &step);
+        peaks.record("demo", "run-11", 11, &step);
         assert_eq!(peaks.expected("demo", "test", 10, 25), Some(25));
         // Other counts of runs: the last two, more than there were, and none.
         assert_eq!(peaks.expected("demo", "test", 2, 0), Some(20));
         assert_eq!(peaks.expected("demo", "test", 30, 0), Some(90));
         assert_eq!(peaks.expected("demo", "test", 0, 0), None);
+    }
+
+    fn open(dir: &tempfile::TempDir) -> Peaks {
+        let mut peaks = Peaks::default();
+        peaks.share(dir.path().join(".peaks"));
+        peaks
+    }
+    fn pass(peaks: &mut Peaks, id: &str, name: &str, ended: i64, bytes: u64) {
+        let mut step = StepSummary::new(name, StepStatus::Pass);
+        step.peak_bytes = Some(bytes);
+        assert!(peaks.record("demo", id, ended, &step));
+    }
+
+    /// As in v2's #3152: a long run was submitted before ten short ones and ended
+    /// after them, so by its id it was already the oldest.
+    #[test]
+    fn the_newest_runs_are_those_that_completed_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut peaks, mut peer) = (open(&dir), open(&dir));
+        let mut next = |id: i64, ended, bytes| {
+            pass(&mut peaks, &format!("run-{id:02}"), "test", ended, bytes);
+            peaks.publish().unwrap();
+            peer.refresh();
+            let asks = |p: &Peaks| p.expected("demo", "test", 10, 0);
+            assert_eq!(asks(&peaks), asks(&peer));
+            asks(&peer)
+        };
+        for i in 1..=10 {
+            next(i, i, 2);
+        }
+        assert_eq!(next(0, 11, 22), Some(22));
+        for i in 12..=20 {
+            assert_eq!(next(i, i, 2), Some(22), "{i}");
+        }
+        assert_eq!(next(21, 21, 2), Some(2));
+        // The kept history drops the run that completed first, not the lowest id.
+        for i in 22..=70 {
+            next(i, i, 2);
+        }
+        assert_eq!(next(0, 71, 30), Some(30));
+        assert_eq!(peaks.saved["demo"]["test"].len(), KEPT);
+    }
+
+    /// An interrupted build runs again under its id, and the first attempt's peak
+    /// came back from the shared file over the retry's.
+    #[test]
+    fn a_run_measured_twice_keeps_its_higher_peak() {
+        for (first, retry) in [(2, 22), (22, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut peaks, mut peer) = (open(&dir), open(&dir));
+            pass(&mut peaks, "run-1", "test", 1, first);
+            peaks.publish().unwrap();
+            // The peer rewrites the file while the retry runs.
+            pass(&mut peer, "run-2", "fmt", 2, 1);
+            peer.publish().unwrap();
+            pass(&mut peaks, "run-1", "test", 3, retry);
+            peaks.publish().unwrap();
+            assert_eq!(open(&dir).expected("demo", "test", 10, 0), Some(22));
+            assert_eq!(peaks.saved["demo"]["test"]["run-1"], (3, 22));
+        }
+    }
+
+    /// One failed read marked the peer's file as read, and the next pass wrote over
+    /// peaks it had never merged.
+    #[test]
+    fn a_failed_read_is_tried_again_and_never_replaces_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".peaks");
+        // Neither mode changes the file's version.
+        let mode = |bits| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        let mut peer = open(&dir);
+        pass(&mut peer, "run-1", "compiler", 1, 22);
+        peer.publish().unwrap();
+        mode(0);
+        let mut peaks = open(&dir);
+        pass(&mut peaks, "run-2", "test", 2, 7);
+        // Root reads it all the same.
+        if std::fs::read(&file).is_err() {
+            assert!(peaks.publish().is_err());
+            assert_eq!(peaks.expected("demo", "compiler", 10, 0), None);
+        }
+        // Admission goes on from memory.
+        assert_eq!(peaks.expected("demo", "test", 10, 0), Some(7));
+        mode(0o600);
+        peaks.refresh();
+        assert_eq!(peaks.expected("demo", "compiler", 10, 0), Some(22));
+        peaks.publish().unwrap();
+        peer.refresh();
+        assert_eq!(peer.expected("demo", "test", 10, 0), Some(7));
     }
 
     /// hgl-ai#3154: the incoming builder had read its history before the
@@ -229,16 +353,9 @@ mod tests {
     fn processes_share_peaks_and_an_unreadable_file_keeps_what_is_known() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(".peaks");
-        let open = || {
-            let mut peaks = Peaks::default();
-            peaks.share(file.clone());
-            peaks
-        };
-        let (mut old, mut new) = (open(), open());
+        let (mut old, mut new) = (open(&dir), open(&dir));
         let pass = |peaks: &mut Peaks, id: &str, name: &str, bytes| {
-            let mut step = StepSummary::new(name, StepStatus::Pass);
-            step.peak_bytes = Some(bytes);
-            assert!(peaks.record("demo", id, &step));
+            pass(peaks, id, name, 1, bytes);
             peaks.publish().unwrap();
         };
         pass(&mut old, "run-1", "compiler", 22);
@@ -249,13 +366,13 @@ mod tests {
         pass(&mut new, "run-2", "test", 7);
         pass(&mut old, "run-3", "fmt", 1);
         for step in ["compiler", "test", "fmt"] {
-            assert!(open().expected("demo", step, 10, 0).is_some(), "{step}");
+            assert!(open(&dir).expected("demo", step, 10, 0).is_some(), "{step}");
         }
         std::fs::write(&file, "{").unwrap();
         new.refresh();
         assert_eq!(new.expected("demo", "compiler", 10, 0), Some(22));
         // The next pass writes a whole file again.
         pass(&mut new, "run-4", "compiler", 23);
-        assert_eq!(open().expected("demo", "compiler", 10, 0), Some(23));
+        assert_eq!(open(&dir).expected("demo", "compiler", 10, 0), Some(23));
     }
 }

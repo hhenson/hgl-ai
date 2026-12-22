@@ -1357,6 +1357,63 @@ fn a_waiting_step_shows_what_holds_it_until_it_starts() {
     assert_eq!(statuses(&result.summary), [StepStatus::Pass]);
 }
 
+/// `step_max_parallel` over a 12 GiB pool.
+fn set_width(host: &super::admission::Host, width: u32) {
+    let cfg = crate::config::Builder {
+        step_pool_gib: Some(12),
+        step_reserve_gib: Some(0),
+        step_max_parallel: Some(width),
+        // No step is small enough to pass a protected request.
+        step_small_mib: Some(0),
+        ..Default::default()
+    };
+    host.adjust(&cfg).unwrap();
+}
+
+/// As in v2's #3152: the steps already running can fill a lowered width. The step still
+/// queued cannot start then, so it holds back no other build.
+#[test]
+fn a_build_full_at_a_lowered_width_withdraws_its_request() {
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let time = host.script_clock();
+    let peer = host.build().client(|| {});
+    let build = pooled_build(
+        &host,
+        &[
+            ("a", 1, Some("a")),
+            ("b", 1, Some("b")),
+            ("large", 12, Some("c")),
+        ],
+    );
+    let release = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        if step.name != "large" {
+            release.wait();
+        }
+        pass()
+    });
+    // Whether the peer waited before the change, and after it.
+    let (mut held, mut after) = (None, None);
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        let waits = s.admission.as_ref().is_some_and(|w| w.step == "large");
+        match held {
+            None if waits => {
+                time(120);
+                held = Some(peer.take(1 << 30, false).is_none());
+                set_width(&host, 2);
+            }
+            Some(true) if !waits && after.is_none() => {
+                after = Some(peer.take(1 << 30, false).is_none());
+                release.open();
+                release.open();
+            }
+            _ => {}
+        }
+    });
+    assert_eq!((held, after), (Some(true), Some(false)));
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+}
+
 #[test]
 fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;

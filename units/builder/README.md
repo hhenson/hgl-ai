@@ -90,13 +90,18 @@ figure while the builder runs, with one command:
 
     hgl-ai rules set builder.step_backfill_seconds.HOST 60 --reason TEXT
 
-`null` in place of the value brings the host file's figure back, and
-`hgl-ai rules revert` undoes a change. The builder follows `doc.rules.rules`
-and applies a change to waiting steps at once. A running step keeps its
-grant. The builder checks all of a host's figures together: with a bad one
-the last good set stays in force. A step that asks for more than a smaller
-pool ends as not run, as at a start with that pool. A change of
-`concurrency` needs a restart.
+`null` in place of the value brings the host file's figure back, and `hgl-ai
+rules revert` undoes a change. The builder follows `doc.rules.rules` and
+applies a change to waiting steps at once. A running step keeps its grant.
+The builder checks all of a host's figures together: with a bad one the last
+good set stays in force. A pool that is smaller than the host file's and too
+small for a built-in check is bad too, and the refusal names the check. A
+change of `concurrency` needs a restart.
+
+A step that asks for more than the pool ends as not run only if the pool was
+never that large since the builder started. Where a figure made the pool
+smaller, the step waits for a larger one and holds no other step back. Its
+build keeps its place among the builds at a time.
 
 `builder resources [HOST]` shows `doc.builder.resources.<host>`: the figures
 in force, since when and from which revision of the rules, the pool's bytes,
@@ -104,7 +109,10 @@ and what was refused and why. The builder logs each change with the old and
 the new value.
 
 The builder processes of a lane share the peaks of their steps in
-`ledger/.peaks`, so a handover loses none.
+`ledger/.peaks`, so a handover loses none. The newest runs are those that
+completed last. Their waiting steps form one line, by the time each joined:
+an earlier step that fits goes before a small step that would pass a
+protected request, in either process.
 
 While the first ready step of a running build waits for memory, the build's
 `status.json` in its log directory has `admission`: the step, what holds it

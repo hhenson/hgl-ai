@@ -130,6 +130,22 @@ pub(crate) fn generated_checks(purpose: &str) -> impl Iterator<Item = &'static s
         .filter(move |check| !main || *check != "change")
 }
 
+/// A built-in check as a step. It has no limit of its own, so it asks for the default.
+fn check_step(check: &str, run: &str) -> Result<crate::recipe::Step> {
+    let step = json!({"name":format!("checks-{check}"),"run":run});
+    Ok(serde_json::from_value(step)?)
+}
+
+/// The built-in check that asks for the most memory, and the bytes.
+pub(crate) fn largest_check() -> (String, u64) {
+    let checks = generated_checks("change").map(|check| {
+        let step = check_step(check, "").expect("a built-in check is a step");
+        (step.memcap_bytes(), step.name)
+    });
+    let (bytes, name) = checks.max().expect("there are built-in checks");
+    (name, bytes)
+}
+
 pub(crate) fn reserved_check(step: &crate::recipe::Step) -> bool {
     step.name.starts_with("checks-")
 }
@@ -148,9 +164,7 @@ pub(crate) fn add_checks(
             String::new()
         };
         let run = format!("{checks} {check}{base}");
-        steps.push(serde_json::from_value(
-            json!({"name":format!("checks-{check}"),"run":run}),
-        )?);
+        steps.push(check_step(check, &run)?);
     }
     ensure!(
         !recipe.steps.iter().any(reserved_check),

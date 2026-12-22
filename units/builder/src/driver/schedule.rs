@@ -245,6 +245,9 @@ impl<'a> Schedule<'a> {
     ) -> Result<Dispatch, Idle> {
         self.waiting = None;
         if self.unreachable || running >= width {
+            if let Some((_, client)) = admission {
+                client.withdraw_all();
+            }
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
         let active = self.slots.iter().filter(|s| {
