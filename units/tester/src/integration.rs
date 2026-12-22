@@ -44,7 +44,7 @@ fn build_doc(p: &Player, event: &Value) -> Value {
     if ask.is_string() {
         doc["asked"] = of("ready-worker.json");
         let body = &mut doc["asked"]["request"]["body"];
-        for k in ["purpose", "test", "for"] {
+        for k in ["purpose", "unit", "test", "for"] {
             if let Some(v) = event["body"].get(k) {
                 body[k] = v.clone();
             }

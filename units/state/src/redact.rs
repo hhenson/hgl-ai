@@ -49,6 +49,20 @@ pub fn escape(s: &str) -> String {
         .into_owned()
 }
 
+/// Rendered JSON for a terminal: each character that [`escape`] would escape
+/// inside a string becomes its JSON escape, so a reader still gets the value.
+pub fn escape_json(json: &str) -> String {
+    static HIDDEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"[{UNPLAIN}&&[^ \n]]")).expect("hidden class"));
+    HIDDEN
+        .replace_all(json, |m: &regex::Captures<'_>| {
+            m[0].encode_utf16()
+                .map(|unit| format!("\\u{unit:04x}"))
+                .collect::<String>()
+        })
+        .into_owned()
+}
+
 /// Mask sensitive text, escape control characters and bound the rendered bytes.
 pub fn single_line(s: &str, max_bytes: usize) -> String {
     let mut escaped = escape(&redact(s));

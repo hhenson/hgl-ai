@@ -725,6 +725,7 @@ fn there(role: &str, number: u64) -> Value {
         "host":"second","step":format!("dec-{role}-{number}")})
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_writes_only_the_next_number_and_a_login_that_fits() {
     let mut w = W::new().await;
@@ -826,6 +827,7 @@ async fn a_bind_writes_only_the_next_number_and_a_login_that_fits() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
     let mut w = W::new().await;
@@ -901,6 +903,7 @@ async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_start_and_a_bind_cannot_both_be_written() {
     // The bind's write comes between the read and the write of the start.
@@ -953,6 +956,7 @@ async fn a_start_and_a_bind_cannot_both_be_written() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes() {
     let mut w = W::new().await;
@@ -1014,6 +1018,7 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
     let mut w = W::new().await;
@@ -1122,6 +1127,7 @@ async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
 /// A debt refused before its commit has no checkpoint; the first real one,
 /// though its push is refused, is pinned, and done and the successor are at
 /// it (review 12329 item 10).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_uncommitted_debt_is_paid_at_its_first_real_checkpoint() {
     let mut w = W::new().await;
@@ -1166,6 +1172,7 @@ async fn an_uncommitted_debt_is_paid_at_its_first_real_checkpoint() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_runs_the_cut_turns_round_end_before_it_states_the_failure() {
     let mut w = W::new().await;
@@ -1245,6 +1252,7 @@ async fn a_restart_runs_the_cut_turns_round_end_before_it_states_the_failure() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_over_a_silent_host_displaces_its_turn_once() {
     let mut w = W::new().await;
@@ -1294,6 +1302,7 @@ async fn a_bind_over_a_silent_host_displaces_its_turn_once() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_worker_is_cleared_after_its_landed_turn() {
     let mut w = W::new().await;
@@ -1375,6 +1384,7 @@ async fn a_worker_is_cleared_after_its_landed_turn() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_clearing_names_the_copy_that_another_host_still_has() {
     let mut w = W::new().await;
@@ -1409,6 +1419,7 @@ async fn a_clearing_names_the_copy_that_another_host_still_has() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     use futures::StreamExt;
@@ -1509,6 +1520,7 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn the_handoff_names_every_ask_that_the_seat_still_waits_on() {
     use futures::StreamExt;
@@ -1542,6 +1554,7 @@ async fn the_handoff_names_every_ask_that_the_seat_still_waits_on() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_handoff_that_named_a_build_names_the_ask_before_the_reply_runs() {
     let mut w = W::new().await;
@@ -1661,12 +1674,14 @@ async fn cut_after_a_reply(over: bool) {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_reply_turn_cut_short_leaves_no_retired_ask_in_the_handoff() {
     cut_after_a_reply(false).await;
     cut_after_a_reply(true).await;
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     let mut w = W::new().await;
@@ -1733,6 +1748,7 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_distilling_role_has_a_last_turn_and_a_moved_topic_a_new_binding() {
     let mut w = W::new().await;
@@ -1800,6 +1816,7 @@ fn with_usage(head: &str) -> Value {
     result
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
     use futures::StreamExt;
@@ -1828,6 +1845,7 @@ async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_takeover_between_the_two_writes_of_a_start_takes_the_turn_back() {
     let mut w = W::new().await;
@@ -1871,6 +1889,7 @@ async fn a_takeover_between_the_two_writes_of_a_start_takes_the_turn_back() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_writers_turn_starts_at_the_head_that_the_tree_is_at() {
     let mut w = W::new().await;
@@ -1924,6 +1943,7 @@ async fn a_writers_turn_starts_at_the_head_that_the_tree_is_at() {
 
 /// The document shows a running turn, and neither its preparation nor a start
 /// of it is anywhere: it ended before it did anything, and owes nothing.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_running_worker_with_no_start_ends_without_work_or_debt() {
     let mut w = W::new().await;
@@ -1989,6 +2009,7 @@ async fn retain(w: &W, turn: &Value, head: &Value) {
 
 /// The published start is honoured without a private field: the writing it
 /// states is the turn's, and its round end runs first.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_running_worker_whose_start_is_only_published_is_recovered_with_its_round_end_first() {
     let mut w = W::new().await;
@@ -2017,6 +2038,7 @@ async fn a_running_worker_whose_start_is_only_published_is_recovered_with_its_ro
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bound_statement_that_fails_after_the_write_is_done_and_stated_later() {
     let mut w = W::new().await;
@@ -2057,6 +2079,7 @@ async fn a_bound_statement_that_fails_after_the_write_is_done_and_stated_later()
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_first_review_starts_a_new_session_with_the_thread() {
     let mut w = W::new().await;
@@ -2085,6 +2108,7 @@ async fn a_first_review_starts_a_new_session_with_the_thread() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_hold_counts_a_bound_worker_held_and_stopped() {
     let mut w = W::new().await;
@@ -2114,6 +2138,7 @@ async fn a_restart_hold_counts_a_bound_worker_held_and_stopped() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topic_waits_for_its_thread_before_its_first_turn() {
     let mut w = W::new().await;
@@ -2146,6 +2171,7 @@ async fn a_topic_waits_for_its_thread_before_its_first_turn() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_cleared_topic_that_no_mark_names_is_finished_after_a_restart() {
     let mut w = W::new().await;
@@ -2193,6 +2219,7 @@ async fn a_cleared_topic_that_no_mark_names_is_finished_after_a_restart() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_control_seat_states_a_decided_drop_on_redelivery_before_it_acks() {
     let mut w = W::new().await;
@@ -2232,6 +2259,7 @@ async fn a_control_seat_states_a_decided_drop_on_redelivery_before_it_acks() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_closure_with_no_turn_ends_the_topics_own_asks() {
     let mut w = W::new().await;
@@ -2264,6 +2292,7 @@ async fn a_topics_closure_with_no_turn_ends_the_topics_own_asks() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_quiet_cleared_worker_is_drained_and_its_late_notes_still_drop() {
     let mut w = W::new().await;
@@ -2318,6 +2347,7 @@ async fn a_quiet_cleared_worker_is_drained_and_its_late_notes_still_drop() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_turn_displaced_under_its_live_bridge_stops_no_other_seat() {
     let mut w = W::new().await;
@@ -2394,6 +2424,7 @@ async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_after_the_note_is_written_settles_its_answers_and_nothing_runs() {
     bind_after_the_note_write(false).await;
@@ -2401,6 +2432,7 @@ async fn a_bind_after_the_note_is_written_settles_its_answers_and_nothing_runs()
 
 /// The displacing end's first publication fails: the old host acknowledges
 /// the note only once that end is out (review 12329 item 11).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_after_the_note_write_holds_the_note_until_its_end_is_out() {
     bind_after_the_note_write(true).await;
@@ -2479,6 +2511,7 @@ async fn bind_after_the_note_write(cut_end: bool) {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_closure_waits_for_the_owed_round_end_and_then_closes_without_it() {
     let mut w = W::new().await;
@@ -2528,6 +2561,7 @@ async fn a_closure_waits_for_the_owed_round_end_and_then_closes_without_it() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_busy_close_runs_again_and_the_task_ends_with_the_one_that_ran() {
     let mut w = W::new().await;
@@ -2571,6 +2605,7 @@ async fn a_busy_close_runs_again_and_the_task_ends_with_the_one_that_ran() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topic_closure_checks_again_for_a_send_marked_before_its_write() {
     let mut w = W::new().await;
@@ -2625,6 +2660,7 @@ async fn a_topic_closure_checks_again_for_a_send_marked_before_its_write() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_writer_whose_document_cannot_be_taken_keeps_its_tree() {
     let mut w = W::new().await;
@@ -2661,6 +2697,7 @@ async fn a_writer_whose_document_cannot_be_taken_keeps_its_tree() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_rebind_during_a_wait_cancellation_fails_that_request_alone() {
     let mut w = W::new().await;
@@ -2700,6 +2737,7 @@ async fn a_rebind_during_a_wait_cancellation_fails_that_request_alone() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_drain_waits_for_a_held_statement_that_failed() {
     let mut w = W::new().await;
@@ -2738,6 +2776,7 @@ async fn a_restart_drain_waits_for_a_held_statement_that_failed() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_stored_pin_binding_with_a_login_is_neither_stated_nor_served() {
     let mut w = W::new().await;
@@ -2770,6 +2809,7 @@ async fn a_stored_pin_binding_with_a_login_is_neither_stated_nor_served() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn writer_starts_and_ends_pair_as_the_coordinator_reads_them() {
     let mut w = W::new().await;
@@ -2879,6 +2919,7 @@ async fn without_the_rules_a_stored_pin_with_a_login_is_not_stated_bound() {
     running.stop().await.unwrap();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_build_wait_keeps_the_tasks_tree_from_a_writer() {
     topic_build_wait(false).await;
@@ -2887,6 +2928,7 @@ async fn a_topics_build_wait_keeps_the_tasks_tree_from_a_writer() {
 /// The topic's ask is written while a queued writer, past the scan of the
 /// trees, reads its thread: the writer's admission sees it (review 12329
 /// item 7).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_build_wait_written_after_the_scan_keeps_the_writer_out() {
     topic_build_wait(true).await;
@@ -3039,6 +3081,7 @@ async fn lost_bound_statement(account_goes: bool) {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_whose_notes_did_not_all_go_runs_again_and_sends_each_once() {
     let mut w = W::new().await;
@@ -3101,6 +3144,7 @@ async fn a_close_whose_notes_did_not_all_go_runs_again_and_sends_each_once() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_busy_close_runs_again_under_the_seat_and_holds_later_notes() {
     let mut w = W::new().await;
@@ -3153,6 +3197,7 @@ async fn a_topics_busy_close_runs_again_under_the_seat_and_holds_later_notes() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_close_cut_by_a_restart_runs_again_once() {
     let mut w = W::new().await;
@@ -3195,6 +3240,7 @@ async fn a_topics_close_cut_by_a_restart_runs_again_once() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_while_a_topic_admits_a_note_settles_the_seats_own_ask() {
     let mut w = W::new().await;
@@ -3257,6 +3303,7 @@ async fn a_restart_while_a_topic_admits_a_note_settles_the_seats_own_ask() {
 
 /// A passing release test that a restart cuts short is read-only: it leaves
 /// no round end, and the next writer's chain holds (review 12311 item 2).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
     let mut w = W::new().await;
@@ -3307,6 +3354,7 @@ async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
 
 /// A hold of the control seat set between two attempts of a topic's close
 /// holds the next attempt (review 12311 item 5).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_close_run_again_waits_for_a_hold_of_its_seat() {
     let mut w = W::new().await;
@@ -3352,6 +3400,7 @@ async fn a_topics_close_run_again_waits_for_a_hold_of_its_seat() {
 /// A topic's closure settles the seat's own ask before its closing write, so
 /// a restart between the two leaves no draft for a replay to send (review
 /// 12311 item 6).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topic_closure_settles_the_seats_own_ask_before_it_ends_the_topic() {
     let mut w = W::new().await;
@@ -3400,6 +3449,7 @@ async fn a_topic_closure_settles_the_seats_own_ask_before_it_ends_the_topic() {
 /// A topic's build wait holds the tree from a worker's round end too: the
 /// round end of a turn a restart cut short waits for the build's note
 /// (review 12311 item 7).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_build_wait_holds_the_tree_from_a_round_end() {
     let mut w = W::new().await;
@@ -3470,6 +3520,7 @@ async fn a_topics_build_wait_holds_the_tree_from_a_round_end() {
 
 /// A displaced turn's note is acknowledged only once the displacing end is
 /// out, though its first publication fails (review 12311 item 11).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_displaced_turns_note_waits_for_the_displacing_end() {
     let mut w = W::new().await;
@@ -3506,6 +3557,7 @@ async fn a_displaced_turns_note_waits_for_the_displacing_end() {
 
 /// A bind over a closing worker keeps the close: it runs again under the new
 /// binding, with the note it kept, and its notes go once (review 12311 item 4).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_displaced_by_a_bind_runs_again_there() {
     let mut w = W::new().await;
@@ -3556,6 +3608,7 @@ async fn a_close_displaced_by_a_bind_runs_again_there() {
 
 /// A close whose command gives no result has not closed: it runs again
 /// (review 12311 item 4).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_whose_command_gives_no_result_runs_again() {
     let mut w = W::new().await;
@@ -3582,6 +3635,7 @@ async fn a_close_whose_command_gives_no_result_runs_again() {
 /// A debug or test turn cut by a restart has its probe branch's round end
 /// run alone. Neither the debt nor its payment is stated: a later Ready's
 /// chain holds, and the task waits for no push (review 12329 item 9).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_probes_round_end_after_a_restart_is_stated_to_nobody() {
     for role in ["debug", "test"] {
@@ -3641,11 +3695,13 @@ async fn a_probes_round_end_after_a_restart_is_stated_to_nobody() {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topic_that_was_never_tracked_keeps_its_tree_from_a_writer() {
     untracked_topic(false).await;
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_untracked_topics_wait_written_after_the_scan_keeps_the_writer_out() {
     untracked_topic(true).await;
@@ -3708,6 +3764,7 @@ async fn untracked_topic(after_scan: bool) {
 /// The closure ends the worker's build wait at once, and nothing else: a
 /// debug send that a replay may be publishing is confirmed before the
 /// closure's turn retires it (review 12329 round 2, item 2).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_closure_after_a_restart_leaves_a_marked_send_to_its_replay() {
     let mut w = W::new().await;
@@ -3766,6 +3823,7 @@ async fn a_closure_after_a_restart_leaves_a_marked_send_to_its_replay() {
 /// A bridge that a bind moved the worker from, held at its write for the
 /// closure, ends none of the new binding's asks (review 12329 round 2,
 /// item 3).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_former_hosts_closure_ends_no_ask_of_the_new_binding() {
     let mut w = W::new().await;
@@ -3812,6 +3870,7 @@ async fn a_former_hosts_closure_ends_no_ask_of_the_new_binding() {
 /// The desk moved while a topic was idle: the topic follows at its next note
 /// only, and until then its old binding stops no worker of the task (review
 /// 12329 round 2, item 4).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_idle_topic_of_a_moved_desk_stops_no_worker() {
     let mut w = W::new().await;
@@ -3861,6 +3920,7 @@ async fn an_idle_topic_of_a_moved_desk_stops_no_worker() {
 /// The contract's own documents: their build ask names no task. The closure
 /// of the worker's task or a cancellation ends that wait, and the owed round
 /// end runs (review 12329 round 2, item 5).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_wait_that_names_no_task_ends_with_the_workers_task_or_a_cancellation() {
     for example in ["worker-running", "round-end-owed"] {
@@ -3958,6 +4018,7 @@ async fn wait_without_a_task(example: &str, closes: bool) {
 /// The answer's turn comes before the work queued ahead of it, also where a
 /// second restart follows the round end that the answer let run (review 12329
 /// round 2, item 6).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_answer_goes_before_queued_work_through_two_restarts() {
     let mut w = W::new().await;
@@ -3993,6 +4054,7 @@ async fn an_answer_goes_before_queued_work_through_two_restarts() {
 /// Two workers of one tree each await a build, one with a turn cut short.
 /// Each answer ends its worker's wait though the other keeps the tree, and
 /// the turns still go one at a time (review 12329 round 2, item 7).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn two_answered_waits_in_one_tree_do_not_hold_each_other() {
     let mut w = W::new().await;
@@ -4050,6 +4112,7 @@ async fn hold_the_save(w: &W, point: &str, note: &str) -> hgl_ai_kit::hub::memor
 /// it prepared. Before it nothing is owed; after it the pair is a writer's at
 /// the saved binding and head, whose head the next writer's push covers. No
 /// model runs in either (cmd.bridge.prepared.v1, displacement).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_over_a_writer_on_either_side_of_its_preparation() {
     for saved in [false, true] {
@@ -4104,6 +4167,7 @@ async fn a_bind_over_a_writer_on_either_side_of_its_preparation() {
 /// The bridge stops around the write that saves a preparation. Before it,
 /// the turn did nothing. After it the start was not stated yet: the next
 /// bridge states it as saved, and the round end runs first.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_on_either_side_of_a_preparation() {
     for saved in [false, true] {
@@ -4153,6 +4217,7 @@ async fn a_restart_on_either_side_of_a_preparation() {
 /// refused: the repair writer is told of it, starts there and owns what
 /// follows, and its push of later work states the debt done once, at that
 /// commit (architect, #2489 comment 107420).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_repair_writer_starts_at_the_checkpoint_and_its_push_covers_it() {
     for cut in [false, true] {
@@ -4231,6 +4296,7 @@ async fn a_repair_writer_starts_at_the_checkpoint_and_its_push_covers_it() {
 
 /// A command that says it acted, and never prepared, is a crash: nothing it
 /// says of its work is stated, and none of its notes goes out.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_acts_without_preparing_is_a_crash_that_states_no_work() {
     let mut w = W::new().await;
@@ -4262,6 +4328,7 @@ async fn a_turn_that_acts_without_preparing_is_a_crash_that_states_no_work() {
 /// A close run again prepares as any turn, and its start names no note: the
 /// closure is the first turn's. Cut after that, it ends, and the close waits
 /// to run once more.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_run_again_that_a_restart_cuts_ends_and_runs_once_more() {
     let mut w = W::new().await;

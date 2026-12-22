@@ -311,6 +311,12 @@ async fn an_event_must_restate_the_request_of_its_build() {
     unasked.as_object_mut().unwrap().remove("asked");
     let at = builder.doc_update(&name, unasked, good.revision).await;
     refused(&built, "invalid build document").await;
+    // The build and its event agree on a unit that nobody asked for.
+    let mut other = good.value.clone();
+    assert_eq!(other["unit"], built["body"]["unit"]);
+    other["asked"]["request"]["body"]["unit"] = "another".into();
+    let at = builder.doc_update(&name, other, at.unwrap()).await;
+    refused(&built, "build was asked for another unit").await;
     builder.doc_delete(&name, at.unwrap()).await.unwrap();
     refused(&built, "unknown build").await;
     builder.doc_create(&name, good.value).await.unwrap();
@@ -784,4 +790,94 @@ async fn a_row_that_lost_its_asker_answers_no_renewal() {
 
 fn req_id(req: &Value) -> &str {
     req["body"]["id"].as_str().unwrap()
+}
+
+/// The builder's record cannot be read for now. Requests go on, and the event
+/// is tried again.
+#[tokio::test]
+async fn an_unreachable_build_record_holds_up_no_request() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (packed, server) = pack(&p).await;
+    let id = "20261220-020100-ab0010";
+    let built = ready(&p, worker_seat("impl", "demo"), id, "ask-one", &packed).await;
+    let hub = cut::Cut::new(p.connect("tester"));
+    let (w, mut service) = start_on(hub.clone(), &e, dir.path()).await;
+    let record = format!("doc.builder.build.{id}");
+    hub.fail_next_read(&record);
+    let place = p.give_raw(BUILT, &built).unwrap();
+    service.wait(|s| s.stuck.is_some()).await;
+    let log = fixture(&p, "req.tester.log.v1", "step.json");
+    let reply = ask(&mut p, &mut service, "req.tester.log.v1", &log).await;
+    assert_eq!(reply, Reply::refused("unknown run"));
+    assert!(events(&p, "evt.tester.run").is_empty());
+    p.clock.advance(chrono::Duration::minutes(1));
+    let status = service
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
+        .await;
+    assert_eq!(status.handled.last().unwrap().2, Handled::Done);
+    w.drained().await;
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].body["status"], "pass");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+/// Each fits the hub's message limit, and leaves no room for a result.
+#[tokio::test]
+async fn an_event_too_large_for_a_run_is_refused_and_the_next_one_runs() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let mut night = build_doc(&p, &built);
+    night["id"] = "20261219-110000-abcdef".into();
+    night["purpose"] = "artifact".into();
+    night["base_sha"] = night["head"].clone();
+    p.connect("builder")
+        .doc_create("doc.builder.build.20261219-110000-abcdef", night)
+        .await
+        .unwrap();
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut tick = fixture(&p, "evt.scheduler.tick.v1", "slot.json");
+    tick["body"]["schedule"] = "nightly".into();
+    let mut places = Vec::new();
+    for (contract, event) in [
+        ("evt.builder.built.v1", &built),
+        ("evt.scheduler.tick.v1", &tick),
+    ] {
+        let mut large = event.clone();
+        large["env"]["id"] = format!("large-{}", places.len()).into();
+        large["env"]["about"]["extra"] = "x".repeat(900 << 10).into();
+        assert!(
+            serde_json::to_vec(&large).unwrap().len() < hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES
+        );
+        places.push(p.give_raw(contract, &large).unwrap());
+    }
+    places.push(p.give_raw("evt.builder.built.v1", &built).unwrap());
+    let last = places.last().unwrap();
+    let status = service
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
+        .await;
+    assert_eq!(status.stuck, None);
+    let of = |place: &Place| {
+        let mut all = status.handled.iter();
+        all.find(|(at, _, _)| at == place).unwrap().2.clone()
+    };
+    let large = Handled::Refused("test request leaves no space for results".into());
+    assert_eq!(
+        places.iter().map(of).collect::<Vec<_>>(),
+        [large.clone(), large, Handled::Done]
+    );
+    w.drained().await;
+    assert_eq!(events(&p, "evt.tester.verdict").len(), 1);
+    let h = p.connect("tester");
+    assert_eq!(h.doc_keys("doc.tester.run.").await.unwrap().len(), 1);
+    assert!(h.doc_keys("doc.tester.nightly.").await.unwrap().is_empty());
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
 }

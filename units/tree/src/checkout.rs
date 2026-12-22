@@ -261,7 +261,11 @@ impl Trees {
         let _guard = self.lock_clone(&place.repo)?;
         self.verify_checkout(&place.dir, &place.repo)?;
         let (_, tips) = self.pushed_heads(&place.dir.join("src"), &place.repo, "")?;
-        self.safe_to_move(&place.dir, file, &tips)?;
+        // A build needs its commit on the forge now: a head kept from before will not do.
+        let head = self.clean_head(&place.dir, &file.repo)?;
+        if !self.published(&place.dir, file, &head, &tips)? {
+            return Err(unpushed());
+        }
         Ok(())
     }
 
@@ -478,12 +482,29 @@ impl Trees {
         tips: &[String],
     ) -> Result<String> {
         let head = self.clean_head(dir, &file.repo)?;
-        if !self.published(dir, file, &head, tips)? {
-            return Err(TreeError::BranchBlocked(
-                "unpushed commit in checkout or local branch".into(),
-            ));
+        if !self.proved(dir, file, &head, tips)? {
+            return Err(unpushed());
         }
         Ok(head)
+    }
+
+    /// [`Trees::published`], where a head that this place proved before still counts: its
+    /// branch can be rebased or gone since (hgl-ai#3056). Another local tip needs the forge.
+    pub(crate) fn proved(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        head: &str,
+        tips: &[String],
+    ) -> Result<bool> {
+        if !place::kept_head(dir, head) {
+            return self.published(dir, file, head, tips);
+        }
+        let src = dir.join("src");
+        match self.local_tip(&src, file)? {
+            Some(tip) if tip != head => self.is_pushed(&src, &tip, tips),
+            _ => Ok(true),
+        }
     }
 
     pub(crate) fn published(
@@ -660,6 +681,10 @@ impl Trees {
         }
         Ok(())
     }
+}
+
+pub(crate) fn unpushed() -> TreeError {
+    TreeError::BranchBlocked("unpushed commit in checkout or local branch".into())
 }
 
 fn seed_output(source: &Path, target: &Path) -> Result<()> {

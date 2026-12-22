@@ -439,6 +439,12 @@ const HEAD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
 const NEXT: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
 const MAIN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344";
 const REVIEWER: &str = "gemini-4-neon";
+const FINAL: &str = "gemini-4-carbon";
+/// The first turn of the task, and the head that it starts at.
+const TURN: (&str, &str) = (
+    "20261219T083000Z-host-a-impl-1-1",
+    "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+);
 
 /// The first task's change at a head.
 fn at(head: &str) -> About {
@@ -452,8 +458,10 @@ fn at(head: &str) -> About {
 }
 
 impl Played {
-    /// What the forge says of the change at `head`, and that it is Ready.
-    async fn offer(&self, turn: &str, start: &str, head: &str, files: &str) {
+    /// What the forge says of the change that this family wrote at `head`,
+    /// and that it is Ready.
+    async fn offer(&self, family: &str, turn: (&str, &str), head: &str, files: &str) {
+        let (turn, start) = turn;
         let forge = async |name: &str, kind: &str| {
             let path = format!("forge/evt.forge.pr.v1.examples/ok/{name}");
             let mut body = example(&path)["body"].clone();
@@ -466,6 +474,7 @@ impl Played {
         };
         let mut ended = example("bridge/evt.bridge.turn.v2.examples/ok/ended")["body"].clone();
         ended["id"] = json!(turn);
+        ended["family"] = json!(family);
         ended["seat"]["repo"] = json!("hgl-ai");
         ended["seat"]["issue"] = json!(FIRST);
         ended["task"] = json!({"repo":"hgl-ai","issue":FIRST});
@@ -488,18 +497,18 @@ impl Played {
     }
 
     /// The reviewer's receipt for the request that it got.
-    async fn review(&self, request: &Message, verdict: &str) {
+    async fn review(&self, request: &Message, model: &str, verdict: &str) {
         let seat = request.env.recipient().unwrap();
         let about = request.env.about.clone().unwrap();
         let body = json!({"repo":"hgl-ai","pr":40,"head":about.head,"main":MAIN,"reviewer":seat,
-            "family":"gemini","model":REVIEWER,"receipt_effort":"high","verdict":verdict,
+            "family":"gemini","model":model,"receipt_effort":"high","verdict":verdict,
             "evidence":"P1 `src/a.rs:3` wrong",
             "receipt_checkout":{"request":request.place.seq,"main":MAIN,"base":"main"}});
         let receipt = Draft::new("evt.roles.receipt", body)
             .v(2)
-            .id(format!("receipt-{verdict}"))
+            .id(format!("receipt-{model}-{verdict}"))
             .from_parts(seat, "reviewer")
-            .binding("codex-b", REVIEWER);
+            .binding("codex-b", model);
         self.bridge.publish(receipt.about(about)).await.unwrap();
     }
 }
@@ -523,37 +532,29 @@ async fn the_built_program_takes_a_task_from_ready_through_a_send_back_to_its_la
     // N is 1: the second task waits all the way.
     played.label(FIRST).await;
     played.label(SECOND).await;
-    let mut status = example("lander/evt.lander.status.v1.examples/ok/ready")["body"].clone();
-    for (k, v) in [("repo", json!("hgl-ai")), ("pr", json!(40))] {
-        status[k] = v;
-    }
-    status["head"] = json!(HEAD);
-    status["main"] = json!(MAIN);
-    let status = Draft::new("evt.lander.status", status).id("status");
-    played.lander.publish(status.about(at(HEAD))).await.unwrap();
     let _program = Program::start(&settings);
     let author = played.bind(&mut binds).await;
     played.notes(&author, &["note.assign"]).await;
 
-    let start = "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695";
-    let turn = "20261219T083000Z-host-a-impl-1-1";
-    played.offer(turn, start, HEAD, "opened-with-files").await;
+    played
+        .offer("claude", TURN, HEAD, "opened-with-files")
+        .await;
     let reviewer = played.bind(&mut binds).await;
     let first = played.notes(&reviewer, &["note.review"]).await.remove(0);
-    played.review(&first, "findings").await;
+    played.review(&first, REVIEWER, "findings").await;
     let back = played.notes(&author, &["note.sendback"]).await.remove(0);
     assert!(back.body["text"].as_str().unwrap().contains("src/a.rs:3"));
 
-    let turn = "20261219T093000Z-host-a-impl-1-2";
+    let turn = ("20261219T093000Z-host-a-impl-1-2", HEAD);
     played
-        .offer(turn, HEAD, NEXT, "synchronized-with-files")
+        .offer("claude", turn, NEXT, "synchronized-with-files")
         .await;
     // The same reviewer looks again at the corrected head, with no new bind.
     let again = played.notes(&reviewer, &["note.review"]).await.remove(0);
     let about = again.env.about.as_ref().unwrap();
     assert_eq!(about.head.as_deref(), Some(NEXT));
     assert_eq!(again.body["review"]["round"], 2);
-    played.review(&again, "clean").await;
+    played.review(&again, REVIEWER, "clean").await;
     let (ask, d) = next(&mut asks).await;
     assert_eq!(ask.env.kind, "req.lander.land");
     assert_eq!(ask.env.about.as_ref().unwrap().head.as_deref(), Some(NEXT));
@@ -584,4 +585,44 @@ async fn the_built_program_takes_a_task_from_ready_through_a_send_back_to_its_la
             "note.assign"
         ]
     );
+}
+
+/// Nothing has landed and nothing is queued, so no lander event names `main`
+/// before this ask (#3386).
+#[tokio::test]
+async fn the_built_program_asks_for_the_first_landing_after_both_reviews() {
+    let (live, played, _dir, settings) = rig(|rules| {
+        rules["review"] =
+            example("rules/doc.rules.v2.examples/ok/review-2026-12-19")["review"].clone();
+        rules["models"]["claude-opus-5-5"] = json!({"family":"gpt"});
+        for model in [REVIEWER, FINAL] {
+            rules["models"][model] = json!({"family":"gemini"});
+        }
+        let implement = rules["mix"][0].clone();
+        let offer = |model: &str| json!([{"model":model,"accounts":["codex-b"]}]);
+        rules["mix"] = json!([implement,
+            {"role":"review","class":"complex","models":offer(REVIEWER)},
+            {"role":"review-final","class":"complex","models":offer(FINAL)}]);
+    })
+    .await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    let mut asks = played.lander.requests("lander").await.unwrap();
+    played.label(FIRST).await;
+    let _program = Program::start(&settings);
+    let author = played.bind(&mut binds).await;
+    played.notes(&author, &["note.assign"]).await;
+    played.offer("gpt", TURN, HEAD, "opened-with-files").await;
+    for model in [REVIEWER, FINAL] {
+        let reviewer = played.bind(&mut binds).await;
+        let request = played.notes(&reviewer, &["note.review"]).await.remove(0);
+        played.review(&request, model, "clean").await;
+    }
+    let (ask, d) = next(&mut asks).await;
+    assert_eq!(ask.env.kind, "req.lander.land");
+    assert_eq!(ask.env.about.as_ref().unwrap().head.as_deref(), Some(HEAD));
+    let reply = Reply::done().body(&ask.env.id);
+    played.lander.answer(&ask, reply).await.unwrap();
+    d.ack().await.unwrap();
+    let events = stored(&live, EVENTS).await;
+    assert!(events.iter().all(|kind| !kind.starts_with("evt.lander.")));
 }

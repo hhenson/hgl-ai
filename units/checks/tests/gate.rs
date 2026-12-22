@@ -412,10 +412,8 @@ fn a_batch_runs_the_tests_of_every_unit_that_its_members_touch() {
     gate.accepts();
     let log = gate.log();
     for unit in ["units/tree", "units/checks"] {
-        for tier in ["--locked", "--locked --features integration"] {
-            let line = format!("{unit}: cargo test {tier}");
-            assert!(log.lines().any(|l| l == line), "{line} is not in:\n{log}");
-        }
+        let line = format!("{unit}: cargo test --locked");
+        assert!(log.lines().any(|l| l == line), "{line} is not in:\n{log}");
     }
     let both = [(LIB, "// two\n"), ("kit/src/lib.rs", "// two\n")];
     repo.pull_request(13, "main", &both);

@@ -112,7 +112,8 @@ refused until #2962.
 - **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
   tail read after the receiver first named it, with the time that EVT was made: in
   an EVT made again the place is taken anew. Evidence counts only after that place. So a branch that left a head and came back needs its evidence again, also
-  if no event told of it.
+  if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
+  or build that is from before the branch's present visit, and the visit's place.
 - **Issues.** The question names the task and each closing issue in the PR's own
   repository, by the risk document. If the refreshed document names one more,
   there is no attempt and the next look asks again.
@@ -217,7 +218,8 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   establish `Proof::Key`. The bridge owns the checkout stamp.
 - `crates/gh/src/tier.rs` supplies label precedence and prefix matching. Pair
   the task-bound comparison with a non-draft read for the same visit to the
-  head. A return requires a newer push (#2791). Only original reviews,
+  head. A later opening with no comparison replaces none (#3377).
+  A return requires a newer push (#2791). Only original reviews,
   signoffs, builds and verdicts after that push count. A new gate can
   restate verified work with its own build and run IDs. Check the union of paths
   from merge base to head and from current main to the verified staged tree.
@@ -280,7 +282,7 @@ both refs before the next holder reconciles the missed push.
 
 ## Limits before live use
 
-- The forge must run the receiver (#3248, #3255) with `landing-attempt.v1` and with
+- The forge must run the receiver with `landing-attempt.v1` (#3358) and with
   hub reads of every bound stream (`contracts/receiver/hub.toml`). `override merge`
   stays closed.
 - Each refresh writes the risk document again, also when nothing changed. One

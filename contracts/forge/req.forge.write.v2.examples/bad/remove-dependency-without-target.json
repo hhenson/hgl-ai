@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "fw-20261221-002",
+    "kind": "req.forge.write",
+    "v": 2,
+    "time": "20261221T090000Z",
+    "sender": "operator",
+    "until": "20261221T090500Z",
+    "reply": "_INBOX.operator.fw-20261221-002"
+  },
+  "body": {
+    "op": "remove_dependency",
+    "key": "op:unwait:hgl-ai-2392:hgl-compiler-2392:1",
+    "issue": {
+      "repo": "hgl-ai",
+      "number": 2392
+    }
+  }
+}

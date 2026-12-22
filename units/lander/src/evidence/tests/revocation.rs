@@ -67,6 +67,38 @@ fn receipt_replay_does_not_cross_the_last_finite_cutoff() {
 }
 
 #[test]
+fn evidence_from_before_the_visit_is_named_and_earns_nothing() {
+    let events = [writer(), review(41, false, MAIN), signoff(42)];
+    let originals = originals(&events).unwrap();
+    let judged = |after: u64, revoked: bool| {
+        let writers = Writers::from_originals(&target(), &originals, |s| s == BASE).unwrap();
+        let reviews = reviews(target(), &originals, &writers, after, |_, _| revoked).unwrap();
+        Checked::from_originals(
+            target(),
+            &[],
+            writers,
+            reviews,
+            |s| s == BASE,
+            |_| unreachable!(),
+        )
+    };
+    let counts = judged(40, false);
+    assert!(judge_review(&counts).is_ok() && counts.require_signoff().is_ok());
+    let past = judged(42, false);
+    assert!(past.receipts.is_empty());
+    let receipt = judge_review(&past).unwrap_err().to_string();
+    let signoff = past.require_signoff().unwrap_err().to_string();
+    for (why, at) in [(&receipt, "seq 41"), (&signoff, "EVT 42")] {
+        assert!(why.contains(at), "{why}");
+        assert!(why.contains("present visit"), "{why}");
+        assert!(why.contains("after EVT 42"), "{why}");
+    }
+    // A revoked one does not count at any visit.
+    let revoked = judged(42, true).require_signoff().unwrap_err().to_string();
+    assert!(revoked.contains("revoked bridge identity"), "{revoked}");
+}
+
+#[test]
 fn only_a_distinct_signoff_can_replace_a_revoked_original() {
     let original = signoff(LIMIT);
     let mut copy = original.clone();
