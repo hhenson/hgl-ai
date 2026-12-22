@@ -748,6 +748,80 @@ done
     }
 }
 
+// A command the seat runs reads the host file the flag named, as the seat does:
+// the child's environment names it. Without the flag the environment is the
+// caller's, and the unselected default stays denied.
+#[test]
+fn a_command_the_seat_runs_reads_the_explicit_host_file() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["task", "host", ".config/hgl-ai", "login/sessions/mine"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let default = ".config/hgl-ai/host.toml";
+    let explicit = "host/explicit.toml";
+    for name in ["binding.json", "task/source", default, explicit] {
+        fs::write(root.join(name), format!("{name}\n")).unwrap();
+    }
+    // The nested command resolves the host file as the kit does: the
+    // variable, else the default under HOME.
+    let script = r#"#!/bin/sh
+set -eu
+cat -- "${HGL_AI_HOST_FILE:-$HOME/.config/hgl-ai/host.toml}"
+if [ -n "${DENIED:-}" ] && cat -- "$DENIED" 2>/dev/null; then exit 11; fi
+"#;
+    let unit = ["--binding", "binding.json", "--cwd", "task"];
+    let cases: [(&[&str], &str, &str); 3] = [
+        (
+            &["--host-file", explicit, "run"],
+            "host/explicit.toml\n",
+            default,
+        ),
+        (
+            &["--host-file=host/explicit.toml", "run"],
+            "host/explicit.toml\n",
+            default,
+        ),
+        (&["run"], ".config/hgl-ai/host.toml\n", explicit),
+    ];
+    for adaptor in ["seat-agy", "seat-codex", "seat-claude"] {
+        let seat = root.join(adaptor);
+        fs::write(&seat, script).unwrap();
+        fs::set_permissions(&seat, fs::Permissions::from_mode(0o700)).unwrap();
+        let program = format!("./{adaptor}");
+        for (kit, expected, denied) in cases {
+            let args = [
+                &[
+                    "1G",
+                    "--profile",
+                    "reviewer",
+                    "--writable",
+                    "login/sessions/mine",
+                    "--",
+                    program.as_str(),
+                ][..],
+                kit,
+                &unit,
+            ]
+            .concat();
+            let out = cap(&args)
+                .current_dir(&root)
+                .env("HOME", &root)
+                .env_remove("HGL_AI_HOST_FILE")
+                .env_remove("XDG_CONFIG_HOME")
+                .env("DENIED", denied)
+                .output()
+                .unwrap();
+            if checked_sandbox_run(&args, &out) {
+                assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{args:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn stop_is_forwarded_and_reported_once() {
     let args = ["1G", "--", "sh", "-c", "echo ready; exec cat"];

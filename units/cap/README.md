@@ -37,6 +37,10 @@ checkout. Additional writable grants must be disjoint from the checkout.
 Linux requires Landlock ABI 3 for filesystem grants. It grants read access
 to the resolver file even when the system keeps it outside `/etc`.
 
+On Linux a seat's explicit `--host-file` is the one host file granted, and the
+child gets `HGL_AI_HOST_FILE` naming it, so a command the seat runs reads the same
+file. The default stays denied. Without the flag the environment is unchanged.
+
 macOS uses Seatbelt and a per-run process marker. The child gets private
 scratch and, except for `seat-agy run`, a temporary home. Seat adaptors receive the granted
 host file through `HGL_AI_HOST_FILE`. Build and test allow loopback except

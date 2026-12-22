@@ -28,6 +28,15 @@ unit reads the request as late from it on. A request row's `roles` hold of a bri
 asks only (`file.hub.v1`), and rows and grants name units by their declared identity,
 the operator by the common `hub.toml`'s.
 
+`Message::accepted_at()` returns the hub's original storage time for a request
+or reply. A retained retry keeps that record's time and place. Use `place.seq`
+for stream order. The sender's clock remains in `env.time`.
+
+`Place` now has private reader metadata. Replace `Place { stream, seq }`
+literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
+Serialized places still contain only `stream` and `seq`. A bare place has no
+intake time. Use `.with_accepted_at(time)` to supply one in a test.
+
 `Hub::send_note_to` addresses a `Seat` on `note.<key>`. Pass `Seat::note_filters`
 or `SeatKind::note_filters` to `Hub::consume`. Control filters also take the old
 `Hub::send_note` subject. `Seat::key` and `Seat::from_key` handle whole seats,
