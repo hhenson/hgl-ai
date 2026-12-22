@@ -94,6 +94,13 @@
           },
           "description": "Added: every note the turn admitted, written before it starts, so a restart failure names them (evt.bridge.turn notes). Empty only for a turn with no note: a probe, a round end alone, and a turn that the `ready` override started (`override` then names its request)."
         },
+        "matched": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/properties/asks/items"
+          },
+          "description": "Public snapshots keyed by note envelope id. Before reserving the turn read each doc.bridge.note revision, including absence. Reserve turn.notes under the seat revision and durably bind each expected note revision, checked match, source row and recipient privately to this reservation. Fence competing changes to the wait and preserve it and all submission state. Claim doc.bridge.note.end for this turn only at the revision read before reservation. Never refresh a reservation's expected revision or retry a withdrawn turn. On uncertainty, restart or takeover, fence the pending claim at its expected note revision. Create a missing document or rewrite an unended one unchanged. On conflict reread the end. A newer revision with no end also rules out the old claim. A winning fence blocks the delayed claim. Only a proven loss releases that note's reservation with its full wait intact. For a proven claim on the same seat, commit the snapshot here and retire only its wait in one guarded seat write. If a topic admits a parent control's wait, persist the topic snapshot first, then retire the fenced source row under the parent revision. Keep the topic record until both writes finish. Resume either write idempotently before delivery or deciding an end, even after note expiry. Never remove a topic wait in its place. Each key occurs once in turn.notes. Replay uses that snapshot without rematching or consuming twice. Older turns can lack this map."
+        },
         "end_id": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$",
@@ -126,9 +133,10 @@
           "id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            "description": "The original request or evt.roles.asked envelope id, opaque even when it looks like a build id. An owner question keeps its thread id."
           },
           "kind": {
+            "description": "Reader cases for wait-reused-iterate. Use the bodies of note.build replaced-source and note.test replaced-input as doc.builder.build.v2 and doc.tester.run.v2 respectively, retaining reused.from on the build. Add each record's own asked.request. Use the request envelope from doc.tester.run.v2 direct-topic with the wait id as env.id, the topic as seat_parts, and repo, issue and head from the note's about. Use req.builder.run v2 at 20261218T171955Z and req.tester.run v1 at 20261218T172155Z with distinct reply subjects and five-minute expiry. Each body uses its wait ref as id and the note's repo. The iterate body also copies issue, head, unit and purpose, omitting test. The direct body has kind custom, build 20261218-172000-ab0015 and steps [\"unit\"]. With gate-pass-replaced as the source both answers match their refs but its work is replaced for another ask. Leave both waits pending without claiming either note or calling roles. Remove only replaced from that source and each answer retires just its own wait.",
             "enum": [
               "build",
               "test",
@@ -140,12 +148,29 @@
           "ref": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            "description": "Active work id, initially body.id for builds and direct tests. Helpers keep the build or run from evt.roles.asked. For again or fresh compare the two attempts in doc.builder.build or doc.tester.run. Require identical immutable asked.request including envelope id, sender, role, address, task and body with the original body.id. The predecessor must have ended without a result (such as status stopped and not_run_cause ended) or its work must have been replaced. Follow replaced.by where present. Before consuming any reply check the work named by reused.from for replacement, even for an unchanged ref. For every tester reply verify the run, the selected build and each reused.from source. For a direct test match the run ref to body.id and verify body.build against the run's asked.request.body.build. For an automatic test match the build ref to body.build and verify the frozen asked.event against the active build, original ask, target and test plan. On both paths require the saved doc.tester.run top-level `for`, note.test body.for, selected doc.builder.build `for` and that build's original asked.request.body.for to agree, including absence. For automatic custom builds also compare the frozen asked.event.for. Direct runs need no event or test request `for`. Before admission verify the artifact build named by the saved run and its reused.from source are still in force. See note.test.v1 `for` for the linked custom-final-review-x cases. Require a unique terminal answer whose work remains in force. Keep the original work id and verified succession privately. Under the seat revision advance ref only from its current value to the verified build or direct run. Keep id unchanged. Recheck at admission. Replay preserves the binding. Reject ambiguous or stale results. Neither retry_of nor a reply alone can advance or retire a wait."
+          },
+          "ref_kind": {
+            "enum": ["build", "run"],
+            "description": "For debug, journal the field that supplied ref in the original evt.roles.asked and include it in the match. For older rows recover both from that event by its envelope id before admission. Without proof of the field, refuse the report. For tests the field is always build."
           },
           "turn": {
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
             "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
+          },
+          "head": {
+            "$ref": "../builder/req.builder.run.v2.schema.json#/properties/head"
+          },
+          "purpose": {
+            "$ref": "../tester/req.tester.run.v1.schema.json#/properties/purpose",
+            "description": "Copy the explicit request purpose. A direct test can request nightly. For a build the reader requires a req.builder.run.v2 purpose allowed for this role, excluding nightly. For iterate the bridge checks the private plan before admission. For wait-iterate-named-tests, evt.builder.built.v2 iterate-topic records named tests. Reject note.build build-before-named-tests and await the custom reply in matched-iterate-named-tests. That turn requests a build without tests. For wait-iterate-build-only reject note.test tester-without-plan and await the build in matched-iterate-build-only. Both rejected notes are valid messages. In each case leave the wait pending without claiming the note or starting a role turn."
+          },
+          "platform": {
+            "$ref": "../builder/req.builder.run.v2.schema.json#/properties/platform"
+          },
+          "arch": {
+            "$ref": "../builder/req.builder.run.v2.schema.json#/properties/arch"
           }
         },
         "required": [
@@ -153,7 +178,7 @@
           "kind"
         ]
       },
-      "description": "Added (card): what the seat's turns asked for and have no answer to: a build, a test run, a debug, tests, a question to the owner. The bridge writes an ask here before it sends it; the note that answers it names it (env.about.ask), and it leaves the list when that answer starts a turn, or when a `move` of the answer takes it (override.bridge). A worker's asks are the worker's, whatever its binding: an answer starts a turn under the binding in force. None is barred."
+      "description": "Outstanding asks across turns and bindings. Before sending, journal the id, kind, turn, typed work ref and requested scope. Durably retain the original recipient and expected terminal reply privately by ask id through acceptance, retry and restart, even after dropping the submission draft. Derive the plan from the original request as in note.test.v1. Definitive refusal removes the wait. Uncertain submission, not-run and a successful build pending tests retain it. Verify the match before the note claim under the current binding (turn.matched). A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof. Recover missing legacy evidence from the saved request or the owning service's immutable asked.request verified against the original journal id, seat, task and work ref. Preserve omitted selectors. Normalize the handoff before admission as in handoff.v1. If proof is unavailable, keep the wait pending until explicitly ended by id and reissue under a fresh envelope id. Never infer scope from a reply."
     },
     "bindings": {
       "type": "array",

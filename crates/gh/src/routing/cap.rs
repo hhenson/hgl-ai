@@ -474,6 +474,59 @@ async fn capacity_unheld(bus: &Bus) -> hgl_ai_bus::Result<bool> {
 }
 
 impl History {
+    async fn read_notes(&mut self, bus: &Bus, s: &Settings) -> Result<()> {
+        while let (page, Some(last)) = bus.read_note_history_page(self.through + 1, 1000).await? {
+            for n in page {
+                if n.seq > self.restored_through {
+                    fold(&mut self.pending, n.seq, &n.note);
+                }
+                if s.is_review_inbox(&n.note.recipient)
+                    && !hgl_ai_proto::build::is_build_address(&n.note.sender)
+                    && matches!(n.note.kind, Kind::Receipt | Kind::Note)
+                {
+                    self.notes.push(n);
+                }
+            }
+            self.through = last;
+        }
+        Ok(())
+    }
+
+    /// Count again the work of a row published earlier in the round: routing and the train
+    /// assign and end work after it. Pull requests stay as the round read them. `None`: a
+    /// hold is active or the notes stream was replaced, before the count or during it.
+    pub(crate) async fn refresh<F: Forge>(
+        &mut self,
+        forge_for: &impl Fn(&str) -> Result<F>,
+        bus: &Bus,
+        s: &Settings,
+        mut snapshot: Snapshot,
+    ) -> Result<Option<(Snapshot, Work)>> {
+        if !self.countable(bus).await? {
+            return Ok(None);
+        }
+        let hosts = bus.hosts().await?;
+        self.read_notes(bus, s).await?;
+        let mut work = Work::read(bus, &hosts, &self.pending, &self.stream).await?;
+        for (repo, mut row) in std::mem::take(&mut snapshot.repos) {
+            work.recount(&repo, &mut row);
+            let forge = forge_for(&repo)?;
+            if reconcile_closed(&forge, &repo, &mut row, &mut work, &mut Prior::default())
+                .await
+                .is_ok()
+            {
+                snapshot.repos.insert(repo, row);
+            }
+        }
+        snapshot.pending = work.reservations();
+        Ok(self.countable(bus).await?.then_some((snapshot, work)))
+    }
+
+    /// No hold is active and the notes are still those of the published row.
+    async fn countable(&self, bus: &Bus) -> Result<bool> {
+        Ok(capacity_unheld(bus).await? && bus.notes_tail().await?.0 == self.stream)
+    }
+
     pub(crate) async fn publish<F: Forge>(
         &mut self,
         forge_for: &impl Fn(&str) -> Result<F>,
@@ -500,20 +553,7 @@ impl History {
                 ..Default::default()
             };
         }
-        while let (page, Some(last)) = bus.read_note_history_page(self.through + 1, 1000).await? {
-            for n in page {
-                if n.seq > self.restored_through {
-                    fold(&mut self.pending, n.seq, &n.note);
-                }
-                if s.is_review_inbox(&n.note.recipient)
-                    && !hgl_ai_proto::build::is_build_address(&n.note.sender)
-                    && matches!(n.note.kind, Kind::Receipt | Kind::Note)
-                {
-                    self.notes.push(n);
-                }
-            }
-            self.through = last;
-        }
+        self.read_notes(bus, s).await?;
         self.through = self.through.max(self.restored_through);
         // Bound the cache by the same retention as the notes stream.
         self.notes.retain(|n| {

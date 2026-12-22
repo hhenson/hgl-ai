@@ -21,6 +21,14 @@ async fn change(f: &Fleet, name: &str, change: impl FnOnce(&mut Value)) {
     h.doc_update(name, d.value, d.revision).await.unwrap();
 }
 
+// As after a roll by request to builder@OLD.
+fn want_old(set: &mut Value) {
+    let at = set["seq"].clone();
+    set["wanted"]["builder"] = json!(OLD);
+    set["places"]["wanted"]["builder"] = at.clone();
+    set["places"]["rolls"]["builder"] = json!([OLD, at]);
+}
+
 // builder@OLD landed too, and has no artifact.
 async fn wait_for_old(f: &Fleet) -> Plan {
     f.pin(&["builder", "deploy"]).await;
@@ -124,9 +132,9 @@ async fn requests_that_end_together_leave_what_was_wanted_before_them() {
         assert_eq!(p.wanted["builder"], MAIN);
         change(&f, SET, |set| {
             set["closed"] = json!([]);
-            set["wanted"]["builder"] = json!(OLD);
-            set["asks"]["ask"] =
-                json!({"unit":"builder","version":OLD,"instead_of":MAIN,"since":LONG_AGO});
+            want_old(set);
+            set["asks"]["ask"] = json!({"unit":"builder","version":OLD,"set_at":set["seq"],
+                "instead_of":MAIN,"since":LONG_AGO});
         })
         .await;
     }
@@ -137,7 +145,7 @@ async fn requests_that_end_together_leave_what_was_wanted_before_them() {
 async fn order_main(f: &Fleet) -> Plan {
     f.pin(&["builder", "deploy"]).await;
     f.tick().await;
-    change(f, SET, |set| set["wanted"]["builder"] = json!(OLD)).await;
+    change(f, SET, want_old).await;
     f.pin(&["deploy"]).await;
     let reply = ask(f, json!({"unit":"builder","version":MAIN})).await;
     assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
@@ -411,4 +419,90 @@ async fn a_landing_during_the_wait_is_wanted_once_the_request_ends() {
         assert_eq!(wanted, NEXT, "{before_end} {before_roll}");
         running.stop().await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rollback_queued_behind_an_order_for_its_version_still_sets_the_target() {
+    let key = Credential::generate("signer").unwrap();
+    for forced in [false, true] {
+        let (f, running) = signed_memory(&key).await;
+        f.seed().await;
+        f.pin(&["builder", "deploy"]).await;
+        f.tick().await;
+        change(&f, SET, want_old).await;
+        if forced {
+            override_builder(&f, MAIN).await.unwrap();
+        } else {
+            request_signed_roll(&f, &key, "builder", BUILD).await;
+        }
+        f.pin(&["deploy"]).await;
+        let p = f.tick().await;
+        assert_eq!(p.flight.as_ref().unwrap().op().version, MAIN);
+        let reply = ask(&f, json!({"unit":"builder","version":MAIN})).await;
+        assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert_eq!(p.wanted["builder"], MAIN, "forced {forced}");
+        assert!(p.asks.is_empty() && p.closed.is_empty() && p.flight.is_none());
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_for_a_target_in_doubt_takes_effect() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    let landed = json!(f.tick().await.places)["wanted"]["builder"].clone();
+    let landed = landed.as_u64().unwrap();
+    // A later landing was dropped before events were given again.
+    change(&f, SET, |set| {
+        set["fences"]["landings"]["builder"] = json!([[landed + 1, landed + 1]]);
+    })
+    .await;
+    f.pin(&["deploy"]).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert!(p.stalled["builder"].contains("roll it by request"));
+    ask(&f, json!({"unit":"builder","version":MAIN})).await;
+    let p = f.tick().await;
+    assert_eq!(p.wanted["builder"], MAIN);
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_during_an_order_stays_wanted_once_the_order_is_done() {
+    const NEXT: &str = "3333333333333333333333333333333333333333";
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = order_main(&f).await;
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    // Before deploy reads the host's answer.
+    let (mut set, rev) = Plan::load(f.hub("deploy")).await.unwrap();
+    let next = replay::Stream::new().land(set.seq + 1, NEXT, &["builder"]);
+    set.ingest(&next, "hgl-ai");
+    set.save(f.hub("deploy"), rev).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.closed.is_empty(), "{:?}", p.closed);
+    assert_eq!(p.wanted["builder"], NEXT);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_a_later_landing_replaces_ends_with_the_reason() {
+    const NEXT: &str = "3333333333333333333333333333333333333333";
+    let (f, running) = memory().await;
+    f.seed().await;
+    wait_for_old(&f).await;
+    let (mut set, rev) = Plan::load(f.hub("deploy")).await.unwrap();
+    let next = replay::Stream::new().land(set.seq + 1, NEXT, &["builder"]);
+    set.ingest(&next, "hgl-ai");
+    set.save(f.hub("deploy"), rev).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.closed.len() == 1);
+    let reason = &p.closed[0].reason;
+    assert!(reason.contains(&format!("{NEXT} landed")), "{reason}");
+    assert_eq!(p.wanted["builder"], NEXT);
+    running.stop().await.unwrap();
 }

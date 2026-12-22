@@ -500,6 +500,7 @@ fn control_assignments_count_separately_from_their_seats_and_pins() {
         name: "ctl".into(),
         account: Some("a".into()),
         model: Some("balanced".into()),
+        ..Default::default()
     });
     f.limit("a", 1);
     assert!(f.snapshot.in_hand().is_empty());
@@ -838,6 +839,7 @@ fn an_existing_writer_can_move_even_if_the_review_mix_is_already_blocked() {
                 name: "ctl".into(),
                 account: Some("c".into()),
                 model: Some("frontier".into()),
+                ..Default::default()
             });
             f.snapshot.tasks.get_mut(&task(1)).unwrap().control = Some("ctl".into());
         } else {
@@ -1090,21 +1092,24 @@ fn key_tokens_keep_worker_names_distinct() {
         issue: 3,
     };
     assert_eq!(
-        t.worker("review-final").address(),
+        t.worker("review-final").seat().key().unwrap(),
         "worker.review-final.x_2ey_5fz.3"
     );
     let escaped = Task {
         repo: "x_2ey_5fz".into(),
         issue: 3,
     };
-    assert_ne!(t.worker("impl").address(), escaped.worker("impl").address());
+    assert_ne!(
+        t.worker("impl").seat().key().unwrap(),
+        escaped.worker("impl").seat().key().unwrap()
+    );
     let other = Task {
         repo: "final-x.y_z".into(),
         issue: 3,
     };
     assert_ne!(
-        other.worker("review").address(),
-        t.worker("review-final").address()
+        other.worker("review").seat().key().unwrap(),
+        t.worker("review-final").seat().key().unwrap()
     );
 }
 

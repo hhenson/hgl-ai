@@ -311,7 +311,7 @@ impl Deploy {
                 p.blocked.clone_from(&r.reason);
                 return Ok(());
             }
-            p.rolled(&op, &hosts, &stamp(h));
+            p.rolled(&op, request.as_deref(), &hosts, &stamp(h));
         }
         p.close_requests(&hosts, h.clock().now());
         let mut selected = proof.refresh_waits(p).await;
@@ -406,15 +406,8 @@ impl Deploy {
                     p.close(id, reason, &stamp(h));
                     bail!(reason);
                 }
-                if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
-                    let before = p.wanted_before(&r.unit);
-                    if let Some(ask) = p.asks.get_mut(id)
-                        && let Some((version, roll)) = before
-                    {
-                        ask.instead_of = Some(version);
-                        ask.instead_at = roll;
-                    }
-                    p.want(&r.unit, &r.version);
+                if signed_target.is_none() {
+                    p.set_target(id);
                 }
             }
             let units: Vec<_> = if let Some(op) = signed_target {

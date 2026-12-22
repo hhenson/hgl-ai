@@ -25,6 +25,8 @@ pub struct Plan {
     pub wanted: Map<String, String>,
     // Unlike a roll request, only a landing changes the tree a package saw.
     pub main_versions: Map<String, String>,
+    // What a release packs, of the units whose landing has no place, as an
+    // older service left them. `inputs` has all of it.
     pub release_inputs: Map<String, Map<String, String>>,
     // The landing that asked for each artifact whose own record must prove
     // it. A look at the hub's events is dear, so it is kept. See `find_origins`.
@@ -105,7 +107,13 @@ pub struct Places {
     tick: u64,
     // Unit to its version to where that landed.
     pub(crate) landings: Map<String, Map<String, u64>>,
-    // Unit to the landing, or the roll that was taken after it.
+    // Unit to the versions whose landing only a package's record gave so far.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub(crate) found: Map<String, Set<String>>,
+    // Unit to its last roll by request, whatever landed since.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub(crate) rolls: Map<String, (String, u64)>,
+    // Of `Plan::wanted` and `Plan::main_versions`. See `settle`.
     wanted: Map<String, u64>,
     main_versions: Map<String, u64>,
     // Build or run to the event that gave its evidence.
@@ -185,8 +193,11 @@ pub struct Roll {
     // When it was taken, or last gave an order. See `Requests::wait`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub since: String,
-    // The version that was wanted before an ordinary request, and the place
-    // of the roll that wanted it. Without one it was the latest landing.
+    // The place of an ordinary request's roll, once it has set the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<u64>,
+    // The version that was wanted before it, and the place of the roll that
+    // wanted it. Without one it was the latest landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +281,13 @@ impl Plan {
             main: at,
             tick: at,
             landings: Map::new(),
+            found: Map::new(),
+            rolls: self
+                .wanted
+                .iter()
+                .filter(|(unit, version)| self.main_versions.get(*unit) != Some(*version))
+                .map(|(unit, version)| (unit.clone(), (version.clone(), at)))
+                .collect(),
             wanted: all(&mut self.wanted.keys()),
             main_versions: all(&mut self.main_versions.keys()),
             builds: all(&mut self.builds.keys().chain(self.side_attempts.keys())),
@@ -279,40 +297,74 @@ impl Plan {
         });
     }
 
-    // A roll replaces the wanted version, and every landing taken so far.
-    pub(crate) fn want(&mut self, unit: &str, version: &str) {
-        self.want_at(unit, version, self.seq);
-    }
-
-    fn want_at(&mut self, unit: &str, version: &str, at: u64) {
-        self.wanted.insert(unit.into(), version.into());
+    /// Record a roll by request, or that there is none. It replaces the
+    /// wanted version until a later landing or roll.
+    pub(crate) fn set_roll(&mut self, unit: &str, roll: Option<(String, u64)>) {
         let places = self.places.get_or_insert_default();
-        places.wanted.insert(unit.into(), at);
-    }
-
-    /// What is wanted now, and the place of its roll. None for the latest
-    /// landing, as an event can still correct which one that is.
-    pub(crate) fn wanted_by(&self, unit: &str) -> Option<(String, Option<u64>)> {
-        let version = self.wanted.get(unit)?;
-        let (wanted, latest) = self.places.as_ref().map_or((None, None), |p| {
-            (p.wanted.get(unit), p.main_versions.get(unit))
-        });
-        let landed = self.main_versions.get(unit) == Some(version) && wanted == latest;
-        Some((version.clone(), wanted.copied().filter(|_| !landed)))
-    }
-
-    /// Want again what `wanted_by` gave, or what has landed since then.
-    pub(crate) fn want_again(&mut self, unit: &str, version: &str, roll: Option<u64>) {
-        let places = self.places.as_ref();
-        let latest = self.main_versions.get(unit).cloned();
-        let latest = latest.zip(places.and_then(|p| p.main_versions.get(unit)).copied());
-        match (latest, roll) {
-            (Some((latest, at)), roll) if roll.is_none_or(|roll| at > roll) => {
-                self.want_at(unit, &latest, at);
-            }
-            (_, Some(roll)) => self.want_at(unit, version, roll),
-            _ => self.want(unit, version),
+        let before = match roll {
+            Some(roll) => places.rolls.insert(unit.into(), roll),
+            None => places.rolls.remove(unit),
+        };
+        // That one is no landing which an older service left.
+        if before.is_some_and(|(version, _)| self.wanted.get(unit) == Some(&version)) {
+            self.wanted.remove(unit);
+            places.wanted.remove(unit);
         }
+        self.settle(unit);
+    }
+
+    pub(crate) fn roll_of(&self, unit: &str) -> Option<&(String, u64)> {
+        self.places.as_ref()?.rolls.get(unit)
+    }
+
+    // The latest landing and what is wanted, from the landings and the last
+    // roll. Nothing else writes these.
+    fn settle(&mut self, unit: &str) {
+        let places = self.places.get_or_insert_default();
+        let landings = places.landings.get(unit);
+        let known = |version: &String| landings.is_some_and(|all| all.contains_key(version));
+        // Only its own event makes a landing wanted.
+        let found = places.found.get(unit);
+        let latest = |all: bool| {
+            let landings = landings.into_iter().flatten();
+            landings
+                .filter(|(version, _)| all || found.is_none_or(|found| !found.contains(*version)))
+                .map(|(version, at)| (*at, version.clone()))
+                .max()
+        };
+        // An older service left no place for a landing. Its version stands
+        // where the upgrade was.
+        let old = |versions: &Map<String, String>, places: &Map<String, u64>| {
+            let version = versions.get(unit).filter(|version| !known(version))?;
+            Some((*places.get(unit)?, version.clone()))
+        };
+        let main = old(&self.main_versions, &places.main_versions);
+        let roll = places.rolls.get(unit).map(|(v, at)| (*at, v.clone()));
+        let left = old(&self.wanted, &places.wanted).filter(|_| roll.is_none());
+        let landed = latest(false).max(main.clone()).max(left);
+        let wanted = match (roll, landed) {
+            (Some(roll), Some(landed)) if landed.0 > roll.0 => Some(landed),
+            (roll, landed) => roll.or(landed),
+        };
+        for (now, versions, places) in [
+            (
+                latest(true).max(main),
+                &mut self.main_versions,
+                &mut places.main_versions,
+            ),
+            (wanted, &mut self.wanted, &mut places.wanted),
+        ] {
+            if let Some((at, version)) = now {
+                versions.insert(unit.into(), version);
+                places.insert(unit.into(), at);
+            }
+        }
+    }
+
+    /// A landing that was dropped came after what is wanted.
+    pub(crate) fn in_doubt(&self, unit: &str) -> bool {
+        let place = self.places.as_ref().and_then(|p| p.wanted.get(unit));
+        place.is_some_and(|place| self.landing_gap(unit, *place, u64::MAX))
     }
 
     /// A tick that no newer one has overtaken.
@@ -492,114 +544,73 @@ impl Plan {
         found
     }
 
-    // `unskip` can give a landing after later ones, and after a copy of it.
-    fn land(&mut self, unit: &str, version: &str, platforms: &Value, at: u64) {
+    // The one way in for a landing: with its platforms from its event or a
+    // copy, also through `unskip`, or only its place from a package's record.
+    // The first event gives the place.
+    fn place_landing(&mut self, unit: &str, version: &str, at: u64, platforms: Option<&Value>) {
+        // Before the landing is known.
         self.fence_unlanded(unit, version);
-        self.landed.entry(unit.into()).or_default().insert(
-            version.into(),
-            serde_json::from_value(platforms.clone()).unwrap(),
-        );
-        self.place_landing(unit, version, at);
-        // A copy never moves a landing.
-        let at = self.landing(unit, version).unwrap_or(at);
-        let places = self.places.get_or_insert_default();
-        for (versions, places) in [
-            (&mut self.wanted, &mut places.wanted),
-            (&mut self.main_versions, &mut places.main_versions),
-        ] {
-            if places.get(unit).is_none_or(|place| *place <= at) {
-                versions.insert(unit.into(), version.into());
-                places.insert(unit.into(), at);
-            }
-        }
-    }
-
-    // The first event of a landing gives its place. What was decided by a
-    // later one, or without it, is decided again from the corrected order.
-    fn place_landing(&mut self, unit: &str, version: &str, at: u64) {
-        let known = self.landing(unit, version);
-        if known.is_some_and(|known| known <= at) {
-            return;
-        }
         let places = self.places.get_or_insert_default();
         let landings = places.landings.entry(unit.into()).or_default();
-        landings.insert(version.into(), at);
-        if let Some(known) = known
-            && let Some((next, place)) = landings.iter().max_by_key(|(_, place)| **place)
-        {
-            for (versions, places) in [
-                (&mut self.wanted, &mut places.wanted),
-                (&mut self.main_versions, &mut places.main_versions),
-            ] {
-                // The copy stood here for the landing. A roll stays.
-                if places.get(unit) == Some(&known)
-                    && versions.get(unit).is_some_and(|v| v == version)
-                {
-                    versions.insert(unit.into(), next.clone());
-                    places.insert(unit.into(), *place);
-                }
+        let new = !landings.contains_key(version);
+        let place = landings.entry(version.into()).or_insert(at);
+        *place = at.min(*place);
+        let landed = self.landed.get(unit);
+        if let Some(platforms) = platforms {
+            self.landed.entry(unit.into()).or_default().insert(
+                version.into(),
+                serde_json::from_value(platforms.clone()).unwrap(),
+            );
+            if let Some(found) = places.found.get_mut(unit) {
+                found.remove(version);
             }
+        } else if new && landed.is_none_or(|landed| !landed.contains_key(version)) {
+            let found = places.found.entry(unit.into()).or_default();
+            found.insert(version.into());
         }
-        let mut releases = std::mem::take(&mut self.release_inputs);
-        for (release, inputs) in &mut releases {
-            let moved = known.is_some() && unit == "release" && release == version;
-            let units: Vec<_> = if moved {
-                inputs.keys().cloned().collect()
-            } else {
-                vec![unit.to_owned()]
-            };
-            for unit in units {
-                let Some(input) = inputs.get(&unit) else {
-                    continue;
-                };
-                match self.input_now(release, &unit, input, at, moved) {
-                    Some(now) => inputs.insert(unit, now),
-                    None => inputs.remove(&unit),
-                };
-            }
-        }
-        self.release_inputs = releases;
+        self.settle(unit);
     }
 
-    // What the known landings now say that a release packs of a unit, where
-    // they said `input` before one was placed at `at`. None if they cannot
-    // tell. The records of the package can.
-    fn input_now(
-        &self,
-        release: &str,
-        unit: &str,
-        input: &str,
-        at: u64,
-        moved: bool,
-    ) -> Option<String> {
+    /// What the known landings say that a release packs, where they can tell.
+    /// The records of the package can.
+    pub fn inputs(&self, release: &str) -> Map<String, String> {
+        let old = self.release_inputs.get(release);
         let end = self.landing("release", release);
-        if !moved && end.is_some_and(|end| end < at) {
-            return Some(input.into());
-        }
-        let place = self.landing(unit, input);
-        let Some(end) = end else {
-            // An older service left no place for the release.
-            return place.filter(|place| *place > at).map(|_| input.into());
+        let landings = self.places.iter().flat_map(|p| p.landings.keys());
+        let units: Set<_> = landings
+            .filter(|unit| *unit != "release")
+            .chain(old.into_iter().flat_map(|old| old.keys()))
+            .collect();
+        let input = |unit: &str| {
+            let old = old.and_then(|old| old.get(unit));
+            let landings = self.landings_to(unit, end.unwrap_or(u64::MAX));
+            let Some((latest, place)) = landings.first().copied() else {
+                let gap = end.is_some_and(|end| self.landing_gap(unit, 0, end));
+                return old.filter(|_| !gap);
+            };
+            // An older service left no place for the release, or for this.
+            if old.map_or(end.is_none(), |old| {
+                old != latest && (end.is_none() || self.landing(unit, old).is_none())
+            }) {
+                return None;
+            }
+            let gap = end.is_some_and(|end| self.landing_gap(unit, place, end));
+            (!gap).then_some(latest)
         };
-        // It left none for the input either.
-        place?;
-        let (latest, place) = *self.landings_to(unit, end).first()?;
-        self.fences
-            .as_ref()
-            .is_none_or(|f| f.input_gap(release, unit).is_none_or(|gap| gap <= place))
-            .then(|| latest.clone())
+        units
+            .into_iter()
+            .filter_map(|unit| Some((unit.clone(), input(unit)?.clone())))
+            .collect()
     }
 
-    // The packed versions that are certain. A unit whose latest landing came
-    // after the release is left out.
-    fn snapshot(&self, at: u64) -> Map<String, String> {
+    // An older service left these, with no landing to derive them from.
+    fn unplaced(&self, at: u64) -> Map<String, String> {
         let places = self.places.as_ref().map(|p| &p.main_versions);
         self.main_versions
             .iter()
-            .filter(|(unit, _)| {
-                places
-                    .and_then(|p| p.get(*unit))
-                    .is_none_or(|place| *place <= at && !self.landing_gap(unit, *place))
+            .filter(|(unit, version)| {
+                let place = places.and_then(|p| p.get(*unit));
+                self.landing(unit, version).is_none() && place.is_none_or(|place| *place <= at)
             })
             .map(|(unit, version)| (unit.clone(), version.clone()))
             .collect()
@@ -626,13 +637,12 @@ impl Plan {
                     if matches!(unit, "kit" | "contracts") {
                         continue;
                     }
-                    self.land(unit, head, &row["platforms"], at);
+                    self.place_landing(unit, head, at, Some(&row["platforms"]));
                     release |= unit == "release";
                 }
                 if release && !self.release_inputs.contains_key(head) {
                     let at = self.landing("release", head).unwrap_or(at);
-                    self.release_inputs.insert(head.into(), self.snapshot(at));
-                    self.fences.get_or_insert_default().new_release(head);
+                    self.release_inputs.insert(head.into(), self.unplaced(at));
                 }
             }
             "evt.builder.built" | "evt.builder.not_run"
@@ -898,9 +908,8 @@ impl Plan {
             Some(op) => &op.version,
             None => {
                 let version = self.wanted.get(unit).context("target no longer wanted")?;
-                let place = self.places.as_ref().and_then(|p| p.wanted.get(unit));
                 ensure!(
-                    place.is_none_or(|place| !self.landing_gap(unit, *place)),
+                    !self.in_doubt(unit),
                     "a later landing of {unit} than {version} is no longer kept, \
                      roll it by request"
                 );
@@ -1042,9 +1051,8 @@ impl Plan {
 impl Plan {
     /// The landings taken so far show that this release packs the version.
     fn certain_input(&self, release: &str, unit: &str, version: &str, key: &str) -> bool {
-        let inputs = self.release_inputs.get(release);
         let landed = self.landed.get(unit).and_then(|v| v.get(version));
-        inputs.is_some_and(|inputs| inputs.get(unit).is_some_and(|v| v == version))
+        self.inputs(release).get(unit).is_some_and(|v| v == version)
             && landed.is_some_and(|platforms| platforms.iter().any(|p| p == key))
     }
 
@@ -1099,12 +1107,8 @@ impl Plan {
         {
             bail!("release {release} holds {unit} {other}, not the packed {version}");
         }
-        let gap = self
-            .fences
-            .as_ref()
-            .and_then(|f| f.input_gap(release, unit));
         ensure!(
-            gap.is_none_or(|gap| place.is_some_and(|place| place >= gap)),
+            !end.is_some_and(|end| self.landing_gap(unit, place.unwrap_or(0), end)),
             "a landing of {unit} near release {release} is no longer kept, \
              so the packed {version} is not certain"
         );
@@ -1484,7 +1488,7 @@ impl Proof<'_> {
             p.origins.insert(id.into(), origin);
         }
         if let Some(place) = p.origins[id].place.filter(|_| !p.origins[id].other) {
-            p.place_landing(unit, version, place);
+            p.place_landing(unit, version, place, None);
         }
     }
 
@@ -1530,18 +1534,22 @@ impl Proof<'_> {
             let unit = string(&row["unit"]);
             let id = string(&row["build"]);
             let version = string(&row["version"]);
-            let inputs = plan.release_inputs.get(&op.version);
+            let inputs = plan.inputs(&op.version);
             ensure!(
                 ids.insert(id)
                     && expected.remove(unit)
                     && hgl_ai_kit::hub::is_head(version)
-                    && inputs
-                        .and_then(|inputs| inputs.get(unit))
-                        .is_none_or(|known| known == version)
                     && platform(row) == key
                     && row["without"].is_null(),
                 "wrong packed input {unit} {id}"
             );
+            if let Some(known) = inputs.get(unit).filter(|known| *known != version) {
+                bail!(
+                    "wrong packed input {unit} {id}: release {} holds {unit} {known}, \
+                     not the packed {version}",
+                    op.version
+                );
+            }
             let artifact = self
                 .packed_artifact(plan, row)
                 .await?

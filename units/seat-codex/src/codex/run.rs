@@ -15,7 +15,7 @@ use super::command::{TurnInput, command};
 use super::parser::Parser;
 use super::session::{self, Tag};
 use super::{Config, SECRET_KEYS, UNATTENDED};
-use hgl_ai_kit::adaptor::binding::{Binding, Serves, account_ok, model_ok};
+use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
 use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
 use hgl_ai_kit::adaptor::proc::{self, Ended};
@@ -34,6 +34,7 @@ pub struct Args {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub resume: Option<String>,
+    /// The contract's; nothing here grants it. cap's own `--writable` does.
     pub writable: Vec<PathBuf>,
     pub capture: bool,
 }
@@ -92,7 +93,6 @@ pub struct Ready {
     pub model: String,
     pub effort: Option<String>,
     pub resume: Option<String>,
-    pub writable: Vec<PathBuf>,
     pub capture: bool,
 }
 
@@ -138,14 +138,6 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
     if !super::auth::present(&login).map_err(|e| format!("reading auth.json: {e}"))? {
         return Err(format!("the login of {account} is not signed in"));
     }
-    // Roles grants the implementor its checkout through cap. Codex also
-    // needs it in the inner named profile. A review never adds this grant.
-    let mut writable = a.writable.clone();
-    if matches!(&binding.serves, Serves::Worker { role, .. } if role == "impl")
-        && !writable.iter().any(|p| cwd.starts_with(p))
-    {
-        writable.push(cwd.clone());
-    }
     Ok(Ready {
         login,
         binding,
@@ -153,7 +145,6 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         model: model.into(),
         effort: a.effort.clone(),
         resume: a.resume.clone(),
-        writable,
         capture: a.capture,
     })
 }
@@ -213,7 +204,6 @@ pub async fn run(
         effort: r.effort.as_deref(),
         resume: resume.as_deref(),
         cwd: &r.cwd,
-        writable: &r.writable,
         capture: r.capture,
     };
     let mut spec = command(&cfg.program, &input, &cfg.env);
@@ -418,7 +408,6 @@ mod tests {
         let all = full(d.path(), &binding);
         let ready = check(&cfg, &Args::parse(&all).unwrap()).unwrap();
         assert_eq!(ready.binding.written(), "impl-demo#12");
-        assert_eq!(ready.writable, [ready.cwd]);
         for (flag, why) in [
             ("--account", "run needs --account"),
             ("--serves", "run needs --serves"),
@@ -448,20 +437,6 @@ mod tests {
         assert!(err.contains("a control seat alone"), "{err}");
         std::fs::write(&binding, "not json").unwrap();
         assert!(check(&cfg, &Args::parse(&all).unwrap()).is_err());
-    }
-
-    #[test]
-    fn a_review_does_not_add_checkout_write_access() {
-        let d = tempfile::tempdir().unwrap();
-        let (cfg, binding) = setup(d.path());
-        let mut args = Args::parse(&full(d.path(), &binding)).unwrap();
-        args.serves = Some("review-demo#12".into());
-        std::fs::write(
-            binding,
-            r#"{"seat":{"kind":"worker","role":"review","repo":"demo","issue":12},"number":1}"#,
-        )
-        .unwrap();
-        assert!(check(&cfg, &args).unwrap().writable.is_empty());
     }
 
     #[test]

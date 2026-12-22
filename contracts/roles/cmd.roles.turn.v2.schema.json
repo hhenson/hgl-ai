@@ -7,7 +7,7 @@
       "items": {
         "type": "string"
       },
-      "description": "The arguments after the command's name."
+      "description": "The arguments after the command's name. Added (#2964): `--prepared-v1` on the invocation of a bound turn (a worker's or a topic's, whose request has `binding.number`): roles then sends exactly one `prepared` (cmd.bridge.prepared.v1) on the bridge's private endpoint before any effect of the turn, and launches, mutates or removes only after a matching `accepted`. An older roles binary accepts only the exact command and refuses the invocation, so it cannot write unprepared; a request field alone could be ignored. Without the flag the turn is the legacy form, which every earlier example is, and sends no `prepared`."
     },
     "request": {
       "type": "object",
@@ -301,6 +301,10 @@
                   "body"
                 ],
                 "description": "The note itself, as the hub holds it."
+              },
+              "matched": {
+                "$ref": "../bridge/doc.bridge.seat.v2.schema.json#/properties/asks/items",
+                "description": "From doc.bridge.seat turn.matched[note.env.id]. Copy only id, kind, ref, ref_kind, turn, head, purpose, platform and arch as recorded. Never expose a retry draft or token. Other deliveries need no match. Before admission and on replay verify the authenticated sender, task and id equal to note.env.about.ask regardless of spelling. Match the original stamped recipient: seat_parts requires identical to_parts, seat requires the same to. A pre-topic control ask may wake only that control's topic for the same task. Keep env.to on the note and the actual topic in request.topic.seat, including on replay. Never substitute one address form for the other. For a build compare the verified active ref to the builder's note.build body.id or the tester's note.test body.build. For a direct test compare ref to the tester's note.test body.id. Check the requested head, purpose and expected reply kind (note.test.v1) before retiring the wait. Only the bridge checks the private plan and source records. Roles checks the supplied note and match against the turn request without hub access. Each requested platform and arch must be present and equal in the summary. An omitted arch imposes no CPU restriction. For note.report verify the helper, body.of equal to kind and body.ask equal to the original evt.roles.asked id. Require exactly the original reference field (debug uses ref_kind, tests uses build) with value ref. Helper completion alone answers nothing."
               }
             },
             "required": [
@@ -308,7 +312,7 @@
               "delivery",
               "note"
             ],
-            "description": "v2 Job.notes: (seq, delivery count, note)."
+            "description": "v2 Job.notes with optional matched. A valid terminal pass or failure retires only the matched id. A mismatch leaves the wait outstanding. Automatic Ready requires a matched build for purpose ready with the requested full head and build ref. Apply the release pass checks in note.test.v1."
           },
           "description": "The notes the turn delivers."
         },
@@ -562,7 +566,7 @@
             "revision",
             "text"
           ],
-          "description": "Added (#2445): the task's text, for a turn that starts a new session (a first binding, `task-only`, `replay`, a control seat's new topic). A document, which does not expire as notes do."
+          "description": "Added (#2445): the task's text, for a turn that starts a new session (a first binding, `task-only`, `replay`, a control seat's new topic). A document, which does not expire as notes do. Added (#2964): for a reviewer the bridge supplies it also when the binding has a saved session; roles uses it only on a fresh launch (a first round, a retry included)."
         },
         "history": {
           "type": "array",
@@ -580,7 +584,7 @@
             ],
             "description": "The note itself, as notes[].note has it."
           },
-          "description": "Added (#2445), for a new session: the notes of the worker's earlier turns that the hub still holds, each whole ({env, body}), added where it holds them; the role never reads the hub, so the bridge gives them. None is needed, since what a note asked for is on the thread or in the handoff record."
+          "description": "Added (#2445), for a new session: the notes of the worker's earlier turns that the hub still holds, each whole ({env, body}), added where it holds them; the role never reads the hub, so the bridge gives them. None is needed, since what a note asked for is on the thread or in the handoff record. Added (#2964): supplied beside a reviewer's saved session too; roles uses it only on a fresh launch, so a resumed session never repeats earlier notes."
         },
         "probe": {
           "type": "object",
@@ -608,6 +612,13 @@
               "type": "string",
               "minLength": 1,
               "description": "The forge's refusal, where it refused."
+            },
+            "committed": {
+              "type": "string",
+              "minLength": 40,
+              "maxLength": 40,
+              "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+              "description": "Added (#2964): the explicit committed head of the owing turn, for an exact retry: the owing end's `end_head` H1, or, where that end had none, the first commit that a recovery made, kept even where its push was refused. Roles verifies the checkout is at it, retries that checkpoint and never commits again over it; only the successor writer owns what follows. Absent: nothing was committed for the turn, and any head is a fallback, which fixes no boundary. `turn` stays the original end envelope id, the key of the done and of every `from_turn`."
             }
           },
           "required": [
@@ -983,7 +994,7 @@
                     "description": "The message's kind: a role event, a note, or a request that the role may send."
                   },
                   "body": {
-                    "description": "The body, by that kind's contract."
+                    "description": "Check the body against the contract selected by kind before publishing. Only evt.roles.ready selects ready-draft.v1. In landed-distil, note.distil ignores an extra body.branch even when empty."
                   },
                   "about": {
                     "type": "object"
@@ -1007,7 +1018,7 @@
             },
             "handoff": {
               "$ref": "handoff.v1.schema.json",
-              "description": "Added (#2445): the handoff record that the role hands the bridge at the round end, which the bridge writes (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."
+              "description": "Added (#2445): the handoff draft at round end. The bridge completes role.asked and writes the record (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."
             },
             "round_end": {
               "type": "object",
@@ -1091,6 +1102,13 @@
                   "type": "string",
                   "minLength": 1,
                   "description": "The forge's refusal."
+                },
+                "committed": {
+                  "type": "string",
+                  "minLength": 40,
+                  "maxLength": 40,
+                  "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                  "description": "Added (#2964): the explicit committed head of the owing turn that this round end settled (request `owed.committed`, or the first recovery commit, even if its push was refused). `head` without it is a fallback and no checkpoint. The role sends it again in `prepared.checkpoint.committed`."
                 }
               },
               "required": [

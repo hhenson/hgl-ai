@@ -408,9 +408,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   so development builds sharing a version can advertise different readers. For older
   heartbeats the version determines the schema. Unreported versions use the
   2026.12.8 schema. The `flakes` table and step fields `parallel_safe`, `memory_per_job_mib`
-  and `job_budget_mib` first ship in 2026.12.9. Builders parse even default values and
+  and `job_budget_mib` first ship in 2026.12.9. `min_jobs` needs reader schema 9. Builders parse even default values and
   steps for other platforms. Upgrade the named
-  builders first. A refused edit prints the saved draft path for correction or import.
+  builders first. This check covers builders only. The lander, the coordinator and
+  every other `hgl-ai` that reads the recipe parse it strictly too, and a landing
+  parses it before this check. Land a new field's support first, deploy it to the
+  lander and coordinator, then land the first recipe that uses it (hgl-ai#3076). A refused edit prints the saved draft path for correction or import.
   `--allow-old-readers` overrides only this check and prints a warning.
   Activation and import also check every applicable step's `tool:` needs against every live
   builder's probe and name each
@@ -763,16 +766,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `step_peak_margin_percent` (default 10%). The history term stops at the
     enforced step cap. Without either estimate it
     reserves the step's kill limit, `memcap_gb`. Once it runs, the pool charges
-    a step its live cgroup RSS plus the growth still expected: how far the
-    reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904). A
-    step past its peak holds little more than its RSS in the pool.
-    `MemAvailable` less the reserve stays the safety limit: on Linux it pays
-    `step_growth_percent` (0 to 100, default 50, rounded up) of each step's
-    regrowth up to its whole reservation, since a step past one peak can reach
-    another while a competing grant runs or a retry relaunches. Peaks are short
-    and rarely coincide, so the default holds back half; 100 holds all of it
-    and 0 none (hgl-ai#3039). The builder logs the value at startup and
-    `builder list` shows it. A changed value applies at the next builder
+    a step its live cgroup RSS. The growth it still expects is how far the
+    reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904).
+    `MemAvailable` less the reserve stays the safety limit: it expects regrowth
+    up to the whole reservation, since a step past one peak can reach another
+    while a competing grant runs or a retry relaunches. On Linux the pool and
+    `MemAvailable` each hold back `step_growth_percent` (0 to 100, default 25,
+    rounded up) of that growth summed over the running steps, and at least the
+    largest growth of one step (hgl-ai#3066). An RSS rise seen since the
+    `MemAvailable` sample is already in use and counts whole. Peaks are short and rarely
+    coincide: on a full builder the steps together grew by 8% of the sum at the
+    median and 21% at p90. 100 holds all of it, 0 only the largest. The builder
+    logs the value at startup and `builder list` shows it. A changed value applies at the next builder
     handover (`hgl-ai builder handover`), which cuts no running build. A
     step without both RSS reads around the `MemAvailable` sample (no slice
     yet, or a failed read) gets no RSS credit and no peak discount: both pay
@@ -913,6 +918,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     limits `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
     `RUST_TEST_THREADS` to what fits in free memory and the step limit.
     Set `job_budget_mib` below the limit to leave room for linkers and tests.
+    A grant is fixed at launch and does not grow when other steps end. A step's
+    `min_jobs` replaces the floor of two, so a long step launched on a busy host
+    does not finish alone with two jobs (hgl-ai#3076). The operating system
+    shares the cores while steps compete. Free memory and the job budget still
+    bound the grant, which can then be lower. It needs `memory_per_job_mib` and
+    must fit the job budget. A macOS lane without step profiles keeps its fixed
+    share of the cores. The value is recipe data: change it by recipe revision.
     Smaller explicit environment settings still apply. Unpooled local runs
     honor explicit job budgets. Remote Cargo and libtest keep their defaults,
     with a concrete CMake budget for SDK scripts. The hgl-ai workspace runner

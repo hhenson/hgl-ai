@@ -1,0 +1,23 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "prepared": {
+      "turn_id": "20261219T090000Z-host-a-impl-demo-12-1-3",
+      "binding": 1,
+      "writes": true,
+      "start_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "session": "resume"
+    }
+  },
+  "reply": {
+    "accepted": {
+      "turn_id": "20261219T090000Z-host-a-impl-demo-12-1-3",
+      "binding": 1,
+      "writes": true,
+      "start_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "session": "resume",
+      "start": "evt-0110-7c1e",
+      "repeat": false
+    }
+  }
+}
