@@ -100,6 +100,9 @@ struct Tree {
 struct Program {
     #[serde(default)]
     settings: toml::Table,
+    /// Changes that the reviewed build holds, where a first start needs them.
+    #[serde(default)]
+    includes: Vec<String>,
     manifest: PathBuf,
     path: PathBuf,
     sha256: String,
@@ -120,6 +123,8 @@ pub struct Settings {
     pub landing: Option<Policy>,
     #[serde(default)]
     pub logins: BTreeMap<String, Login>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub includes: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Limits::is_default")]
     pub limits: Limits,
     files: BTreeMap<String, launch::Pin>,
@@ -393,6 +398,80 @@ impl Host {
             "wrong service login"
         );
         Ok(settings)
+    }
+
+    /// What doctor reads. Before the first stage the hub host has the verified
+    /// bootstrap stub alone: no program, and the endpoint of its own hub.
+    pub fn checked(&self) -> Result<Settings> {
+        if self.tables.contains_key("install") || self.base == self.home {
+            return self.settings();
+        }
+        let host = self
+            .tables
+            .get("bridge")
+            .and_then(|v| v.get("host"))
+            .and_then(|v| v.as_str())
+            .context("apply the hub first")?;
+        let conf = self
+            .managed
+            .read(&self.base.join("nats/nats.conf"))?
+            .context("apply the hub first")?;
+        Ok(Settings::bootstrap(
+            host,
+            &identity("id", "-un")?,
+            &crate::hub::endpoint(&conf)?,
+        ))
+    }
+
+    /// A first admission rests on what the hub holds, so `stage` asks it
+    /// before it changes anything. Every other profile needs no hub.
+    pub async fn check_first(&self, s: &Stage) -> Result<()> {
+        if cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let settings = self.checked()?;
+        self.check_first_at(s, &settings, &settings.endpoint).await
+    }
+
+    pub(crate) async fn check_first_at(
+        &self,
+        s: &Stage,
+        settings: &Settings,
+        url: &str,
+    ) -> Result<()> {
+        let programs = s
+            .program
+            .iter()
+            .map(|(role, p)| (role.as_str(), p.includes.as_slice()));
+        let units = crate::components::first_time(settings, programs);
+        if units.is_empty() {
+            return Ok(());
+        }
+        let (keys, _, name) = self.audit(settings)?;
+        let (running, js) = keys.admin(url).await?;
+        ensure!(running == name, "hub generation drift");
+        crate::components::unwritten(&js, &units).await
+    }
+
+    /// The same question before `install landing` changes anything. The hub may
+    /// still lack a key that its upgrade makes, so only its administrator's
+    /// is used, and no key is audited.
+    pub async fn check_admission(&self, stated: &BTreeMap<String, Vec<String>>) -> Result<()> {
+        let hub = async || crate::plan::admin(&crate::plan::profile(&self.home)?.1).await;
+        self.check_admission_on(stated, hub).await
+    }
+
+    pub(crate) async fn check_admission_on(
+        &self,
+        stated: &BTreeMap<String, Vec<String>>,
+        hub: impl AsyncFnOnce() -> Result<async_nats::jetstream::Context>,
+    ) -> Result<()> {
+        let programs = stated.iter().map(|(u, s)| (u.as_str(), s.as_slice()));
+        let units = crate::components::first_time(&self.checked()?, programs);
+        if units.is_empty() {
+            return Ok(());
+        }
+        crate::components::unwritten(&hub().await?, &units).await
     }
 
     // Kit readers see only their own table. Rebuild the bridge view on
@@ -698,10 +777,14 @@ impl Host {
                 );
             }
             if matches!(name, "coordinator" | "lander") {
+                // The lander owns this contract and provides it.
+                let reads = if name == "lander" {
+                    &unit.provides
+                } else {
+                    &unit.consumes
+                };
                 ensure!(
-                    unit.consumes
-                        .iter()
-                        .any(|id| id == "file.lander.landing.v1"),
+                    reads.iter().any(|id| id == "file.lander.landing.v1"),
                     "{name} does not support the shared landing policy"
                 );
                 crate::doctor::landing(
@@ -712,6 +795,7 @@ impl Host {
                     &self.home,
                 )?;
             }
+            crate::components::admit(&mut settings, name, &input.includes)?;
             if service {
                 ensure!(
                     crate::hub::APPLICATIONS.contains(&name),

@@ -2,6 +2,7 @@
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
     client::{Host, Policy, Settings, digest},
+    components::{self, Local, Units},
     hub, plan, requests,
     sys::{Cmd, RealSystem, System},
 };
@@ -201,7 +202,7 @@ fn check_sender(sender: &str, unit: &str, host: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
+async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Check>> {
     let layout = hub::contracts()?;
     let (keys, hosts, expected) = host.audit(s)?;
     let (name, js) = keys.admin(&s.endpoint).await?;
@@ -213,24 +214,11 @@ async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
         .context("missing operator")?;
     let client = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
     let req = js.get_stream("REQ").await?;
-    service_checks(&req, &client, &layout, &hosts, s, |worker| {
-        // A disconnected process can leave a pull behind until its expiry.
-        let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
-        let cmd = Cmd::new("/usr/bin/systemctl")
-            .env("HOME", host.home.display().to_string())
-            .env("XDG_RUNTIME_DIR", &runtime)
-            .env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                format!("unix:path={runtime}/bus"),
-            )
-            .args(["--user", "--no-pager", "--no-ask-password", "is-active"])
-            .arg(format!("hgl-v3-{worker}.service"))
-            .bounded_output(4096);
-        RealSystem
-            .run(&cmd)
-            .is_ok_and(|o| o.ok() && o.stdout.trim() == "active")
-    })
-    .await
+    // A disconnected process can leave a pull behind until its expiry.
+    let local = components::watch(before, |unit| components::read(host, &[unit]));
+    let mut checks = components::records(&js, s, &local).await?;
+    checks.extend(service_checks(&req, &client, &layout, &hosts, s, local).await?);
+    Ok(checks)
 }
 
 pub(crate) async fn service_checks(
@@ -239,7 +227,7 @@ pub(crate) async fn service_checks(
     layout: &hgl_ai_kit::testing::layout::Layout,
     hosts: &[String],
     s: &Settings,
-    local_active: impl Fn(&str) -> bool,
+    local: impl Fn(&str) -> Local,
 ) -> Result<Vec<Check>> {
     let switching = plan::per_host_workers(layout);
     let mut checks = vec![];
@@ -307,7 +295,7 @@ pub(crate) async fn service_checks(
                     ));
                     continue;
                 }
-                if !local_active(&u.unit) {
+                if local(&u.unit) != Local::Running {
                     checks.push(Check::fail(
                         reader,
                         "worker inactive or manager unavailable, health skipped",
@@ -324,10 +312,36 @@ pub(crate) async fn service_checks(
                     ));
                     continue;
                 }
+            } else if u.per_host && target != &s.host {
+                // As for a worker. An ask would wait in REQ if it is stopped.
+                checks.push(Check::warn(
+                    format!("{target} {}", u.unit),
+                    "remote service unverified, health skipped",
+                    "check the service on its host",
+                ));
+                continue;
+            } else {
+                match local(&u.unit) {
+                    Local::Running => {}
+                    // Its component row says so. An ask would wait in REQ for
+                    // its next start.
+                    Local::Stopped => continue,
+                    Local::Unsure => {
+                        checks.push(Check::fail(
+                            &u.unit,
+                            "state unknown or changed during the check, health skipped",
+                            "check the service, then run doctor again",
+                        ));
+                        continue;
+                    }
+                }
             }
             let mut result =
                 match service(client, &u.unit, u.per_host.then_some(target.as_str())).await {
-                    Ok(checks) => checks,
+                    Ok(mut checks) => {
+                        components::evidence(&u.unit, &mut checks);
+                        checks
+                    }
                     Err(e) if crate::offline(&e) => return Err(e),
                     Err(_) => vec![unavailable(&u.unit)],
                 };
@@ -419,7 +433,7 @@ fn unavailable(unit: &str) -> Check {
 
 pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     let mut unreachable = false;
-    let s = host.settings()?;
+    let s = host.checked()?;
     let mut checks = vec![];
     let disk = RealSystem.run(
         &Cmd::new("df")
@@ -441,7 +455,9 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         ));
     }
     if !cfg!(target_os = "macos") {
-        match hub_checks(host, &s).await {
+        let units = components::read(host, hub::APPLICATIONS);
+        checks.extend(components::rows(&s, &units));
+        match hub_checks(host, &s, &units).await {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {
                 unreachable = crate::offline(&e);

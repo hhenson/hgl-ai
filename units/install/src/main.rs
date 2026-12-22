@@ -14,6 +14,7 @@ macro_rules! report {
 
 mod access;
 mod client;
+mod components;
 mod conf;
 mod doctor;
 mod files;
@@ -309,6 +310,10 @@ async fn install(args: &[&str]) -> Result<()> {
             let js = plan::admin(&plan::profile(&home)?.1).await?;
             return start::first_event_is_there(&js).await;
         }
+        ["install", "admission"] => {
+            let stated = request()?;
+            return whole(client::Host::open()?.check_admission(&stated).await);
+        }
         ["install", "receiver-key"] => {
             let host = client::Host::open()?;
             print!(
@@ -338,7 +343,12 @@ async fn install(args: &[&str]) -> Result<()> {
             let control = |args: &[&str]| linux::control(&host.home, args);
             return whole(start::run(&host, names, wait, control).await);
         }
-        ["install", "stage"] => return client::Host::open()?.stage(input()?),
+        ["install", "stage"] => {
+            let mut host = client::Host::open()?;
+            let stage = input()?;
+            host.check_first(&stage).await?;
+            return host.stage(stage);
+        }
         ["install", "root", bridge, user] => return login::root_script(bridge, user),
         [
             "install",

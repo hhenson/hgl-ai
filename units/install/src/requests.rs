@@ -315,6 +315,7 @@ pub async fn forget(req: &Stream, host: &str, settled: bool) -> Result<u64> {
 #[cfg(all(test, feature = "integration"))]
 mod tests {
     use super::*;
+    use crate::components::Local;
     use async_nats::jetstream::consumer::pull;
     use hgl_ai_kit::{Draft, Hub, HubError, UtcClock, testing::layout::LaidOut};
     use std::sync::Arc;
@@ -362,7 +363,7 @@ mod tests {
             settings.program.insert(unit.into(), String::new());
             let inactive =
                 crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings, |_| {
-                    false
+                    Local::Stopped
                 })
                 .await?;
             assert!(
@@ -381,7 +382,7 @@ mod tests {
             );
             let doctor =
                 crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings, |_| {
-                    true
+                    Local::Running
                 });
             tokio::pin!(doctor);
             let d = tokio::select! {
@@ -484,7 +485,7 @@ mod tests {
             &crate::hub::contracts()?,
             &hosts,
             &staged,
-            |_| true,
+            |_| Local::Running,
         )
         .await?;
         assert_eq!(
@@ -533,8 +534,10 @@ mod tests {
         let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
         let config = crate::client::stage_workers(&layout)?;
         let checks =
-            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| true)
-                .await?;
+            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| {
+                Local::Running
+            })
+            .await?;
         assert_eq!(
             checks
                 .iter()
@@ -607,8 +610,10 @@ mod tests {
             pulls.push(waiting_pull(js, &req, &name, format!("_req.builder.{host}.health")).await?);
         }
         let checks =
-            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| false)
-                .await?;
+            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| {
+                Local::Stopped
+            })
+            .await?;
         for (name, reason) in [
             ("req_builder~one", "worker inactive"),
             ("req_builder~two", "remote worker liveness unverified"),
